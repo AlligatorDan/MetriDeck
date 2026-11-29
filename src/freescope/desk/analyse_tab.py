@@ -1,0 +1,616 @@
+"""FreeScope's Analyse tab: pick a capture and channel, run one analysis tool, browse the results."""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtGui import QStandardItemModel
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QListWidget, QListWidgetItem, QPushButton, QSpinBox, QSplitter, QStackedWidget,
+                               QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+
+from ..analysis import WINDOWS
+from . import analyses, colours
+from . import quantities as qty
+from .library import CaptureRecord, Library
+from .listing import CaptureLister
+from .plot import NO_LIMIT, WaveformView, trace_colours
+from .swatch import channel_icon
+
+MIN_SAMPLES = 10
+# event kind -> [(param name, label, unit, required)]; empty optional fields are left out of the call
+EVENT_FIELDS = {
+    "pulses": [("width_lt", "Narrower than", "s", False), ("width_gt", "Wider than", "s", False),
+               ("level", "Level", "V", False)],
+    "gaps": [("longer_than", "Longer than", "s", True), ("level", "Level", "V", False)],
+    "runts": [("low", "Low threshold", "V", True), ("high", "High threshold", "V", True)],
+    "outside": [("lo", "Below", "V", True), ("hi", "Above", "V", True)],
+    "period_outliers": [("tol", "Tolerance (fraction)", "", False), ("expected", "Expected period", "s", False)],
+}
+POLARITY_KINDS = ("pulses", "runts")
+SPECTRUM_UNITS = ("dBV", "V", "Vrms")
+TAB_TOOLS = ("measurements", "stats", "events", "spectrum")     # tool tab order: the most used first
+NO_CAPTURES = "No captures yet. Go to the Capture tab and press Capture (or open an .npz from the Library)."
+# events: what the width and value columns mean for each kind
+_EVENT_COLUMNS = {"pulses": ("Width", "Level"), "gaps": ("Length", "Level"), "runts": ("Width", "Peak"),
+                  "outside": ("Width", "Peak"), "period_outliers": ("Period", "Level")}
+
+
+class _FreqAxis(pg.AxisItem):
+    """A log frequency axis labelled '1 kHz', '10 kHz', ... instead of 10^n."""
+
+    def tickStrings(self, values, scale, spacing):
+        if not self.logMode:
+            return super().tickStrings(values, scale, spacing)
+        return [qty.eng(10 ** v, "Hz") for v in values]
+
+
+class _Done(QObject):
+    done = Signal(str, object, object, object)          # kind, value, error text | None, task
+
+
+class _Task(QRunnable):
+    """`fn()` off the GUI thread (loading and analysing a deep capture take seconds)."""
+
+    def __init__(self, kind: str, fn, rec, gen: int) -> None:
+        super().__init__()
+        self.kind, self.fn, self.rec, self.gen = kind, fn, rec, gen
+        self.signals = _Done()
+
+    def run(self) -> None:
+        value = error = None
+        try:
+            value = self.fn()
+        except Exception as e:  # noqa: BLE001
+            error = str(e) or type(e).__name__
+        self.signals.done.emit(self.kind, value, error, self)
+
+
+class AnalyseTab(QWidget):
+    message = Signal(str)
+    record_updated = Signal(object)                     # the fresh CaptureRecord after a sidecar write
+    analysed = Signal(object)                           # AnalysisResult
+
+    def __init__(self, library: Library, current_record, lister: CaptureLister | None = None) -> None:
+        super().__init__()
+        self.library, self._current = library, current_record
+        self.lister = lister if lister is not None else CaptureLister(library, self)
+        self.lister.listed.connect(self._rebuild)
+        self._pool = QThreadPool(self)                  # one thread: loads and runs finish in order
+        self._pool.setMaxThreadCount(1)
+        self._tasks: set = set()                        # kept alive until they report
+        self._cap = None
+        self._gen = 0                                   # bumped on every picker change
+        self._srate = None                              # sample rate of the shown result's channel
+        self._rec: CaptureRecord | None = None
+        self.last_result: analyses.AnalysisResult | None = None
+        self._events: list = []
+        self._aux_channel = 1                           # the channel of the spectrum/histogram shown
+
+        self.capture_combo = QComboBox()
+        self.capture_combo.setModel(QStandardItemModel(self.capture_combo))
+        self.channel_combo = QComboBox()
+        self.run_button = QPushButton("Run")
+        self.run_button.setEnabled(False)
+        self.message_label = QLabel()
+        self._dark = True                       # the theme (apply_theme)
+        self.message_label.setStyleSheet(colours.style("red", self._dark))
+        self.message_label.setWordWrap(True)
+        self.message_label.hide()
+
+        self.tool_tabs = QTabWidget()                   # one page per TAB_TOOLS entry, same order
+        self.fields: dict[str, dict[str, QLineEdit]] = {}
+        measurements = QLabel("Frequency, period, peak-to-peak, minimum, maximum, mean, RMS, duty cycle and "
+                              "rise time of the channel, from the captured samples.")
+        measurements.setWordWrap(True)
+        pages = {"measurements": (measurements, "Measurements"), "stats": (self._stats_page(), "Statistics"),
+                 "events": (self._events_page(), "Find events"), "spectrum": (self._spectrum_page(), "Spectrum")}
+        for tool in TAB_TOOLS:
+            self.tool_tabs.addTab(*pages[tool])
+        self.hint_label = QLabel(NO_CAPTURES)
+        self.hint_label.setWordWrap(True)
+        self.hint_label.hide()
+        self.stored_list = QListWidget()
+        self.stored_list.setToolTip("Analyses stored with this capture. Reports re-run each of them.")
+        self.remove_button = QPushButton("Remove from capture")
+        self.remove_button.setToolTip("Remove the selected stored analysis (it will no longer be in reports)")
+        self.remove_button.setEnabled(False)
+        self.stored_list.currentRowChanged.connect(lambda r: self.remove_button.setEnabled(r >= 0))
+        self.remove_button.clicked.connect(self._on_remove)
+
+        self.table = QTableWidget()
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.verticalHeader().hide()
+        self.table.cellClicked.connect(self._on_cell)
+        self.table.currentCellChanged.connect(lambda row, col, _old_row, _old_col: self._on_cell(row, col))
+        self.table.setToolTip("Select an event to center the waveform on it.")
+        self.view = WaveformView()
+        self.aux_plot = pg.PlotWidget(axisItems={"bottom": _FreqAxis("bottom")})
+        for name in ("left", "bottom"):
+            self.aux_plot.getAxis(name).enableAutoSIPrefix(False)
+        self.aux_plot.hide()
+        self.view.set_empty_text("Pick a capture above to see it here.")
+        self._results: dict[tuple[object, int | None, str], analyses.AnalysisResult] = {}  # last result per (npz, ch, tool)
+
+        form = QFormLayout()
+        form.addRow("Capture", self.capture_combo)
+        form.addRow("Channel", self.channel_combo)
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.addWidget(self.hint_label)
+        ll.addLayout(form)
+        ll.addWidget(self.tool_tabs)
+        ll.addWidget(self.run_button)
+        ll.addWidget(self.message_label)
+        stored = QWidget()
+        sl = QVBoxLayout(stored)
+        sl.setContentsMargins(0, 0, 0, 0)
+        self.stored_title = QLabel("Stored with this capture (these go into reports)")
+        sl.addWidget(self.stored_title)
+        sl.addWidget(self.stored_list, 1)
+        sl.addWidget(self.remove_button)
+        self.results_split = QSplitter(Qt.Vertical)      # drag to give the results or the stored list room
+        self.results_split.addWidget(self.table)
+        self.results_split.addWidget(stored)
+        self.results_split.setStretchFactor(0, 3)
+        self.results_split.setStretchFactor(1, 1)
+        self.results_split.setSizes([360, 110])
+        ll.addWidget(self.results_split, 1)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.plot_split = QSplitter(Qt.Vertical)         # the spectrum / histogram height can be dragged
+        self.plot_split.addWidget(self.view)
+        self.plot_split.addWidget(self.aux_plot)
+        self.plot_split.setSizes([480, 240])
+        rl.addWidget(self.plot_split, 1)
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setSizes([420, 780])
+        QHBoxLayout(self).addWidget(split)
+
+        self.run_button.clicked.connect(self._on_run)
+        self.capture_combo.currentIndexChanged.connect(self._on_pick)
+        self.channel_combo.currentIndexChanged.connect(self._on_channel)
+        self.tool_tabs.currentChanged.connect(self._on_tool)
+        self.apply_theme(True)
+        self.refresh()
+
+    # ---- tool panels ---------------------------------------------------------------------------
+    def _events_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        form = QFormLayout()
+        self.kind_combo = QComboBox()
+        for kind in analyses.EVENT_KINDS:
+            self.kind_combo.addItem(qty.KIND_LABELS.get(kind, kind), kind)
+        form.addRow("Kind", self.kind_combo)
+        self.polarity_combo = QComboBox()
+        self.polarity_combo.addItems(("positive", "negative"))
+        form.addRow("Polarity", self.polarity_combo)
+        lay.addLayout(form)
+        self.kind_stack = QStackedWidget()
+        for kind in analyses.EVENT_KINDS:
+            w, f = QWidget(), QFormLayout()
+            w.setLayout(f)
+            self.fields[kind] = {}
+            for name, label, unit, required in EVENT_FIELDS[kind]:
+                e = QLineEdit()
+                e.setPlaceholderText((unit or "number") + ("" if required else " (optional)"))
+                f.addRow(label + (" *" if required else ""), e)
+                self.fields[kind][name] = e
+            self.kind_stack.addWidget(w)
+        lay.addWidget(self.kind_stack)
+        self.kind_combo.currentIndexChanged.connect(self._on_kind)
+        self._on_kind()
+        return page
+
+    def _on_kind(self, *_a) -> None:
+        kind = self.kind_combo.currentData()
+        self.kind_stack.setCurrentIndex(self.kind_combo.currentIndex())
+        enabled = kind in POLARITY_KINDS
+        self.polarity_combo.setEnabled(enabled)
+        if enabled:
+            options = ("positive", "negative", "either") if kind == "pulses" else ("positive", "negative")
+            cur = self.polarity_combo.currentText()
+            if [self.polarity_combo.itemText(i) for i in range(self.polarity_combo.count())] != list(options):
+                self.polarity_combo.clear()
+                self.polarity_combo.addItems(options)
+                self.polarity_combo.setCurrentText(cur if cur in options else options[0])
+
+    def _stats_page(self) -> QWidget:
+        page = QWidget()
+        form = self.stats_form = QFormLayout(page)
+        self.stat_kind_combo = QComboBox()
+        for kind in analyses.STAT_KINDS:
+            self.stat_kind_combo.addItem(qty.KIND_LABELS.get(kind, kind), kind)
+        self.stat_polarity_combo = QComboBox()
+        self.stat_polarity_combo.addItems(("positive", "negative"))
+        form.addRow("Kind", self.stat_kind_combo)
+        form.addRow("Polarity (widths)", self.stat_polarity_combo)
+        self.level_edit, self.bins_edit = QLineEdit(), QLineEdit()
+        self.level_edit.setPlaceholderText("V (optional)")
+        self.bins_edit.setPlaceholderText("count (optional)")
+        form.addRow("Level", self.level_edit)
+        form.addRow("Bins", self.bins_edit)
+        self.stat_kind_combo.currentIndexChanged.connect(self._on_stat_kind)
+        self._on_stat_kind()
+        return page
+
+    def _on_stat_kind(self, *_a) -> None:
+        kind = self.stat_kind_combo.currentData()
+        self.stats_form.setRowVisible(self.bins_edit, kind == "histogram")
+        self.stats_form.setRowVisible(self.level_edit, kind != "histogram")
+        self.stats_form.setRowVisible(self.stat_polarity_combo, kind == "widths")
+
+    def _spectrum_page(self) -> QWidget:
+        page = QWidget()
+        form = QFormLayout(page)
+        self.window_combo = QComboBox()
+        self.window_combo.addItems(WINDOWS)
+        self.window_combo.setCurrentText(analyses.DEFAULT_SPECTRUM["window"])
+        self.unit_combo = QComboBox()
+        self.unit_combo.addItems(SPECTRUM_UNITS)
+        self.peaks_spin, self.harmonics_spin = QSpinBox(), QSpinBox()
+        self.peaks_spin.setRange(1, 50)
+        self.peaks_spin.setValue(analyses.DEFAULT_SPECTRUM["peaks"])
+        self.harmonics_spin.setRange(1, 50)
+        self.harmonics_spin.setValue(analyses.DEFAULT_SPECTRUM["harmonics"])
+        for label, w in (("Window", self.window_combo), ("Unit", self.unit_combo), ("Peaks", self.peaks_spin),
+                         ("Harmonics above the fundamental", self.harmonics_spin)):
+            form.addRow(label, w)
+        help_label = QLabel("THD uses the strongest spectral peak as the fundamental. "
+                            "Harmonics above Nyquist are excluded.")
+        help_label.setWordWrap(True)
+        form.addRow(help_label)
+        return page
+
+    def _params(self, tool: str) -> dict:
+        """The parameters for `tool`; ValueError (with a readable message) on a bad number."""
+        if tool == "events":
+            kind = self.kind_combo.currentData()
+            p: dict = {"kind": kind}
+            if kind in POLARITY_KINDS:
+                p["polarity"] = self.polarity_combo.currentText()
+            for name, label, field_unit, required in EVENT_FIELDS[kind]:
+                text = self.fields[kind][name].text().strip()
+                if text:
+                    try:
+                        p[name] = qty.parse_typed(text, field_unit)
+                    except ValueError as e:
+                        raise ValueError(f"{label}: {e}") from e
+                elif required:
+                    raise ValueError(f"{label}: a value is required")
+            return p
+        if tool == "stats":
+            kind = self.stat_kind_combo.currentData()
+            p = {"kind": kind}
+            if kind == "widths":
+                p["polarity"] = self.stat_polarity_combo.currentText()
+            try:
+                if kind != "histogram" and self.level_edit.text().strip():
+                    p["level"] = qty.parse_typed(self.level_edit.text(), "V")
+                if kind == "histogram" and self.bins_edit.text().strip():
+                    p["bins"] = int(self.bins_edit.text().strip())
+            except ValueError as e:
+                raise ValueError(f"Level/Bins: {e}") from e
+            return p
+        if tool == "spectrum":
+            return {"window": self.window_combo.currentText(), "unit": self.unit_combo.currentText(),
+                    "peaks": self.peaks_spin.value(), "harmonics": self.harmonics_spin.value()}
+        return {}
+
+    # ---- picker --------------------------------------------------------------------------------
+    def refresh(self) -> None:
+        """Rebuild the picker now (with the last listing) and again when a fresh background listing arrives."""
+        self._rebuild(self.lister.records or [])
+        self.lister.refresh()
+
+    def _rebuild(self, recs: list) -> None:
+        """The picker: Current capture, then the library newest first, keeping the selection."""
+        keep = self._rec.npz if self._rec else None
+        combo, model = self.capture_combo, self.capture_combo.model()
+        combo.blockSignals(True)
+        combo.clear()
+        cur = self._current()
+        entries = [("Current capture" + (f" – {cur.name}" if cur else ""), cur)]
+        entries += [(f"{r.name}  ({r.created_label})", r) for r in recs]
+        for i, (text, rec) in enumerate(entries):
+            combo.addItem(text, rec)
+            model.item(i).setEnabled(rec is not None and rec.error is None)
+            if rec is not None and rec.error:
+                combo.setItemData(i, rec.error, Qt.ToolTipRole)
+        pick = next((i for i, (_t, r) in enumerate(entries) if r is not None and r.npz == keep and not r.error), -1)
+        if pick < 0:
+            pick = next((i for i in range(combo.count()) if model.item(i).isEnabled()), -1)
+        combo.setCurrentIndex(pick)
+        combo.blockSignals(False)
+        self.hint_label.setVisible(pick < 0)
+        rec = combo.currentData() if pick >= 0 else None
+        if rec is None or keep is None or rec.npz != keep:
+            self._select(rec)
+
+    def on_capture_saved(self, _rec) -> None:
+        self.refresh()
+        if self.capture_combo.itemData(0) is not None:      # the new capture is the "Current capture"
+            self.capture_combo.setCurrentIndex(0)
+
+    def _on_pick(self, _i: int) -> None:
+        self._select(self.capture_combo.currentData())
+
+    def _select(self, rec: CaptureRecord | None) -> None:
+        self._gen += 1
+        self._rec, self._cap, self._srate = rec, None, None
+        self.view.clear()
+        self.view.set_info()
+        self.channel_combo.clear()
+        self._clear_results()
+        if rec is not None:
+            for ch in rec.channels:
+                self.channel_combo.addItem(channel_icon(ch, self._dark), f"CH{ch}", ch)
+            self._start("load", rec.load_capture)
+        self._fill_stored()
+        self._update_run()
+
+    def _on_channel(self, _i: int) -> None:
+        self.view.set_emphasis(self.channel_combo.currentData())
+        if self._cap is not None:
+            self.view.reset_view()                  # a zoom on the other channel's event no longer applies
+        self._on_tool()
+
+    def _on_tool(self, *_a) -> None:
+        """Show this tool's last result for this capture and channel, or nothing (never another tool's)."""
+        self._clear_results()
+        if self._cap is None:
+            return
+        key = (self._rec.npz if self._rec else None, self.channel_combo.currentData(),
+               TAB_TOOLS[self.tool_tabs.currentIndex()])
+        res = self._results.get(key)
+        if res is not None:
+            self.last_result = res
+            if res.error:
+                self._show_error(res.error)
+            else:
+                self._show_result(res)
+
+    def run(self) -> None:
+        """Run the current tool (Ctrl+R)."""
+        if self.run_button.isEnabled():
+            self._on_run()
+
+    def select_tool(self, tool: str) -> None:
+        """Show the page of `tool` (one of analyses.TOOLS)."""
+        self.tool_tabs.setCurrentIndex(TAB_TOOLS.index(tool))
+
+    # ---- analyses stored with the capture --------------------------------------------------------
+    def _fill_stored(self) -> None:
+        self.stored_list.clear()
+        for e in (self._rec.analyses if self._rec is not None else []):
+            if not isinstance(e, dict):
+                continue
+            item = QListWidgetItem(qty.describe(e.get("tool"), e.get("params"), e.get("channel")))
+            detail = qty.describe_params(e.get("params"))
+            if detail:
+                item.setText(f"{item.text()} ({detail})")
+            item.setData(Qt.UserRole, e)
+            item.setIcon(channel_icon(e.get("channel"), self._dark))
+            self.stored_list.addItem(item)
+        self.remove_button.setEnabled(False)
+
+    def _on_remove(self) -> None:
+        item = self.stored_list.currentItem()
+        if item is None or self._rec is None:
+            return
+        try:
+            fresh = self.library.remove_analysis(self._rec, item.data(Qt.UserRole))
+        except Exception as e:  # noqa: BLE001
+            self._show_error(f"Could not remove the analysis: {e}")
+            return
+        self._rec = fresh
+        self._fill_stored()
+        self.record_updated.emit(fresh)
+
+    # ---- background work -------------------------------------------------------------------------
+    def _start(self, kind: str, fn, *, tool=None, channel=None) -> None:
+        task = _Task(kind, fn, self._rec, self._gen)
+        task.tool, task.channel = tool, channel
+        self._tasks.add(task)
+        task.signals.done.connect(self._on_done)
+        self._update_run()
+        self._pool.start(task)
+
+    def _update_run(self) -> None:
+        self.run_button.setEnabled(not self._tasks and self._cap is not None)
+
+    def _on_done(self, kind: str, value, error, task) -> None:
+        self._tasks.discard(task)
+        shown = task.gen == self._gen                   # else the user has moved on to another capture
+        if kind == "run":
+            self._on_result(task, value, error, shown)
+        elif shown:
+            if error is not None:
+                self._show_error(f"Could not load the capture: {error}")
+            else:
+                self._cap = value
+                rec = task.rec
+                self.view.set_capture_info(rec.name if rec else None, value, rec.settings if rec else None)
+                self.view.set_emphasis(self.channel_combo.currentData())
+                self.view.show_capture(value)
+                self._on_tool()
+        self._update_run()
+
+    def shutdown(self) -> None:
+        """Let a load or run in flight finish (the window calls this when it closes)."""
+        self._pool.waitForDone(60_000)
+
+    # ---- run -------------------------------------------------------------------------------------
+    def _on_run(self) -> None:
+        if self._cap is None or self._tasks:
+            return
+        tool = TAB_TOOLS[self.tool_tabs.currentIndex()]
+        try:
+            params = self._params(tool)
+        except ValueError as e:
+            self._show_error(str(e))
+            return
+        ch = self.channel_combo.currentData()
+        if ch is None:
+            self._show_error("This capture has no channels")
+            return
+        self._clear_results()
+        trace = self._cap.channel(int(ch))
+        rec, library = self._rec, self.library
+
+        def run():
+            result = analyses.run(trace, tool, params)
+            if result.error:                # nothing useful to put in a report: not recorded
+                return result, trace.srate, None, None
+            try:        # recorded here, off the GUI thread: a run that ends while the window closes still counts
+                fresh, error = library.add_analysis(rec, analyses.entry(result)), None
+            except Exception as e:  # noqa: BLE001
+                fresh, error = None, str(e) or type(e).__name__
+            return result, trace.srate, fresh, error
+        self._start("run", run, tool=tool, channel=ch)
+
+    def _on_result(self, task, value, error, shown: bool) -> None:
+        same_view = (shown and self._cap is not None
+                     and task.channel == self.channel_combo.currentData()
+                     and task.tool == TAB_TOOLS[self.tool_tabs.currentIndex()])
+        if error is not None:                           # a bad parameter: nothing ran
+            if same_view:
+                self._show_error(error)
+            return
+        result, srate, fresh, record_error = value      # always saved to the record it was run on
+        if fresh is not None:
+            if self._rec is not None and self._rec.npz == fresh.npz:
+                self._rec = fresh
+                self._fill_stored()
+            self.record_updated.emit(fresh)
+        elif record_error is not None:
+            self.message.emit(f"Could not record the analysis in the library: {record_error}")
+        if not shown:
+            return
+        key = (task.rec.npz if task.rec else None, result.channel, result.tool)
+        self._results[key] = result
+        if same_view:
+            self.last_result, self._srate = result, srate
+            if result.error:
+                self._show_error(result.error)
+            else:
+                self._show_result(result)
+        else:
+            self._on_tool()
+        self.analysed.emit(result)
+
+    # ---- results ---------------------------------------------------------------------------------
+    def _clear_table(self) -> None:
+        self.table.clear()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
+
+    def _clear_results(self) -> None:
+        self.message_label.hide()
+        self._clear_table()
+        self.aux_plot.clear()
+        self._limit_aux_x(None)
+        self.aux_plot.hide()
+        self.last_result, self._events, self._srate = None, [], None
+
+    def _limit_aux_x(self, span: tuple[float, float] | None) -> None:
+        """Keep the spectrum's zoom and pan within its frequencies and show them all (None: no limits)."""
+        vb = self.aux_plot.getPlotItem().vb
+        if span is None or not span[1] > span[0]:
+            vb.setLimits(xMin=-NO_LIMIT, xMax=NO_LIMIT, maxXRange=None)
+            return
+        lo, hi = span
+        vb.setLimits(xMin=lo, xMax=hi, maxXRange=hi - lo)
+        self.aux_plot.setXRange(lo, hi, padding=0)
+
+    def _show_error(self, text: str) -> None:
+        self._clear_table()
+        self.message_label.setText(text)
+        self.message_label.show()
+
+    def _fill(self, headers, rows) -> None:
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        self.table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, text in enumerate(row):
+                self.table.setItem(r, c, QTableWidgetItem(text))
+        self.table.resizeColumnsToContents()
+
+    def _show_result(self, res) -> None:
+        self._aux_channel = res.channel
+        if res.events is not None:
+            self._events = res.events
+            width_name, value_name = _EVENT_COLUMNS.get(res.params.get("kind"), ("Width", "Value"))
+            self._fill(["#", "Time", width_name, value_name],
+                       [(str(i), qty.eng(e.time, "s"), qty.eng(e.width, "s"), qty.eng(e.value, "V"))
+                        for i, e in enumerate(res.events, 1)])
+            return
+        colour = self._colours.get(res.channel, "#888888")
+        if res.spectrum is not None:
+            sp = res.spectrum
+            self._fill(list(qty.SPECTRUM_HEADERS), qty.spectrum_rows(res.summary, sp.unit))
+            self.aux_plot.setLogMode(x=True, y=False)
+            self.aux_plot.setLabel("bottom", "Frequency")
+            self.aux_plot.setLabel("left", f"Level ({sp.unit})")
+            self.aux_plot.plot(sp.freq[1:], sp.amplitude[1:], pen=pg.mkPen(colour, width=1))
+            if len(sp.freq) > 2 and sp.freq[1] > 0:     # the axis is log10(Hz): the lowest bin to the highest
+                self._limit_aux_x((math.log10(sp.freq[1]), math.log10(sp.freq[-1])))
+            self.aux_plot.show()
+            return
+        self._fill(["Quantity", "Value"], [(qty.label(k), qty.fmt_result(res.tool, res.params, k, v, res.summary))
+                                            for k, v in res.summary.items()])
+        if res.histogram is not None:
+            edges, counts = res.histogram
+            self.aux_plot.setLogMode(x=False, y=False)
+            self._limit_aux_x(None)
+            self.aux_plot.setLabel("bottom", "Voltage (V)")
+            self.aux_plot.setLabel("left", "Samples")
+            self.aux_plot.addItem(pg.BarGraphItem(x=(edges[:-1] + edges[1:]) / 2, height=counts,
+                                                  width=float(np.min(np.diff(edges))) * 0.9, brush=colour))
+            self.aux_plot.show()
+
+    def _on_cell(self, row: int, _col: int) -> None:
+        if 0 <= row < len(self._events):
+            self._zoom_event(self._events[row])
+
+    def _zoom_event(self, ev) -> None:
+        t0, t1 = ev.time - 2 * ev.width, ev.time + 3 * ev.width
+        srate = self._srate                             # the analysed channel's, fixed when the run started
+        if srate is None and self._cap is not None and self.channel_combo.currentData() is not None:
+            srate = self._cap.channel(int(self.channel_combo.currentData())).srate
+        if srate and t1 - t0 < MIN_SAMPLES / srate:
+            t0, t1 = ev.time - MIN_SAMPLES / srate / 2, ev.time + MIN_SAMPLES / srate / 2
+        self.view.zoom_to(t0, t1)
+        self.view.set_cursors(ev.time, ev.time + ev.width)      # A and B on the event's edges
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = dark
+        self.view.apply_theme(dark)
+        self.message_label.setStyleSheet(colours.style("red", dark))
+        for i in range(self.channel_combo.count()):
+            self.channel_combo.setItemIcon(i, channel_icon(self.channel_combo.itemData(i), dark))
+        for i in range(self.stored_list.count()):
+            item = self.stored_list.item(i)
+            item.setIcon(channel_icon((item.data(Qt.UserRole) or {}).get("channel"), dark))
+        bg, fg = ("#1e1e1e", "#c8c8c8") if dark else ("#ffffff", "#202020")
+        self.aux_plot.setBackground(bg)
+        for name in ("left", "bottom"):
+            ax = self.aux_plot.getAxis(name)
+            ax.setPen(fg)
+            ax.setTextPen(fg)
+        self._colours = trace_colours(dark)
+        colour = self._colours.get(self._aux_channel, "#888888")   # the analysed channel's colour
+        for item in self.aux_plot.listDataItems():          # a spectrum already shown
+            if isinstance(item, pg.PlotDataItem):
+                item.setPen(pg.mkPen(colour, width=1))
+        for item in self.aux_plot.getPlotItem().items:      # a histogram already shown
+            if isinstance(item, pg.BarGraphItem):
+                item.setOpts(brush=colour)

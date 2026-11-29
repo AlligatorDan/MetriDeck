@@ -1,16 +1,16 @@
 """Build and/or verify Windows release artifacts (sdist + wheel) in clean environments outside the checkout.
 
 Checks performed:
-1. Inspects both .whl and .tar.gz for required packaged runtime resources (scope_desk.ico, help.html)
-   and entry points (dso, dso-service, dso-gui, scope-desk, pytest11).
+1. Inspects both .whl and .tar.gz for required packaged runtime resources (freescope.ico, help.html)
+   and entry points (freescope-cli, freescope-service, freescope-gui, freescope, pytest11).
 2. Rebuilds a wheel from the sdist in an isolated temp directory and verifies its resources too.
 3. Installs the wheel (CLI-only, no PySide6) into a clean venv outside the checkout, verifies package
-   import location, simulated CLI capture, offline find/stats/spectrum, isolated dso-service start/
+   import location, simulated CLI capture, offline find/stats/spectrum, isolated freescope-service start/
    status/client/stop, and the installed pytest `scope` fixture.
 4. Installs the wheel with `[gui]` into a second independent clean venv outside the checkout,
-   verifies `scope-desk` / `dso-gui` launchers, packaged resources, offscreen demo workflow
+   verifies `freescope` / `freescope-gui` launchers, packaged resources, offscreen demo workflow
    (capture, glitch sample, pulse analysis, Excel export), installed Help -> User guide dialog,
-   Help -> Copy diagnostics, and isolated dso-service.
+   Help -> Copy diagnostics, and isolated freescope-service.
 """
 from __future__ import annotations
 
@@ -28,11 +28,11 @@ import zipfile
 from pathlib import Path
 
 REQUIRED_RESOURCES = (
-    "hantek_dso2000/desk/scope_desk.ico",
-    "hantek_dso2000/desk/help.html",
+    "freescope/desk/freescope.ico",
+    "freescope/desk/help.html",
 )
-REQUIRED_SCRIPTS = ("dso", "dso-service")
-REQUIRED_GUI_SCRIPTS = ("dso-gui", "scope-desk")
+REQUIRED_SCRIPTS = ("freescope-cli", "freescope-service")
+REQUIRED_GUI_SCRIPTS = ("freescope-gui", "freescope")
 
 
 def _run(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -62,12 +62,12 @@ def _isolated_env(sandbox: Path) -> dict[str, str]:
         p.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
-    env.pop("DSO_SERVICE_EXTRA_ARGS", None)
+    env.pop("FREESCOPE_SERVICE_EXTRA_ARGS", None)
     env["LOCALAPPDATA"] = str(local_app)
     env["APPDATA"] = str(roaming_app)
     env["USERPROFILE"] = str(user_profile)
-    env["DSO_SERVICE_DIR"] = str(svc_dir)
-    env["DSO_DESK_CONFIG"] = str(roaming_app / "hantek_dso2000" / "scope_desk.json")
+    env["FREESCOPE_SERVICE_DIR"] = str(svc_dir)
+    env["FREESCOPE_DESK_CONFIG"] = str(roaming_app / "freescope" / "freescope.json")
     env["QT_QPA_PLATFORM"] = "offscreen"
     return env
 
@@ -98,8 +98,8 @@ def _inspect_wheel(wheel: Path) -> None:
 def _inspect_sdist(sdist: Path) -> None:
     with tarfile.open(sdist, "r:gz") as tf:
         names = tf.getnames()
-    for suffix in ("/pyproject.toml", "/README.md", "/LICENSE", "/NOTICE", "/src/hantek_dso2000/desk/scope_desk.ico",
-                   "/src/hantek_dso2000/desk/help.html"):
+    for suffix in ("/pyproject.toml", "/README.md", "/LICENSE", "/NOTICE", "/src/freescope/desk/freescope.ico",
+                   "/src/freescope/desk/help.html"):
         if not any(n.endswith(suffix) for n in names):
             raise AssertionError(f"sdist {sdist.name} is missing {suffix}")
     print(f"[ok] sdist contents verified: {sdist.name} ({len(names)} entries)")
@@ -132,8 +132,8 @@ def _install_into_venv(py: Path, specs: list[str], *, cwd: Path, env: dict[str, 
 
 
 def _exercise_isolated_service(scripts_dir: Path, *, workdir: Path, env: dict[str, str], label: str) -> None:
-    dso_service = scripts_dir / ("dso-service.exe" if os.name == "nt" else "dso-service")
-    dso_cli = scripts_dir / ("dso.exe" if os.name == "nt" else "dso")
+    dso_service = scripts_dir / ("freescope-service.exe" if os.name == "nt" else "freescope-service")
+    dso_cli = scripts_dir / ("freescope-cli.exe" if os.name == "nt" else "freescope-cli")
     proc = subprocess.Popen(
         [str(dso_service), "--fake", "--no-tray", "--idle-minutes", "1"],
         cwd=str(workdir),
@@ -149,26 +149,26 @@ def _exercise_isolated_service(scripts_dir: Path, *, workdir: Path, env: dict[st
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 out, err = proc.communicate(timeout=5)
-                raise RuntimeError(f"dso-service exited early ({proc.returncode}):\n{out}\n{err}")
+                raise RuntimeError(f"freescope-service exited early ({proc.returncode}):\n{out}\n{err}")
             st = _run([str(dso_service), "--status"], cwd=workdir, env=env, check=False)
             if st.returncode == 0:
                 status_data = json.loads(st.stdout)
                 break
             time.sleep(0.2)
         if status_data is None:
-            raise TimeoutError("dso-service did not report ready within 15 s")
+            raise TimeoutError("freescope-service did not report ready within 15 s")
 
-        # Exercise CLI talking to the isolated fake service (without --fake on `dso`)
+        # Exercise CLI talking to the isolated fake service (without --fake on `freescope-cli`)
         info = _run([str(dso_cli), "--json", "info"], cwd=workdir, env=env)
         payload = json.loads(info.stdout)
         model = payload.get("identity", {}).get("model") or payload.get("model")
         if model != "DSO2D15":
-            raise AssertionError(f"Unexpected `dso --json info` payload via service: {payload}")
+            raise AssertionError(f"Unexpected `freescope-cli --json info` payload via service: {payload}")
 
         _run([str(dso_service), "--stop"], cwd=workdir, env=env)
         proc.wait(timeout=15)
         if proc.returncode != 0:
-            raise AssertionError(f"dso-service exited with {proc.returncode} after --stop")
+            raise AssertionError(f"freescope-service exited with {proc.returncode} after --stop")
     finally:
         if proc.poll() is None:
             _run([str(dso_service), "--stop", "--force"], cwd=workdir, env=env, check=False)
@@ -176,7 +176,7 @@ def _exercise_isolated_service(scripts_dir: Path, *, workdir: Path, env: dict[st
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-    print(f"[ok] {label}: isolated dso-service start, status, CLI query, and stop passed")
+    print(f"[ok] {label}: isolated freescope-service start, status, CLI query, and stop passed")
 
 
 def _smoke_cli_only(wheel: Path, repo_root: Path, temp_root: Path, *, pip_args: list[str]) -> None:
@@ -189,12 +189,12 @@ def _smoke_cli_only(wheel: Path, repo_root: Path, temp_root: Path, *, pip_args: 
     py = _make_venv(venv_dir)
     _install_into_venv(py, [str(wheel), "pytest>=8"], cwd=workdir, env=env, pip_args=pip_args)
     scripts = _venv_scripts(venv_dir)
-    dso = scripts / ("dso.exe" if os.name == "nt" else "dso")
+    cli = scripts / ("freescope-cli.exe" if os.name == "nt" else "freescope-cli")
 
     # 1. Verify import path is inside the clean venv (outside repo checkout) and PySide6 is absent
     check_import = f"""
-import importlib.util, pathlib, hantek_dso2000
-pkg = pathlib.Path(hantek_dso2000.__file__).resolve()
+import importlib.util, pathlib, freescope
+pkg = pathlib.Path(freescope.__file__).resolve()
 repo = pathlib.Path({str(repo_root)!r}).resolve()
 venv_dir = pathlib.Path({str(venv_dir)!r}).resolve()
 assert venv_dir in pkg.parents, f"Expected package inside venv, got {{pkg}}"
@@ -205,17 +205,17 @@ print("import ok:", pkg)
     _run([str(py), "-c", check_import], cwd=workdir, env=env)
 
     # 2. Simulated CLI info + capture + offline analysis (find, stats, spectrum)
-    info = _run([str(dso), "--json", "--fake", "info"], cwd=workdir, env=env)
+    info = _run([str(cli), "--json", "--fake", "info"], cwd=workdir, env=env)
     info_json = json.loads(info.stdout)
     assert info_json["identity"]["model"] == "DSO2D15"
 
     npz_path = workdir / "sim_capture.npz"
     csv_path = workdir / "sim_capture.csv"
-    _run([str(dso), "--fake", "capture", "--npz", str(npz_path), "--csv", str(csv_path)], cwd=workdir, env=env)
+    _run([str(cli), "--fake", "capture", "--npz", str(npz_path), "--csv", str(csv_path)], cwd=workdir, env=env)
     assert npz_path.is_file() and csv_path.is_file()
 
     verify_npz = f"""
-from hantek_dso2000 import Capture
+from freescope import Capture
 cap = Capture.load({str(npz_path)!r})
 assert cap.fresh is True, f"Expected fresh=True, got {{cap.fresh!r}}"
 assert cap.ch1 is not None and len(cap.ch1.volts) > 0
@@ -227,7 +227,7 @@ assert cap.ch1 is not None and len(cap.ch1.volts) > 0
         ["--json", "stats", "ch1", "periods", "--from", str(npz_path)],
         ["--json", "spectrum", "ch1", "--from", str(npz_path)],
     ):
-        res = _run([str(dso), *args], cwd=workdir, env=env)
+        res = _run([str(cli), *args], cwd=workdir, env=env)
         json.loads(res.stdout)
 
     print("[ok] cli-only: simulated capture and offline find/stats/spectrum passed")
@@ -248,7 +248,7 @@ assert cap.ch1 is not None and len(cap.ch1.volts) > 0
         encoding="utf-8",
     )
     _run(
-        [str(py), "-m", "pytest", str(test_file), "-v", "--dso-fake", "--dso-artifacts", str(workdir / "artifacts")],
+        [str(py), "-m", "pytest", str(test_file), "-v", "--freescope-fake", "--freescope-artifacts", str(workdir / "artifacts")],
         cwd=workdir,
         env=env,
     )
@@ -266,12 +266,12 @@ def _smoke_desktop_extra(wheel: Path, repo_root: Path, temp_root: Path, *, pip_a
     _install_into_venv(py, [f"{wheel}[gui]"], cwd=workdir, env=env, pip_args=pip_args)
     scripts = _venv_scripts(venv_dir)
 
-    for exe in ("scope-desk.exe", "dso-gui.exe", "dso.exe", "dso-service.exe"):
+    for exe in ("freescope.exe", "freescope-gui.exe", "freescope-cli.exe", "freescope-service.exe"):
         if os.name == "nt" and not (scripts / exe).is_file():
             raise AssertionError(f"Expected launcher script missing in desktop venv: {scripts / exe}")
 
     # Launcher CLI help check
-    _run([str(py), "-m", "hantek_dso2000.desk", "--help"], cwd=workdir, env=env)
+    _run([str(py), "-m", "freescope.desk", "--help"], cwd=workdir, env=env)
 
     # Full offscreen desktop demo + packaged Help + Copy diagnostics + Excel report check
     desktop_script = f"""
@@ -279,18 +279,18 @@ import importlib.resources, pathlib, time, zipfile
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QApplication, QPushButton, QTextBrowser
 
-import hantek_dso2000
-from hantek_dso2000.desk import launch, window
+import freescope
+from freescope.desk import launch, window
 
-pkg = pathlib.Path(hantek_dso2000.__file__).resolve()
+pkg = pathlib.Path(freescope.__file__).resolve()
 repo = pathlib.Path({str(repo_root)!r}).resolve()
 venv_dir = pathlib.Path({str(venv_dir)!r}).resolve()
 assert venv_dir in pkg.parents, f"Expected package inside venv, got {{pkg}}"
 assert repo not in pkg.parents, f"Package leaked from checkout: {{pkg}}"
 
 # Verify packaged resources exist via importlib.resources
-desk_res = importlib.resources.files("hantek_dso2000.desk")
-assert desk_res.joinpath("scope_desk.ico").is_file()
+desk_res = importlib.resources.files("freescope.desk")
+assert desk_res.joinpath("freescope.ico").is_file()
 assert desk_res.joinpath("help.html").is_file()
 assert window._help_file_path().is_file()
 
@@ -314,7 +314,7 @@ def exercise(win):
             browser = dlg.findChild(QTextBrowser)
             assert browser is not None
             guide = browser.toPlainText()
-            assert "scope-desk --demo" in guide
+            assert "freescope --demo" in guide
             assert "WinUSB" in guide
             assert "Copy diagnostics" in guide
             assert "Rollback WinUSB driver" in guide
@@ -325,7 +325,7 @@ def exercise(win):
         spin_until(lambda: win.desk_status.text() == "Scope free")
         win.copy_diagnostics()
         diag = QApplication.clipboard().text()
-        assert "Scope Desk version:" in diag
+        assert "FreeScope version:" in diag
         assert "Connection: available" in diag
         assert str(venv_dir) not in diag
         assert "FAKE0001" not in diag
@@ -369,13 +369,13 @@ class SmokeWindow(window.MainWindow):
         QTimer.singleShot(0, lambda: exercise(self))
 
 window.MainWindow = SmokeWindow
-assert launch.main(["scope-desk", "--demo"]) == 0
+assert launch.main(["freescope", "--demo"]) == 0
 if errors:
     raise errors[0]
 print("desktop demo + installed help + report export ok")
 """
     _run([str(py), "-c", desktop_script], cwd=workdir, env=env)
-    print("[ok] desktop-gui: installed Scope Desk demo, Help guide, diagnostics, and Excel export passed")
+    print("[ok] desktop-gui: installed FreeScope demo, Help guide, diagnostics, and Excel export passed")
 
     _exercise_isolated_service(scripts, workdir=workdir, env=env, label="desktop-gui")
 

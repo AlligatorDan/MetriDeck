@@ -3,9 +3,9 @@ from datetime import datetime
 import numpy as np
 import pytest
 
-from hantek_dso2000.desk import analyses, report
-from hantek_dso2000.desk.library import Library
-from hantek_dso2000.waveform import Capture, Trace
+from freescope.desk import analyses, report
+from freescope.desk.library import Library
+from freescope.waveform import Capture, Trace
 
 from .conftest import make_capture
 
@@ -305,7 +305,7 @@ def _hex(c):
 
 
 def test_key_numbers_and_headings_in_channel_colours(tmp_path):
-    from hantek_dso2000.desk import colours
+    from freescope.desk import colours
     lib, rec = _record(tmp_path)
     cap = rec.load_capture()
     rec = lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(2), "measurements", {})))

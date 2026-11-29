@@ -1,0 +1,172 @@
+"""pytest plugin: a `scope` fixture for board tests.
+
+- `freescope_session` (session scope): one connection for the whole run.
+- `scope` (function scope): the same connection, with every setting restored after each test.
+- Options: --freescope-fake (simulated scope), --freescope-resource, --freescope-artifacts DIR (default freescope-artifacts),
+  --freescope-direct (open USB itself, bypassing the scope service), --freescope-wait-scope S (give up waiting for
+  another program's turn on the scope after S seconds; default: wait indefinitely).
+- The scope is shared through the scope service; if FreeScope overrides this run, it stops cleanly
+  (interrupted, not failed).
+- When a test using `scope` fails, its last capture (or a fresh one, if it took none) is saved to
+  DIR/<test id>.npz, plus a .png when matplotlib is installed.
+"""
+from __future__ import annotations
+
+import re
+from contextlib import ExitStack
+from pathlib import Path
+
+import pytest
+
+from .errors import Preempted
+from .scope import Scope
+
+
+def pytest_addoption(parser):
+    g = parser.getgroup("freescope-cli", "Hantek DSO2000 oscilloscope")
+    g.addoption("--freescope-fake", action="store_true", help="use the simulated scope instead of hardware")
+    g.addoption("--freescope-resource", default=None, help="VISA resource string of the scope")
+    g.addoption("--freescope-direct", action="store_true",
+                help="open the scope over USB directly, not through the scope service")
+    g.addoption("--freescope-wait-scope", type=float, default=None, metavar="S",
+                help="seconds to wait for another program to finish with the scope (default: forever)")
+    g.addoption("--freescope-artifacts", default="freescope-artifacts", help="where to save captures of failed tests")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    rep = outcome.get_result()
+    setattr(item, f"_freescope_rep_{rep.when}", rep)
+
+
+class _RunState:
+    """Run-wide pre-emption flags, kept per pytest config (a pytester run inside a run gets its own)."""
+    def __init__(self) -> None:
+        self.stopped = False             # a hook already ended the run with pytest.exit
+        self.late: str | None = None     # a pre-emption seen while restoring a test's settings
+
+
+_RUN = pytest.StashKey[_RunState]()
+
+
+def _run(config) -> _RunState:
+    state = config.stash.get(_RUN, None)
+    if state is None:
+        state = config.stash[_RUN] = _RunState()
+    return state
+
+
+def pytest_sessionstart(session):
+    session.config.stash[_RUN] = _RunState()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_sessionfinish(session, exitstatus):
+    """A pre-emption seen only while the last test's settings were restored still ends the run as interrupted."""
+    result = yield
+    run = _run(session.config)
+    if run.late and not run.stopped:
+        session.exitstatus = pytest.ExitCode.INTERRUPTED
+        tr = session.config.pluginmanager.get_plugin("terminalreporter")
+        text = f"{run.late} - remaining tests not run"
+        if tr is not None:
+            tr.write_line(text)
+    return result
+
+
+def _stop_if_preempted(config):
+    """Wrapper body shared by the runtest hooks: FreeScope took the scope, so end the run cleanly."""
+    try:
+        return (yield)
+    except Preempted as e:
+        _run(config).stopped = True
+        pytest.exit(f"{e} - remaining tests not run", returncode=pytest.ExitCode.INTERRUPTED)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    run = _run(item.config)
+    if run.late and not run.stopped:
+        # the previous test's restore found the scope taken: don't start another test
+        run.stopped = True
+        pytest.exit(f"{run.late} - remaining tests not run", returncode=pytest.ExitCode.INTERRUPTED)
+    return (yield from _stop_if_preempted(item.config))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    return (yield from _stop_if_preempted(item.config))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item):
+    return (yield from _stop_if_preempted(item.config))
+
+
+def _waiting_notice(config):
+    def on_wait(holder):
+        tr = config.pluginmanager.get_plugin("terminalreporter")
+        text = (f"waiting for {holder.get('name', '?')} (PID {holder.get('pid', '?')}) to finish with the scope…"
+                if holder else "waiting for the scope…")
+        if tr is not None:
+            tr.write_line(text)
+        else:
+            print(text)
+    return on_wait
+
+
+@pytest.fixture(scope="session")
+def freescope_session(request):
+    cfg = request.config
+    s = Scope.open(cfg.getoption("--freescope-resource"), fake=cfg.getoption("--freescope-fake"),
+                   direct=cfg.getoption("--freescope-direct"), kind="client", name="pytest",
+                   wait_s=cfg.getoption("--freescope-wait-scope"), on_wait=_waiting_notice(cfg))
+    yield s
+    s.close()
+
+
+def _failed(item) -> bool:
+    return any(getattr(getattr(item, f"_freescope_rep_{w}", None), "failed", False) for w in ("setup", "call"))
+
+
+def _save_evidence(scope: Scope, item, outdir: Path) -> list[Path]:
+    cap = scope.last_capture
+    if cap is None:
+        try:
+            cap = scope.capture(timeout_s=2.0)
+        except Exception:  # noqa: BLE001 - evidence is best-effort
+            return []
+    outdir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^\w.-]+", "_", item.nodeid).strip("_")
+    saved = [outdir / f"{stem}.npz"]
+    cap.save(saved[0])
+    try:
+        cap.plot(outdir / f"{stem}.png")
+        saved.append(outdir / f"{stem}.png")
+    except ImportError:
+        pass
+    return saved
+
+
+@pytest.fixture
+def scope(freescope_session: Scope, request):
+    freescope_session.last_capture = None
+    stack = ExitStack()
+    # before the yield a Preempted propagates: the setup hook stops the run (a fixture that swallowed it
+    # would not yield, and pytest would error every remaining test)
+    stack.enter_context(freescope_session.preserved())
+    yield freescope_session
+    try:
+        with stack:
+            if _failed(request.node):
+                outdir = Path(request.config.getoption("--freescope-artifacts"))
+                if not outdir.is_absolute():
+                    outdir = Path(request.config.invocation_params.dir) / outdir
+                for p in _save_evidence(freescope_session, request.node, outdir):
+                    request.node.add_report_section("teardown", "freescope-cli", f"FreeScope: saved capture {p}")
+                    print(f"FreeScope: saved capture {p}")
+    except Preempted as e:
+        # FreeScope took the scope: nothing left to restore or save; the next test's setup (or
+        # sessionfinish, after the last test) stops the run
+        _run(request.config).late = str(e)

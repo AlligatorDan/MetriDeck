@@ -1,9 +1,9 @@
 import logging
 
-from hantek_dso2000 import hardware as hw
-from hantek_dso2000.fake import FakeTransport
-from hantek_dso2000.scope import Scope
-from hantek_dso2000.service.guard import TransferGuard
+from freescope import hardware as hw
+from freescope.fake import FakeTransport
+from freescope.scope import Scope
+from freescope.service.guard import TransferGuard
 
 
 def _read_packets(g, n):
@@ -88,7 +88,7 @@ def test_unread_final_packet_not_drained():
 
 
 def test_recover_never_raises_dso_error():
-    from hantek_dso2000.errors import DsoError
+    from freescope.errors import DsoError
 
     class Bad(FakeTransport):
         def write(self, cmd):
@@ -117,7 +117,7 @@ def test_recover_without_depth_restore_still_drains():
 
 
 def test_query_timeout_after_write_leaves_reply_to_discard():
-    from hantek_dso2000.errors import ScopeTimeout
+    from freescope.errors import ScopeTimeout
 
     class SlowReply(FakeTransport):
         def query(self, cmd):
@@ -147,7 +147,7 @@ def _finished(caplog) -> list[str]:
 def test_depth_write_mid_transfer_drains_first(caplog):
     # the old transfer keeps coming after a depth change (probe 10): finish it, then forward the write, so a
     # later run-cycle doesn't jam the unit (docs/hardware-notes.md s.8)
-    caplog.set_level(logging.INFO, logger="hantek_dso2000.service")
+    caplog.set_level(logging.INFO, logger="freescope.service")
     fake = FakeTransport()
     g = TransferGuard(fake)
     g.write(":ACQuire:POINts 400000")
@@ -166,7 +166,7 @@ def test_depth_write_mid_transfer_drains_first(caplog):
 
 
 def test_run_write_mid_transfer_drains_first(caplog):
-    caplog.set_level(logging.INFO, logger="hantek_dso2000.service")
+    caplog.set_level(logging.INFO, logger="freescope.service")
     fake = FakeTransport()
     g = TransferGuard(fake)
     g.write(":ACQuire:POINts 400000")
@@ -209,13 +209,13 @@ def test_depth_and_run_writes_without_transfer_drain_nothing():
 
 
 def test_failed_drain_before_a_depth_write_still_forwards_it(monkeypatch, caplog):
-    from hantek_dso2000.errors import ScopeTimeout
-    from hantek_dso2000.service import guard as guard_mod
+    from freescope.errors import ScopeTimeout
+    from freescope.service import guard as guard_mod
 
     def stuck(t, stall_s=10.0):
         raise ScopeTimeout("abandoned waveform transfer did not finish")
     monkeypatch.setattr(guard_mod, "drain_transfer", stuck)
-    caplog.set_level(logging.INFO, logger="hantek_dso2000.service")
+    caplog.set_level(logging.INFO, logger="freescope.service")
     fake = FakeTransport()
     g = TransferGuard(fake)
     g.write(":ACQuire:POINts 400000")
@@ -230,13 +230,13 @@ def test_failed_drain_before_a_depth_write_still_forwards_it(monkeypatch, caplog
 
 def test_recover_keeps_the_depth_after_a_failed_drain(monkeypatch, caplog):
     # a depth change with the old transfer unfinished sets up a jam on the next run-cycle (hardware-notes s.8)
-    from hantek_dso2000.errors import ScopeTimeout
-    from hantek_dso2000.service import guard as guard_mod
+    from freescope.errors import ScopeTimeout
+    from freescope.service import guard as guard_mod
 
     def stuck(t, stall_s=10.0):
         raise ScopeTimeout("abandoned waveform transfer did not finish")
     monkeypatch.setattr(guard_mod, "drain_transfer", stuck)
-    caplog.set_level(logging.INFO, logger="hantek_dso2000.service")
+    caplog.set_level(logging.INFO, logger="freescope.service")
     fake = FakeTransport()
     g = TransferGuard(fake)
     g.write(":ACQuire:POINts 400000")

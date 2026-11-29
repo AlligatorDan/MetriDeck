@@ -1,8 +1,8 @@
 from PySide6.QtCore import QSize
 from PySide6.QtGui import QColor
 
-from hantek_dso2000.desk import colours
-from hantek_dso2000.desk.swatch import channel_icon, channels_icon, swatch_icon
+from freescope.desk import colours
+from freescope.desk.swatch import channel_icon, channels_icon, swatch_icon
 
 SLOT1, SLOT2 = (5, 5), (17, 5)          # slot centres in a 24 x 10 two-slot icon (10 px slots, 2 px gap)
 

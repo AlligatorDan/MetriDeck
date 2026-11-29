@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a problem with Scope Desk, the dso CLI, the scope service, or the Python API
+description: Report a problem with FreeScope, the freescope-cli CLI, the scope service, or the Python API
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -7,13 +7,13 @@ body:
     attributes:
       value: |
         Please share your versions, reproduction steps, and **sanitized** diagnostics.
-        In Scope Desk, use **Help -> Copy diagnostics** — it omits serial numbers, local paths, and service tokens.
+        In FreeScope, use **Help -> Copy diagnostics** — it omits serial numbers, local paths, and service tokens.
 
   - type: input
     id: app_version
     attributes:
       label: App / package version
-      description: Version shown in Scope Desk title bar, Copy diagnostics, or `python -m pip show hantek_dso2000`.
+      description: Version shown in FreeScope title bar, Copy diagnostics, or `python -m pip show freescope`.
       placeholder: "0.1.0"
     validations:
       required: true
@@ -22,7 +22,7 @@ body:
     id: hardware_firmware
     attributes:
       label: Oscilloscope model and firmware (or simulator / demo mode)
-      description: Model and firmware from `*IDN?` or `dso info` (omit your serial number), or write "Demo / simulator".
+      description: Model and firmware from `*IDN?` or `freescope-cli info` (omit your serial number), or write "Demo / simulator".
       placeholder: "Hantek DSO2D15, firmware 3.0.0(230831.00)"
     validations:
       required: true
@@ -51,9 +51,9 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Include the exact command or Scope Desk actions, and whether another client (CLI, pytest, Scope Desk) was running.
+      description: Include the exact command or FreeScope actions, and whether another client (CLI, pytest, FreeScope) was running.
       placeholder: |
-        1. Launch `scope-desk` (or run `dso ...`)
+        1. Launch `freescope` (or run `freescope-cli ...`)
         2. ...
     validations:
       required: true
@@ -69,7 +69,7 @@ body:
     id: diagnostics
     attributes:
       label: Sanitized diagnostics and logs
-      description: Paste output from Scope Desk **Help -> Copy diagnostics** (and optional redacted excerpts from `dso-service --status` or `service.log`). Remove any serial numbers, usernames, local paths, and service tokens.
+      description: Paste output from FreeScope **Help -> Copy diagnostics** (and optional redacted excerpts from `freescope-service --status` or `service.log`). Remove any serial numbers, usernames, local paths, and service tokens.
       render: text
     validations:
       required: true

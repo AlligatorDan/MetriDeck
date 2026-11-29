@@ -1,8 +1,8 @@
 import pytest
 
-from hantek_dso2000.errors import CheckFailed, DsoError
-from hantek_dso2000.fake import FakeTransport
-from hantek_dso2000.scope import CheckResult, Scope
+from freescope.errors import CheckFailed, DsoError
+from freescope.fake import FakeTransport
+from freescope.scope import CheckResult, Scope
 
 
 def _scope():

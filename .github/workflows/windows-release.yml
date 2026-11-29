@@ -41,7 +41,7 @@ jobs:
 
       - name: Run simulator board-test examples
         shell: pwsh
-        run: python -m pytest examples -v --dso-fake
+        run: python -m pytest examples -v --freescope-fake
 
       - name: Build sdist and wheel
         shell: pwsh
@@ -56,7 +56,7 @@ jobs:
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hantek-dso2000-dist
+          name: freescope-dist
           path: |
             dist/*.whl
             dist/*.tar.gz

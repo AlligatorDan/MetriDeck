@@ -1,4 +1,4 @@
-"""Starting the service on demand, the dso-service command, and Scope.open routing."""
+"""Starting the service on demand, the freescope-service command, and Scope.open routing."""
 from __future__ import annotations
 
 import io
@@ -11,12 +11,12 @@ import time
 
 import pytest
 
-from hantek_dso2000 import Scope
-from hantek_dso2000.errors import DsoError, ScopeBusy
-from hantek_dso2000.fake import FakeTransport
-from hantek_dso2000.service import app, launch
-from hantek_dso2000.service.endpoint import Endpoint, write_endpoint
-from hantek_dso2000.transport import VisaTransport
+from freescope import Scope
+from freescope.errors import DsoError, ScopeBusy
+from freescope.fake import FakeTransport
+from freescope.service import app, launch
+from freescope.service.endpoint import Endpoint, write_endpoint
+from freescope.transport import VisaTransport
 
 
 def _dead_pid() -> int:
@@ -44,7 +44,7 @@ def test_open_starts_service_and_connects(spawn_env):
 
 
 def test_concurrent_open_starts_one_service(spawn_env):
-    code = ("from hantek_dso2000 import Scope; s=Scope.open(share=True); "
+    code = ("from freescope import Scope; s=Scope.open(share=True); "
             "print(s.transport.status()['clients'] and 'ok')")
     procs = [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
                               env=os.environ.copy()) for _ in range(2)]
@@ -71,14 +71,14 @@ def test_direct_refused_while_clients_connected(spawn_env):
 
 
 def test_falls_back_to_direct_when_service_cannot_start(tmp_path, monkeypatch, caplog):
-    monkeypatch.setenv("DSO_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
 
     def boom(*a, **k):
         raise DsoError("nope")
     fake = FakeTransport()
     monkeypatch.setattr(launch, "start_service", boom)
     monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, r=None, t=3000: fake))
-    with caplog.at_level(logging.WARNING, logger="hantek_dso2000"):
+    with caplog.at_level(logging.WARNING, logger="freescope"):
         s = Scope.open()
     assert s.transport is fake and not s.through_service
     assert any("opening USB directly" in r.getMessage() for r in caplog.records)
@@ -120,8 +120,8 @@ def test_stop_force_with_client(spawn_env):
 
 def test_shutdown_reply_arrives_even_if_sending_is_slow(make_service, monkeypatch):
     """The stop must begin only after the ok reply went out (it closes every socket)."""
-    from hantek_dso2000.service import server as srv
-    from hantek_dso2000.service.client import RemoteTransport
+    from freescope.service import server as srv
+    from freescope.service.client import RemoteTransport
 
     svc, ep = make_service(lambda r, ms: FakeTransport())
     real = srv._Conn.send
@@ -160,7 +160,7 @@ def test_second_instance_waits_for_lock_of_dying_one(spawn_env):
 
 
 def test_start_failure_is_logged(spawn_env, monkeypatch):
-    from hantek_dso2000.service.server import ScopeService
+    from freescope.service.server import ScopeService
 
     def boom(self):
         raise OSError("port in use")
@@ -170,10 +170,10 @@ def test_start_failure_is_logged(spawn_env, monkeypatch):
 
 
 def test_service_dir_is_absolute_for_relative_env(tmp_path, monkeypatch):
-    from hantek_dso2000.service.endpoint import service_dir
+    from freescope.service.endpoint import service_dir
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DSO_SERVICE_DIR", "rel-dir")
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", "rel-dir")
     d = service_dir()
     assert d.is_absolute() and d == (tmp_path / "rel-dir").resolve()
 
@@ -184,7 +184,7 @@ def test_falls_back_to_direct_when_service_dir_unusable(tmp_path, monkeypatch, c
     fake = FakeTransport()
     monkeypatch.setattr(launch, "ensure_service", denied)
     monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, r=None, t=3000: fake))
-    with caplog.at_level(logging.WARNING, logger="hantek_dso2000"):
+    with caplog.at_level(logging.WARNING, logger="freescope"):
         s = Scope.open()
     assert s.transport is fake and not s.through_service
     assert any("scope service unavailable" in r.getMessage() and "opening USB directly" in r.getMessage()
@@ -213,11 +213,11 @@ def test_open_retries_when_service_stops_before_hello(make_service, monkeypatch)
 
 
 def test_headless_service_stops_on_ctrl_c(tmp_path, monkeypatch):
-    """`dso-service --no-tray` in the foreground: Ctrl-C stops it promptly (an untimed wait would not)."""
+    """`freescope-service --no-tray` in the foreground: Ctrl-C stops it promptly (an untimed wait would not)."""
     import signal
     import threading
 
-    monkeypatch.setenv("DSO_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
     fired: list[float] = []
     finished = threading.Event()
 

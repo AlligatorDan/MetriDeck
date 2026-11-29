@@ -2,9 +2,9 @@ import logging
 
 import pytest
 
-from hantek_dso2000 import Scope
-from hantek_dso2000.errors import ScopeNotFound, SettingMismatch
-from hantek_dso2000.transport import VisaTransport
+from freescope import Scope
+from freescope.errors import ScopeNotFound, SettingMismatch
+from freescope.transport import VisaTransport
 
 
 @pytest.fixture

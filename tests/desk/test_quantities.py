@@ -1,7 +1,7 @@
 """Units and labels of analysis results depend on the tool and kind that produced them."""
 import pytest
 
-from hantek_dso2000.desk import quantities as q
+from freescope.desk import quantities as q
 
 
 def test_period_statistics_are_seconds():
@@ -81,7 +81,7 @@ def test_statistics_show_their_spread():
 
 
 def test_next_capture_name():
-    from hantek_dso2000.desk.capture_tab import next_name
+    from freescope.desk.capture_tab import next_name
     assert next_name("Capture 1") == "Capture 2" and next_name("run 009") == "run 010"
 
 def test_parse_typed_accepts_what_the_app_prints():

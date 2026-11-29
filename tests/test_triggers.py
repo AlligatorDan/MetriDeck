@@ -1,6 +1,6 @@
 import pytest
 
-from hantek_dso2000 import NoTrigger, Scope
+from freescope import NoTrigger, Scope
 
 
 @pytest.fixture

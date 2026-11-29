@@ -2,15 +2,15 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from hantek_dso2000 import Scope
-from hantek_dso2000.arb import ARB_POINTS, arb_block, arb_codes
-from hantek_dso2000.cli import main
-from hantek_dso2000.fake import FakeTransport
+from freescope import Scope
+from freescope.arb import ARB_POINTS, arb_block, arb_codes
+from freescope.cli import main
+from freescope.fake import FakeTransport
 
 
 @pytest.fixture(autouse=True)
 def _no_settle(monkeypatch):
-    monkeypatch.setattr("hantek_dso2000.scope.ARB_SETTLE_S", 0)
+    monkeypatch.setattr("freescope.scope.ARB_SETTLE_S", 0)
 
 
 def test_codes_map_minus_one_to_zero_and_plus_one_to_4095():

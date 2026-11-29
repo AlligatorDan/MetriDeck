@@ -5,9 +5,9 @@ import queue
 
 import pytest
 
-from hantek_dso2000.errors import DsoError, Preempted
-from hantek_dso2000.scope import Scope
-from hantek_dso2000.service.client import RemoteTransport
+from freescope.errors import DsoError, Preempted
+from freescope.scope import Scope
+from freescope.service.client import RemoteTransport
 
 from .conftest import call, connect, raw_client
 from .test_server import _packet, _query
@@ -72,7 +72,7 @@ def test_subscriber_is_not_a_client(fake_service):
 
 
 def test_subscribe_bad_token_and_unknown_client(fake_service):
-    from hantek_dso2000.service.endpoint import Endpoint
+    from freescope.service.endpoint import Endpoint
     _, _, ep = fake_service
     s = connect(ep)
     reply, _ = call(s, {"op": "subscribe", "token": "nope", "client_id": None})
@@ -183,7 +183,7 @@ def test_only_gui_may_override(clients):
     make, _, _ = clients
     a = make(name="A")
     b = make(name="B", share=True)
-    with pytest.raises(DsoError, match="only Scope Desk can override"):
+    with pytest.raises(DsoError, match="only FreeScope can override"):
         b.override()
     assert a.query("*IDN?")                          # A is untouched
 
@@ -223,8 +223,8 @@ def test_override_hands_the_scope_to_the_overrider(fake_service):
 def test_late_subscriber_after_stop_is_closed(fake_service):
     import socket
     import threading
-    from hantek_dso2000.service.protocol import recv_msg
-    from hantek_dso2000.service.server import _Conn
+    from freescope.service.protocol import recv_msg
+    from freescope.service.server import _Conn
     service, _, ep = fake_service
     service.stop()
     a, b = socket.socketpair()

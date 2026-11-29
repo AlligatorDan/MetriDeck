@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hantek_dso2000"
+name = "freescope"
 version = "0.1.0"
 description = "Control a Hantek DSO2000-series oscilloscope (DSO2D15) over USB: settings, measurements, generator, captures and pass/fail checks."
 readme = "README.md"
@@ -18,18 +18,18 @@ gui = ["PySide6", "pyqtgraph", "xlsxwriter"]
 dev = ["pytest>=8", "pytest-qt", "openpyxl"]   # the plugin uses hookimpl(wrapper=True); Qt and report tests
 
 [project.scripts]
-dso = "hantek_dso2000.cli:main"
-dso-service = "hantek_dso2000.service.app:main_entry"
+freescope-cli = "freescope.cli:main"
+freescope-service = "freescope.service.app:main_entry"
 
 [project.gui-scripts]
-dso-gui = "hantek_dso2000.desk.window:main_entry"
-scope-desk = "hantek_dso2000.desk.launch:main_entry"     # starts the service too
+freescope-gui = "freescope.desk.window:main_entry"
+freescope = "freescope.desk.launch:main_entry"
 
 [project.entry-points.pytest11]
-hantek_dso2000 = "hantek_dso2000.pytest_plugin"
+freescope = "freescope.pytest_plugin"
 
 [tool.setuptools.package-data]
-"hantek_dso2000.desk" = ["*.ico", "*.html"]
+"freescope.desk" = ["*.ico", "*.html"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

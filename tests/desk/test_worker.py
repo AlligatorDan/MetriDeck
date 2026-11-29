@@ -11,12 +11,12 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
 
-from hantek_dso2000.desk.worker import ScopeWorker  # noqa: E402
-from hantek_dso2000.errors import DsoError, Preempted  # noqa: E402
-from hantek_dso2000.fake import FakeTransport  # noqa: E402
-from hantek_dso2000.scope import Scope  # noqa: E402
-from hantek_dso2000.service.client import RemoteTransport  # noqa: E402
-from hantek_dso2000.transport import VisaTransport  # noqa: E402
+from freescope.desk.worker import ScopeWorker  # noqa: E402
+from freescope.errors import DsoError, Preempted  # noqa: E402
+from freescope.fake import FakeTransport  # noqa: E402
+from freescope.scope import Scope  # noqa: E402
+from freescope.service.client import RemoteTransport  # noqa: E402
+from freescope.transport import VisaTransport  # noqa: E402
 
 
 class Driver(QObject):
@@ -103,7 +103,7 @@ class Recorder(QObject):
 def desk(qtbot, fake_service, monkeypatch):
     """(worker, driver, recorder, fake, endpoint, service); the worker is shut down and joined at teardown."""
     # belt and braces: an accidental auto-start stays on the simulator, and USB is never opened directly
-    monkeypatch.setenv("DSO_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
+    monkeypatch.setenv("FREESCOPE_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
 
     def no_usb(cls, *a, **k):
         raise AssertionError("the worker opened USB directly")
@@ -261,7 +261,7 @@ def test_service_gone_then_back(qtbot, desk, make_service, monkeypatch):
 
     # while it stays down, a reconnect attempt (the worker tries to auto-start the service) fails the same
     # way: no second message. No service process is ever started by a test.
-    from hantek_dso2000.service import launch
+    from freescope.service import launch
     attempts = []
     down = {"on": True}
 
@@ -328,8 +328,8 @@ def test_settings_reread_when_desk_gets_scope_after_another(qtbot, desk):
     other.close()
     until(qtbot, lambda: any(v.holder and v.holder["name"] == "pytest" for v in rec.views)
                     and rec.holder_name() is None, timeout=5000)
-    assert len(rec.settings) == 1             # nothing re-read while Scope Desk itself is idle
-    drv.capture.emit(None)                    # Scope Desk takes the scope again
+    assert len(rec.settings) == 1             # nothing re-read while FreeScope itself is idle
+    drv.capture.emit(None)                    # FreeScope takes the scope again
     until(qtbot, lambda: len(rec.settings) == 2, timeout=5000)
     assert float(rec.settings[-1][":TIMebase:SCALe"]) == 2e-3
     qtbot.wait(300)
@@ -344,8 +344,8 @@ def test_settings_reread_when_desk_gets_scope_after_another(qtbot, desk):
 
 def test_never_owns_usb_directly(qtbot, desk, monkeypatch):
     """Scope.open fell back to direct USB (service could not start): closed at once, reported as an outage."""
-    from hantek_dso2000.desk import worker as worker_mod
-    from hantek_dso2000.service import launch
+    from freescope.desk import worker as worker_mod
+    from freescope.service import launch
 
     w, drv, rec, fake, ep, service = desk
     opened = []
@@ -449,7 +449,7 @@ def test_cancel_reaches_a_capture_that_is_still_queued(qtbot, desk, monkeypatch)
 
     The worker's poll (a status check, not a job) is held up, so the worker is busy without a job
     running: the capture asked for in the meantime waits in the queue."""
-    from hantek_dso2000.desk import worker as worker_mod
+    from freescope.desk import worker as worker_mod
 
     w, drv, rec, fake, ep, service = desk
     entered, release = threading.Event(), threading.Event()
@@ -538,7 +538,7 @@ def test_handover_reread_is_quiet(qtbot, desk, monkeypatch):
         raise DsoError("boom")
     try:
         monkeypatch.setattr(Scope, "settings", broken)
-        drv.override.emit()                        # Scope Desk holds after pytest: a background re-read
+        drv.override.emit()                        # FreeScope holds after pytest: a background re-read
         until(qtbot, lambda: calls)
         qtbot.wait(200)
         assert rec.failed == []
@@ -593,7 +593,7 @@ def test_late_cancel_never_hits_the_next_capture(qtbot, desk):
 
 
 def test_shutdown_during_connect_starts_no_transfer(qtbot, desk, monkeypatch):
-    from hantek_dso2000.service import launch
+    from freescope.service import launch
 
     w, drv, rec, fake, ep, service = desk
     real = launch.ensure_service
@@ -714,8 +714,8 @@ def test_capture_finished_once_per_capture(qtbot, desk, monkeypatch):
     until(qtbot, lambda: len(rec.finished) == 2, timeout=15000)
     assert rec.finished[1] == (False, "cancelled")
     fake.delay_per_packet = 0.0
-    from hantek_dso2000.desk import worker as worker_mod
-    from hantek_dso2000.service import launch
+    from freescope.desk import worker as worker_mod
+    from freescope.service import launch
 
     def no_service(*a, **k):
         raise DsoError("could not start the scope service: test")
@@ -754,7 +754,7 @@ def test_live_state_reports_pause_and_resume(qtbot, desk):
 
 
 def test_live_does_not_reconnect_every_tick_while_usb_is_down(qtbot, desk, monkeypatch):
-    from hantek_dso2000.errors import ScopeNotFound
+    from freescope.errors import ScopeNotFound
     w, drv, rec, fake, ep, service = desk
     drv.capture.emit(None)                            # connected
     until(qtbot, lambda: rec.finished, timeout=10000)
@@ -766,7 +766,7 @@ def test_live_does_not_reconnect_every_tick_while_usb_is_down(qtbot, desk, monke
             raise ScopeNotFound("scope unplugged")
         return real_query(self, cmd, *a, **k)
     monkeypatch.setattr(type(fake), "query", query)
-    other = RemoteTransport.connect(ep, name="dso find", pid=555)       # another program hits the unplug
+    other = RemoteTransport.connect(ep, name="freescope-cli find", pid=555)       # another program hits the unplug
     with pytest.raises(ScopeNotFound):
         other.query("*IDN?")
     other.close()
@@ -809,7 +809,7 @@ def test_reconnect_then_capture_reports_the_fresh_settings_once(qtbot, desk, mak
 
 @pytest.mark.parametrize("own_failure", [False, True], ids=["other-client-hits-it", "live-hits-it"])
 def test_live_resumes_after_a_replug_by_itself(qtbot, desk, monkeypatch, own_failure):
-    from hantek_dso2000.errors import ScopeNotFound
+    from freescope.errors import ScopeNotFound
     monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 1.0)
     w, drv, rec, fake, ep, service = desk
     drv.capture.emit(None)
@@ -826,7 +826,7 @@ def test_live_resumes_after_a_replug_by_itself(qtbot, desk, monkeypatch, own_fai
         drv.set_live.emit(True)
         until(qtbot, lambda: rec.failed, timeout=10000)
     else:
-        other = RemoteTransport.connect(ep, name="dso find", pid=555)
+        other = RemoteTransport.connect(ep, name="freescope-cli find", pid=555)
         with pytest.raises(ScopeNotFound):
             other.query("*IDN?")
         other.close()
@@ -848,8 +848,8 @@ def test_live_resumes_after_a_replug_by_itself(qtbot, desk, monkeypatch, own_fai
 
 def test_reconnect_probe_never_restarts_a_stopped_service(qtbot, desk, monkeypatch):
     """The user stops the service during a USB outage: the Live probe must not start it again."""
-    from hantek_dso2000.errors import ScopeNotFound
-    from hantek_dso2000.service import launch
+    from freescope.errors import ScopeNotFound
+    from freescope.service import launch
     monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.5)
     w, drv, rec, fake, ep, service = desk
     drv.capture.emit(None)
@@ -886,7 +886,7 @@ def test_reconnect_probe_keeps_an_override_hold(qtbot, desk, monkeypatch):
         until(qtbot, lambda: w._override_held)
         until(qtbot, lambda: rec.settings)            # the hand-over re-read is done: no op reopens USB
         qtbot.wait(200)
-        service._close_usb("error")                   # USB fails while Scope Desk holds the scope
+        service._close_usb("error")                   # USB fails while FreeScope holds the scope
         until(qtbot, lambda: rec.views[-1].text == "Scope not connected")
         gen = w._gen
         drv.set_live.emit(True)
@@ -901,9 +901,9 @@ def test_reconnect_probe_keeps_an_override_hold(qtbot, desk, monkeypatch):
 
 def test_reconnect_probe_connects_to_the_service_it_checked(qtbot, desk, monkeypatch):
     """The service stops between the probe's check and its connect: the probe must not start a new one."""
-    from hantek_dso2000.desk import worker as worker_mod
-    from hantek_dso2000.errors import ScopeNotFound
-    from hantek_dso2000.service import launch
+    from freescope.desk import worker as worker_mod
+    from freescope.errors import ScopeNotFound
+    from freescope.service import launch
     monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.3)
     w, drv, rec, fake, ep, service = desk
     drv.capture.emit(None)
@@ -912,7 +912,7 @@ def test_reconnect_probe_connects_to_the_service_it_checked(qtbot, desk, monkeyp
     def unplugged(self, cmd, *a, **k):
         raise ScopeNotFound("scope unplugged")
     monkeypatch.setattr(type(fake), "query", unplugged)
-    other = RemoteTransport.connect(ep, name="dso find", pid=555)       # another program hits the unplug
+    other = RemoteTransport.connect(ep, name="freescope-cli find", pid=555)       # another program hits the unplug
     with pytest.raises(ScopeNotFound):
         other.query("*IDN?")
     other.close()
@@ -943,9 +943,9 @@ def test_reconnect_probe_connects_to_the_service_it_checked(qtbot, desk, monkeyp
 def test_reconnect_probe_lost_connection_is_a_service_outage(qtbot, desk, monkeypatch):
     """The service stops right after the probe's status check, so connect says "lost connection": that is
     an outage (not an UnboundLocalError), and nothing starts a service."""
-    from hantek_dso2000.desk import worker as worker_mod
-    from hantek_dso2000.errors import ScopeNotFound
-    from hantek_dso2000.service import launch
+    from freescope.desk import worker as worker_mod
+    from freescope.errors import ScopeNotFound
+    from freescope.service import launch
     monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.3)
     w, drv, rec, fake, ep, service = desk
     drv.capture.emit(None)
@@ -954,7 +954,7 @@ def test_reconnect_probe_lost_connection_is_a_service_outage(qtbot, desk, monkey
     def unplugged(self, cmd, *a, **k):
         raise ScopeNotFound("scope unplugged")
     monkeypatch.setattr(type(fake), "query", unplugged)
-    other = RemoteTransport.connect(ep, name="dso find", pid=555)
+    other = RemoteTransport.connect(ep, name="freescope-cli find", pid=555)
     with pytest.raises(ScopeNotFound):
         other.query("*IDN?")
     other.close()
@@ -978,7 +978,7 @@ def test_reconnect_probe_lost_connection_is_a_service_outage(qtbot, desk, monkey
 
 def test_startup_settings_read_is_small(qtbot, desk, monkeypatch):
     """The window's first read asks the panel keys only (a full snapshot is ~24 s on the real scope)."""
-    from hantek_dso2000.scope import PANEL_KEYS
+    from freescope.scope import PANEL_KEYS
     w, drv, rec, fake, ep, service = desk
     queries = []
     real_query = type(fake).query

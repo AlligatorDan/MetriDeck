@@ -5,15 +5,15 @@ Every test runs inside the `scope` fixture, which restores the scope's settings 
 """
 import pytest
 
-from hantek_dso2000.errors import CheckFailed
-from hantek_dso2000.hardware import WAVEFORM_QUERY
+from freescope.errors import CheckFailed
+from freescope.hardware import WAVEFORM_QUERY
 
 pytestmark = pytest.mark.hardware
 
 
 @pytest.fixture(scope="module")
-def initial_settings(dso_session):
-    return dso_session.settings()
+def initial_settings(freescope_session):
+    return freescope_session.settings()
 
 
 @pytest.fixture
@@ -93,7 +93,7 @@ def test_arb_upload_real(bench):
     assert ch2.duty() == pytest.approx(25, abs=3)
     assert bench.raw("*IDN?").startswith("undefined, DSO2D15")    # USB still alive after the upload
 
-def test_zz_settings_restored_real(dso_session, initial_settings):
+def test_zz_settings_restored_real(freescope_session, initial_settings):
     """Runs last in this module: everything the tests above changed has been put back."""
-    assert dso_session.settings() == initial_settings
+    assert freescope_session.settings() == initial_settings
 

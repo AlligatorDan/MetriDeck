@@ -1,7 +1,7 @@
 import pytest
 
-from hantek_dso2000.errors import ScopeTimeout
-from hantek_dso2000.fake import FakeTransport
+from freescope.errors import ScopeTimeout
+from freescope.fake import FakeTransport
 
 
 def test_identity():

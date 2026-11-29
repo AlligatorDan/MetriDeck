@@ -6,14 +6,14 @@ import time
 
 import pytest
 
-from hantek_dso2000 import hardware as hw
-from hantek_dso2000.errors import ScopeNotFound
-from hantek_dso2000.fake import FakeTransport
-from hantek_dso2000.scope import Scope
-from hantek_dso2000.service.client import RemoteTransport
-from hantek_dso2000.service.endpoint import Endpoint, read_endpoint, write_endpoint
-from hantek_dso2000.service.guard import TransferGuard
-from hantek_dso2000.service.server import ScopeService
+from freescope import hardware as hw
+from freescope.errors import ScopeNotFound
+from freescope.fake import FakeTransport
+from freescope.scope import Scope
+from freescope.service.client import RemoteTransport
+from freescope.service.endpoint import Endpoint, read_endpoint, write_endpoint
+from freescope.service.guard import TransferGuard
+from freescope.service.server import ScopeService
 
 
 # ---- H3: shallow vs deep sample-rate cap -------------------------------------------------------
@@ -117,7 +117,7 @@ def test_m5_concurrent_hold_threads(tmp_path):
 
 def test_m6_cli_client_name(monkeypatch):
     from click.testing import CliRunner
-    from hantek_dso2000 import cli
+    from freescope import cli
 
     seen = {}
     real_open = Scope.open
@@ -129,24 +129,24 @@ def test_m6_cli_client_name(monkeypatch):
     monkeypatch.setattr(cli.Scope, "open", staticmethod(fake_open))
     res = CliRunner().invoke(cli.main, ["info"])
     assert res.exit_code == 0, res.output
-    assert seen["name"] == "dso info"
+    assert seen["name"] == "freescope-cli info"
 
 
 # ---- M7: status._locked_by ignores only GUI itself ---------------------------------------------
 
 def test_m7_status_locked_by_same_pid_non_gui():
-    from hantek_dso2000.desk import status as st
+    from freescope.desk import status as st
 
     me = 1234
     s = {"usb": "open", "holder": None, "clients": [
-        {"name": "Scope Desk", "pid": me, "kind": "gui", "share": True},
+        {"name": "FreeScope", "pid": me, "kind": "gui", "share": True},
         {"name": "notebook", "pid": me, "kind": "client", "share": True},
     ]}
     v = st.view(s, me)
     assert v.settings_locked_by == "notebook (PID 1234)"
 
     s_only_gui = {"usb": "open", "holder": None, "clients": [
-        {"name": "Scope Desk", "pid": me, "kind": "gui", "share": True},
+        {"name": "FreeScope", "pid": me, "kind": "gui", "share": True},
     ]}
     assert st.view(s_only_gui, me).settings_locked_by is None
 

@@ -1,17 +1,17 @@
-"""Example board test using the `scope` fixture from hantek_dso2000's pytest plugin.
+"""Example board test using the `scope` fixture from freescope's pytest plugin.
 
 Bench assumed here: CH1 on the scope's 1 kHz square-wave output, CH2 on the built-in generator.
 For a real board, wire CH1/CH2 to its test points and change the limits.
 
 Run against the real scope:   python -m pytest examples -v
-Run without hardware:         python -m pytest examples -v --dso-fake
-Failed tests save their capture (.npz + .png) under ./dso-artifacts/.
+Run without hardware:         python -m pytest examples -v --freescope-fake
+Failed tests save their capture (.npz + .png) under ./freescope-artifacts/.
 
 The `scope` fixture restores every setting after each test, so tests can't leak setup into each other.
 """
 import pytest
 
-from hantek_dso2000 import NoTrigger
+from freescope import NoTrigger
 
 
 @pytest.fixture

@@ -4,10 +4,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from hantek_dso2000.arb import arb_codes
-from hantek_dso2000.errors import CheckFailed
-from hantek_dso2000.scope import Scope
-from hantek_dso2000.service.client import RemoteTransport
+from freescope.arb import arb_codes
+from freescope.errors import CheckFailed
+from freescope.scope import Scope
+from freescope.service.client import RemoteTransport
 
 
 @pytest.fixture(params=["direct", "remote"])

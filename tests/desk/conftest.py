@@ -8,7 +8,7 @@ from datetime import datetime
 import numpy as np
 import pytest
 
-from hantek_dso2000.waveform import Capture, Trace
+from freescope.waveform import Capture, Trace
 
 # the in-process fake scope service (and its safety net) from the service tests
 from service.conftest import _stop_stray_services, fake_service, make_service, wait_until  # noqa: E402,F401
@@ -30,8 +30,8 @@ def make_capture(points: int = 4000, freq: float = 1e3, channels=(1, 2)) -> Capt
 
 @pytest.fixture
 def tmp_config(tmp_path, monkeypatch):
-    path = tmp_path / "scope_desk.json"
-    monkeypatch.setenv("DSO_DESK_CONFIG", str(path))
+    path = tmp_path / "freescope.json"
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(path))
     return path
 
 
@@ -64,12 +64,12 @@ def _gc_on_gui_thread():
 
 @pytest.fixture(autouse=True)
 def _desk_home(tmp_path_factory, monkeypatch):
-    """Never touch the user's real Scope Desk config or Documents library: a default DeskConfig() in a test
+    """Never touch the user's real FreeScope config or Documents library: a default DeskConfig() in a test
     points at a private temp folder."""
-    from hantek_dso2000.desk import config
+    from freescope.desk import config
 
     home = tmp_path_factory.mktemp("desk_home")
-    monkeypatch.setenv("DSO_DESK_CONFIG", str(home / "scope_desk.json"))
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
     monkeypatch.setattr(config, "documents_dir", lambda: home / "Documents")
     return home
 
@@ -83,7 +83,7 @@ def _no_service_process(monkeypatch):
 
     def guarded(args, *a, **k):
         text = " ".join(map(str, args)) if isinstance(args, (list, tuple)) else str(args)
-        if "hantek_dso2000.service" in text:
+        if "freescope.service" in text:
             spawned.append(text)
             raise AssertionError(f"a desk test tried to start a scope service process: {text}")
         return real(args, *a, **k)
@@ -100,7 +100,7 @@ _WORKERS: "weakref.WeakSet" = weakref.WeakSet()
 def _track_workers():
     """Record every ScopeWorker started in the session (checked after each test by `_no_leaked_workers`)."""
     pytest.importorskip("PySide6")
-    from hantek_dso2000.desk.worker import ScopeWorker
+    from freescope.desk.worker import ScopeWorker
 
     real = ScopeWorker.start
 

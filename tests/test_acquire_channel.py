@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from hantek_dso2000 import Scope
+from freescope import Scope
 
 
 @pytest.fixture

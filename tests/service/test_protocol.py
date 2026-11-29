@@ -3,12 +3,12 @@ import struct
 
 import pytest
 
-from hantek_dso2000 import DsoError, Preempted, ScopeBusy
-from hantek_dso2000.service.endpoint import (Endpoint, read_endpoint, remove_endpoint, service_dir,
+from freescope import DsoError, Preempted, ScopeBusy
+from freescope.service.endpoint import (Endpoint, read_endpoint, remove_endpoint, service_dir,
                                              write_endpoint)
-from hantek_dso2000.service.protocol import (MAX_HEADER, error_header, raise_for, recv_header, recv_msg,
+from freescope.service.protocol import (MAX_HEADER, error_header, raise_for, recv_header, recv_msg,
                                              recv_payload, send_msg)
-from hantek_dso2000.service import protocol
+from freescope.service import protocol
 
 
 def test_roundtrip_header_and_binary_payload():
@@ -40,9 +40,9 @@ def test_payload_limit_covers_the_largest_legitimate_relay():
     """The service only relays an ARB upload or one waveform packet: the limit may stay close to that."""
     import numpy as np
 
-    from hantek_dso2000 import hardware as hw
-    from hantek_dso2000.arb import arb_block
-    from hantek_dso2000.service import protocol
+    from freescope import hardware as hw
+    from freescope.arb import arb_block
+    from freescope.service import protocol
 
     assert len(arb_block(np.zeros(4096, dtype=np.uint16))) < protocol.MAX_PAYLOAD
     assert hw.HEADER_LEN + hw.PACKET_PAYLOAD < protocol.MAX_PAYLOAD
@@ -96,6 +96,6 @@ def test_endpoint_roundtrip_and_pid_guarded_remove(tmp_path):
 
 def test_service_dir_env_override(monkeypatch, tmp_path):
     target = tmp_path / "s"
-    monkeypatch.setenv("DSO_SERVICE_DIR", str(target))
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(target))
     assert service_dir() == target
     assert target.is_dir()

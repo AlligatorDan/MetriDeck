@@ -1,4 +1,4 @@
-"""The pytest plugin and the `dso` CLI share the scope through the scope service."""
+"""The pytest plugin and the `freescope-cli` CLI share the scope through the scope service."""
 from __future__ import annotations
 
 import threading
@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from hantek_dso2000.cli import main
-from hantek_dso2000.service.client import RemoteTransport
+from freescope.cli import main
+from freescope.service.client import RemoteTransport
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "test_example_board.py"
 
@@ -61,7 +61,7 @@ def test_preempted_run_stops_as_interrupted(pytester, fake_service, tmp_path):
         deadline = time.monotonic() + 10
         while not flag.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-        gui = RemoteTransport.connect(ep, name="Scope Desk", kind="gui")
+        gui = RemoteTransport.connect(ep, name="FreeScope", kind="gui")
         try:
             result["revoked"] = gui.override()
             done.write_text("x")
@@ -76,7 +76,7 @@ def test_preempted_run_stops_as_interrupted(pytester, fake_service, tmp_path):
     th.join(10)
     assert r.ret == pytest.ExitCode.INTERRUPTED
     out = r.stdout.str()
-    assert "pre-empted by Scope Desk" in out
+    assert "pre-empted by FreeScope" in out
     assert "remaining tests not run" in out
     assert not (tmp_path / "three-ran").exists()
     assert "failed" not in r.parseoutcomes()
@@ -89,7 +89,7 @@ def test_plugin_wait_scope_busy(pytester, fake_service):
     try:
         pytester.makepyfile("def test_x(scope):\n    scope.measure(1, 'freq')\n")
         with holder.hold():
-            r = pytester.runpytest_inprocess("--dso-wait-scope", "0.3", "-p", "no:cacheprovider")
+            r = pytester.runpytest_inprocess("--freescope-wait-scope", "0.3", "-p", "no:cacheprovider")
     finally:
         holder.close()
     r.assert_outcomes(errors=1)
@@ -151,7 +151,7 @@ def test_preemption_during_last_restore_still_interrupts(pytester, fake_service,
         deadline = time.monotonic() + 10
         while not flag.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-        gui = RemoteTransport.connect(ep, name="Scope Desk", kind="gui")
+        gui = RemoteTransport.connect(ep, name="FreeScope", kind="gui")
         try:
             gui.override()
             done.write_text("x")
@@ -165,7 +165,7 @@ def test_preemption_during_last_restore_still_interrupts(pytester, fake_service,
     r = pytester.runpytest_inprocess("-p", "no:cacheprovider")
     th.join(10)
     assert r.ret == pytest.ExitCode.INTERRUPTED
-    assert "pre-empted by Scope Desk" in r.stdout.str()
+    assert "pre-empted by FreeScope" in r.stdout.str()
 
 
 def test_preemption_mid_run_stops_remaining_tests(pytester, fake_service, tmp_path):
@@ -195,7 +195,7 @@ def test_preemption_mid_run_stops_remaining_tests(pytester, fake_service, tmp_pa
         deadline = time.monotonic() + 10
         while not flag.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-        gui = RemoteTransport.connect(ep, name="Scope Desk", kind="gui")
+        gui = RemoteTransport.connect(ep, name="FreeScope", kind="gui")
         try:
             gui.override()
             done.write_text("x")
@@ -210,7 +210,7 @@ def test_preemption_mid_run_stops_remaining_tests(pytester, fake_service, tmp_pa
     th.join(10)
     out = r.stdout.str()
     assert r.ret == pytest.ExitCode.INTERRUPTED, out
-    assert "pre-empted by Scope Desk" in out
+    assert "pre-empted by FreeScope" in out
     assert "remaining tests not run" in out
     assert "did not yield a value" not in out
     assert "ERROR" not in out, out

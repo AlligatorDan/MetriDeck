@@ -3,9 +3,9 @@ import struct
 import numpy as np
 import pytest
 
-from hantek_dso2000.errors import NoTrigger, ProtocolError
-from hantek_dso2000.fake import FakeTransport
-from hantek_dso2000.waveform import (Capture, Trace, build_capture, counts_to_volts, deinterleave,
+from freescope.errors import NoTrigger, ProtocolError
+from freescope.fake import FakeTransport
+from freescope.waveform import (Capture, Trace, build_capture, counts_to_volts, deinterleave,
                                      parse_header, read_transfer)
 
 
@@ -162,14 +162,14 @@ def test_trigger_point_is_the_middle_sample():
 
 
 def test_trigger_point_ignores_horizontal_position():
-    from hantek_dso2000 import Scope
+    from freescope import Scope
     s = Scope.open(fake=True)
     s.timebase.set(scale=500e-6, position=1e-3)       # moves only the screen view (hardware notes 11)
     assert s.capture().ch1.trigger_index == 2000
 
 
 def test_freshness_survives_save_for_running_and_stopped_scope(tmp_path):
-    from hantek_dso2000 import Scope
+    from freescope import Scope
 
     with Scope.open(fake=True) as scope:
         fresh = scope.capture()

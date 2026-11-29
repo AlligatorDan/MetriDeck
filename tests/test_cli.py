@@ -3,9 +3,9 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from hantek_dso2000 import Scope
-from hantek_dso2000.cli import main
-from hantek_dso2000.fake import FakeTransport
+from freescope import Scope
+from freescope.cli import main
+from freescope.fake import FakeTransport
 
 
 def run(*args):
@@ -111,7 +111,7 @@ def test_timeout_exit2_no_traceback(monkeypatch):
 
 
 def test_scope_not_found_exit2(monkeypatch):
-    from hantek_dso2000.errors import ScopeNotFound
+    from freescope.errors import ScopeNotFound
 
     def nothing(cls, *a, **k):
         raise ScopeNotFound("no Hantek DSO2000 scope found on USB")

@@ -13,8 +13,8 @@ pytest.importorskip("pytestqt")
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
-from hantek_dso2000.service.theme import apply_dark  # noqa: E402
-from hantek_dso2000.service.tray import ServiceTray  # noqa: E402
+from freescope.service.theme import apply_dark  # noqa: E402
+from freescope.service.tray import ServiceTray  # noqa: E402
 
 from .conftest import raw_client, wait_until  # noqa: E402
 
@@ -23,7 +23,7 @@ from .conftest import raw_client, wait_until  # noqa: E402
 def _gc_on_gui_thread():
     """Automatic GC off during a test, a full collection on the GUI thread after it: a ServiceTray and its
     widgets are reference cycles, and the cyclic GC must not destroy them on a service thread (the deadlock
-    class fixed in Scope Desk, see tests/desk/test_gc.py)."""
+    class fixed in FreeScope, see tests/desk/test_gc.py)."""
     was = gc.isenabled()
     gc.disable()
     yield
@@ -117,8 +117,8 @@ def test_tray_app_path_collects_garbage_on_the_gui_thread(qtbot, monkeypatch):
     GUI-thread timer instead."""
     from types import SimpleNamespace
 
-    from hantek_dso2000.service import app as service_app
-    from hantek_dso2000.service import tray as tray_mod
+    from freescope.service import app as service_app
+    from freescope.service import tray as tray_mod
 
     monkeypatch.setattr(tray_mod, "ServiceTray",
                         lambda service, app: SimpleNamespace(stopped=SimpleNamespace(connect=lambda f: None),

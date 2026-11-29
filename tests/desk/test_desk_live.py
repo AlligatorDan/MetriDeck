@@ -8,15 +8,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from hantek_dso2000.desk import worker as worker_mod  # noqa: E402
-from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
-from hantek_dso2000.desk.window import MainWindow  # noqa: E402
-from hantek_dso2000.desk.worker import ScopeWorker  # noqa: E402
-from hantek_dso2000.errors import DsoError, ScopeNotFound  # noqa: E402
-from hantek_dso2000.scope import Scope  # noqa: E402
-from hantek_dso2000.service import launch  # noqa: E402
-from hantek_dso2000.service.client import RemoteTransport  # noqa: E402
-from hantek_dso2000.transport import VisaTransport  # noqa: E402
+from freescope.desk import worker as worker_mod  # noqa: E402
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.window import MainWindow  # noqa: E402
+from freescope.desk.worker import ScopeWorker  # noqa: E402
+from freescope.errors import DsoError, ScopeNotFound  # noqa: E402
+from freescope.scope import Scope  # noqa: E402
+from freescope.service import launch  # noqa: E402
+from freescope.service.client import RemoteTransport  # noqa: E402
+from freescope.transport import VisaTransport  # noqa: E402
 
 
 def _no_usb(*a, **k):
@@ -119,7 +119,7 @@ def test_capture_ends_even_when_the_outage_is_not_reported_again(qtbot, win, mon
 
 
 def test_replugged_scope_recovers_on_the_next_capture(qtbot, win, monkeypatch):
-    """Another program saw the scope unplugged (the service marks USB as failed); after a replug Scope Desk's
+    """Another program saw the scope unplugged (the service marks USB as failed); after a replug FreeScope's
     Capture stays usable and its next capture reconnects and succeeds."""
     w, reads, fake, ep, service = win
     unplugged = {"on": True}
@@ -130,7 +130,7 @@ def test_replugged_scope_recovers_on_the_next_capture(qtbot, win, monkeypatch):
             raise ScopeNotFound("scope unplugged")
         return real_query(self, cmd, *a, **k)
     monkeypatch.setattr(type(fake), "query", query)
-    other = RemoteTransport.connect(ep, name="dso find", pid=555)
+    other = RemoteTransport.connect(ep, name="freescope-cli find", pid=555)
     with pytest.raises(ScopeNotFound):
         other.query("*IDN?")
     other.close()

@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from hantek_dso2000.desk.plot import WaveformView  # noqa: E402
+from freescope.desk.plot import WaveformView  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 
@@ -58,7 +58,7 @@ def test_theme_colours_and_trigger_marker(qtbot):
 
 
 def test_each_channel_has_its_own_axis_title_and_trigger_level(qtbot):
-    from hantek_dso2000.desk.plot import capture_title
+    from freescope.desk.plot import capture_title
     v = WaveformView()
     qtbot.addWidget(v)
     cap = make_capture()
@@ -78,7 +78,7 @@ def test_each_channel_has_its_own_axis_title_and_trigger_level(qtbot):
 
 
 def test_scope_divisions_shared_grid_and_fit(qtbot):
-    from hantek_dso2000.desk.plot import DIVS, division_range
+    from freescope.desk.plot import DIVS, division_range
     v = WaveformView()
     qtbot.addWidget(v)
     cap = make_capture()
@@ -128,8 +128,8 @@ def test_level_line_hidden_for_other_trigger_modes_and_dimmed(qtbot):
 def test_a_long_record_is_decimated_but_keeps_its_envelope(qtbot):
     """The screen shows the whole record, but not a copy of it: the pairs keep every extreme."""
     import numpy as np
-    from hantek_dso2000.desk.plot import MAX_PAIRS
-    from hantek_dso2000.waveform import Capture, Trace
+    from freescope.desk.plot import MAX_PAIRS
+    from freescope.waveform import Capture, Trace
 
     n = 200_000
     volts = np.zeros(n)
@@ -149,7 +149,7 @@ def test_a_long_record_is_decimated_but_keeps_its_envelope(qtbot):
     assert shown_y.min() == volts.min() and shown_y.max() == volts.max()
 
 def _span(cap):
-    from hantek_dso2000.desk.plot import _time_span
+    from freescope.desk.plot import _time_span
     return _time_span(next(iter(cap.traces.values())))
 
 
@@ -210,7 +210,7 @@ def test_view_mode_buttons_show_which_is_active(qtbot):
 
 @pytest.mark.parametrize("dark", [True, False])
 def test_active_view_mode_is_filled(qtbot, dark):
-    from hantek_dso2000.desk import colours
+    from freescope.desk import colours
     v = WaveformView()
     qtbot.addWidget(v)
     v.apply_theme(dark)
@@ -223,7 +223,7 @@ def test_active_view_mode_is_filled(qtbot, dark):
 
 
 def test_clear_restores_pyqtgraphs_own_unlimited_range(qtbot):
-    from hantek_dso2000.desk.plot import NO_LIMIT
+    from freescope.desk.plot import NO_LIMIT
     v = WaveformView()
     qtbot.addWidget(v)
     v.show_capture(make_capture())

@@ -3,11 +3,11 @@ import time
 import numpy as np
 import pytest
 
-from hantek_dso2000 import hardware as hw
-from hantek_dso2000.errors import ProtocolError, ScopeTimeout
-from hantek_dso2000.fake import FakeTransport
-from hantek_dso2000.scope import Scope
-from hantek_dso2000.waveform import Capture, Trace
+from freescope import hardware as hw
+from freescope.errors import ProtocolError, ScopeTimeout
+from freescope.fake import FakeTransport
+from freescope.scope import Scope
+from freescope.waveform import Capture, Trace
 
 
 def _scope(two=False):
@@ -133,7 +133,7 @@ def test_fake_jams_on_run_cycle_after_depth_change_mid_transfer():
 def test_double_interrupt_leaves_deep_depth_and_next_capture_restores_it(monkeypatch, caplog):
     """Direct USB: Ctrl-C a deep capture, Ctrl-C again in its drain. Restoring the depth now would leave the
     old transfer unfinished after a depth change, and the next run-cycle would jam the unit (probe 10)."""
-    from hantek_dso2000 import scope as scope_mod
+    from freescope import scope as scope_mod
 
     s = _scope()
     t = s.transport
@@ -151,7 +151,7 @@ def test_double_interrupt_leaves_deep_depth_and_next_capture_restores_it(monkeyp
             raise KeyboardInterrupt
 
     monkeypatch.setattr(scope_mod, "drain_transfer", interrupted_drain)
-    with caplog.at_level("WARNING", logger="hantek_dso2000"):
+    with caplog.at_level("WARNING", logger="freescope"):
         with pytest.raises(KeyboardInterrupt):
             s.capture(points=400_000, progress=progress)
     monkeypatch.undo()
@@ -182,9 +182,9 @@ def test_stall_timeout():
 
 
 def test_stale_check_compares_total():
-    from hantek_dso2000.scope import _frame_mismatch
+    from freescope.scope import _frame_mismatch
     s = _scope()
-    from hantek_dso2000.waveform import read_transfer
+    from freescope.waveform import read_transfer
     m, data = read_transfer(s.transport)
     assert _frame_mismatch(m, {1: True, 2: False}, {1: 2.0}, total=len(data), points=4000) == ""
     msg = _frame_mismatch(m, {1: True, 2: False}, {1: 2.0}, total=len(data), points=400_000)
@@ -326,7 +326,7 @@ def test_peek_after_an_interrupted_capture_whose_drain_finished():
 def test_failed_finish_of_an_abandoned_transfer_keeps_the_deep_depth(monkeypatch, caplog):
     """Direct USB, after a double Ctrl-C: if the next capture can't finish the old transfer either, it must not
     put the small depth back (a depth change plus its run-cycle would jam the scope)."""
-    from hantek_dso2000 import scope as scope_mod
+    from freescope import scope as scope_mod
 
     s = _scope()
     t = s.transport
@@ -352,7 +352,7 @@ def test_failed_finish_of_an_abandoned_transfer_keeps_the_deep_depth(monkeypatch
             raise ScopeTimeout("abandoned waveform transfer did not finish (test)")
         return real_drain(tr, stall_s=stall_s)
     monkeypatch.setattr(scope_mod, "drain_transfer", fails_once)
-    with caplog.at_level("WARNING", logger="hantek_dso2000"):
+    with caplog.at_level("WARNING", logger="freescope"):
         cap = s.capture()
     assert fails and cap.points == 4000 and not t.jammed
     assert _depth(s) == 400_000                   # kept, not put back to 4000

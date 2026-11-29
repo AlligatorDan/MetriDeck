@@ -1,6 +1,6 @@
 import pytest
 
-from hantek_dso2000.desk import colours as c
+from freescope.desk import colours as c
 
 KEYS = ("ch1", "ch2", "gen", "green", "amber", "red")
 

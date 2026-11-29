@@ -1,4 +1,4 @@
-"""Scope Desk main window (Qt offscreen, stub worker: no real service)."""
+"""FreeScope main window (Qt offscreen, stub worker: no real service)."""
 import os
 
 import pytest
@@ -11,11 +11,11 @@ from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
-from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.config import DeskConfig  # noqa: E402
 from .conftest import make_capture  # noqa: E402
-from hantek_dso2000.desk.status import StatusView  # noqa: E402
-from hantek_dso2000.desk.window import MainWindow  # noqa: E402
-from hantek_dso2000.service.theme import apply_dark, apply_light  # noqa: E402
+from freescope.desk.status import StatusView  # noqa: E402
+from freescope.desk.window import MainWindow  # noqa: E402
+from freescope.service.theme import apply_dark, apply_light  # noqa: E402
 
 
 class StubWorker(QObject):
@@ -83,7 +83,7 @@ def made(qtbot, tmp_path):
 def test_dark_by_default(made):
     win, w, cfg = made
     assert QApplication.instance().palette().color(QPalette.Window).lightness() < 80
-    assert win.windowTitle().startswith("Scope Desk")
+    assert win.windowTitle().startswith("FreeScope")
 
 
 def test_theme_switch_saved(made):
@@ -130,8 +130,8 @@ def test_status_bar_states(made):
 def test_own_hold_hides_buttons(made):
     win, w, cfg = made
     win.show()
-    me = {"name": "Scope Desk", "pid": w.me_pid, "kind": "gui"}
-    w.status_changed.emit(StatusView("amber", "In use by Scope Desk", me, True, None, None))
+    me = {"name": "FreeScope", "pid": w.me_pid, "kind": "gui"}
+    w.status_changed.emit(StatusView("amber", "In use by FreeScope", me, True, None, None))
     assert not win.desk_status.ask_button.isVisible()
 
 
@@ -189,7 +189,7 @@ def test_close_saves_geometry_and_shuts_down(made):
 def test_tray_open_desk_enabled(qtbot, fake_service, monkeypatch):
     import subprocess
     import sys
-    from hantek_dso2000.service.tray import ServiceTray
+    from freescope.service.tray import ServiceTray
     service, fake, ep = fake_service
     seen = {}
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: seen.update(cmd=cmd, kw=kw))
@@ -199,7 +199,7 @@ def test_tray_open_desk_enabled(qtbot, fake_service, monkeypatch):
         tray._desk.trigger()
     finally:
         tray.close()
-    assert seen["cmd"][1:] == ["-m", "hantek_dso2000.desk"]
+    assert seen["cmd"][1:] == ["-m", "freescope.desk"]
     assert os.path.basename(seen["cmd"][0]).lower() in ("pythonw.exe", os.path.basename(sys.executable).lower())
     assert seen["kw"]["stdin"] is subprocess.DEVNULL
 
@@ -295,7 +295,7 @@ def test_no_question_on_close_after_the_capture_finished(made, monkeypatch):
 
 
 def test_light_theme_trace_colours(made):
-    from hantek_dso2000.desk import plot
+    from freescope.desk import plot
     win, w, cfg = made
     win.capture_tab.view.show_capture(make_capture())
     dark = {ch: c.opts["pen"].color().name() for ch, c in win.capture_tab.view.curves.items()}
@@ -396,7 +396,7 @@ def test_close_reports_a_failed_export(made, monkeypatch):
     """The export's result is delivered while the window closes: a failed export is not swallowed."""
     import time
     from PySide6.QtCore import Qt
-    from hantek_dso2000.desk import report_tab as report_tab_mod
+    from freescope.desk import report_tab as report_tab_mod
 
     win, w, cfg = made
     win.library.save_capture(make_capture(), name="x", settings={})
@@ -420,7 +420,7 @@ def test_close_reports_a_failed_export(made, monkeypatch):
 # ---- colour ------------------------------------------------------------------------------------
 
 def _tint(state, dark):
-    from hantek_dso2000.desk import colours as c
+    from freescope.desk import colours as c
     return f"DeskStatusBar {{ background-color: {c.blend(c.trace(state, dark), c.WINDOW[dark], c.APP_TINT)}; }}"
 
 
@@ -431,7 +431,7 @@ def _ch1_title(win):
 
 def test_status_bar_colours_follow_state(made):
     from PySide6.QtCore import Qt
-    from hantek_dso2000.desk import colours
+    from freescope.desk import colours
     win, w, cfg = made
     sb = win.desk_status
     assert sb.testAttribute(Qt.WA_StyledBackground)
@@ -443,7 +443,7 @@ def test_status_bar_colours_follow_state(made):
 
 
 def test_status_after_switch_to_light(made):
-    from hantek_dso2000.desk import colours
+    from freescope.desk import colours
     win, w, cfg = made
     win.set_theme("light")
     w.status_changed.emit(AMBER)
@@ -453,7 +453,7 @@ def test_status_after_switch_to_light(made):
 
 
 def test_starts_in_light(qtbot, tmp_path):
-    from hantek_dso2000.desk import capture_tab as ct
+    from freescope.desk import capture_tab as ct
     cfg = DeskConfig(path=tmp_path / "cfg.json", theme="light")
     win = MainWindow(cfg, StubWorker())
     qtbot.addWidget(win)
@@ -504,7 +504,7 @@ def test_primary_controls_visible_on_compact_desktops(qtbot, made, width, height
 def test_help_user_guide_uses_packaged_resource(made, monkeypatch):
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWidgets import QTextBrowser
-    from hantek_dso2000.desk import window as win_mod
+    from freescope.desk import window as win_mod
 
     win, _, _ = made
     help_action = next(a for a in win.menuBar().actions() if a.text().replace("&", "") == "Help")
@@ -516,7 +516,7 @@ def test_help_user_guide_uses_packaged_resource(made, monkeypatch):
         browser = dlg.findChild(QTextBrowser)
         assert browser is not None
         text = browser.toPlainText()
-        assert "scope-desk --demo" in text
+        assert "freescope --demo" in text
         assert "WinUSB" in text
         assert "Copy diagnostics" in text
         assert "Rollback WinUSB driver" in text

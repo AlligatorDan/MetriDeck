@@ -3,8 +3,8 @@ import time
 
 import pytest
 
-from hantek_dso2000.errors import DsoError, Preempted, ScopeBusy
-from hantek_dso2000.service.broker import Broker, ClientInfo
+from freescope.errors import DsoError, Preempted, ScopeBusy
+from freescope.service.broker import Broker, ClientInfo
 
 T = 2.0
 
@@ -82,7 +82,7 @@ def test_reentrant_acquire_needs_matching_releases():
 
 def test_client_waiter_beats_earlier_gui_waiter():
     b = Broker()
-    a, g, c = mk(1), mk(2, "Scope Desk", 77, "gui"), mk(3)
+    a, g, c = mk(1), mk(2, "FreeScope", 77, "gui"), mk(3)
     b.acquire(a)
     tg, dg, _ = spawn(lambda: b.acquire(g))
     wait_queued(b, 1)
@@ -228,7 +228,7 @@ def test_acquire_after_close_is_refused():
 def test_revoked_entry_is_pruned_when_the_client_ends():
     """The pre-emption record must not keep the client (and its dict) alive for ever."""
     b = Broker()
-    a, g = mk(1), mk(2, "Scope Desk", 77, "gui")
+    a, g = mk(1), mk(2, "FreeScope", 77, "gui")
     b.acquire(a)
     assert b.revoke(g) is a
     assert len(b._revoked) == 1
@@ -238,7 +238,7 @@ def test_revoked_entry_is_pruned_when_the_client_ends():
 
 def test_revoked_client_is_still_preempted_while_it_is_connected():
     b = Broker()
-    a, g = mk(1), mk(2, "Scope Desk", 77, "gui")
+    a, g = mk(1), mk(2, "FreeScope", 77, "gui")
     b.acquire(a)
     b.revoke(g)
     with pytest.raises(Preempted):
@@ -248,14 +248,14 @@ def test_revoked_client_is_still_preempted_while_it_is_connected():
 def test_revoke_is_permanent():
     rec = Rec()
     b = Broker(cleanup=rec)
-    a, g = mk(1), mk(2, "Scope Desk", 77, "gui")
+    a, g = mk(1), mk(2, "FreeScope", 77, "gui")
     b.acquire(a)
     assert b.revoke(g) is a
     assert rec.calls == [(a, True)]
     for fn in (lambda: b.check(a), lambda: b.acquire(a)):
         with pytest.raises(Preempted) as ei:
             fn()
-        assert str(ei.value) == "pre-empted by Scope Desk (PID 77)"
+        assert str(ei.value) == "pre-empted by FreeScope (PID 77)"
         assert ei.value.by["pid"] == 77
     assert b.holder is g                 # the overrider holds the scope now
 
@@ -263,7 +263,7 @@ def test_revoke_is_permanent():
 def test_revoke_grants_next_waiter_after_cleanup():
     order = []
     b = Broker(cleanup=lambda c, ab: order.append(("cleanup", c, ab)))
-    a, g, w = mk(1), mk(2, "Scope Desk", 77, "gui"), mk(3)
+    a, g, w = mk(1), mk(2, "FreeScope", 77, "gui"), mk(3)
     b.acquire(a)
 
     def acq():
@@ -281,12 +281,12 @@ def test_revoke_grants_next_waiter_after_cleanup():
 
 def test_revoke_when_free_returns_none():
     b = Broker()
-    assert b.revoke(mk(1, "Scope Desk", 77, "gui")) is None
+    assert b.revoke(mk(1, "FreeScope", 77, "gui")) is None
 
 
 def test_revoke_of_reentrant_holder_ends_whole_lock():
     b = Broker()
-    a, g = mk(1), mk(2, "Scope Desk", 77, "gui")
+    a, g = mk(1), mk(2, "FreeScope", 77, "gui")
     b.acquire(a)
     b.acquire(a)
     b.revoke(g)
@@ -329,7 +329,7 @@ def test_cleanup_exception_is_logged_and_handover_continues(caplog):
     b.acquire(a)
     t, d, _ = spawn(lambda: b.acquire(x))
     wait_queued(b, 1)
-    with caplog.at_level("ERROR", logger="hantek_dso2000.service"):
+    with caplog.at_level("ERROR", logger="freescope.service"):
         b.release(a)
     assert d.wait(T)
     t.join(T)
@@ -374,7 +374,7 @@ def test_on_wait_called_with_none_during_handover():
 def test_revoke_grants_the_overrider_ahead_of_the_queue():
     order = []
     b = Broker(cleanup=lambda c, ab: order.append(("cleanup", c, ab)))
-    a, g, w = mk(1), mk(2, "Scope Desk", 77, "gui"), mk(3)
+    a, g, w = mk(1), mk(2, "FreeScope", 77, "gui"), mk(3)
     b.acquire(a)
 
     def acq():

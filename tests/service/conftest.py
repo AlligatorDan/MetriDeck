@@ -6,17 +6,17 @@ import time
 
 import pytest
 
-from hantek_dso2000.fake import FakeTransport
-from hantek_dso2000.service.endpoint import Endpoint
-from hantek_dso2000.service.protocol import recv_msg, send_msg
+from freescope.fake import FakeTransport
+from freescope.service.endpoint import Endpoint
+from freescope.service.protocol import recv_msg, send_msg
 
 
 @pytest.fixture
 def make_service(tmp_path, monkeypatch):
     """Start ScopeServices (`make_service(factory, **kw)`); every one is stopped at teardown."""
-    from hantek_dso2000.service.server import ScopeService
+    from freescope.service.server import ScopeService
 
-    monkeypatch.setenv("DSO_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
     started = []
 
     def make(factory, **kw):
@@ -89,10 +89,10 @@ def spawn_env(tmp_path, monkeypatch):
     """Environment for tests that auto-start a real service process (fake scope, headless, short idle).
 
     Whatever service ends up running in tmp_path is force-stopped at teardown."""
-    from hantek_dso2000.service import app
+    from freescope.service import app
 
-    monkeypatch.setenv("DSO_SERVICE_DIR", str(tmp_path))
-    monkeypatch.setenv("DSO_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("FREESCOPE_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
     yield tmp_path
     # a racing spawn may still be starting up (a late instance finds the service gone and starts its own):
     # stop, give stragglers time to appear, and stop again until a quiet second passes
@@ -109,24 +109,24 @@ def _stop_stray_services(tmp_path_factory):
     yield
     import os
 
-    from hantek_dso2000.service import app
+    from freescope.service import app
 
     base = tmp_path_factory.getbasetemp()
-    old = os.environ.get("DSO_SERVICE_DIR")
+    old = os.environ.get("FREESCOPE_SERVICE_DIR")
     try:
         for f in base.rglob("service.json"):
-            os.environ["DSO_SERVICE_DIR"] = str(f.parent)
+            os.environ["FREESCOPE_SERVICE_DIR"] = str(f.parent)
             try:
                 app.main(["--stop", "--force"])
             except Exception:  # noqa: BLE001
                 pass
-            from hantek_dso2000.service.launch import find_service
+            from freescope.service.launch import find_service
             if find_service(f.parent) is not None:
                 import warnings
                 warnings.warn(f"a test left a scope service running (endpoint {f}); not killing it",
                               RuntimeWarning)
     finally:
         if old is None:
-            os.environ.pop("DSO_SERVICE_DIR", None)
+            os.environ.pop("FREESCOPE_SERVICE_DIR", None)
         else:
-            os.environ["DSO_SERVICE_DIR"] = old
+            os.environ["FREESCOPE_SERVICE_DIR"] = old

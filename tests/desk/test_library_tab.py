@@ -10,10 +10,10 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
 
-from hantek_dso2000.desk import library as lib_mod  # noqa: E402
-from hantek_dso2000.desk import library_tab as lt  # noqa: E402
-from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
-from hantek_dso2000.desk.window import MainWindow  # noqa: E402
+from freescope.desk import library as lib_mod  # noqa: E402
+from freescope.desk import library_tab as lt  # noqa: E402
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.window import MainWindow  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402

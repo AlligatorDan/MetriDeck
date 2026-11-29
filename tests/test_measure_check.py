@@ -2,8 +2,8 @@ import time
 
 import pytest
 
-from hantek_dso2000 import Scope
-from hantek_dso2000.errors import CheckFailed, DsoError, InvalidMeasurement, NoTrigger, ProtocolError
+from freescope import Scope
+from freescope.errors import CheckFailed, DsoError, InvalidMeasurement, NoTrigger, ProtocolError
 
 
 @pytest.fixture
@@ -167,7 +167,7 @@ def test_stale_first_frame_is_retried(scope, monkeypatch):
 def test_persistently_stale_frame_raises(scope, monkeypatch):
     import dataclasses
 
-    import hantek_dso2000.scope as scope_mod
+    import freescope.scope as scope_mod
     real = scope_mod.read_transfer
 
     def stale(t, **kw):

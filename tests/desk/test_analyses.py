@@ -3,8 +3,8 @@ import json
 import numpy as np
 import pytest
 
-from hantek_dso2000.desk import analyses
-from hantek_dso2000.waveform import Trace
+from freescope.desk import analyses
+from freescope.waveform import Trace
 from .conftest import make_capture
 
 

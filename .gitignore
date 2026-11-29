@@ -6,11 +6,11 @@ htmlcov/
 *.npz
 *.png
 !tools/desk_shots/*.png
-!docs/images/scope-desk-*.png
+!docs/images/freescope-*.png
 *.csv
 .remember/
 .superpowers/
-dso-artifacts/
+freescope-artifacts/
 build/
 dist/
 .tmp_svc/

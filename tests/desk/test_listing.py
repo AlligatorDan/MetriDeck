@@ -11,9 +11,9 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QTimer  # noqa: E402
 
-from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
-from hantek_dso2000.desk.library import Library  # noqa: E402
-from hantek_dso2000.desk.window import MainWindow  # noqa: E402
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.library import Library  # noqa: E402
+from freescope.desk.window import MainWindow  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402

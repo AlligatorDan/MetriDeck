@@ -1,4 +1,4 @@
-# Contributing to hantek_dso2000 & Scope Desk
+# Contributing to FreeScope
 
 Thanks for your interest in contributing. User-facing installation from release artifacts lives in [README.md](README.md); this guide covers local development checkouts, tests and packaging.
 
@@ -19,7 +19,7 @@ For CLI/library work without Qt, install without `gui`:
 python -m pip install -e ".[plot,dev]"
 ```
 
-You can launch Scope Desk directly from a checkout with `scope-desk` (or `scope-desk --demo`), `python -m hantek_dso2000.desk`, or double-clicking `launch_scope_desk.pyw`.
+You can launch FreeScope directly from a checkout with `freescope` (or `freescope --demo`), `python -m freescope.desk`, or double-clicking `launch_freescope.pyw`.
 
 ## Running tests
 
@@ -35,7 +35,7 @@ python -m pytest
 ### Simulator board-test examples
 
 ```powershell
-python -m pytest examples -v --dso-fake
+python -m pytest examples -v --freescope-fake
 ```
 
 ### Real hardware suite (DSO2D15 bench)

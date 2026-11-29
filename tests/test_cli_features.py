@@ -3,7 +3,7 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from hantek_dso2000.cli import main
+from freescope.cli import main
 
 
 def run(*args):

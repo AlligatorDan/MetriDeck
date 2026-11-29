@@ -3,10 +3,10 @@ import time
 import numpy as np
 import pytest
 
-from hantek_dso2000 import analysis
-from hantek_dso2000.fake import FakeTransport
-from hantek_dso2000.scope import Scope
-from hantek_dso2000.waveform import Capture, Trace
+from freescope import analysis
+from freescope.fake import FakeTransport
+from freescope.scope import Scope
+from freescope.waveform import Capture, Trace
 
 
 # ---- reference: the per-sample implementation Trace used before the analysis module ----

@@ -1,0 +1,674 @@
+"""FreeScope's main window: theme, tabs, scope-status bar and the scope-control registry."""
+from __future__ import annotations
+
+import importlib.resources
+import os
+import sys
+import tempfile
+
+from datetime import datetime
+
+from pathlib import Path
+
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, Qt, QUrl, Signal
+from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
+                           QPixmap)
+from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QDialog, QDialogButtonBox,
+                               QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+                               QPushButton, QScrollArea, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
+
+from ..qt_gc import collect_garbage_on_gui_thread  # noqa: F401 - re-exported (moved to freescope.qt_gc)
+from ..service.theme import apply_dark, apply_light
+from . import colours
+from . import status as st
+from .analyse_tab import AnalyseTab
+from .capture_tab import CaptureTab
+from .config import DeskConfig
+from .library import CaptureRecord, Library
+from .library_tab import LibraryTab
+from .listing import CaptureLister
+from .report import app_version
+from .report_tab import ReportTab
+from .status import StatusView
+
+# the worker reconnects (auto-starting the service, or making it reopen USB) on the next action
+_RECOVERABLE = (st.SERVICE_DOWN, st.SCOPE_DOWN)
+CLOSE_DURING_CAPTURE = "A capture is in progress — close anyway? It will be discarded."
+MESSAGE_MS = 15000
+HISTORY = 200                           # messages kept for View > Messages
+TABS = ("Capture", "Analyse", "Report", "Library")
+
+
+def help_html() -> str:
+    """Return the packaged offline user guide HTML from the installed distribution."""
+    return importlib.resources.files("freescope.desk").joinpath("help.html").read_text(encoding="utf-8")
+
+
+def _help_file_path() -> Path:
+    """Return a local file path to the packaged help HTML for opening in an external browser."""
+    direct = Path(__file__).with_name("help.html")
+    if direct.is_file():
+        return direct
+    target = Path(tempfile.gettempdir()) / f"freescope_help_{app_version()}.html"
+    target.write_text(help_html(), encoding="utf-8")
+    return target
+
+
+def _dot(colour: str, dark: bool) -> QPixmap:
+    pm = QPixmap(14, 14)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor(colours.trace(colour, dark)))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(1, 1, 12, 12)
+    p.end()
+    return pm
+
+
+class DeskStatusBar(QWidget):
+    """Colour dot, text, and (while someone else holds the scope) Ask to release / Override."""
+
+    ask_release = Signal()
+    override = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 0, 6, 0)
+        self._dot = QLabel()
+        self._text = QLabel()
+        self.ask_button = QPushButton("Ask to release")
+        self.override_button = QPushButton("Override")
+        for b in (self.ask_button, self.override_button):
+            b.setVisible(False)
+        self.ask_button.clicked.connect(self.ask_release)
+        self.override_button.clicked.connect(self.override)
+        self.override_button.setToolTip("Stop the program holding the scope and take it (asks first)")
+        for w in (self._dot, self._text, self.ask_button, self.override_button):
+            lay.addWidget(w)
+        self.setAttribute(Qt.WA_StyledBackground)        # so the class-scoped tint below is painted
+        self._colour = "red"
+        self._dark = True
+        self.set_state("red", "")
+
+    def set_state(self, colour: str, text: str, buttons: bool = False) -> None:
+        self._colour = colour
+        self._paint()
+        self._text.setText(text)
+        self.ask_button.setVisible(buttons)
+        self.override_button.setVisible(buttons)
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = dark
+        self._paint()
+
+    def _paint(self) -> None:
+        """The state's dot, text colour and a faint tint behind the whole bar (scoped to this class, so the
+        label and the buttons keep their own backgrounds)."""
+        c, dark = self._colour, self._dark
+        self._dot.setPixmap(_dot(c, dark))
+        self._text.setStyleSheet(colours.style(c, dark))
+        tint = colours.blend(colours.trace(c, dark), colours.WINDOW[dark], colours.APP_TINT)
+        self.setStyleSheet(f"DeskStatusBar {{ background-color: {tint}; }}")
+        self.override_button.setStyleSheet(f"QPushButton {{ color: {colours.text('red', dark)}; font-weight: 600; }}")
+
+    def set_text(self, text: str) -> None:
+        self._text.setText(text)
+
+    def text(self) -> str:
+        return self._text.text()
+
+    def color(self) -> str:
+        return self._colour
+
+
+def _fit_page(page: QWidget) -> None:
+    """Let a compact window scroll a tab without shrinking its primary controls."""
+    content = QWidget()
+    content.setLayout(page.layout())
+    scroll = QScrollArea()
+    scroll.setFrameShape(QScrollArea.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(content)
+    outer = QVBoxLayout(page)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.addWidget(scroll)
+
+
+def _takes_typing(w: QWidget) -> bool:
+    """A list or table (or a child of one, such as an open combo popup or a view's viewport). A closed combo box is
+    not one: after picking Points or Coupling with the mouse, Space still captures."""
+    while w is not None:
+        if isinstance(w, QAbstractItemView):
+            return True
+        w = w.parentWidget()
+    return False
+
+
+class MainWindow(QMainWindow):
+    _ask_release = Signal()
+    _override = Signal()
+    _read_settings = Signal()
+
+    def __init__(self, config: DeskConfig, worker=None) -> None:
+        super().__init__()
+        self.config = config
+        self.setWindowTitle(f"FreeScope {app_version()}")
+        self.resize(1200, 760)
+        if worker is None:
+            from .worker import ScopeWorker
+            worker = ScopeWorker().start()
+        self.worker = worker
+        self._me_pid = getattr(worker, "me_pid", os.getpid())
+        self._scope_controls: list[tuple[QWidget, str]] = []
+        self._settings_controls: list[tuple[QWidget, str]] = []
+        self._view: StatusView | None = None
+        self._capturing = False
+        self._cancelling = False
+        self._diagnostic_error = "none"
+        self.messages: list[tuple[datetime, str]] = []
+        self._scope_state: tuple[bool, str | None] = (True, None)
+        self._settings_asked = False            # the setup panel is filled once, when the scope is first usable
+        self.library = Library(config.captures_dir)
+        self.lister = CaptureLister(self.library, self)     # one background listing, shared by the tabs
+        self.current_record: CaptureRecord | None = None
+
+        self.tabs = QTabWidget()
+        for name in TABS:
+            self.tabs.addTab(self._placeholder(name), name)
+        self.setCentralWidget(self.tabs)
+        QApplication.instance().installEventFilter(self)   # single-key shortcuts vs type-ahead, see eventFilter
+        self.capture_tab = CaptureTab(worker, self.library, self.register_scope_control,
+                                      self.register_settings_control)
+        self.tabs.removeTab(0)
+        self.tabs.insertTab(0, self.capture_tab, TABS[0])
+        self.analyse_tab = AnalyseTab(self.library, lambda: self.current_record, self.lister)
+        self.tabs.removeTab(1)
+        self.tabs.insertTab(1, self.analyse_tab, TABS[1])
+        self.report_tab = ReportTab(self.library, config, lambda: self.current_record, self.lister)
+        self.tabs.removeTab(2)
+        self.tabs.insertTab(2, self.report_tab, TABS[2])
+        self.library_tab = LibraryTab(self.library, config, self.lister)
+        self.tabs.removeTab(3)
+        self.tabs.insertTab(3, self.library_tab, TABS[3])
+        for page in (self.capture_tab, self.analyse_tab, self.report_tab, self.library_tab):
+            _fit_page(page)
+        self.analyse_tab.record_updated.connect(self._on_record_updated)
+        self.analyse_tab.record_updated.connect(lambda _r: self.report_tab.refresh())    # analysis counts
+        self.library_tab.record_updated.connect(self._on_record_updated)
+        self.library_tab.record_updated.connect(lambda _r: self.analyse_tab.refresh())
+        self.library_tab.message.connect(self.show_message)
+        self.library_tab.open_requested.connect(self._on_open_external)
+        self.library_tab.report_requested.connect(self._on_add_to_report)
+        self.library_tab.record_deleted.connect(self._on_record_deleted)
+        self.library_tab.folders_changed.connect(self._on_folders_changed)
+        self.capture_tab.capture_saved.connect(self.library_tab.on_capture_saved)
+        self.tabs.setCurrentIndex(0)            # replacing the placeholders left the last-inserted tab current
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.analyse_tab.message.connect(self.show_message)
+        self.capture_tab.capture_saved.connect(self._on_capture_saved)
+        self.capture_tab.capture_saved.connect(self.analyse_tab.on_capture_saved)
+        self.capture_tab.capture_saved.connect(self.report_tab.on_capture_saved)
+        self.capture_tab.message.connect(self.show_message)
+        self.capture_tab.cancelling.connect(self._on_cancelling)
+        self.capture_tab.controls_changed.connect(self._apply_controls)
+        self._read_settings.connect(worker.read_settings)
+        self.capture_tab.read_requested.connect(self._start_read)
+
+        self.desk_status = DeskStatusBar()
+        self.busy_bar = QProgressBar()                  # the worker is talking to the scope (not a capture)
+        self.busy_bar.setRange(0, 0)
+        self.busy_bar.setMaximumWidth(90)
+        self.busy_bar.setMaximumHeight(14)
+        self.busy_bar.setToolTip("Working with the scope…")
+        self.busy_bar.hide()
+        self.statusBar().addPermanentWidget(self.busy_bar)
+        self.statusBar().addPermanentWidget(self.desk_status)
+        self._build_menu()
+        self._apply_theme(config.theme)
+
+        self.desk_status.ask_release.connect(self._on_ask_release)
+        self.desk_status.override.connect(self._on_override)
+        self._ask_release.connect(worker.ask_release)       # queued onto the worker thread
+        self._override.connect(worker.override)
+        worker.status_changed.connect(self._on_status)
+        worker.progress.connect(self._on_progress)
+        worker.capture_finished.connect(self._on_capture_end)
+        worker.failed.connect(self._on_failed)
+        if hasattr(worker, "diagnostic_error"):
+            worker.diagnostic_error.connect(self._on_diagnostic_error)
+        worker.release_asked.connect(self._on_release_asked)
+        worker.busy.connect(self._on_busy)
+        self._restore_geometry()
+        # the worker only emits a view when it changes, and its first poll can finish before the signals above
+        # were connected: ask it for the latest view instead of waiting for a change that may never come
+        last = getattr(worker, "last_view", None)
+        self._on_status(last if last is not None else StatusView(
+            "red", "Scope service not running", None, False, "scope service not running", None))
+
+    # ---- structure ------------------------------------------------------------------------
+    @staticmethod
+    def _placeholder(name: str) -> QWidget:
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        lab = QLabel(f"{name} (coming soon)")
+        lab.setAlignment(Qt.AlignCenter)
+        lay.addWidget(lab)
+        return w
+
+    def fit_to_screen(self) -> None:
+        """Shrink to the screen's free area (a 1366x768 laptop): the capture bar never sits under the taskbar."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            g = screen.availableGeometry()
+            self.resize(min(self.width(), g.width() - 40), min(self.height(), g.height() - 60))
+            f = self.frameGeometry()
+            self.move(max(g.left(), min(f.left(), g.right() - f.width())),
+                      max(g.top(), min(f.top(), g.bottom() - f.height())))
+
+    def show_message(self, text: str) -> None:
+        """In the status bar for a while, and kept in View > Messages."""
+        self.messages.append((datetime.now(), text))
+        del self.messages[:-HISTORY]
+        self.statusBar().showMessage(text, MESSAGE_MS)
+
+    def show_messages(self) -> QDialog:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Messages")
+        dlg.resize(640, 360)
+        lay = QVBoxLayout(dlg)
+        box = QPlainTextEdit()
+        box.setReadOnly(True)
+        lines = [f"{t:%H:%M:%S}  {m}" for t, m in self.messages]
+        box.setPlainText("\n".join(lines) or "No messages yet.")
+        lay.addWidget(box)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.show()
+        return dlg
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt API
+        """Plain letters and Space go to a focused list or table (type-ahead, ticking a row), not to the window-wide
+        single-key shortcuts (L = Live, F = Fit, Space = Capture). Space also ticks a focused check box or presses a
+        focused button. Ctrl/Alt shortcuts and Esc still work."""
+        if (event.type() == QEvent.ShortcutOverride and len(event.text()) == 1 and event.text().isprintable()
+                and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+                and isinstance(obj, QWidget)
+                and (_takes_typing(obj) or event.key() == Qt.Key_Space and isinstance(obj, QAbstractButton))):
+            event.accept()
+        return super().eventFilter(obj, event)
+
+    def _act(self, menu, text: str, fn, keys=None, tip: str = ""):
+        a = menu.addAction(text)
+        if keys:
+            a.setShortcut(QKeySequence(keys))
+        if tip:
+            a.setStatusTip(tip)
+        a.triggered.connect(lambda _=False: fn())
+        return a
+
+    def _build_menu(self) -> None:
+        bar = self.menuBar()
+        file = bar.addMenu("&File")
+        self._act(file, "&Open capture…", self.library_tab._on_open, "Ctrl+O")
+        self._act(file, "&Export report", self._export, "Ctrl+E")
+        file.addSeparator()
+        self._act(file, "&Quit", self.close, "Ctrl+Q")
+        cap = bar.addMenu("&Capture")
+        ct = self.capture_tab
+        # Capture and Live work from the Capture tab only: a key press on another tab never takes the scope
+        self._capture_tab_actions = [
+            self._act(cap, "&Capture", lambda: ct.capture_button.isEnabled() and ct.capture_button.click(), "Space",
+                      "Take one capture (from the Capture tab)"),
+            self._act(cap, "&Live on/off", lambda: ct.live_button.isEnabled() and ct.live_button.toggle(), "L",
+                      "Show the signal continuously (from the Capture tab)")]
+        self._act(cap, "C&ancel the capture",
+                  lambda: ct.cancel_button.isVisible() and ct.cancel_button.isEnabled() and ct.cancel_button.click(),
+                  "Esc")
+        self._act(cap, "&Read settings", lambda: ct.read_button.isEnabled() and ct.read_button.click(), "Ctrl+Shift+R")
+        an = bar.addMenu("&Analyse")
+        self._act(an, "&Run analysis", self._run_analysis, "Ctrl+R")
+        view = bar.addMenu("&View")
+        self._act(view, "&Fit signals", lambda: self._plot().fit(), "F")
+        self._act(view, "&Scope view (divisions)", lambda: self._plot().reset_view(), "Shift+F")
+        view.addSeparator()
+        for i, name in enumerate(TABS, 1):
+            self._act(view, f"{name} tab", lambda i=i: self.tabs.setCurrentIndex(i - 1), f"Ctrl+{i}")
+        view.addSeparator()
+        view.addAction("&Messages…").triggered.connect(lambda: self.show_messages())
+        menu = view.addMenu("&Theme")
+        group = QActionGroup(self)
+        self._theme_actions = {}
+        for key, label in (("dark", "Dark"), ("light", "Light")):
+            a = menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self.config.theme == key)
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, k=key: self.set_theme(k))
+            self._theme_actions[key] = a
+        helpm = bar.addMenu("&Help")
+        self._act(helpm, "Copy &diagnostics", self.copy_diagnostics)
+        self._act(helpm, "&Keyboard shortcuts", self.show_shortcuts, "F1")
+        self._act(helpm, "&User guide", self.show_help)
+        self._act(helpm, "&About FreeScope", self._about)
+
+    def copy_diagnostics(self) -> None:
+        # Only fixed labels and application-controlled versions belong on the clipboard.
+        v = self._view
+        if v is None or v.reason == st.SERVICE_DOWN:
+            state = "service unavailable"
+        elif v.reason == st.SCOPE_DOWN:
+            state = "scope missing"
+        elif v.holder and not st.is_me(v.holder, self._me_pid):
+            state = "busy"
+        else:
+            state = "available"
+        phase = ("cancelling" if self._cancelling else
+                 "capture" if self.capture_tab._explicit else
+                 "saving" if self.capture_tab._saving else "idle")
+        QApplication.clipboard().setText(
+            f"FreeScope version: {app_version()}\nConnection: {state}\n"
+            f"Activity: {phase}\nLast error category: {self._diagnostic_error}")
+        self.show_message("Diagnostics copied to clipboard.")
+
+    def _plot(self):
+        return self.analyse_tab.view if self.tabs.currentWidget() is self.analyse_tab else self.capture_tab.view
+
+    def _run_analysis(self) -> None:
+        self.tabs.setCurrentWidget(self.analyse_tab)
+        self.analyse_tab.run()
+
+    def _export(self) -> None:
+        self.tabs.setCurrentWidget(self.report_tab)
+        self.report_tab.export()
+
+    def shortcut_lines(self) -> list[str]:
+        out = []
+        for top in self.menuBar().actions():
+            m = top.menu()
+            for a in (m.actions() if m else []):
+                if not a.shortcut().isEmpty():
+                    out.append(f"{a.shortcut().toString(QKeySequence.NativeText):<14} {a.text().replace('&', '')}")
+        return out
+
+    def show_shortcuts(self) -> QDialog:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard shortcuts")
+        dlg.resize(620, 420)
+        lay = QVBoxLayout(dlg)
+        box = QPlainTextEdit()
+        box.setReadOnly(True)
+        box.setPlainText("\n".join(self.shortcut_lines() + [
+            "", "Library: double-click = Analyse, F2 = rename, Delete = delete.",
+            "Space and L work on the Capture tab only. Space ticks a focused check box.",
+            "Space, L and F type into a focused text field, list or table instead."]))
+        mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        mono.setFamilies(["Consolas", "Cascadia Mono", "Courier New", mono.family()])
+        mono.setStyleHint(QFont.Monospace)
+        box.setFont(mono)                                   # the key column lines up
+        lay.addWidget(box)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.show()
+        return dlg
+
+    def show_help(self) -> QDialog:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("FreeScope — User guide")
+        dlg.resize(760, 560)
+        lay = QVBoxLayout(dlg)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        try:
+            browser.setHtml(help_html())
+        except OSError as e:
+            browser.setPlainText(f"Could not load the packaged user guide: {e}")
+        lay.addWidget(browser)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        open_btn = bb.addButton("Open in browser", QDialogButtonBox.ActionRole)
+        open_btn.clicked.connect(self._open_help_in_browser)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.show()
+        self._help_dialog = dlg
+        return dlg
+
+    def _open_help_in_browser(self) -> None:
+        try:
+            path = _help_file_path()
+        except OSError as e:
+            self.show_message(f"Could not open user guide: {e}")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.show_message(f"User guide file: {path}")
+
+    def _open_readme(self) -> QDialog:
+        return self.show_help()
+
+    def _about(self) -> None:
+        QMessageBox.about(self, "About FreeScope",
+                          f"FreeScope {app_version()}\n\nCapture, analyse and report on the Hantek DSO2D15 "
+                          "through the scope service.\n\nPress F1 for the keyboard shortcuts.")
+
+    def _apply_theme(self, theme: str) -> None:
+        """The app palette and every tab's own colours (at startup and on a switch)."""
+        dark = theme != "light"
+        (apply_dark if dark else apply_light)(QApplication.instance())
+        for w in (self.capture_tab, self.analyse_tab, self.library_tab, self.desk_status):
+            w.apply_theme(dark)
+
+    def set_theme(self, theme: str) -> None:
+        self._apply_theme(theme)
+        self.config.theme = "light" if theme == "light" else "dark"
+        self._theme_actions[self.config.theme].setChecked(True)
+        try:
+            self.config.save()
+        except OSError as e:
+            # the theme is shown, but it is not kept: say so (the settings file may be locked by OneDrive)
+            self.show_message(f"Could not save the theme: {e}")
+
+    # ---- scope-control registry -----------------------------------------------------------
+    def register_scope_control(self, widget: QWidget) -> None:
+        self._scope_controls.append((widget, widget.toolTip()))
+        self._apply_controls()
+
+    def register_settings_control(self, widget: QWidget) -> None:
+        self._settings_controls.append((widget, widget.toolTip()))
+        self._apply_controls()
+
+    def scope_controls_enabled(self, enabled: bool, reason: str | None) -> None:
+        self._scope_state = (enabled, reason)
+        self._apply_controls()
+
+    def _apply_controls(self) -> None:
+        enabled, reason = self._scope_state
+        for w, tip in self._scope_controls:
+            w.setEnabled(enabled)
+            w.setToolTip(tip if enabled else (reason or tip))
+        lock = self._view.settings_locked_by if self._view else None
+        tab = getattr(self, "capture_tab", None)            # None while the tab registers its controls
+        if tab is not None:
+            tab.set_lock(lock if enabled else None)
+            if tab._reading:                                # "Read settings" stays off until its read is in
+                tab.read_button.setEnabled(False)
+        for w, tip in self._settings_controls:
+            if not enabled:
+                w.setEnabled(False)
+                w.setToolTip(reason or tip)
+            elif lock:
+                w.setEnabled(False)
+                w.setToolTip(f"settings locked by {lock}")
+            else:
+                w.setEnabled(True)
+                w.setToolTip(tip)
+
+    # ---- worker events --------------------------------------------------------------------
+    def _on_status(self, v: StatusView) -> None:
+        self._view = v
+        mine = st.is_me(v.holder, self._me_pid)
+        if self._capturing:
+            self.desk_status.set_state(v.color, self.desk_status.text(), buttons=False)
+        else:
+            self.desk_status.set_state(v.color, v.text, buttons=v.color == "amber" and not mine)
+        enabled = v.can_use_scope or v.reason in _RECOVERABLE
+        self.scope_controls_enabled(enabled, None if enabled else v.reason)
+        self.capture_tab.set_connection(v.reason)
+        if v.can_use_scope and not self._settings_asked:
+            # once: a full read takes ~25 s on the real scope. Later reads come from the worker (after
+            # another program held the scope, or its own changes) or the "Read settings" button.
+            self._settings_asked = True
+            self._start_read()
+
+    def _start_read(self) -> None:
+        """A settings read starts: the panel says so (and can recover from a failed read), then the
+        worker reads (the automatic first read and the "Read settings" button go the same way)."""
+        self.capture_tab.begin_read()
+        self._read_settings.emit()
+
+    def _on_capture_saved(self, record: CaptureRecord) -> None:
+        self.current_record = record
+
+    def _on_tab_changed(self, _i: int) -> None:
+        w = self.tabs.currentWidget()
+        for a in getattr(self, "_capture_tab_actions", ()):
+            a.setEnabled(w is self.capture_tab)
+        if w is self.report_tab or w is self.library_tab:
+            w.activated()
+
+    def _on_open_external(self, record: CaptureRecord) -> None:
+        if record.error:
+            self.show_message(f"Not a usable capture: {record.error}")
+            return
+        self.current_record = record
+        self.analyse_tab.on_capture_saved(record)       # makes it the "Current capture" in Analyse
+        self.tabs.setCurrentWidget(self.analyse_tab)
+
+    def _on_add_to_report(self, record: CaptureRecord) -> None:
+        self.report_tab.include(record)
+        self.tabs.setCurrentWidget(self.report_tab)
+
+    def _on_record_deleted(self, record: CaptureRecord) -> None:
+        if self.current_record is not None and self.current_record.npz == record.npz:
+            self.current_record = None
+        self.analyse_tab.refresh()
+        self.report_tab.refresh()
+
+    def _on_folders_changed(self) -> None:
+        self.analyse_tab.refresh()
+        self.report_tab.refresh()
+
+    def _on_record_updated(self, record: CaptureRecord) -> None:
+        if self.current_record is not None and self.current_record.npz == record.npz:
+            self.current_record = record
+
+    def _on_progress(self, done: int, total: int) -> None:
+        self._capturing = True
+        self.busy_bar.hide()                            # the capture has its own progress bar
+        pct = int(100 * done / total) if total else 0
+        text = "Cancelling: finishing the current transfer…" if self._cancelling else f"Capturing… {pct} %"
+        self.desk_status.set_state("amber", text, buttons=False)
+
+    def _on_cancelling(self) -> None:
+        self._cancelling = True
+        if self._capturing:
+            self.desk_status.set_state("amber", "Cancelling: finishing the current transfer…", buttons=False)
+
+    def _end_capture(self) -> None:
+        self._cancelling = False
+        if self._capturing:
+            self._capturing = False
+            if self._view is not None:
+                self._on_status(self._view)
+
+    def _on_capture_end(self, *_a) -> None:
+        self._end_capture()
+
+    def _on_busy(self, on: bool) -> None:
+        self.busy_bar.setVisible(bool(on) and not self._capturing)
+
+    def _on_failed(self, message: str) -> None:
+        self.show_message("Capture cancelled." if message == "cancelled" else message)
+
+    def _on_diagnostic_error(self, category: str) -> None:
+        if category in {"cancelled", "service unavailable", "scope missing", "trigger", "busy", "other"}:
+            self._diagnostic_error = category
+
+    def _on_release_asked(self, delivered: bool) -> None:
+        holder = (self._view.holder if self._view else None) or {}
+        name = holder.get("name", "the holder")
+        msg = (f"Asked {name} to release the scope" if delivered else
+               f"{name} doesn't respond to release requests — use Override to take the scope")
+        self.show_message(msg)
+
+    def _on_ask_release(self) -> None:
+        self._ask_release.emit()
+
+    def _on_override(self) -> None:
+        holder = (self._view.holder if self._view else None) or {}
+        text = (f"Stop {holder.get('name', '?')} (PID {holder.get('pid', '?')}) and take the scope? "
+                "Its run will be marked interrupted.")
+        Btn = QMessageBox.StandardButton
+        answer = QMessageBox.question(self, "Override", text, Btn.Yes | Btn.No, Btn.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            self._override.emit()
+
+    # ---- geometry / close -----------------------------------------------------------------
+    def _restore_geometry(self) -> None:
+        g = self.config.window.get("geometry")
+        if isinstance(g, str):
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(g.encode("ascii")))
+            except Exception:
+                pass
+
+    def closeEvent(self, event) -> None:
+        if self.capture_tab.capture_in_progress():
+            Btn = QMessageBox.StandardButton
+            if QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE, Btn.Yes | Btn.No,
+                                    Btn.No) != Btn.Yes:
+                event.ignore()
+                return
+        try:
+            self.config.window["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+            self.config.save()
+        except OSError:
+            pass
+        self.worker.shutdown()                  # first: no capture can arrive after the saves are drained
+        QCoreApplication.sendPostedEvents()     # a capture already on its way is delivered (and saved)
+        self._drain(self.capture_tab)
+        self._drain(self.analyse_tab)
+        self._drain(self.report_tab)
+        self._drain(self.library_tab)
+        self.lister.shutdown()
+        QCoreApplication.sendPostedEvents()
+        super().closeEvent(event)
+
+    @staticmethod
+    def _drain(tab) -> None:
+        """Let a tab's background work finish AND deliver its result.
+
+        `waitForDone` blocks the event loop, so the queued slot that shows the result (a failed export
+        raises its message box there) would never run: the window would close and the user would never
+        learn that the export failed."""
+        tab.shutdown()
+        QCoreApplication.sendPostedEvents()
+
+
+def main(argv=None) -> int:
+    app = QApplication(list(sys.argv if argv is None else argv))
+    app._gc_timer = collect_garbage_on_gui_thread(app)
+    icon = Path(__file__).with_name("freescope.ico")
+    if icon.exists():
+        app.setWindowIcon(QIcon(str(icon)))
+    config = DeskConfig.load()
+    win = MainWindow(config)
+    win.fit_to_screen()
+    win.show()
+    return app.exec()
+
+
+def main_entry() -> None:
+    sys.exit(main())

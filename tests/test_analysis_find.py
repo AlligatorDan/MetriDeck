@@ -3,7 +3,7 @@ import time
 import numpy as np
 import pytest
 
-from hantek_dso2000.analysis import Event, edges, gaps, outside, period_outliers, pulses, runts
+from freescope.analysis import Event, edges, gaps, outside, period_outliers, pulses, runts
 
 SR = 1e6
 

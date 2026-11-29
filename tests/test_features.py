@@ -1,5 +1,5 @@
-from hantek_dso2000.features import ACQ_TYPES, FEATURES, TRIGGER_MODES
-from hantek_dso2000.scpi import canon
+from freescope.features import ACQ_TYPES, FEATURES, TRIGGER_MODES
+from freescope.scpi import canon
 
 
 def test_canon_accepts_underscore_nodes():

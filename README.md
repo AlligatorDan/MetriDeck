@@ -1,36 +1,36 @@
-# hantek_dso2000 & Scope Desk
+# FreeScope
 
-Control a **Hantek DSO2D15** oscilloscope over USB on Windows — through the **Scope Desk** desktop app, the `dso` CLI, a Python API, or a `pytest` plugin. Includes a built-in trigger-aligned simulator so you can try the full capture, analysis, and Excel report workflow without hardware.
+Control a **Hantek DSO2D15** oscilloscope over USB on Windows — through the **FreeScope** desktop app, the `freescope-cli` CLI, a Python API, or a `pytest` plugin. Includes a built-in trigger-aligned simulator so you can try the full capture, analysis, and Excel report workflow without hardware.
 
 - **Tested hardware:** Hantek **DSO2D15**, firmware `3.0.0(230831.00)` (other DSO2000 models and firmware versions are untested)
 - **Tested platform:** Windows 11 (x64), Python 3.10. The package declares Python 3.10 or newer.
 - **Status:** Preparing a Windows public beta
 
-The Scope Desk waveform icon was created by Patrick Murray and may be used and redistributed with attribution. [Icon notice](NOTICE)
+The FreeScope waveform icon was created by Patrick Murray and may be used and redistributed with attribution. [Icon notice](NOTICE)
 
 ---
 
 ## Try without hardware
 
-You can explore Scope Desk, the CLI, and the `pytest` plugin using the built-in simulator — no oscilloscope or USB driver required.
+You can explore FreeScope, the CLI, and the `pytest` plugin using the built-in simulator — no oscilloscope or USB driver required.
 
-### Scope Desk demo mode
+### FreeScope demo mode
 
 1. Download the `.whl` file from the GitHub Releases page and install with the desktop extra:
 
    ```powershell
-   python -m pip install "hantek_dso2000-0.1.0-py3-none-any.whl[gui]"
+   python -m pip install "freescope-0.1.0-py3-none-any.whl[gui]"
    ```
 
-2. Start Scope Desk in isolated demo mode:
+2. Start FreeScope in isolated demo mode:
 
    ```powershell
-   scope-desk --demo
+   freescope --demo
    ```
 
-   If Windows cannot find `scope-desk`, run `python -m hantek_dso2000.desk --demo`.
+   If Windows cannot find `freescope`, run `python -m freescope.desk --demo`.
 
-   The **Demo** window runs its own simulated scope service and stores settings, captures, and reports in a separate folder (`%LOCALAPPDATA%\Scope Desk Demo`), leaving your normal library and USB devices untouched.
+   The **Demo** window runs its own simulated scope service and stores settings, captures, and reports in a separate folder (`%LOCALAPPDATA%\FreeScope Demo`), leaving your normal library and USB devices untouched.
 
 3. Complete the walkthrough:
    - In **Capture**, click **Capture** to save a simulated waveform.
@@ -38,31 +38,31 @@ You can explore Scope Desk, the CLI, and the `pytest` plugin using the built-in 
    - In **Analyse → Find events**, choose **Pulses**, set **Narrower than** to `20u`, and click **Run**. Click the found 10 µs event row to jump straight to the pulse on the plot.
    - Open **Report**, select **Demo glitch**, and click **Export** to create an Excel workbook (`.xlsx`) with charts and linked CSV files.
 
-![Scope Desk displaying a simulated waveform after capture](docs/images/scope-desk-demo-capture.png)
+![FreeScope displaying a simulated waveform after capture](docs/images/freescope-demo-capture.png)
 
-![Scope Desk zoomed in on the 10 microsecond pulse found in the glitch sample](docs/images/scope-desk-demo-glitch.png)
+![FreeScope zoomed in on the 10 microsecond pulse found in the glitch sample](docs/images/freescope-demo-glitch.png)
 
 ### CLI and pytest without hardware
 
 For a lightweight install without Qt/PySide6:
 
 ```powershell
-python -m pip install hantek_dso2000-0.1.0-py3-none-any.whl
-dso --fake info
-dso --fake capture --npz sim.npz --csv sim.csv
-dso find ch1 pulses width_lt=400u --from sim.npz
+python -m pip install freescope-0.1.0-py3-none-any.whl
+freescope-cli --fake info
+freescope-cli --fake capture --npz sim.npz --csv sim.csv
+freescope-cli find ch1 pulses width_lt=400u --from sim.npz
 ```
 
 ---
 
-## Install Scope Desk
+## Install FreeScope
 
 ### 1. Install the package
 
-Download the release wheel (`hantek_dso2000-0.1.0-py3-none-any.whl`) from the GitHub Releases page and install it with the `gui` extra (add `plot` if you also want matplotlib PNG plots from the CLI or pytest):
+Download the release wheel (`freescope-0.1.0-py3-none-any.whl`) from the GitHub Releases page and install it with the `gui` extra (add `plot` if you also want matplotlib PNG plots from the CLI or pytest):
 
 ```powershell
-python -m pip install "hantek_dso2000-0.1.0-py3-none-any.whl[gui]"
+python -m pip install "freescope-0.1.0-py3-none-any.whl[gui]"
 ```
 
 > Developing from a Git checkout? See [CONTRIBUTING.md](CONTRIBUTING.md) for editable installs and the test suite.
@@ -71,21 +71,21 @@ python -m pip install "hantek_dso2000-0.1.0-py3-none-any.whl[gui]"
 
 1. **Cable:** plug the scope's rear USB port **directly into the PC**. Connecting through a USB 2.0 hub can fail enumeration (Windows Code 43).
 2. **Driver:** run [Zadig](https://zadig.akeo.ie). Under **Options**, tick **List All Devices**, pick **DSO2D15**, and install **WinUSB**.
-3. **Verify:** run `dso info` in PowerShell. It should print the model, firmware, and current settings.
+3. **Verify:** run `freescope-cli info` in PowerShell. It should print the model, firmware, and current settings.
 
-### 3. Launch Scope Desk
+### 3. Launch FreeScope
 
-Start Scope Desk with:
+Start FreeScope with:
 
 ```powershell
-scope-desk
+freescope
 ```
 
-If Windows cannot find `scope-desk`, run `python -m hantek_dso2000.desk` (add `--demo` for the simulator).
+If Windows cannot find `freescope`, run `python -m freescope.desk` (add `--demo` for the simulator).
 
-`scope-desk` starts the background scope service automatically and opens the main window (you can also run `dso-gui`, `python -m hantek_dso2000.desk`, or **Open Scope Desk** from the service tray icon).
+`freescope` starts the background scope service automatically and opens the main window (you can also run `freescope-gui`, `python -m freescope.desk`, or **Open FreeScope** from the service tray icon).
 
-Inside Scope Desk:
+Inside FreeScope:
 - **Help → User guide** opens the packaged offline guide (works directly from an installed wheel).
 - **Help → Copy diagnostics** copies the app version, connection/activity state, and last error category to the clipboard — with serial numbers, local paths, and service tokens omitted.
 
@@ -96,26 +96,26 @@ Inside Scope Desk:
 If you only need command-line tools, Python scripting, or `pytest` board tests (no desktop UI):
 
 ```powershell
-python -m pip install hantek_dso2000-0.1.0-py3-none-any.whl
+python -m pip install freescope-0.1.0-py3-none-any.whl
 # optional matplotlib support for --plot and failed-test PNG artifacts:
-python -m pip install "hantek_dso2000-0.1.0-py3-none-any.whl[plot]"
+python -m pip install "freescope-0.1.0-py3-none-any.whl[plot]"
 ```
 
 Quick check:
 
 ```powershell
-dso --fake info                             # identity and settings on the simulator
-dso measure ch1 freq vpp duty               # scope measurements
-dso capture --npz run.npz --csv run.csv     # two-channel capture
-dso check ch1 freq 990..1010                # pass/fail exit code (0 pass, 1 fail, 2 error)
+freescope-cli --fake info                             # identity and settings on the simulator
+freescope-cli measure ch1 freq vpp duty               # scope measurements
+freescope-cli capture --npz run.npz --csv run.csv     # two-channel capture
+freescope-cli check ch1 freq 990..1010                # pass/fail exit code (0 pass, 1 fail, 2 error)
 ```
 
-If Windows cannot find `dso`, use `python -m hantek_dso2000.cli` with the same arguments.
+If Windows cannot find `freescope-cli`, use `python -m freescope.cli` with the same arguments.
 
 Quick Python example:
 
 ```python
-from hantek_dso2000 import Scope
+from freescope import Scope
 
 with Scope.open() as scope:                 # Scope.open(fake=True) = simulator
     with scope.preserved():                 # restores everything changed in this block
@@ -129,9 +129,9 @@ with Scope.open() as scope:                 # Scope.open(fake=True) = simulator
 
 ---
 
-## Scope Desk overview
+## FreeScope overview
 
-Scope Desk has four tabs:
+FreeScope has four tabs:
 
 - **Capture:** configure channels, timebase, trigger, and generator, then click **Capture** (up to 8M points on one channel, with progress and **Cancel**) or **Live**. Every capture is saved to the library automatically. In **Live**, use **Save current frame** to save the displayed waveform while Live continues. Scope setup is read once at start (about 5 s on the real scope) and again after another program uses the scope; **Read settings** reads on demand.
 - **Analyse:** pick a capture and channel, then run **Measurements**, **Statistics**, **Find events** (pulses, gaps, runts, outside limits, period outliers), or **Spectrum** (THD uses the strongest spectral peak as its fundamental). Click any event row to jump to that event on the waveform. Results are saved with the capture.
@@ -140,16 +140,16 @@ Scope Desk has four tabs:
 
 The status bar shows the scope state: **green** = free, **amber** = in use by another program (**Ask to release** asks politely; **Override** asks first and takes the scope immediately), **red** = service stopped or scope disconnected (press **Capture** after reconnecting USB to resume). Scope settings are greyed out while a `share=True` script is connected.
 
-- **Data folders:** `Documents\Scope Desk\captures` and `Documents\Scope Desk\reports` (follows OneDrive redirection).
-- **Settings:** `%APPDATA%\hantek_dso2000\scope_desk.json`. Switch Dark/Light theme under **View → Theme**.
-- **Concurrent edits and cloud sync:** Scope Desk coordinates edits and deletions for each capture across instances in the same Windows session. If an operation reports a locked capture, let the other instance finish and retry. OneDrive and similar services synchronize files independently of Scope Desk — edit captures from one computer at a time and let both the `.npz` file and its `.json` sidecar finish syncing before editing on another machine.
+- **Data folders:** `Documents\FreeScope\captures` and `Documents\FreeScope\reports` (follows OneDrive redirection).
+- **Settings:** `%APPDATA%\freescope\freescope.json`. Switch Dark/Light theme under **View → Theme**.
+- **Concurrent edits and cloud sync:** FreeScope coordinates edits and deletions for each capture across instances in the same Windows session. If an operation reports a locked capture, let the other instance finish and retry. OneDrive and similar services synchronize files independently of FreeScope — edit captures from one computer at a time and let both the `.npz` file and its `.json` sidecar finish syncing before editing on another machine.
 
 ---
 
 ## Python API reference
 
 ```python
-from hantek_dso2000 import Scope, CheckFailed
+from freescope import Scope, CheckFailed
 
 with Scope.open() as scope:                      # Scope.open(fake=True) = simulator
     print(scope.identity)
@@ -252,7 +252,7 @@ sp.peaks(5), sp.thd(harmonics=5)                  # THD in %, harmonics 2..6 of 
 scope.check_no_events(1, "pulses", width_lt=400e-6, points=400_000, captures=5)
 ```
 
-The same functions work on any numpy array: `hantek_dso2000.analysis.pulses(volts, srate, ...)`, `cycles`, `describe`, `histogram`, `spectrum`. An edge needs the signal to span at least 3 ADC counts; otherwise (or with a level outside the signal) the finders raise `UnusableSignal`, a `ValueError`, never "no events". `Capture.to_csv` refuses more than 1 000 000 rows unless `force=True`; `save()` writes a compressed `.npz`. Plots of long records are drawn as min/max pairs. The CSV's time column is relative to the trigger (the middle sample), like the plot and the report.
+The same functions work on any numpy array: `freescope.analysis.pulses(volts, srate, ...)`, `cycles`, `describe`, `histogram`, `spectrum`. An edge needs the signal to span at least 3 ADC counts; otherwise (or with a level outside the signal) the finders raise `UnusableSignal`, a `ValueError`, never "no events". `Capture.to_csv` refuses more than 1 000 000 rows unless `force=True`; `save()` writes a compressed `.npz`. Plots of long records are drawn as min/max pairs. The CSV's time column is relative to the trigger (the middle sample), like the plot and the report.
 
 **Measurement items (scope):**
 `vmax vmin vpp vtop vbase vamp vavg vmid overshoot preshoot period freq rise fall duty nduty pwidth nwidth`.
@@ -283,34 +283,34 @@ The same functions work on any numpy array: `hantek_dso2000.analysis.pulses(volt
 
 ## Command-line reference
 
-Every command accepts `--json` (before the subcommand, e.g. `dso --json info`). `--fake` uses the simulator. Exit codes: **0** ok/pass, **1** check failed (including no signal or a clipped signal), **2** error (scope not found, USB, timeout, bad arguments, scope stopped), **130** interrupted with Ctrl-C (except `watch`, which exits 0).
+Every command accepts `--json` (before the subcommand, e.g. `freescope-cli --json info`). `--fake` uses the simulator. Exit codes: **0** ok/pass, **1** check failed (including no signal or a clipped signal), **2** error (scope not found, USB, timeout, bad arguments, scope stopped), **130** interrupted with Ctrl-C (except `watch`, which exits 0).
 
 | command | what it does |
 | --- | --- |
-| `dso info` | identity + all settings |
-| `dso get ch1` (`ch2`, `timebase`, `trigger`, `gen`, `acquire`) | show one group |
-| `dso set ch1 scale=2 offset=0 coupling=dc` | change settings (values accept `500u`, `1k`, `2M`) |
-| `dso set ch1 bwlimit=on invert=off` | bandwidth limit and invert |
-| `dso set timebase scale=500u` | timebase scale |
-| `dso set trigger source=ch1 level=2.5 slope=rise sweep=auto` | edge trigger |
-| `dso set trigger holdoff=10u` | trigger holdoff |
-| `dso trigger pulse when=greater width=400u level=2.5` | trigger modes: `edge pulse slope timeout interval runt video pattern uart lin can i2c spi`; bus data as `data=0x12,0x34` |
-| `dso trigger force` | force one acquisition |
-| `dso acquire type=average count=16` | acquisition type (`normal`/`average`/`peak`) and averages |
-| `dso gen sine 1k 2 [--offset 0] [--duty 25] [--on/--off]` | generator; `dso gen off` switches it off |
-| `dso arb 1 wave.csv` | upload one period (-1..1, `.csv`/`.txt`/`.npy`) into ARB slot 1–4, then `dso gen arb1 1k 2` |
-| `dso mod am freq=200 depth=100` / `dso mod fm ...` / `dso mod off` | generator modulation |
-| `dso burst 3` / `dso burst infinite` / `dso burst fire` / `dso burst off` | generator burst |
-| `dso measure ch1 freq vpp duty [--computed] [--enable]` | measurements |
-| `dso capture --csv f.csv --npz f.npz --plot f.png` | capture enabled channels |
-| `dso capture --points 400k --npz rec.npz` | deep capture (`4k 40k 400k 4M 8M`; progress on stderr) |
-| `dso find ch1 pulses width_lt=400u polarity=either [--points 400k] [--captures 10]` | event search: exit 0 none, 1 found; kinds `pulses gaps runts outside period_outliers` |
-| `dso spectrum ch1 [--window flattop] [--unit dBV] [--peaks 5] [--csv spec.csv]` | strongest peaks and THD |
-| `dso stats ch1 [periods\|widths\|duty\|histogram]` | cycle statistics (jitter) or a histogram |
+| `freescope-cli info` | identity + all settings |
+| `freescope-cli get ch1` (`ch2`, `timebase`, `trigger`, `gen`, `acquire`) | show one group |
+| `freescope-cli set ch1 scale=2 offset=0 coupling=dc` | change settings (values accept `500u`, `1k`, `2M`) |
+| `freescope-cli set ch1 bwlimit=on invert=off` | bandwidth limit and invert |
+| `freescope-cli set timebase scale=500u` | timebase scale |
+| `freescope-cli set trigger source=ch1 level=2.5 slope=rise sweep=auto` | edge trigger |
+| `freescope-cli set trigger holdoff=10u` | trigger holdoff |
+| `freescope-cli trigger pulse when=greater width=400u level=2.5` | trigger modes: `edge pulse slope timeout interval runt video pattern uart lin can i2c spi`; bus data as `data=0x12,0x34` |
+| `freescope-cli trigger force` | force one acquisition |
+| `freescope-cli acquire type=average count=16` | acquisition type (`normal`/`average`/`peak`) and averages |
+| `freescope-cli gen sine 1k 2 [--offset 0] [--duty 25] [--on/--off]` | generator; `freescope-cli gen off` switches it off |
+| `freescope-cli arb 1 wave.csv` | upload one period (-1..1, `.csv`/`.txt`/`.npy`) into ARB slot 1–4, then `freescope-cli gen arb1 1k 2` |
+| `freescope-cli mod am freq=200 depth=100` / `freescope-cli mod fm ...` / `freescope-cli mod off` | generator modulation |
+| `freescope-cli burst 3` / `freescope-cli burst infinite` / `freescope-cli burst fire` / `freescope-cli burst off` | generator burst |
+| `freescope-cli measure ch1 freq vpp duty [--computed] [--enable]` | measurements |
+| `freescope-cli capture --csv f.csv --npz f.npz --plot f.png` | capture enabled channels |
+| `freescope-cli capture --points 400k --npz rec.npz` | deep capture (`4k 40k 400k 4M 8M`; progress on stderr) |
+| `freescope-cli find ch1 pulses width_lt=400u polarity=either [--points 400k] [--captures 10]` | event search: exit 0 none, 1 found; kinds `pulses gaps runts outside period_outliers` |
+| `freescope-cli spectrum ch1 [--window flattop] [--unit dBV] [--peaks 5] [--csv spec.csv]` | strongest peaks and THD |
+| `freescope-cli stats ch1 [periods\|widths\|duty\|histogram]` | cycle statistics (jitter) or a histogram |
 | `... --from rec.npz` | run `find`, `spectrum`, or `stats` on a saved capture without the scope |
-| `dso check ch1 freq 990..1010 [--computed] [--enable]` | pass/fail |
-| `dso watch ch1 freq vpp --every 0.5` | live readout (Ctrl-C to stop) |
-| `dso raw ":TIMebase:SCALe?"` | send any SCPI command (see firmware hazards below) |
+| `freescope-cli check ch1 freq 990..1010 [--computed] [--enable]` | pass/fail |
+| `freescope-cli watch ch1 freq vpp --every 0.5` | live readout (Ctrl-C to stop) |
+| `freescope-cli raw ":TIMebase:SCALe?"` | send any SCPI command (see firmware hazards below) |
 
 `--enable` turns a channel on for that one command and then restores it. `set` and `gen` leave their changes in place; `measure`, `capture` and `check` don't change the scope.
 
@@ -318,7 +318,7 @@ Every command accepts `--json` (before the subcommand, e.g. `dso --json info`). 
 
 ## Board tests with pytest
 
-Installing `hantek_dso2000` registers a `pytest` plugin providing the `scope` fixture. The fixture restores every setting a test changes. When a test fails, its last capture (or a fresh one) is saved to `dso-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed). See [examples/test_example_board.py](examples/test_example_board.py).
+Installing `freescope` registers a `pytest` plugin providing the `scope` fixture. The fixture restores every setting a test changes. When a test fails, its last capture (or a fresh one) is saved to `freescope-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed). See [examples/test_example_board.py](examples/test_example_board.py).
 
 ```python
 def test_clock(scope):
@@ -330,10 +330,10 @@ def test_clock(scope):
 
 ```powershell
 python -m pytest path/to/test_board.py -v              # real scope
-python -m pytest path/to/test_board.py -v --dso-fake   # simulator
+python -m pytest path/to/test_board.py -v --freescope-fake   # simulator
 ```
 
-Options: `--dso-fake`, `--dso-resource <visa string>`, `--dso-artifacts DIR`, `--dso-direct`, `--dso-wait-scope S`.
+Options: `--freescope-fake`, `--freescope-resource <visa string>`, `--freescope-artifacts DIR`, `--freescope-direct`, `--freescope-wait-scope S`.
 
 **Speed:** on the real unit each query takes about 0.15 s, and every check makes a fresh acquisition (about 1.5 s) before measuring (about 0.9 s per scope measurement). Putting related checks in one test, and computing several items from one `capture()`, is much faster than many tiny tests.
 
@@ -341,7 +341,7 @@ Options: `--dso-fake`, `--dso-resource <visa string>`, `--dso-artifacts DIR`, `-
 
 ## Sharing the scope
 
-The scope has one USB connection, so by default `Scope.open()`, `dso`, Scope Desk, and the `pytest` plugin go through the **scope service** (`dso-service`), a background process that owns USB and lets programs take turns. The first program starts it automatically, and it exits 10 minutes after the last client disconnects. While running with `[gui]` installed it shows a dark-themed tray icon (green = free, amber = in use, red = last USB attempt failed). Without PySide6, or with `--no-tray`, it runs headless.
+The scope has one USB connection, so by default `Scope.open()`, `freescope-cli`, FreeScope, and the `pytest` plugin go through the **scope service** (`freescope-service`), a background process that owns USB and lets programs take turns. The first program starts it automatically, and it exits 10 minutes after the last client disconnects. While running with `[gui]` installed it shows a dark-themed tray icon (green = free, amber = in use, red = last USB attempt failed). Without PySide6, or with `--no-tray`, it runs headless.
 
 ```python
 s = Scope.open()                             # waits for the scope if another program has it
@@ -350,11 +350,11 @@ Scope.open(direct=True)                      # bypass the service; refused while
 Scope.open(share=True)                       # take the scope per operation, not for the whole session
 ```
 
-- **Lock rules:** a normal client holds the scope from `Scope.open()` until it closes; other programs queue FIFO. A `share=True` client holds it only during one call or a `with scope.transport.hold():` block. Scope Desk is served after waiting programs, and can pre-empt a holder (`Preempted` on the holder's next call).
+- **Lock rules:** a normal client holds the scope from `Scope.open()` until it closes; other programs queue FIFO. A `share=True` client holds it only during one call or a `with scope.transport.hold():` block. FreeScope is served after waiting programs, and can pre-empt a holder (`Preempted` on the holder's next call).
 - **Be polite:** `scope.on_release_request(fn)` calls `fn(requester)` on a background thread when another program asks you to let go.
-- **Command line:** `dso --direct ...`, `dso --wait-scope S ...`.
-- **Service commands:** `dso-service --status` (JSON state), `dso-service --stop [--force]`, `dso-service --fake --no-tray`.
-- **Service log:** `%LOCALAPPDATA%\hantek_dso2000\service\service.log`.
+- **Command line:** `freescope-cli --direct ...`, `freescope-cli --wait-scope S ...`.
+- **Service commands:** `freescope-service --status` (JSON state), `freescope-service --stop [--force]`, `freescope-service --fake --no-tray`.
+- **Service log:** `%LOCALAPPDATA%\freescope\service\service.log`.
 
 ---
 
@@ -363,31 +363,31 @@ Scope.open(share=True)                       # take the scope per operation, not
 ### Common failure recovery
 
 - **Scope not found / Windows Code 43:** plug the scope's rear USB port directly into the PC (not through a USB 2.0 hub) and verify **WinUSB** is installed for **DSO2D15** in Zadig.
-- **Scope service unavailable:** run `dso-service --status`, check `%LOCALAPPDATA%\hantek_dso2000\service\service.log`, or press **Capture** again in Scope Desk to restart the service.
-- **Scope busy:** check who holds it with `dso-service --status` or in the Scope Desk status bar. Use **Ask to release** first, or **Override** / `dso-service --stop --force` only if you want to interrupt the running script or test.
+- **Scope service unavailable:** run `freescope-service --status`, check `%LOCALAPPDATA%\freescope\service\service.log`, or press **Capture** again in FreeScope to restart the service.
+- **Scope busy:** check who holds it with `freescope-service --status` or in the FreeScope status bar. Use **Ask to release** first, or **Override** / `freescope-service --stop --force` only if you want to interrupt the running script or test.
 - **Missed trigger (`NoTrigger`):** switch Trigger Sweep from `normal` to `auto`, or verify the trigger source and level match the input signal.
-- **Interrupted deep capture twice (double Ctrl-C):** Ctrl-C once during a deep read waits for the transfer to finish so the scope stays healthy. Interrupting twice leaves the deep depth set (`memory depth left at ...`); the service or next capture finishes draining the old transfer before restoring depth. Until then, do not change depth or Run/Stop by hand. If the scope ends up returning `NoTrigger` on every capture, run one capture at the interrupted memory depth (for example `dso capture --points 400k --npz recover.npz`) to resume and finish the old transfer. Reopening USB is not a reliable cure.
-- **Filing a bug report:** use **Help → Copy diagnostics** in Scope Desk (it omits serial numbers, local paths, and service tokens) and attach it to the GitHub issue template.
+- **Interrupted deep capture twice (double Ctrl-C):** Ctrl-C once during a deep read waits for the transfer to finish so the scope stays healthy. Interrupting twice leaves the deep depth set (`memory depth left at ...`); the service or next capture finishes draining the old transfer before restoring depth. Until then, do not change depth or Run/Stop by hand. If the scope ends up returning `NoTrigger` on every capture, run one capture at the interrupted memory depth (for example `freescope-cli capture --points 400k --npz recover.npz`) to resume and finish the old transfer. Reopening USB is not a reliable cure.
+- **Filing a bug report:** use **Help → Copy diagnostics** in FreeScope (it omits serial numbers, local paths, and service tokens) and attach it to the GitHub issue template.
 
 ### Uninstall
 
 1. Stop any running scope service:
 
    ```powershell
-   dso-service --stop --force
+   freescope-service --stop --force
    ```
 
 2. Uninstall the Python package:
 
    ```powershell
-   python -m pip uninstall hantek_dso2000
+   python -m pip uninstall freescope
    ```
 
 3. Optionally remove local settings, logs, demo data, and saved libraries:
-   - `%APPDATA%\hantek_dso2000` (Scope Desk settings)
-   - `%LOCALAPPDATA%\hantek_dso2000` (scope service logs and endpoint state)
-   - `%LOCALAPPDATA%\Scope Desk Demo` (demo mode data)
-   - `Documents\Scope Desk` (your saved captures and exported reports — back up first if needed)
+   - `%APPDATA%\freescope` (FreeScope settings)
+   - `%LOCALAPPDATA%\freescope` (scope service logs and endpoint state)
+   - `%LOCALAPPDATA%\FreeScope Demo` (demo mode data)
+   - `Documents\FreeScope` (your saved captures and exported reports — back up first if needed)
 
 ### Roll back the WinUSB driver (restore Hantek stock USB driver)
 
@@ -406,7 +406,7 @@ Zadig replaces the Windows driver for **DSO2D15** with **WinUSB**, which Hantek'
 - **Tested hardware only:** verified on a Hantek DSO2D15 running firmware `3.0.0(230831.00)`. Other DSO2000 models or firmware versions may differ.
 - **Unsupported firmware features:** `WINdow` trigger, `HRESolution` acquisition type, and LIN trigger level do not work on firmware `3.0.0` and are omitted. Horizontal position moves only the scope screen, not captured data. Whether averaging reaches captured data is not yet verified (`capture()` restarts acquisition, which may reset the average).
 - **Not covered:** math/FFT, cursors, mask, and display settings (results never leave the scope over USB), ROLL/XY timebase modes, and protocol decode.
-- **Commands that hang USB until the scope is power-cycled:** sending an arbitrary-waveform upload that is not exactly 4096 points, writing a `:SETUp:ALL?` reply back with `:SETUp:ALL`, `*RST`, or `:CALibrate:*`. Avoid these with `dso raw`; `upload_arb()` / `dso arb` always send exactly 4096 valid points.
+- **Commands that hang USB until the scope is power-cycled:** sending an arbitrary-waveform upload that is not exactly 4096 points, writing a `:SETUp:ALL?` reply back with `:SETUp:ALL`, `*RST`, or `:CALibrate:*`. Avoid these with `freescope-cli raw`; `upload_arb()` / `freescope-cli arb` always send exactly 4096 valid points.
 - **Firmware workarounds built into the library** (details and evidence in [docs/hardware-notes.md](docs/hardware-notes.md)):
   - Waveform readout uses the undocumented `PRIVate:WAVeform:DATA:ALL?` (documented `:WAVeform:DATA:ALL?` sends CH1 twice when both channels are enabled).
   - Run/stop uses the undocumented `:RUNning ON|OFF` (Single sweep stops the scope, and switching back to Auto does not restart it).
@@ -417,7 +417,7 @@ Zadig replaces the Windows driver for **DSO2D15** with **WinUSB**, which Hantek'
 
 ---
 
-## More about Scope Desk
+## More about FreeScope
 
 - [Hardware quirks](docs/hardware-notes.md) documents firmware behavior, waveform metadata, and deep-transfer recovery.
 - [Lessons learned](docs/lessons-learned.md) covers reliable captures and automated bench tests.

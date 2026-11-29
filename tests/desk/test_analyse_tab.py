@@ -10,10 +10,10 @@ pytest.importorskip("pytestqt")
 
 from datetime import datetime  # noqa: E402
 
-from hantek_dso2000.analysis import Event  # noqa: E402
-from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
-from hantek_dso2000.desk.window import MainWindow  # noqa: E402
-from hantek_dso2000.waveform import Capture, Trace  # noqa: E402
+from freescope.analysis import Event  # noqa: E402
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.window import MainWindow  # noqa: E402
+from freescope.waveform import Capture, Trace  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402
@@ -253,7 +253,7 @@ def test_stats_level_and_bins_fields(rig):
 
 def test_run_finishing_during_close_is_recorded(rig, monkeypatch):
     import time
-    from hantek_dso2000.desk import analyses
+    from freescope.desk import analyses
     rec = rig.save()
     rig.select(rec)
     real = analyses.run
@@ -272,7 +272,7 @@ def test_run_finishing_during_close_is_recorded(rig, monkeypatch):
 
 
 def test_light_theme_colours_spectrum(rig):
-    from hantek_dso2000.desk import plot
+    from freescope.desk import plot
     rig.select(rig.save())
     rig.win.set_theme("light")
     rig.tab.select_tool("spectrum")
@@ -348,7 +348,7 @@ def _icon_px(icon):
 
 
 def test_channel_picker_and_stored_list_have_swatches(rig):
-    from hantek_dso2000.desk import colours
+    from freescope.desk import colours
     rec = rig.save()
     rec = rig.win.library.add_analysis(rec, {"tool": "measurements", "channel": 2, "params": {}})
     rec = rig.win.library.add_analysis(rec, {"tool": "measurements", "params": {}})     # no channel

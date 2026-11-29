@@ -274,8 +274,8 @@ generator at 1 kHz, 2 Vpp unless noted.
   1000-point block; the scope then stopped answering (`Errno 10060`), USBTMC device-clear
   returned `VI_ERROR_NSUP_OPER`, a USB port reset didn't help, and only a power-cycle
   recovered it. The identical run without the wrong length completed cleanly. Always send
-  exactly 4096 points. The library's `Generator.upload_arb()` and `dso arb` enforce this
-  (`hantek_dso2000/arb.py`); the fake scope hangs on a wrong length too, so tests catch it.
+  exactly 4096 points. The library's `Generator.upload_arb()` and `freescope-cli arb` enforce this
+  (`freescope/arb.py`); the fake scope hangs on a wrong length too, so tests catch it.
 - The bench probe left ARB1 holding a sine and ARB2 a 25 % square. Whether uploads survive a
   power-cycle wasn't tested.
 

@@ -3,7 +3,7 @@
 The desk suite hung (found with cdb on a stuck pytest): closed windows are reference cycles (lambdas that
 capture `self`), so only Python's cyclic GC frees them, and the GC runs on whichever thread happens to
 allocate. A service, subscription or worker thread then destroyed a QObject while the GUI thread held the
-GIL: one waited for Qt's signal-slot mutex, the other for the GIL - forever. Scope Desk (and the tests)
+GIL: one waited for Qt's signal-slot mutex, the other for the GIL - forever. FreeScope (and the tests)
 therefore disable automatic GC and collect on the GUI thread only."""
 import gc
 import os
@@ -19,8 +19,8 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QEvent, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
-from hantek_dso2000.desk.window import MainWindow, collect_garbage_on_gui_thread  # noqa: E402
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.window import MainWindow, collect_garbage_on_gui_thread  # noqa: E402
 
 from .test_window import StubWorker  # noqa: E402
 

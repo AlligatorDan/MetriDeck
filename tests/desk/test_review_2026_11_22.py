@@ -15,18 +15,18 @@ pytest.importorskip("pytestqt")
 import pyqtgraph as pg  # noqa: E402
 from PySide6.QtCore import QMetaObject, Qt  # noqa: E402
 
-from hantek_dso2000.desk import analyses, colours  # noqa: E402
-from hantek_dso2000.desk.capture_tab import TriggerModeDialog  # noqa: E402
-from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
-from hantek_dso2000.desk.library import Library  # noqa: E402
-from hantek_dso2000.desk.library_tab import NAME_COL, NOTES_COL, SORT_ROLE  # noqa: E402
-from hantek_dso2000.desk.plot import WaveformView  # noqa: E402
-from hantek_dso2000.desk.report import export_report  # noqa: E402
-from hantek_dso2000.desk.status import StatusView  # noqa: E402
-from hantek_dso2000.desk.window import MainWindow  # noqa: E402
-from hantek_dso2000.desk.worker import ScopeWorker  # noqa: E402
-from hantek_dso2000.fake import FakeTransport  # noqa: E402
-from hantek_dso2000.service.server import ScopeService  # noqa: E402
+from freescope.desk import analyses, colours  # noqa: E402
+from freescope.desk.capture_tab import TriggerModeDialog  # noqa: E402
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.library import Library  # noqa: E402
+from freescope.desk.library_tab import NAME_COL, NOTES_COL, SORT_ROLE  # noqa: E402
+from freescope.desk.plot import WaveformView  # noqa: E402
+from freescope.desk.report import export_report  # noqa: E402
+from freescope.desk.status import StatusView  # noqa: E402
+from freescope.desk.window import MainWindow  # noqa: E402
+from freescope.desk.worker import ScopeWorker  # noqa: E402
+from freescope.fake import FakeTransport  # noqa: E402
+from freescope.service.server import ScopeService  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402
@@ -141,7 +141,7 @@ def test_m2_cancel_capture_queued_behind_multiple_non_capture_jobs(qtbot, tmp_pa
     fake = FakeTransport()
     svc = ScopeService(lambda r, ms: fake, endpoint_dir=tmp_path / "svc", idle_s=30)
     svc.start()
-    monkeypatch.setenv("DSO_SERVICE_DIR", str(tmp_path / "svc"))
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "svc"))
     entered = threading.Event()
     release = threading.Event()
     real_query = fake.query
@@ -195,9 +195,9 @@ def test_m7_track_holder_does_not_reemit_stale_settings_when_locked(qtbot):
     w._last_settings = {":TIMebase:SCALe": "5e-4"}
     w._last_read = 100.0
     w._others_since = 200.0
-    w._view = StatusView("amber", "In use", {"name": "Scope Desk", "pid": w.me_pid, "kind": "gui"},
+    w._view = StatusView("amber", "In use", {"name": "FreeScope", "pid": w.me_pid, "kind": "gui"},
                          True, None, "share (PID 99)")
-    w._track_holder({"name": "Scope Desk", "pid": w.me_pid, "kind": "gui"})
+    w._track_holder({"name": "FreeScope", "pid": w.me_pid, "kind": "gui"})
     assert emitted == []
 
 

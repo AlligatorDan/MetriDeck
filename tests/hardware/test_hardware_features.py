@@ -10,14 +10,14 @@ import time
 import numpy as np
 import pytest
 
-from hantek_dso2000 import NoTrigger
+from freescope import NoTrigger
 
 pytestmark = pytest.mark.hardware
 
 
 @pytest.fixture(scope="module")
-def initial_settings(dso_session):
-    return dso_session.settings()
+def initial_settings(freescope_session):
+    return freescope_session.settings()
 
 
 @pytest.fixture
@@ -167,6 +167,6 @@ def test_burst_real(bench):
     assert 2 <= len(rising) <= 4
 
 
-def test_zz_feature_settings_restored_real(dso_session, initial_settings):
+def test_zz_feature_settings_restored_real(freescope_session, initial_settings):
     """Runs last in this module: every setting the tests above changed has been put back."""
-    assert dso_session.settings() == initial_settings
+    assert freescope_session.settings() == initial_settings
