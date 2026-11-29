@@ -99,7 +99,30 @@ def test_theme_switch_saved(made):
 def test_tabs_in_order(made):
     win, *_ = made
     names = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-    assert names == ["Capture", "Analyse", "Report", "Library"]
+    assert names == ["Capture", "Analyse", "Report", "Library", "Fluke 123"]
+
+
+def test_fluke_capture_is_available_without_hantek_and_enters_library(made, qtbot, monkeypatch):
+    win, worker, _ = made
+    cap = make_capture(channels=(1,))
+    ports = []
+
+    def capture(port):
+        ports.append(port)
+        return cap, {"Instrument": "Fluke 123", "Input": "A"}
+
+    monkeypatch.setattr("freescope.desk.fluke_tab.capture_channel_a", capture)
+    worker.status_changed.emit(RED_USB)
+    tab = win.fluke_tab
+    win.tabs.setCurrentWidget(tab)
+    tab.port.setText("COM6")
+    assert tab.capture_button.isEnabled()
+    with qtbot.waitSignal(tab.capture_saved, timeout=5000):
+        tab.capture_button.click()
+    assert ports == ["COM6"]
+    assert win.current_record.client == "Fluke 123"
+    assert win.library.list_captures()[0].npz == win.current_record.npz
+    assert tab.view.title().startswith("Fluke 123 Channel A")
 
 
 def test_status_bar_states(made):

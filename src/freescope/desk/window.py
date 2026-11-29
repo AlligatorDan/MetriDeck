@@ -24,6 +24,7 @@ from . import status as st
 from .analyse_tab import AnalyseTab
 from .capture_tab import CaptureTab
 from .config import DeskConfig
+from .fluke_tab import FlukeTab
 from .library import CaptureRecord, Library
 from .library_tab import LibraryTab
 from .listing import CaptureLister
@@ -36,7 +37,7 @@ _RECOVERABLE = (st.SERVICE_DOWN, st.SCOPE_DOWN)
 CLOSE_DURING_CAPTURE = "A capture is in progress — close anyway? It will be discarded."
 MESSAGE_MS = 15000
 HISTORY = 200                           # messages kept for View > Messages
-TABS = ("Capture", "Analyse", "Report", "Library")
+TABS = ("Capture", "Analyse", "Report", "Library", "Fluke 123")
 
 
 def help_html() -> str:
@@ -49,7 +50,7 @@ def _help_file_path() -> Path:
     direct = Path(__file__).with_name("help.html")
     if direct.is_file():
         return direct
-    target = Path(tempfile.gettempdir()) / f"freescope_help_{app_version()}.html"
+    target = Path(tempfile.gettempdir()) / f"scope_desk_help_{app_version()}.html"
     target.write_text(help_html(), encoding="utf-8")
     return target
 
@@ -192,7 +193,10 @@ class MainWindow(QMainWindow):
         self.library_tab = LibraryTab(self.library, config, self.lister)
         self.tabs.removeTab(3)
         self.tabs.insertTab(3, self.library_tab, TABS[3])
-        for page in (self.capture_tab, self.analyse_tab, self.report_tab, self.library_tab):
+        self.fluke_tab = FlukeTab(self.library)
+        self.tabs.removeTab(4)
+        self.tabs.insertTab(4, self.fluke_tab, TABS[4])
+        for page in (self.capture_tab, self.analyse_tab, self.report_tab, self.library_tab, self.fluke_tab):
             _fit_page(page)
         self.analyse_tab.record_updated.connect(self._on_record_updated)
         self.analyse_tab.record_updated.connect(lambda _r: self.report_tab.refresh())    # analysis counts
@@ -203,13 +207,15 @@ class MainWindow(QMainWindow):
         self.library_tab.report_requested.connect(self._on_add_to_report)
         self.library_tab.record_deleted.connect(self._on_record_deleted)
         self.library_tab.folders_changed.connect(self._on_folders_changed)
-        self.capture_tab.capture_saved.connect(self.library_tab.on_capture_saved)
         self.tabs.setCurrentIndex(0)            # replacing the placeholders left the last-inserted tab current
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.analyse_tab.message.connect(self.show_message)
-        self.capture_tab.capture_saved.connect(self._on_capture_saved)
-        self.capture_tab.capture_saved.connect(self.analyse_tab.on_capture_saved)
-        self.capture_tab.capture_saved.connect(self.report_tab.on_capture_saved)
+        for source in (self.capture_tab, self.fluke_tab):
+            source.capture_saved.connect(self._on_capture_saved)
+            source.capture_saved.connect(self.library_tab.on_capture_saved)
+            source.capture_saved.connect(self.analyse_tab.on_capture_saved)
+            source.capture_saved.connect(self.report_tab.on_capture_saved)
+        self.fluke_tab.message.connect(self.show_message)
         self.capture_tab.message.connect(self.show_message)
         self.capture_tab.cancelling.connect(self._on_cancelling)
         self.capture_tab.controls_changed.connect(self._apply_controls)
@@ -374,7 +380,10 @@ class MainWindow(QMainWindow):
         self.show_message("Diagnostics copied to clipboard.")
 
     def _plot(self):
-        return self.analyse_tab.view if self.tabs.currentWidget() is self.analyse_tab else self.capture_tab.view
+        page = self.tabs.currentWidget()
+        if page in (self.analyse_tab, self.fluke_tab):
+            return page.view
+        return self.capture_tab.view
 
     def _run_analysis(self) -> None:
         self.tabs.setCurrentWidget(self.analyse_tab)
@@ -457,7 +466,7 @@ class MainWindow(QMainWindow):
         """The app palette and every tab's own colours (at startup and on a switch)."""
         dark = theme != "light"
         (apply_dark if dark else apply_light)(QApplication.instance())
-        for w in (self.capture_tab, self.analyse_tab, self.library_tab, self.desk_status):
+        for w in (self.capture_tab, self.analyse_tab, self.library_tab, self.fluke_tab, self.desk_status):
             w.apply_theme(dark)
 
     def set_theme(self, theme: str) -> None:
@@ -639,6 +648,7 @@ class MainWindow(QMainWindow):
         self.worker.shutdown()                  # first: no capture can arrive after the saves are drained
         QCoreApplication.sendPostedEvents()     # a capture already on its way is delivered (and saved)
         self._drain(self.capture_tab)
+        self._drain(self.fluke_tab)
         self._drain(self.analyse_tab)
         self._drain(self.report_tab)
         self._drain(self.library_tab)

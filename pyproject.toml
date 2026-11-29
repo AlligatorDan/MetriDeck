@@ -15,6 +15,7 @@ dependencies = ["numpy", "pyvisa", "pyvisa-py", "pyusb", "libusb-package", "clic
 [project.optional-dependencies]
 plot = ["matplotlib"]
 gui = ["PySide6", "pyqtgraph", "xlsxwriter"]
+fluke = ["pyserial>=3.5"]
 dev = ["pytest>=8", "pytest-qt", "openpyxl"]   # the plugin uses hookimpl(wrapper=True); Qt and report tests
 
 [project.scripts]

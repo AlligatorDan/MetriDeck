@@ -217,10 +217,13 @@ class Trace:
     vdiv: float
     offset: float
     trigger_offset: int | None = None     # trigger sample; None = the middle sample (set on windows)
+    sample_resolution: float | None = None  # volts per count for instruments with independent scaling
 
     @property
     def count(self) -> float:
         """One ADC count in volts."""
+        if self.sample_resolution is not None:
+            return self.sample_resolution
         return self.vdiv / hw.COUNTS_PER_DIV
 
     @property
@@ -230,7 +233,7 @@ class Trace:
 
     @property
     def trigger_index(self) -> int:
-        """Sample index of the trigger point: always the middle sample. The horizontal position only moves
+        """Sample index of the trigger point. For Hantek records this defaults to the middle sample. The horizontal position only moves
         the screen view, not the data sent over USB (docs/hardware-notes.md section 11). A window cut from a
         longer trace keeps the original trigger (which may then lie outside it)."""
         return len(self.volts) // 2 if self.trigger_offset is None else self.trigger_offset
@@ -242,7 +245,9 @@ class Trace:
 
     @property
     def clipped(self) -> bool:
-        """True if any sample sits at the ADC rail (127 / -128 counts): voltages are then unreliable."""
+        """Check the Hantek ADC rails. Other instrument decoders validate their own overload markers."""
+        if self.sample_resolution is not None:
+            return False
         step = self.vdiv / hw.COUNTS_PER_DIV
         hi = hw.ADC_MAX * step - self.offset
         lo = hw.ADC_MIN * step - self.offset
@@ -355,7 +360,7 @@ class Trace:
         if a >= b:
             raise ValueError(f"window at {t:g} s lies outside the record")
         return Trace(self.channel, self.volts[a:b].copy(), self.srate, self.vdiv, self.offset,
-                     trigger_offset=self.trigger_index - a)
+                     trigger_offset=self.trigger_index - a, sample_resolution=self.sample_resolution)
 
 
 class _Find:
@@ -460,6 +465,8 @@ class Capture:
         for ch, tr in self.traces.items():
             arrs[f"ch{ch}_volts"] = tr.volts
             arrs[f"ch{ch}_meta"] = np.array([tr.srate, tr.vdiv, tr.offset, tr.trigger_index])
+            if tr.sample_resolution is not None:
+                arrs[f"ch{ch}_sample_resolution"] = tr.sample_resolution
         np.savez_compressed(Path(path), **arrs)
 
     @classmethod
@@ -471,8 +478,10 @@ class Capture:
                 srate, vdiv, offset = meta[:3]
                 volts = z[f"ch{ch}_volts"]
                 trig = int(meta[3]) if len(meta) > 3 else None      # older files: the middle sample
+                resolution_key = f"ch{ch}_sample_resolution"
                 traces[int(ch)] = Trace(int(ch), volts, srate, vdiv, offset,
-                                        trigger_offset=None if trig == len(volts) // 2 else trig)
+                                        trigger_offset=None if trig == len(volts) // 2 else trig,
+                                        sample_resolution=float(z[resolution_key]) if resolution_key in z else None)
             fresh = z["fresh"].item() if "fresh" in z else None
             if fresh is not None and not isinstance(fresh, bool):
                 raise ValueError("capture freshness must be a boolean")
