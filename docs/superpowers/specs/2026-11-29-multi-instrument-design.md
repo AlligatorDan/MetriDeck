@@ -295,9 +295,10 @@ simulated instruments.
 - A **simulated Fluke 123** speaking the serial protocol byte-for-byte (acks, ST, QM, QW incl. TrendPlot
   traces and invalid markers, QS/PS, QP, clock, baud switch, ESC), seeded with real replies recorded from
   the owner's meter. Used by unit tests, service tests, `--fake`, the demo mode and the GUI tests.
-- Service tests: two instruments held by different clients at once; client killed mid-QW leaves the
-  meter at 1200 baud and idle; Hantek-only clients behave exactly as before (existing suite passes
-  unchanged).
+- Service tests: two instruments held by different clients at once; a client killed mid-QW leaves the
+  meter idle (the service finishes or aborts the transaction itself; no transfer is left running) and
+  the next client's command works; the meter returns to 1200 baud when the service closes the port
+  (idle close or stop); Hantek-only clients behave exactly as before (existing suite passes unchanged).
 - Hardware tests (marked, opt-in), on the owner's bench wiring: Fluke A captures the Hantek generator at
   a set frequency (existing 600 Hz / 1.3 kHz loopback); Fluke B reads ~1 kHz from the 5 V reference
   with the timebase set suitably by hand or by recalling a stored setup; readings, TrendPlot download,
