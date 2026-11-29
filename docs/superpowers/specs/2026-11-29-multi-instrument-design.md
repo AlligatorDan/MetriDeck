@@ -65,8 +65,8 @@ Fluke 123 (firmware V02.04), verified on the owner's meter on 2026-11-29 unless 
 - Commands: AS auto set; AT arm (single shot); TA force trigger; CM clear all memories; CV interface
   version; DS default setup; GD power off / SO power on (adapter only); GL / GR keypad local / remote
   (F4 stays live); ID; IS status bits (Charging, AutoRanging, Remote, Battery, Adapter, Calibration
-  necessary, Ground error, Triggered, Instrument on…); PC baud; PS program setup (register 0–10, or a
-  verbatim QS block, then wait ≥ 2 s); QS query setup; SS / RS save / recall setup register; QM
+  necessary, Ground error, Triggered, Instrument on…); PC baud; PS program setup (a verbatim QS block,
+  then wait ≥ 2 s); SS / RS take registers 1–10; QS query setup; SS / RS save / recall setup register; QM
   readings; QP screen dump (0 Epson FX, 1 LaserJet, 2 DeskJet, 3 PostScript); QW waveforms; RD / RT
   read clock date / time; WD / WT write them; RI reset (wait 2 s); ST error word.
 - QM fields: 11/21 main reading A/B, 12/22 sub reading, 13/23 max, 14/24 average, 15/25 min,
@@ -189,7 +189,7 @@ features.
   - Capture: A, B or A+B; normal or min/max. A and B are stored as channels 1 and 2 with display
     labels "A"/"B" (my call; the ported code stores A as channel 1 only).
   - Actions: Auto set, Default setup (confirm), Arm single shot, Force trigger, Setups (save current to
-    file, load a saved file, store to register 0–10, recall register 0–10), Screenshot (saved as PNG),
+    file, load a saved file, store to register 1–10, recall register 1–10), Screenshot (saved as PNG),
     Clock (show, sync to PC; prompt when the meter is more than a minute off), Keypad lock/unlock,
     Power off/on, Reset (confirm), Clear memories (confirm, explains it wipes saved setups, waveforms
     and screens).
