@@ -144,7 +144,9 @@ features.
   reply shape (ack only, ack + line, ack + binary blocks, ack + raw stream until quiet for QP), and the
   service performs the whole exchange atomically. Reason: serial framing, baud switching and ESC abort
   then live with the port's owner, so a client that dies mid-transfer can never strand the meter (A3).
-  On drop or revoke mid-transfer the service sends ESC, drains, and returns the meter to a clean state.
+  A drop or revoke never interrupts a transaction in progress: the service finishes it (or the link
+  aborts it with ESC and drain when its own deadline passes), and only then hands the meter to anyone
+  else, so the next holder always finds it idle.
 - Baud: the service switches the meter to 19200 when it opens the port and back to 1200 before it
   closes it. (My call:) it closes COM6 after the Fluke slot has been idle for a short while so other
   software (e.g. FlukeView) can use the port, and reopens on demand.
