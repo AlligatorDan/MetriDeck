@@ -296,14 +296,14 @@ assert window._help_file_path().is_file()
 
 errors = []
 
-def spin_until(predicate, timeout=15.0):
+def spin_until(predicate, description, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         QApplication.processEvents()
         if predicate():
             return
         time.sleep(0.02)
-    raise TimeoutError("Timed out waiting for Qt condition")
+    raise TimeoutError("Timed out waiting for " + description)
 
 def exercise(win):
     cfg = win.config
@@ -322,7 +322,7 @@ def exercise(win):
             dlg.close()
 
         # 2. Verify status connects to isolated fake service and Copy diagnostics is sanitized
-        spin_until(lambda: win.desk_status.text() == "Scope free")
+        spin_until(lambda: win.desk_status.text() == "Scope free", "simulator connection")
         win.copy_diagnostics()
         diag = QApplication.clipboard().text()
         assert "FreeScope version:" in diag
@@ -331,29 +331,44 @@ def exercise(win):
         assert "FAKE0001" not in diag
 
         # 3. Capture simulated waveform in demo mode
-        win.capture_tab.capture_button.click()
-        spin_until(lambda: len(list(cfg.captures_dir.glob("*.npz"))) == 1)
+        capture = win.capture_tab
+        saved = []
+        capture.capture_saved.connect(saved.append)
+        spin_until(capture.capture_button.isEnabled, "Capture button to become enabled")
+        capture.capture_button.click()
+        spin_until(lambda: bool(saved), "simulated capture to finish saving")
+        assert saved[0].npz.is_file()
 
         # 4. Open glitch sample -> Analyse -> Find pulses < 20u -> export Excel report
         sample_btn = next(b for b in win.findChildren(QPushButton) if b.text() == "Open glitch sample")
         sample_btn.click()
-        spin_until(lambda: win.tabs.currentWidget() is win.analyse_tab)
+        spin_until(lambda: win.tabs.currentWidget() is win.analyse_tab, "Analyse tab")
         analyse = win.analyse_tab
-        spin_until(lambda: analyse.run_button.isEnabled())
+        sample = win.current_record
+        assert sample is not None and sample.name == "Demo glitch"
+        spin_until(lambda: analyse.run_button.isEnabled() and analyse._rec is not None
+                   and analyse._rec.npz == sample.npz, "glitch sample to load")
         analyse.select_tool("events")
         analyse.kind_combo.setCurrentIndex(analyse.kind_combo.findData("pulses"))
         analyse.fields["pulses"]["width_lt"].setText("20u")
+        analysed = []
+        analyse.analysed.connect(analysed.append)
         analyse.run_button.click()
-        spin_until(lambda: analyse.last_result is not None and len(analyse.last_result.events) == 1)
+        spin_until(lambda: bool(analysed), "glitch analysis to finish")
+        result = analysed[0]
+        assert not result.error, result.error
+        assert result.events is not None and len(result.events) == 1, result.events
+        assert abs(result.events[0].width - 10e-6) < 1e-9, result.events[0]
 
         report = win.report_tab
         win.tabs.setCurrentWidget(report)
-        spin_until(lambda: report.capture_list.count() >= 2 and report.export_button.isEnabled())
+        spin_until(lambda: report.capture_list.count() >= 2 and report.export_button.isEnabled(),
+                   "report selection to load")
         for i in range(report.capture_list.count()):
             item = report.capture_list.item(i)
             item.setCheckState(Qt.Checked if "Demo glitch" in item.text() else Qt.Unchecked)
         report.export_button.click()
-        spin_until(lambda: report._folder is not None and not report._tasks)
+        spin_until(lambda: report._folder is not None and not report._tasks, "Excel export")
         xlsx_files = list(cfg.reports_dir.rglob("*.xlsx"))
         assert len(xlsx_files) == 1
         with zipfile.ZipFile(xlsx_files[0]) as zf:
