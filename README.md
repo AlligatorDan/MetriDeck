@@ -1,0 +1,428 @@
+# hantek_dso2000 & Scope Desk
+
+Control a **Hantek DSO2D15** oscilloscope over USB on Windows — through the **Scope Desk** desktop app, the `dso` CLI, a Python API, or a `pytest` plugin. Includes a built-in trigger-aligned simulator so you can try the full capture, analysis, and Excel report workflow without hardware.
+
+- **Tested hardware:** Hantek **DSO2D15**, firmware `3.0.0(230831.00)` (other DSO2000 models and firmware versions are untested)
+- **Tested platform:** Windows 11 (x64), Python 3.10. The package declares Python 3.10 or newer.
+- **Status:** Preparing a Windows public beta
+
+The Scope Desk waveform icon was created by Patrick Murray and may be used and redistributed with attribution. [Icon notice](NOTICE)
+
+---
+
+## Try without hardware
+
+You can explore Scope Desk, the CLI, and the `pytest` plugin using the built-in simulator — no oscilloscope or USB driver required.
+
+### Scope Desk demo mode
+
+1. Download the `.whl` file from the GitHub Releases page and install with the desktop extra:
+
+   ```powershell
+   python -m pip install "hantek_dso2000-0.1.0-py3-none-any.whl[gui]"
+   ```
+
+2. Start Scope Desk in isolated demo mode:
+
+   ```powershell
+   scope-desk --demo
+   ```
+
+   If Windows cannot find `scope-desk`, run `python -m hantek_dso2000.desk --demo`.
+
+   The **Demo** window runs its own simulated scope service and stores settings, captures, and reports in a separate folder (`%LOCALAPPDATA%\Scope Desk Demo`), leaving your normal library and USB devices untouched.
+
+3. Complete the walkthrough:
+   - In **Capture**, click **Capture** to save a simulated waveform.
+   - Click **Open glitch sample** in the Demo toolbar.
+   - In **Analyse → Find events**, choose **Pulses**, set **Narrower than** to `20u`, and click **Run**. Click the found 10 µs event row to jump straight to the pulse on the plot.
+   - Open **Report**, select **Demo glitch**, and click **Export** to create an Excel workbook (`.xlsx`) with charts and linked CSV files.
+
+![Scope Desk displaying a simulated waveform after capture](docs/images/scope-desk-demo-capture.png)
+
+![Scope Desk zoomed in on the 10 microsecond pulse found in the glitch sample](docs/images/scope-desk-demo-glitch.png)
+
+### CLI and pytest without hardware
+
+For a lightweight install without Qt/PySide6:
+
+```powershell
+python -m pip install hantek_dso2000-0.1.0-py3-none-any.whl
+dso --fake info
+dso --fake capture --npz sim.npz --csv sim.csv
+dso find ch1 pulses width_lt=400u --from sim.npz
+```
+
+---
+
+## Install Scope Desk
+
+### 1. Install the package
+
+Download the release wheel (`hantek_dso2000-0.1.0-py3-none-any.whl`) from the GitHub Releases page and install it with the `gui` extra (add `plot` if you also want matplotlib PNG plots from the CLI or pytest):
+
+```powershell
+python -m pip install "hantek_dso2000-0.1.0-py3-none-any.whl[gui]"
+```
+
+> Developing from a Git checkout? See [CONTRIBUTING.md](CONTRIBUTING.md) for editable installs and the test suite.
+
+### 2. Connect the oscilloscope and install WinUSB (Windows)
+
+1. **Cable:** plug the scope's rear USB port **directly into the PC**. Connecting through a USB 2.0 hub can fail enumeration (Windows Code 43).
+2. **Driver:** run [Zadig](https://zadig.akeo.ie). Under **Options**, tick **List All Devices**, pick **DSO2D15**, and install **WinUSB**.
+3. **Verify:** run `dso info` in PowerShell. It should print the model, firmware, and current settings.
+
+### 3. Launch Scope Desk
+
+Start Scope Desk with:
+
+```powershell
+scope-desk
+```
+
+If Windows cannot find `scope-desk`, run `python -m hantek_dso2000.desk` (add `--demo` for the simulator).
+
+`scope-desk` starts the background scope service automatically and opens the main window (you can also run `dso-gui`, `python -m hantek_dso2000.desk`, or **Open Scope Desk** from the service tray icon).
+
+Inside Scope Desk:
+- **Help → User guide** opens the packaged offline guide (works directly from an installed wheel).
+- **Help → Copy diagnostics** copies the app version, connection/activity state, and last error category to the clipboard — with serial numbers, local paths, and service tokens omitted.
+
+---
+
+## Use the CLI or Python API
+
+If you only need command-line tools, Python scripting, or `pytest` board tests (no desktop UI):
+
+```powershell
+python -m pip install hantek_dso2000-0.1.0-py3-none-any.whl
+# optional matplotlib support for --plot and failed-test PNG artifacts:
+python -m pip install "hantek_dso2000-0.1.0-py3-none-any.whl[plot]"
+```
+
+Quick check:
+
+```powershell
+dso --fake info                             # identity and settings on the simulator
+dso measure ch1 freq vpp duty               # scope measurements
+dso capture --npz run.npz --csv run.csv     # two-channel capture
+dso check ch1 freq 990..1010                # pass/fail exit code (0 pass, 1 fail, 2 error)
+```
+
+If Windows cannot find `dso`, use `python -m hantek_dso2000.cli` with the same arguments.
+
+Quick Python example:
+
+```python
+from hantek_dso2000 import Scope
+
+with Scope.open() as scope:                 # Scope.open(fake=True) = simulator
+    with scope.preserved():                 # restores everything changed in this block
+        scope.ch1.set(enabled=True, scale=2, offset=0, coupling="DC")
+        scope.timebase.scale = 500e-6
+        scope.trigger.edge(source=1, level=2.5, slope="rise")
+        cap = scope.capture()
+        print(cap.ch1.freq(), cap.ch1.vpp())
+        scope.check(1, "freq", 990, 1010)
+```
+
+---
+
+## Scope Desk overview
+
+Scope Desk has four tabs:
+
+- **Capture:** configure channels, timebase, trigger, and generator, then click **Capture** (up to 8M points on one channel, with progress and **Cancel**) or **Live**. Every capture is saved to the library automatically. In **Live**, use **Save current frame** to save the displayed waveform while Live continues. Scope setup is read once at start (about 5 s on the real scope) and again after another program uses the scope; **Read settings** reads on demand.
+- **Analyse:** pick a capture and channel, then run **Measurements**, **Statistics**, **Find events** (pulses, gaps, runts, outside limits, period outliers), or **Spectrum** (THD uses the strongest spectral peak as its fundamental). Click any event row to jump to that event on the waveform. Results are saved with the capture.
+- **Report:** tick captures and sections and export an Excel report folder: `<name>.xlsx` with **Summary** and **Chart data** sheets, plus CSV files of the traces and events. Your section choices are remembered.
+- **Library:** browse captures, edit names and notes in place, delete to the Recycle Bin (after confirmation), open external `.npz` files into Analyse, open exported report folders, or change storage folders.
+
+The status bar shows the scope state: **green** = free, **amber** = in use by another program (**Ask to release** asks politely; **Override** asks first and takes the scope immediately), **red** = service stopped or scope disconnected (press **Capture** after reconnecting USB to resume). Scope settings are greyed out while a `share=True` script is connected.
+
+- **Data folders:** `Documents\Scope Desk\captures` and `Documents\Scope Desk\reports` (follows OneDrive redirection).
+- **Settings:** `%APPDATA%\hantek_dso2000\scope_desk.json`. Switch Dark/Light theme under **View → Theme**.
+- **Concurrent edits and cloud sync:** Scope Desk coordinates edits and deletions for each capture across instances in the same Windows session. If an operation reports a locked capture, let the other instance finish and retry. OneDrive and similar services synchronize files independently of Scope Desk — edit captures from one computer at a time and let both the `.npz` file and its `.json` sidecar finish syncing before editing on another machine.
+
+---
+
+## Python API reference
+
+```python
+from hantek_dso2000 import Scope, CheckFailed
+
+with Scope.open() as scope:                      # Scope.open(fake=True) = simulator
+    print(scope.identity)
+
+    with scope.preserved():                      # everything changed in here is put back afterwards
+        scope.ch1.set(enabled=True, scale=2, offset=0, coupling="DC")   # returns the values the scope kept
+        scope.timebase.scale = 500e-6
+        scope.trigger.edge(source=1, level=2.5, slope="rise")
+
+        scope.ch2.set(enabled=True, scale=0.5, offset=0)
+        scope.gen.set("sine", freq=3e3, amplitude=2.0)
+        scope.gen.enabled = True
+
+        print(scope.measure(1, "freq", "vpp", "duty"))            # scope's own measurements
+        print(scope.measure(2, "freq", "vrms", computed=True))    # computed from a capture
+
+        cap = scope.capture()                    # fresh acquisition, both channels, same moment
+        cap.ch1.time, cap.ch1.volts              # numpy arrays
+        cap.ch2.freq(), cap.ch2.vpp(), cap.ch2.duty()
+        cap.to_csv("run.csv"); cap.save("run.npz"); cap.plot("run.png")
+
+        scope.check(1, "freq", 990, 1010)        # raises CheckFailed if out of limits or no signal
+
+        # arbitrary waveform: one period, values -1..1, any length (resampled to the 4096 points
+        # the scope needs); uploads into ARB slot 1-4 and selects it
+        scope.gen.upload_arb(1, [1.0] * 25 + [-1.0] * 75)     # 25 % duty pulse
+        scope.gen.set("arb1", freq=1e3, amplitude=2.0)       # amplitude is peak-to-peak
+```
+
+`preserved()` puts the generator's shape back, but an uploaded table stays in its slot.
+
+### Triggers, acquisition, modulation and burst
+
+```python
+with Scope.open() as scope, scope.preserved():
+    t = scope.trigger
+    t.pulse(source=1, when="greater", width=400e-6, level=2.5)      # pulses wider than 400 us
+    t.interval(source=1, edge="rising", when="greater", time=1.1e-3)  # a gap between edges > 1.1 ms
+    t.timeout(source=1, polarity="positive", time=2e-3)              # stuck high for 2 ms
+    t.slope_time(source=1, when="greater", time=20e-6, high=4, low=1)  # slow rising edges
+    t.runt(source=1, polarity="positive", when="greater", time=1e-6, high=3, low=1)
+    t.uart(source=2, condition="data", baud=9600, data=0x31, level=1.6)
+    t.i2c(scl=1, sda=2, condition="data", address=0x50, data=[0x12])
+    t.spi(clk=1, data_source=2, width=8, data=0xA5, mask=0xFF)
+    t.can(source=1, condition="data_id", baud=500_000, id=0x123, data=[0xAB])
+    t.lin(source=1, condition="id", baud=19200, id=33)
+    t.video(source=1, standard="pal", sync="line", line=100)
+    t.pattern(ch1="high", ch2="low")
+    t.edge(source=1, level=2.5)              # back to edge (edge() always selects edge mode)
+    t.holdoff = 1e-6
+    t.sweep = "normal"                       # capture() raises NoTrigger if nothing matches in time
+    cap = scope.capture(timeout_s=2)
+    cap.ch1.trigger_index, cap.ch1.time_from_trigger    # trigger is the middle sample
+
+    scope.acquire.set(type="average", count=16)          # normal | average | peak
+    scope.ch1.set(bwlimit=True, invert=False)
+
+    scope.gen.set("sine", 2e3, 2.0); scope.gen.enabled = True
+    scope.gen.modulate("am", 200, depth=80)              # or ("fm", 100, deviation=500); wave="square"
+    scope.gen.modulate_off()
+    scope.gen.burst(3); scope.gen.fire_burst()           # burst(None) = infinite; burst_off()
+```
+
+Every argument is validated before anything is sent (UART/SPI data must fit the width, video lines the standard, I²C addresses are 7-bit, CAN/LIN take up to 4 data bytes and I²C up to 8). Omitted arguments keep the scope's current value. Everything here is restored by `preserved()` and the pytest fixture.
+
+### Deep capture and analysis
+
+`capture(points=N)` reads a longer record from the scope's deep memory. Plain `capture()` stays at 4 000 points; if the front panel left a deeper setting, it is used only for that read and put back. The depth is always restored when `capture()` returns, fails, or is interrupted with Ctrl-C (one exception: a second Ctrl-C, see Troubleshooting below).
+
+| points per channel | channels | sample rate at 500 µs/div | record | transfer |
+| --- | --- | --- | --- | --- |
+| 4 000 (default) | 1 or 2 | 0.5 MSa/s | 8 ms | < 0.5 s |
+| 40 000 | 1 / 2 | 5 MSa/s | 8 ms | 1.3 s / 2.7 s |
+| 400 000 | 1 / 2 | 50 MSa/s | 8 ms | 15 s / 30 s |
+| 4 000 000 | 1 / 2 | 250 / 125 MSa/s (cap) | 16 / 32 ms | 2.5 min / 5 min |
+| 8 000 000 | 1 only | 250 MSa/s (cap) | 32 ms | 5 min |
+
+Sample rate = `points / (16 × timebase)`, capped at 250 MSa/s (one channel) or 125 MSa/s (two); past the cap the record gets longer instead. The USB link runs at about 26 kB/s, so budget about 40 s per million samples per channel.
+
+```python
+cap = scope.capture(points=400_000, progress=lambda done, total: print(f"{100 * done // total}%"))
+tr = cap.ch1
+
+# find rare events (times are seconds from the trigger, which is the middle sample)
+for ev in tr.find.pulses(width_lt=400e-6, polarity="either"):     # glitches
+    print(ev.time, ev.width)
+tr.find.gaps(longer_than=2e-3)                 # dropouts, stuck lines
+tr.find.runts(low=1.0, high=4.0)               # pulses that cross 1 V but not 4 V
+tr.find.outside(lo=-0.5, hi=5.5)               # overshoot, spikes
+tr.find.period_outliers(tol=0.02)              # cycles more than 2 % off the median period
+zoom = tr.window(ev, before=50e-6, after=50e-6)   # a sub-trace around an event, same time reference
+
+# statistics and spectrum
+tr.stats.periods()          # Stats(count, mean, std, min, max, pk_pk): std = RMS period jitter
+tr.stats.widths("positive"), tr.stats.duty(), tr.stats.histogram()
+sp = tr.spectrum(window="flattop", unit="dBV")    # windows rect hann hamming blackman flattop; dBV Vrms V
+sp.peaks(5), sp.thd(harmonics=5)                  # THD in %, harmonics 2..6 of the strongest peak
+
+# board check: fails on any event, and on no signal or a threshold the signal never crosses
+scope.check_no_events(1, "pulses", width_lt=400e-6, points=400_000, captures=5)
+```
+
+The same functions work on any numpy array: `hantek_dso2000.analysis.pulses(volts, srate, ...)`, `cycles`, `describe`, `histogram`, `spectrum`. An edge needs the signal to span at least 3 ADC counts; otherwise (or with a level outside the signal) the finders raise `UnusableSignal`, a `ValueError`, never "no events". `Capture.to_csv` refuses more than 1 000 000 rows unless `force=True`; `save()` writes a compressed `.npz`. Plots of long records are drawn as min/max pairs. The CSV's time column is relative to the trigger (the middle sample), like the plot and the report.
+
+**Measurement items (scope):**
+`vmax vmin vpp vtop vbase vamp vavg vmid overshoot preshoot period freq rise fall duty nduty pwidth nwidth`.
+
+**Computed items (`computed=True`):**
+`vmax vmin vpp vavg vrms period freq duty rise`. VRMS is only available computed, because the scope's own VRMS returns a placeholder on this firmware.
+
+**Errors** (all derive from `DsoError`):
+
+| error | meaning |
+| --- | --- |
+| `ScopeNotFound` | no scope on USB |
+| `ScopeTimeout` | the scope didn't answer |
+| `ProtocolError` | the scope sent something malformed |
+| `NoTrigger` | no waveform arrived (Normal sweep, no signal) |
+| `InvalidMeasurement` | the scope couldn't measure (no signal) |
+| `SettingMismatch` | strict mode: the scope kept another value |
+| `CheckFailed` | out of limits, or no signal (`value is None`) |
+
+**Data you can trust.** These cases are refused rather than returned as plausible numbers:
+- **Clipped signals.** A signal beyond the ADC range at the current V/div makes voltage items (`vmax`, `vpp`, …) fail with `"signal clipped"`. Time items (`freq`, `duty`) still work.
+- **Stale frames.** Every capture's metadata is checked against the scope's settings. A stale frame is retried once and then rejected.
+- **Stopped scope.** A check on a stopped scope is an error. `capture()` on a stopped scope returns its frozen frame with `capture.fresh == False`. A single shot keeps that frame: it is not fresh, but it still belongs to the current settings and can be measured — until a settings change makes it predate them, which the check then refuses. Frozen-frame timestamps record when the frame was downloaded, and voltage conversion uses the offsets read from the scope at download. Saved NPZ files preserve freshness. Loading a legacy NPZ without freshness data gives `capture.fresh is None`.
+
+**Settings the scope adjusts.** The scope silently clamps or rounds some values. The library reads every setting back, retries writes the scope ignored, and logs a warning when the scope kept a different value. `Scope.open(strict=True)` raises instead. Illegal values (a timebase that isn't a 1-2-5 step, an unknown generator shape, an out-of-range amplitude) are rejected with `ValueError` before anything is sent.
+
+---
+
+## Command-line reference
+
+Every command accepts `--json` (before the subcommand, e.g. `dso --json info`). `--fake` uses the simulator. Exit codes: **0** ok/pass, **1** check failed (including no signal or a clipped signal), **2** error (scope not found, USB, timeout, bad arguments, scope stopped), **130** interrupted with Ctrl-C (except `watch`, which exits 0).
+
+| command | what it does |
+| --- | --- |
+| `dso info` | identity + all settings |
+| `dso get ch1` (`ch2`, `timebase`, `trigger`, `gen`, `acquire`) | show one group |
+| `dso set ch1 scale=2 offset=0 coupling=dc` | change settings (values accept `500u`, `1k`, `2M`) |
+| `dso set ch1 bwlimit=on invert=off` | bandwidth limit and invert |
+| `dso set timebase scale=500u` | timebase scale |
+| `dso set trigger source=ch1 level=2.5 slope=rise sweep=auto` | edge trigger |
+| `dso set trigger holdoff=10u` | trigger holdoff |
+| `dso trigger pulse when=greater width=400u level=2.5` | trigger modes: `edge pulse slope timeout interval runt video pattern uart lin can i2c spi`; bus data as `data=0x12,0x34` |
+| `dso trigger force` | force one acquisition |
+| `dso acquire type=average count=16` | acquisition type (`normal`/`average`/`peak`) and averages |
+| `dso gen sine 1k 2 [--offset 0] [--duty 25] [--on/--off]` | generator; `dso gen off` switches it off |
+| `dso arb 1 wave.csv` | upload one period (-1..1, `.csv`/`.txt`/`.npy`) into ARB slot 1–4, then `dso gen arb1 1k 2` |
+| `dso mod am freq=200 depth=100` / `dso mod fm ...` / `dso mod off` | generator modulation |
+| `dso burst 3` / `dso burst infinite` / `dso burst fire` / `dso burst off` | generator burst |
+| `dso measure ch1 freq vpp duty [--computed] [--enable]` | measurements |
+| `dso capture --csv f.csv --npz f.npz --plot f.png` | capture enabled channels |
+| `dso capture --points 400k --npz rec.npz` | deep capture (`4k 40k 400k 4M 8M`; progress on stderr) |
+| `dso find ch1 pulses width_lt=400u polarity=either [--points 400k] [--captures 10]` | event search: exit 0 none, 1 found; kinds `pulses gaps runts outside period_outliers` |
+| `dso spectrum ch1 [--window flattop] [--unit dBV] [--peaks 5] [--csv spec.csv]` | strongest peaks and THD |
+| `dso stats ch1 [periods\|widths\|duty\|histogram]` | cycle statistics (jitter) or a histogram |
+| `... --from rec.npz` | run `find`, `spectrum`, or `stats` on a saved capture without the scope |
+| `dso check ch1 freq 990..1010 [--computed] [--enable]` | pass/fail |
+| `dso watch ch1 freq vpp --every 0.5` | live readout (Ctrl-C to stop) |
+| `dso raw ":TIMebase:SCALe?"` | send any SCPI command (see firmware hazards below) |
+
+`--enable` turns a channel on for that one command and then restores it. `set` and `gen` leave their changes in place; `measure`, `capture` and `check` don't change the scope.
+
+---
+
+## Board tests with pytest
+
+Installing `hantek_dso2000` registers a `pytest` plugin providing the `scope` fixture. The fixture restores every setting a test changes. When a test fails, its last capture (or a fresh one) is saved to `dso-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed). See [examples/test_example_board.py](examples/test_example_board.py).
+
+```python
+def test_clock(scope):
+    scope.ch1.set(scale=2)
+    scope.timebase.scale = 500e-6
+    scope.check(1, "freq", 990, 1010)
+    scope.check(1, "vpp", 4.5, 5.5)
+```
+
+```powershell
+python -m pytest path/to/test_board.py -v              # real scope
+python -m pytest path/to/test_board.py -v --dso-fake   # simulator
+```
+
+Options: `--dso-fake`, `--dso-resource <visa string>`, `--dso-artifacts DIR`, `--dso-direct`, `--dso-wait-scope S`.
+
+**Speed:** on the real unit each query takes about 0.15 s, and every check makes a fresh acquisition (about 1.5 s) before measuring (about 0.9 s per scope measurement). Putting related checks in one test, and computing several items from one `capture()`, is much faster than many tiny tests.
+
+---
+
+## Sharing the scope
+
+The scope has one USB connection, so by default `Scope.open()`, `dso`, Scope Desk, and the `pytest` plugin go through the **scope service** (`dso-service`), a background process that owns USB and lets programs take turns. The first program starts it automatically, and it exits 10 minutes after the last client disconnects. While running with `[gui]` installed it shows a dark-themed tray icon (green = free, amber = in use, red = last USB attempt failed). Without PySide6, or with `--no-tray`, it runs headless.
+
+```python
+s = Scope.open()                             # waits for the scope if another program has it
+Scope.open(wait_s=30)                        # give up (ScopeBusy) after 30 s; default: wait forever
+Scope.open(direct=True)                      # bypass the service; refused while it has clients
+Scope.open(share=True)                       # take the scope per operation, not for the whole session
+```
+
+- **Lock rules:** a normal client holds the scope from `Scope.open()` until it closes; other programs queue FIFO. A `share=True` client holds it only during one call or a `with scope.transport.hold():` block. Scope Desk is served after waiting programs, and can pre-empt a holder (`Preempted` on the holder's next call).
+- **Be polite:** `scope.on_release_request(fn)` calls `fn(requester)` on a background thread when another program asks you to let go.
+- **Command line:** `dso --direct ...`, `dso --wait-scope S ...`.
+- **Service commands:** `dso-service --status` (JSON state), `dso-service --stop [--force]`, `dso-service --fake --no-tray`.
+- **Service log:** `%LOCALAPPDATA%\hantek_dso2000\service\service.log`.
+
+---
+
+## Troubleshooting, uninstall and driver rollback
+
+### Common failure recovery
+
+- **Scope not found / Windows Code 43:** plug the scope's rear USB port directly into the PC (not through a USB 2.0 hub) and verify **WinUSB** is installed for **DSO2D15** in Zadig.
+- **Scope service unavailable:** run `dso-service --status`, check `%LOCALAPPDATA%\hantek_dso2000\service\service.log`, or press **Capture** again in Scope Desk to restart the service.
+- **Scope busy:** check who holds it with `dso-service --status` or in the Scope Desk status bar. Use **Ask to release** first, or **Override** / `dso-service --stop --force` only if you want to interrupt the running script or test.
+- **Missed trigger (`NoTrigger`):** switch Trigger Sweep from `normal` to `auto`, or verify the trigger source and level match the input signal.
+- **Interrupted deep capture twice (double Ctrl-C):** Ctrl-C once during a deep read waits for the transfer to finish so the scope stays healthy. Interrupting twice leaves the deep depth set (`memory depth left at ...`); the service or next capture finishes draining the old transfer before restoring depth. Until then, do not change depth or Run/Stop by hand. If the scope ends up returning `NoTrigger` on every capture, run one capture at the interrupted memory depth (for example `dso capture --points 400k --npz recover.npz`) to resume and finish the old transfer. Reopening USB is not a reliable cure.
+- **Filing a bug report:** use **Help → Copy diagnostics** in Scope Desk (it omits serial numbers, local paths, and service tokens) and attach it to the GitHub issue template.
+
+### Uninstall
+
+1. Stop any running scope service:
+
+   ```powershell
+   dso-service --stop --force
+   ```
+
+2. Uninstall the Python package:
+
+   ```powershell
+   python -m pip uninstall hantek_dso2000
+   ```
+
+3. Optionally remove local settings, logs, demo data, and saved libraries:
+   - `%APPDATA%\hantek_dso2000` (Scope Desk settings)
+   - `%LOCALAPPDATA%\hantek_dso2000` (scope service logs and endpoint state)
+   - `%LOCALAPPDATA%\Scope Desk Demo` (demo mode data)
+   - `Documents\Scope Desk` (your saved captures and exported reports — back up first if needed)
+
+### Roll back the WinUSB driver (restore Hantek stock USB driver)
+
+Zadig replaces the Windows driver for **DSO2D15** with **WinUSB**, which Hantek's official PC software does not use. To revert:
+
+1. Connect and power on the **DSO2D15**.
+2. Open **Device Manager** (`devmgmt.msc`).
+3. Expand **Universal Serial Bus devices**, right-click **DSO2D15**, and choose **Uninstall device**.
+4. Tick **Attempt to remove the driver for this device** (if shown) and confirm **Uninstall**.
+5. Unplug the USB cable and plug it back in (or install Hantek's stock DSO2000 driver package if you want Hantek's desktop utility again).
+
+---
+
+## Known limitations and firmware quirks
+
+- **Tested hardware only:** verified on a Hantek DSO2D15 running firmware `3.0.0(230831.00)`. Other DSO2000 models or firmware versions may differ.
+- **Unsupported firmware features:** `WINdow` trigger, `HRESolution` acquisition type, and LIN trigger level do not work on firmware `3.0.0` and are omitted. Horizontal position moves only the scope screen, not captured data. Whether averaging reaches captured data is not yet verified (`capture()` restarts acquisition, which may reset the average).
+- **Not covered:** math/FFT, cursors, mask, and display settings (results never leave the scope over USB), ROLL/XY timebase modes, and protocol decode.
+- **Commands that hang USB until the scope is power-cycled:** sending an arbitrary-waveform upload that is not exactly 4096 points, writing a `:SETUp:ALL?` reply back with `:SETUp:ALL`, `*RST`, or `:CALibrate:*`. Avoid these with `dso raw`; `upload_arb()` / `dso arb` always send exactly 4096 valid points.
+- **Firmware workarounds built into the library** (details and evidence in [docs/hardware-notes.md](docs/hardware-notes.md)):
+  - Waveform readout uses the undocumented `PRIVate:WAVeform:DATA:ALL?` (documented `:WAVeform:DATA:ALL?` sends CH1 twice when both channels are enabled).
+  - Run/stop uses the undocumented `:RUNning ON|OFF` (Single sweep stops the scope, and switching back to Auto does not restart it).
+  - `capture()` and `measure()` stop and restart acquisition so a setting change does not return a stale frame.
+  - Unmeasurable items return `1.000e+03` (indistinguishable from 1 kHz); only verified items are offered, and a time measurement reading `0` means no signal.
+  - `:ACQuire:SRATe?` is stale; sample rate comes from each capture's header metadata.
+  - Silent dropped writes are handled via read-back and retry.
+
+---
+
+## More about Scope Desk
+
+- [Hardware quirks](docs/hardware-notes.md) documents firmware behavior, waveform metadata, and deep-transfer recovery.
+- [Lessons learned](docs/lessons-learned.md) covers reliable captures and automated bench tests.
+- [Planned features](docs/planned-features.md) outlines ideas for future releases.
+
+## Contributing
+
+For editable development installs, running the unit/simulator/hardware test suites, and building release wheels, see [CONTRIBUTING.md](CONTRIBUTING.md).

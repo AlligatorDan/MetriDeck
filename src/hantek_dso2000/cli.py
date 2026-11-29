@@ -1,0 +1,731 @@
+"""`dso` command-line interface.
+
+Exit codes: 0 ok/pass, 1 check failed (including no signal), 2 error (scope/USB/arguments).
+"""
+from __future__ import annotations
+
+import contextlib
+import functools
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+
+import click
+
+from . import hardware as hw
+from .analysis import WINDOWS, UNITS, UnusableSignal
+from .errors import CheckFailed, DsoError, NoTrigger
+from .scope import COMPUTED_ITEMS, Scope
+from .units import format_eng, parse_eng, parse_range
+from .waveform import Capture
+
+_UNITS = {"scale": "V/div", "offset": "V", "level": "V", "freq": "Hz", "amplitude": "V", "position": "s",
+          "srate": "Sa/s", "duty": "%", "width": "s", "time": "s", "holdoff": "s", "high": "V", "low": "V",
+          "scl_level": "V", "sda_level": "V", "clk_level": "V", "data_level": "V", "deviation": "Hz", "depth": "%"}
+
+
+def _channel(value: str) -> int:
+    v = value.lower().removeprefix("ch")
+    if v not in ("1", "2"):
+        raise click.BadParameter(f"channel must be ch1 or ch2, got {value!r}")
+    return int(v)
+
+
+def _units_for(target: str) -> dict:
+    if target == "timebase":
+        return {**_UNITS, "scale": "s/div"}
+    return _UNITS
+
+
+def _emit(ctx: click.Context, data: dict, human: str) -> None:
+    if ctx.obj["json"]:
+        click.echo(json.dumps(data, default=str))
+    else:
+        click.echo(human)
+
+
+def _show(d: dict, units: dict | None = None) -> str:
+    units = units or _UNITS
+    parts = []
+    for k, v in d.items():
+        if isinstance(v, dict):
+            parts.append(f"{k}({_show(v, units).replace('  ', ' ')})")
+        elif isinstance(v, bool):
+            parts.append(f"{k}={'on' if v else 'off'}")
+        elif isinstance(v, float):
+            parts.append(f"{k}={format_eng(v, units.get(k, '')).replace(' ', '')}")
+        else:
+            parts.append(f"{k}={v}")
+    return "  ".join(parts)
+
+
+def _open(ctx: click.Context) -> Scope:
+    o = ctx.obj
+    noticed = []
+
+    def on_wait(holder):
+        if noticed:
+            return
+        noticed.append(True)
+        click.echo(f"waiting for {holder.get('name', '?')} (PID {holder.get('pid', '?')}) to finish with the scope…"
+                   if holder else "waiting for the scope…", err=True)
+
+    return Scope.open(o["resource"], fake=o["fake"], strict=o["strict"], timeout_ms=int(o["timeout"] * 1000),
+                      direct=o["direct"], kind="client", name=f"dso {ctx.info_name}",
+                      wait_s=o["wait_scope"], on_wait=on_wait)
+
+
+def _refuse_big_csv(fn):
+    """Refuse --csv for captures over Capture.CSV_MAX_ROWS before the scope is opened."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        pts = kwargs.get("points")
+        if kwargs.get("csv_path") and pts and pts > Capture.CSV_MAX_ROWS:
+            raise click.BadParameter(f"{pts} rows is too many for a CSV (limit {Capture.CSV_MAX_ROWS}); "
+                                     "save the capture with --npz instead", param_hint="--csv")
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def command(fn=None, *, lazy: bool = False):
+    """Open the scope, run, close; map errors to exit codes without tracebacks.
+
+    lazy=True passes a function that opens the scope on first call instead (for commands that can work on a
+    saved capture without touching the scope).
+    """
+    if fn is None:
+        return functools.partial(command, lazy=lazy)
+
+    @functools.wraps(fn)
+    @click.pass_context
+    def wrapper(ctx: click.Context, *args, **kwargs):
+        try:
+            if lazy:
+                with contextlib.ExitStack() as stack:
+                    holder: list[Scope] = []
+
+                    def get_scope() -> Scope:
+                        if not holder:
+                            holder.append(stack.enter_context(_open(ctx)))
+                        return holder[0]
+
+                    return fn(ctx, get_scope, *args, **kwargs)
+            with _open(ctx) as scope:
+                return fn(ctx, scope, *args, **kwargs)
+        except CheckFailed as e:
+            _emit(ctx, {"channel": e.channel, "item": e.item, "value": e.value, "low": e.low, "high": e.high,
+                        "passed": False, "reason": e.reason}, f"FAIL  {e}")
+            ctx.exit(1)
+        except (DsoError, ValueError, KeyError, OSError) as e:
+            msg = e.args[0] if isinstance(e, KeyError) and e.args else e
+            click.echo(f"error: {msg}", err=True)
+            ctx.exit(2)
+        except KeyboardInterrupt:
+            if fn.__name__ == "watch":
+                ctx.exit(0)                      # Ctrl-C is how watch is meant to end
+            click.echo("interrupted", err=True)
+            ctx.exit(130)                        # never 0: an aborted check is not a pass
+        except click.exceptions.Exit:
+            raise
+        except Exception as e:  # noqa: BLE001 - anything unexpected is an error (2), not a check failure (1)
+            click.echo(f"error: {type(e).__name__}: {e}", err=True)
+            ctx.exit(2)
+    return wrapper
+
+
+@click.group()
+@click.option("--fake", is_flag=True, help="Use the built-in simulated scope (no hardware).")
+@click.option("--resource", default=None, help="VISA resource string (default: first DSO2000 found).")
+@click.option("--timeout", default=3.0, show_default=True, help="I/O timeout in seconds.")
+@click.option("--strict", is_flag=True, help="Error if the scope keeps a different value than requested.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON instead of text.")
+@click.option("--direct", is_flag=True, help="Open the scope over USB directly, not through the scope service.")
+@click.option("--wait-scope", "wait_scope", type=float, default=None, metavar="S",
+              help="Seconds to wait for another program to finish with the scope (default: wait indefinitely).")
+@click.pass_context
+def main(ctx: click.Context, fake, resource, timeout, strict, as_json, direct, wait_scope):
+    """Control a Hantek DSO2000-series oscilloscope (DSO2D15) over USB."""
+    logging.basicConfig(level=logging.WARNING, format="warning: %(message)s", stream=sys.stderr)
+    ctx.obj = {"fake": fake, "resource": resource, "timeout": timeout, "strict": strict, "json": as_json,
+               "direct": direct, "wait_scope": wait_scope}
+
+
+@main.command()
+@command
+def info(ctx, scope: Scope):
+    """Identity and a summary of the current settings."""
+    ident = scope.identity
+    data = {"identity": ident.__dict__, "running": scope.running, "ch1": scope.ch1.get(), "ch2": scope.ch2.get(),
+            "timebase": scope.timebase.get(), "trigger": scope.trigger.get(), "gen": scope.gen.get()}
+    lines = [f"{ident.model}  serial {ident.serial}  firmware {ident.firmware}  "
+             f"({'running' if data['running'] else 'stopped'})"]
+    for k in ("ch1", "ch2", "timebase", "trigger", "gen"):
+        lines.append(f"{k:9s} {_show(data[k], _units_for(k))}")
+    _emit(ctx, data, "\n".join(lines))
+
+
+_TARGETS = ("ch1", "ch2", "timebase", "trigger", "gen", "acquire")
+
+
+def _group(scope: Scope, target: str):
+    return {"ch1": scope.ch1, "ch2": scope.ch2, "timebase": scope.timebase, "trigger": scope.trigger,
+            "gen": scope.gen, "acquire": scope.acquire}[target]
+
+
+@main.command()
+@click.argument("target", type=click.Choice(_TARGETS, case_sensitive=False))
+@command
+def get(ctx, scope: Scope, target):
+    """Show settings of ch1, ch2, timebase, trigger or gen."""
+    data = _group(scope, target.lower()).get()
+    _emit(ctx, data, f"{target}: {_show(data, _units_for(target.lower()))}")
+
+
+def _parse_bool(v: str) -> bool:
+    lv = v.lower()
+    if lv in ("1", "on", "true", "yes"):
+        return True
+    if lv in ("0", "off", "false", "no"):
+        return False
+    raise ValueError(f"expected on/off, got {v!r}")
+
+
+_SET_KEYS = {
+    "ch": {"enabled": _parse_bool, "scale": parse_eng, "offset": parse_eng, "coupling": str, "probe": parse_eng,
+           "bwlimit": _parse_bool, "invert": _parse_bool},
+    "timebase": {"scale": parse_eng, "position": parse_eng},
+    "trigger": {"source": lambda v: _channel(v), "level": parse_eng, "slope": str, "sweep": str,
+                "holdoff": parse_eng},
+}
+
+
+@main.command(name="set")
+@click.argument("target", type=click.Choice(("ch1", "ch2", "timebase", "trigger"), case_sensitive=False))
+@click.argument("pairs", nargs=-1, required=True)
+@command
+def set_(ctx, scope: Scope, target, pairs):
+    """Change settings: dso set ch1 scale=2 offset=0 | dso set timebase scale=500u | dso set trigger source=ch1 level=2.5"""
+    target = target.lower()
+    table = _SET_KEYS["ch" if target.startswith("ch") else target]
+    kw = {}
+    for p in pairs:
+        if "=" not in p:
+            raise ValueError(f"expected KEY=VALUE, got {p!r}")
+        k, v = p.split("=", 1)
+        k = k.strip().lower()
+        if k not in table:
+            raise ValueError(f"unknown {target} setting {k!r}; choose from {', '.join(table)}")
+        kw[k] = table[k](v.strip())
+    if target == "trigger":
+        sweep = kw.pop("sweep", None)
+        holdoff = kw.pop("holdoff", None)
+        out = scope.trigger.edge(**kw) if kw else {}
+        if sweep is not None:
+            scope.trigger.sweep = sweep
+            out["sweep"] = scope.trigger.sweep
+        if holdoff is not None:
+            scope.trigger.holdoff = holdoff
+            out["holdoff"] = scope.trigger.holdoff
+    else:
+        out = _group(scope, target).set(**kw)
+    _emit(ctx, out, f"{target}: {_show(out, _units_for(target))}")
+
+
+@main.command()
+@click.argument("shape", type=click.Choice(list(hw.DDS_SHAPES) + ["off", "on"], case_sensitive=False))
+@click.argument("freq", required=False)
+@click.argument("amp", required=False)
+@click.option("--offset", default="0", show_default=True, help="DC offset in volts.")
+@click.option("--duty", default=None, help="Duty cycle in % (square wave).")
+@click.option("--on/--off", "on", default=True, show_default=True, help="Switch the output on or off.")
+@command
+def gen(ctx, scope: Scope, shape, freq, amp, offset, duty, on):
+    """Built-in generator: dso gen sine 1k 2 | dso gen square 5k 3.3 --duty 25 | dso gen off"""
+    shape = shape.lower()
+    if shape in ("off", "on"):
+        scope.gen.enabled = shape == "on"
+        out = {"enabled": scope.gen.enabled}
+    else:
+        if freq is None or amp is None:
+            raise ValueError("usage: dso gen SHAPE FREQ AMP (e.g. dso gen sine 1k 2)")
+        out = scope.gen.set(shape, parse_eng(freq), parse_eng(amp), parse_eng(offset),
+                            None if duty is None else parse_eng(duty))
+        scope.gen.enabled = on
+        out["enabled"] = scope.gen.enabled
+    _emit(ctx, out, f"gen: {_show(out)}")
+
+
+
+def _load_samples(path: str):
+    """A .npy array, or text with numbers separated by commas, spaces or newlines."""
+    import numpy as np
+
+    if path.lower().endswith(".npy"):
+        return np.load(path, allow_pickle=False).ravel()
+    text = Path(path).read_bytes().decode("utf-8-sig")
+    try:
+        return np.array([float(v) for v in text.replace(",", " ").split()])
+    except ValueError as e:
+        raise ValueError(f"{path}: not a list of numbers ({e})") from None
+
+
+@main.command()
+@click.argument("slot", type=click.IntRange(1, 4))
+@click.argument("file", type=click.Path(exists=True, dir_okay=False))
+@command
+def arb(ctx, scope: Scope, slot, file):
+    """Upload one period from FILE (.csv/.txt/.npy, values -1..1) into ARB slot 1-4 and select it.
+
+    Any number of samples (2 or more) is resampled to the 4096 points the scope needs. Then set
+    frequency and amplitude with: dso gen arbN FREQ AMP
+    """
+    samples = _load_samples(file)
+    scope.gen.upload_arb(slot, samples)
+    out = {"slot": slot, "samples": len(samples), "points": 4096, "shape": scope.gen.shape}
+    _emit(ctx, out, f"uploaded {len(samples)} samples to ARB{slot} (resampled to 4096 points); generator shape is now arb{slot}")
+
+
+def _parse_int(v: str) -> int:
+    """Whole number: decimal, engineering (115k) or hex (0x55)."""
+    t = v.strip().lower()
+    if t.startswith("0x"):
+        return int(t, 16)
+    x = parse_eng(t)
+    if x != int(x):
+        raise ValueError(f"expected a whole number, got {v!r}")
+    return int(x)
+
+
+def _parse_int_list(v: str) -> list[int]:
+    return [_parse_int(x) for x in v.split(",") if x.strip()]
+
+
+def _pairs(pairs, table: dict, what: str) -> dict:
+    kw = {}
+    for p in pairs:
+        if "=" not in p:
+            raise ValueError(f"expected KEY=VALUE, got {p!r}")
+        k, v = p.split("=", 1)
+        k = k.strip().lower()
+        if k not in table:
+            raise ValueError(f"unknown {what} setting {k!r}; choose from {', '.join(table)}")
+        kw[k] = table[k](v.strip())
+    return kw
+
+
+def _trigger_keys(mode: str) -> dict:
+    """KEY -> parser for one trigger mode, derived from the settings table."""
+    from .features import FEATURES
+    from .triggers import MODE_ROWS, _INDEXED_BUS
+
+    if mode == "edge":
+        return {"source": _channel, "level": parse_eng, "slope": str}
+    if mode == "pattern":
+        return {"ch1": str, "ch2": str}
+    table = {}
+    for name, header in MODE_ROWS[mode]:
+        if header in _INDEXED_BUS:
+            table[name] = _parse_int_list
+            continue
+        row = FEATURES[header]
+        if row.kind == "enum":
+            table[name] = _channel if "SOURce" in header else str
+        else:
+            table[name] = _parse_int if row.kind == "int" else parse_eng
+    return table
+
+
+_TRIGGER_MODES = ("edge", "pulse", "slope", "timeout", "interval", "runt", "video", "pattern", "uart", "lin",
+                  "can", "i2c", "spi", "force")
+
+
+@main.command()
+@click.argument("mode", type=click.Choice(_TRIGGER_MODES, case_sensitive=False))
+@click.argument("pairs", nargs=-1)
+@command
+def trigger(ctx, scope: Scope, mode, pairs):
+    """Trigger mode and its settings: dso trigger pulse when=greater width=400u level=2.5
+
+    Modes: edge pulse slope timeout interval runt video pattern uart lin can i2c spi; `dso trigger force`
+    forces one acquisition. Bus data takes a comma list: data=0x12,0x34.
+    """
+    mode = mode.lower()
+    if mode == "force":
+        if pairs:
+            raise ValueError("dso trigger force takes no settings")
+        scope.trigger.force()
+        _emit(ctx, {"forced": True, "running": scope.running}, "trigger forced")
+        return
+    kw = _pairs(pairs, _trigger_keys(mode), f"{mode} trigger")
+    method = getattr(scope.trigger, "slope_time" if mode == "slope" else mode)
+    out = method(**kw)
+    _emit(ctx, out, f"trigger: {_show(out)}")
+
+
+@main.command()
+@click.argument("pairs", nargs=-1, required=True)
+@command
+def acquire(ctx, scope: Scope, pairs):
+    """Acquisition: dso acquire type=average count=16 (type normal|average|peak, count 4..256)"""
+    kw = _pairs(pairs, {"type": str, "count": _parse_int}, "acquire")
+    out = scope.acquire.set(**kw)
+    _emit(ctx, out, f"acquire: {_show(out)}")
+
+
+@main.command()
+@click.argument("kind", type=click.Choice(("am", "fm", "off"), case_sensitive=False))
+@click.argument("pairs", nargs=-1)
+@command
+def mod(ctx, scope: Scope, kind, pairs):
+    """Generator modulation: dso mod am freq=200 depth=100 | dso mod fm freq=1k deviation=500 | dso mod off"""
+    kind = kind.lower()
+    if kind == "off":
+        scope.gen.modulate_off()
+        _emit(ctx, {"on": False}, "modulation off")
+        return
+    kw = _pairs(pairs, {"freq": parse_eng, "depth": parse_eng, "deviation": parse_eng, "wave": str}, "mod")
+    if "freq" not in kw:
+        raise ValueError("usage: dso mod am|fm freq=HZ [depth=%|deviation=HZ] [wave=sine|square|ramp]")
+    freq = kw.pop("freq")
+    out = scope.gen.modulate(kind, freq, **kw)
+    _emit(ctx, out, f"modulation: {_show(out)}")
+
+
+@main.command()
+@click.argument("what")
+@command
+def burst(ctx, scope: Scope, what):
+    """Generator burst: dso burst 3 (cycles) | dso burst infinite | dso burst fire | dso burst off"""
+    w = what.lower()
+    if w == "fire":
+        scope.gen.fire_burst()
+        _emit(ctx, {"fired": True}, "burst fired")
+        return
+    if w == "off":
+        scope.gen.burst_off()
+        _emit(ctx, {"on": False}, "burst off")
+        return
+    out = scope.gen.burst(None if w == "infinite" else _parse_int(w))
+    _emit(ctx, out, f"burst: {_show(out)}")
+
+def _item_unit(item: str) -> str:
+    return hw.MEASURE_UNITS.get(item, "V")
+
+
+def _fmt_value(item: str, v) -> str:
+    return "--" if v is None else format_eng(v, _item_unit(item))
+
+
+class _Enabled:
+    """Context: optionally switch a channel on for one command, restoring afterwards."""
+
+    def __init__(self, scope: Scope, ch: int, enable: bool):
+        self.scope, self.ch, self.enable = scope, ch, enable
+
+    def __enter__(self):
+        if self.enable:
+            self._ctx = self.scope.preserved()
+            self._ctx.__enter__()
+            self.scope.channel(self.ch).enabled = True
+
+    def __exit__(self, *exc):
+        if self.enable:
+            return self._ctx.__exit__(*exc)
+
+
+_ITEM_HELP = (f"Scope items: {', '.join(hw.MEASURE_ITEMS)}. "
+              f"With --computed: {', '.join(COMPUTED_ITEMS)}.")
+
+
+@main.command()
+@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("items", nargs=-1, required=True)
+@click.option("--computed", is_flag=True, help="Compute from a captured waveform instead of the scope's own measurement.")
+@click.option("--enable", is_flag=True, help="Turn the channel on for this command only.")
+@command
+def measure(ctx, scope: Scope, channel, items, computed, enable):
+    """Measure items on a channel (dso measure ch1 freq vpp duty)."""
+    with _Enabled(scope, channel, enable):
+        m = scope.measure(channel, *items, computed=computed, invalid="none")
+    _emit(ctx, m, "\n".join(f"CH{channel} {k} = {_fmt_value(k, v)}" for k, v in m.items()))
+
+
+measure.help = (measure.help or "") + "\n\n" + _ITEM_HELP
+
+
+@main.command()
+@click.option("--csv", "csv_path", type=click.Path(dir_okay=False), help="Save samples as CSV.")
+@click.option("--npz", "npz_path", type=click.Path(dir_okay=False), help="Save capture as NumPy .npz.")
+@click.option("--plot", "plot_path", type=click.Path(dir_okay=False), help="Save a PNG plot (needs matplotlib).")
+@click.option("--wait", default=5.0, show_default=True, help="Seconds to wait for a trigger.")
+@click.option("--points", default=None, callback=lambda c, p, v: _points(v),
+              help="Samples per channel: 4k (default), 40k, 400k, 4M, 8M (one channel). Deep reads are slow.")
+@_refuse_big_csv
+@command
+def capture(ctx, scope: Scope, csv_path, npz_path, plot_path, wait, points):
+    """Capture all enabled channels, or read the frozen frame if stopped."""
+    cap = _live_capture(ctx, scope, points, wait)
+    if npz_path:
+        cap.save(npz_path)                      # the npz first: a slow deep read is never lost to a CSV error
+    if plot_path:
+        cap.plot(plot_path)
+    if csv_path:
+        cap.to_csv(csv_path)
+    data = {"triggered": cap.triggered, "fresh": cap.fresh, "timestamp": cap.timestamp.isoformat(), "channels": {}}
+    lines = [f"captured {', '.join(f'CH{c}' for c in sorted(cap.traces))}"
+             + ("" if cap.triggered else "  (NOT triggered)")]
+    if cap.fresh is not True:
+        lines.append(f"  {cap.freshness_label}")
+    if cap.fresh is False:
+        lines.append("  Voltage conversion uses the scope's current channel offsets.")
+    for ch, tr in sorted(cap.traces.items()):
+        info = {"points": len(tr.volts), "srate": tr.srate, "freq": tr.freq(), "vpp": tr.vpp(),
+                "vmin": tr.vmin(), "vmax": tr.vmax()}
+        data["channels"][f"ch{ch}"] = info
+        lines.append(f"  CH{ch}: freq {_fmt_value('freq', info['freq'])}, vpp {format_eng(info['vpp'], 'V')}, "
+                     f"{info['points']} pts @ {format_eng(tr.srate, 'Sa/s')}")
+    for label, p in (("csv", csv_path), ("npz", npz_path), ("plot", plot_path)):
+        if p:
+            data[label] = p
+            lines.append(f"  saved {p}")
+    _emit(ctx, data, "\n".join(lines))
+
+
+def _points(v) -> int | None:
+    if v is None:
+        return None
+    try:
+        n = parse_eng(str(v))
+    except ValueError as e:
+        raise click.BadParameter(str(e)) from e
+    if n not in hw.DEPTHS:
+        raise click.BadParameter(f"{v!r}: choose 4k, 40k, 400k, 4M or 8M")
+    return int(n)
+
+
+class _Progress:
+    """Percentage on stderr for deep reads (none with --json)."""
+
+    def __init__(self, ctx):
+        self.on = not ctx.obj["json"]
+        self.last = -1
+
+    def __call__(self, done: int, total: int) -> None:
+        pct = 100 * done // total
+        if self.on and pct != self.last:
+            self.last = pct
+            click.echo(f"\r  reading {done // 1000} of {total // 1000} kB ({pct}%)", err=True,
+                       nl=pct == 100)
+
+
+def _live_capture(ctx, scope: Scope, points, wait):
+    deep = points is not None and points > hw.POINTS_PER_CHANNEL
+    return scope.capture(timeout_s=wait, points=points, progress=_Progress(ctx) if deep else None)
+
+
+_FINDER_KEYS: dict[str, dict] = {
+    "pulses": {"width_lt": parse_eng, "width_gt": parse_eng, "level": parse_eng, "polarity": str},
+    "gaps": {"longer_than": parse_eng, "level": parse_eng},
+    "runts": {"low": parse_eng, "high": parse_eng, "polarity": str},
+    "outside": {"lo": parse_eng, "hi": parse_eng},
+    "period_outliers": {"tol": parse_eng, "expected": parse_eng, "level": parse_eng},
+}
+
+
+def _source_options(fn):
+    """--points / --from / --wait for the analysis commands."""
+    fn = click.option("--wait", default=5.0, show_default=True, help="Seconds to wait for a trigger.")(fn)
+    fn = click.option("--from", "from_path", type=click.Path(dir_okay=False),
+                      help="Analyse a saved capture (.npz) instead of capturing; the scope is not opened.")(fn)
+    fn = click.option("--points", default=None, callback=lambda c, p, v: _points(v),
+                      help="Samples per channel to capture: 4k (default), 40k, 400k, 4M, 8M.")(fn)
+    return fn
+
+
+def _trace(ctx, get_scope, channel, points, from_path, wait):
+    if from_path:
+        if points is not None:
+            raise ValueError("--points and --from don't go together")
+        return Capture.load(from_path).channel(channel)
+    scope = get_scope()
+    if not scope._is_live():
+        raise DsoError("scope is stopped (Run/Stop): analysis needs live data - start it with "
+                       "dso raw \":RUNning ON\" or the Run/Stop key, or use --from a saved capture")
+    if not scope.channel(channel).enabled:
+        raise ValueError(f"CH{channel} is off; enable it first (dso set ch{channel} enabled=on)")
+    return _live_capture(ctx, scope, points, wait).channel(channel)
+
+
+def _event_dict(e) -> dict:
+    return {"kind": e.kind, "index": e.index, "time": e.time, "width": e.width, "value": e.value}
+
+
+@main.command()
+@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("kind", type=click.Choice(tuple(_FINDER_KEYS), case_sensitive=False))
+@click.argument("pairs", nargs=-1)
+@click.option("--captures", default=1, show_default=True, type=click.IntRange(1),
+              help="Repeat with fresh captures (rare events); stops at the first that has any.")
+@_source_options
+@command(lazy=True)
+def find(ctx, get_scope, channel, kind, pairs, captures, points, from_path, wait):
+    """Find events: dso find ch1 pulses width_lt=400u [polarity=either] [--points 400k] [--captures 10].
+
+    Kinds and keys: pulses (width_lt, width_gt, polarity, level), gaps (longer_than, level),
+    runts (low, high, polarity), outside (lo, hi), period_outliers (tol, expected, level).
+    Exit 0 no events, 1 events found (or no usable signal), 2 error.
+    """
+    kind = kind.lower()
+    kw = _pairs(pairs, _FINDER_KEYS[kind], kind)
+    if from_path and captures > 1:
+        raise ValueError("--captures needs live captures, not --from")
+    for i in range(1, captures + 1):
+        try:
+            tr = _trace(ctx, get_scope, channel, points, from_path, wait)
+        except NoTrigger as e:
+            raise CheckFailed(channel, kind, None, 0, 0, f"no signal / no trigger: {e}") from e
+        try:
+            events = getattr(tr.find, kind)(**kw)
+        except UnusableSignal as e:
+            raise CheckFailed(channel, kind, None, 0, 0, f"no usable signal: {e}") from e
+        if events:
+            break
+    n = len(events)
+    where = f" in capture {i} of {captures}" if captures > 1 and n else ""
+    data = {"channel": channel, "kind": kind, "count": n, "passed": n == 0, "captures": i,
+            "events": [_event_dict(e) for e in events]}
+    if not n:
+        _emit(ctx, data, f"PASS  CH{channel}: no {kind} ({len(tr.volts)} pts @ {format_eng(tr.srate, 'Sa/s')}"
+                         f", {captures} capture{'s' if captures > 1 else ''})")
+        return
+    lines = [f"FAIL  CH{channel}: {n} event{'s' if n != 1 else ''} ({kind}){where}"]
+    for e in events[:20]:
+        lines.append(f"  t = {format_eng(e.time, 's'):>10}  width {format_eng(e.width, 's'):>9}  "
+                     f"value {format_eng(e.value, 'V')}")
+    if n > 20:
+        lines.append(f"  ... and {n - 20} more")
+    _emit(ctx, data, "\n".join(lines))
+    ctx.exit(1)
+
+
+@main.command()
+@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.option("--window", default="hann", show_default=True, type=click.Choice(WINDOWS))
+@click.option("--unit", default="dBV", show_default=True, type=click.Choice(UNITS))
+@click.option("--peaks", "n_peaks", default=5, show_default=True, type=click.IntRange(1))
+@click.option("--harmonics", default=5, show_default=True, type=click.IntRange(1), help="Harmonics in THD.")
+@click.option("--csv", "csv_path", type=click.Path(dir_okay=False), help="Save the spectrum as CSV.")
+@_source_options
+@command(lazy=True)
+def spectrum(ctx, get_scope, channel, window, unit, n_peaks, harmonics, csv_path, points, from_path, wait):
+    """Amplitude spectrum: strongest peaks and THD. dso spectrum ch1 [--points 400k] [--from rec.npz]."""
+    tr = _trace(ctx, get_scope, channel, points, from_path, wait)
+    sp = tr.spectrum(window=window, unit=unit)
+    pk = sp.peaks(n_peaks, min_freq=sp.freq[1] / 2)
+    try:
+        thd = sp.thd(harmonics=harmonics)
+    except ValueError:
+        thd = None
+    if csv_path:
+        import numpy as np
+        np.savetxt(csv_path, np.column_stack([sp.freq, sp.amplitude]), delimiter=",", fmt="%.9g",
+                   header=f"freq,{unit}", comments="")
+    data = {"channel": channel, "window": window, "unit": unit, "resolution": float(sp.freq[1]),
+            "peaks": [[f, a] for f, a in pk], "thd": thd, "harmonics": harmonics}
+    if csv_path:
+        data["csv"] = csv_path
+    au = "" if unit == "dBV" else unit
+    lines = [f"CH{channel} spectrum ({window}, {format_eng(float(sp.freq[1]), 'Hz')} bins)"]
+    for f, a in pk:
+        lines.append(f"  {format_eng(f, 'Hz'):>12}  {a:8.2f} dBV" if unit == "dBV"
+                     else f"  {format_eng(f, 'Hz'):>12}  {format_eng(a, au)}")
+    lines.append(f"  THD ({harmonics} harmonics): " + ("n/a" if thd is None else f"{thd:.2f} %"))
+    if csv_path:
+        lines.append(f"  saved {csv_path}")
+    _emit(ctx, data, "\n".join(lines))
+
+
+@main.command()
+@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("what", default="periods", type=click.Choice(("periods", "widths", "duty", "histogram")))
+@click.option("--polarity", default="positive", show_default=True, type=click.Choice(("positive", "negative")),
+              help="For widths: high or low pulses.")
+@_source_options
+@command(lazy=True)
+def stats(ctx, get_scope, channel, what, polarity, points, from_path, wait):
+    """Cycle statistics (period jitter, widths, duty) or a histogram of sample values."""
+    tr = _trace(ctx, get_scope, channel, points, from_path, wait)
+    if what == "histogram":
+        edges, counts = tr.stats.histogram()
+        centres = (edges[:-1] + edges[1:]) / 2
+        data = {"channel": channel, "centres": centres.tolist(), "counts": counts.tolist()}
+        nz = [(c, n) for c, n in zip(centres.tolist(), counts.tolist()) if n]
+        lines = [f"CH{channel} histogram ({len(nz)} occupied bins of {format_eng(tr.count, 'V')})"]
+        lines += [f"  {format_eng(c, 'V'):>10}  {n}" for c, n in nz[:40]]
+        if len(nz) > 40:
+            lines.append(f"  ... {len(nz) - 40} more (use --json)")
+        _emit(ctx, data, "\n".join(lines))
+        return
+    try:
+        st = (tr.stats.periods() if what == "periods" else tr.stats.widths(polarity) if what == "widths"
+              else tr.stats.duty())
+    except UnusableSignal as e:
+        raise CheckFailed(channel, what, None, 0, 0, f"no usable signal: {e}") from e
+    unit = "%" if what == "duty" else "s"
+    d = {"count": st.count, "mean": st.mean, "std": st.std, "min": st.min, "max": st.max, "pk_pk": st.pk_pk}
+    human = f"CH{channel} {what}: count={st.count}  " + "  ".join(
+        f"{k}={format_eng(v, unit).replace(' ', '')}" for k, v in d.items() if k != "count")
+    _emit(ctx, {"channel": channel, "what": what, **d}, human)
+
+
+@main.command()
+@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("item")
+@click.argument("limits")
+@click.option("--computed", is_flag=True, help="Compute from a captured waveform.")
+@click.option("--enable", is_flag=True, help="Turn the channel on for this command only.")
+@click.option("--wait", default=5.0, show_default=True, help="Seconds to wait for data/trigger.")
+@command
+def check(ctx, scope: Scope, channel, item, limits, computed, enable, wait):
+    """Pass/fail: dso check ch1 freq 990..1010. Exit 0 pass, 1 fail (incl. no signal), 2 error."""
+    low, high = parse_range(limits)
+    with _Enabled(scope, channel, enable):
+        r = scope.check(channel, item, low, high, computed=computed, timeout_s=wait)
+    _emit(ctx, {"channel": r.channel, "item": r.item, "value": r.value, "low": r.low, "high": r.high,
+                "passed": True},
+          f"PASS  CH{channel} {r.item} = {_fmt_value(r.item, r.value)}  (limits {low:g}..{high:g})")
+
+
+@main.command()
+@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("items", nargs=-1, required=True)
+@click.option("--every", default=0.5, show_default=True, help="Seconds between readings.")
+@click.option("--count", default=0, help="Stop after N readings (0 = until Ctrl-C).")
+@click.option("--computed", is_flag=True, help="Compute from captured waveforms.")
+@command
+def watch(ctx, scope: Scope, channel, items, every, count, computed):
+    """Live readout for troubleshooting (Ctrl-C to stop)."""
+    n = 0
+    while count == 0 or n < count:
+        m = scope.measure(channel, *items, computed=computed, invalid="none")
+        stamp = time.strftime("%H:%M:%S")
+        _emit(ctx, {"time": stamp, **m},
+              f"{stamp}  " + "  ".join(f"CH{channel} {k}={_fmt_value(k, v)}" for k, v in m.items()))
+        n += 1
+        if count == 0 or n < count:
+            time.sleep(every)
+
+
+@main.command()
+@click.argument("cmd")
+@command
+def raw(ctx, scope: Scope, cmd):
+    """Send any SCPI command (dso raw ":TIMebase:SCALe?")."""
+    reply = scope.raw(cmd)
+    _emit(ctx, {"command": cmd, "reply": reply}, reply if reply is not None else "ok")
+
+
+if __name__ == "__main__":
+    main()

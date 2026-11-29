@@ -1,0 +1,305 @@
+"""The capture library: one .npz per capture plus a .json sidecar with name, notes, settings, analyses."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+
+from ..waveform import Capture
+from . import trash
+from ._record_lock import record_lock
+from .config import atomic_write_text
+
+READ_TRIES, READ_DELAY = 5, 0.1
+_BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+# a capture being written: it ends in .npz (numpy insists), but it is never a capture of its own
+TMP_PREFIX = ".capture-tmp-"
+# Windows device names: "CON", "con.txt", "COM1.npz" ... open the device, never a file
+RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"}
+                           | {f"{p}{d}" for p in ("COM", "LPT") for d in "123456789¹²³"})
+
+
+def safe_name(name: str) -> str:
+    s = _BAD.sub("_", name)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = s[:80].rstrip(". ") or "capture"
+    base, dot, rest = s.partition(".")
+    if base.rstrip(" ").upper() in RESERVED_NAMES:
+        s = base.rstrip(" ") + "_" + dot + rest
+    return s
+
+
+@dataclass
+class CaptureRecord:
+    npz: Path
+    name: str
+    notes: str
+    created: datetime
+    points: int
+    channels: list[int]
+    settings: dict[str, str]
+    client: str
+    analyses: list[dict] = field(default_factory=list)
+    error: str | None = None
+    _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def sidecar(self) -> Path:
+        return self.npz.with_suffix(".json")
+
+    @property
+    def created_label(self) -> str:
+        return self.created.isoformat(sep=" ", timespec="seconds")
+
+    @property
+    def created_epoch_seconds(self) -> float:
+        """Sortable instant, interpreting a legacy naive datetime in the system's local timezone."""
+        try:
+            return self.created.timestamp()
+        except (OSError, OverflowError, ValueError):
+            # Windows cannot convert some legacy dates outside its local timestamp range.
+            return self.created.replace(tzinfo=timezone.utc).timestamp()
+
+    def load_capture(self) -> Capture:
+        return Capture.load(self.npz)
+
+
+def _same_run(a: dict, b: dict) -> bool:
+    """Same tool, channel and parameters (entries without a tool are never treated as the same run)."""
+    if a.get("tool") is None or b.get("tool") is None:
+        return a is b
+    return (a.get("tool"), a.get("channel"), a.get("params") or {}) == (b.get("tool"), b.get("channel"),
+                                                                        b.get("params") or {})
+
+
+def _write_sidecar(rec: CaptureRecord) -> None:
+    data = {"name": rec.name, "notes": rec.notes, "created": rec.created.isoformat(), "points": rec.points,
+            "channels": rec.channels, "settings": rec.settings, "client": rec.client, "analyses": rec.analyses}
+    atomic_write_text(rec.sidecar, json.dumps(data, indent=2))
+
+
+def _from_npz(npz: Path) -> CaptureRecord:
+    try:
+        cap = Capture.load(npz)
+        return CaptureRecord(npz, npz.stem, "", cap.timestamp, cap.points, sorted(cap.traces), {}, "", [])
+    except Exception as e:      # corrupt, truncated, not an npz...
+        try:
+            created = datetime.fromtimestamp(npz.stat().st_mtime)
+        except OSError:
+            created = datetime.fromtimestamp(0)
+        return CaptureRecord(npz, npz.stem, "", created, 0, [], {}, "", [], error=f"{type(e).__name__}: {e}")
+
+
+def _parse_sidecar(npz: Path, raw: bytes) -> CaptureRecord:
+    d = json.loads(raw.decode("utf-8"))
+    return CaptureRecord(
+        npz, str(d.get("name") or npz.stem), str(d.get("notes", "")), datetime.fromisoformat(d["created"]),
+        int(d["points"]), [int(c) for c in d["channels"]],
+        {str(k): str(v) for k, v in dict(d.get("settings", {})).items()}, str(d.get("client", "")),
+        list(d.get("analyses", [])))
+
+
+def _file_version(npz: Path) -> tuple[int, int, int, int]:
+    stat = npz.stat()
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def _check_current(rec: CaptureRecord) -> None:
+    try:
+        version = _file_version(rec.npz)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"{rec.npz.name} is no longer in the library") from exc
+    if rec._file_version is not None and version != rec._file_version:
+        raise OSError(f"{rec.npz.name} changed on disk. Reopen it from the library and try again.")
+
+
+def _record_for(npz: Path, bare_cache: dict | None = None) -> CaptureRecord:
+    try:
+        version = _file_version(npz)
+    except OSError:
+        return _from_npz(npz)
+    try:
+        rec = _parse_sidecar(npz, npz.with_suffix(".json").read_bytes())
+        return replace(rec, _file_version=version)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    hit = bare_cache.get(npz) if bare_cache is not None else None
+    if hit is not None and hit[0] == version:
+        return replace(hit[1], channels=list(hit[1].channels))
+    rec = _from_npz(npz)
+    rec._file_version = version
+    if bare_cache is None:
+        return rec
+    bare_cache[npz] = (version, rec)
+    return replace(rec, channels=list(rec.channels))
+
+
+def reload(rec: CaptureRecord) -> CaptureRecord:
+    """`rec` as stored now (a caller's record may predate analyses or a rename). Unreadable: `rec` itself."""
+    if rec.error or not rec.npz.exists():
+        return rec
+    fresh = _record_for(rec.npz)
+    return rec if fresh.error else fresh
+
+
+def _reserved(npz: Path) -> bool:
+    try:
+        return npz.stat().st_size == 0 and not npz.with_suffix(".json").exists()
+    except OSError:
+        return False
+
+
+def _write_capture(cap: Capture, npz: Path) -> None:
+    """The capture data, written atomically: a temp file in the same folder, then os.replace into place.
+
+    `Capture.save` truncates and rewrites the file it is given, so a crash (or a full disk) while it
+    writes would leave a half-written .npz in the library: it would be listed as a capture that cannot
+    be read, and the user's capture would be gone. The temp file is in the same folder (os.replace is
+    only atomic there) and never looks like a capture."""
+    tmp = npz.with_name(f"{TMP_PREFIX}{uuid.uuid4().hex}.npz")
+    try:
+        cap.save(tmp)
+        os.replace(tmp, npz)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Library:
+    def __init__(self, captures_dir: Path):
+        self.dir = Path(captures_dir)
+        self._lock = threading.RLock()
+        self._saving: set[Path] = set()         # npz files this library is writing: not listed yet
+        self._bare: dict[Path, tuple] = {}      # npz without sidecar -> (file version, record)
+
+    def save_capture(self, cap: Capture, *, name: str, notes: str = "", settings: dict[str, str],
+                     client: str = "Scope Desk") -> CaptureRecord:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        stem = f"{cap.timestamp:%Y-%m-%d_%H%M%S}_{safe_name(name)}"
+        npz, n = self.dir / f"{stem}.npz", 1
+        while True:                         # reserve the name atomically: concurrent saves never overwrite
+            if not npz.with_suffix(".json").exists():
+                try:
+                    with open(npz, "xb"):
+                        break
+                except FileExistsError:
+                    pass
+            n += 1
+            npz = self.dir / f"{stem}_{n}.npz"
+        with self._lock:
+            self._saving.add(npz)
+        published = False
+        try:
+            with record_lock(npz.with_suffix(".json")):
+                _write_capture(cap, npz)       # the data first: a failed sidecar leaves a listable capture
+                published = True
+                rec = CaptureRecord(npz, name, notes, cap.timestamp, cap.points, sorted(cap.traces),
+                                    dict(settings), client, [], _file_version=_file_version(npz))
+                _write_sidecar(rec)
+                return rec
+        except BaseException:
+            if not published:
+                try:
+                    npz.unlink()            # release the empty reservation after a failed save
+                except OSError:
+                    pass
+            raise
+        finally:
+            with self._lock:
+                self._saving.discard(npz)
+
+    def list_captures(self) -> list[CaptureRecord]:
+        """Every capture, newest first. A capture still being saved is left out: one this library writes,
+        or an empty reserved file without a sidecar (another Scope Desk is about to write it)."""
+        if not self.dir.is_dir():
+            return []
+        with self._lock:
+            saving = set(self._saving)
+        recs = [_record_for(p, self._bare) for p in self.dir.glob("*.npz")
+                if p not in saving and p.is_file() and not _reserved(p)
+                and not p.name.startswith(TMP_PREFIX)]
+        recs.sort(key=lambda r: (r.created_epoch_seconds, r.npz.name), reverse=True)
+        return recs
+
+    def open_external(self, path: Path) -> CaptureRecord:
+        return _record_for(Path(path))
+
+    def _fresh(self, rec: CaptureRecord) -> CaptureRecord:
+        """The record as stored on disk now (callers may hold a stale object). Without a sidecar: `rec`.
+        An unreadable sidecar raises instead: writing over it would wipe the user's entries, name and notes."""
+        side = rec.sidecar
+        if not side.exists():
+            if rec.error:
+                raise ValueError(f"{rec.npz} is not a usable capture: {rec.error}")
+            return rec
+        for attempt in range(READ_TRIES):
+            try:
+                return replace(_parse_sidecar(rec.npz, side.read_bytes()), _file_version=rec._file_version)
+            except OSError as e:                # transient (OneDrive / antivirus lock): try again
+                err = e
+                if attempt < READ_TRIES - 1:
+                    time.sleep(READ_DELAY)
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                err = e
+                break
+        raise OSError(f"couldn't read {side}; not overwriting it ({err})")
+
+    def _update(self, rec: CaptureRecord, change) -> CaptureRecord:
+        with record_lock(rec.sidecar):
+            _check_current(rec)
+            if _reserved(rec.npz):
+                raise OSError(f"{rec.npz.name} is an empty capture. If it is still saving, wait and try again.")
+            new = self._fresh(rec)
+            new = replace(new, analyses=list(new.analyses))
+            change(new)
+            _check_current(rec)            # also catch changes by programs outside Scope Desk
+            try:
+                _write_sidecar(new)
+            except PermissionError as exc:
+                raise OSError(f"Could not save changes to {rec.sidecar.name}. "
+                              f"Close any program using the file and check folder permissions. ({exc})") from exc
+        return new
+
+    def rename(self, rec: CaptureRecord, name: str) -> CaptureRecord:
+        return self._update(rec, lambda r: setattr(r, "name", name))
+
+    def set_notes(self, rec: CaptureRecord, notes: str) -> CaptureRecord:
+        return self._update(rec, lambda r: setattr(r, "notes", notes))
+
+    def add_analysis(self, rec: CaptureRecord, entry: dict) -> CaptureRecord:
+        """Record a run. A stored run of the same tool, channel and parameters is replaced (re-running a
+        tool doesn't pile up copies in the report), keeping its place in the list."""
+        def change(r: CaptureRecord) -> None:
+            same = next((i for i, e in enumerate(r.analyses) if isinstance(e, dict) and _same_run(e, entry)), None)
+            if same is None:
+                r.analyses.append(entry)
+            else:
+                r.analyses[same] = entry
+        new = self._update(rec, change)
+        rec.analyses[:] = new.analyses
+        return new
+
+    def remove_analysis(self, rec: CaptureRecord, entry: dict) -> CaptureRecord:
+        """Remove the stored run equal to `entry` (by tool, channel and parameters)."""
+        def change(r: CaptureRecord) -> None:
+            r.analyses[:] = [e for e in r.analyses if not (isinstance(e, dict) and _same_run(e, entry))]
+        new = self._update(rec, change)
+        rec.analyses[:] = new.analyses
+        return new
+
+    def delete(self, rec: CaptureRecord) -> None:
+        with record_lock(rec.sidecar):
+            _check_current(rec)
+            if _reserved(rec.npz):
+                raise OSError(f"{rec.npz.name} is an empty capture. If it is still saving, wait and try again.")
+            paths = [rec.npz] + ([rec.sidecar] if rec.sidecar.exists() else [])
+            trash.to_recycle_bin(paths)

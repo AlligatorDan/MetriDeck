@@ -1,0 +1,12 @@
+include README.md
+include CONTRIBUTING.md
+include pyproject.toml
+include examples/test_example_board.py
+include src/hantek_dso2000/desk/scope_desk.ico
+include src/hantek_dso2000/desk/help.html
+prune tests
+prune docs
+prune tools
+prune dso-artifacts
+prune .github
+prune .claude

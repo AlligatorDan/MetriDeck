@@ -1,0 +1,202 @@
+"""Report tab (Qt offscreen)."""
+import os
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtWidgets import QMessageBox  # noqa: E402
+
+from hantek_dso2000.desk import report_tab as rt  # noqa: E402
+from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
+from hantek_dso2000.desk.report import SECTIONS  # noqa: E402
+from hantek_dso2000.desk.window import MainWindow  # noqa: E402
+
+from .conftest import make_capture  # noqa: E402
+from .test_window import GREEN, StubWorker  # noqa: E402
+
+
+class Rig:
+    def __init__(self, qtbot, tmp_path):
+        self.cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                              reports_dir=tmp_path / "reports")
+        self.win = MainWindow(self.cfg, StubWorker())
+        qtbot.addWidget(self.win)
+        self.win.worker.status_changed.emit(GREEN)
+        self.tab, self.qtbot = self.win.report_tab, qtbot
+
+    def save(self, name="cap"):
+        rec = self.win.library.save_capture(make_capture(), name=name, settings={})
+        self.tab.refresh()
+        self.win.lister.wait()                  # the listing runs in the background
+        return rec
+
+    def check(self, row, on=True):
+        self.tab.capture_list.item(row).setCheckState(Qt.Checked if on else Qt.Unchecked)
+
+    def export(self):
+        self.tab.export_button.click()
+        self.qtbot.waitUntil(lambda: not self.tab._tasks)
+
+
+@pytest.fixture
+def rig(qtbot, tmp_path):
+    return Rig(qtbot, tmp_path)
+
+
+def test_tab_installed(rig):
+    assert rig.win.tabs.widget(2) is rig.tab and rig.win.tabs.tabText(2) == "Report"
+
+
+def test_sections_default_and_remembered(rig, qtbot, tmp_path):
+    ticks = {k: rig.tab.section_boxes[k].isChecked() for k in SECTIONS}
+    assert ticks == {k: d for k, (_l, d) in SECTIONS.items()}
+    rig.tab.section_boxes["histogram_chart"].setChecked(True)
+    rig.tab.section_boxes["details"].setChecked(False)
+    assert rig.cfg.report_sections["histogram_chart"] is True and rig.cfg.report_sections["details"] is False
+    assert DeskConfig.load(tmp_path / "cfg.json").report_sections == rig.cfg.report_sections
+    again = rt.ReportTab(rig.win.library, rig.cfg, lambda: None)
+    qtbot.addWidget(again)
+    assert again.section_boxes["histogram_chart"].isChecked() and not again.section_boxes["details"].isChecked()
+
+
+def test_no_capture_selected_disables_export(rig):
+    assert not rig.tab.export_button.isEnabled()
+    rig.save()
+    assert not rig.tab.export_button.isEnabled()         # listed, not ticked
+    rig.check(0)
+    assert rig.tab.export_button.isEnabled()
+    rig.tab.name_edit.setText("   ")
+    assert not rig.tab.export_button.isEnabled()
+    rig.tab.name_edit.setText("r")
+    rig.check(0, False)
+    assert not rig.tab.export_button.isEnabled()
+
+
+def test_current_capture_prechecked_on_first_show(rig):
+    a = rig.save("a")
+    rig.win.current_record = a
+    rig.save("b")
+    rig.win.tabs.setCurrentIndex(2)
+    rig.win.lister.wait()
+    rig.win.show()
+    rig.win.lister.wait()
+    checked = [rig.tab.capture_list.item(i).checkState() == Qt.Checked for i in range(2)]
+    assert sorted(checked) == [False, True]
+    assert rig.tab.capture_list.item(0).text().find("b") >= 0       # newest first
+    assert checked[1] is True and checked[0] is False               # "a" (current) is the checked one
+
+
+def test_current_capture_prechecked_when_window_was_shown_on_another_tab(rig):
+    """Qt delivers showEvent to a hidden tab page when the window first shows (found on hardware)."""
+    rig.win.show()
+    rig.win.lister.wait()
+    rec = rig.save("a")
+    rig.win.current_record = rec
+    rig.win.tabs.setCurrentIndex(2)
+    rig.win.lister.wait()
+    assert [r.npz for r in rig.tab._checked()] == [rec.npz]
+    rig.tab.capture_list.item(0).setCheckState(Qt.Unchecked)
+    rig.win.tabs.setCurrentIndex(0)
+    rig.win.lister.wait()
+    rig.win.tabs.setCurrentIndex(2)                                 # same current capture: the user's choice stays
+    rig.win.lister.wait()
+    assert rig.tab._checked() == []
+
+
+def test_errored_record_disabled(rig):
+    rec = rig.save("good")
+    rec.npz.with_suffix(".json").unlink()
+    rec.npz.write_bytes(b"not an npz")
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    it = rig.tab.capture_list.item(0)
+    assert not (it.flags() & Qt.ItemIsEnabled) and it.toolTip()
+
+
+def test_export_runs_and_enables_buttons(rig, monkeypatch):
+    calls = []
+    monkeypatch.setattr(rt.os, "startfile", lambda p: calls.append(str(p)), raising=False)
+    rig.save()
+    rig.check(0)
+    rig.tab.name_edit.setText("my run")
+    assert not rig.tab.open_button.isEnabled() and not rig.tab.folder_button.isEnabled()
+    rig.export()
+    folder = next(rig.cfg.reports_dir.iterdir())
+    assert (folder / "my run.xlsx").exists()
+    assert str(folder) in rig.tab.status_label.text() and rig.tab.status_label.text().startswith("Report saved to")
+    assert rig.tab.export_button.isEnabled() and not rig.tab.progress.isVisible()
+    assert rig.tab.open_button.isEnabled() and rig.tab.folder_button.isEnabled()
+    rig.tab.open_button.click()
+    rig.tab.folder_button.click()
+    assert calls == [str(folder / "my run.xlsx"), str(folder)]
+
+
+def test_export_busy_state(rig, monkeypatch):
+    import threading
+    gate = threading.Event()
+    real = rt.export_report
+    monkeypatch.setattr(rt, "export_report", lambda *a, **k: (gate.wait(5), real(*a, **k))[1])
+    rig.save()
+    rig.check(0)
+    rig.tab.export_button.click()
+    assert not rig.tab.export_button.isEnabled() and rig.tab.status_label.text() == "Exporting…"
+    assert not rig.tab.progress.isHidden()
+    gate.set()
+    rig.qtbot.waitUntil(lambda: not rig.tab._tasks)
+    assert rig.tab.progress.isHidden()
+
+
+def test_export_error_shows_message(rig, monkeypatch):
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: shown.append(a[2]))
+
+    def boom(*a, **k):
+        raise PermissionError("Cannot write C:/x/r.xlsx: denied. Is it open in Excel?")
+    monkeypatch.setattr(rt, "export_report", boom)
+    rig.save()
+    rig.check(0)
+    rig.export()
+    assert len(shown) == 1 and "C:/x/r.xlsx" in shown[0]
+    assert not rig.tab.open_button.isEnabled() and not rig.tab.folder_button.isEnabled()
+    assert rig.tab.export_button.isEnabled()
+
+    monkeypatch.setattr(rt, "export_report", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad")))
+    rig.export()
+    assert shown[1] == "ValueError: bad"
+
+
+def test_refreshes_on_capture_saved_and_keeps_checks(rig):
+    a = rig.save("a")
+    rig.check(0)
+    rig.win.capture_tab.capture_saved.emit(rig.win.library.save_capture(make_capture(), name="b", settings={}))
+    rig.win.lister.wait()
+    assert rig.tab.capture_list.count() == 2
+    checked = [i for i in range(2) if rig.tab.capture_list.item(i).checkState() == Qt.Checked]
+    assert len(checked) == 1 and rig.tab.capture_list.item(checked[0]).data(Qt.UserRole).npz == a.npz
+
+
+def test_current_capture_prechecked_when_the_listing_arrives_after_the_switch(rig, monkeypatch):
+    """Switch to Report while a (slow) listing is still running: the capture is ticked once it lands."""
+    import threading
+    rig.win.show()
+    rec = rig.save("a")
+    rig.win.current_record = rec
+    gate, entered = threading.Event(), threading.Event()
+    real = rig.win.library.list_captures
+
+    def slow():
+        entered.set()
+        gate.wait(10)
+        return real()
+    monkeypatch.setattr(rig.win.library, "list_captures", slow)
+    rig.win.lister.refresh()
+    rig.qtbot.waitUntil(entered.is_set)
+    rig.win.tabs.setCurrentIndex(2)                                 # nothing listed yet for this switch
+    assert rig.tab.capture_list.count() == 1                        # the old list; the new one is in flight
+    gate.set()
+    rig.win.lister.wait()
+    rig.qtbot.waitUntil(lambda: [r.npz for r in rig.tab._checked()] == [rec.npz])

@@ -1,0 +1,480 @@
+"""WaveformView: a pyqtgraph plot of a Capture, one voltage axis per channel, two time cursors and trigger marks.
+
+Like the scope's screen, each channel is drawn on 8 vertical divisions of its own V/div around its own
+offset (CH1 against the left axis, CH2 against the right one), so one grid serves both channels and each
+trace sits where the scope draws it. "Fit signals" scales each channel to its own signal instead. The axis
+labels carry the channel colour and its V/div and coupling. A title says what is shown (a Live frame or a
+saved capture) and a horizontal dashed line marks the edge-trigger level on its channel.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+
+from ..waveform import Capture, Trace
+from . import colours
+from .colours import trace_colours
+from .quantities import eng, points
+
+CH_COLOURS = trace_colours(True)                       # on the dark plot background
+CH_COLOURS_LIGHT = trace_colours(False)                # darker: readable on white
+DIM = 0.3                                              # strength of a channel that is not the one analysed
+DIM_LIGHT = 0.55                                       # on white: 0.3 left a pale ghost (about 1.5:1)
+DIVS = 4                                               # divisions above and below the centre line
+EMPTY_TEXT = "No capture yet. Press Capture (Space) or Live (L)."
+MAX_PAIRS = 20_000                                     # (min, max) pairs per channel on the screen
+NO_LIMIT = 1e307                                       # pyqtgraph's own "no limit" (None breaks log axes)
+
+
+def _display_data(tr: Trace) -> tuple[np.ndarray, np.ndarray]:
+    """The trace for the screen: at most `MAX_PAIRS` (min, max) pairs, in time order within each block,
+    and the time vector for those samples only.
+
+    The raw record is never copied: `Trace.time_from_trigger` builds a new array on every access, and at
+    the 8 M depth that is 64 MB per channel (twice per capture) on the GUI thread. The pairs keep the
+    true min/max envelope of the whole record, so no peak is lost."""
+    n = len(tr.volts)
+    if n <= 2 * MAX_PAIRS:
+        return (np.arange(n) - tr.trigger_index) / tr.srate, tr.volts
+    k = -(-n // MAX_PAIRS)                       # the block size (ceil)
+    m = n // k
+    blocks = tr.volts[: m * k].reshape(m, k)     # a view: the record itself is not copied
+    lo_i, hi_i = blocks.argmin(axis=1), blocks.argmax(axis=1)
+    first = np.minimum(lo_i, hi_i)
+    second = np.maximum(lo_i, hi_i)
+    base = np.arange(m) * k
+    idx = np.empty(2 * m, dtype=np.int64)
+    idx[0::2], idx[1::2] = base + first, base + second
+    return (idx - tr.trigger_index) / tr.srate, tr.volts[idx]
+
+
+def _time_span(tr: Trace) -> tuple[float, float]:
+    """The first and the last time of the record, relative to the trigger (no array is built)."""
+    n = len(tr.volts)
+    return (-tr.trigger_index / tr.srate, (n - 1 - tr.trigger_index) / tr.srate)
+
+
+def trace_colours(dark: bool) -> dict[int, str]:
+    return CH_COLOURS if dark else CH_COLOURS_LIGHT
+
+
+def _capture_span(traces: dict[int, Trace]) -> tuple[float, float]:
+    """The time the record covers, over every channel."""
+    spans = [_time_span(tr) for tr in traces.values()]
+    return min(a for a, _ in spans), max(b for _, b in spans)
+
+
+def toggle_style(dark: bool, side: str) -> str:
+    """One side ('left' or 'right') of a two-way toggle: the checked side filled (inverted), the other plain."""
+    on_fill, on_text = colours.TOGGLE_ON[dark]
+    off_fill, off_text, border = colours.TOGGLE_OFF[dark]
+    hover = colours.TOGGLE_HOVER[dark]
+    corners = ("border-top-left-radius: 3px; border-bottom-left-radius: 3px; border-right: none;"
+               if side == "left" else "border-top-right-radius: 3px; border-bottom-right-radius: 3px;")
+    return (f"QPushButton {{ background-color: {off_fill}; color: {off_text}; border: 1px solid {border}; "
+            f"padding: 4px 12px; {corners} }}"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+            f"QPushButton:checked {{ background-color: {on_fill}; color: {on_text}; border-color: {on_fill}; "
+            f"font-weight: 600; }}"
+            f"QPushButton:focus {{ border: 1px solid {colours.CAPTURE_FILL}; }}"
+            f"QPushButton:disabled {{ color: {colours.muted(dark)}; }}"
+            f"QPushButton:checked:disabled {{ background-color: {border}; border-color: {border}; }}")
+
+
+_THEMES = {True: ("#1e1e1e", "#c8c8c8"), False: ("#ffffff", "#202020")}
+_AXIS = {1: "left", 2: "right"}
+# A and B differ in lightness (told apart without colour vision), and both stand out from the background
+CURSOR_COLOURS = {True: ("#f0f0f0", "#9a9a9a"), False: ("#202020", "#808080")}
+
+
+def _setting(settings: dict, key: str):
+    try:
+        return float(settings[key])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def channel_label(ch: int, settings: dict | None) -> str:
+    """'CH1 (V) · 2 V/div · DC' (just 'CH1 (V)' when the settings are unknown)."""
+    s = settings or {}
+    parts = [f"CH{ch} (V)"]
+    vdiv = _setting(s, f":CHANnel{ch}:SCALe")
+    if vdiv is not None:
+        parts.append(f"{eng(vdiv, 'V')}/div")
+    coupling = s.get(f":CHANnel{ch}:COUPling")
+    if coupling:
+        parts.append(str(coupling).strip().upper())
+    return " · ".join(parts)
+
+
+def capture_title(name: str | None, cap: Capture) -> str:
+    """'Cal square 400K · 400 k points · 50 MSa/s' (a saved capture) or 'Live (not saved)' style titles."""
+    first = next(iter(cap.traces.values()), None)
+    bits = [name] if name else []
+    bits.append(f"{points(cap.points)} points")
+    if first is not None:
+        bits.append(f"{eng(first.srate, 'Sa/s')}")
+    if cap.fresh is not True:
+        bits.append(cap.freshness_label)
+    return " · ".join(bits)
+
+
+def division_range(tr: Trace) -> tuple[float, float] | None:
+    """The voltages at the bottom and top of the scope's screen for this trace (None: scale unknown)."""
+    if not tr.vdiv or tr.vdiv <= 0:
+        return None
+    centre = -tr.offset                                 # volts = counts * vdiv / 25 - offset
+    return centre - DIVS * tr.vdiv, centre + DIVS * tr.vdiv
+
+
+def _blend(colour: str, bg: str, strength: float) -> QColor:
+    c, b = QColor(colour), QColor(bg)
+    return QColor.fromRgbF(*(strength * x + (1 - strength) * y for x, y in zip(c.getRgbF()[:3], b.getRgbF()[:3])))
+
+
+class WaveformView(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.plot = pg.PlotWidget()
+        self.plot.showGrid(x=True, y=True, alpha=0.25)
+        self.plot.setLabel("bottom", "Time, 0 = trigger", units="s")
+        item = self.plot.getPlotItem()
+        item.showAxis("right")
+        for name in ("left", "right"):
+            item.getAxis(name).enableAutoSIPrefix(False)
+        self.vb2 = pg.ViewBox()                         # CH2's own vertical scale, same time axis
+        item.scene().addItem(self.vb2)
+        item.getAxis("right").linkToView(self.vb2)
+        self.vb2.setXLink(item)
+        item.vb.sigResized.connect(self._sync_views)
+        self._views = {1: item.vb, 2: self.vb2}
+        self.curves: dict[int, pg.PlotDataItem] = {}
+        self.colours = CH_COLOURS
+        self._dark = True
+        self._bg, self._fg = _THEMES[True]
+        self._traces: dict[int, Trace] = {}
+        self._envelope: dict[int, tuple[float, float]] = {}    # the whole record's min and max per channel
+        self._settings: dict = {}
+        self._emphasis: int | None = None
+        self.fitted = False                             # False: the scope's divisions; True: fitted to signals
+        self.trigger_marker = pg.InfiniteLine(pos=0, angle=90, movable=False,
+                                              pen=pg.mkPen("#888888", style=Qt.DashLine))
+        self.plot.addItem(self.trigger_marker)
+        self.level_marker = pg.InfiniteLine(pos=0, angle=0, movable=False)
+        self.level_marker.hide()
+        self._level_view = None
+        self._level_ch: int | None = None
+        self.cursors = [pg.InfiniteLine(pos=0.0, angle=90, movable=True, label=n,
+                                        labelOpts={"position": 0.95}) for n in ("A", "B")]
+        for c in self.cursors:
+            c.sigPositionChanged.connect(self._update_readout)
+            self.plot.addItem(c)
+        self.empty_label = QLabel(EMPTY_TEXT, self.plot)
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.readout = QLabel("")
+        self.readout.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.readout.setWordWrap(True)
+        # one two-way toggle: the filled side is the vertical scaling in use (clicking it again shows the
+        # whole capture once more)
+        self.reset_button = QPushButton("Scope view")
+        self.reset_button.setToolTip("The scope's 8 divisions per channel and the whole capture (Shift+F)")
+        self.reset_button.clicked.connect(self.reset_view)
+        self.fit_button = QPushButton("Fit signals")
+        self.fit_button.setToolTip("Scale each channel to its own signal and show the whole capture (F)")
+        self.fit_button.clicked.connect(self.fit)
+        self._mode = QButtonGroup(self)
+        for b in (self.reset_button, self.fit_button):
+            b.setCheckable(True)
+            self._mode.addButton(b)
+        self.reset_button.setChecked(True)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.plot, 1)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.readout, 1)
+        toggle = QHBoxLayout()
+        toggle.setSpacing(0)
+        toggle.addWidget(self.reset_button)
+        toggle.addWidget(self.fit_button)
+        bottom.addLayout(toggle)
+        lay.addLayout(bottom)
+        self.apply_theme(True)
+        self._label_axes()
+        self._show_empty()
+
+    def _sync_views(self) -> None:
+        item = self.plot.getPlotItem()
+        self.vb2.setGeometry(item.vb.sceneBoundingRect())
+        self.vb2.linkedViewChanged(item.vb, self.vb2.XAxis)
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self.empty_label.setGeometry(0, 0, self.plot.width(), self.plot.height())
+
+    def set_empty_text(self, text: str) -> None:
+        self.empty_label.setText(text)
+
+    def _show_empty(self) -> None:
+        empty = not self._traces
+        self.empty_label.setVisible(empty)
+        self.empty_label.setGeometry(0, 0, self.plot.width(), self.plot.height())
+        for c in self.cursors:
+            c.setVisible(not empty)
+        self.trigger_marker.setVisible(not empty)
+        for name in ("bottom",):
+            self.plot.getAxis(name).setStyle(showValues=not empty)
+        self.fit_button.setEnabled(not empty)
+        self.reset_button.setEnabled(not empty)
+        if empty:
+            self.readout.setText("")
+
+    # ---- appearance ---------------------------------------------------------------------------
+    def apply_theme(self, dark: bool) -> None:
+        bg, fg = _THEMES[bool(dark)]
+        self._dark, self._bg, self._fg = bool(dark), bg, fg
+        self.plot.setBackground(bg)
+        for name in ("left", "bottom", "right"):
+            ax = self.plot.getAxis(name)
+            ax.setPen(fg)
+            ax.setTextPen(fg)
+        item = self.plot.getPlotItem()
+        item.setTitle(item.titleLabel.text or None, color=fg, size="10pt")      # re-rendered in the new colour
+        self.empty_label.setStyleSheet(f"color: {fg}; font-size: 13pt; background: transparent;")
+        for c, colour in zip(self.cursors, CURSOR_COLOURS[self._dark]):
+            c.setPen(pg.mkPen(colour, width=1))
+            c.label.setColor(colour)
+        self.colours = trace_colours(dark)
+        self.reset_button.setStyleSheet(toggle_style(self._dark, "left"))
+        self.fit_button.setStyleSheet(toggle_style(self._dark, "right"))
+        self.set_emphasis(self._emphasis)
+        self._label_axes()
+        self._place_level_marker()
+
+    def _label_axes(self) -> None:
+        for ch, side in _AXIS.items():
+            ax = self.plot.getAxis(side)
+            shown = ch in self._traces
+            ax.setStyle(showValues=shown)
+            ax.setLabel(channel_label(ch, self._settings) if shown else "",
+                        color=self.colours.get(ch, self._fg) if shown else self._fg)
+            ax.setPen(pg.mkPen(self._fg))                          # the grid follows the axis pen: keep it neutral
+            ax.setTextPen(pg.mkPen(self.colours.get(ch, self._fg) if shown else self._fg))
+        # one horizontal grid: CH1's, or CH2's when it is alone (both sit on the same divisions)
+        grid_ch = 1 if 1 in self._traces or 2 not in self._traces else 2
+        self.plot.getAxis("left").setGrid(int(0.25 * 255) if grid_ch == 1 else False)
+        self.plot.getAxis("right").setGrid(int(0.25 * 255) if grid_ch == 2 else False)
+
+    def set_title(self, title: str | None) -> None:
+        self.plot.setTitle(title or None, color=self._fg, size="10pt")
+
+    def set_info(self, title: str | None = None, settings: dict | None = None) -> None:
+        """Set the plot title and the reference settings used to draw it."""
+        self.set_title(title)
+        self.plot.getPlotItem().titleLabel.setToolTip("")
+        self._settings = dict(settings or {})
+        self._label_axes()
+        self._place_level_marker()
+
+    def set_capture_info(self, name: str | None, cap: Capture, panel_settings: dict | None = None,
+                         *, live: bool = False) -> None:
+        title = capture_title(name, cap)
+        if live:
+            title = "Live (not saved) · " + title
+        reference = panel_settings if cap.fresh is True else None
+        settings = dict(reference or {})
+        for ch, trace in cap.traces.items():
+            settings[f":CHANnel{ch}:SCALe"] = trace.vdiv
+        if reference:
+            title += " · Panel reference"
+        self.set_info(title, settings)
+        if reference:
+            tip = ("Coupling and trigger level are panel readings and may differ from acquisition settings. "
+                   "Sample rate and V/div come from the waveform.")
+        elif cap.fresh is False:
+            tip = "The frame may predate the current settings. Voltage conversion uses the current channel offsets."
+        elif cap.fresh is None:
+            tip = "This capture file has no acquisition freshness metadata."
+        else:
+            return
+        self.plot.getPlotItem().titleLabel.setToolTip(tip)
+
+    def title(self) -> str:
+        return self.plot.getPlotItem().titleLabel.text
+
+    def set_emphasis(self, channel: int | None) -> None:
+        """Dim every channel but `channel` (None: all at full strength), its trigger-level line included."""
+        self._emphasis = channel
+        for ch, curve in self.curves.items():
+            colour = QColor(self.colours.get(ch, "#888888"))
+            if channel is not None and ch != channel:
+                colour = _blend(colour.name(), self._bg, self._dim())  # an opaque pen: overlapping strokes don't add up
+            curve.setPen(pg.mkPen(colour, width=1))
+        self._colour_level()
+
+    def _dim(self) -> float:
+        return DIM if getattr(self, "_dark", True) else DIM_LIGHT
+
+    def _colour_level(self) -> None:
+        ch = self._level_ch
+        if ch is None:
+            return
+        colour = QColor(self.colours.get(ch, "#888888"))
+        if self._emphasis is not None and ch != self._emphasis:
+            colour = _blend(colour.name(), self._bg, self._dim())
+        self.level_marker.setPen(pg.mkPen(colour, style=Qt.DashLine, width=1))
+
+    def _place_level_marker(self) -> None:
+        level = _setting(self._settings, ":TRIGger:EDGe:LEVel")
+        src = str(self._settings.get(":TRIGger:EDGe:SOURce", "")).strip()[-1:]
+        mode = str(self._settings.get(":TRIGger:MODE", "EDGE")).strip().upper()
+        ch = int(src) if src in ("1", "2") else None
+        if self._level_view is not None:
+            self._level_view.removeItem(self.level_marker)
+            self._level_view = None
+        self._level_ch = None
+        if level is None or ch is None or ch not in self.curves or not mode.startswith("EDGE"):
+            self.level_marker.hide()                    # another trigger mode: the edge level is not in use
+            return
+        self._level_view = self._views[ch]
+        self._level_view.addItem(self.level_marker, ignoreBounds=True)
+        self._level_ch = ch
+        self._colour_level()
+        self.level_marker.setValue(level)
+        self.level_marker.show()
+
+    # ---- data ---------------------------------------------------------------------------------
+    def clear(self) -> None:
+        for ch in list(self.curves):
+            self._views.get(ch, self._views[1]).removeItem(self.curves.pop(ch))
+        self._traces = {}
+        self._envelope = {}
+        self._limit_time(None)
+        self.plot.setTitle(None)
+        self._label_axes()
+        self._place_level_marker()
+        self._show_empty()
+
+    def show_capture(self, cap: Capture) -> None:
+        for ch in [c for c in self.curves if c not in cap.traces]:
+            curve = self.curves.pop(ch)
+            self._views.get(ch, self._views[1]).removeItem(curve)
+        new = set(cap.traces) != set(self._traces)
+        self._traces = dict(cap.traces)
+        self._envelope = {}
+        for ch, tr in cap.traces.items():
+            curve = self.curves.get(ch)
+            if curve is None:
+                curve = pg.PlotDataItem(pen=pg.mkPen(self.colours.get(ch, "#888888"), width=1), name=f"CH{ch}")
+                curve.setDownsampling(auto=True, method="peak")
+                curve.setClipToView(True)
+                self._views.get(ch, self._views[1]).addItem(curve)
+                self.curves[ch] = curve
+            t, v = _display_data(tr)          # decimated: the raw record is never copied here
+            self._envelope[ch] = (float(v.min()), float(v.max()))
+            curve.setData(t, v, skipFiniteCheck=True)
+        self.set_emphasis(self._emphasis)
+        self._scale_vertical()
+        if cap.traces:
+            t0, t1 = _capture_span(cap.traces)
+            self._limit_time(None)                      # the last capture's limits must not clip this one
+            self.plot.setXRange(t0, t1, padding=0)
+            span = t1 - t0
+            if new or all(c.value() == 0.0 for c in self.cursors) or not all(
+                    t0 <= c.value() <= t1 for c in self.cursors):
+                for c, f in zip(self.cursors, (-0.1, 0.1)):
+                    c.setValue(f * span)
+            self._limit_time((t0, t1))
+        else:
+            self._limit_time(None)
+        self._label_axes()
+        self._place_level_marker()
+        self._show_empty()
+        self._update_readout()
+
+    def _scale_vertical(self) -> None:
+        """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions."""
+        for ch, side in _AXIS.items():
+            ax, vb, tr = self.plot.getAxis(side), self._views[ch], self._traces.get(ch)
+            rng = division_range(tr) if tr is not None and not self.fitted else None
+            if tr is None:
+                ax.setTicks(None)
+                continue
+            if rng is None:                             # fitted, or the scale is unknown
+                ax.setTicks(None)
+                v = tr.volts
+                if len(v):
+                    lo, hi = self._envelope.get(ch) or (float(np.min(v)), float(np.max(v)))
+                    pad = max((hi - lo) * 0.08, 1e-3)
+                    vb.setYRange(lo - pad, hi + pad, padding=0)
+                continue
+            lo, hi = rng
+            vb.setYRange(lo, hi, padding=0.02)
+            ticks = [(lo + k * tr.vdiv, f"{lo + k * tr.vdiv:.4g}") for k in range(2 * DIVS + 1)]
+            ax.setTicks([ticks, []])
+
+    def _limit_time(self, span: tuple[float, float] | None) -> None:
+        """Keep zoom, pan and the cursors within the captured record (None: no limits, nothing shown)."""
+        if span is None or not span[1] > span[0]:
+            for vb in self._views.values():
+                vb.setLimits(xMin=-NO_LIMIT, xMax=NO_LIMIT, maxXRange=None)
+            bounds = (None, None)
+        else:
+            t0, t1 = span
+            for vb in self._views.values():
+                vb.setLimits(xMin=t0, xMax=t1, maxXRange=t1 - t0)
+            bounds = (t0, t1)
+        for c in self.cursors:
+            c.setBounds(bounds)
+
+    def zoom_to(self, t0: float, t1: float) -> None:
+        self.plot.setXRange(t0, t1, padding=0)
+
+    def _full_time(self) -> None:
+        if self._traces:
+            t0, t1 = _capture_span(self._traces)
+            self.plot.setXRange(t0, t1, padding=0)
+
+    def _set_mode(self, fitted: bool) -> None:
+        self.fitted = fitted
+        (self.fit_button if fitted else self.reset_button).setChecked(True)
+
+    def fit(self) -> None:
+        """Whole capture, each channel scaled to its own signal."""
+        self._set_mode(True)
+        self._full_time()
+        self._scale_vertical()
+
+    def reset_view(self) -> None:
+        """Whole capture on the scope's divisions."""
+        self._set_mode(False)
+        self._full_time()
+        self._scale_vertical()
+
+    def set_cursors(self, t1: float, t2: float) -> None:
+        self.cursors[0].setValue(t1)
+        self.cursors[1].setValue(t2)
+        self._update_readout()
+
+    def _value_at(self, tr: Trace, t: float) -> float:
+        i = int(round(t * tr.srate)) + tr.trigger_index
+        return float(tr.volts[min(max(i, 0), len(tr.volts) - 1)])
+
+    def _update_readout(self, *_a) -> None:
+        if not self._traces:
+            self.readout.setText("")
+            return
+        t1, t2 = (c.value() for c in self.cursors)
+        dt = t2 - t1
+        text = f"Δt = {eng(dt, 's')}"
+        if dt:
+            text += f" (1/Δt = {eng(abs(1 / dt), 'Hz')})"
+        text += f"   A = {eng(t1, 's')}, B = {eng(t2, 's')}"
+        for ch, tr in sorted(self._traces.items()):
+            a, b = self._value_at(tr, t1), self._value_at(tr, t2)
+            text += f"   CH{ch} ΔV = {eng(b - a, 'V')} (A {eng(a, 'V')}, B {eng(b, 'V')})"
+        self.readout.setText(text)
+        self.readout.setToolTip("Drag the A and B cursors on the plot")

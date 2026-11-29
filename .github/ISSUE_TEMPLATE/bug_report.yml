@@ -1,0 +1,83 @@
+name: Bug report
+description: Report a problem with Scope Desk, the dso CLI, the scope service, or the Python API
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please share your versions, reproduction steps, and **sanitized** diagnostics.
+        In Scope Desk, use **Help -> Copy diagnostics** — it omits serial numbers, local paths, and service tokens.
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App / package version
+      description: Version shown in Scope Desk title bar, Copy diagnostics, or `python -m pip show hantek_dso2000`.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware_firmware
+    attributes:
+      label: Oscilloscope model and firmware (or simulator / demo mode)
+      description: Model and firmware from `*IDN?` or `dso info` (omit your serial number), or write "Demo / simulator".
+      placeholder: "Hantek DSO2D15, firmware 3.0.0(230831.00)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Installation method
+      options:
+        - Release wheel with desktop extra ([gui])
+        - Release wheel (CLI / Python API only)
+        - Source distribution (sdist)
+        - Editable Git checkout (contributor)
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Windows and Python version
+      placeholder: "Windows 11 23H2 (x64), Python 3.10.11"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact command or Scope Desk actions, and whether another client (CLI, pytest, Scope Desk) was running.
+      placeholder: |
+        1. Launch `scope-desk` (or run `dso ...`)
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized diagnostics and logs
+      description: Paste output from Scope Desk **Help -> Copy diagnostics** (and optional redacted excerpts from `dso-service --status` or `service.log`). Remove any serial numbers, usernames, local paths, and service tokens.
+      render: text
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: Sanitization check
+      options:
+        - label: I have removed oscilloscope serial numbers, local workstation paths, and service tokens from this report.
+          required: true

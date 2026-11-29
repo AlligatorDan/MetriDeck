@@ -1,0 +1,246 @@
+"""Library tab (Qt offscreen)."""
+import os
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
+
+from hantek_dso2000.desk import library as lib_mod  # noqa: E402
+from hantek_dso2000.desk import library_tab as lt  # noqa: E402
+from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
+from hantek_dso2000.desk.window import MainWindow  # noqa: E402
+
+from .conftest import make_capture  # noqa: E402
+from .test_window import GREEN, StubWorker  # noqa: E402
+
+
+class Rig:
+    def __init__(self, qtbot, tmp_path):
+        self.cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                              reports_dir=tmp_path / "reports")
+        self.win = MainWindow(self.cfg, StubWorker())
+        qtbot.addWidget(self.win)
+        self.win.worker.status_changed.emit(GREEN)
+        self.tab, self.tmp = self.win.library_tab, tmp_path
+
+    def save(self, name="cap"):
+        rec = self.win.library.save_capture(make_capture(), name=name, settings={})
+        self.tab.refresh()
+        self.win.lister.wait()                  # the listing runs in the background
+        return rec
+
+
+@pytest.fixture
+def rig(qtbot, tmp_path):
+    return Rig(qtbot, tmp_path)
+
+
+def test_lists_captures_and_reports(rig):
+    rig.save("alpha")
+    rig.save("beta")
+    (rig.cfg.reports_dir / "2026-11-18_0930_first").mkdir(parents=True)
+    (rig.cfg.reports_dir / "stray.txt").write_text("x")
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    t = rig.tab.captures_table
+    assert t.rowCount() == 2 and rig.win.tabs.widget(3) is rig.tab
+    names = {t.item(r, 1).text() for r in range(2)}
+    assert names == {"alpha", "beta"}
+    row = next(r for r in range(2) if t.item(r, 1).text() == "alpha")
+    assert t.item(row, 2).text() == "4 k" and t.item(row, 3).text() == "CH1, CH2"
+    rt = rig.tab.reports_table
+    assert rt.rowCount() == 1 and rt.item(0, 0).text() == "2026-11-18 09:30" and rt.item(0, 1).text() == "first"
+
+
+def test_rename_and_notes_saved(rig):
+    rec = rig.save("alpha")
+    t = rig.tab.captures_table
+    t.item(0, 1).setText("renamed")
+    t.item(0, lt.NOTES_COL).setText("some notes")
+    again = rig.win.library.list_captures()[0]
+    assert again.name == "renamed" and again.notes == "some notes"
+    assert again.npz == rec.npz
+
+
+def test_rename_failure_reverts_and_reports(rig, monkeypatch):
+    rig.save("alpha")
+
+    def boom(*a):
+        raise OSError("sidecar locked")
+    monkeypatch.setattr(rig.win.library, "rename", boom)
+    rig.tab.captures_table.item(0, 1).setText("nope")
+    assert rig.tab.captures_table.item(0, 1).text() == "alpha"
+    assert "sidecar locked" in rig.win.statusBar().currentMessage()
+
+
+def test_delete_asks_and_trashes(rig, monkeypatch):
+    rig.save("alpha")
+    calls = []
+    monkeypatch.setattr(lib_mod.trash, "to_recycle_bin", lambda p: calls.append(list(p)))
+    seen = []
+
+    def ask(parent, title, text, buttons, default):
+        seen.append(default)
+        return QMessageBox.StandardButton.No
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(ask))
+    rig.tab.captures_table.selectRow(0)
+    assert rig.tab.delete_button.isEnabled()
+    rig.tab.delete_button.click()
+    rig.win.lister.wait()
+    assert not calls and seen == [QMessageBox.StandardButton.No]
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a: QMessageBox.StandardButton.Yes))
+    rig.tab.delete_button.click()
+    rig.win.lister.wait()
+    assert len(calls) == 1 and calls[0][0].suffix == ".npz"
+
+
+def test_open_external_npz(rig, monkeypatch, qtbot):
+    """The file is read off the GUI thread (it is decompressed in full), so the record arrives later."""
+    other = rig.tmp / "elsewhere"
+    other.mkdir()
+    ext = lib_mod.Library(other).save_capture(make_capture(), name="outside", settings={})
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(ext.npz), "")))
+    with qtbot.waitSignal(rig.win.library_tab.open_requested, timeout=10000):
+        rig.tab.open_button.click()
+    assert rig.win.current_record.npz == ext.npz
+    assert rig.win.tabs.currentIndex() == 1
+    assert rig.win.analyse_tab._rec.npz == ext.npz
+
+
+def test_opening_a_capture_does_not_block_the_window(rig, monkeypatch, qtbot):
+    """A capture from elsewhere is decompressed in full: the window keeps running while it happens."""
+    import time
+
+    other = rig.tmp / "elsewhere"
+    other.mkdir()
+    ext = lib_mod.Library(other).save_capture(make_capture(), name="outside", settings={})
+    real = lib_mod.Capture.load
+
+    def slow_load(path):
+        time.sleep(0.5)                       # a deep capture takes seconds to decompress
+        return real(path)
+    monkeypatch.setattr(lib_mod.Capture, "load", staticmethod(slow_load))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(ext.npz), "")))
+    t0 = time.perf_counter()
+    rig.tab.open_button.click()
+    assert time.perf_counter() - t0 < 0.2     # the click did not wait for the file to be read
+    qtbot.waitUntil(lambda: rig.win.current_record is not None, timeout=10000)
+    assert rig.win.current_record.npz == ext.npz
+
+
+def test_corrupt_record_greyed(rig):
+    rig.save("good")
+    bad = rig.cfg.captures_dir / "2020-01-01_000000_bad.npz"
+    bad.write_bytes(b"not an npz")
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    t = rig.tab.captures_table
+    row = next(r for r in range(t.rowCount()) if "bad" in t.item(r, 1).text())
+    it = t.item(row, 1)
+    assert not it.flags() & Qt.ItemIsEditable and it.toolTip()
+    assert it.foreground().color() != t.item(0 if row else 1, 1).foreground().color()
+    t.selectRow(row)
+    assert rig.tab.delete_button.isEnabled()      # an unreadable file can still be deleted
+
+
+def test_change_folders_saved_and_shared(rig, monkeypatch, tmp_path):
+    new_c, new_r = tmp_path / "nc", tmp_path / "nr"
+    new_c.mkdir()
+    new_r.mkdir()
+    monkeypatch.setattr(lt.FoldersDialog, "ask", staticmethod(lambda *a: (new_c, new_r)))
+    rig.tab.folders_button.click()
+    rig.win.lister.wait()
+    assert rig.cfg.captures_dir == new_c and rig.win.library.dir == new_c
+    assert DeskConfig.load(tmp_path / "cfg.json").reports_dir == new_r
+    assert rig.win.report_tab.config.reports_dir == new_r
+    assert rig.tab.captures_table.rowCount() == 0
+
+
+def test_refreshes_on_capture_saved(rig):
+    rec = rig.win.library.save_capture(make_capture(), name="late", settings={})
+    rig.win.capture_tab.capture_saved.emit(rec)
+    rig.win.lister.wait()
+    assert rig.tab.captures_table.rowCount() == 1
+
+
+def test_helpers():
+    assert lt.report_time("2026-11-18_0930_x") == "2026-11-18 09:30"
+    assert lt.report_time("weird") == ""
+
+
+def test_long_names_are_not_cut_short(rig):
+    name = "Cal square + 2 kHz sine 400K"
+    rig.save(name)
+    t = rig.tab.captures_table
+    needed = t.fontMetrics().horizontalAdvance(name)
+    assert t.columnWidth(lt.NAME_COL) >= needed
+    assert t.item(0, lt.NAME_COL).toolTip() == name
+    rig.save("x" * 200)                             # very long: capped, the tooltip has the rest
+    assert t.columnWidth(lt.NAME_COL) == lt.NAME_MAX
+
+
+def test_empty_library_explains_itself(rig):
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    assert not rig.tab.empty_label.isHidden()
+    rig.save()
+    assert rig.tab.empty_label.isHidden()
+
+
+def test_sort_filter_double_click_and_add_to_report(rig):
+    rig.save("alpha 2")
+    rig.save("beta 1")
+    t = rig.tab.captures_table
+    rig.tab.filter_edit.setText("beta")
+    shown = [t.item(r, 1).text() for r in range(t.rowCount()) if not t.isRowHidden(r)]
+    assert shown == ["beta 1"]
+    rig.tab.filter_edit.setText("")
+    t.sortByColumn(1, Qt.AscendingOrder)
+    assert [t.item(r, 1).text() for r in range(t.rowCount())] == ["alpha 2", "beta 1"]
+    t.selectRow(1)
+    rig.tab.report_button.click()
+    assert rig.win.tabs.currentWidget() is rig.win.report_tab
+    rig.win.lister.wait()
+    ticked = [r.name for r in rig.win.report_tab._checked()]
+    assert ticked == ["beta 1"]
+    t.selectRow(0)
+    rig.tab.analyse_selected()                   # what a double-click does
+    assert rig.win.tabs.currentWidget() is rig.win.analyse_tab
+    assert rig.win.analyse_tab._rec.name == "alpha 2"
+
+# ---- colour ------------------------------------------------------------------------------------
+
+def _slots(icon):
+    from PySide6.QtCore import QSize
+    img = icon.pixmap(QSize(24, 10)).toImage()
+    return [img.pixelColor(x, 5) for x in (5, 17)]
+
+
+def test_channels_column_has_swatches(rig):
+    from PySide6.QtCore import QSize
+    rec = rig.win.library.save_capture(make_capture(channels=(2,)), name="ch2 only", settings={})
+    assert rec.channels == [2]
+    rig.save("both")
+    bad = rig.cfg.captures_dir / "2020-01-01_000000_bad.npz"
+    bad.write_bytes(b"not an npz")
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    t = rig.tab.captures_table
+    assert t.iconSize() == QSize(24, 10)
+    row = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    col = lt.CHANNELS_COL
+    both = t.item(row["both"], col)
+    assert both.text() == "CH1, CH2"
+    assert [p.name() for p in _slots(both.icon())] == ["#f2c744", "#3fc1f5"]
+    one = _slots(t.item(row["ch2 only"], col).icon())
+    assert one[0].alpha() == 0 and one[1].name() == "#3fc1f5"
+    bad_row = next(r for name, r in row.items() if "bad" in name)
+    assert t.item(bad_row, col).icon().isNull()
+    rig.tab.apply_theme(False)
+    assert _slots(t.item(row["both"], col).icon())[0].name() == "#b8860b"
+    assert t.item(bad_row, col).icon().isNull()

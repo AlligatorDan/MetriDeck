@@ -1,0 +1,419 @@
+"""Analyse tab (Qt offscreen)."""
+import os
+
+import numpy as np
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from datetime import datetime  # noqa: E402
+
+from hantek_dso2000.analysis import Event  # noqa: E402
+from hantek_dso2000.desk.config import DeskConfig  # noqa: E402
+from hantek_dso2000.desk.window import MainWindow  # noqa: E402
+from hantek_dso2000.waveform import Capture, Trace  # noqa: E402
+
+from .conftest import make_capture  # noqa: E402
+from .test_window import GREEN, StubWorker  # noqa: E402
+
+
+class Rig:
+    def __init__(self, qtbot, tmp_path):
+        self.win = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps"),
+                              StubWorker())
+        qtbot.addWidget(self.win)
+        self.win.worker.status_changed.emit(GREEN)
+        self.tab, self.qtbot = self.win.analyse_tab, qtbot
+
+    def save(self, cap=None, name="cap"):
+        return self.win.library.save_capture(cap or make_capture(), name=name, settings={})
+
+    def select(self, rec):
+        """Refresh the picker and pick `rec`; wait for its load to finish."""
+        self.tab.refresh()
+        self.win.lister.wait()                  # the listing runs in the background
+        for i in range(self.tab.capture_combo.count()):
+            d = self.tab.capture_combo.itemData(i)
+            if d is not None and d.npz == rec.npz:
+                self.tab.capture_combo.setCurrentIndex(i)
+                break
+        self.idle()
+
+    def idle(self):
+        self.qtbot.waitUntil(lambda: self.tab.run_button.isEnabled())
+
+    def run(self):
+        with self.qtbot.waitSignal(self.tab.analysed):
+            self.tab.run_button.click()
+
+
+@pytest.fixture
+def rig(qtbot, tmp_path):
+    return Rig(qtbot, tmp_path)
+
+
+def test_tab_installed(rig):
+    assert rig.win.tabs.widget(1) is rig.tab and rig.win.tabs.tabText(1) == "Analyse"
+
+
+def test_run_measurements_fills_table(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("measurements")
+    rig.run()
+    t = rig.tab.table
+    rows = {t.item(r, 0).text(): t.item(r, 1).text() for r in range(t.rowCount())}
+    assert rows["Frequency"] == "1 kHz" and rows["Duty cycle"] == "50 %"
+    assert rig.tab.message_label.isHidden()
+
+
+def test_event_click_zooms(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("events")
+    rig.tab.kind_combo.setCurrentText("pulses")
+    rig.tab.fields["pulses"]["width_gt"].setText("100u")
+    rig.run()
+    t = rig.tab.table
+    assert [t.horizontalHeaderItem(c).text() for c in range(4)] == ["#", "Time", "Width", "Level"]
+    assert t.rowCount() > 0
+    ev = rig.tab.last_result.events[1]
+    t.cellClicked.emit(1, 0)
+    x0, x1 = rig.tab.view.plot.viewRange()[0]
+    assert x0 == pytest.approx(ev.time - 2 * ev.width)
+    assert x1 == pytest.approx(ev.time + 3 * ev.width)
+
+
+def test_event_click_min_span_ten_samples(rig):
+    rig.select(rig.save())
+    rig.tab.view.zoom_to(0, 1)
+    rig.tab._zoom_event(Event("pulses", 2000, 0.0, 0.0, 0.0))
+    x0, x1 = rig.tab.view.plot.viewRange()[0]
+    assert x1 - x0 == pytest.approx(10 / 1e6)
+
+
+def test_cached_events_return_only_after_the_matching_waveform_loads(rig):
+    first = rig.save(name="first")
+    second = rig.save(make_capture(freq=2000), name="second")
+    rig.select(second)
+    tab = rig.tab
+    tab.select_tool("events")
+    tab.kind_combo.setCurrentIndex(tab.kind_combo.findData("pulses"))
+    tab.fields["pulses"]["width_gt"].setText("100u")
+    rig.run()
+    assert tab.table.rowCount() > 0
+    tab._select(first)
+    rig.idle()
+    tab._select(second)
+    assert not tab.view.curves
+    assert tab.table.rowCount() == 0
+    rig.idle()
+    assert tab.view.curves
+    assert tab.table.rowCount() > 0
+
+
+def test_unusable_shows_message_not_empty_table(rig):
+    flat = Capture({1: Trace(1, np.zeros(2000), 1e6, 1.0, 0.0)}, True, datetime(2026, 11, 18, 10, 0, 0))
+    rig.select(rig.save(flat))
+    rig.tab.select_tool("stats")
+    rig.tab.stat_kind_combo.setCurrentText("periods")
+    rig.run()
+    assert not rig.tab.message_label.isHidden()
+    assert "no usable signal" in rig.tab.message_label.text()
+    assert rig.tab.table.rowCount() == 0
+    assert len(rig.win.library.list_captures()[0].analyses) == 0      # an error result is not recorded
+
+
+def test_bad_parameter_shows_message_and_does_not_run(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("events")
+    rig.tab.kind_combo.setCurrentText("gaps")
+    rig.tab.fields["gaps"]["longer_than"].setText("banana")
+    rig.tab.run_button.click()
+    assert "banana" in rig.tab.message_label.text() and rig.tab.run_button.isEnabled()
+    assert rig.tab.last_result is None and rig.win.library.list_captures()[0].analyses == []
+
+
+def test_run_appends_sidecar_entry(rig):
+    rec = rig.save()
+    rig.select(rec)
+    rig.tab.select_tool("measurements")
+    rig.run()
+    stored = rig.win.library.list_captures()[0].analyses
+    assert len(stored) == 1 and stored[0]["tool"] == "measurements" and stored[0]["channel"] == 1
+    assert stored[0]["summary"]["freq"] == pytest.approx(1000, rel=0.01)
+
+
+def test_sidecar_write_failure_keeps_result(rig):
+    rig.select(rig.save())
+    rig.tab.library.add_analysis = lambda rec, e: (_ for _ in ()).throw(OSError("read-only"))
+    rig.tab.select_tool("measurements")
+    rig.run()
+    assert "read-only" in rig.win.statusBar().currentMessage()
+    assert rig.tab.table.rowCount() > 0
+
+
+def test_run_disabled_while_in_flight(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("measurements")
+    rig.tab.run_button.click()
+    assert not rig.tab.run_button.isEnabled()
+    rig.idle()
+
+
+def test_spectrum_shows_aux_plot(rig):
+    rig.select(rig.save())
+    rig.tab.channel_combo.setCurrentIndex(1)
+    rig.tab.select_tool("spectrum")
+    rig.run()
+    assert not rig.tab.aux_plot.isHidden()
+    assert rig.tab.table.rowCount() > 0
+
+
+def test_new_capture_appears_in_picker(rig, qtbot):
+    with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
+        rig.win.worker.captured.emit(make_capture(), {}, False)
+    combo = rig.tab.capture_combo
+    assert combo.itemText(0).startswith("Current capture") and combo.currentIndex() == 0   # at once
+    rig.win.lister.wait()
+    assert combo.itemText(0).startswith("Current capture")
+    assert combo.currentData().npz == rig.win.current_record.npz
+    assert combo.count() == 2 and combo.itemData(1).npz == rig.win.current_record.npz
+
+
+def test_broken_capture_listed_disabled(rig):
+    rec = rig.save()
+    rec.npz.write_bytes(b"junk")
+    rec.sidecar.unlink()
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    i = next(i for i in range(rig.tab.capture_combo.count()) if rig.tab.capture_combo.itemData(i))
+    assert not rig.tab.capture_combo.model().item(i).isEnabled()
+    assert rig.tab.capture_combo.itemData(i, 3)          # ToolTipRole: the error text
+
+
+def test_current_and_library_runs_both_recorded(rig, qtbot):
+    with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
+        rig.win.worker.captured.emit(make_capture(), {}, False)
+    rig.idle()
+    rig.tab.select_tool("measurements")
+    rig.run()                                           # on "Current capture"
+    rig.tab.capture_combo.setCurrentIndex(1)            # the same npz via the library record
+    rig.idle()
+    rig.tab.select_tool("stats")                        # another run (the same one would replace the first)
+    rig.run()
+    assert len(rig.win.library.list_captures()[0].analyses) == 2
+    assert len(rig.win.current_record.analyses) == 2
+
+
+def test_result_after_picker_change_saved_to_origin_not_shown(rig):
+    a = rig.save(name="a")
+    b = rig.save(make_capture(channels=(1,)), name="b")
+    rig.select(a)
+    rig.tab.select_tool("measurements")
+    rig.tab.run_button.click()
+    other = next(i for i in range(rig.tab.capture_combo.count())
+                 if rig.tab.capture_combo.itemData(i) and rig.tab.capture_combo.itemData(i).npz != a.npz)
+    rig.tab.capture_combo.setCurrentIndex(other)
+    rig.idle()
+    rig.qtbot.waitUntil(lambda: any(r.analyses for r in rig.win.library.list_captures() if r.npz == a.npz))
+    assert rig.tab.table.rowCount() == 0 and rig.tab.last_result is None
+
+
+def test_zoom_uses_srate_of_analysed_channel(rig):
+    cap = make_capture()
+    cap.traces[2] = Trace(2, cap.traces[2].volts, 2e6, 1.0, 0.0)
+    rig.select(rig.save(cap))
+    rig.tab.select_tool("events")
+    rig.tab.kind_combo.setCurrentText("pulses")
+    rig.tab.fields["pulses"]["width_gt"].setText("100u")
+    rig.run()
+    rig.tab.channel_combo.setCurrentIndex(1)            # changed after the run: must not matter
+    rig.tab._zoom_event(Event("pulses", 0, 0.0, 0.0, 0.0))
+    x0, x1 = rig.tab.view.plot.viewRange()[0]
+    assert x1 - x0 == pytest.approx(10 / 2e6)
+
+
+def test_stats_level_and_bins_fields(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("stats")
+    rig.tab.stat_kind_combo.setCurrentText("histogram")
+    assert not rig.tab.bins_edit.isHidden() or rig.tab.stats_form.isRowVisible(rig.tab.bins_edit)
+    rig.tab.bins_edit.setText("16")
+    rig.run()
+    assert rig.tab.last_result.params["bins"] == 16 and rig.tab.last_result.summary["bins"] == 16
+    rig.tab.stat_kind_combo.setCurrentText("periods")
+    assert not rig.tab.stats_form.isRowVisible(rig.tab.bins_edit)
+    rig.tab.level_edit.setText("2.5")
+    rig.run()
+    assert rig.tab.last_result.params == {"kind": "periods", "level": 2.5}
+
+
+# ---- final review ----------------------------------------------------------------------
+
+def test_run_finishing_during_close_is_recorded(rig, monkeypatch):
+    import time
+    from hantek_dso2000.desk import analyses
+    rec = rig.save()
+    rig.select(rec)
+    real = analyses.run
+
+    def slow(*a, **k):
+        time.sleep(0.5)
+        return real(*a, **k)
+    monkeypatch.setattr(analyses, "run", slow)
+    rig.tab.select_tool("measurements")
+    rig.win.show()
+    rig.win.lister.wait()
+    rig.tab.run_button.click()
+    rig.win.close()                                     # the run is still going: recorded all the same
+    stored = rig.win.library.list_captures()[0].analyses
+    assert len(stored) == 1 and stored[0]["tool"] == "measurements"
+
+
+def test_light_theme_colours_spectrum(rig):
+    from hantek_dso2000.desk import plot
+    rig.select(rig.save())
+    rig.win.set_theme("light")
+    rig.tab.select_tool("spectrum")
+    rig.run()
+    curve = rig.tab.aux_plot.listDataItems()[0]
+    assert curve.opts["pen"].color().name() == plot.CH_COLOURS_LIGHT[1]
+    rig.win.set_theme("dark")
+    assert curve.opts["pen"].color().name() == plot.CH_COLOURS[1]
+
+
+def test_rerun_replaces_and_remove_takes_it_out_of_the_capture(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("measurements")
+    rig.run()
+    rig.run()                                           # the same run again: replaced, not added
+    assert rig.tab.stored_list.count() == 1
+    assert rig.tab.stored_list.item(0).text() == "Measurements, CH1"
+    rig.tab.stored_list.setCurrentRow(0)
+    rig.tab.remove_button.click()
+    assert rig.tab.stored_list.count() == 0
+    assert rig.win.library.list_captures()[0].analyses == []
+
+
+def test_period_statistics_show_seconds(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("stats")
+    rig.tab.stat_kind_combo.setCurrentText("periods")
+    rig.run()
+    t = rig.tab.table
+    rows = {t.item(r, 0).text(): t.item(r, 1).text() for r in range(t.rowCount())}
+    assert rows["Mean"] == "1 ms" and rows["Frequency"] == "1 kHz"
+
+
+def test_spectrum_table_and_colour_follow_the_channel(rig):
+    rig.select(rig.save())
+    rig.tab.channel_combo.setCurrentIndex(rig.tab.channel_combo.findData(2))
+    rig.tab.select_tool("spectrum")
+    rig.run()
+    t = rig.tab.table
+    assert t.horizontalHeaderItem(3).text() == "Relative to fundamental"
+    names = [t.item(r, 0).text() for r in range(t.rowCount())]
+    assert names[0] == "Fundamental" and "THD" in names
+    thd = t.item(names.index("THD"), 2).text()
+    assert thd.endswith(" %")
+    pen = rig.tab.aux_plot.listDataItems()[0].opts["pen"]
+    assert pen.color().name() == rig.tab._colours[2]
+
+
+def test_each_tool_tab_shows_only_its_own_result_and_cursors_snap(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("measurements")
+    rig.run()
+    assert rig.tab.table.rowCount() > 0
+    rig.tab.select_tool("spectrum")
+    assert rig.tab.table.rowCount() == 0 and rig.tab.aux_plot.isHidden()     # no stale measurements
+    rig.tab.select_tool("measurements")
+    assert rig.tab.table.item(0, 0).text() == "Frequency"                    # its own result is back
+    rig.tab.select_tool("events")
+    rig.tab.kind_combo.setCurrentText("pulses")
+    rig.tab.fields["pulses"]["width_gt"].setText("100u")
+    rig.run()
+    ev = rig.tab.last_result.events[0]
+    rig.tab.table.cellClicked.emit(0, 0)
+    a, b = (c.value() for c in rig.tab.view.cursors)
+    assert a == pytest.approx(ev.time) and b == pytest.approx(ev.time + ev.width)
+    assert isinstance(rig.tab.results_split, type(rig.tab.plot_split))       # both resizable
+
+# ---- colour ------------------------------------------------------------------------------------
+
+def _icon_px(icon):
+    from PySide6.QtCore import QSize
+    return icon.pixmap(QSize(10, 10)).toImage().pixelColor(5, 5).name()
+
+
+def test_channel_picker_and_stored_list_have_swatches(rig):
+    from hantek_dso2000.desk import colours
+    rec = rig.save()
+    rec = rig.win.library.add_analysis(rec, {"tool": "measurements", "channel": 2, "params": {}})
+    rec = rig.win.library.add_analysis(rec, {"tool": "measurements", "params": {}})     # no channel
+    rig.select(rec)
+    c = rig.tab.channel_combo
+    assert [_icon_px(c.itemIcon(i)) for i in range(c.count())] == ["#f2c744", "#3fc1f5"]
+    items = [rig.tab.stored_list.item(i) for i in range(rig.tab.stored_list.count())]
+    assert _icon_px(items[0].icon()) == "#3fc1f5" and items[1].icon().isNull()
+    assert rig.tab.message_label.styleSheet() == colours.style("red", True)
+    rig.tab.apply_theme(False)
+    assert [_icon_px(c.itemIcon(i)) for i in range(c.count())] == ["#b8860b", "#0077aa"]
+    assert _icon_px(rig.tab.stored_list.item(0).icon()) == "#0077aa"
+    assert rig.tab.message_label.styleSheet() == colours.style("red", False)
+
+
+def test_spectrum_frequency_axis_stays_within_the_spectrum(rig):
+    import math
+    rig.select(rig.save())
+    rig.tab.select_tool("spectrum")
+    rig.run()
+    sp = rig.tab.last_result.spectrum
+    lo, hi = math.log10(sp.freq[1]), math.log10(sp.freq[-1])      # the plot's x is log10(Hz)
+    plot = rig.tab.aux_plot
+    plot.setXRange(lo - 5, hi + 5, padding=0)                       # zoom far out
+    x0, x1 = plot.viewRange()[0]
+    assert x0 >= lo - 1e-9 and x1 <= hi + 1e-9
+    plot.setXRange(lo, lo + (hi - lo) / 10, padding=0)
+    plot.getPlotItem().vb.translateBy(x=-(hi - lo))                 # pan below the lowest bin
+    assert plot.viewRange()[0][0] >= lo - 1e-9
+    plot.getPlotItem().vb.translateBy(x=10 * (hi - lo))             # and above the highest
+    assert plot.viewRange()[0][1] <= hi + 1e-9
+
+
+def test_histogram_after_spectrum_is_not_held_to_its_limits(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("spectrum")
+    rig.run()
+    rig.tab.select_tool("stats")
+    rig.tab.stat_kind_combo.setCurrentText("histogram")
+    rig.run()
+    limits = rig.tab.aux_plot.getPlotItem().vb.state["limits"]      # volts now, not the spectrum's log10(Hz)
+    lo, hi = limits["xLimits"]                                      # None or pyqtgraph's +-1e307: no limit
+    assert (lo is None or lo < -1e300) and (hi is None or hi > 1e300) and limits["xRange"][1] is None
+
+
+def test_readable_kinds_and_thd_help(rig):
+    from PySide6.QtWidgets import QLabel
+    tab = rig.tab
+    assert tab.kind_combo.itemText(tab.kind_combo.findData("period_outliers")) == "period outliers"
+    assert tab.stat_kind_combo.itemText(tab.stat_kind_combo.findData("widths")) == "pulse widths"
+    tab.kind_combo.setCurrentIndex(tab.kind_combo.findData("period_outliers"))
+    assert tab._params("events")["kind"] == "period_outliers"
+    assert any("strongest spectral peak" in label.text() for label in tab.tool_tabs.widget(3).findChildren(QLabel))
+
+
+def test_selection_clears_events_during_run(rig):
+    rig.select(rig.save())
+    rig.tab.select_tool("events")
+    rig.tab.fields["pulses"]["width_gt"].setText("100u")
+    rig.run()
+    assert rig.tab._events
+    task = type("Pending", (), {"kind": "run"})()
+    rig.tab._tasks.add(task)
+    try:
+        rig.tab.channel_combo.setCurrentIndex(1)
+        assert not rig.tab._events and rig.tab.table.rowCount() == 0
+    finally:
+        rig.tab._tasks.remove(task)

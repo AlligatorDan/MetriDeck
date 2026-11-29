@@ -1,0 +1,170 @@
+import gc
+import subprocess
+import threading
+import time
+import weakref
+from datetime import datetime
+
+import numpy as np
+import pytest
+
+from hantek_dso2000.waveform import Capture, Trace
+
+# the in-process fake scope service (and its safety net) from the service tests
+from service.conftest import _stop_stray_services, fake_service, make_service, wait_until  # noqa: E402,F401
+
+
+def make_capture(points: int = 4000, freq: float = 1e3, channels=(1, 2)) -> Capture:
+    """CH1: 0-5 V square, CH2: 1 V-amplitude sine, both at `freq`; 1 MSa/s, trigger in the middle."""
+    srate = 1e6
+    t = np.arange(points) / srate
+    traces = {}
+    for ch in channels:
+        if ch == 1:
+            volts = np.where(np.sin(2 * np.pi * freq * t) >= 0, 5.0, 0.0)
+        else:
+            volts = np.sin(2 * np.pi * freq * t)
+        traces[ch] = Trace(ch, volts, srate, 1.0, 0.0)
+    return Capture(traces, True, datetime(2026, 11, 18, 9, 30, 15))
+
+
+@pytest.fixture
+def tmp_config(tmp_path, monkeypatch):
+    path = tmp_path / "scope_desk.json"
+    monkeypatch.setenv("DSO_DESK_CONFIG", str(path))
+    return path
+
+
+# ---- isolation and leak guards (every desk test) ---------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _gc_on_gui_thread():
+    """Automatic GC off during a test, a full collection on the GUI thread after it (widgets closed by then).
+
+    The root cause of the desk suite hanging: closed windows and stub workers are reference cycles, and the
+    cyclic GC ran on a service / subscription / worker thread, destroying a QObject there while the GUI
+    thread held the GIL - a deadlock between the GIL and Qt's signal-slot lock (see test_gc.py)."""
+    was = gc.isenabled()
+    gc.disable()
+    yield
+    try:
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+            QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    except ImportError:
+        pass
+    gc.collect()
+    if was:
+        gc.enable()
+
+
+@pytest.fixture(autouse=True)
+def _desk_home(tmp_path_factory, monkeypatch):
+    """Never touch the user's real Scope Desk config or Documents library: a default DeskConfig() in a test
+    points at a private temp folder."""
+    from hantek_dso2000.desk import config
+
+    home = tmp_path_factory.mktemp("desk_home")
+    monkeypatch.setenv("DSO_DESK_CONFIG", str(home / "scope_desk.json"))
+    monkeypatch.setattr(config, "documents_dir", lambda: home / "Documents")
+    return home
+
+
+@pytest.fixture(autouse=True)
+def _no_service_process(monkeypatch):
+    """No desk test may start a real scope-service process: fail loudly (also when the code under test
+    swallows the error, as the worker does)."""
+    real = subprocess.Popen
+    spawned = []
+
+    def guarded(args, *a, **k):
+        text = " ".join(map(str, args)) if isinstance(args, (list, tuple)) else str(args)
+        if "hantek_dso2000.service" in text:
+            spawned.append(text)
+            raise AssertionError(f"a desk test tried to start a scope service process: {text}")
+        return real(args, *a, **k)
+    monkeypatch.setattr(subprocess, "Popen", guarded)
+    yield
+    if spawned:
+        pytest.fail(f"a scope service process was started: {spawned}")
+
+
+_WORKERS: "weakref.WeakSet" = weakref.WeakSet()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _track_workers():
+    """Record every ScopeWorker started in the session (checked after each test by `_no_leaked_workers`)."""
+    pytest.importorskip("PySide6")
+    from hantek_dso2000.desk.worker import ScopeWorker
+
+    real = ScopeWorker.start
+
+    def start(self):
+        _WORKERS.add(self)
+        return real(self)
+    ScopeWorker.start = start
+    yield _WORKERS
+    ScopeWorker.start = real
+    running = [w for w in list(_WORKERS) if w.qthread is not None and w.qthread.isRunning()]
+    assert not running, f"{len(running)} scope worker thread(s) still running at the end of the session"
+
+
+def _event_threads():
+    return [t for t in threading.enumerate() if t.name == "scope-service-events" and t.is_alive()]
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_workers(_gc_on_gui_thread, _track_workers):
+    """Fail loudly when a test leaves a worker thread (or a service event subscription) running: a leaked
+    thread keeps talking to Qt and to services from later tests (it hung the whole desk suite once)."""
+    before = set(_event_threads())
+    yield
+    running = [w for w in list(_track_workers) if w.qthread is not None and w.qthread.isRunning()]
+    for w in running:                                   # stop them, so one leak doesn't cascade
+        w.shutdown()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and set(_event_threads()) - before:
+        time.sleep(0.05)
+    events = set(_event_threads()) - before
+    problems = []
+    if running:
+        problems.append(f"{len(running)} ScopeWorker thread(s) still running after the test")
+    if events:
+        problems.append(f"{len(events)} service event subscription thread(s) still running after the test")
+    if problems:
+        pytest.fail("; ".join(problems))
+
+
+@pytest.fixture(autouse=True)
+def _no_modal_dialogs(monkeypatch):
+    """A modal dialog nobody answers blocks an offscreen test run forever: answer it with its default
+    (No / Close) and fail the test. Tests that expect a dialog patch it themselves."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
+
+    shown = []
+
+    def box(kind):
+        def answer(*a, **k):
+            shown.append(f"QMessageBox.{kind}: {a[2] if len(a) > 2 else a}")
+            default = a[4] if len(a) > 4 else QMessageBox.StandardButton.NoButton
+            return default if default != QMessageBox.StandardButton.NoButton else QMessageBox.StandardButton.No
+        return staticmethod(answer)
+    for kind in ("question", "warning", "information", "critical"):
+        monkeypatch.setattr(QMessageBox, kind, box(kind))
+
+    def dialog(self, *a, **k):
+        shown.append(f"{type(self).__name__}.exec")
+        return 0
+    monkeypatch.setattr(QDialog, "exec", dialog)
+    for name in ("getOpenFileName", "getExistingDirectory", "getSaveFileName"):
+        monkeypatch.setattr(QFileDialog, name, staticmethod(
+            lambda *a, n=name, **k: shown.append(f"QFileDialog.{n}") or ("" if n == "getExistingDirectory" else ("", ""))))
+    yield
+    if shown:
+        pytest.fail(f"unexpected modal dialog(s): {shown}")

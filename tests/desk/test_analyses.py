@@ -1,0 +1,104 @@
+import json
+
+import numpy as np
+import pytest
+
+from hantek_dso2000.desk import analyses
+from hantek_dso2000.waveform import Trace
+from .conftest import make_capture
+
+
+def test_measurements_on_square():
+    tr = make_capture().ch1
+    r = analyses.run(tr, "measurements", {})
+    assert r.error is None
+    assert r.summary["freq"] == pytest.approx(1000, rel=0.01)
+    assert r.summary["vpp"] > 0
+    assert set(r.summary) == {"freq", "period", "vpp", "vmin", "vmax", "mean", "rms", "duty", "rise_time"}
+
+
+def test_events_pulses_found_with_params():
+    tr = make_capture().ch1
+    r = analyses.run(tr, "events", {"kind": "pulses", "width_gt": 1e-4})
+    assert r.error is None
+    assert r.events and r.summary["count"] == len(r.events) > 0
+    assert r.summary["first_time_s"] == r.events[0].time
+
+
+def test_events_none_found_is_empty_list_not_error():
+    tr = make_capture().ch1
+    r = analyses.run(tr, "events", {"kind": "pulses", "width_lt": 1e-6})
+    assert r.error is None and r.events == [] and r.summary["count"] == 0
+    assert r.summary["first_time_s"] is None
+
+
+def test_unusable_signal_is_an_error_not_no_events():
+    tr = Trace(1, np.zeros(1000), 1e6, 1.0, 0.0)
+    r = analyses.run(tr, "events", {"kind": "pulses", "width_gt": 1e-4})
+    assert r.error and r.error.startswith("no usable signal on CH1")
+    assert r.events is None
+    r = analyses.run(tr, "stats", {"kind": "periods"})
+    assert r.error and r.summary == {}
+
+
+def test_stats_kinds():
+    tr = make_capture().ch1
+    p = analyses.run(tr, "stats", {"kind": "periods"})
+    assert p.summary["count"] >= 2 and p.summary["freq"] == pytest.approx(1000, rel=0.01)
+    assert set(p.summary) == {"count", "mean", "std", "min", "max", "pk_pk", "freq"}
+    d = analyses.run(tr, "stats", {"kind": "duty"})
+    assert d.summary["mean"] == pytest.approx(50, abs=2)
+    w = analyses.run(tr, "stats", {"kind": "widths", "polarity": "negative"})
+    assert w.summary["mean"] == pytest.approx(5e-4, rel=0.05)
+    h = analyses.run(tr, "stats", {"kind": "histogram", "bins": 16})
+    assert h.summary["bins"] == 16 and h.histogram is not None
+    assert h.summary["min"] == pytest.approx(0) and h.summary["max"] == pytest.approx(5)
+
+
+def test_spectrum_peak_and_thd():
+    tr = make_capture().ch2
+    r = analyses.run(tr, "spectrum", {})
+    assert r.error is None and r.spectrum is not None
+    assert r.summary["peak1_hz"] == pytest.approx(1000, rel=0.01)
+    assert np.isfinite(r.summary["thd_pct"])
+    sq = analyses.run(make_capture().ch1, "spectrum", {"peaks": 3}).summary   # square: several harmonics
+    assert "peak3_hz" in sq and "peak4_hz" not in sq
+
+
+@pytest.mark.parametrize("tool,params", [
+    ("bogus", {}), ("events", {"kind": "bogus"}), ("events", {"kind": "pulses"}),
+    ("events", {}), ("stats", {"kind": "bogus"}), ("stats", {"kind": "widths", "polarity": "x"}),
+    ("spectrum", {"window": "nope"}),
+])
+def test_bad_caller_input_raises(tool, params):
+    with pytest.raises(ValueError):
+        analyses.run(make_capture().ch1, tool, params)
+
+
+def test_entry_rerun_roundtrip():
+    cap = make_capture()
+    for tool, params, ch in [("events", {"kind": "pulses", "width_gt": 1e-4}, 1), ("spectrum", {}, 2),
+                             ("stats", {"kind": "periods"}, 1), ("measurements", {}, 1)]:
+        r = analyses.run(cap.channel(ch), tool, params)
+        e = analyses.entry(r)
+        assert set(e) == {"tool", "channel", "params", "summary", "error", "time"}
+        again = json.loads(json.dumps(e))
+        assert again == e
+        assert analyses.rerun(again, cap).summary == r.summary
+
+
+def test_key_numbers():
+    k = analyses.key_numbers(make_capture().ch1)
+    assert set(k) == {"freq", "vpp", "vmin", "vmax", "duty", "rise_time"}
+    assert k["freq"] == pytest.approx(1000, rel=0.01)
+
+
+def test_frequency_digits_follow_the_capture_length():
+    """Edges fall on whole samples: a short capture is good to 4 digits, a deep one to 6."""
+    assert analyses.timing_digits(make_capture(4000, 1e3).traces[1]) == 4
+    assert analyses.timing_digits(make_capture(400_000, 1e3).traces[1]) == 6
+
+
+def test_key_numbers_frequency_has_the_same_digits_as_measurements():
+    tr = make_capture(4000, 1234.5678).traces[1]
+    assert analyses.key_numbers(tr)["freq"] == analyses.run(tr, "measurements", {}).summary["freq"]

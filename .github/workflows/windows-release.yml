@@ -1,0 +1,64 @@
+name: Windows release build and verify
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install test and build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install -e ".[plot,gui,dev]"
+
+      - name: Run non-hardware test suite
+        shell: pwsh
+        run: python -m pytest
+
+      - name: Run simulator board-test examples
+        shell: pwsh
+        run: python -m pytest examples -v --dso-fake
+
+      - name: Build sdist and wheel
+        shell: pwsh
+        run: |
+          python -m build --outdir dist
+          Get-ChildItem dist
+
+      - name: Verify sdist rebuild and clean-environment installs (CLI-only and desktop extra)
+        shell: pwsh
+        run: python tools/verify_release_artifacts.py --dist dist
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hantek-dso2000-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+

@@ -1,0 +1,17 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+*.npz
+*.png
+!tools/desk_shots/*.png
+!docs/images/scope-desk-*.png
+*.csv
+.remember/
+.superpowers/
+dso-artifacts/
+build/
+dist/
+.tmp_svc/
+tools/desk_showcase/

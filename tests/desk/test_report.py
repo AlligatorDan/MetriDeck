@@ -1,0 +1,331 @@
+from datetime import datetime
+
+import numpy as np
+import pytest
+
+from hantek_dso2000.desk import analyses, report
+from hantek_dso2000.desk.library import Library
+from hantek_dso2000.waveform import Capture, Trace
+
+from .conftest import make_capture
+
+openpyxl = pytest.importorskip("openpyxl")
+NOW = datetime(2026, 11, 18, 14, 32)
+
+
+def _record(tmp_path, cap=None, settings=None):
+    lib = Library(tmp_path / "caps")
+    return lib, lib.save_capture(cap or make_capture(), name="run", settings=settings or {})
+
+
+def _text(path):
+    wb = openpyxl.load_workbook(path)
+    return wb, "\n".join(str(c.value) for ws in wb for row in ws.iter_rows() for c in row if c.value is not None)
+
+
+def test_thin_minmax_keeps_extremes():
+    t = np.arange(1_000_000) / 1e6
+    v = np.zeros(1_000_000)
+    v[123_457] = 9.0
+    v[700_001] = -7.0
+    tt, vv = report.thin_minmax(t, v)
+    assert len(tt) <= 5000 and len(tt) == len(vv)
+    assert vv.max() == 9.0 and vv.min() == -7.0
+    assert np.all(np.diff(tt) >= 0)
+    t2, v2 = report.thin_minmax(t[:100], v[:100])
+    assert len(t2) == 100
+
+
+def test_csv_full_resolution_past_one_million(tmp_path):
+    n = 1_200_000
+    tr = Trace(1, np.linspace(0, 1, n), 1e6, 1.0, 0.0)
+    p = tmp_path / "big.csv"
+    report.write_trace_csv(p, tr)
+    lines = p.read_text().splitlines()
+    assert len(lines) == n + 1
+    assert lines[0] == "time_s,volts"
+
+
+def test_default_selection_and_saved_overlay():
+    d = report.selection({})
+    assert d["details"] and d["links"] and not d["histogram_chart"] and not d["full_events"] and not d["generator"]
+    s = report.selection({"histogram_chart": True, "details": False, "bogus": True})
+    assert s["histogram_chart"] and not s["details"] and "bogus" not in s
+    assert set(s) == set(report.SECTIONS)
+
+
+def test_export_folder_layout(tmp_path):
+    lib, rec = _record(tmp_path)
+    out = report.export_report([rec], name="bench run", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    assert out.name == "2026-11-18_1432_bench run"
+    names = {p.name for p in out.iterdir()}
+    stem = rec.npz.stem
+    assert {f"{stem}_ch1.csv", f"{stem}_ch2.csv", rec.npz.name} <= names
+    xlsx = next(out.glob("*.xlsx"))
+    wb = openpyxl.load_workbook(xlsx)
+    assert wb.sheetnames == ["Summary", "Chart data"]
+    assert all(ws.sheet_state == "visible" for ws in wb)
+    assert wb.active.title == "Summary"
+    assert len(wb["Summary"]._charts) >= 2
+    links = [c.hyperlink.location or c.hyperlink.target for ws in wb for r in ws.iter_rows() for c in r if c.hyperlink]
+    assert any(f"{stem}_ch1.csv" in l for l in links) and any(f"{stem}_ch2.csv" in l for l in links)
+    _, txt = _text(xlsx)
+    assert "CH1" in txt and "Peak-to-peak (V)" in txt
+
+
+@pytest.mark.parametrize("fresh,label", [(False, "Frozen frame"), (None, "Freshness unknown")])
+def test_export_retains_acquisition_status_and_labels_panel_readings(tmp_path, fresh, label):
+    cap = make_capture()
+    cap.fresh = fresh
+    _, rec = _record(tmp_path, cap, settings={":CHANnel1:SCALe": "0.01"})
+    out = report.export_report([rec], name="provenance", sections=report.selection({"details": False}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert label in txt
+        assert "Panel readings for reference" in txt
+        assert ("channel offsets read at download" in txt) is (fresh is False)
+    finally:
+        wb.close()
+
+
+def test_folder_name_literal(tmp_path):
+    _, rec = _record(tmp_path)
+    out = report.export_report([rec], name="bench_run", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    assert out.name == "2026-11-18_1432_bench_run"
+
+
+def test_analysis_sections_from_sidecar(tmp_path):
+    lib, rec = _record(tmp_path)
+    cap = rec.load_capture()
+    for tool, ch, p in (("events", 1, {"kind": "pulses", "width_gt": 1e-5}), ("spectrum", 2, {"unit": "dBV"})):
+        lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(ch), tool, p)))
+    # an entry whose channel is missing must not abort the export
+    lib.add_analysis(rec, {"tool": "events", "channel": 4, "params": {"kind": "pulses"}, "summary": {}, "error": None})
+    out = report.export_report([rec], name="a", sections=report.selection({}), reports_dir=tmp_path / "rep", now=NOW)
+    stem = rec.npz.stem
+    names = {p.name for p in out.iterdir()}
+    assert f"{stem}_ch1_events_1.csv" in names and f"{stem}_ch2_spectrum_2.csv" in names
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    assert "Count" in txt and "Fundamental" in txt and "THD" in txt and "CH4" in txt
+    assert "Find events – pulses, CH1" in txt and "wider than 10 µs" in txt
+    assert len(wb["Summary"]._charts) >= 3
+
+
+def test_optional_sections_off_by_default(tmp_path):
+    lib, rec = _record(tmp_path, settings={":DDS:FREQ": "1000"})
+    cap = rec.load_capture()
+    lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(1), "stats", {"kind": "histogram"})))
+    lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(1), "events", {"kind": "pulses", "width_gt": 1e-5})))
+    out = report.export_report([rec], name="a", sections=report.selection({}), reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    assert len(wb["Summary"]._charts) == 2          # waveform only
+    assert "Generator" not in txt
+    on = report.selection({"histogram_chart": True, "full_events": True, "generator": True})
+    out2 = report.export_report([rec], name="b", sections=on, reports_dir=tmp_path / "rep", now=NOW)
+    wb2, txt2 = _text(next(out2.glob("*.xlsx")))
+    assert len(wb2["Summary"]._charts) == 3
+    assert "Generator" in txt2 and "1 kHz" in txt2
+
+
+def test_existing_folder_gets_suffix(tmp_path):
+    _, rec = _record(tmp_path)
+    a = report.export_report([rec], name="x", sections=report.selection({}), reports_dir=tmp_path / "rep", now=NOW)
+    b = report.export_report([rec], name="x", sections=report.selection({}), reports_dir=tmp_path / "rep", now=NOW)
+    c = report.export_report([rec], name="x", sections=report.selection({}), reports_dir=tmp_path / "rep", now=NOW)
+    assert (a.name, b.name, c.name) == ("2026-11-18_1432_x", "2026-11-18_1432_x_2", "2026-11-18_1432_x_3")
+
+
+def test_locked_xlsx_raises_clear_error(tmp_path, monkeypatch):
+    real = report._unique_folder
+
+    def blocked(reports_dir, base):
+        f = real(reports_dir, base)
+        (f / "x.xlsx").mkdir()              # a real write failure: the target path is a directory
+        return f
+    monkeypatch.setattr(report, "_unique_folder", blocked)
+    _, rec = _record(tmp_path)
+    with pytest.raises(PermissionError, match=r"x\.xlsx"):
+        report.export_report([rec], name="x", sections=report.selection({}), reports_dir=tmp_path / "rep", now=NOW)
+    assert list((tmp_path / "rep").iterdir()) == []
+
+
+def test_user_text_is_literal(tmp_path):
+    lib = Library(tmp_path / "caps")
+    rec = lib.save_capture(make_capture(), name="=1+1", notes="http://x", settings={":DDS:FREQ": "=2+2"})
+    out = report.export_report([rec], name="lit", sections=report.selection({"generator": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    ws = openpyxl.load_workbook(next(out.glob("*.xlsx")))["Summary"]
+    cells = {c.value: c for r in ws.iter_rows() for c in r if c.value is not None}
+    for text in ("=1+1", "http://x", "=2+2"):
+        assert cells[text].data_type == "s" and cells[text].hyperlink is None
+
+
+def test_full_events_truncated_at_row_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(report, "_EXCEL_ROWS", 80)
+    lib, rec = _record(tmp_path, make_capture(points=40000, freq=1e3))
+    cap = rec.load_capture()
+    lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(1), "events", {"kind": "pulses", "width_gt": 1e-5})))
+    out = report.export_report([rec], name="t", sections=report.selection({"full_events": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    ws = openpyxl.load_workbook(next(out.glob("*.xlsx")))["Summary"]
+    assert ws.max_row <= 80
+    assert any("Truncated" in str(c.value) for r in ws.iter_rows() for c in r if c.value)
+
+
+# ---- final review ----------------------------------------------------------------------
+
+def test_failure_before_close_removes_partial_folder(tmp_path, monkeypatch):
+    _, rec = _record(tmp_path)
+
+    def full(path, trace):
+        raise OSError("disk full")
+    monkeypatch.setattr(report, "write_trace_csv", full)
+    with pytest.raises(OSError, match="disk full"):
+        report.export_report([rec], name="x", sections=report.selection({}), reports_dir=tmp_path / "rep", now=NOW)
+    assert list((tmp_path / "rep").iterdir()) == []
+
+
+def test_corrupt_npz_with_sidecar_is_an_error_line(tmp_path):
+    lib, bad = _record(tmp_path)
+    good = lib.save_capture(make_capture(), name="good", settings={})
+    bad.npz.write_bytes(b"not a zip")
+    out = report.export_report([bad, good], name="r", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    assert "Could not read" in txt and bad.npz.name in txt
+    assert f"{good.npz.stem}_ch1.csv" in {p.name for p in out.iterdir()}
+    assert "good" in txt
+
+
+def test_non_dict_analysis_entries_are_error_lines(tmp_path):
+    lib, rec = _record(tmp_path)
+    lib.add_analysis(rec, analyses.entry(analyses.run(rec.load_capture().channel(1), "measurements", {})))
+    rec = lib.list_captures()[0]
+    raw = __import__("json").loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = ["junk", 3] + raw["analyses"]
+    rec.sidecar.write_text(__import__("json").dumps(raw), "utf-8")
+    rec = lib.list_captures()[0]
+    out = report.export_report([rec], name="r", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    assert txt.count("not a valid analysis entry") == 2
+    assert "Frequency" in txt                 # the good entry after them is still reported
+
+
+def test_export_uses_the_sidecar_as_it_is_now(tmp_path):
+    """An analysis run after the caller got its record still goes into the report (stale-record bug)."""
+    lib, rec = _record(tmp_path)
+    stale = lib.list_captures()[0]                      # the Report tab's list, made before the analysis
+    lib.add_analysis(rec, analyses.entry(analyses.run(rec.load_capture().channel(1), "measurements", {})))
+    assert stale.analyses == []
+    out = report.export_report([stale], name="a", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    _, txt = _text(next(out.glob("*.xlsx")))
+    assert "Measurements, CH1" in txt and "Rise time (10–90 %)" in txt
+
+
+def test_setup_section_and_number_formats(tmp_path):
+    settings = {":CHANnel1:SCALe": "2", ":CHANnel1:COUPling": "DC", ":CHANnel1:PROBe": "10",
+                ":CHANnel1:DISPlay": "1", ":TIMebase:SCALe": "0.0005", ":TRIGger:EDGe:SOURce": "CHANnel1",
+                ":TRIGger:EDGe:LEVel": "2.48", ":TRIGger:EDGe:SLOPe": "RISe", ":TRIGger:SWEep": "AUTO"}
+    _, rec = _record(tmp_path, settings=settings)
+    out = report.export_report([rec], name="a", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    for text in ("Scope setup", "2 V/div", "10×", "500 µs/div", "2.48 V", "rising", "auto", "4 k"):
+        assert text in txt, text
+    ws = wb["Summary"]
+    cap_cell = next(c for r in ws.iter_rows() for c in r if c.value == "Captured")
+    assert isinstance(ws.cell(cap_cell.row, 2).value, datetime)
+    assert ws.page_setup.orientation == "landscape" and int(ws.page_setup.scale) == report.PRINT_SCALE
+
+
+def test_thin_log_keeps_low_decades_and_peaks():
+    f = np.arange(1, 200_001) * 10.0                    # 10 Hz .. 2 MHz
+    a = np.full(len(f), -100.0)
+    a[199] = -9.0                                       # 2 kHz
+    ff, aa = report.thin_log(f, a)
+    assert len(ff) <= 2000 and -9.0 in aa
+    assert np.sum(ff < 10_000) > 300                    # the low decades keep their detail
+
+
+def _anchors(ws):
+    return sorted(c.anchor._from.row for c in ws._charts)
+
+
+def test_pages_never_split_a_chart_and_each_capture_starts_a_page(tmp_path):
+    lib = Library(tmp_path / "caps")
+    recs = []
+    for i in range(3):
+        rec = lib.save_capture(make_capture(), name=f"run {i}", settings={":TIMebase:SCALe": "0.0005"})
+        for e in ({"tool": "measurements", "channel": 1, "params": {}},
+                  {"tool": "spectrum", "channel": 1, "params": dict(analyses.DEFAULT_SPECTRUM)},
+                  {"tool": "stats", "channel": 1, "params": {"kind": "periods"}}):
+            rec = lib.add_analysis(rec, e)
+        recs.append(rec)
+    out = report.export_report(recs, name="pages", sections=report.selection({"waveform_overlay": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb = openpyxl.load_workbook(next(out.glob("*.xlsx")))
+    ws = wb["Summary"]
+    breaks = sorted(b.id for b in ws.row_breaks.brk)            # a break after row id (1-based)
+    pages = [1] + [b + 1 for b in breaks]                       # first row of each page, 1-based
+    for start, end in zip(pages, pages[1:] + [ws.max_row + 1]):
+        assert end - start <= report._PAGE_ROWS, (start, end)
+    titles = [c.row for row in ws.iter_rows() for c in row if c.value in ("run 0", "run 1", "run 2")
+              and c.column == 1 and c.font.sz == 16]
+    assert all(r in pages for r in titles[1:]), (titles, pages)
+    for top in [r + 1 for r in _anchors(ws)]:                   # chart rows top .. top + 15
+        page = max(p for p in pages if p <= top)
+        nxt = min([p for p in pages if p > page] or [10 ** 9])
+        assert top + report._CHART_ROWS - 1 < nxt, (top, pages)
+
+
+def test_report_numbers_in_display_units(tmp_path):
+    lib, rec = _record(tmp_path)
+    rec = lib.add_analysis(rec, {"tool": "stats", "channel": 1, "params": {"kind": "periods"}})
+    out = report.export_report([rec], name="u", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    assert "Number (SI units)" not in txt and "Unit" in txt
+    assert "Time (ms, 0 = trigger)" in txt or "Time (µs, 0 = trigger)" in txt
+
+def test_nice_step_and_frequency_axis_format():
+    assert report._nice_step(0.875) == 1 and report._nice_step(0.15) == 0.2 and report._nice_step(3) == 5
+    assert report._nice_step(0) == 0
+    assert "0.##" not in report._FREQ_FORMAT
+
+
+# ---- colour ------------------------------------------------------------------------------------
+
+def _hex(c):
+    return c[-6:].upper()
+
+
+def test_key_numbers_and_headings_in_channel_colours(tmp_path):
+    from hantek_dso2000.desk import colours
+    lib, rec = _record(tmp_path)
+    cap = rec.load_capture()
+    rec = lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(2), "measurements", {})))
+    rec = lib.add_analysis(rec, {"tool": "measurements", "params": {}})          # no channel recorded
+    out = report.export_report([rec], name="c", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    ws = openpyxl.load_workbook(next(out.glob("*.xlsx")))["Summary"]
+    col_a = {}
+    for row in ws.iter_rows(max_col=1):
+        if row[0].value is not None:
+            col_a.setdefault(str(row[0].value), row[0])
+    start = col_a["Key numbers per channel"].row
+    for ch, text in ((1, "8A6500"), (2, "00628C")):
+        cell = next(ws.cell(r, 1) for r in range(start, start + 5) if ws.cell(r, 1).value == f"CH{ch}")
+        tint = _hex(colours.blend(colours.trace(ch, False), "#ffffff", colours.REPORT_TINT))
+        assert cell.font.b and _hex(cell.font.color.rgb) == text
+        assert _hex(cell.fill.fgColor.rgb) == tint
+        nums = [ws.cell(cell.row, c) for c in range(2, 8) if isinstance(ws.cell(cell.row, c).value, (int, float))]
+        assert nums and all(_hex(n.fill.fgColor.rgb) == tint and n.number_format != "General" for n in nums)
+    heading = col_a["Measurements, CH2"]
+    assert heading.font.b and _hex(heading.font.color.rgb) == "00628C"
+    plain = col_a["Measurements, CHNone"]                # (describe() has no wording for a missing channel)
+    assert plain.font.b and (plain.font.color is None or plain.font.color.type == "theme")      # default colour
