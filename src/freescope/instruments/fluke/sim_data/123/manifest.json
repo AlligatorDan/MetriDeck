@@ -1,0 +1,294 @@
+{
+ "model": "Fluke 123",
+ "firmware": "V02.04",
+ "identity": "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese,Korean,Chinese",
+ "date": "2026-11-29T18:11:00-05:00",
+ "wiring": {
+  "port": "COM6",
+  "A": "Hantek DSO2D15 generator output",
+  "B": "Hantek DSO2D15 5 V / 1 kHz reference (probe compensation)"
+ },
+ "files": {
+  "id.txt": {
+   "command": "ID",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:11-05:00",
+   "bytes": 105
+  },
+  "qs_scope.bin": {
+   "command": "QS",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:12-05:00",
+   "bytes": 262
+  },
+  "qw10_scope.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:14-05:00",
+   "bytes": 551
+  },
+  "qw11_scope.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:16-05:00",
+   "bytes": 2054
+  },
+  "qw20_scope.bin": {
+   "command": "QW 20",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:18-05:00",
+   "bytes": 551
+  },
+  "qw21_scope.bin": {
+   "command": "QW 21",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:20-05:00",
+   "bytes": 2054
+  },
+  "qm_scope.json": {
+   "command": "QM 11/12/13/14/15/16/17/18/21/22/23/24/25/26/27/28",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:28-05:00",
+   "bytes": 240
+  },
+  "qp0.bin": {
+   "command": "QP 0,0",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:49-05:00",
+   "bytes": 7903
+  },
+  "rd_rt.json": {
+   "command": "RD, RT",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:49-05:00",
+   "bytes": 40
+  }
+ },
+ "waveforms": {
+  "qw10_scope.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.56,
+   "x_zero": -0.001,
+   "y_resolution": 0.02,
+   "x_resolution": 2e-05,
+   "stamp": "19950101044139",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 84,
+   "count_max": 164,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_scope.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 5e-06,
+   "stamp": "19950101044141",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14070,
+    "underload": -14087,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -5165,
+   "count_max": 4269,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw20_scope.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -8.24,
+   "x_zero": -0.001,
+   "y_resolution": 0.08,
+   "x_resolution": 2e-05,
+   "stamp": "19950101044143",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 91,
+   "count_max": 172,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw21_scope.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.001,
+   "y_resolution": 0.000625,
+   "x_resolution": 5e-06,
+   "stamp": "19950101044145",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 17294,
+    "underload": -10873,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -1287,
+   "count_max": 8669,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  }
+ },
+ "reading_rejections": {
+  "qm_scope.json": {
+   "13": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "14": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "15": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "16": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "17": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "18": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "23": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "24": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "25": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "26": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "27": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "28": {
+    "ack": 2,
+    "error_word": 0
+   }
+  }
+ },
+ "runs": [
+  {
+   "run": "scope",
+   "date": "2026-11-29T18:11:58-05:00",
+   "meter_mode": "scope",
+   "IS": "13416",
+   "ST": 0,
+   "qm13_ack": 2,
+   "qm13_error_word": 0,
+   "generator": {
+    "shape": "sine",
+    "freq": 1000.0,
+    "amplitude": 1.0,
+    "offset": 0.0,
+    "duty": 50.0,
+    "enabled": true
+   },
+   "IS_after": "13416"
+  }
+ ]
+}

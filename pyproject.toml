@@ -31,6 +31,7 @@ freescope = "freescope.pytest_plugin"
 
 [tool.setuptools.package-data]
 "freescope.desk" = ["*.ico", "*.html"]
+"freescope.instruments.fluke" = ["sim_data/123/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

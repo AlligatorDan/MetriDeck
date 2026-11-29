@@ -1,0 +1,1 @@
+FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese,Korean,Chinese
