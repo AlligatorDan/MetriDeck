@@ -288,8 +288,12 @@ class Meter:
     def payload(self, command: str, quiet_s: float = QUIET_S) -> bytes:
         """A binary reply: everything after the acknowledge until the line stays quiet."""
         ack = self.send(command)
-        if ack in (1, 3, 4):
-            time.sleep(0.3)
+        # The meter sometimes refuses a QW (ack 1, error word 2) right after the input level
+        # changed, while it re-acquires: retry a few times, a little longer apart each time.
+        for wait_s in (0.3, 0.6, 1.2):
+            if ack not in (1, 3, 4):
+                break
+            time.sleep(wait_s)
             self.port.reset_input_buffer()
             ack = self.send(command)
         if ack:
