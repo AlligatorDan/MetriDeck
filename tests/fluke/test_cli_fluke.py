@@ -1,0 +1,610 @@
+"""`freescope-cli fluke ...`, run with CliRunner against the simulated meter. The meter behind each run
+is the real `Fluke123` on a real `SerialLink`; only the serial port is simulated. Time is simulated too."""
+import csv
+import json
+import math
+import time
+
+import numpy as np
+import pytest
+from click.testing import CliRunner
+
+from freescope.cli import main
+from freescope.instruments.fluke import Fluke123, sim123
+from freescope.waveform import Capture
+
+
+class SimClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    sim = SimClock()
+    monkeypatch.setattr(time, "sleep", sim.sleep)
+    monkeypatch.setattr(time, "monotonic", sim.monotonic)
+    return sim
+
+
+@pytest.fixture(autouse=True)
+def environment(monkeypatch):
+    """No bench settings leak in: every test says what it wants."""
+    monkeypatch.delenv("FREESCOPE_FLUKE_PORT", raising=False)
+    monkeypatch.delenv("FREESCOPE_FLUKE_FAKE_MODE", raising=False)
+
+
+@pytest.fixture
+def ports(monkeypatch):
+    """Every simulated meter port the CLI opens, in order, to see what the meter received."""
+    made = []
+
+    class RecordedPort(sim123.FakeFluke123Port):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(sim123, "FakeFluke123Port", RecordedPort)
+    return made
+
+
+@pytest.fixture
+def faulty(monkeypatch):
+    """Set a fault on the simulated port before the CLI uses it: faulty(interrupt_after="IS")."""
+    wanted = {}
+
+    def set_faults(**faults):
+        wanted.update(faults)
+
+    original = sim123.FakeFluke123Port.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        for name, value in wanted.items():
+            setattr(self, name, value)
+
+    monkeypatch.setattr(sim123.FakeFluke123Port, "__init__", init)
+    return set_faults
+
+
+def run(*args):
+    return CliRunner().invoke(main, ["fluke", "--fake", *args])
+
+
+def run_json(*args):
+    result = CliRunner().invoke(main, ["--json", "fluke", "--fake", *args])
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def sent(ports):
+    return [line for port in ports for line in port.log]
+
+
+def assert_closed(ports):
+    """The meter is back at 1200 baud, idle, and the port is closed."""
+    assert ports, "no port was opened"
+    for port in ports:
+        assert port.meter_baud == 1200
+        assert not port.busy
+        assert not port.is_open
+
+
+def rows(path):
+    with open(path, newline="", encoding="utf-8") as fh:
+        return list(csv.reader(fh))
+
+
+# ---- connection options -------------------------------------------------------------------------------
+
+def test_fluke_id_json(ports):
+    data = run_json("id")
+    assert data["firmware"] == "V02.04"
+    assert data["identity"].startswith("FLUKE 123;V02.04")
+    assert set(data) == {"identity", "firmware"}
+    assert_closed(ports)
+
+
+def test_fluke_id_text():
+    result = run("id")
+    assert result.exit_code == 0, result.output
+    assert "FLUKE 123" in result.stdout and "V02.04" in result.stdout
+
+
+def test_global_fake_needs_no_port():
+    result = CliRunner().invoke(main, ["--fake", "fluke", "id"])
+    assert result.exit_code == 0, result.output
+    assert "FLUKE 123" in result.stdout
+
+
+def test_fluke_missing_port_is_a_usage_error(monkeypatch):
+    monkeypatch.setattr(Fluke123, "open", lambda *a, **k: pytest.fail("the meter was opened"))
+    result = CliRunner().invoke(main, ["fluke", "id"])
+    assert result.exit_code == 2
+    assert "--port" in result.stderr and "FREESCOPE_FLUKE_PORT" in result.stderr
+
+
+@pytest.mark.parametrize("args, env, expected", [
+    (["--port", "COM42"], None, "COM42"),
+    ([], "COM43", "COM43"),
+    (["--port", "COM42"], "COM43", "COM42"),
+])
+def test_fluke_port_comes_from_the_option_or_the_environment(monkeypatch, args, env, expected):
+    opened = []
+
+    def open_meter(port, **kwargs):
+        opened.append((port, kwargs))
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(Fluke123, "open", open_meter)
+    if env:
+        monkeypatch.setenv("FREESCOPE_FLUKE_PORT", env)
+    result = CliRunner().invoke(main, ["fluke", *args, "id"])
+    assert result.exit_code == 2
+    assert opened == [(expected, {"fake": False, "fake_mode": "scope"})]
+
+
+def test_fluke_help_needs_no_port():
+    result = CliRunner().invoke(main, ["fluke", "capture", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "--minmax" in result.stdout
+
+
+def test_fluke_unknown_fake_mode_is_an_error(monkeypatch):
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "tren")
+    result = run("id")
+    assert result.exit_code == 2
+    assert "FREESCOPE_FLUKE_FAKE_MODE" in result.stderr
+
+
+def test_fluke_open_failure_is_exit_2_without_a_traceback(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise OSError("could not open port 'COM99': FileNotFoundError")
+
+    monkeypatch.setattr(Fluke123, "open", refuse)
+    result = CliRunner().invoke(main, ["fluke", "--port", "COM99", "id"])
+    assert result.exit_code == 2
+    assert "error: could not open port 'COM99'" in result.stderr
+    assert "Traceback" not in result.output
+
+
+# ---- status and readings ------------------------------------------------------------------------------
+
+def test_fluke_status_json(ports):
+    data = run_json("status")
+    assert data["word"] == 13416
+    assert "Triggered" in data["flags"] and "Instrument on" in data["flags"]
+    assert data["error_word"] == 0 and data["error"] == "no error"
+    assert set(data) == {"word", "flags", "error_word", "error"}
+    assert_closed(ports)
+
+
+def test_fluke_status_text():
+    result = run("status")
+    assert result.exit_code == 0, result.output
+    assert "13416" in result.stdout and "Triggered" in result.stdout and "no error" in result.stdout
+
+
+def test_fluke_readings_json_has_null_for_missing():
+    data = run_json("readings", "A.main", "A.max")        # scope mode: no TrendPlot statistics
+    assert data == {"A.main": 0.361, "A.max": None}
+
+
+def test_fluke_readings_default_set():
+    data = run_json("readings")
+    assert list(data) == ["A.main", "A.sub", "B.main", "B.sub"]
+
+
+def test_fluke_readings_text_shows_dashes_for_missing():
+    result = run("readings", "A.main", "A.max")
+    assert result.exit_code == 0, result.output
+    lines = [line.split() for line in result.stdout.splitlines()]
+    assert ["A.main", "0.361"] in lines and ["A.max", "--"] in lines
+
+
+def test_fluke_readings_unknown_name(ports):
+    result = run("readings", "C.main")
+    assert result.exit_code == 2
+    assert "unknown reading 'C.main'" in result.stderr
+    assert_closed(ports)
+
+
+# ---- captures -----------------------------------------------------------------------------------------
+
+def test_fluke_capture_ab_writes_npz(tmp_path):
+    path = tmp_path / "ab.npz"
+    data = run_json("capture", "AB", "--npz", str(path))
+    capture = Capture.load(path)
+    assert sorted(capture.traces) == [1, 2]
+    assert capture.fresh is None and capture.triggered
+    assert list(data["channels"]) == ["A", "B"]
+    a = data["channels"]["A"]
+    assert a["points"] == 1000 and a["unit"] == "V"
+    assert a["srate"] == pytest.approx(200_000)
+    assert a["min"] == pytest.approx(capture.ch1.volts.min())
+    assert a["max"] == pytest.approx(capture.ch1.volts.max())
+    assert data["channels"]["B"]["max"] == pytest.approx(capture.ch2.volts.max())
+    assert data["triggered"] is True and data["npz"] == str(path)
+
+
+def test_fluke_capture_reports_the_npz_file_that_was_written(tmp_path):
+    data = run_json("capture", "--npz", str(tmp_path / "rec"))          # numpy adds the suffix
+    assert data["npz"] == str(tmp_path / "rec.npz")
+    assert Capture.load(data["npz"]).points == 1000
+
+
+def test_fluke_capture_to_a_missing_folder_creates_nothing(ports, tmp_path):
+    result = run("capture", "--csv", str(tmp_path / "no-such-folder" / "a.csv"))
+    assert result.exit_code == 2
+    assert "error:" in result.stderr and "Traceback" not in result.output
+    assert list(tmp_path.iterdir()) == []
+    assert_closed(ports)
+
+
+def test_fluke_capture_with_one_unwritable_file_creates_neither(tmp_path):
+    result = run("capture", "--npz", str(tmp_path / "ok.npz"),
+                 "--csv", str(tmp_path / "no-such-folder" / "a.csv"))
+    assert result.exit_code == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("args, mode", [(["capture"], "scope"), (["trend", "download", "A"], "trend")])
+def test_fluke_csv_write_that_fails_part_way_leaves_the_old_file_alone(monkeypatch, tmp_path, args, mode):
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", mode)
+    out = tmp_path / "a.csv"
+    out.write_text("earlier data\n", encoding="utf-8")
+    real_writer = csv.writer
+
+    class DiskFull:
+        def __init__(self, fh):
+            self._writer = real_writer(fh)
+            self.rows = 0
+
+        def writerow(self, row):
+            self.rows += 1
+            if self.rows > 3:
+                raise OSError(28, "No space left on device")
+            self._writer.writerow(row)
+
+        def writerows(self, rows):
+            for row in rows:
+                self.writerow(row)
+
+    monkeypatch.setattr(csv, "writer", DiskFull)
+    result = run(*args, "--csv", str(out))
+    assert result.exit_code == 2
+    assert "No space left on device" in result.stderr
+    assert list(tmp_path.iterdir()) == [out]
+    assert out.read_text(encoding="utf-8") == "earlier data\n"
+
+
+def test_fluke_capture_defaults_to_a_and_accepts_lower_case(ports):
+    assert list(run_json("capture")["channels"]) == ["A"]
+    assert list(run_json("capture", "b")["channels"]) == ["B"]
+    assert_closed(ports)
+
+
+def test_fluke_capture_text_summary():
+    result = run("capture", "AB")
+    assert result.exit_code == 0, result.output
+    assert "A: 1000 points" in result.stdout and "B: 1000 points" in result.stdout
+
+
+def test_fluke_capture_minmax_summary_covers_the_envelope(tmp_path):
+    path = tmp_path / "mm.npz"
+    data = run_json("capture", "A", "--minmax", "--npz", str(path))
+    low, high = Capture.load(path).ch1.envelope
+    assert data["channels"]["A"]["min"] == pytest.approx(low.min())
+    assert data["channels"]["A"]["max"] == pytest.approx(high.max())
+
+
+def test_fluke_capture_csv_columns(tmp_path):
+    out, npz = tmp_path / "a.csv", tmp_path / "a.npz"
+    result = run("capture", "AB", "--csv", str(out), "--npz", str(npz))
+    assert result.exit_code == 0, result.output
+    table = rows(out)
+    assert table[0] == ["A time_s", "A [V]", "B time_s", "B [V]"]
+    assert len(table) == 1001
+    trace = Capture.load(npz).ch1
+    assert float(table[1][0]) == pytest.approx(trace.time_from_trigger[0])
+    assert float(table[1][1]) == pytest.approx(trace.volts[0], rel=1e-5)
+
+
+def test_fluke_capture_ab_minmax_csv_columns(tmp_path):
+    out = tmp_path / "mm.csv"
+    result = run("capture", "AB", "--minmax", "--csv", str(out))
+    assert result.exit_code == 0, result.output
+    table = rows(out)
+    assert table[0] == ["A time_s", "A [V]", "A min [V]", "A max [V]",
+                        "B time_s", "B [V]", "B min [V]", "B max [V]"]
+    assert len(table) == 251
+    _, mid, low, high = (float(cell) for cell in table[1][:4])
+    assert low <= mid <= high
+
+
+def test_write_fluke_csv_pads_the_shorter_channel_and_names_each_unit(tmp_path):
+    from freescope.cli_fluke import write_fluke_csv
+    from freescope.waveform import Trace
+
+    a = Trace(1, np.array([1.0, 2.0, 3.0]), 10.0, 0.0, 0.0, trigger_offset=1, unit="A")
+    b = Trace(2, np.array([4.0]), 10.0, 0.0, 0.0, trigger_offset=0)
+    out = tmp_path / "x.csv"
+    write_fluke_csv(Capture({2: b, 1: a}, True, fresh=None), out)
+    assert rows(out) == [["A time_s", "A [A]", "B time_s", "B [V]"],
+                         ["-0.1", "1", "0", "4"],
+                         ["0", "2", "", ""],
+                         ["0.1", "3", "", ""]]
+
+
+def test_fluke_rejection_message_explains_state(monkeypatch, ports, tmp_path):
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "roll")
+    result = run("capture", "--npz", str(tmp_path / "x.npz"), "--csv", str(tmp_path / "x.csv"))
+    assert result.exit_code == 2
+    assert "present state" in result.stderr
+    assert "Traceback" not in result.output
+    assert list(tmp_path.iterdir()) == []
+    assert_closed(ports)
+
+
+# ---- TrendPlot ----------------------------------------------------------------------------------------
+
+def test_fluke_trend_download_csv_header_has_unit(monkeypatch, tmp_path):
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    out = tmp_path / "trend.csv"
+    data = run_json("trend", "download", "A", "--csv", str(out))
+    table = rows(out)
+    assert table[0] == ["time_s", "min [V]", "max [V]"]
+    assert len(table) == 241 and data["pairs"] == 240
+    assert [float(row[0]) for row in table[1:4]] == [0.0, 0.5, 1.0]
+    blank = [row for row in table[1:] if row[1] == "" and row[2] == ""]
+    assert len(blank) == data["nan"] == 58
+    assert all(cell == "" or math.isfinite(float(cell)) for row in table[1:] for cell in row)
+
+
+def test_fluke_trend_download_json(monkeypatch):
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    data = run_json("trend", "download", "b")
+    assert data == {"channel": "B", "unit": "V", "step_s": 0.5, "meter_start": "1995-01-01T06:00:37.500000",
+                    "meter_stamp": "1995-01-01T06:02:10", "pairs": 240, "nan": 55}
+
+
+def test_fluke_trend_download_unreadable_stamp_is_null(monkeypatch):
+    from freescope.instruments.fluke.f123 import TrendRecord
+
+    record = TrendRecord("A", "V", 2.0, None, np.array([1.0, np.nan]), np.array([2.0, np.nan]), None)
+    monkeypatch.setattr(Fluke123, "trend", lambda self, channel: record)
+    data = run_json("trend", "download", "A")
+    assert data["meter_start"] is None and data["meter_stamp"] is None
+    assert data["pairs"] == 2 and data["nan"] == 1
+
+
+def test_fluke_ohms_on_a_pipe_that_cannot_encode_them(monkeypatch, tmp_path):
+    """Windows pipes use cp1252, which has no ohm sign: the text says "ohm", the CSV keeps the sign."""
+    from freescope.instruments.fluke.f123 import TrendRecord
+
+    record = TrendRecord("A", "Ω", 1.0, None, np.array([1000.0]), np.array([1001.0]), None)
+    monkeypatch.setattr(Fluke123, "trend", lambda self, channel: record)
+    out = tmp_path / "r.csv"
+    result = CliRunner(charset="cp1252").invoke(main, ["fluke", "--fake", "trend", "download", "A",
+                                                       "--csv", str(out)])
+    assert result.exit_code == 0, result.output
+    assert "in ohm" in result.stdout
+    assert rows(out)[0] == ["time_s", "min [Ω]", "max [Ω]"]
+
+
+def test_fluke_trend_download_without_trendplot(ports, tmp_path):
+    result = run("trend", "download", "A", "--csv", str(tmp_path / "t.csv"))
+    assert result.exit_code == 2
+    assert "TrendPlot is not on" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+    assert_closed(ports)
+
+
+def test_fluke_trend_stats(monkeypatch):
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    data = run_json("trend", "stats")
+    assert list(data) == [f"{ch}.{name}" for ch in "AB"
+                          for name in ("max", "avg", "min", "max_time", "avg_time", "min_time")]
+    assert data["B.max"] == 4.947
+
+
+def test_fluke_trend_stats_without_trendplot():
+    result = run("trend", "stats")
+    assert result.exit_code == 2
+    assert "TrendPlot is not on" in result.stderr
+
+
+# ---- screen -------------------------------------------------------------------------------------------
+
+def test_fluke_screen_writes_png(tmp_path):
+    data = run_json("screen", str(tmp_path / "shot"))
+    saved = tmp_path / "shot.png"
+    assert saved.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert data == {"path": str(saved)}
+
+
+def test_fluke_screen_failure_creates_nothing(faulty, ports, tmp_path):
+    faulty(truncate_next_reply=True)
+    result = run("screen", str(tmp_path / "shot.png"))
+    assert result.exit_code == 2
+    assert "error:" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+# ---- setups -------------------------------------------------------------------------------------------
+
+def test_fluke_setup_show():
+    data = run_json("setup", "show")
+    assert data["nodes"] == 29 and "AUTO" in data["text"]
+    assert set(data) == {"text", "nodes"}
+    result = run("setup", "show")
+    assert result.exit_code == 0, result.output
+    assert "AUTO" in result.stdout and "29 nodes" in result.stdout
+
+
+def test_fluke_setup_show_raw():
+    data = run_json("setup", "show", "--raw")
+    assert data["nodes"] == 29 and len(data["raw"]) == 29
+    first = data["raw"][0]
+    assert first["id"] == 120 and bytes.fromhex(first["hex"])
+    result = run("setup", "show", "--raw")
+    assert result.exit_code == 0, result.output
+    assert f"120  {first['hex']}" in result.stdout
+
+
+def test_fluke_setup_save_load_roundtrip(ports, tmp_path):
+    saved = run_json("setup", "save", str(tmp_path / "bench"))
+    path = tmp_path / "bench.fluke-setup.json"
+    assert saved == {"path": str(path)}
+    raw = bytes.fromhex(json.loads(path.read_text(encoding="utf-8"))["raw_hex"])
+    assert run_json("setup", "load", str(path)) == {"loaded": str(path)}
+    assert ports[-1].log.count("PS") == 1
+    assert ports[-1].setup == raw
+    assert_closed(ports)
+
+
+def test_fluke_setup_load_missing_file(ports, tmp_path):
+    result = run("setup", "load", str(tmp_path / "nope.fluke-setup.json"))
+    assert result.exit_code == 2
+    assert "error:" in result.stderr and "nope.fluke-setup.json" in result.stderr
+    assert "Traceback" not in result.output
+    assert "PS" not in sent(ports)
+
+
+def test_fluke_setup_load_unreadable_path(ports, tmp_path):
+    result = run("setup", "load", str(tmp_path))                 # a directory
+    assert result.exit_code == 2
+    assert "error:" in result.stderr
+    assert "Traceback" not in result.output
+    assert "PS" not in sent(ports)
+
+
+def test_fluke_setup_load_refused_file(ports, tmp_path):
+    path = tmp_path / "bad.fluke-setup.json"
+    path.write_text("{not json", encoding="utf-8")
+    result = run("setup", "load", str(path))
+    assert result.exit_code == 2
+    assert "bad.fluke-setup.json was not sent to the meter" in result.stderr
+    assert "PS" not in sent(ports)
+    assert_closed(ports)
+
+
+def test_fluke_setup_save_to_a_missing_folder(ports, tmp_path):
+    result = run("setup", "save", str(tmp_path / "no-such-folder" / "x"))
+    assert result.exit_code == 2
+    assert "error:" in result.stderr
+    assert "Traceback" not in result.output
+    assert list(tmp_path.iterdir()) == []
+    assert_closed(ports)
+
+
+def test_fluke_setup_store_and_recall(ports):
+    assert run_json("setup", "store", "3") == {"command": "setup store", "register": 3}
+    assert "SS 3" in ports[-1].log
+    result = run("setup", "recall", "4")                         # a fresh simulator: every register empty
+    assert result.exit_code == 2
+    assert "RS 4" in result.stderr
+    assert_closed(ports)
+
+
+@pytest.mark.parametrize("action", ["store", "recall"])
+@pytest.mark.parametrize("register", ["0", "11", "x"])
+def test_fluke_setup_register_out_of_range(ports, action, register):
+    result = run("setup", action, register)
+    assert result.exit_code == 2
+    assert "Invalid value for 'N'" in result.stderr
+    assert ports == []
+
+
+# ---- actions ------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("args, command", [
+    (["auto"], "AS"), (["default"], "DS"), (["arm"], "AT"), (["trigger"], "TA"), (["reset"], "RI"),
+    (["keypad", "lock"], "GR"), (["keypad", "unlock"], "GL"), (["power", "on"], "SO"),
+    (["power", "off"], "GD"), (["clear-memory", "--yes"], "CM"),
+])
+def test_fluke_actions(ports, args, command):
+    result = run(*args)
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip()
+    assert command in sent(ports)
+    assert_closed(ports)
+
+
+def test_fluke_action_json():
+    assert run_json("auto") == {"command": "auto"}
+    assert run_json("keypad", "lock") == {"command": "keypad", "locked": True}
+    assert run_json("power", "off") == {"command": "power", "on": False}
+
+
+def test_fluke_power_off_says_the_meter_was_switched_off():
+    result = run("power", "off")
+    assert result.exit_code == 0, result.output
+    assert "switched off" in result.stdout
+
+
+def test_fluke_clear_memory_needs_yes(ports):
+    result = run("clear-memory")
+    assert result.exit_code == 2
+    assert "--yes" in result.stderr
+    assert "erase" in result.stderr.lower() and "memor" in result.stderr.lower()
+    assert "CM" not in sent(ports)
+    assert ports == []                          # refused before any connection
+
+
+def test_fluke_clear_memory_without_yes_never_opens_a_real_port(monkeypatch):
+    monkeypatch.setattr(Fluke123, "open", lambda *a, **k: pytest.fail("the meter was opened"))
+    result = CliRunner().invoke(main, ["fluke", "--port", "COM42", "clear-memory"])
+    assert result.exit_code == 2
+    assert "--yes" in result.stderr
+
+
+# ---- clock --------------------------------------------------------------------------------------------
+
+def test_fluke_clock(ports):
+    assert run_json("clock") == {"clock": "1995-01-01T06:02:19"}
+    assert not [line for line in sent(ports) if line.startswith(("WD", "WT"))]
+
+
+def test_fluke_clock_sync(ports):
+    data = run_json("clock", "--sync")
+    assert data["previous"] == "1995-01-01T06:02:19"
+    assert not data["clock"].startswith("1995")
+    assert [line.split()[0] for line in sent(ports) if line.startswith(("WD", "WT"))] == ["WD", "WT"]
+    assert_closed(ports)
+
+
+# ---- errors and interrupts ----------------------------------------------------------------------------
+
+def test_fluke_ctrl_c_closes_the_meter_then_exits_130(faulty, ports, tmp_path):
+    faulty(interrupt_after="QP 0,0")
+    result = run("screen", str(tmp_path / "shot.png"))
+    assert result.exit_code == 130
+    assert "interrupted" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+    assert_closed(ports)
+
+
+def test_fluke_timeout_is_exit_2_and_closes(faulty, ports):
+    faulty(truncate_next_reply=True)
+    result = run("capture")
+    assert result.exit_code == 2
+    assert "error:" in result.stderr and "Traceback" not in result.output
+    assert_closed(ports)
+
+
+def test_fluke_unexpected_error_is_exit_2_and_closes(monkeypatch, ports):
+    def boom(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(Fluke123, "status", boom)
+    result = run("status")
+    assert result.exit_code == 2
+    assert "error: RuntimeError: boom" in result.stderr
+    assert_closed(ports)
