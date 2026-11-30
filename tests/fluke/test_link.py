@@ -538,3 +538,26 @@ def test_state_rejection_hint_names_trendplot_only_for_readings_and_waveforms():
     with pytest.raises(FlukeRejected) as e:
         link.exchange("QS 3", Reply.SETUP)
     assert e.value.ack == 2 and "present state" in str(e.value) and "TrendPlot" not in str(e.value)
+
+
+@pytest.mark.parametrize("when", ["open", "close"])
+def test_a_spuriously_refused_baud_change_is_asked_again(when):
+    # bench: PC 1200 at close was once refused with ack 1 / word 2, leaving the meter at 19200
+    port = FakeFluke123Port()
+    link = SerialLink("COM6", open_port=lambda *a, **k: port)
+    if when == "open":
+        port.reject_next = []
+        original = port.write
+
+        def write(data, _armed=[True]):
+            if data == b"PC 19200\r" and _armed:
+                _armed.clear()
+                port.reject_next = [1]
+            return original(data)
+        port.write = write
+    link.open()
+    assert port.meter_baud == 19200
+    if when == "close":
+        port.reject_next = [1]
+    link.close()
+    assert port.meter_baud == 1200 and not port.is_open

@@ -386,7 +386,9 @@ class SerialLink:
         self._uncertain = True                   # before the write: it, or its acknowledge, may be lost
         command = f"PC {baud}"
         try:
-            self._transact(command, command.encode("ascii") + b"\r", Reply.ACK, _PROBE_S)
+            # A real 123 now and then refuses a good PC with acknowledge 1 (seen on PC 1200 at close, which
+            # left the meter at 19200); a refused PC changed nothing, so asking again is safe.
+            self._transact(command, command.encode("ascii") + b"\r", Reply.ACK, _PROBE_S, retry_rejected=True)
         except FlukeRejected:
             self._uncertain = False              # refused: the meter has not changed speed
             raise
