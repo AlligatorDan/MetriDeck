@@ -265,6 +265,7 @@ def test_decode_admin_rejects_wrong_length():
     (SAMPLES[:5], "format"),                                     # cut inside the markers
     (SAMPLES[:-1], "count"),
     (samples_body(0x41, (238, 18, 0), 4, (1, 2, 3, 4)), "count"),  # min/max counts pairs: needs 8
+    (samples_body(0xC2, (14070, -14087, -32767), 2, (-1, 1)), "sample count does not match"),  # signed min/max
 ])
 def test_decode_samples_rejects_malformed_blocks(body, match):
     with pytest.raises(ProtocolError, match=match):

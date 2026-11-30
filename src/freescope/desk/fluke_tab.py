@@ -1,14 +1,24 @@
 """Download a Fluke waveform independently of the Hantek scope service."""
 from __future__ import annotations
 
+from contextlib import closing
+
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
-from ..fluke123 import capture_channel_a
+from ..errors import FlukeRejected
+from ..instruments.fluke import Fluke123
 from .library import Library
 from .plot import WaveformView
 
 CAPTURE_NAME = "Fluke 123 Channel A"
+# what the user can do when the meter refuses the waveform query with "execution error" (acknowledge 2)
+_NO_WAVEFORM_HINT = ". Enable the Channel A voltage waveform and use a timebase outside Roll mode."
+
+
+def _read_error(e: Exception) -> str:
+    refused = isinstance(e, FlukeRejected) and (e.command, e.ack) == ("QW 11", 2)
+    return f"{e}{_NO_WAVEFORM_HINT}" if refused else str(e)
 
 
 class _Result(QObject):
@@ -24,10 +34,12 @@ class _ReadChannelA(QRunnable):
 
     def run(self) -> None:
         try:
-            capture, settings = capture_channel_a(self.port)
+            with closing(Fluke123.open(self.port)) as meter:
+                capture, settings = meter.capture("A")
         except Exception as e:
-            self.result.ready.emit(None, None, f"Could not read Channel A on {self.port}: {e}")
+            self.result.ready.emit(None, None, f"Could not read Channel A on {self.port}: {_read_error(e)}")
             return
+        settings = {**settings, "Serial port": self.port}
         try:
             record = self.library.save_capture(capture, name=CAPTURE_NAME, settings=settings, client="Fluke 123")
         except Exception as e:

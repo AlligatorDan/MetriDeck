@@ -117,6 +117,7 @@ def test_synthetic_scaling_and_trigger(meter, tmp_path):
     assert restored.ch1.srate == pytest.approx(500_000)
     assert restored.ch1.count == pytest.approx(0.0005)
     assert not restored.ch1.clipped
+    assert restored.ch1.window(0, 1e-6, 1e-6).count == restored.ch1.count
     np.testing.assert_allclose(restored.ch1.volts, [-0.3, 0.2, 0.7, 1.2])
     np.testing.assert_allclose(restored.ch1.time_from_trigger, [-4e-6, -2e-6, 0, 2e-6])
     assert settings[":CHANnel1:COUPling"] == "DC"

@@ -1,5 +1,7 @@
 """FreeScope main window (Qt offscreen, stub worker: no real service)."""
 import os
+import sys
+import types
 
 import pytest
 
@@ -12,10 +14,11 @@ from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
 from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout  # noqa: E402
 from .conftest import make_capture  # noqa: E402
 from freescope.desk.status import StatusView  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
-from freescope.service.theme import apply_dark, apply_light  # noqa: E402
+from freescope.service.theme import apply_dark  # noqa: E402
 
 
 class StubWorker(QObject):
@@ -105,13 +108,22 @@ def test_tabs_in_order(made):
 def test_fluke_capture_is_available_without_hantek_and_enters_library(made, qtbot, monkeypatch):
     win, worker, _ = made
     cap = make_capture(channels=(1,))
-    ports = []
+    calls = []
 
-    def capture(port):
-        ports.append(port)
-        return cap, {"Instrument": "Fluke 123", "Input": "A"}
+    class StubMeter:
+        @classmethod
+        def open(cls, port):
+            calls.append(("open", port))
+            return cls()
 
-    monkeypatch.setattr("freescope.desk.fluke_tab.capture_channel_a", capture)
+        def capture(self, channels):
+            calls.append(("capture", channels))
+            return cap, {"Instrument": "Fluke 123"}
+
+        def close(self):
+            calls.append(("close",))
+
+    monkeypatch.setattr("freescope.desk.fluke_tab.Fluke123", StubMeter)
     worker.status_changed.emit(RED_USB)
     tab = win.fluke_tab
     win.tabs.setCurrentWidget(tab)
@@ -119,10 +131,59 @@ def test_fluke_capture_is_available_without_hantek_and_enters_library(made, qtbo
     assert tab.capture_button.isEnabled()
     with qtbot.waitSignal(tab.capture_saved, timeout=5000):
         tab.capture_button.click()
-    assert ports == ["COM6"]
+    assert calls == [("open", "COM6"), ("capture", "A"), ("close",)]
     assert win.current_record.client == "Fluke 123"
     assert win.library.list_captures()[0].npz == win.current_record.npz
+    assert win.current_record.settings["Serial port"] == "COM6"
     assert tab.view.title().startswith("Fluke 123 Channel A")
+
+
+@pytest.mark.parametrize("error, shown", [
+    (FlukeRejected("QW 11", 2, 8, "not valid in the meter's present state"),
+     "Fluke QW 11 rejected (acknowledge 2): not valid in the meter's present state. "
+     "Enable the Channel A voltage waveform and use a timebase outside Roll mode."),
+    (FlukeRejected("QW 11", 1, 1, "illegal command"),
+     "Fluke QW 11 rejected (acknowledge 1): illegal command"),
+    (ProtocolError("Fluke Channel A contains overloaded or invalid samples. Check its range and try again."),
+     "Fluke Channel A contains overloaded or invalid samples. Check its range and try again."),
+    (ScopeTimeout("Fluke 123 on COM6 stopped responding"), "Fluke 123 on COM6 stopped responding"),
+])
+def test_fluke_capture_errors_are_shown_and_the_port_is_closed(made, qtbot, monkeypatch, error, shown):
+    win, *_ = made
+    closed = []
+
+    class StubMeter:
+        @classmethod
+        def open(cls, port):
+            return cls()
+
+        def capture(self, channels):
+            raise error
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("freescope.desk.fluke_tab.Fluke123", StubMeter)
+    tab = win.fluke_tab
+    tab.port.setText("COM6")
+    with qtbot.waitSignal(tab.message, timeout=5000) as sent:
+        tab.capture_button.click()
+    assert sent.args == [f"Could not read Channel A on COM6: {shown}"]
+    assert tab.status.text() == sent.args[0]
+    assert closed == [True]
+    assert tab.capture_button.isEnabled()
+    assert not win.library.list_captures()
+
+
+def test_fluke_capture_without_pyserial_explains_how_to_install_it(made, qtbot, monkeypatch):
+    win, *_ = made
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace())     # the unrelated 'serial' package
+    tab = win.fluke_tab
+    tab.port.setText("COM6")
+    with qtbot.waitSignal(tab.message, timeout=5000) as sent:
+        tab.capture_button.click()
+    assert sent.args[0].startswith("Could not read Channel A on COM6: Fluke capture requires pyserial. "
+                                   "Install freescope[fluke]")
 
 
 def test_status_bar_states(made):
