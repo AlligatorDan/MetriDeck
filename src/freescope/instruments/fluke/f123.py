@@ -1,0 +1,214 @@
+"""The Fluke 123 ScopeMeter: identity, status, readings, front-panel actions and the clock.
+
+Every command goes through the link's `exchange()`, so a different `FlukeLink` can carry the same model.
+"""
+from __future__ import annotations
+
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
+
+from ...errors import FlukeRejected, ProtocolError
+from .codec import explain_error, parse_reading, status_flags
+from .link import FlukeLink, Reply, SerialLink
+
+# the QM number of each reading; 13-18 and 23-28 exist only while TrendPlot is on
+_READING_NAMES = ("main", "sub", "max", "avg", "min", "max_time", "avg_time", "min_time")
+READING_FIELDS: dict[str, int] = {f"{channel}.{name}": first + i
+                                  for channel, first in (("A", 11), ("B", 21))
+                                  for i, name in enumerate(_READING_NAMES)}
+_MAIN_AND_SUB = tuple(name for name in READING_FIELDS if name.endswith((".main", ".sub")))
+_NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does not have in its present state
+
+_SETUP_REGISTERS = range(1, 11)
+_RESET_SETTLE_S = 2.0          # the manual: wait 2 s after DS and RI
+
+# IS status bits
+_REMOTE, _TRIGGERED, _ON = 16, 4096, 8192
+
+
+@dataclass(frozen=True)
+class MeterStatus:
+    word: int                  # the IS reply as sent
+    flags: list[str]           # the names of its documented bits
+    triggered: bool
+    on: bool
+    remote: bool
+
+
+class Fluke123:
+    """A Fluke 123 at the end of an open link. Not thread safe."""
+
+    MODEL = "Fluke 123"
+
+    def __init__(self, link: FlukeLink):
+        fields = [field.strip() for field in link.identity.split(";")]
+        if fields[0].upper() != self.MODEL.upper():
+            raise ProtocolError(f"The meter identifies as {link.identity!r}, not as a {self.MODEL}")
+        self._link = link
+        self.identity: str = link.identity
+        self.firmware: str = fields[1] if len(fields) > 1 else ""
+
+    @classmethod
+    def open(cls, port: str | None, *, fake: bool = False, fake_mode: str = "scope") -> Fluke123:
+        """The meter on serial port `port`, or with `fake` a simulated one in `fake_mode`."""
+        if fake:
+            from .sim123 import fake_link
+            return cls(fake_link(mode=fake_mode))
+        if not port:
+            raise ValueError("a serial port is required to open a Fluke 123 (for example COM6)")
+        link = SerialLink(port)
+        link.open()
+        return cls(link)
+
+    def close(self) -> None:
+        self._link.close()
+
+    def __enter__(self) -> Fluke123:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    # ---- identity and status ----------------------------------------------------------------------
+
+    def interface_version(self) -> str:
+        return self._line("CV")
+
+    def status(self) -> MeterStatus:
+        word = self._word("IS")
+        return MeterStatus(word, status_flags(word), triggered=bool(word & _TRIGGERED),
+                           on=bool(word & _ON), remote=bool(word & _REMOTE))
+
+    def error_word(self) -> tuple[int, str]:
+        """The ST error word and its meaning. Reading it clears it on the meter."""
+        word = self._word("ST")
+        return word, explain_error(word)
+
+    # ---- readings ---------------------------------------------------------------------------------
+
+    def reading(self, name: str) -> float | None:
+        """One of `READING_FIELDS`. None when the meter has no value; `FlukeRejected` when it refuses."""
+        self._check_reading_names((name,))
+        # A real 123 sometimes refuses a good QM with acknowledge 1 in TrendPlot, then accepts it.
+        return parse_reading(self._line(f"QM {READING_FIELDS[name]}", retry_rejected=True))
+
+    def readings(self, names: Iterable[str] | None = None) -> dict[str, float | None]:
+        """The named readings; by default each input's main and sub reading, and the TrendPlot
+        statistics while TrendPlot is on. A reading the meter does not have is None."""
+        if names is None:
+            wanted = tuple(READING_FIELDS) if self.trend_active() else _MAIN_AND_SUB
+        else:
+            wanted = tuple(names)
+            self._check_reading_names(wanted)
+        values: dict[str, float | None] = {}
+        for name in wanted:
+            try:
+                values[name] = self.reading(name)
+            except FlukeRejected as e:
+                if e.ack != _NOT_AVAILABLE:
+                    raise
+                values[name] = None
+        return values
+
+    def trend_active(self) -> bool:
+        """True while TrendPlot is on, which is when the meter accepts its statistics."""
+        try:
+            self.reading("A.max")
+        except FlukeRejected as e:
+            if e.ack != _NOT_AVAILABLE:
+                raise
+            return False
+        return True
+
+    @staticmethod
+    def _check_reading_names(names: Iterable[str]) -> None:
+        unknown = [name for name in names if name not in READING_FIELDS]
+        if unknown:
+            raise ValueError(f"unknown reading {', '.join(map(repr, unknown))}; "
+                             f"choose from {', '.join(READING_FIELDS)}")
+
+    # ---- actions ----------------------------------------------------------------------------------
+
+    def auto_set(self) -> None:
+        self._do("AS")
+
+    def default_setup(self) -> None:
+        self._do_and_resync("DS")
+
+    def reset(self) -> None:
+        self._do_and_resync("RI")
+
+    def arm(self) -> None:
+        """Arm the trigger for a single shot."""
+        self._do("AT")
+
+    def force_trigger(self) -> None:
+        self._do("TA")
+
+    def clear_memory(self) -> None:
+        """Clear all the meter's memories."""
+        self._do("CM")
+
+    def power(self, on: bool) -> None:
+        """Switch off, or on again (the meter only switches on while on its power adapter)."""
+        self._do("SO" if on else "GD")
+
+    def keypad(self, locked: bool) -> None:
+        """Lock the keypad (remote; F4 stays live) or hand it back."""
+        self._do("GR" if locked else "GL")
+
+    def store_setup(self, register: int) -> None:
+        self._do(f"SS {self._register(register)}")
+
+    def recall_setup(self, register: int) -> None:
+        self._do(f"RS {self._register(register)}")
+
+    @staticmethod
+    def _register(register: int) -> int:
+        if register not in _SETUP_REGISTERS:
+            raise ValueError(f"setup register must be 1 to 10, not {register!r}")
+        return int(register)
+
+    # ---- clock ------------------------------------------------------------------------------------
+
+    def clock(self) -> datetime:
+        """The meter's clock, as naive local time."""
+        date, clock = self._line("RD"), self._line("RT")
+        try:
+            year, month, day = (int(part) for part in date.split(","))
+            hour, minute, second = (int(part) for part in clock.split(","))
+            return datetime(year, month, day, hour, minute, second)
+        except ValueError as e:
+            raise ProtocolError(f"Fluke returned an unreadable clock: date {date!r}, time {clock!r}") from e
+
+    def sync_clock(self, now: datetime | None = None) -> datetime:
+        """Set the meter's clock to `now` (default: this computer's local time, to the second) and
+        return what it showed before."""
+        previous = self.clock()
+        if now is None:
+            now = datetime.now()            # taken after the reads above, which take a while
+        self._do(f"WD {now.year},{now.month},{now.day}")
+        self._do(f"WT {now.hour},{now.minute},{now.second}")
+        return previous
+
+    # ---- transactions -----------------------------------------------------------------------------
+
+    def _do(self, command: str) -> None:
+        self._link.exchange(command, Reply.ACK)
+
+    def _do_and_resync(self, command: str) -> None:
+        self._do(command)
+        time.sleep(_RESET_SETTLE_S)
+        self._link.resync()                 # the meter may be back at its power-on speed
+
+    def _line(self, command: str, *, retry_rejected: bool = False) -> str:
+        return self._link.exchange(command, Reply.LINE, retry_rejected=retry_rejected).decode("ascii", "replace")
+
+    def _word(self, command: str) -> int:
+        """A reply that is one unsigned number."""
+        text = self._line(command).strip()
+        if not text.isdecimal():
+            raise ProtocolError(f"Fluke returned an unreadable {command} reply {text!r}")
+        return int(text)
