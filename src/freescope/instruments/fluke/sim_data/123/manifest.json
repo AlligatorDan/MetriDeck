@@ -2,7 +2,7 @@
  "model": "Fluke 123",
  "firmware": "V02.04",
  "identity": "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese,Korean,Chinese",
- "date": "2026-11-29T19:32:09-05:00",
+ "date": "2026-11-29T19:51:39-05:00",
  "wiring": {
   "port": "COM6",
   "A": "Hantek DSO2D15 generator output",
@@ -350,6 +350,13 @@
    "meter_mode": "trendplot",
    "run": "trend-sweep",
    "date": "2026-11-29T19:37:02-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_long.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-long",
+   "date": "2026-11-29T19:51:48-05:00",
    "bytes": 531
   }
  },
@@ -1865,6 +1872,42 @@
    "n_underload": 189,
    "n_invalid": 70,
    "n_zero": 189
+  },
+  "qw10_trend_long.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 7.5,
+   "stamp": "19950101062213",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 150,
+   "n_overload": 0,
+   "n_underload": 50,
+   "n_invalid": 134,
+   "n_zero": 50
   }
  },
  "reading_rejections": {
@@ -1996,6 +2039,35 @@
    "ST": 0,
    "qm13_ack": 0,
    "qm13_error_word": null,
+   "IS_after": "13408"
+  },
+  {
+   "run": "trend-long",
+   "date": "2026-11-29T19:51:48-05:00",
+   "meter_mode": "trendplot",
+   "IS": "13408",
+   "ST": 0,
+   "qm13_ack": 0,
+   "qm13_error_word": null,
+   "generator": {
+    "enabled": false,
+    "shape": "ramp",
+    "freq": 1000000.0,
+    "amplitude": 0.8,
+    "offset": 0.0,
+    "duty": 50.0,
+    "modulation": {
+     "on": false,
+     "kind": "am",
+     "freq": 44500.0,
+     "depth": 100.0,
+     "wave": "sine"
+    },
+    "burst": {
+     "on": false,
+     "cycles": 3
+    }
+   },
    "IS_after": "13408"
   }
  ],
@@ -4461,6 +4533,20 @@
     },
     "zero_seen_below_range": true
    }
+  }
+ },
+ "trend_long": {
+  "file": "qw10_trend_long.bin",
+  "date": "2026-11-29T19:51:48-05:00",
+  "x_resolution_s": 7.5,
+  "x_zero": 0.0,
+  "pairs": 240,
+  "filled_pairs": 173,
+  "filled_span_s": 1297.5,
+  "admin_stamp": "19950101062213",
+  "meter_clock": {
+   "RD": "1995,1,1",
+   "RT": "6,22,12"
   }
  }
 }
