@@ -1,7 +1,7 @@
 """`Fluke123.capture()` and `trend()`, driven through a real `SerialLink` against the simulated meter.
 Time is simulated, as in test_link.py: `time.sleep` only advances a clock."""
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from importlib.resources import files
 
 import numpy as np
@@ -286,7 +286,9 @@ def test_trend_download(trend_meter, channel, name):
     assert isinstance(record, TrendRecord)
     assert (record.channel, record.unit) == (channel, "V")
     assert record.step_s == admin.x_resolution
-    assert record.meter_start == admin.stamp and record.meter_start.year == 1995
+    filled = int((block.values.reshape(-1, 2) != block.invalid).all(axis=1).sum())
+    assert record.meter_stamp == admin.stamp and record.meter_stamp.year == 1995
+    assert record.meter_start == admin.stamp - timedelta(seconds=filled * admin.x_resolution)
     assert len(record.minimum) == len(record.maximum) == 240
     bad = ~sample_mask(block, trend=True).reshape(-1, 2).all(axis=1)
     assert bad.any() and not bad.all()
@@ -319,7 +321,9 @@ def test_each_trend_record_takes_its_own_scaling(trend_meter):
         records.append(trend_meter.trend("A"))
     first, long = records
     assert (first.step_s, long.step_s) == (1.0, 7.5)
-    assert long.meter_start == datetime(1995, 1, 1, 6, 22, 13)
+    # the bench: TrendPlot ran 21.6 min; 173 filled pairs x 7.5 s before the newest pair's stamp
+    assert long.meter_stamp == datetime(1995, 1, 1, 6, 22, 13)
+    assert long.meter_start == datetime(1995, 1, 1, 6, 0, 35, 500000)
     for record, name in zip(records, names):
         admin, block = fixture(name)
         filled = ~np.isnan(record.maximum)
@@ -329,7 +333,7 @@ def test_each_trend_record_takes_its_own_scaling(trend_meter):
 def test_trend_takes_its_unit_from_the_admin_block(trend_meter):
     port_of(trend_meter).replies["QW 20"] = qw_reply([10, 20], y_unit=2, stamp=b"?" * 14, **TREND)
     record = trend_meter.trend("B")
-    assert record.unit == "A" and record.meter_start is None
+    assert record.unit == "A" and record.meter_start is None and record.meter_stamp is None
 
 
 @pytest.mark.parametrize("channel", ["A", "B"])
@@ -354,3 +358,10 @@ def test_trend_rejects_unknown_channel_without_talking(trend_meter, channel):
     with pytest.raises(ValueError, match="channel"):
         trend_meter.trend(channel)
     assert len(port_of(trend_meter).log) == sent
+
+
+@pytest.mark.parametrize("minmax, command, reply", [(True, "QW 10", "qw11_scope.bin"), (False, "QW 11", "qw10_scope.bin")])
+def test_capture_refuses_a_reply_of_the_other_kind(meter, minmax, command, reply):
+    port_of(meter).replies[command] = sim_data(reply)
+    with pytest.raises(ProtocolError, match="min/max"):
+        meter.capture("A", minmax=minmax)

@@ -10,7 +10,7 @@ import logging
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 
@@ -58,12 +58,13 @@ class TrendRecord:
     channel: str                    # "A" or "B"
     unit: str
     step_s: float                   # seconds per pair
-    # The meter's clock stamp on the record (None if unreadable); that clock may never have been set. In
-    # the recordings of one running TrendPlot the stamp moves on with every download, so do not take it
-    # as the time of the first pair.
+    # Meter-clock time of the first pair (None if the stamp is unreadable); that clock may never have been
+    # set. Derived: the meter stamps a record with the time of its newest pair (on the bench the stamp
+    # matched the meter clock at download), so this is meter_stamp - filled pairs x step_s.
     meter_start: datetime | None
     minimum: np.ndarray             # float; NaN (at both ends) where the meter has no value
     maximum: np.ndarray
+    meter_stamp: datetime | None = None     # the record's own stamp: the time of its newest pair
 
 
 class Fluke123:
@@ -183,6 +184,9 @@ class Fluke123:
             if admin.is_trend:
                 raise ProtocolError("TrendPlot is on: use trend() to download the TrendPlot record, "
                                     "or capture without min/max for the present trace")
+            if block.minmax != minmax:
+                raise ProtocolError(f"Fluke Channel {letter} came back {'with' if block.minmax else 'without'} "
+                                    "min/max pairs, which was not asked for")
             channel = _INPUTS[letter]
             traces[channel] = self._trace(letter, admin, block)
             settings[f"Channel {channel} label"] = letter
@@ -207,8 +211,10 @@ class Fluke123:
             raise ProtocolError("Fluke TrendPlot record does not hold min/max pairs")
         pairs = self._scaled(admin, block).reshape(-1, 2)
         pairs[~sample_mask(block, trend=True).reshape(-1, 2).all(axis=1)] = np.nan
-        return TrendRecord(channel, admin.y_unit, admin.x_resolution, admin.stamp,
-                           minimum=pairs[:, 0].copy(), maximum=pairs[:, 1].copy())
+        filled = int((block.values.reshape(-1, 2) != block.invalid).all(axis=1).sum())
+        start = admin.stamp - timedelta(seconds=filled * admin.x_resolution) if admin.stamp else None
+        return TrendRecord(channel, admin.y_unit, admin.x_resolution, start,
+                           minimum=pairs[:, 0].copy(), maximum=pairs[:, 1].copy(), meter_stamp=admin.stamp)
 
     def _waveform(self, number: int) -> tuple[TraceAdmin, SampleBlock]:
         # A 123 that is busy re-acquiring refuses a good QW, then accepts it.
