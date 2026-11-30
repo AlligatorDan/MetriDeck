@@ -8,25 +8,13 @@ from collections.abc import Callable
 import numpy as np
 
 from .errors import ProtocolError, ScopeTimeout
+from .instruments.fluke.codec import _decimal, _read_block
 from .waveform import Capture, Trace
 
 DEFAULT_BAUD = 1200
 TRANSFER_BAUD = 19200
 ACK_ERRORS = {b"1": "syntax error", b"2": "execution error",
               b"3": "synchronization error", b"4": "communication error"}
-
-
-def _read_block(read: Callable[[int], bytes], headers: tuple[int, ...]) -> bytes:
-    header = read(5)
-    if len(header) != 5 or header[:2] != b"#0" or header[2] not in headers:
-        raise ProtocolError("Fluke 123 returned an invalid waveform block header")
-    length = int.from_bytes(header[3:5], "big")
-    data = read(length + 1)
-    if len(data) != length + 1:
-        raise ProtocolError("Fluke 123 returned a truncated waveform block")
-    if sum(data[:-1]) & 0xff != data[-1]:
-        raise ProtocolError("Fluke 123 waveform checksum mismatch")
-    return data[:-1]
 
 
 def _read_waveform(read: Callable[[int], bytes]) -> tuple[bytes, bytes]:
@@ -37,12 +25,6 @@ def _read_waveform(read: Callable[[int], bytes]) -> tuple[bytes, bytes]:
     if read(1) != b"\r":
         raise ProtocolError("Fluke 123 waveform is missing its terminator")
     return admin, samples
-
-
-def _decimal(raw: bytes) -> float:
-    mantissa = int.from_bytes(raw[:2], "big", signed=True)
-    exponent = int.from_bytes(raw[2:], "big", signed=True)
-    return mantissa * 10.0 ** exponent
 
 
 def _make_capture(admin: bytes, samples: bytes, triggered: bool) -> tuple[Capture, dict[str, str]]:
