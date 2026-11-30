@@ -1,4 +1,5 @@
-"""The Fluke 123 ScopeMeter: identity, status, readings, front-panel actions and the clock.
+"""The Fluke 123 ScopeMeter: identity, status, readings, captures, TrendPlot, front-panel actions and
+the clock.
 
 Every command goes through the link's `exchange()`, so a different `FlukeLink` can carry the same model.
 """
@@ -11,8 +12,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
+import numpy as np
+
 from ...errors import FlukeRejected, ProtocolError
-from .codec import explain_error, parse_reading, status_flags
+from ...waveform import Capture, Trace
+from .codec import (SampleBlock, TraceAdmin, decode_admin, decode_samples, explain_error, parse_reading,
+                    sample_mask, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
 
 log = logging.getLogger(__name__)
@@ -24,6 +29,10 @@ READING_FIELDS: dict[str, int] = {f"{channel}.{name}": first + i
                                   for i, name in enumerate(_READING_NAMES)}
 _MAIN_AND_SUB = tuple(name for name in READING_FIELDS if name.endswith((".main", ".sub")))
 _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does not have in its present state
+
+_INPUTS = {"A": 1, "B": 2}              # input -> capture channel
+_NORMAL_TRACE = {"A": 11, "B": 21}      # QW numbers: the present trace
+_MINMAX_TRACE = {"A": 10, "B": 20}      # its min/max record; the TrendPlot record while TrendPlot is on
 
 _SETUP_REGISTERS = range(1, 11)
 _RESET_SETTLE_S = 2.0          # the manual: wait 2 s after DS and RI
@@ -39,6 +48,22 @@ class MeterStatus:
     triggered: bool
     on: bool
     remote: bool
+
+
+@dataclass(frozen=True)
+class TrendRecord:
+    """One input's TrendPlot as downloaded: a minimum and a maximum per time step. Each record has its own
+    scaling and step: the meter rescales a running TrendPlot and doubles its step as the record fills."""
+
+    channel: str                    # "A" or "B"
+    unit: str
+    step_s: float                   # seconds per pair
+    # The meter's clock stamp on the record (None if unreadable); that clock may never have been set. In
+    # the recordings of one running TrendPlot the stamp moves on with every download, so do not take it
+    # as the time of the first pair.
+    meter_start: datetime | None
+    minimum: np.ndarray             # float; NaN (at both ends) where the meter has no value
+    maximum: np.ndarray
 
 
 class Fluke123:
@@ -136,6 +161,88 @@ class Fluke123:
         if unknown:
             raise ValueError(f"unknown reading {', '.join(map(repr, unknown))}; "
                              f"choose from {', '.join(READING_FIELDS)}")
+
+    # ---- captures ---------------------------------------------------------------------------------
+
+    def capture(self, channels: str = "A", *, minmax: bool = False) -> tuple[Capture, dict[str, str]]:
+        """The present trace of input "A", "B" or both ("AB"; A is channel 1, B channel 2), and the
+        settings to store with it. With `minmax` each trace carries its min/max envelope and `volts` is
+        the midpoint. A trace with any overloaded or invalid sample is refused. The two inputs are
+        downloaded one after the other.
+
+        While TrendPlot is on the meter still gives the present trace, but its min/max record is then the
+        TrendPlot: use `trend()` for that.
+        """
+        if channels not in ("A", "B", "AB"):
+            raise ValueError(f'channels must be "A", "B" or "AB", not {channels!r}')
+        triggered = self.status().triggered
+        traces: dict[int, Trace] = {}
+        settings = {"Instrument": self.MODEL, "Fluke identity": self.identity}
+        for letter in channels:
+            admin, block = self._waveform((_MINMAX_TRACE if minmax else _NORMAL_TRACE)[letter])
+            if admin.is_trend:
+                raise ProtocolError("TrendPlot is on: use trend() to download the TrendPlot record, "
+                                    "or capture without min/max for the present trace")
+            channel = _INPUTS[letter]
+            traces[channel] = self._trace(letter, admin, block)
+            settings[f"Channel {channel} label"] = letter
+            settings[f":CHANnel{channel}:COUPling"] = "DC" if admin.dc else "AC"
+            # one of each per capture: the first input's
+            settings.setdefault("Fluke first sample (s from trigger)", f"{admin.x_zero:g}")
+            settings.setdefault("Fluke waveform clock",
+                                f"{admin.stamp:%Y%m%d %H%M%S}" if admin.stamp else "unreadable")
+        if len({(len(trace.volts), trace.srate, trace.trigger_index) for trace in traces.values()}) > 1:
+            raise ProtocolError("Fluke inputs A and B came back with different timebases (was the meter's "
+                                "setup changed during the transfer?). Try again.")
+        return Capture(traces, triggered, fresh=None), settings
+
+    def trend(self, channel: str) -> TrendRecord:
+        """The TrendPlot record of input "A" or "B", while TrendPlot is on."""
+        if channel not in _INPUTS:
+            raise ValueError(f'channel must be "A" or "B", not {channel!r}')
+        admin, block = self._waveform(_MINMAX_TRACE[channel])
+        if not admin.is_trend:
+            raise ProtocolError("TrendPlot is not on")
+        if not block.minmax:
+            raise ProtocolError("Fluke TrendPlot record does not hold min/max pairs")
+        pairs = self._scaled(admin, block).reshape(-1, 2)
+        pairs[~sample_mask(block, trend=True).reshape(-1, 2).all(axis=1)] = np.nan
+        return TrendRecord(channel, admin.y_unit, admin.x_resolution, admin.stamp,
+                           minimum=pairs[:, 0].copy(), maximum=pairs[:, 1].copy())
+
+    def _waveform(self, number: int) -> tuple[TraceAdmin, SampleBlock]:
+        # A 123 that is busy re-acquiring refuses a good QW, then accepts it.
+        payload = self._link.exchange(f"QW {number}", Reply.BLOCKS, retry_rejected=True)
+        admin_data, sample_data = split_waveform(payload)
+        if admin_data is None or sample_data is None:
+            raise ProtocolError(f"Fluke returned only part of the waveform for QW {number}")
+        admin, block = decode_admin(admin_data), decode_samples(sample_data)
+        if not (admin.x_resolution > 0 and admin.y_resolution > 0):
+            raise ProtocolError(f"Fluke waveform resolution must be positive (x {admin.x_resolution:g}, "
+                                f"y {admin.y_resolution:g})")
+        if admin.x_unit != "s":
+            raise ProtocolError(f"Fluke waveform is not a time trace (its x unit is {admin.x_unit})")
+        return admin, block
+
+    @staticmethod
+    def _scaled(admin: TraceAdmin, block: SampleBlock) -> np.ndarray:
+        return admin.y_zero + block.values.astype(float) * admin.y_resolution
+
+    @classmethod
+    def _trace(cls, letter: str, admin: TraceAdmin, block: SampleBlock) -> Trace:
+        if not sample_mask(block, trend=False).all():
+            raise ProtocolError(f"Fluke Channel {letter} contains overloaded or invalid samples. "
+                                "Check its range and try again.")
+        values, envelope = cls._scaled(admin, block), None
+        if block.minmax:
+            envelope = values[0::2].copy(), values[1::2].copy()
+            values = (envelope[0] + envelope[1]) / 2
+        if len(values) < 2:
+            raise ProtocolError(f"Fluke Channel {letter} waveform has fewer than 2 samples")
+        # FreeScope keeps the trigger as a sample index; capture() keeps the exact time in its settings.
+        return Trace(_INPUTS[letter], values, 1.0 / admin.x_resolution, 0.0, -admin.y_zero,
+                     trigger_offset=round(-admin.x_zero / admin.x_resolution),
+                     sample_resolution=admin.y_resolution, unit=admin.y_unit, envelope=envelope)
 
     # ---- actions ----------------------------------------------------------------------------------
 

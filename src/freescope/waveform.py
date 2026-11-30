@@ -218,10 +218,13 @@ class Trace:
     offset: float
     trigger_offset: int | None = None     # trigger sample; None = the middle sample (set on windows)
     sample_resolution: float | None = None  # volts per count for instruments with independent scaling
+    unit: str = "V"                       # what `volts` (and the envelope) measure
+    # min/max records: (minimum, maximum) per sample; `volts` then holds their midpoint
+    envelope: tuple[np.ndarray, np.ndarray] | None = None
 
     @property
     def count(self) -> float:
-        """One ADC count in volts."""
+        """One ADC count, in the trace's unit."""
         if self.sample_resolution is not None:
             return self.sample_resolution
         return self.vdiv / hw.COUNTS_PER_DIV
@@ -246,7 +249,7 @@ class Trace:
     @property
     def clipped(self) -> bool:
         """Check the Hantek ADC rails. Other instrument decoders validate their own overload markers."""
-        if self.sample_resolution is not None:
+        if self.sample_resolution is not None or self.unit != "V":
             return False
         step = self.vdiv / hw.COUNTS_PER_DIV
         hi = hw.ADC_MAX * step - self.offset
@@ -348,6 +351,9 @@ class Trace:
         return _Stats(self)
 
     def spectrum(self, window: str = "hann", unit: str = "dBV") -> analysis.Spectrum:
+        """Amplitude spectrum of a voltage trace (every `unit` choice here is a voltage one)."""
+        if self.unit != "V":
+            raise ValueError(f"A spectrum (dBV, Vrms or V) is only for voltage traces (this trace is in {self.unit})")
         return analysis.spectrum(self.volts, self.srate, window=window, unit=unit)
 
     def window(self, at, before: float, after: float) -> "Trace":
@@ -359,8 +365,10 @@ class Trace:
         b = min(len(self.volts), centre + int(round(after * self.srate)) + 1)
         if a >= b:
             raise ValueError(f"window at {t:g} s lies outside the record")
+        envelope = None if self.envelope is None else (self.envelope[0][a:b].copy(), self.envelope[1][a:b].copy())
         return Trace(self.channel, self.volts[a:b].copy(), self.srate, self.vdiv, self.offset,
-                     trigger_offset=self.trigger_index - a, sample_resolution=self.sample_resolution)
+                     trigger_offset=self.trigger_index - a, sample_resolution=self.sample_resolution,
+                     unit=self.unit, envelope=envelope)
 
 
 class _Find:
@@ -467,6 +475,11 @@ class Capture:
             arrs[f"ch{ch}_meta"] = np.array([tr.srate, tr.vdiv, tr.offset, tr.trigger_index])
             if tr.sample_resolution is not None:
                 arrs[f"ch{ch}_sample_resolution"] = tr.sample_resolution
+            # only when they say something: a plain voltage capture keeps the arrays it always had
+            if tr.unit != "V":
+                arrs[f"ch{ch}_unit"] = np.array(tr.unit)
+            if tr.envelope is not None:
+                arrs[f"ch{ch}_env_min"], arrs[f"ch{ch}_env_max"] = tr.envelope
         np.savez_compressed(Path(path), **arrs)
 
     @classmethod
@@ -479,9 +492,12 @@ class Capture:
                 volts = z[f"ch{ch}_volts"]
                 trig = int(meta[3]) if len(meta) > 3 else None      # older files: the middle sample
                 resolution_key = f"ch{ch}_sample_resolution"
+                unit_key, min_key, max_key = f"ch{ch}_unit", f"ch{ch}_env_min", f"ch{ch}_env_max"
                 traces[int(ch)] = Trace(int(ch), volts, srate, vdiv, offset,
                                         trigger_offset=None if trig == len(volts) // 2 else trig,
-                                        sample_resolution=float(z[resolution_key]) if resolution_key in z else None)
+                                        sample_resolution=float(z[resolution_key]) if resolution_key in z else None,
+                                        unit=str(z[unit_key]) if unit_key in z else "V",
+                                        envelope=(z[min_key], z[max_key]) if min_key in z else None)
             fresh = z["fresh"].item() if "fresh" in z else None
             if fresh is not None and not isinstance(fresh, bool):
                 raise ValueError("capture freshness must be a boolean")
@@ -512,7 +528,8 @@ class Capture:
 
     def plot(self, path) -> None:
         """PNG of every trace against time from the trigger. Long records are drawn as per-block min/max
-        (at most 20 000 pairs), which keeps glitches visible and plotting fast."""
+        (at most 20 000 pairs), which keeps glitches visible and plotting fast. A min/max trace's envelope
+        is a filled band behind its midpoint line."""
         try:
             import matplotlib
             matplotlib.use("Agg")
@@ -524,11 +541,14 @@ class Capture:
         colors = {1: "#d4a017", 2: "#1f9bd4"}
         for ax, ch in zip(axes[:, 0], chans):
             tr = self.traces[ch]
+            if tr.envelope is not None:
+                bt, lo, hi = _decimate_band(tr.time_from_trigger, *tr.envelope, self.PLOT_MAX_PAIRS)
+                ax.fill_between(bt * 1e3, lo, hi, color=colors.get(ch, "k"), alpha=0.3, lw=0)
             t, v = _decimate(tr.time_from_trigger, tr.volts, self.PLOT_MAX_PAIRS)
             ax.plot(t * 1e3, v, color=colors.get(ch, "k"), lw=1)
             f = tr.freq()
-            ax.set_title(f"CH{ch}: " + (f"{f:.4g} Hz, " if f else "") + f"{tr.vpp():.3g} Vpp")
-            ax.set_ylabel(f"CH{ch} (V)")
+            ax.set_title(f"CH{ch}: " + (f"{f:.4g} Hz, " if f else "") + f"{tr.vpp():.3g} {tr.unit}pp")
+            ax.set_ylabel(f"CH{ch} ({tr.unit})")
             ax.grid(alpha=0.3)
         axes[-1, 0].set_xlabel("time from trigger (ms)")
         title = f"{self.timestamp:%Y-%m-%d %H:%M:%S}" + ("" if self.triggered else "  (not triggered)")
@@ -554,6 +574,15 @@ def _decimate(t: np.ndarray, v: np.ndarray, pairs: int) -> tuple[np.ndarray, np.
     idx = np.empty(2 * m, dtype=np.int64)
     idx[0::2], idx[1::2] = base + first, base + second
     return t[idx], v[idx]
+
+
+def _decimate_band(t: np.ndarray, lo: np.ndarray, hi: np.ndarray,
+                   points: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """An envelope in at most `points` blocks, each as wide as the extremes inside it."""
+    if len(t) <= points:
+        return t, lo, hi
+    starts = np.arange(0, len(t), math.ceil(len(t) / points))
+    return t[starts], np.minimum.reduceat(lo, starts), np.maximum.reduceat(hi, starts)
 
 
 def build_capture(meta: Meta, data: bytes, offsets: dict[int, float], triggered: bool) -> Capture:

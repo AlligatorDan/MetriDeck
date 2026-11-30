@@ -296,9 +296,8 @@ class FakeFluke123Port:
     def _waveform(self, number: int) -> bytes:
         if self.mode == "roll":
             raise _Rejected(2, _WRONG_STATE)        # not recorded
-        # TrendPlot was only recorded for the min/max traces (10 and 20).
-        path = _DATA / f"qw{number}_{'trend' if self.mode == 'trend' else 'scope'}.bin"
-        return (path if path.is_file() else _DATA / f"qw{number}_scope.bin").read_bytes()
+        # As recorded with TrendPlot on: 10/20 are the TrendPlot record, 11/21 still a normal trace.
+        return (_DATA / f"qw{number}_{'trend' if self.mode == 'trend' else 'scope'}.bin").read_bytes()
 
     def _register(self, argument: str) -> bytes:
         number = _number(argument, range(1, 11))
