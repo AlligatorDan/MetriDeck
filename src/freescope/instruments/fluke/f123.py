@@ -1,11 +1,13 @@
-"""The Fluke 123 ScopeMeter: identity, status, readings, captures, TrendPlot, screenshots, front-panel
-actions and the clock.
+"""The Fluke 123 ScopeMeter: identity, status, readings, captures, TrendPlot, screenshots, setups,
+front-panel actions and the clock.
 
 Every command goes through the link's `exchange()`, so a different `FlukeLink` can carry the same model.
 """
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
 import time
 from collections.abc import Iterable
@@ -17,8 +19,9 @@ import numpy as np
 
 from ...errors import FlukeRejected, ProtocolError
 from ...waveform import Capture, Trace
-from .codec import (SampleBlock, TraceAdmin, decode_admin, decode_epson, decode_samples, explain_error,
-                    parse_reading, png_bytes, sample_mask, split_waveform, status_flags)
+from .codec import (SampleBlock, SetupNode, TraceAdmin, decode_admin, decode_epson, decode_samples,
+                    explain_error, parse_reading, parse_setup, png_bytes, sample_mask, setup_text,
+                    split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
 
 log = logging.getLogger(__name__)
@@ -36,6 +39,8 @@ _NORMAL_TRACE = {"A": 11, "B": 21}      # QW numbers: the present trace
 _MINMAX_TRACE = {"A": 10, "B": 20}      # its min/max record; the TrendPlot record while TrendPlot is on
 
 _SETUP_REGISTERS = range(1, 11)
+_SETUP_SUFFIX = ".fluke-setup.json"
+_SETUP_FORMAT = 1
 _RESET_SETTLE_S = 2.0          # the manual: wait 2 s after DS and RI
 
 # IS status bits
@@ -66,6 +71,15 @@ class TrendRecord:
     minimum: np.ndarray             # float; NaN (at both ends) where the meter has no value
     maximum: np.ndarray
     meter_stamp: datetime | None = None     # the record's own stamp: the time of its newest pair
+
+
+@dataclass(frozen=True)
+class SetupBlock:
+    """A setup as the meter sent it. Only `raw`, unchanged, may ever go back to a meter."""
+
+    raw: bytes                      # the whole QS reply: `#0`, the nodes, the final CR
+    nodes: list[SetupNode]
+    text: str                       # the readable words of the closing node
 
 
 class Fluke123:
@@ -265,6 +279,65 @@ class Fluke123:
             path = path.with_name(path.name + ".png")
         path.write_bytes(png_bytes(self.screenshot()))
         return path
+
+    # ---- setups -----------------------------------------------------------------------------------
+
+    def setup(self, register: int | None = None) -> SetupBlock:
+        """The present setup, or the one stored in register 1 to 10."""
+        command = "QS" if register is None else f"QS {self._register(register)}"
+        raw = self._link.exchange(command, Reply.SETUP, retry_rejected=True)
+        nodes = parse_setup(raw)
+        return SetupBlock(raw, nodes, setup_text(nodes))
+
+    def save_setup(self, path: str | Path) -> Path:
+        """Save the present setup to a file, adding ".fluke-setup.json" to a name without it, and
+        return the file's path. Nothing is written unless the whole setup arrived."""
+        path = Path(path)
+        if not path.name.lower().endswith(_SETUP_SUFFIX):
+            path = path.with_name(path.name + _SETUP_SUFFIX)
+        block = self.setup()
+        saved = {"format": _SETUP_FORMAT, "model": self.MODEL, "firmware": self.firmware,
+                 "saved": datetime.now().isoformat(timespec="seconds"), "text": block.text,
+                 "raw_hex": block.raw.hex(), "sha256": hashlib.sha256(block.raw).hexdigest()}
+        path.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def load_setup(self, path: str | Path) -> None:
+        """Give the meter the setup in a file from `save_setup`, byte for byte. `ValueError`, with
+        nothing sent, unless the file is unchanged and from this model and firmware."""
+        self._link.program_setup(self._read_setup_file(Path(path)))
+
+    def _read_setup_file(self, path: Path) -> bytes:
+        """The setup block in the file. The manual warns that a wrong or altered block can crash the
+        meter, so every check is made here, before the meter hears anything."""
+        def refuse(reason: str) -> ValueError:
+            return ValueError(f"{path.name} was not sent to the meter: {reason}")
+
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, RecursionError) as e:         # not UTF-8, or not JSON
+            raise refuse(f"it is not a Fluke setup file ({e})") from e
+        if not isinstance(saved, dict):
+            raise refuse("it is not a Fluke setup file")
+        version, model, firmware = (saved.get(key) for key in ("format", "model", "firmware"))
+        if type(version) is not int or version != _SETUP_FORMAT:        # True and 1.0 equal 1
+            raise refuse(f"unknown setup file format {version!r} (this FreeScope reads {_SETUP_FORMAT})")
+        if model != self.MODEL:
+            raise refuse(f"it is for a {model!r}, and the connected meter is a {self.MODEL}")
+        if not self.firmware or firmware != self.firmware:
+            raise refuse(f"it was saved with firmware {firmware!r}, and the connected meter has "
+                         f"{self.firmware!r}; they must be the same")
+        try:
+            raw = bytes.fromhex(saved.get("raw_hex"))
+        except (TypeError, ValueError) as e:
+            raise refuse("its setup block (raw_hex) is missing or unreadable") from e
+        if saved.get("sha256") != hashlib.sha256(raw).hexdigest():
+            raise refuse("its setup block does not match its sha256: the file was changed or damaged")
+        try:
+            parse_setup(raw)
+        except ProtocolError as e:
+            raise refuse(f"its setup block is damaged ({e})") from e
+        return raw
 
     # ---- actions ----------------------------------------------------------------------------------
 
