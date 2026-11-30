@@ -4,6 +4,7 @@ import csv
 import json
 import math
 import time
+from importlib.resources import files
 
 import numpy as np
 import pytest
@@ -107,7 +108,7 @@ def test_fluke_id_json(ports):
     data = run_json("id")
     assert data["firmware"] == "V02.04"
     assert data["identity"].startswith("FLUKE 123;V02.04")
-    assert set(data) == {"identity", "firmware"}
+    assert set(data) == {"identity", "firmware", "interface"} and data["interface"]
     assert_closed(ports)
 
 
@@ -608,3 +609,22 @@ def test_fluke_unexpected_error_is_exit_2_and_closes(monkeypatch, ports):
     assert result.exit_code == 2
     assert "error: RuntimeError: boom" in result.stderr
     assert_closed(ports)
+
+
+def test_fluke_setup_show_register(ports, faulty):
+    # each run opens a new simulated meter: give it a setup stored in register 3
+    faulty(registers={3: (files("freescope.instruments.fluke") / "sim_data/123/qs_scope.bin").read_bytes()})
+    data = run_json("setup", "show", "--register", "3")
+    assert data["nodes"] == 29 and "AUTO" in data["text"]
+    assert "QS 3" in sent(ports)
+
+
+def test_fluke_setup_show_empty_register_says_so():
+    result = run("setup", "show", "--register", "5")
+    assert result.exit_code == 2 and "setup register 5 is empty" in result.stderr
+
+
+@pytest.mark.parametrize("args", [("screen",), ("setup", "save")])
+def test_fluke_file_outputs_refuse_a_directory(tmp_path, args):
+    result = run(*args, str(tmp_path))
+    assert result.exit_code == 2

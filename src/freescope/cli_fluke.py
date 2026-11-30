@@ -118,9 +118,10 @@ def fluke(ctx: click.Context, port, fake):
 @fluke.command(name="id")
 @_meter_command
 def id_(ctx, meter: Fluke123):
-    """The meter's identity and firmware."""
-    _emit(ctx, {"identity": meter.identity, "firmware": meter.firmware},
-          f"{meter.identity}\nfirmware {meter.firmware}")
+    """The meter's identity, firmware and remote interface version (CV)."""
+    interface = meter.interface_version()
+    _emit(ctx, {"identity": meter.identity, "firmware": meter.firmware, "interface": interface},
+          f"{meter.identity}\nfirmware {meter.firmware}\ninterface {interface}")
 
 
 @fluke.command()
@@ -260,7 +261,7 @@ def stats(ctx, meter: Fluke123):
 # ---- screen --------------------------------------------------------------------------------------------
 
 @fluke.command()
-@click.argument("out", type=click.Path())
+@click.argument("out", type=click.Path(dir_okay=False))
 @_meter_command
 def screen(ctx, meter: Fluke123, out):
     """Save the meter's screen to OUT as a PNG (takes about 20 s)."""
@@ -280,10 +281,12 @@ def setup():
 
 @setup.command()
 @click.option("--raw", is_flag=True, help="Also list every node's id and bytes.")
+@click.option("--register", type=click.IntRange(1, 10), metavar="N",
+              help="Describe the setup stored in register N instead of the present one.")
 @_meter_command
-def show(ctx, meter: Fluke123, raw):
-    """Describe the present setup."""
-    block = meter.setup()
+def show(ctx, meter: Fluke123, raw, register):
+    """Describe the present setup, or one stored in the meter (--register N)."""
+    block = meter.setup(register)
     data: dict = {"text": block.text, "nodes": len(block.nodes)}
     lines = [block.text, f"{len(block.nodes)} nodes"]
     if raw:
@@ -293,7 +296,7 @@ def show(ctx, meter: Fluke123, raw):
 
 
 @setup.command()
-@click.argument("file", type=click.Path())
+@click.argument("file", type=click.Path(dir_okay=False))
 @_meter_command
 def save(ctx, meter: Fluke123, file):
     """Save the present setup to FILE (.fluke-setup.json is added to a name without it)."""
