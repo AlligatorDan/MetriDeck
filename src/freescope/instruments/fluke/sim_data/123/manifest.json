@@ -2,7 +2,7 @@
  "model": "Fluke 123",
  "firmware": "V02.04",
  "identity": "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese,Korean,Chinese",
- "date": "2026-11-29T19:31:36-05:00",
+ "date": "2026-11-29T19:32:09-05:00",
  "wiring": {
   "port": "COM6",
   "A": "Hantek DSO2D15 generator output",
@@ -267,6 +267,90 @@
    "run": "trend",
    "date": "2026-11-29T19:31:52-05:00",
    "bytes": 327
+  },
+  "qw10_trend_sweep_01.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:32:38-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_02.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:33:01-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_03.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:33:24-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_04.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:33:47-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_05.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:34:10-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_06.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:34:33-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_07.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:34:58-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_08.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:35:24-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_09.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:35:49-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_10.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:36:13-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_11.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:36:38-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_12.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:37:02-05:00",
+   "bytes": 531
   }
  },
  "waveforms": {
@@ -1349,6 +1433,438 @@
    "n_underload": 0,
    "n_invalid": 110,
    "n_zero": 0
+  },
+  "qw10_trend_sweep_01.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -1.5,
+   "x_zero": 0.0,
+   "y_resolution": 0.01,
+   "x_resolution": 1.0,
+   "stamp": "19950101060303",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 10,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 188,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_02.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 1.0,
+   "stamp": "19950101060327",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 75,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 142,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_03.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 1.0,
+   "stamp": "19950101060349",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 70,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 96,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_04.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 1.0,
+   "stamp": "19950101060412",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 65,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 50,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_05.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 1.0,
+   "stamp": "19950101060435",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 35,
+   "n_invalid": 4,
+   "n_zero": 35
+  },
+  "qw10_trend_sweep_06.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060458",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 41,
+   "n_invalid": 218,
+   "n_zero": 41
+  },
+  "qw10_trend_sweep_07.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060523",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 65,
+   "n_invalid": 194,
+   "n_zero": 65
+  },
+  "qw10_trend_sweep_08.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060549",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 91,
+   "n_invalid": 168,
+   "n_zero": 91
+  },
+  "qw10_trend_sweep_09.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060614",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 115,
+   "n_invalid": 144,
+   "n_zero": 115
+  },
+  "qw10_trend_sweep_10.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060638",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 141,
+   "n_invalid": 118,
+   "n_zero": 141
+  },
+  "qw10_trend_sweep_11.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060703",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 165,
+   "n_invalid": 94,
+   "n_zero": 165
+  },
+  "qw10_trend_sweep_12.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060727",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 189,
+   "n_invalid": 70,
+   "n_zero": 189
   }
  },
  "reading_rejections": {
@@ -1470,6 +1986,16 @@
      "cycles": 3
     }
    },
+   "IS_after": "13408"
+  },
+  {
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:37:12-05:00",
+   "meter_mode": "trendplot",
+   "IS": "13408",
+   "ST": 0,
+   "qm13_ack": 0,
+   "qm13_error_word": null,
    "IS_after": "13408"
   }
  ],
@@ -2678,5 +3204,1263 @@
  "trend_clock": {
   "RD": "1995,1,1",
   "RT": "6,2,19"
+ },
+ "trend_sweep": {
+  "date": "2026-11-29T19:32:14-05:00",
+  "bottom_v": -2.0,
+  "dwell_s": null,
+  "generator_saved": {
+   "enabled": false,
+   "shape": "ramp",
+   "freq": 1000000.0,
+   "amplitude": 0.8,
+   "offset": 0.0,
+   "duty": 50.0,
+   "modulation": {
+    "on": false,
+    "kind": "am",
+    "freq": 44500.0,
+    "depth": 100.0,
+    "wave": "sine"
+   },
+   "burst": {
+    "on": false,
+    "cycles": 3
+   }
+  },
+  "method": "one TrendPlot run, a held-step DC staircase; each record is cumulative, new_pairs are the pairs filled during that step (the first of them spans the level change and is left out of the classification)",
+  "complete": true,
+  "steps": [
+   {
+    "n": 1,
+    "level_v": -1.4,
+    "requested_v": -1.4,
+    "dwell_s": 15.0,
+    "qm11": "-1.402E+00",
+    "qm12": "0.086E+00",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.177E+00",
+     "15": "-1.403E+00"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_01.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 146,
+    "new_pairs": [
+     [
+      148,
+      149
+     ],
+     [
+      148,
+      149
+     ],
+     [
+      149,
+      149
+     ],
+     [
+      149,
+      149
+     ],
+     [
+      149,
+      149
+     ],
+     [
+      149,
+      149
+     ],
+     [
+      10,
+      149
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "10": 33,
+      "148": 1,
+      "149": 10
+     },
+     "y_zero": -1.5,
+     "y_resolution": 0.01
+    }
+   },
+   {
+    "n": 2,
+    "level_v": -1.5,
+    "requested_v": -1.5,
+    "dwell_s": 15.0,
+    "qm11": "-1.500E+00",
+    "qm12": "0.086E+00",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.356E+00",
+     "15": "-1.503E+00"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_02.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 169,
+    "new_pairs": [
+     [
+      80,
+      80
+     ],
+     [
+      80,
+      80
+     ],
+     [
+      80,
+      80
+     ],
+     [
+      80,
+      80
+     ],
+     [
+      80,
+      80
+     ],
+     [
+      75,
+      80
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "75": 35,
+      "80": 9
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 3,
+    "level_v": -1.6,
+    "requested_v": -1.6,
+    "dwell_s": 15.0,
+    "qm11": "-1.601E+00",
+    "qm12": "0.086E+00",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.500E+00",
+     "15": "-1.602E+00"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_03.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 192,
+    "new_pairs": [
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      70,
+      75
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "70": 35,
+      "75": 9
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 4,
+    "level_v": -1.7,
+    "requested_v": -1.7,
+    "dwell_s": 15.0,
+    "qm11": "-1.700E+00",
+    "qm12": "0.086E+00",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.626E+00",
+     "15": "-1.703E+00"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_04.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 215,
+    "new_pairs": [
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      65,
+      70
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "65": 35,
+      "70": 9
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 5,
+    "level_v": -1.8,
+    "requested_v": -1.8,
+    "dwell_s": 15.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_05.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 238,
+    "new_pairs": [
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      0,
+      65
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 35,
+      "65": 9
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 6,
+    "level_v": -1.9,
+    "requested_v": -1.9,
+    "dwell_s": 15.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_06.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 131,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 22
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 7,
+    "level_v": -2.0,
+    "requested_v": -2.0,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_07.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 143,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 22
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 8,
+    "level_v": -2.1,
+    "requested_v": -2.1,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_08.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 156,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 24
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 9,
+    "level_v": -2.2,
+    "requested_v": -2.2,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_09.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 168,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 22
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 10,
+    "level_v": -2.3,
+    "requested_v": -2.3,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_10.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 181,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 24
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 11,
+    "level_v": -2.4,
+    "requested_v": -2.4,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_11.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 193,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 22
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 12,
+    "level_v": -2.5,
+    "requested_v": -2.5,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_12.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 205,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 22
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   }
+  ],
+  "before": {
+   "x_resolution_s": 1.0,
+   "filled_pairs": 123,
+   "dc_coupled": false,
+   "y_zero": -0.15,
+   "y_resolution": 0.001
+  },
+  "formats": {
+   "qw10_trend": {
+    "markers_seen_in_headers": [
+     {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     }
+    ],
+    "lowest_count_in_range": 0,
+    "zero_seen_in_range": true,
+    "counts_below_range": {
+     "0": 114
+    },
+    "zero_seen_below_range": true
+   }
+  }
  }
 }
