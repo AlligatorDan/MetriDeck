@@ -31,8 +31,8 @@ _SETTLE_S = 2.0                # after a setup block
 _RETRIED_ACKS = (1, 3, 4)      # a 123 that is busy re-acquiring refuses a good query, sometimes twice
 _RETRY_PAUSES_S = (0.3, 0.6, 1.2)
 
-_NOT_IN_THIS_STATE = ("execution error: the command is not valid in the meter's present state "
-                      "(for example TrendPlot is off)")
+_NOT_IN_THIS_STATE = "execution error: the command is not valid in the meter's present state"
+_TRENDPLOT_HINT = " (for example TrendPlot is off)"     # for readings and waveforms only
 
 
 class Reply(enum.Enum):
@@ -70,14 +70,17 @@ def _open_serial(port: str, baud: int, **kwargs: Any) -> Any:
     return Serial(port, baud, **kwargs)
 
 
-def _explain(ack: int, word: int | None) -> str:
+def _explain(command: str, ack: int, word: int | None) -> str:
     if word:
         return explain_error(word)
     kind = ACK_TEXT.get(ack, f"acknowledge {ack}")
     if word is None:
         return kind
-    # A real 123 answers a query that needs TrendPlot with acknowledge 2 and an empty error word.
-    return _NOT_IN_THIS_STATE if ack == 2 else f"{kind}: the meter gave no further reason (error word 0)"
+    if ack != 2:
+        return f"{kind}: the meter gave no further reason (error word 0)"
+    # A real 123 answers a query that needs TrendPlot (and QS of an empty register) with acknowledge 2
+    # and an empty error word.
+    return _NOT_IN_THIS_STATE + (_TRENDPLOT_HINT if command.startswith(("QM", "QW")) else "")
 
 
 class SerialLink:
@@ -240,7 +243,7 @@ class SerialLink:
                 word = int(self._transact("ST", b"ST\r", Reply.LINE))
             except (DsoError, OSError, ValueError) as e:
                 log.warning("Fluke 123 on %s: could not read the error word: %s", self.port, e)
-        raise FlukeRejected(name, ack, word, _explain(ack, word))
+        raise FlukeRejected(name, ack, word, _explain(name, ack, word))
 
     # ---- replies ----------------------------------------------------------------------------------
 

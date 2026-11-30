@@ -467,3 +467,18 @@ def test_short_screen_reply_refused(meter, tmp_path):
         meter.save_screenshot(tmp_path / "screen.png")
     assert port_of(meter).log[-1] == "QP 0,0"
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("call, command", [("status", "IS"), ("interface_version", "CV"), ("clock", "RD")])
+def test_read_only_queries_retry_a_spurious_refusal(meter, call, command):
+    port = port_of(meter)
+    port.reject_next = [1]
+    getattr(meter, call)()
+    assert port.log.count(command) >= 2 and "ST" not in port.log[-4:]
+
+
+def test_error_word_is_never_asked_twice(meter):
+    port = port_of(meter)
+    port.log.clear()
+    meter.error_word()
+    assert port.log == ["ST"]

@@ -10,7 +10,7 @@ from importlib.resources import files
 
 import pytest
 
-from freescope.errors import ProtocolError, ScopeTimeout
+from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke import Fluke123
 from freescope.instruments.fluke.codec import parse_setup
 
@@ -244,3 +244,10 @@ def test_load_setup_of_a_missing_file_sends_nothing(meter, wire, tmp_path):
     with pytest.raises(FileNotFoundError):
         meter.load_setup(tmp_path / "absent.fluke-setup.json")
     assert wire == []
+
+
+def test_an_empty_register_says_so(meter):
+    # on the bench all ten empty registers answered QS n with acknowledge 2 and error word 0
+    with pytest.raises(FlukeRejected, match="setup register 4 is empty") as e:
+        meter.setup(4)
+    assert (e.value.command, e.value.ack) == ("QS 4", 2) and "TrendPlot" not in str(e.value)

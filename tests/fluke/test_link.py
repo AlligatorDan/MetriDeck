@@ -531,3 +531,10 @@ def test_fake_refuses_bad_parameters(command, word):
     with pytest.raises(FlukeRejected) as e:
         fake_link().exchange(command, Reply.ACK)
     assert e.value.error_word == word
+
+
+def test_state_rejection_hint_names_trendplot_only_for_readings_and_waveforms():
+    link = fake_link(mode="scope")
+    with pytest.raises(FlukeRejected) as e:
+        link.exchange("QS 3", Reply.SETUP)
+    assert e.value.ack == 2 and "present state" in str(e.value) and "TrendPlot" not in str(e.value)

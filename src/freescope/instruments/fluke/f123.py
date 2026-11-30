@@ -285,7 +285,13 @@ class Fluke123:
     def setup(self, register: int | None = None) -> SetupBlock:
         """The present setup, or the one stored in register 1 to 10."""
         command = "QS" if register is None else f"QS {self._register(register)}"
-        raw = self._link.exchange(command, Reply.SETUP, retry_rejected=True)
+        try:
+            raw = self._link.exchange(command, Reply.SETUP, retry_rejected=True)
+        except FlukeRejected as e:
+            # On the bench every empty register answered acknowledge 2 with an empty error word.
+            if register is not None and e.ack == _NOT_AVAILABLE:
+                raise FlukeRejected(command, e.ack, e.error_word, f"setup register {register} is empty") from e
+            raise
         nodes = parse_setup(raw)
         return SetupBlock(raw, nodes, setup_text(nodes))
 
@@ -426,12 +432,14 @@ class Fluke123:
             raise
         self._link.resync()                 # the meter may be back at its power-on speed
 
-    def _line(self, command: str, *, retry_rejected: bool = False) -> str:
+    def _line(self, command: str, *, retry_rejected: bool = True) -> str:
+        # Every query here only reads, and a real 123 now and then refuses one (ack 1) that it then
+        # accepts, so retrying is safe and the default. ST is the exception: asking again would clear it.
         return self._link.exchange(command, Reply.LINE, retry_rejected=retry_rejected).decode("ascii", "replace")
 
     def _word(self, command: str) -> int:
         """A reply that is one unsigned number."""
-        text = self._line(command).strip()
+        text = self._line(command, retry_rejected=command != "ST").strip()
         if not text.isdecimal():
             raise ProtocolError(f"Fluke returned an unreadable {command} reply {text!r}")
         return int(text)
