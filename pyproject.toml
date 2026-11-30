@@ -38,5 +38,9 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["hardware: needs the real scope connected", "slow: takes minutes on the real scope (deep capture)"]
+markers = [
+    "hardware: needs the real scope connected",
+    "slow: takes minutes on the real scope (deep capture)",
+    "trend: needs the Fluke 123 running TrendPlot (A and B on)",
+]
 addopts = "-m 'not hardware'"

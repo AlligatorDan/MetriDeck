@@ -95,6 +95,22 @@ Fluke 123 (firmware V02.04), verified on the owner's meter on 2026-11-29 unless 
   "T: 10µs", "AUTO", "TREND"). Meanings are unknown beyond that.
 - A transfer at 19200 takes ~3.5 s end-to-end for capture (open, ID, PC, IS, QW, PC back).
 
+**Bench findings (2026-11-29), errata to the facts above** (details in `docs/hardware-notes.md`, "Fluke
+123 ScopeMeter"; recordings in `src/freescope/instruments/fluke/sim_data/123/`):
+- **No TrendPlot exception for 0.** In a TrendPlot, 0 is the underload marker: in a held-step staircase,
+  zeros appeared only from the step where the meter's own reading went off scale (9.9E+37), never while
+  it was on scale. Zeros are masked like any other underload value. (One staircase, channel A, charger
+  connected.)
+- Markers come from each block header and differ by channel, setup and mode (scope min/max: invalid 0,
+  underload 18). Underload and overload are thresholds: signed samples were seen below the underload
+  number.
+- The TrendPlot step grew as the record filled (0.5 s early, 7.5 s at 21.6 min) and the record rescaled
+  itself. The admin stamp is the time of the newest pair. A's TrendPlot coupling byte was 0 although A
+  was DC coupled.
+- `QW 11` / `21` still return a normal trace while TrendPlot is on.
+- `QM` 13–18 / 23–28 outside TrendPlot, and `QS` of an empty register, give ack 2 with ST word **0**. The
+  meter also refuses some good commands with ack 1 (`QW`, `QM`, `QS`, `PC`), so they are retried.
+
 Existing FreeScope architecture (what this changes)
 - `freescope.service.server.ScopeService`: loopback TCP server owning **one** VISA transport, one
   `Broker` (holder/queue/override), a `TransferGuard` (Hantek-specific recovery), events to

@@ -331,6 +331,18 @@ def test_each_trend_record_takes_its_own_scaling(trend_meter):
         np.testing.assert_allclose(record.maximum[filled], scaled(admin, block.values[1::2])[filled])
 
 
+def test_trend_long_step_follows_admin(trend_meter):
+    # recorded after 21.6 min of TrendPlot: the step had grown from 0.5 s to 7.5 s
+    admin, _ = fixture("qw10_trend_long.bin")
+    port_of(trend_meter).replies["QW 10"] = sim_data("qw10_trend_long.bin")
+    record = trend_meter.trend("A")
+    assert record.step_s == admin.x_resolution == 7.5
+    assert len(record.minimum) == 240
+    # the first 173 pairs are filled (some of them off scale, so NaN); 173 x 7.5 s = 21.6 min
+    assert np.isnan(record.minimum[173:]).all() and not np.isnan(record.minimum[172])
+    assert record.meter_stamp - record.meter_start == timedelta(seconds=173 * 7.5)
+
+
 def test_trend_takes_its_unit_from_the_admin_block(trend_meter):
     port_of(trend_meter).replies["QW 20"] = qw_reply([10, 20], y_unit=2, stamp=b"?" * 14, **TREND)
     record = trend_meter.trend("B")
