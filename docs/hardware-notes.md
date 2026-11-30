@@ -474,7 +474,7 @@ DC staircase on A from −1.4 to −2.5 V in 12 steps; 500 mV/div, DC, zero at t
 - The owner watched the trace start to be cut off at about −1.8 V and leave the screen at −2.0 V.
 - The underload number corresponds to about −2.14 V, below the screen edge, in both formats.
 - **Signed `QW 11` samples go below the underload number** (−13719 and −13729 against −13666). The underload marker is therefore a threshold: a value at or below it is not a sample, and likewise at or above the overload marker. `QW 10` clipped at exactly 18.
-- A step that is entirely off screen is all markers: 1000 samples of −13666 in `QW 11` (from −2.3 V), 500 of 18 in `QW 10` (from −2.2 V). At −2.2 V, `QW 11` still had three of 1000 samples that weren't exactly the marker.
+- A step that is entirely off screen is all markers: 1000 samples of −13666 in `QW 11` (from −2.3 V), 500 of 18 in `QW 10` (from −2.2 V). At −2.2 V, `QW 11` still had three of 1000 samples above the marker (plus two at −13729, below it).
 - The meter's own `QM 11` / `QM 12` readings read `±9.9E+37` from −2.1 V in this run.
 - The recorded run was on battery. With the charger connected, channel A showed about four times more noise.
 

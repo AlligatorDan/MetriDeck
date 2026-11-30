@@ -130,7 +130,10 @@ def test_hw_capture_a_sees_generator(meter, scope, tell):
     The meter is only read.
     """
     _need_scope_mode(meter)
-    _need_timebase(meter.capture("A")[0].channel(1))        # before the generator is touched
+    try:                                                    # before the generator is touched
+        _need_timebase(meter.capture("A")[0].channel(1))
+    except ProtocolError:
+        pass        # A is off scale with the generator's present signal; checked again at 0.2 V below
     with scope.preserved():
         scope.gen.modulate_off()
         scope.gen.burst_off()
