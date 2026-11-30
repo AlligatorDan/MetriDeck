@@ -357,7 +357,8 @@ class Meter:
     def restore_baud(self) -> None:
         """Leave the meter idle at 1200 baud, whatever state the session ended in."""
         if self.dirty:
-            self.abort()
+            with contextlib.suppress(OSError):  # a failing port must not skip the recovery below
+                self.abort()
         first = self.port.baudrate
         for baud in dict.fromkeys((first, TRANSFER_BAUD, DEFAULT_BAUD)):
             self.port.baudrate = baud
@@ -656,6 +657,32 @@ def histogram(values: list[int]) -> dict[str, int]:
     return {str(k): v for k, v in sorted(Counter(values).items())}
 
 
+def settled_counts(new_pairs: list) -> dict[str, int]:
+    """Counts of a TrendPlot step's settled points only: the later half of its new pairs. The first new
+    pairs were plotted before the level changed (readings and the generator call take several seconds
+    after the previous QW 10), so they belong to the previous step."""
+    return histogram([v for pair in new_pairs[len(new_pairs) // 2:] for v in pair])
+
+
+IN_RANGE_RULE = ("a step is in range when level_v >= bottom_v (bottom edge of the meter's screen) and neither "
+                 "QM 11 nor QM 12 reads 9.9E+37 (the meter's own 'no reading': its reading is off scale)")
+
+
+def reading_off_scale(text: str | None) -> bool:
+    try:
+        return text is not None and abs(float(text)) >= 9e37
+    except ValueError:
+        return False
+
+
+def step_in_range(step: dict, bottom: float) -> bool:
+    """The meter decides, not only the screen edge: in TrendPlot the trace follows the reading, which went
+    off scale (9.9E+37) at -1.8 V while the screen edge was -2.0 V."""
+    if step["level_v"] < bottom:
+        return False
+    return not any(reading_off_scale(step.get(f"qm{field}")) for field in (11, 12))
+
+
 def classify(steps: list[dict], key: str, bottom: float) -> dict:
     """What a format's counts looked like in range and below it (the evidence for the marker rule)."""
     inside, below, markers = Counter(), Counter(), []
@@ -663,7 +690,7 @@ def classify(steps: list[dict], key: str, bottom: float) -> dict:
         record = step[key]
         if record["markers"] not in markers:
             markers.append(record["markers"])
-        target = inside if step["level_v"] >= bottom else below
+        target = inside if step_in_range(step, bottom) else below
         for count, n in record["counts"].items():
             # "invalid" points are left out, except when the header names 0: zeros are the evidence.
             if int(count) == 0 or int(count) != record["markers"]["invalid"]:
@@ -711,7 +738,7 @@ def sweep_readings(meter: Meter, step: dict) -> None:
 def run_sweep(meter: Meter, out: Output, args, gen: Generator, saved: dict) -> None:
     steps: list[dict] = []
     section = {"date": now_text(), "bottom_v": args.bottom, "settle_s": args.settle, "generator_saved": saved,
-               "in_range_rule": "a step is in range when level_v >= bottom_v (bottom edge of the meter's screen)",
+               "in_range_rule": IN_RANGE_RULE,
                "complete": False, "steps": steps}
     out.manifest["sweep"] = section
     first: dict[int, dict] = {}          # per format: QW 10 and QW 11 scale the same range differently
@@ -751,8 +778,9 @@ def run_trend_sweep(meter: Meter, out: Output, args, gen: Generator, saved: dict
     steps: list[dict] = []
     section = {"date": now_text(), "bottom_v": args.bottom, "dwell_s": args.dwell, "generator_saved": saved,
                "method": "one TrendPlot run, a held-step DC staircase; each record is cumulative, new_pairs are "
-                         "the pairs filled during that step (the first of them spans the level change and is "
-                         "left out of the classification)",
+                         "the pairs filled during that step; only the later half of them (settled at the new "
+                         "level) is counted, because the first ones were plotted before the level changed",
+               "in_range_rule": IN_RANGE_RULE,
                "complete": False, "steps": steps}
     out.manifest["trend_sweep"] = section
     data = meter.payload("QW 10")
@@ -796,7 +824,7 @@ def run_trend_sweep(meter: Meter, out: Output, args, gen: Generator, saved: dict
         step["files"] = {"qw10_trend": name}
         step["x_resolution_s"], step["filled_pairs"], step["new_pairs"] = summary["x_resolution"], len(now), new
         step["qw10_trend"] = {"markers": summary["markers"],
-                              "counts": histogram([v for pair in new[1:] for v in pair]),
+                              "counts": settled_counts(new),
                               "y_zero": summary["y_zero"], "y_resolution": summary["y_resolution"]}
         before, res = now, summary["x_resolution"]
         steps.append(step)

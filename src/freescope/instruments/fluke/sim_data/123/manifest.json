@@ -2094,7 +2094,7 @@
     "cycles": 3
    }
   },
-  "in_range_rule": "a step is in range when level_v >= bottom_v (bottom edge of the meter's screen)",
+  "in_range_rule": "a step is in range when level_v >= bottom_v (bottom edge of the meter's screen) and neither QM 11 nor QM 12 reads 9.9E+37 (the meter's own 'no reading': its reading is off scale)",
   "complete": true,
   "steps": [
    {
@@ -3300,7 +3300,7 @@
     "cycles": 3
    }
   },
-  "method": "one TrendPlot run, a held-step DC staircase; each record is cumulative, new_pairs are the pairs filled during that step (the first of them spans the level change and is left out of the classification)",
+  "method": "one TrendPlot run, a held-step DC staircase; each record is cumulative, new_pairs are the pairs filled during that step; only the later half of them (settled at the new level) is counted, because the first ones were plotted before the level changed",
   "complete": true,
   "steps": [
    {
@@ -3422,9 +3422,7 @@
       "invalid": 255
      },
      "counts": {
-      "10": 33,
-      "148": 1,
-      "149": 10
+      "10": 24
      },
      "y_zero": -1.5,
      "y_resolution": 0.01
@@ -3549,8 +3547,7 @@
       "invalid": 255
      },
      "counts": {
-      "75": 35,
-      "80": 9
+      "75": 24
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -3675,8 +3672,7 @@
       "invalid": 255
      },
      "counts": {
-      "70": 35,
-      "75": 9
+      "70": 24
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -3801,8 +3797,7 @@
       "invalid": 255
      },
      "counts": {
-      "65": 35,
-      "70": 9
+      "65": 24
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -3927,8 +3922,7 @@
       "invalid": 255
      },
      "counts": {
-      "0": 35,
-      "65": 9
+      "0": 24
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -4009,7 +4003,7 @@
       "invalid": 255
      },
      "counts": {
-      "0": 22
+      "0": 12
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -4090,7 +4084,7 @@
       "invalid": 255
      },
      "counts": {
-      "0": 22
+      "0": 12
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -4175,7 +4169,7 @@
       "invalid": 255
      },
      "counts": {
-      "0": 24
+      "0": 14
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -4256,7 +4250,7 @@
       "invalid": 255
      },
      "counts": {
-      "0": 22
+      "0": 12
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -4341,7 +4335,7 @@
       "invalid": 255
      },
      "counts": {
-      "0": 24
+      "0": 14
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -4422,7 +4416,7 @@
       "invalid": 255
      },
      "counts": {
-      "0": 22
+      "0": 12
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -4503,7 +4497,7 @@
       "invalid": 255
      },
      "counts": {
-      "0": 22
+      "0": 12
      },
      "y_zero": -3.0,
      "y_resolution": 0.02
@@ -4526,14 +4520,16 @@
       "invalid": 255
      }
     ],
-    "lowest_count_in_range": 0,
-    "zero_seen_in_range": true,
+    "lowest_count_in_range": 10,
+    "zero_seen_in_range": false,
     "counts_below_range": {
-     "0": 114
+     "0": 112
     },
     "zero_seen_below_range": true
    }
-  }
+  },
+  "in_range_rule": "a step is in range when level_v >= bottom_v (bottom edge of the meter's screen) and neither QM 11 nor QM 12 reads 9.9E+37 (the meter's own 'no reading': its reading is off scale)",
+  "notes": "The meter's V DC reading went off scale (9.9E+37) at -1.8 V, the step where zeros first appear; the screen edge was -2.0 V. The TrendPlot rescaled itself after step 1 (y_zero -1.5 V, 0.01 V/count -> -3 V, 0.02 V/count) and its x resolution doubled as it filled (1 s -> 2 s). The meter's charger was connected (more noise on A). The admin coupling byte had no DC bit although A was DC coupled."
  },
  "trend_long": {
   "file": "qw10_trend_long.bin",
