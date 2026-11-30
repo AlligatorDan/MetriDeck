@@ -158,7 +158,8 @@ def test_hw_capture_b_reference(meter, tell):
               f"(5th to 95th percentile {p95 - p5:.2f} V)")
     tell(levels)
     assert freq == pytest.approx(1000, rel=0.02), levels
-    assert high - low == pytest.approx(5.0, rel=0.2), levels
+    # The reference rings at its edges (recorded max - min 6.2-6.3 V), so judge the settled levels.
+    assert p95 - p5 == pytest.approx(5.0, rel=0.2), levels
 
 
 def test_hw_readings_and_status(meter, tell):
@@ -307,14 +308,28 @@ def test_hw_setup_save_restore_roundtrip(meter, artifacts, tell):
             raise
 
 
-def test_hw_reset_baud(meter, monkeypatch, tell):
+def test_hw_reset_baud(meter, monkeypatch, artifacts, tell):
     """Scope mode, owner present. After reset() the link finds the meter again.
 
-    Changes the meter: sends RI (reset instrument). It may lose settings made on the meter; the file the
-    setup round-trip test saved can be loaded back with `freescope-cli fluke setup load`. Note the baud rate
-    this prints in docs/hardware-notes.md.
+    Changes the meter: sends RI (reset instrument), which may lose settings made on the meter, so the
+    owner's setup is saved first and loaded back afterwards (whatever happens). Note the baud rate this
+    prints in docs/hardware-notes.md.
     """
     _need_scope_mode(meter)
+    saved = meter.save_setup(artifacts / f"fluke123-before-reset-{datetime.now():%Y%m%d-%H%M%S}")
+    tell(f"the owner's setup is saved in {saved}")
+    try:
+        _check_reset(meter, monkeypatch, tell)
+    finally:
+        try:
+            meter.load_setup(saved)
+        except BaseException:
+            tell("THE METER'S SETUP MAY NOT BE RESTORED. Once it answers again run: "
+                 f'freescope-cli fluke --port {PORT} setup load "{saved}"')
+            raise
+
+
+def _check_reset(meter, monkeypatch, tell):
     link = meter._link
     identify, answered = link._identify, []
 
