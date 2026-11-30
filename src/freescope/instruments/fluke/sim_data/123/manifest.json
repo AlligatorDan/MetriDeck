@@ -4544,5 +4544,25 @@
    "RD": "1995,1,1",
    "RT": "6,22,12"
   }
+ },
+ "normal_trace_in_trendplot": {
+  "date": "2026-11-29T20:29:13",
+  "note": "Recorded by the controller with the Task 3 SerialLink while TrendPlot was on: QW 11/21 still answer with a normal scope trace (trace_result 1), not a TrendPlot record.",
+  "files": {
+   "qw11_trend.bin": {
+    "trace_result": 1,
+    "process": 1,
+    "points": 1000,
+    "x_resolution": 2.0000000000000002e-07,
+    "y_unit": "V"
+   },
+   "qw21_trend.bin": {
+    "trace_result": 1,
+    "process": 1,
+    "points": 1000,
+    "x_resolution": 2.0000000000000002e-07,
+    "y_unit": "V"
+   }
+  }
  }
 }
