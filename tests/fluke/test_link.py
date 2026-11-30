@@ -1,0 +1,533 @@
+"""The serial link, driven against the simulated 123 port. Time is simulated: `time.sleep` only
+advances a clock, so settles, pacing and deadlines cost nothing."""
+import json
+import logging
+import sys
+import time
+import types
+from datetime import datetime
+from importlib.resources import files
+
+import pytest
+
+from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
+from freescope.instruments.fluke.codec import split_waveform
+from freescope.instruments.fluke.link import Reply, SerialLink
+from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
+
+SIM = files("freescope.instruments.fluke") / "sim_data/123"
+
+
+def sim_data(name):
+    return (SIM / name).read_bytes()
+
+
+class SimClock:
+    def __init__(self):
+        self.now, self.sleeps = 1000.0, []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    sim = SimClock()
+    monkeypatch.setattr(time, "sleep", sim.sleep)
+    monkeypatch.setattr(time, "monotonic", sim.monotonic)
+    return sim
+
+
+def link_over(port, **kwargs):
+    return SerialLink("COM6", open_port=lambda *a, **k: port, **kwargs)
+
+
+def opened(port, **kwargs):
+    link = link_over(port, **kwargs)
+    link.open()
+    return link
+
+
+# ---- open and close ----------------------------------------------------------------------------------
+
+def test_open_switches_to_transfer_baud_and_close_restores():
+    port = FakeFluke123Port()
+    link = opened(port)
+    assert link.identity.startswith("FLUKE 123") and port.meter_baud == 19200
+    assert link.firmware == "V02.04"
+    link.close()
+    assert port.meter_baud == 1200 and not port.is_open
+    link.close()                                            # a second close does nothing
+
+
+def test_open_recovers_meter_left_at_transfer_baud():
+    port = FakeFluke123Port(meter_baud=19200)
+    link = opened(port)
+    assert link.identity.startswith("FLUKE 123")
+    link.close()
+    assert port.meter_baud == 1200
+
+
+@pytest.mark.parametrize("baud", [1200, 19200])
+def test_open_stops_a_meter_left_mid_transfer(baud):
+    port = FakeFluke123Port(meter_baud=baud)
+    port.busy = True
+    link = opened(port)
+    assert link.identity.startswith("FLUKE 123") and not port.busy
+
+
+def test_open_reports_a_silent_meter_and_closes_the_port():
+    port = FakeFluke123Port(meter_baud=2400)
+    with pytest.raises(ScopeTimeout, match="1200 or 19200"):
+        link_over(port).open()
+    assert not port.is_open
+
+
+def test_open_rejects_other_scopemeter():
+    port = FakeFluke123Port()
+    port.identity = "FLUKE 192B;V01.00;…"
+    with pytest.raises(ProtocolError, match="COM6 does not identify as a Fluke 123"):
+        link_over(port).open()
+    assert not port.is_open and "PC 19200" not in port.log
+
+
+def test_lost_pc_ack_still_restores_1200():
+    port = FakeFluke123Port(drop_ack_after_baud_change=True)
+    with pytest.raises((ScopeTimeout, ProtocolError)):
+        link_over(port).open()                              # meter now at 19200, host never heard
+    assert port.meter_baud == 1200 and not port.is_open
+
+
+def test_failed_pc_write_recovers_at_last_confirmed_baud():
+    port = FakeFluke123Port(meter_baud=19200)
+    port.fail_next_write_of = "PC 9600"                     # write raises, meter stays at 19200
+    with pytest.raises((OSError, ScopeTimeout, ProtocolError)):
+        link_over(port, transfer_baud=9600).open()
+    assert port.meter_baud == 1200 and not port.is_open
+
+
+def test_ctrl_c_after_pc_was_accepted_closes_at_1200(clock, monkeypatch):
+    port = FakeFluke123Port()
+
+    def sleep(seconds):
+        if port.baudrate == 19200:                          # the pause right after the baud switch
+            monkeypatch.setattr(time, "sleep", clock.sleep)
+            raise KeyboardInterrupt
+        clock.sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        link_over(port).open()
+    assert port.meter_baud == 1200 and not port.is_open
+
+
+def test_ctrl_c_during_the_restore_in_close_still_leaves_1200():
+    link = fake_link()
+    port = link._port
+    write = port.write
+
+    def interrupted_once(data):
+        if data == b"PC 1200\r":
+            port.write = write
+            raise KeyboardInterrupt                          # the meter never gets it
+        return write(data)
+
+    port.write = interrupted_once
+    with pytest.raises(KeyboardInterrupt):
+        link.close()
+    assert port.meter_baud == 1200 and not port.is_open
+
+
+def test_close_logs_instead_of_raising_when_the_meter_is_gone(caplog):
+    link = fake_link()
+    port = link._port
+    port.meter_baud = 2400                                  # unplugged, as far as the host can tell
+    with caplog.at_level(logging.WARNING, logger="freescope.instruments.fluke.link"):
+        link.close()
+    assert not port.is_open and "1200 baud" in caplog.text
+
+
+def test_default_opener_uses_pyserial_without_xonxoff(monkeypatch):
+    port, calls = FakeFluke123Port(), []
+
+    def serial_class(*args, **kwargs):
+        calls.append((args, kwargs))
+        return port
+
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace(Serial=serial_class))
+    SerialLink("COM6").open()
+    assert calls == [(("COM6", 1200), {"timeout": 3, "write_timeout": 1})]
+
+
+def test_missing_pyserial_is_explained(monkeypatch):
+    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace())     # the unrelated 'serial' package
+    with pytest.raises(ProtocolError, match="requires pyserial.*'serial' package"):
+        SerialLink("COM6").open()
+
+
+# ---- exchange ----------------------------------------------------------------------------------------
+
+def test_exchange_shapes():
+    link = fake_link()
+    assert link.exchange("IS", Reply.LINE).isdigit()
+    blocks = link.exchange("QW 11", Reply.BLOCKS)
+    assert blocks.startswith(b"#0") and blocks.endswith(b"\r") and blocks == sim_data("qw11_scope.bin")
+    assert split_waveform(blocks)[1] is not None
+    assert link.exchange("AT", Reply.ACK) == b""
+
+
+def test_bytes_command_is_sent_exactly_as_given():
+    link = fake_link()
+    port, written = link._port, []
+    write = port.write
+    port.write = lambda data: (written.append(bytes(data)), write(data))[1]
+    assert link.exchange(b"IS\r", Reply.LINE) == b"13416"
+    assert written == [b"IS\r"]
+
+
+def test_line_reply_is_paced(clock):
+    link = fake_link()
+    clock.sleeps.clear()
+    link.exchange("IS", Reply.LINE)
+    assert clock.sleeps == [0.2]
+
+
+def test_stale_input_is_dropped_before_a_command():
+    link = fake_link()
+    link._port.unsolicited(b"0\rjunk\r")
+    assert link.exchange("IS", Reply.LINE) == b"13416"
+
+
+def test_setup_reply_returned_whole():
+    assert fake_link().exchange("QS", Reply.SETUP) == sim_data("qs_scope.bin")
+
+
+@pytest.mark.parametrize("command, reply, name", [("QW 11", Reply.BLOCKS, "qw11_scope.bin"),
+                                                  ("QS", Reply.SETUP, "qs_scope.bin")])
+def test_damaged_binary_reply_aborts(command, reply, name):
+    link = fake_link()
+    port = link._port
+    damaged = bytearray(sim_data(name))
+    damaged[-2] ^= 1                                        # the last checksum
+    port.replies[command] = bytes(damaged)
+    before = port.escapes
+    with pytest.raises(ProtocolError, match="checksum"):
+        link.exchange(command, reply)
+    assert port.escapes == before + 1
+
+
+def test_invalid_acknowledge_is_a_protocol_error():
+    link = fake_link()
+    port = link._port
+    port.reject_next = ["x"]
+    before = port.escapes
+    with pytest.raises(ProtocolError, match="invalid acknowledge"):
+        link.exchange("IS", Reply.LINE)
+    assert port.escapes == before + 1
+
+
+def test_interrupted_transfer_sends_escape_and_restores_baud():
+    port = FakeFluke123Port()
+    port.truncate_next_reply = True
+    link = opened(port)
+    before = port.escapes
+    with pytest.raises((ProtocolError, ScopeTimeout)):
+        link.exchange("QW 11", Reply.BLOCKS, timeout_s=0.5)
+    assert port.escapes == before + 1
+    link.close()
+    assert port.meter_baud == 1200
+
+
+def test_ctrl_c_mid_transfer_aborts_and_restores():
+    port = FakeFluke123Port(interrupt_after="QW 11")
+    link = opened(port)
+    before = port.escapes
+    with pytest.raises(KeyboardInterrupt):
+        link.exchange("QW 11", Reply.BLOCKS)
+    assert port.escapes == before + 1 and not port.busy
+    link.close()
+    assert port.meter_baud == 1200
+
+
+def test_close_recovers_a_meter_still_mid_transfer():
+    link = fake_link()
+    port = link._port
+    port.busy = True                                        # as if the abort itself had been cut off
+    link.close()
+    assert port.meter_baud == 1200 and not port.is_open
+
+
+# ---- rejections and retries ---------------------------------------------------------------------------
+
+def test_rejection_explains_with_error_word():
+    link = fake_link(mode="scope")
+    with pytest.raises(FlukeRejected) as e:
+        link.exchange("QM 13", Reply.LINE)
+    assert e.value.ack == 2 and e.value.error_word == 0 and "present state" in str(e.value)
+    assert e.value.command == "QM 13" and "TrendPlot" in e.value.explanation
+
+
+def test_rejection_with_error_bits_uses_them():
+    link = fake_link(mode="roll")
+    port = link._port
+    before = port.escapes
+    with pytest.raises(FlukeRejected) as e:
+        link.exchange("QW 11", Reply.BLOCKS)
+    assert (e.value.ack, e.value.error_word) == (2, 8)
+    assert e.value.explanation == "not valid in the meter's present state"
+    assert port.escapes == before                           # a complete exchange: nothing to abort
+
+
+def test_unknown_command_is_illegal():
+    with pytest.raises(FlukeRejected) as e:
+        fake_link().exchange("ZZ", Reply.ACK)
+    assert (e.value.ack, e.value.error_word, e.value.explanation) == (1, 1, "illegal command")
+
+
+def test_rejected_st_is_not_asked_about():
+    link = fake_link()
+    link._port.reject_next = [4]
+    with pytest.raises(FlukeRejected) as e:
+        link.exchange("ST", Reply.LINE)
+    assert e.value.error_word is None and e.value.explanation == "communication error"
+    assert link._port.log[-1] == "ST" and link._port.log.count("ST") == 1
+
+
+def test_rejection_survives_an_unreadable_error_word():
+    link = fake_link()
+    link._port.reject_next = [2, 3]                         # the command, then ST itself
+    with pytest.raises(FlukeRejected) as e:
+        link.exchange("AS", Reply.ACK)
+    assert (e.value.command, e.value.ack, e.value.error_word) == ("AS", 2, None)
+    assert "execution error" in str(e.value)
+
+
+def test_retry_on_explicit_rejection_then_explain():
+    link = fake_link()
+    link._port.reject_next = [1, 1, 1, 1]                   # four ack-1 replies to QW
+    with pytest.raises(FlukeRejected):
+        link.exchange("QW 11", Reply.BLOCKS, retry_rejected=True)
+    assert link._port.log.count("QW 11") == 4 and link._port.log[-1] == "ST"
+
+
+@pytest.mark.parametrize("acks", [[1, 1], [3, 4, 1]])
+def test_retry_succeeds_once_the_meter_accepts(acks):
+    link = fake_link()
+    link._port.reject_next = list(acks)
+    assert link.exchange("QW 11", Reply.BLOCKS, retry_rejected=True) == sim_data("qw11_scope.bin")
+    assert link._port.log.count("QW 11") == len(acks) + 1 and "ST" not in link._port.log
+
+
+def test_retry_backs_off_and_clears_input_before_each_resend(clock):
+    link = fake_link()
+    port, events = link._port, []
+    write, reset = port.write, port.reset_input_buffer
+    port.write = lambda data: (events.append(bytes(data)), write(data))[1]
+    port.reset_input_buffer = lambda: (events.append("reset"), reset())[1]
+    port.reject_next = [1, 1, 1]
+    clock.sleeps.clear()
+    link.exchange("QW 11", Reply.BLOCKS, retry_rejected=True)
+    assert clock.sleeps[:3] == [0.3, 0.6, 1.2]
+    sends = [i for i, event in enumerate(events) if event == b"QW 11\r"]
+    assert len(sends) == 4 and all(events[i - 1] == "reset" for i in sends[1:])
+
+
+@pytest.mark.parametrize("acks, retry", [([2], True), ([1], False)])
+def test_no_retry_for_execution_errors_or_unless_asked(acks, retry):
+    link = fake_link()
+    link._port.reject_next = list(acks)
+    with pytest.raises(FlukeRejected):
+        link.exchange("QW 11", Reply.BLOCKS, retry_rejected=retry)
+    assert link._port.log.count("QW 11") == 1
+
+
+# ---- screen ------------------------------------------------------------------------------------------
+
+def test_screen_footer_bytes_inside_raster_are_not_the_end():
+    band = b"\x1b*\x04" + (256).to_bytes(2, "little") + b"\x0c\x1b@" + bytes(253) + b"\r\n"
+    reply = b"9999," + b"\x1b@\x1b3\x18" + band * 30 + b"\x0c\x1b@"
+    link = fake_link()
+    link._port.replies["QP 0,0"] = reply
+    assert link.exchange("QP 0,0", Reply.SCREEN) == reply   # not cut at the first b"\x0c\x1b@"
+
+
+def test_screen_reply_without_footer_is_incomplete():
+    link = fake_link()
+    port = link._port
+    port.replies["QP 0,0"] = sim_data("qp0.bin")[:-3]
+    before = port.escapes
+    with pytest.raises(ProtocolError, match="screen transfer incomplete"):
+        link.exchange("QP 0,0", Reply.SCREEN, timeout_s=3)
+    assert port.escapes == before + 1
+
+
+@pytest.mark.parametrize("payload", [b"x,\x1b@\x0c\x1b@", b"12,\x1b@?", b"12,\x1bZ", b"12,\x0c??",
+                                     b"1234567890123,"])
+def test_screen_reply_with_unknown_bytes_is_refused(payload):
+    link = fake_link()
+    link._port.replies["QP 0,0"] = payload
+    with pytest.raises(ProtocolError, match="screen reply"):
+        link.exchange("QP 0,0", Reply.SCREEN)
+
+
+def test_screen_reply_survives_slow_transfer(clock):
+    link = fake_link(pace_s=0.05)                           # qp0.bin takes > 10 s of simulated pacing
+    start = clock.now
+    assert link.exchange("QP 0,0", Reply.SCREEN) == sim_data("qp0.bin")
+    assert clock.now - start > 10.0
+
+
+def test_screen_deadline_before_the_footer_is_incomplete():
+    link = fake_link(pace_s=0.05)
+    port = link._port
+    before = port.escapes
+    with pytest.raises(ProtocolError, match="screen transfer incomplete"):
+        link.exchange("QP 0,0", Reply.SCREEN, timeout_s=5)
+    assert port.escapes == before + 1 and not port.busy
+
+
+def test_other_replies_have_a_ten_second_deadline():
+    link = fake_link(pace_s=1.2)                            # QS: no single read is slow, about 11 s in all
+    with pytest.raises(ScopeTimeout):
+        link.exchange("QS", Reply.SETUP)
+    assert link.exchange("QS", Reply.SETUP, timeout_s=15) == sim_data("qs_scope.bin")
+
+
+# ---- program_setup and resync -------------------------------------------------------------------------
+
+def test_program_setup_sends_the_block_unchanged_and_settles(clock):
+    link = fake_link()
+    port = link._port
+    block = sim_data("qs_trend.bin")
+    start = clock.now
+    link.program_setup(block)
+    assert port.setup == block and clock.now - start >= 2.0
+    assert link.exchange("QS", Reply.SETUP) == block
+    assert port.first_command_after_block_ack_s() >= 2.0
+
+
+def test_program_setup_rejected_raises_and_leaves_the_link_usable():
+    link = fake_link()
+    link._port.reject_next = [2]
+    with pytest.raises(FlukeRejected) as e:
+        link.program_setup(sim_data("qs_trend.bin"))
+    assert e.value.command == "PS" and link._port.setup == sim_data("qs_scope.bin")
+    assert link.exchange("IS", Reply.LINE).isdigit() and link._port.meter_baud == 19200
+
+
+def test_program_setup_with_a_block_the_meter_never_acknowledges():
+    link = fake_link()
+    with pytest.raises(ScopeTimeout):
+        link.program_setup(sim_data("qs_scope.bin")[:-10])  # the meter keeps waiting for the rest
+    assert link.exchange("IS", Reply.LINE).isdigit() and link._port.meter_baud == 19200
+
+
+def test_program_setup_interrupted_after_ps_ack_recovers():
+    link = fake_link()
+    port = link._port
+    port.interrupt_after_ps_ack = True
+    with pytest.raises(KeyboardInterrupt):
+        link.program_setup(sim_data("qs_scope.bin"))
+    assert "ID" in port.log[port.log.index("PS"):]          # resync found the meter again
+    assert link.exchange("IS", Reply.LINE).isdigit()        # meter answers again at the link's baud
+    link.close()
+    assert port.meter_baud == 1200
+
+
+def test_program_setup_interrupted_during_settle_waits_it_out(clock):
+    link = fake_link()
+    port = link._port
+    port.interrupt_in_settle = True
+    with pytest.raises(KeyboardInterrupt):
+        link.program_setup(sim_data("qs_scope.bin"))
+    assert port.first_command_after_block_ack_s() >= 2.0    # the settle was honoured before resync's probe
+    assert time.sleep == clock.sleep                        # the fake's one-shot interrupt is gone
+    assert port.log[-1] == "ID"                             # then resync ran
+    assert link.exchange("IS", Reply.LINE).isdigit()
+
+
+@pytest.mark.parametrize("resets", [False, True])
+def test_resync_after_reset_either_way(resets):
+    link = fake_link(reset_resets_baud=resets)
+    link.exchange("RI", Reply.ACK)
+    link.resync()
+    assert link.exchange("IS", Reply.LINE).isdigit() and link._port.meter_baud == 19200
+
+
+def test_resync_with_a_silent_meter_raises():
+    link = fake_link()
+    link._port.meter_baud = 2400
+    with pytest.raises(ScopeTimeout):
+        link.resync()
+
+
+# ---- the simulated meter ------------------------------------------------------------------------------
+
+def test_fake_is_silent_at_the_wrong_baud():
+    port = FakeFluke123Port(meter_baud=19200)
+    port.write(b"ID\r")
+    assert port.in_waiting == 0 and port.log == []
+
+
+def test_fake_ignores_commands_while_a_binary_reply_is_unfinished():
+    port = FakeFluke123Port()
+    port.write(b"QS\r")
+    assert port.busy
+    assert port.read(2) == b"0\r"
+    port.write(b"ID\r")
+    assert port.log == ["QS"]
+    port.write(b"\x1b")
+    assert not port.busy and port.in_waiting == 0
+
+
+def test_fake_readings_follow_the_recordings():
+    scope, trend = fake_link(), fake_link(mode="trend")
+    recorded = {mode: json.loads((SIM / f"qm_{mode}.json").read_text(encoding="utf-8"))
+                for mode in ("scope", "trend")}
+    assert scope.exchange("QM 11", Reply.LINE).decode() == recorded["scope"]["11"]
+    assert trend.exchange("QM 13", Reply.LINE).decode() == recorded["trend"]["13"]
+    for command in ("QM 18", "QM 23", "QM 28"):
+        with pytest.raises(FlukeRejected) as e:
+            scope.exchange(command, Reply.LINE)
+        assert (e.value.ack, e.value.error_word) == (2, 0)
+
+
+def test_fake_trend_mode_replays_the_trend_recordings():
+    link = fake_link(mode="trend")
+    assert link.exchange("QW 10", Reply.BLOCKS) == sim_data("qw10_trend.bin")
+    assert link.exchange("QW 20", Reply.BLOCKS) == sim_data("qw20_trend.bin")
+    assert link.exchange("QS", Reply.SETUP) == sim_data("qs_trend.bin")
+
+
+def test_fake_keeps_clock_keypad_and_setup_registers():
+    link = fake_link()
+    port = link._port
+    assert port.clock.year == 1995 and link.exchange("RD", Reply.LINE) == b"1995,1,1"
+    link.exchange("WD 2026,11,29", Reply.ACK)
+    link.exchange("WT 20,5,9", Reply.ACK)
+    assert port.clock == datetime(2026, 11, 29, 20, 5, 9)
+    assert link.exchange("RT", Reply.LINE) == b"20,5,9"
+    link.exchange("GR", Reply.ACK)
+    assert port.keypad_locked
+    link.exchange("GL", Reply.ACK)
+    assert not port.keypad_locked
+    link.exchange("SS 3", Reply.ACK)
+    link.program_setup(sim_data("qs_trend.bin"))
+    assert link.exchange("QS 3", Reply.SETUP) == sim_data("qs_scope.bin") == port.registers[3]
+    link.exchange("RS 3", Reply.ACK)
+    assert port.setup == sim_data("qs_scope.bin")
+    for command in ("AS", "TA", "CM", "DS", "GD", "SO"):
+        assert link.exchange(command, Reply.ACK) == b""
+    assert link.exchange("CV", Reply.LINE)
+
+
+@pytest.mark.parametrize("command, word", [("SS 11", 4), ("QM 19", 4), ("PC 1234", 4), ("WD x", 2),
+                                           ("RS 7", 0)])
+def test_fake_refuses_bad_parameters(command, word):
+    with pytest.raises(FlukeRejected) as e:
+        fake_link().exchange(command, Reply.ACK)
+    assert e.value.error_word == word

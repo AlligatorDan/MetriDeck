@@ -1,0 +1,416 @@
+"""Transaction-level serial link to a Fluke ScopeMeter: one `exchange()` is one command, its acknowledge
+and its whole reply. Whatever interrupts a transaction, the meter is stopped with ESC, and the session
+ends with the meter back at 1200 baud.
+"""
+from __future__ import annotations
+
+import contextlib
+import enum
+import logging
+import time
+from collections.abc import Callable
+from typing import Any, NoReturn, Protocol
+
+from ...errors import DsoError, FlukeRejected, ProtocolError, ScopeTimeout
+from .codec import ACK_TEXT, explain_error, parse_setup, split_waveform
+
+log = logging.getLogger(__name__)
+
+DEFAULT_BAUD = 1200            # the meter's speed at power-on, and how every session leaves it
+TRANSFER_BAUD = 19200
+_ESC = b"\x1b"
+
+_REPLY_DEADLINE_S = 10.0
+_SCREEN_DEADLINE_S = 60.0      # a screen transfer takes about 20 s
+_PROBE_S = 3.0                 # for ID and PC
+_READ_BASE_S = 3.0             # per read, plus the time its bytes take on the wire
+_SCREEN_FIRST_BYTE_S = 15.0    # the meter takes a while to start a screen dump
+_PAUSE_S = 0.2                 # after a line reply or a baud switch the meter needs a moment
+_STATUS_PAUSE_S = 0.3          # before asking ST why a command was rejected
+_SETTLE_S = 2.0                # after a setup block
+_RETRIED_ACKS = (1, 3, 4)      # a 123 that is busy re-acquiring refuses a good query, sometimes twice
+_RETRY_PAUSES_S = (0.3, 0.6, 1.2)
+
+_NOT_IN_THIS_STATE = ("execution error: the command is not valid in the meter's present state "
+                      "(for example TrendPlot is off)")
+
+
+class Reply(enum.Enum):
+    """What follows a command's `0<CR>` acknowledge."""
+
+    ACK = "ack"          # nothing
+    LINE = "line"        # one line of text
+    BLOCKS = "blocks"    # QW: `#0` blocks, `,` between them, final CR
+    SETUP = "setup"      # QS: `#0`, nodes, final CR
+    SCREEN = "screen"    # QP: `<digits>,` and Epson graphics up to the footer
+
+
+class FlukeLink(Protocol):
+    """Everything the meter model needs from a connection to a meter."""
+
+    identity: str
+
+    def exchange(self, command: str | bytes, reply: Reply, *, timeout_s: float | None = None,
+                 retry_rejected: bool = False) -> bytes: ...
+
+    def program_setup(self, raw: bytes) -> None: ...
+
+    def resync(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+def _open_serial(port: str, baud: int, **kwargs: Any) -> Any:
+    try:
+        from serial import Serial
+    except ImportError as e:
+        raise ProtocolError("Fluke capture requires pyserial. Install freescope[fluke] and check "
+                            "that the unrelated 'serial' package is not shadowing pyserial.") from e
+    # Never xonxoff: waveform, setup and screen replies are binary and contain 0x11 and 0x13.
+    return Serial(port, baud, **kwargs)
+
+
+def _explain(ack: int, word: int | None) -> str:
+    if word:
+        return explain_error(word)
+    kind = ACK_TEXT.get(ack, f"acknowledge {ack}")
+    if word is None:
+        return kind
+    # A real 123 answers a query that needs TrendPlot with acknowledge 2 and an empty error word.
+    return _NOT_IN_THIS_STATE if ack == 2 else f"{kind}: the meter gave no further reason (error word 0)"
+
+
+class SerialLink:
+    """A `FlukeLink` over the optical serial cable. Not thread safe."""
+
+    def __init__(self, port: str, *, transfer_baud: int = TRANSFER_BAUD,
+                 open_port: Callable[..., Any] | None = None):
+        self.port = port
+        self.identity = ""
+        self.firmware = ""
+        self._transfer_baud = transfer_baud
+        self._open_port = open_port or _open_serial
+        self._port: Any = None
+        self._confirmed_baud: int | None = None     # the last speed a reply proved
+        self._requested_baud: int | None = None     # the speed the last PC asked for
+        self._uncertain = False                     # a PC is on its way: the meter may be at either speed
+
+    # ---- session ----------------------------------------------------------------------------------
+
+    def open(self) -> None:
+        self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=_READ_BASE_S, write_timeout=1)
+        self._confirmed_baud = self._requested_baud = None
+        self._uncertain = False
+        try:
+            time.sleep(_PAUSE_S)
+            identity = self._find()
+            fields = [field.strip() for field in identity.split(";")]
+            if fields[0].upper() != "FLUKE 123":
+                raise ProtocolError(f"{self.port} does not identify as a Fluke 123")
+            self.identity = identity
+            self.firmware = fields[1] if len(fields) > 1 else ""
+            if self._confirmed_baud != self._transfer_baud:
+                self._set_baud(self._transfer_baud)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged."""
+        if self._port is None or not self._port.is_open:
+            return
+        try:
+            if self._uncertain:
+                self._recover()
+            elif self._confirmed_baud not in (None, DEFAULT_BAUD):
+                self._set_baud(DEFAULT_BAUD)            # recovers if the PC is cut off or goes unanswered
+        except Exception:
+            log.warning("Fluke 123 on %s: could not restore 1200 baud", self.port, exc_info=True)
+        finally:
+            try:
+                self._port.close()
+            except OSError as e:
+                log.warning("Fluke 123: closing %s failed: %s", self.port, e)
+
+    def resync(self) -> None:
+        """Find the speed the meter is at (after a reset or default setup), then go to the transfer baud."""
+        if self._uncertain:
+            self._recover()
+        failure: Exception | None = None
+        for baud in dict.fromkeys((self._port.baudrate, DEFAULT_BAUD, TRANSFER_BAUD)):
+            try:
+                self._identify(baud)
+                break
+            except (DsoError, OSError) as e:
+                failure = e
+        else:
+            raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at any baud rate: {failure}") from failure
+        if self._confirmed_baud != self._transfer_baud:
+            self._set_baud(self._transfer_baud)
+
+    # ---- transactions -----------------------------------------------------------------------------
+
+    def exchange(self, command: str | bytes, reply: Reply, *, timeout_s: float | None = None,
+                 retry_rejected: bool = False) -> bytes:
+        """Send one command and return its reply without the acknowledge. A `str` gets its CR here;
+        `bytes` are sent as given. `retry_rejected` resends up to three times after acknowledge 1, 3 or 4."""
+        if isinstance(command, str):
+            name, wire = command, command.encode("ascii") + b"\r"
+        else:
+            name, wire = command.rstrip(b"\r").decode("ascii", "replace"), command
+        return self._transact(name, wire, reply, timeout_s, retry_rejected)
+
+    def program_setup(self, raw: bytes) -> None:
+        """PS: send a setup block exactly as given (it ends in its own CR) and let the meter settle."""
+        try:
+            self._transact("PS", b"PS\r", Reply.ACK)
+            deadline = time.monotonic() + _REPLY_DEADLINE_S
+            self._port.write(raw)
+            ack = self._read_ack(deadline)
+            if ack:
+                self._reject("PS", ack)
+        except BaseException:
+            self._abort()
+            self._resync_after_failure()
+            raise
+        settled = time.monotonic() + _SETTLE_S
+        try:
+            time.sleep(_SETTLE_S)
+        except BaseException:
+            while (left := settled - time.monotonic()) > 0:      # the meter must not hear from us yet
+                with contextlib.suppress(KeyboardInterrupt):
+                    time.sleep(left)
+            self._resync_after_failure()
+            raise
+
+    def _resync_after_failure(self) -> None:
+        try:
+            self.resync()
+        except Exception as e:                  # the failure being handled is the one to report
+            log.warning("Fluke 123 on %s: resync failed: %s", self.port, e)
+
+    def _transact(self, name: str, wire: bytes, reply: Reply, timeout_s: float | None = None,
+                  retry_rejected: bool = False) -> bytes:
+        if timeout_s is None:
+            timeout_s = _SCREEN_DEADLINE_S if reply is Reply.SCREEN else _REPLY_DEADLINE_S
+        try:
+            deadline = time.monotonic() + timeout_s
+            ack = self._send(wire, deadline)
+            for pause in _RETRY_PAUSES_S if retry_rejected else ():
+                if ack not in _RETRIED_ACKS:
+                    break
+                time.sleep(pause)
+                self._port.reset_input_buffer()
+                deadline = time.monotonic() + timeout_s
+                ack = self._send(wire, deadline)
+            if ack:
+                self._reject(name, ack)
+            if reply is Reply.ACK:
+                return b""
+            readers = {Reply.LINE: self._read_line, Reply.BLOCKS: self._read_blocks,
+                       Reply.SETUP: self._read_setup, Reply.SCREEN: self._read_screen}
+            return readers[reply](deadline)
+        except FlukeRejected:
+            raise                               # a complete exchange: nothing is left running
+        except BaseException:
+            self._abort()
+            raise
+
+    def _send(self, wire: bytes, deadline: float) -> int:
+        if self._port.in_waiting:
+            log.debug("Fluke 123 on %s: dropping %d stray bytes", self.port, self._port.in_waiting)
+            self._port.reset_input_buffer()
+        self._port.write(wire)
+        return self._read_ack(deadline)
+
+    def _abort(self) -> None:
+        """ESC ends an unfinished transfer; then drop what has arrived. Never hides the original error."""
+        try:
+            self._port.write(_ESC)
+            time.sleep(_PAUSE_S)
+            self._port.reset_input_buffer()
+        except Exception as e:
+            log.warning("Fluke 123 on %s: abort failed: %s", self.port, e)
+
+    def _reject(self, name: str, ack: int) -> NoReturn:
+        word = None
+        if name != "ST":
+            time.sleep(_STATUS_PAUSE_S)
+            try:
+                word = int(self._transact("ST", b"ST\r", Reply.LINE))
+            except (DsoError, OSError, ValueError) as e:
+                log.warning("Fluke 123 on %s: could not read the error word: %s", self.port, e)
+        raise FlukeRejected(name, ack, word, _explain(ack, word))
+
+    # ---- replies ----------------------------------------------------------------------------------
+
+    def _silent(self) -> ScopeTimeout:
+        return ScopeTimeout(f"Fluke 123 on {self.port} stopped responding")
+
+    def _wait(self, deadline: float, limit_s: float | None = None) -> None:
+        """Set the port's timeout for the next read: `limit_s`, but never past the deadline."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise self._silent()
+        self._port.timeout = remaining if limit_s is None else min(limit_s, remaining)
+
+    def _wire_s(self, size: int) -> float:
+        return _READ_BASE_S + size * 10 / self._port.baudrate     # 8N1: 10 wire bits per byte
+
+    def _read(self, size: int, deadline: float, limit_s: float | None = None) -> bytes:
+        self._wait(deadline, limit_s or self._wire_s(size))
+        data = self._port.read(size)
+        if len(data) != size:
+            raise self._silent()
+        return data
+
+    def _read_ack(self, deadline: float) -> int:
+        self._wait(deadline)                    # some actions take a while to be acknowledged
+        ack = self._port.read(2)
+        if not ack:
+            raise self._silent()
+        if len(ack) != 2 or not ack[:1].isdigit() or ack[1:] != b"\r":
+            raise ProtocolError(f"Fluke 123 on {self.port} sent an invalid acknowledge {ack!r}")
+        return int(ack[:1])
+
+    def _read_line(self, deadline: float) -> bytes:
+        self._wait(deadline, self._wire_s(256))
+        line = self._port.read_until(b"\r", size=512)
+        if not line:
+            raise self._silent()
+        if not line.endswith(b"\r"):
+            raise ProtocolError(f"Fluke 123 on {self.port} sent an incomplete line")
+        time.sleep(_PAUSE_S)
+        return line[:-1]
+
+    def _read_blocks(self, deadline: float) -> bytes:
+        out = bytearray()
+        for _ in range(2):                      # administration and samples, or one of them
+            head = self._read(5, deadline)
+            if head[:2] != b"#0":
+                raise ProtocolError("Fluke returned an invalid waveform block header")
+            body = self._read(int.from_bytes(head[3:], "big") + 1, deadline)       # data and checksum
+            end = self._read(1, deadline)
+            out += head + body + end
+            if end != b",":
+                break
+        payload = bytes(out)
+        split_waveform(payload)                 # headers, checksums, separators
+        return payload
+
+    def _read_setup(self, deadline: float) -> bytes:
+        out = bytearray(self._read(2, deadline))
+        if out != b"#0":
+            raise ProtocolError("Fluke setup reply does not start with #0")
+        last = False
+        while not last:
+            head = self._read(4, deadline)
+            if head[0] not in (0x20, 0xA0):
+                raise ProtocolError("Fluke setup reply has an invalid node header")
+            out += head + self._read(int.from_bytes(head[2:], "big") + 1, deadline)
+            last = head[0] == 0xA0
+        out += self._read(1, deadline)
+        payload = bytes(out)
+        parse_setup(payload)                    # checksums and the final CR
+        return payload
+
+    def _read_screen(self, deadline: float) -> bytes:
+        """The end is found by walking the commands: raster bytes may look exactly like the footer."""
+        out = bytearray()
+
+        def take(size: int, limit_s: float | None = None) -> bytes:
+            try:
+                data = self._read(size, deadline, limit_s)
+            except ScopeTimeout as e:
+                raise ProtocolError(f"Fluke 123 on {self.port}: screen transfer incomplete "
+                                    f"({len(out)} bytes arrived)") from e
+            out.extend(data)
+            return data
+
+        prefix_error = "Fluke screen reply does not start with its length and a comma"
+        byte = take(1, _SCREEN_FIRST_BYTE_S)
+        while byte != b",":
+            if not byte.isdigit() or len(out) > 10:
+                raise ProtocolError(prefix_error)
+            byte = take(1)
+        if len(out) == 1:
+            raise ProtocolError(prefix_error)
+        while True:
+            byte = take(1)
+            if byte in (b"\r", b"\n"):
+                continue
+            if byte == b"\x0c":                  # at a command boundary: FF, ESC @ is the footer
+                if take(2) == b"\x1b@":
+                    return bytes(out)
+            elif byte == _ESC:
+                command = take(1)
+                if command == b"@":              # reset
+                    continue
+                if command == b"3":              # line spacing, one argument
+                    take(1)
+                    continue
+                if command == b"*":              # ESC * m nL nH: one raster band
+                    head = take(3)
+                    columns = head[1] + 256 * head[2]
+                    if columns:
+                        take(columns)
+                    continue
+            raise ProtocolError(f"Fluke screen reply has unexpected bytes before byte {len(out)}")
+
+    # ---- baud rate --------------------------------------------------------------------------------
+
+    def _identify(self, baud: int) -> str:
+        self._port.baudrate = baud
+        self._abort()                            # stop whatever a dead session left running
+        line = self._transact("ID", b"ID\r", Reply.LINE, _PROBE_S, retry_rejected=True)
+        self._confirmed_baud, self._uncertain = baud, False
+        return line.decode("ascii", "replace")
+
+    def _find(self) -> str:
+        """The ID, from a meter at 1200 baud or left at the transfer speed by an interrupted session."""
+        failure: Exception | None = None
+        for baud in (DEFAULT_BAUD, TRANSFER_BAUD):
+            try:
+                return self._identify(baud)
+            except FlukeRejected:
+                raise                            # it answered, so this is its speed
+            except (ProtocolError, ScopeTimeout) as e:
+                failure = e
+        raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at 1200 or 19200 baud: {failure}") from failure
+
+    def _switch_baud(self, baud: int) -> None:
+        self._requested_baud = baud
+        self._uncertain = True                   # before the write: it, or its acknowledge, may be lost
+        command = f"PC {baud}"
+        try:
+            self._transact(command, command.encode("ascii") + b"\r", Reply.ACK, _PROBE_S)
+        except FlukeRejected:
+            self._uncertain = False              # refused: the meter has not changed speed
+            raise
+        self._port.baudrate = baud
+        self._confirmed_baud, self._uncertain = baud, False
+        time.sleep(_PAUSE_S)
+        self._port.reset_input_buffer()
+
+    def _set_baud(self, baud: int) -> None:
+        try:
+            self._switch_baud(baud)
+        except BaseException:
+            if self._uncertain:
+                self._recover()
+            raise
+
+    def _recover(self) -> None:
+        """The meter's speed is unknown: find it, and bring it back to 1200 baud."""
+        speeds = (self._confirmed_baud, self._requested_baud, DEFAULT_BAUD)
+        for baud in dict.fromkeys(speed for speed in speeds if speed):
+            try:
+                self._identify(baud)
+            except (DsoError, OSError):
+                continue
+            try:
+                self._switch_baud(DEFAULT_BAUD)
+            except (DsoError, OSError) as e:
+                log.warning("Fluke 123 on %s: could not confirm the meter at 1200 baud: %s", self.port, e)
+            return
+        log.warning("Fluke 123 on %s: the meter does not answer; it may not be at 1200 baud", self.port)

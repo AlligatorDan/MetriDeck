@@ -1,0 +1,349 @@
+"""A simulated Fluke 123 at the other end of the serial port: it takes the bytes the link writes and
+answers with replies recorded from a real meter (`sim_data/123`).
+
+It uses `time.monotonic` and `time.sleep`, so a test that patches them runs it in simulated time.
+"""
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime
+from importlib.resources import files
+from typing import Any
+
+from ...errors import ProtocolError
+from .codec import parse_setup
+from .link import SerialLink
+
+_DATA = files("freescope.instruments.fluke") / "sim_data/123"
+_BINARY = ("QW", "QS", "QP")
+_CHUNK = 32                     # bytes per `pace_s` of a binary reply
+_BAUD_RATES = (1200, 2400, 4800, 9600, 19200)
+_READINGS = (*range(11, 19), *range(21, 29))
+_TREND_READINGS = (*range(13, 19), *range(23, 29))
+_STATUS = "13416"               # IS, as recorded in scope mode
+_INTERFACE_VERSION = "V1.0"     # CV was not recorded
+_PLAIN_ACTIONS = ("AS", "AT", "TA", "CM", "DS", "GD", "SO")
+
+# ST error word bits
+_ILLEGAL, _BAD_FORMAT, _OUT_OF_RANGE, _WRONG_STATE = 1, 2, 4, 8
+
+
+class _Rejected(Exception):
+    def __init__(self, ack: int, word: int):
+        super().__init__(ack, word)
+        self.ack, self.word = ack, word
+
+
+def _number(text: str, allowed: Any) -> int:
+    if not text.isdigit():
+        raise _Rejected(1, _BAD_FORMAT)
+    if int(text) not in allowed:
+        raise _Rejected(1, _OUT_OF_RANGE)
+    return int(text)
+
+
+class FakeFluke123Port:
+    """The part of `serial.Serial` that `SerialLink` uses, with a meter behind it."""
+
+    def __init__(self, *, meter_baud: int = 1200, mode: str = "scope", pace_s: float = 0.0,
+                 reset_resets_baud: bool = False, drop_ack_after_baud_change: bool = False,
+                 interrupt_after: str | None = None):
+        # the serial port, as the host sets it
+        self.port = "FAKE"
+        self.baudrate = 1200
+        self.timeout: float | None = 3.0
+        self.write_timeout: float | None = 1.0
+        self.is_open = True
+        # the meter
+        self.meter_baud = meter_baud
+        self.mode = mode                            # "scope", "trend" or "roll"
+        self.identity = (_DATA / "id.txt").read_text(encoding="ascii").strip()
+        self.setup = (_DATA / f"qs_{'trend' if mode == 'trend' else 'scope'}.bin").read_bytes()
+        self.registers: dict[int, bytes] = {}
+        recorded = json.loads((_DATA / "rd_rt.json").read_text(encoding="utf-8"))
+        self.clock = datetime(*(int(part) for key in ("RD", "RT") for part in recorded[key].split(",")))
+        self.keypad_locked = False
+        self.busy = False                           # a binary reply is unfinished: only ESC is heard
+        self.escapes = 0
+        self.log: list[str] = []                    # the commands the meter received
+        # faults to inject
+        self.replies: dict[str, bytes] = {}         # payload (after the ack) to send for a command
+        self.reject_next: list[int] = []            # acknowledges for the next commands, which then do nothing
+        self.truncate_next_reply = False
+        self.interrupt_after = interrupt_after
+        self.interrupt_after_ps_ack = False
+        self.interrupt_in_settle = False
+        self.drop_ack_after_baud_change = drop_ack_after_baud_change
+        self.fail_next_write_of: str | None = None
+        self.reset_resets_baud = reset_resets_baud  # the manual says both
+        self.pace_s = pace_s
+
+        self._readings = {mode_: json.loads((_DATA / f"qm_{mode_}.json").read_text(encoding="utf-8"))
+                          for mode_ in ("scope", "trend")}
+        self._error_word = 0
+        self._input = bytearray()                   # a command still missing its CR
+        self._output = bytearray()                  # reply bytes the host has not read
+        self._unpaced = 0                           # leading output bytes that arrive at once (the ack)
+        self._paced = 0                             # binary bytes delivered so far
+        self._sending_binary = False
+        self._cut_short = False
+        self._block: bytearray | None = None        # collecting the block that follows PS
+        self._reads_before_interrupt: int | None = None
+        self._block_acked_at: float | None = None
+        self._after_block_s: float | None = None
+
+    # ---- the serial.Serial subset ------------------------------------------------------------------
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self._output)
+
+    def write(self, data: bytes) -> int:
+        self._check_open()
+        data = bytes(data)
+        if self.fail_next_write_of is not None and data == self.fail_next_write_of.encode("ascii") + b"\r":
+            self.fail_next_write_of = None
+            raise OSError("Write timeout")
+        if self.interrupt_after_ps_ack and self._block is not None and data != b"\x1b":
+            self.interrupt_after_ps_ack = False
+            raise KeyboardInterrupt                 # the meter goes on waiting for the block
+        if self._block_acked_at is not None:
+            self._after_block_s = time.monotonic() - self._block_acked_at
+            self._block_acked_at = None
+        if self.baudrate != self.meter_baud:
+            return len(data)                        # noise to the meter: it says nothing
+        if data == b"\x1b":
+            self._stop()
+        elif self._block is not None:
+            self._receive_block(data)
+        elif not self.busy:
+            self._input += data
+            while b"\r" in self._input:
+                line, _, rest = bytes(self._input).partition(b"\r")
+                self._input = bytearray(rest)
+                self._command(line.decode("ascii", "replace"))
+        return len(data)
+
+    def read(self, size: int = 1) -> bytes:
+        self._check_open()
+        self._maybe_interrupt()
+        return self._deliver(size)
+
+    def read_until(self, expected: bytes = b"\r", size: int | None = None) -> bytes:
+        self._check_open()
+        self._maybe_interrupt()
+        found = self._output.find(expected)
+        length = len(self._output) if found < 0 else found + len(expected)
+        return self._deliver(length if size is None else min(length, size))
+
+    def reset_input_buffer(self) -> None:
+        self._check_open()
+        self._output.clear()
+        self._unpaced = 0
+
+    def close(self) -> None:
+        self.is_open = False
+
+    # ---- test helpers ------------------------------------------------------------------------------
+
+    def unsolicited(self, data: bytes) -> None:
+        """Bytes that arrive without being asked for."""
+        self._output += data
+
+    def first_command_after_block_ack_s(self) -> float:
+        """Seconds between the acknowledge of the last setup block and the next thing the host sent."""
+        if self._after_block_s is None:
+            raise RuntimeError("nothing was sent after a setup block")
+        return round(self._after_block_s, 6)
+
+    # ---- inside the meter --------------------------------------------------------------------------
+
+    def _check_open(self) -> None:
+        if not self.is_open:
+            raise OSError("the port is closed")
+
+    def _maybe_interrupt(self) -> None:
+        if self._reads_before_interrupt is None:
+            return
+        if self._reads_before_interrupt == 0:
+            self._reads_before_interrupt = None
+            raise KeyboardInterrupt
+        self._reads_before_interrupt -= 1
+
+    def _deliver(self, size: int) -> bytes:
+        out = bytearray()
+        waited = 0.0
+        while len(out) < size and self._output:
+            if self._unpaced:
+                count = min(size - len(out), self._unpaced)
+                self._unpaced -= count
+            elif self._sending_binary and self.pace_s:
+                if self._paced % _CHUNK == 0:
+                    if self.timeout is not None and waited + self.pace_s > self.timeout:
+                        time.sleep(self.timeout - waited)       # the read times out with what has arrived
+                        break
+                    time.sleep(self.pace_s)
+                    waited += self.pace_s
+                count = min(size - len(out), _CHUNK - self._paced % _CHUNK, len(self._output))
+                self._paced += count
+            else:
+                count = size - len(out)
+            out += self._output[:count]
+            del self._output[:count]
+        if not self._output and self._sending_binary and not self._cut_short:
+            self._sending_binary = self.busy = False
+        return bytes(out)
+
+    def _stop(self) -> None:
+        """ESC: drop the transfer in progress, a half-typed command and any wait for a setup block."""
+        self.escapes += 1
+        self.busy = self._sending_binary = self._cut_short = False
+        self._block = None
+        self._reads_before_interrupt = None
+        self._input.clear()
+        self._output.clear()
+        self._unpaced = 0
+
+    def _acknowledge(self, ack: int) -> None:
+        self._output += f"{ack}\r".encode("ascii")
+        self._unpaced = len(self._output)
+
+    def _command(self, line: str) -> None:
+        self.log.append(line)
+        self._sending_binary = False
+        if line == self.interrupt_after:
+            self.interrupt_after = None
+            self._reads_before_interrupt = 1        # the acknowledge arrives, then Ctrl-C
+        if self.reject_next:
+            self._acknowledge(self.reject_next.pop(0))
+            return
+        name, _, argument = line.partition(" ")
+        try:
+            payload = self.replies[line] if line in self.replies else self._execute(name, argument)
+        except _Rejected as e:
+            self._error_word = e.word
+            self._acknowledge(e.ack)
+            return
+        if name == "PC":
+            self._change_baud(int(argument))
+            return
+        self._acknowledge(0)
+        if name == "RI" and self.reset_resets_baud:
+            self.meter_baud = 1200
+        if name in _BINARY:
+            self._sending_binary = self.busy = True
+            self._paced = 0
+            if self.truncate_next_reply:
+                self.truncate_next_reply = False
+                self._cut_short = True
+                payload = payload[:-5]
+        self._output += payload
+
+    def _change_baud(self, baud: int) -> None:
+        if not self.drop_ack_after_baud_change:
+            self._acknowledge(0)                    # sent at the old speed
+        self.meter_baud = baud
+
+    def _execute(self, name: str, argument: str) -> bytes:
+        """Carry out a command; the return value is what follows the acknowledge."""
+        if name == "ID":
+            return self.identity.encode("ascii", "replace") + b"\r"
+        if name == "ST":
+            word, self._error_word = self._error_word, 0
+            return f"{word}\r".encode("ascii")
+        if name == "IS":
+            return f"{_STATUS}\r".encode("ascii")
+        if name == "CV":
+            return f"{_INTERFACE_VERSION}\r".encode("ascii")
+        if name == "PC":
+            _number(argument, _BAUD_RATES)
+        elif name == "QM":
+            return self._reading(_number(argument, _READINGS))
+        elif name == "QW":
+            return self._waveform(_number(argument, (10, 11, 20, 21)))
+        elif name == "QS":
+            return self._register(argument) if argument else self.setup
+        elif name == "QP":
+            if argument not in ("0", "0,0"):
+                raise _Rejected(1, _OUT_OF_RANGE)
+            return (_DATA / "qp0.bin").read_bytes()
+        elif name == "PS":
+            self._block = bytearray()
+        elif name == "SS":
+            self.registers[_number(argument, range(1, 11))] = self.setup
+        elif name == "RS":
+            self.setup = self._register(argument)
+        elif name == "RD":
+            return f"{self.clock.year},{self.clock.month},{self.clock.day}\r".encode("ascii")
+        elif name == "RT":
+            return f"{self.clock.hour},{self.clock.minute},{self.clock.second}\r".encode("ascii")
+        elif name in ("WD", "WT"):
+            self._set_clock(name, argument)
+        elif name in ("GR", "GL"):
+            self.keypad_locked = name == "GR"
+        elif name not in (*_PLAIN_ACTIONS, "RI"):
+            raise _Rejected(1, _ILLEGAL)
+        return b""
+
+    def _reading(self, field: int) -> bytes:
+        trend = self.mode == "trend"
+        value = self._readings["trend" if trend else "scope"][str(field)]
+        if value is None or (field in _TREND_READINGS and not trend):
+            raise _Rejected(2, 0)                   # as recorded: the error word says nothing
+        return f"{value}\r".encode("ascii")
+
+    def _waveform(self, number: int) -> bytes:
+        if self.mode == "roll":
+            raise _Rejected(2, _WRONG_STATE)        # not recorded
+        # TrendPlot was only recorded for the min/max traces (10 and 20).
+        path = _DATA / f"qw{number}_{'trend' if self.mode == 'trend' else 'scope'}.bin"
+        return (path if path.is_file() else _DATA / f"qw{number}_scope.bin").read_bytes()
+
+    def _register(self, argument: str) -> bytes:
+        number = _number(argument, range(1, 11))
+        if number not in self.registers:
+            raise _Rejected(2, 0)
+        return self.registers[number]
+
+    def _set_clock(self, name: str, argument: str) -> None:
+        try:
+            first, second, third = (int(part) for part in argument.split(","))
+            if name == "WD":
+                self.clock = self.clock.replace(year=first, month=second, day=third)
+            else:
+                self.clock = self.clock.replace(hour=first, minute=second, second=third)
+        except ValueError:
+            raise _Rejected(1, _BAD_FORMAT) from None
+
+    def _receive_block(self, data: bytes) -> None:
+        self._block += data
+        try:
+            parse_setup(bytes(self._block))
+        except ProtocolError:
+            return                                  # still waiting for a whole, sound block
+        self.setup, self._block = bytes(self._block), None
+        self._acknowledge(0)
+        self._block_acked_at = time.monotonic()
+        if self.interrupt_in_settle:
+            self._interrupt_next_sleep()
+
+    def _interrupt_next_sleep(self) -> None:
+        """Raise KeyboardInterrupt part-way through the host's next `time.sleep`, once."""
+        self.interrupt_in_settle = False
+        sleep = time.sleep
+
+        def interrupted(seconds: float) -> None:
+            time.sleep = sleep
+            sleep(min(seconds, 0.5))
+            raise KeyboardInterrupt
+
+        time.sleep = interrupted
+
+
+def fake_link(*, mode: str = "scope", **port_kwargs: Any) -> SerialLink:
+    """An open `SerialLink` to a simulated meter."""
+    port = FakeFluke123Port(mode=mode, **port_kwargs)
+    link = SerialLink(port.port, open_port=lambda *args, **kwargs: port)
+    link.open()
+    return link
