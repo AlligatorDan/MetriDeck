@@ -390,8 +390,12 @@ class Fluke123:
     # ---- clock ------------------------------------------------------------------------------------
 
     def clock(self) -> datetime:
-        """The meter's clock, as naive local time."""
-        date, clock = self._line("RD"), self._line("RT")
+        """The meter's clock, as naive local time. Date and time are separate commands, so the date
+        is read again after the time; if midnight passed in between, the time is read again and
+        paired with the new date."""
+        date, clock, after = self._line("RD"), self._line("RT"), self._line("RD")
+        if after != date:
+            date, clock = after, self._line("RT")
         try:
             year, month, day = (int(part) for part in date.split(","))
             hour, minute, second = (int(part) for part in clock.split(","))

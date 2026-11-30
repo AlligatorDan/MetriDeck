@@ -394,7 +394,23 @@ def test_open_closes_the_port_when_the_model_refuses_the_link(monkeypatch):
 
 def test_clock_joins_date_and_time(meter):
     assert meter.clock() == datetime(1995, 1, 1, 6, 2, 19)  # as recorded in rd_rt.json
-    assert port_of(meter).log[-2:] == ["RD", "RT"]
+    assert port_of(meter).log[-3:] == ["RD", "RT", "RD"]
+
+
+@pytest.mark.parametrize("after", ["RD", "RT"])
+def test_clock_read_across_midnight_pairs_date_and_time(meter, monkeypatch, after):
+    port = port_of(meter)
+    port.clock = datetime(2026, 11, 30, 23, 59, 59)
+    execute = port._execute
+
+    def tick(name, argument):
+        reply = execute(name, argument)
+        if name == after and port.clock.day == 30:      # midnight passes right after this command
+            port.clock = datetime(2026, 12, 1, 0, 0, 1)
+        return reply
+
+    monkeypatch.setattr(port, "_execute", tick)
+    assert meter.clock() == datetime(2026, 12, 1, 0, 0, 1)
 
 
 @pytest.mark.parametrize("command, line", [("RD", b"1995,1\r"), ("RD", b"1995,13,1\r"),
