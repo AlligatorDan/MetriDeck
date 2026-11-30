@@ -14,7 +14,7 @@ import pytest
 
 import freescope
 from freescope.errors import FlukeRejected, ProtocolError
-from freescope.instruments.fluke import Fluke123
+from freescope.instruments.fluke import Fluke123, f123
 from freescope.instruments.fluke.f123 import READING_FIELDS, MeterStatus
 from freescope.instruments.fluke.sim123 import FakeFluke123Port
 
@@ -303,7 +303,7 @@ def test_a_refused_action_raises(meter):
     assert e.value.command == "AS"
 
 
-@pytest.mark.parametrize("register", [0, 11, -1, 1.5, "1"])
+@pytest.mark.parametrize("register", [0, 11, -1, 1.5, "1", 1.0, True])
 def test_register_range_checked_before_sending(meter, register):
     port = port_of(meter)
     port.log.clear()
@@ -343,18 +343,49 @@ def test_a_refused_reset_does_not_wait_or_resync(meter, clock):
     assert 2.0 not in clock.sleeps and port.log[-2:] == ["RI", "ST"]
 
 
-def test_ctrl_c_during_the_reset_settle_still_leaves_1200(clock, monkeypatch):
+@pytest.mark.parametrize("resets_baud", [False, True])
+def test_ctrl_c_during_the_reset_settle_still_leaves_1200(clock, monkeypatch, caplog, resets_baud):
+    interrupts = [KeyboardInterrupt]            # Ctrl-C once, part-way into the 2 s settle
+
     def interrupted(seconds):
-        if seconds == 2.0:
-            raise KeyboardInterrupt
+        if seconds == 2.0 and interrupts:
+            clock.sleep(0.5)
+            raise interrupts.pop()
         clock.sleep(seconds)
 
     with pytest.raises(KeyboardInterrupt), Fluke123.open(None, fake=True) as meter:
         port = port_of(meter)
-        port.reset_resets_baud = True
+        port.reset_resets_baud = resets_baud
+        writes = []
+        write = port.write
+        port.write = lambda data: (writes.append((clock.now, bytes(data))), write(data))[1]
         monkeypatch.setattr(time, "sleep", interrupted)
         meter.reset()
+    sent_at = next(t for t, data in writes if data == b"RI\r")
+    assert all(t >= sent_at + 2.0 for t, data in writes if data != b"RI\r")   # the settle was waited out
     assert port.meter_baud == 1200 and not port.is_open
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_open_closes_the_port_when_the_model_refuses_the_link(monkeypatch):
+    closed = []
+
+    class Link:
+        identity = "FLUKE 192B;V01.00"
+
+        def __init__(self, port):
+            pass
+
+        def open(self):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(f123, "SerialLink", Link)
+    with pytest.raises(ProtocolError):
+        Fluke123.open("COM6")
+    assert closed == [True]
 
 
 # ---- clock --------------------------------------------------------------------------------------------

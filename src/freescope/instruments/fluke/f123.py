@@ -4,6 +4,8 @@ Every command goes through the link's `exchange()`, so a different `FlukeLink` c
 """
 from __future__ import annotations
 
+import contextlib
+import logging
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -12,6 +14,8 @@ from datetime import datetime
 from ...errors import FlukeRejected, ProtocolError
 from .codec import explain_error, parse_reading, status_flags
 from .link import FlukeLink, Reply, SerialLink
+
+log = logging.getLogger(__name__)
 
 # the QM number of each reading; 13-18 and 23-28 exist only while TrendPlot is on
 _READING_NAMES = ("main", "sub", "max", "avg", "min", "max_time", "avg_time", "min_time")
@@ -60,7 +64,11 @@ class Fluke123:
             raise ValueError("a serial port is required to open a Fluke 123 (for example COM6)")
         link = SerialLink(port)
         link.open()
-        return cls(link)
+        try:
+            return cls(link)
+        except BaseException:
+            link.close()                    # never leave the port open (and the meter at 19200)
+            raise
 
     def close(self) -> None:
         self._link.close()
@@ -167,7 +175,7 @@ class Fluke123:
 
     @staticmethod
     def _register(register: int) -> int:
-        if register not in _SETUP_REGISTERS:
+        if isinstance(register, bool) or not isinstance(register, int) or register not in _SETUP_REGISTERS:
             raise ValueError(f"setup register must be 1 to 10, not {register!r}")
         return int(register)
 
@@ -200,7 +208,20 @@ class Fluke123:
 
     def _do_and_resync(self, command: str) -> None:
         self._do(command)
-        time.sleep(_RESET_SETTLE_S)
+        settled = time.monotonic() + _RESET_SETTLE_S
+        try:
+            time.sleep(_RESET_SETTLE_S)
+        except BaseException:
+            # Interrupted (Ctrl-C) while the meter resets: it must not hear from us before the settle is
+            # over, and the link must learn the meter's speed again before anything (close too) talks.
+            while (left := settled - time.monotonic()) > 0:
+                with contextlib.suppress(KeyboardInterrupt):
+                    time.sleep(left)
+            try:
+                self._link.resync()
+            except Exception:
+                log.warning("Fluke 123: could not find the meter again after %s", command, exc_info=True)
+            raise
         self._link.resync()                 # the meter may be back at its power-on speed
 
     def _line(self, command: str, *, retry_rejected: bool = False) -> str:
