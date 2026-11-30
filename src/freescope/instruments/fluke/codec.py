@@ -235,10 +235,11 @@ def parse_setup(payload: bytes) -> list[SetupNode]:
 
 
 def setup_text(nodes: list[SetupNode]) -> str:
-    """The readable words of the closing node (ranges, timebase, mode). Symbols outside ASCII, such as
-    the micro sign, are dropped, so this is for display and matching, not for reading values."""
-    runs = (run for node in nodes if node.last for run in re.findall(rb"[\x20-\x7e]+", node.data))
-    return b" ".join(word for run in runs for word in run.split()).decode("ascii")
+    """The readable words of the closing node (ranges, timebase, mode), for display and matching. The
+    meter writes the micro sign as byte 0xB5 (Latin-1), e.g. ``T:500µs``; it is kept, other symbols
+    outside ASCII are dropped."""
+    runs = (run for node in nodes if node.last for run in re.findall(rb"[\x20-\x7e\xb5]+", node.data))
+    return b" ".join(word for run in runs for word in run.split()).decode("latin-1")
 
 
 # ---- screen (QP 0: Epson graphics) ----------------------------------------------------------------
