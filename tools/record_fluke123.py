@@ -275,8 +275,13 @@ class Meter:
         """QM <field>: (value text or None, acknowledge, error word after a rejection)."""
         command = f"QM {field}"
         ack = self.send(command)
-        if ack in (3, 4):               # transmission trouble: try once more
-            time.sleep(0.3)
+        # Transmission trouble (3, 4) and the meter's occasional spurious ack 1 (error word 0 or 2,
+        # seen on QM 13/23 in TrendPlot) clear on a retry; ack 2 is the meter's real answer.
+        for wait_s in (0.3, 0.6, 1.2):
+            if ack not in (1, 3, 4):
+                break
+            time.sleep(wait_s)
+            self.port.reset_input_buffer()
             ack = self.send(command)
         if ack == 0:
             return self._read_line(command), 0, None
