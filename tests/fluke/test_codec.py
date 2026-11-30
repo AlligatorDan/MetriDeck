@@ -287,6 +287,10 @@ def test_setup_text_is_the_printable_runs_of_the_text_node():
     assert setup_text([]) == ""
 
 
+def test_setup_text_keeps_the_micro_sign():
+    assert "T:500µs" in setup_text(parse_setup(data("qs_scope.bin"))).split()
+
+
 def test_setup_checksum_error_names_node():
     raw = data("qs_scope.bin")
     with pytest.raises(ProtocolError, match="node 120"):
