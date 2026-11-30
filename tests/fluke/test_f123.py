@@ -10,11 +10,13 @@ from datetime import datetime, timedelta
 from importlib.resources import files
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import freescope
 from freescope.errors import FlukeRejected, ProtocolError
 from freescope.instruments.fluke import Fluke123, f123
+from freescope.instruments.fluke.codec import decode_epson
 from freescope.instruments.fluke.f123 import READING_FIELDS, MeterStatus
 from freescope.instruments.fluke.sim123 import FakeFluke123Port
 
@@ -416,3 +418,52 @@ def test_sync_clock_defaults_to_the_local_time(meter):
     earliest = datetime.now().replace(microsecond=0)
     meter.sync_clock()
     assert earliest <= meter.clock() <= datetime.now() + timedelta(seconds=1)
+
+
+# ---- screenshots --------------------------------------------------------------------------------------
+
+def recorded_screen():
+    return decode_epson((SIM / "qp0.bin").read_bytes())
+
+
+def test_screenshot_is_the_recorded_screen(meter):
+    image = meter.screenshot()
+    assert image.shape == (240, 240) and image.dtype == bool
+    assert np.array_equal(image, recorded_screen())
+    assert port_of(meter).log[-1] == "QP 0,0"
+
+
+def test_screenshot_retries_a_spurious_rejection(meter):
+    port = port_of(meter)
+    port.reject_next = [1, 1]
+    assert np.array_equal(meter.screenshot(), recorded_screen())
+    assert port.log.count("QP 0,0") == 3
+
+
+def test_screenshot_png_written(meter, tmp_path):
+    path = meter.save_screenshot(tmp_path / "screen.png")
+    assert path == tmp_path / "screen.png"
+    assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert list(tmp_path.iterdir()) == [path]
+    pytest.importorskip("PySide6")
+    from PySide6.QtGui import QImage
+    read_back = QImage(str(path))
+    assert (read_back.width(), read_back.height()) == (240, 240)
+    ink = [[read_back.pixelColor(x, y).value() == 0 for x in range(240)] for y in range(240)]
+    assert np.array_equal(ink, recorded_screen())            # black ink on white, the right way up
+
+
+@pytest.mark.parametrize("given, written", [("shot", "shot.png"), ("shot.PNG", "shot.PNG"),
+                                            ("bench.v2", "bench.v2.png")])
+def test_screenshot_path_gets_png_only_if_missing(meter, tmp_path, given, written):
+    path = meter.save_screenshot(str(tmp_path / given))      # a str is as good as a Path
+    assert path == tmp_path / written
+    assert [entry.name for entry in tmp_path.iterdir()] == [written]
+
+
+def test_short_screen_reply_refused(meter, tmp_path):
+    port_of(meter).truncate_next_reply = True
+    with pytest.raises(ProtocolError, match="screen transfer incomplete"):
+        meter.save_screenshot(tmp_path / "screen.png")
+    assert port_of(meter).log[-1] == "QP 0,0"
+    assert list(tmp_path.iterdir()) == []

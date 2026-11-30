@@ -1,5 +1,5 @@
-"""The Fluke 123 ScopeMeter: identity, status, readings, captures, TrendPlot, front-panel actions and
-the clock.
+"""The Fluke 123 ScopeMeter: identity, status, readings, captures, TrendPlot, screenshots, front-panel
+actions and the clock.
 
 Every command goes through the link's `exchange()`, so a different `FlukeLink` can carry the same model.
 """
@@ -11,13 +11,14 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 
 from ...errors import FlukeRejected, ProtocolError
 from ...waveform import Capture, Trace
-from .codec import (SampleBlock, TraceAdmin, decode_admin, decode_samples, explain_error, parse_reading,
-                    sample_mask, split_waveform, status_flags)
+from .codec import (SampleBlock, TraceAdmin, decode_admin, decode_epson, decode_samples, explain_error,
+                    parse_reading, png_bytes, sample_mask, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
 
 log = logging.getLogger(__name__)
@@ -249,6 +250,21 @@ class Fluke123:
         return Trace(_INPUTS[letter], values, 1.0 / admin.x_resolution, 0.0, -admin.y_zero,
                      trigger_offset=round(-admin.x_zero / admin.x_resolution),
                      sample_resolution=admin.y_resolution, unit=admin.y_unit, envelope=envelope)
+
+    # ---- screen -----------------------------------------------------------------------------------
+
+    def screenshot(self) -> np.ndarray:
+        """The meter's screen as a 240 x 240 bool image, True = ink. The transfer takes about 20 s."""
+        return decode_epson(self._link.exchange("QP 0,0", Reply.SCREEN, retry_rejected=True))
+
+    def save_screenshot(self, path: str | Path) -> Path:
+        """Save the screen as a PNG, adding ".png" to a name without it, and return the file's path.
+        Nothing is written unless the whole screen arrived."""
+        path = Path(path)
+        if path.suffix.lower() != ".png":
+            path = path.with_name(path.name + ".png")
+        path.write_bytes(png_bytes(self.screenshot()))
+        return path
 
     # ---- actions ----------------------------------------------------------------------------------
 
