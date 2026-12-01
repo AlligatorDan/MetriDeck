@@ -503,8 +503,28 @@ DC staircase on A from −1.4 to −2.5 V in 12 steps; 500 mV/div, DC, zero at t
 - `DS` (default setup) worked: the text went from the owner's `A V 500mV B V 2 V T:500µs MANUAL` to `A mV 200mV T: 10µs AUTO`.
 - `WD` / `WT` set the clock (`test_hw_clock_sync`; it read 1995-01-02 before).
 - A `QW` cut off part-way, followed by close, leaves the meter at 1200 baud, once the abort waits out the transfer (`test_hw_link_left_at_1200`; see the note on ESC above).
+- **"Calibration necessary" (status bit 128) follows the meter's clock.** It appeared once the clock was synced from 1995 to 2026, survived a power cycle and showed no message on screen. With the clock set to 2010 the bit was clear; with 2015, 2020 and 2026 it was set. So it reports that the meter's calibration is due by date (this one says 2009 in its `ID`), not a fault, and FreeScope only shows it.
 - **The meter honours XOFF from the PC.** `XOFF`, then `ID`, got nothing for 2 s; `XON` then released the reply; an `XON` in front of a command does no harm. FreeScope sends XON in front of every command and after every ESC, so a stray 0x13 cannot leave the meter silent.
 - **The meter sometimes mishears a command.** Over 15 back-to-back sessions (open, `IS`, `QM` ×4, twice, `QS`, close) about one query per session got acknowledge 1 (its ack came about 0.1 s late instead of 0.02 s), and in 4 of 15 one query got no acknowledge at all: three times the first command after `PC 19200`, once in mid-session after a `QM`. The meter then waits for the rest of the command until ESC. 160 raw `PC` switches and 200 raw `IS` queries in a row, and 48 raw open/switch/close cycles, had no such error, so it seems to come with the meter being busy after `QM` and `QS` rather than with the switch itself. FreeScope therefore proves each new speed with an `IS` (ESC and again on failure), and resends a read-only query, after ESC, when its acknowledge has not come within 2 s, as it already did after acknowledge 1. With that, 35 sessions and 175 queries had no failure (12 recoveries). Actions are not resent; `ST` is not either, since a refused `ST` replaces the error word it was asked for.
+
+## F5b. Setup nodes (mapped on 2026-11-30)
+
+The owner changed one setting at a time on the meter while FreeScope read `QS` before and after; the 17 blocks are in `tests/fluke/setup_map/` (`00_trend_on_baseline.bin` … `16_restored_owner.bin`, named for the change). Node numbers are the ids in the `QS` reply; bytes are counted from the start of the node's data.
+
+| Node | What changed it | Reading |
+|---|---|---|
+| 10 / 20 | A / B on and off, A coupling | bit 0x80: channel on; bit 0x40: AC coupled (else DC). Seen 0x80, 0xC0, 0x00. Both places on the meter that set A's coupling (the menu's AC/DC and the A meter options' "AC only" / "AC+DC") change this one bit. |
+| 11 | A probe 1:1 → 10:1 | 0x01 = 1:1, 0x03 = 10:1. Node 21 (B) held 0x01 throughout. |
+| 14 / 24 | A / B range | byte 1: 0x04, 0x08 or 0x10 = 0.5, 1 or 2; byte 2: a signed power of ten. Volts per division = that × 10^byte 2, before the probe factor (the screen showed 2 V/div for 200 mV × 10:1). Seen: 500 mV, 1 V, 2 V, 5 V, 200 mV. |
+| 31 | TrendPlot on → off | byte 0 bit 0x20 set while TrendPlot ran (20 01 00 → 00 01 00). Node 110 also went 00 03 → 00 00. |
+| 101 | trigger slope | byte 1 bit 0x80: rising (0xA8 rising, 0x28 falling). |
+| 102 | trigger source | 0x00 = A, 0x01 = B. |
+| 103 | trigger level, and the source change | a 16-bit count: up about one division added 324 (0x01B6 → 0x02FA). Its zero and scale are unknown, so FreeScope shows the raw count. |
+| 111 | timebase | byte 1 × 10^byte 2 (signed) seconds is the 10-division screen: 05 FD = 5 ms (500 µs/div), 01 FE = 10 ms (1 ms/div); in ohms mode 02 FC (20 µs/div). |
+| 12 | measurement functions | byte 1 was 0x01 for volts and 0x03 for ohms; bytes 3–5 changed with B on and off. Not decoded beyond that. |
+| 130 | — | the closing node: the annotation text FreeScope already shows. |
+
+Not identified, listed as follow-ups: nodes 13 and 23 (changed by the trip through ohms mode; perhaps trace positions), 17 and 27 (rewritten by every `PS`), 110 (with TrendPlot), 115 (00 → 01 after ohms mode and stayed), B's probe (node 21 presumably, never changed), and every value of a known node that was not seen. Switching to ohms mode also turned B off, changed the timebase and reset the trigger slope and level; choosing V DC again went back to scope mode.
 
 ## F6. Not yet verified on the real meter
 
@@ -512,5 +532,4 @@ Besides reading (identity, status, readings, empty setup registers, captures of 
 
 - `AS`, `AT`, `TA`, `CM`, `SS`, `RS`, `GR`, `GL`, `SO` and `GD` have no hardware test.
 - **Power off, then close:** unverified, and deliberately not in the hardware tests, because it would switch the meter off. A meter that is off presumably can't answer `PC 1200`; if so, closing would wait through the probe timeouts (about 10 s, judging by the code) and log that it could not restore 1200 baud. The manual says the meter can only be switched on over the link while it is on its power adapter. The simulator doesn't model power-off.
-- **Setup nodes:** which node holds which setting (ranges, coupling, timebase, trigger, mode) needs a session at the meter, changing one setting at a time between `QS` readings. Until then FreeScope shows only the annotation text and the raw nodes.
 - **Channel B reference level:** in the recorded 500 µs/div scope-mode capture of the 5 V reference (`qw21_scope.bin`, wired without a probe), the samples ran from −0.80 to 5.42 V, 6.22 V from minimum to maximum, because of spikes at the edges (5th to 95th percentile: 5.27 V). The capture in `qw21_trend.bin` spans 6.30 V.
