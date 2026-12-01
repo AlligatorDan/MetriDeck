@@ -36,10 +36,11 @@ class ClientInfo:
 
 
 class _Waiter:
-    __slots__ = ("client", "granted", "cancelled", "reason")
+    __slots__ = ("client", "granted", "cancelled", "reason", "head")
 
-    def __init__(self, client: ClientInfo):
+    def __init__(self, client: ClientInfo, *, head: bool = False):
         self.client = client
+        self.head = head                    # an override waiting out a reservation: it is served first
         self.granted = False
         self.cancelled = False
         self.reason = "connection closed"   # why the waiter was cancelled
@@ -65,6 +66,8 @@ class Broker:
         self._revoked: dict[ClientInfo, dict] = {}
         self._handover = False  # cleanup of the previous holder is running; nobody may be granted
         self._closed = False    # the service is stopping: nobody may be granted any more
+        self._reserved: ClientInfo | None = None    # try_reserve()'s holder, until its hand-over is done
+        self._retired: str | None = None            # why nobody but the current holder is served any more
 
     # ---- read-only views -------------------------------------------------
     @property
@@ -85,7 +88,10 @@ class Broker:
     # ---- internals (call with the lock held) ----------------------------
     def _grant_order(self) -> list[_Waiter]:
         live = [w for w in self._queue if not w.cancelled]
-        return [w for w in live if w.client.kind != "gui"] + [w for w in live if w.client.kind == "gui"]
+        head = [w for w in live if w.head]
+        live = [w for w in live if not w.head]
+        return (head + [w for w in live if w.client.kind != "gui"]
+                + [w for w in live if w.client.kind == "gui"])
 
     def _grant(self, client: ClientInfo) -> None:
         self._holder = client
@@ -96,6 +102,10 @@ class Broker:
         by = self._revoked.get(c)
         if by is not None:
             raise Preempted(f"pre-empted by {by['name']} (PID {by['pid']})", by=by)
+
+    def _raise_if_retired(self, c: ClientInfo) -> None:
+        if self._retired is not None and self._holder is not c:
+            raise DsoError(self._retired)
 
     def _changed(self) -> None:
         if self._on_change is not None:
@@ -121,8 +131,10 @@ class Broker:
             log.exception("cleanup after %s (PID %s) failed", prev.name, prev.pid)
         with self._cond:
             self._handover = False
-            if not self._closed:
-                # while the service is stopping nobody is granted the scope any more
+            if prev is self._reserved:
+                self._reserved = None
+            if not self._closed and self._retired is None:
+                # while the service is stopping, or once retired, nobody is granted the scope any more
                 order = self._grant_order()
                 if to is not None:
                     for w in list(self._queue):
@@ -152,6 +164,7 @@ class Broker:
             self._raise_if_revoked(c)
             if self._closed:
                 raise DsoError("the scope service is stopping")
+            self._raise_if_retired(c)
             if self._holder is c:
                 self._depth += 1
                 return
@@ -232,14 +245,58 @@ class Broker:
             self._cond.notify_all()
         self._changed()
 
-    def revoke(self, by: ClientInfo) -> ClientInfo | None:
-        """End the holder's lock for good and hand the scope to `by` (ahead of the queue) after its cleanup."""
+    def try_reserve(self, c: ClientInfo) -> bool:
+        """Make `c` the holder only if nobody holds, waits or is being cleaned up after. Never queues.
+
+        A reserved holder cannot be revoked: an override waits at the head of the queue until it lets go."""
         with self._cond:
-            if self._holder is None:
+            if self._closed or self._holder is not None or self._handover or self._queue:
+                return False
+            self._grant(c)
+            self._reserved = c
+        self._changed()
+        return True
+
+    def retire(self, reason: str) -> None:
+        """From now on only the current holder is served: its release (and bye) still work.
+
+        Everyone else's acquire and override raise `DsoError(reason)`, and the waiters are dropped with it."""
+        with self._cond:
+            self._retired = reason
+            for w in self._queue:
+                w.cancelled = True
+                w.reason = reason
+            self._queue.clear()
+            self._cond.notify_all()
+        self._changed()
+
+    def revoke(self, by: ClientInfo) -> ClientInfo | None:
+        """End the holder's lock for good and hand the scope to `by` (ahead of the queue) after its cleanup.
+
+        Returns the revoked holder, or None if nobody was revoked. In that case `by` holds the scope only if
+        it had to wait out a reservation (see `try_reserve`)."""
+        waiter = None
+        with self._cond:
+            self._raise_if_retired(by)
+            if self._reserved is not None and (self._holder is self._reserved or self._handover):
+                waiter = _Waiter(by, head=True)
+                self._queue.append(waiter)
+            elif self._holder is None:
                 return None
-            prev = self._end_lock_locked()
-            self._revoked[prev] = by.public()
+            else:
+                prev = self._end_lock_locked()
+                self._revoked[prev] = by.public()
+        if waiter is not None:
+            self._changed()
+            with self._cond:
+                while not waiter.granted:
+                    if waiter.cancelled:
+                        raise DsoError(waiter.reason)
+                    self._cond.wait()
+            return None
         self._finish_handover(prev, True, to=by)
+        with self._cond:
+            self._raise_if_retired(by)          # retired while the hand-over ran: `by` was granted nothing
         return prev
 
     def check(self, c: ClientInfo) -> None:

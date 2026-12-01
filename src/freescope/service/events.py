@@ -16,9 +16,11 @@ _MAX_QUEUE = 256
 
 
 class Subscriber:
-    def __init__(self, sock: socket.socket, client_id: int | None):
+    def __init__(self, sock: socket.socket, client_id: int | None, protocol: int = 1):
         self.sock = sock
         self.client_id = client_id
+        self.protocol = protocol
+        self.last_status: dict | None = None      # protocol 1: the status sent last (only changes go out)
         self._q: queue.Queue = queue.Queue(maxsize=_MAX_QUEUE)
         self._closed = threading.Event()
         self._thread = threading.Thread(target=self._run, name="scope-service-events", daemon=True)
@@ -84,13 +86,16 @@ class EventHub:
                 self._subs.remove(sub)
         sub.close()
 
-    def publish(self, event: dict, pick: Callable[[Subscriber], bool] = lambda s: True) -> bool:
-        """Queue `event` for every subscriber `pick` accepts; True if any accepted it."""
+    def publish(self, make: Callable[[Subscriber], dict | None]) -> bool:
+        """Queue `make(subscriber)` for every subscriber it has an event for (None: nothing); True if any
+        subscriber accepted one."""
         with self._lock:
-            targets = [s for s in self._subs if pick(s)]
+            subs = list(self._subs)
         delivered = False
-        for s in targets:
-            delivered = s.put(event) or delivered
+        for s in subs:
+            event = make(s)
+            if event is not None:
+                delivered = s.put(event) or delivered
         return delivered
 
     def close_all(self) -> None:

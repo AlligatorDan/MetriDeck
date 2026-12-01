@@ -4,9 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 import time
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from ..errors import DsoError
 from .client import RemoteTransport
@@ -35,11 +38,65 @@ def _status() -> int:
     return 0
 
 
+_STOP_REPORT_AFTER_S = 5.0         # then say which meters the stopping service is still waiting for
+
+
+def _process_waiter(pid: int) -> Callable[[float], bool] | None:
+    """`exited(timeout_s)`: wait that long for process `pid` to end; True once it has.
+
+    None if there is nothing to wait for: no such process, or it is this one (an in-process service). It is
+    asked for before the process is told to stop, so a later process with the same id is never waited for."""
+    if os.name != "nt" or pid == os.getpid():
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(0x00100000, False, pid)          # SYNCHRONIZE
+    if not handle:
+        return None
+    done = False
+
+    def exited(timeout_s: float) -> bool:
+        nonlocal done
+        # anything but WAIT_TIMEOUT: it has ended, or it can no longer be waited for
+        if not done and kernel32.WaitForSingleObject(handle, int(timeout_s * 1000)) != 0x102:
+            done = True
+            kernel32.CloseHandle(handle)
+        return done
+
+    return exited
+
+
+def _wait_for_exit(exited: Callable[[float], bool], directory: Path) -> None:
+    """Wait for the stopping service's process: it first lets each meter's transaction finish. In slices, so
+    that Ctrl-C works."""
+    report_at = time.monotonic() + _STOP_REPORT_AFTER_S
+    named: set[str] = set()
+    while not exited(0.2):
+        if time.monotonic() < report_at:
+            continue
+        try:
+            ports = json.loads((directory / "stopping.json").read_text(encoding="utf-8"))["ports"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        for port in ports:
+            if port not in named:
+                named.add(port)
+                print(f"waiting for the Fluke on {port} to finish\u2026", file=sys.stderr, flush=True)
+
+
 def _stop(force: bool) -> int:
     ep = find_service()
     if ep is None:
         print("the scope service is not running", file=sys.stderr)
         return 1
+    exited = _process_waiter(ep.pid)
     try:
         t = RemoteTransport.connect(ep, name="freescope-service --stop", kind="gui")
         try:
@@ -49,6 +106,8 @@ def _stop(force: bool) -> int:
     except DsoError as e:
         print(str(e), file=sys.stderr)
         return 1
+    if exited is not None:
+        _wait_for_exit(exited, service_dir())
     return 0
 
 

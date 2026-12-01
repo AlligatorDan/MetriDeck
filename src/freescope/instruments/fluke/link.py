@@ -8,7 +8,7 @@ import enum
 import logging
 import time
 from collections.abc import Callable
-from typing import Any, NoReturn, Protocol
+from typing import Any, Literal, NoReturn, Protocol
 
 from ...errors import DsoError, FlukeRejected, ProtocolError, ScopeTimeout
 from .codec import ACK_TEXT, explain_error, parse_setup, split_waveform
@@ -73,6 +73,8 @@ class FlukeLink(Protocol):
     def power_off(self) -> None: ...
 
     def resync(self) -> None: ...
+
+    def settle_command(self, command: Literal["RI", "DS"]) -> None: ...
 
     def close(self) -> None: ...
 
@@ -226,6 +228,12 @@ class SerialLink:
             raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at any baud rate: {failure}") from failure
         if self._confirmed_baud != self._transfer_baud:
             self._set_baud(self._transfer_baud)
+
+    def settle_command(self, command: Literal["RI", "DS"]) -> None:
+        """DS or RI and the resync after it, as one call (the meter may be back at its power-on speed). The
+        exchange holds the 2 s of quiet after the command, and recovers by itself if it is interrupted."""
+        self.exchange(command, Reply.ACK)
+        self.resync()
 
     # ---- transactions -----------------------------------------------------------------------------
 

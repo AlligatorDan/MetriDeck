@@ -5,8 +5,12 @@ import json
 import socket
 import struct
 
-from ..errors import (DsoError, NoTrigger, Preempted, ProtocolError, ScopeBusy, ScopeNotFound,
-                      ScopeTimeout)
+from ..errors import (DsoError, FlukeRejected, NoTrigger, Preempted, ProtocolError, ScopeBusy,
+                      ScopeNotFound, ScopeTimeout)
+
+# The newest protocol. A `hello` or `subscribe` without it is protocol 1, which is frozen: it sees the
+# Hantek only.
+PROTOCOL = 2
 
 MAX_HEADER = 1 << 16
 # The biggest payload the service legitimately relays: an ARB upload (8192 code bytes + a small header)
@@ -70,6 +74,9 @@ def error_header(exc: BaseException) -> dict:
         header["holder"] = exc.holder
     elif isinstance(exc, Preempted):
         header["by"] = exc.by
+    elif isinstance(exc, FlukeRejected):
+        header.update(command=exc.command, ack=exc.ack, error_word=exc.error_word,
+                      explanation=exc.explanation)
     return header
 
 
@@ -81,4 +88,7 @@ def raise_for(header: dict) -> None:
         raise ScopeBusy(message, holder=header.get("holder"))
     if name == "Preempted":
         raise Preempted(message, by=header.get("by"))
+    if name == "FlukeRejected":
+        raise FlukeRejected(header.get("command"), header.get("ack"), header.get("error_word"),
+                            header.get("explanation"))
     raise WIRE_ERRORS.get(name, DsoError)(message)

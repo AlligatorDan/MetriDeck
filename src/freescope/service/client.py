@@ -54,6 +54,7 @@ class RemoteTransport:
         self._closed = False
         self._last_activity = float("-inf")
         self.client_id: int | None = None
+        self.protocol = 1                       # what the hello negotiated
         self._ep: Endpoint | None = None
         self._subs: list[Callable[[], None]] = []      # unsubscribe functions of open subscriptions
 
@@ -75,6 +76,7 @@ class RemoteTransport:
                 "kind": kind, "share": share, "resource": resource, "wait_s": wait_s,
                 "timeout_ms": timeout_ms}, waits=True)
             self.client_id = reply.get("client_id")
+            self.protocol = reply.get("protocol", 1)
         except BaseException:
             self._drop_socket()
             raise
@@ -262,10 +264,13 @@ class RemoteTransport:
     def override(self) -> dict | None:
         """Pre-empt the holder permanently (FreeScope only) and take the scope; call `release()` when done.
 
-        Returns the revoked holder's public dict, or None if nobody held (then nothing is held)."""
+        Returns the revoked holder's public dict, or None if nobody was revoked. Nothing is held then, unless
+        we had to wait while the service closed a meter's port and were then granted the instrument;
+        `release()` lets go in either case."""
         with self._lock:
-            revoked = self._request({"op": "override"})[0]["revoked"]
-            if revoked is not None:
+            reply = self._request({"op": "override"})[0]
+            revoked = reply["revoked"]
+            if revoked is not None or reply.get("granted"):
                 self._override_held = True  # the service counted one explicit acquire for us
         return revoked
 
@@ -276,7 +281,7 @@ class RemoteTransport:
     def release(self) -> None:
         """Let go of the scope taken by `override()`.
 
-        A no-op unless an `override()` revoked someone and left this client holding (it never ends a `hold()`)."""
+        A no-op unless an `override()` left this client holding (it never ends a `hold()`)."""
         with self._lock:
             if not self._override_held:
                 return
@@ -309,8 +314,11 @@ class RemoteTransport:
             sock = socket.create_connection(("127.0.0.1", self._ep.port), timeout=5)
         except OSError as e:
             raise DsoError(f"lost connection to the scope service: {e}") from e
+        header = {"op": "subscribe", "token": self._ep.token, "client_id": client_id}
+        if self.protocol >= 2:
+            header["protocol"] = self.protocol      # a meter's events only reach protocol-2 subscriptions
         try:
-            send_msg(sock, {"op": "subscribe", "token": self._ep.token, "client_id": client_id})
+            send_msg(sock, header)
             reply, _ = recv_msg(sock)
             raise_for(reply)
             sock.settimeout(None)
