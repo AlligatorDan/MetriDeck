@@ -138,7 +138,11 @@ class FakeFluke123Port:
         return self._deliver(length if size is None else min(length, size))
 
     def reset_input_buffer(self) -> None:
+        """Drops what has arrived. The rest of a binary reply is still on its way (the fake has no clock, so
+        all of it counts as on its way): only reading it to the end gets past it."""
         self._check_open()
+        if self._sending_binary and not self._cut_short:
+            return
         self._output.clear()
         self._unpaced = 0
 
@@ -196,8 +200,11 @@ class FakeFluke123Port:
         return bytes(out)
 
     def _stop(self) -> None:
-        """ESC: drop the transfer in progress, a half-typed command and any wait for a setup block."""
+        """ESC: drop a half-typed command and any wait for a setup block. Like the real meter, a binary
+        reply that is still being sent is not stopped: it goes on to its end."""
         self.escapes += 1
+        if self._sending_binary and not self._cut_short and self._output:
+            return
         self.busy = self._sending_binary = self._cut_short = False
         self._block = None
         self._reads_before_interrupt = None

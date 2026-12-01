@@ -480,8 +480,23 @@ def test_fake_ignores_commands_while_a_binary_reply_is_unfinished():
     assert port.read(2) == b"0\r"
     port.write(b"ID\r")
     assert port.log == ["QS"]
-    port.write(b"\x1b")
+    port.write(b"\x1b")                                     # like the real meter: ESC does not stop it
+    port.reset_input_buffer()
+    assert port.busy and port.in_waiting
+    port.read(port.in_waiting)
     assert not port.busy and port.in_waiting == 0
+
+
+def test_transfer_cut_off_then_close_leaves_1200(clock):
+    """Seen on the real meter: ESC does not stop QW, so the abort must wait for the rest to arrive."""
+    port = FakeFluke123Port(pace_s=0.05)
+    link = opened(port)
+    with pytest.raises(ScopeTimeout):
+        link.exchange("QW 11", Reply.BLOCKS, timeout_s=0.3)
+    assert not port.busy and port.in_waiting == 0           # the rest was read and dropped
+    assert link.exchange("IS", Reply.LINE)                  # the next command is heard and answered
+    link.close()
+    assert port.meter_baud == 1200
 
 
 def test_fake_readings_follow_the_recordings():

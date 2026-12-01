@@ -26,7 +26,8 @@ _PROBE_S = 3.0                 # for ID and PC
 _READ_BASE_S = 3.0             # per read, plus the time its bytes take on the wire
 _SCREEN_FIRST_BYTE_S = 15.0    # the meter takes a while to start a screen dump
 _PAUSE_S = 0.2                 # after a line reply or a baud switch the meter needs a moment
-_STATUS_PAUSE_S = 0.3          # before asking ST why a command was rejected
+_QUIET_S = 1.5                 # no byte for this long: an abandoned transfer has ended (QP pauses ~1 s)
+_STATUS_PAUSE_S = 0.3         # before asking ST why a command was rejected
 _SETTLE_S = 2.0                # after a setup block
 _RETRIED_ACKS = (1, 3, 4)      # a 123 that is busy re-acquiring refuses a good query, sometimes twice
 _RETRY_PAUSES_S = (0.3, 0.6, 1.2)
@@ -226,11 +227,17 @@ class SerialLink:
         self._port.write(wire)
         return self._read_ack(deadline)
 
-    def _abort(self) -> None:
-        """ESC ends an unfinished transfer; then drop what has arrived. Never hides the original error."""
+    def _abort(self, quiet_s: float = _QUIET_S) -> None:
+        """Send ESC, then drop everything until the line is quiet. A real 123 ignores ESC during a waveform
+        or screen transfer and sends it to the end (about 1 s for QW 11 at 19200 baud, up to 20 s for QP, which
+        pauses up to about 1 s between bands), and does not hear commands until it has. Never hides the
+        original error."""
         try:
             self._port.write(_ESC)
-            time.sleep(_PAUSE_S)
+            deadline = time.monotonic() + _SCREEN_DEADLINE_S
+            self._port.timeout = quiet_s        # each read returns what arrived in that time
+            while self._port.read(4096) and time.monotonic() < deadline:
+                pass
             self._port.reset_input_buffer()
         except Exception as e:
             log.warning("Fluke 123 on %s: abort failed: %s", self.port, e)
@@ -364,7 +371,7 @@ class SerialLink:
 
     def _identify(self, baud: int) -> str:
         self._port.baudrate = baud
-        self._abort()                            # stop whatever a dead session left running
+        self._abort(_PAUSE_S)                    # a dead session's leftovers; short, as every open does this
         line = self._transact("ID", b"ID\r", Reply.LINE, _PROBE_S, retry_rejected=True)
         self._confirmed_baud, self._uncertain = baud, False
         return line.decode("ascii", "replace")

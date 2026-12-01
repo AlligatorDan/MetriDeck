@@ -426,7 +426,7 @@ Observed on one Fluke 123 with firmware `V02.04` on 2026-11-29, over the optical
 ## F1. Link and command behaviour
 
 - 8N1. The meter powers on at 1200 baud; `PC 19200` switches it for transfers. A meter left at 19200 answers only at 19200, so FreeScope looks at both speeds when it opens and sets 1200 again when it closes. Never use XON/XOFF: waveform, setup and screen replies are binary.
-- Every command is two letters, optional parameters and CR, and gets an acknowledge digit and CR: 0 ok, 1 syntax error, 2 execution error, 3 synchronisation error, 4 communication error. After a non-zero acknowledge, `ST` returns the error word. ESC aborts a transfer.
+- Every command is two letters, optional parameters and CR, and gets an acknowledge digit and CR: 0 ok, 1 syntax error, 2 execution error, 3 synchronisation error, 4 communication error. After a non-zero acknowledge, `ST` returns the error word. The reference says ESC aborts a transfer, but this meter ignores it: ESC sent 0.3 s into a `QW 11` at 19200 baud was followed by the remaining ~1.7 kB over about 1 s, and ESC 2 s into a `QP` by the whole screen (7905 bytes, 20 s, with pauses of up to about 1 s between bands). Commands sent meanwhile go unheard, and their acknowledge would be read from transfer bytes; this desynchronised the first bench run of `test_hw_link_left_at_1200` (2026-11-30). So after an abandoned transfer FreeScope sends ESC and then reads and discards until the line has been quiet for 1.5 s.
 - **The meter sometimes refuses a good command with acknowledge 1.** Queries sent again were accepted. Seen on:
   - `QW` while the meter was re-acquiring after a signal change, twice in a row (error word 2);
   - `QM 13` and `QM 23` while TrendPlot was on;
