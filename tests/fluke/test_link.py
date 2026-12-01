@@ -660,6 +660,39 @@ def test_program_setup_interrupted_during_settle_waits_it_out(clock):
     assert link.exchange("IS", Reply.LINE).isdigit()
 
 
+class CtrlCWhenXonxoffIsSet(FakeFluke123Port):
+    """Ctrl-C lands right after the host turns software flow control on."""
+
+    armed = True
+
+    @property
+    def xonxoff(self):
+        return self._xonxoff
+
+    @xonxoff.setter
+    def xonxoff(self, value):
+        self._xonxoff = value
+        if value and self.armed:
+            self.armed = False
+            raise KeyboardInterrupt
+
+
+def test_ctrl_c_as_flow_control_is_turned_on_does_not_leave_it_on():
+    """Binary replies contain 0x11 and 0x13: read with xonxoff on, they would lose bytes."""
+    port = CtrlCWhenXonxoffIsSet()
+    link = opened(port)
+    flow_control, read = [], port.read
+    port.read = lambda size=1: (flow_control.append(port.xonxoff), read(size))[1]
+    with pytest.raises(KeyboardInterrupt):
+        link.program_setup(sim_data("qs_scope.bin"))
+    assert port.xonxoff is False
+    flow_control.clear()
+    assert link.exchange("QS", Reply.SETUP) == sim_data("qs_scope.bin")
+    assert flow_control and not any(flow_control)           # every read of the reply was binary-safe
+    link.close()
+    assert port.meter_baud == 1200
+
+
 # ---- an action that may have run gets its settle time -------------------------------------------------------
 
 def timed_writes(port, clock):
