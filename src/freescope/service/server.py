@@ -248,6 +248,7 @@ class ScopeService:
                     slot.close()        # waits for the transaction in flight, which has its own deadlines
                 except Exception:  # noqa: BLE001
                     log.exception("closing %s failed", slot.config.port)
+            self._report_unrestored(slots)
             self._close_usb("closed")
             if self._publish and self.endpoint is not None:
                 remove_endpoint(self._endpoint_dir, pid=self.endpoint.pid)
@@ -389,16 +390,29 @@ class ScopeService:
     def _stopping_path(self) -> Path:
         return (self._endpoint_dir or service_dir()) / STOPPING_FILE
 
-    def _write_stopping_file(self) -> None:
-        """For `--stop`, which says what it is waiting for: the ports of the meters still busy or open."""
+    def _report_unrestored(self, slots: list[InstrumentSlot]) -> None:
+        """The last words about each meter that may not be back at 1200 baud: to the log, and for `--stop`."""
+        unrestored = {}
+        for slot in slots:
+            report = slot.unrestored_report()
+            if report is not None:
+                unrestored[slot.config.port] = report
+                log.warning("stopping: %s on %s: %s", slot.config.id, slot.config.port, report)
+        if unrestored:
+            self._write_stopping_file(unrestored)
+
+    def _write_stopping_file(self, unrestored: dict[str, str] | None = None) -> None:
+        """For `--stop`, which says what it is waiting for: the ports of the meters still busy or open. At the
+        end, also which meters may not be back at 1200 baud (`unrestored`)."""
         if not self._publish or not self._slots:
             return
         with self._stopping_file_lock:          # an older list never overwrites a newer one
             ports = [slot.config.port for slot in list(self._slots.values()) if slot.busy()]
+            report = {"ports": ports, **({"unrestored": unrestored} if unrestored else {})}
             try:
                 path = self._stopping_path()
                 tmp = path.with_name(f"{STOPPING_FILE}.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps({"ports": ports}), encoding="utf-8")
+                tmp.write_text(json.dumps(report), encoding="utf-8")
                 for attempt in range(5):
                     try:
                         os.replace(tmp, path)

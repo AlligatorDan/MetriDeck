@@ -116,6 +116,7 @@ class SerialLink:
         self.port = port
         self.identity = ""
         self.firmware = ""
+        self.unrestored: str | None = None          # why `close()` could not confirm the meter at 1200 baud
         self._transfer_baud = transfer_baud
         self._open_port = open_port or _open_serial
         self._port: Any = None
@@ -142,6 +143,7 @@ class SerialLink:
         self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=_READ_BASE_S, write_timeout=1)
         self._confirmed_baud = self._requested_baud = None
         self._uncertain = self._recovery_failed = False
+        self.unrestored = None
         try:
             time.sleep(_PAUSE_S)
             if identify:
@@ -221,8 +223,15 @@ class SerialLink:
                                "baud, which is where a meter that is off listens).") from e
         time.sleep(_SETTLE_S)
 
+    @property
+    def lost(self) -> bool:
+        """A baud recovery failed: the meter's speed is not known, so host and meter may not agree and only a
+        new session (close, then open) can be trusted."""
+        return self._uncertain
+
     def close(self) -> None:
-        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged.
+        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged, and
+        `unrestored` says why.
 
         Ctrl-C does not cut this short: the restore starts again from wherever it was interrupted (the
         link's state says how far the meter got), the port is closed, and then the first Ctrl-C is raised.
@@ -233,14 +242,13 @@ class SerialLink:
         try:
             for _ in range(_HELD_INTERRUPTS + 1):
                 try:
-                    self._restore_default_baud()
+                    self.unrestored = self._restore_for_close()
                 except KeyboardInterrupt as e:
                     held = held or e
                     continue
-                except Exception:
-                    log.warning("Fluke 123 on %s: could not restore 1200 baud", self.port, exc_info=True)
                 break
             else:
+                self.unrestored = "interrupted too often"
                 log.warning("Fluke 123 on %s: interrupted too often to restore 1200 baud", self.port)
         finally:
             for _ in range(_HELD_INTERRUPTS + 1):
@@ -262,6 +270,29 @@ class SerialLink:
         elif self._confirmed_baud not in (None, DEFAULT_BAUD):
             self._set_baud(DEFAULT_BAUD)            # recovers if the PC is cut off or goes unanswered
 
+    def _restore_for_close(self) -> str | None:
+        """`close()`'s restore: None once the meter is known to be at 1200 baud (or was never moved from it),
+        else why that is not known. A meter that still answers gets one more try, after ESC: it may only have
+        refused a good `PC 1200`."""
+        why, error = self._try_restore()
+        if why is not None and not self._recovery_failed:       # (that flag: it does not answer at all)
+            self._abort(_PAUSE_S)
+            why, error = self._try_restore()
+        if why is not None:
+            log.warning("Fluke 123 on %s: could not restore 1200 baud: %s", self.port, why, exc_info=error)
+        return why
+
+    def _try_restore(self) -> tuple[str | None, Exception | None]:
+        """One restore, judged by what the meter's replies have proved, not by whether anything was raised."""
+        failure: Exception | None = None
+        try:
+            self._restore_default_baud()
+        except Exception as e:  # noqa: BLE001 - the port is closed whatever went wrong
+            failure = e
+        if not self._uncertain and self._confirmed_baud in (None, DEFAULT_BAUD):
+            return None, None
+        return ("no reply proved the meter is at 1200 baud" if failure is None else str(failure)), failure
+
     def resync(self) -> None:
         """Find the speed the meter is at (after a reset or default setup), then go to the transfer baud."""
         if self._uncertain:
@@ -274,6 +305,7 @@ class SerialLink:
             except (DsoError, OSError) as e:
                 failure = e
         else:
+            self._uncertain = True              # the host's speed has been changed and nothing proved it
             raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at any baud rate: {failure}") from failure
         if self._confirmed_baud != self._transfer_baud:
             self._set_baud(self._transfer_baud)

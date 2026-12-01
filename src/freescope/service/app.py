@@ -94,6 +94,18 @@ def _wait_for_exit(exited: Callable[[float], bool], directory: Path) -> None:
             if port not in named:
                 named.add(port)
                 print(f"waiting for the Fluke on {port} to finish\u2026", file=sys.stderr, flush=True)
+    _report_unrestored(directory)
+
+
+def _report_unrestored(directory: Path) -> None:
+    """What the service that has just gone could not do: put a meter back to 1200 baud."""
+    try:
+        report = json.loads((directory / "stopping.json").read_text(encoding="utf-8"))["unrestored"]
+        lines = [f"warning: the Fluke on {port}: {why}" for port, why in report.items()]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    for line in lines:
+        print(line, file=sys.stderr, flush=True)
 
 
 def _stop(force: bool) -> int:

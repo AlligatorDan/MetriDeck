@@ -29,6 +29,16 @@ FLUKE_IDLE_CLOSE_S = 30.0      # with no holder and no waiter for this long, the
 
 T = TypeVar("T")
 State = Literal["closed", "open", "error"]
+_UNRESTORED = "closed, but could not confirm the meter is back at 1200 baud"
+_KEEP = object()                # `_set_state`: leave `unrestored` as it is
+
+
+def _joined(error: str | None, unrestored: str | None) -> str | None:
+    """The slot's error text: `error`, and that the meter may have been left at another speed."""
+    if unrestored is None:
+        return error
+    note = f"{_UNRESTORED}: {unrestored}"
+    return note if error is None else f"{error}; {note}"
 
 
 class InstrumentSlot:
@@ -50,6 +60,7 @@ class InstrumentSlot:
         self.state_lock = threading.Lock()      # the fields below
         self.state: State = "closed"
         self.error: str | None = None
+        self.unrestored: str | None = None      # the last close could not confirm the meter at 1200 baud
         self.identity: str | None = None
         self.retiring = False
         self.stopping = False                   # the service is stopping: no further op is admitted
@@ -114,7 +125,7 @@ class InstrumentSlot:
             except Exception as e:  # noqa: BLE001 - whatever it is, the slot shows it and the next op retries
                 failure = e
         if failure is None:
-            self._set_state("open", identity=identity)
+            self._set_state("open", identity=identity, unrestored=None)
             log.info("%s open (%s) for %s (PID %s)", self.config.port, self.config.id, c.name, c.pid)
             return
         self._set_state("error", str(failure))
@@ -123,23 +134,35 @@ class InstrumentSlot:
         raise DsoError(f"could not open {self.config.port}: {failure}") from failure
 
     def _transaction(self, fn: Callable[[FlukeLink], T], powers_off: bool) -> T:
-        """With `_in_use` held and the link open."""
-        failure: OSError | None = None
+        """With `_in_use` held and the link open.
+
+        The link is closed here if the port itself failed (an unplugged adapter), if it has lost track of the
+        meter's speed (a failed baud recovery: the next client could not use it), or if the meter was switched
+        off. The next op opens it anew. A failed op's own error is what its client gets."""
+        failure: Exception | None = None
+        result, unrestored, closed = None, None, False
         with self.io:
             try:
                 result = fn(self._link)
-            except OSError as e:                # the port itself failed (an unplugged adapter): open it anew
+            except Exception as e:  # noqa: BLE001 - raised again below
                 failure = e
-                self._close_link()
-            else:
-                if powers_off:
-                    # Sends nothing: the meter was put back to 1200 baud before it was told to switch off.
-                    self._close_link()
-        if failure is not None:
-            self._set_state("error", str(failure))
+            lost = getattr(self._link, "lost", False)
+            if isinstance(failure, OSError) or lost or (powers_off and failure is None):
+                # After a power off this sends nothing: the meter was put back to 1200 baud before it was
+                # told to switch off.
+                unrestored, closed = self._close_link(), True
+        if isinstance(failure, OSError):
+            self._set_state("error", _joined(str(failure), unrestored), unrestored=unrestored)
             raise DsoError(f"lost the Fluke on {self.config.port}: {failure}") from failure
-        if powers_off:
-            self._set_state("closed")
+        if closed:
+            if lost:
+                why = failure if failure is not None else "lost track of the meter's speed"
+                self._set_state("error", _joined(f"{why}; the port was closed and will be opened again",
+                                                 unrestored), unrestored=unrestored)
+            else:
+                self._set_state("closed", _joined(None, unrestored), unrestored=unrestored)
+        if failure is not None:
+            raise failure
         return result
 
     # ---- the link ---------------------------------------------------------------------------------
@@ -150,21 +173,29 @@ class InstrumentSlot:
             with self.io:
                 if self._link is None:
                     return
-                self._close_link()
-            self._set_state("closed")
+                unrestored = self._close_link()
+            self._set_state("closed", _joined(None, unrestored), unrestored=unrestored)
 
-    def _close_link(self) -> None:
-        """Under `io`."""
+    def _close_link(self) -> str | None:
+        """Under `io`. None, or why the meter may not be back at 1200 baud."""
         link, self._link = self._link, None
         try:
             link.close()
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             log.exception("closing %s failed", self.config.port)
+            return str(e)
+        why = getattr(link, "unrestored", None)
+        if why is not None:
+            log.warning("%s on %s: %s: %s", self.config.id, self.config.port, _UNRESTORED, why)
+        return why
 
-    def _set_state(self, state: State, error: str | None = None, *, identity: str | None = None) -> None:
+    def _set_state(self, state: State, error: str | None = None, *, identity: str | None = None,
+                   unrestored: str | None | object = _KEEP) -> None:
         """With `_in_use` held, never `io`. `identity` None: the one last read stays."""
         with self.state_lock:
             self.state, self.error = state, error
+            if unrestored is not _KEEP:
+                self.unrestored = None if unrestored is None else _joined(None, unrestored)
             if identity is not None:
                 self.identity = identity
         self._rearm()
@@ -245,6 +276,11 @@ class InstrumentSlot:
         with self.state_lock:
             self.stopping = True
         self._rearm()
+
+    def unrestored_report(self) -> str | None:
+        """For the shutdown diagnostics: what to say if the meter may have been left at another speed."""
+        with self.state_lock:
+            return self.unrestored
 
     def busy(self) -> bool:
         """An op is admitted and unfinished, or the port is open."""

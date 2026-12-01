@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import math
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from freescope.errors import DsoError, FlukeRejected
 from freescope.fake import FakeTransport
 from freescope.instruments.fluke import link as link_module
 from freescope.instruments.fluke.link import Reply, SerialLink
-from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
+from freescope.instruments.fluke.sim123 import FakeFluke123Port, _Rejected, fake_link
 from freescope.instruments.registry import HANTEK, InstrumentConfig
 from freescope.service import app, slots
 from freescope.service import client as client_module
@@ -799,6 +800,120 @@ def test_client_dies_during_settle_command(rig, monkeypatch):
     assert rig.slot.active_ops == 1                           # it died with the command still running
     b = rig.fluke("B")
     assert ok(exchange(b, "IS"))[1] == b"13416"
+
+
+# ---- a link that lost the meter, and a meter left at 19200 ----------------------------------------
+
+NO_ANSWER = "Fluke 123 on COM6 does not answer at any baud rate"
+UNRESTORED = "closed, but could not confirm the meter is back at 1200 baud: "
+
+
+@pytest.fixture
+def no_retry_pauses(monkeypatch):
+    monkeypatch.setattr(link_module, "_RETRY_PAUSES_S", (0.0, 0.0, 0.0))
+
+
+def refuse_pc_1200(port):
+    """The meter answers, and refuses every `PC 1200` with acknowledge 2."""
+    execute = port._execute
+
+    def refusing(name, argument):
+        if (name, argument) == ("PC", "1200"):
+            raise _Rejected(2, 0)
+        return execute(name, argument)
+
+    port._execute = refusing
+    return lambda: setattr(port, "_execute", execute)
+
+
+@pytest.mark.parametrize("request_, command", [
+    ({"op": "fluke_settle_command", "command": "RI"}, "RI"),
+    ({"op": "fluke_settle_command", "command": "DS"}, "DS"),
+    ({"op": "fluke_resync"}, None),
+])
+def test_a_failed_resync_does_not_leave_the_next_client_a_dead_link(rig, no_retry_pauses, request_, command):
+    a = rig.fluke("A")
+    ok(exchange(a, "IS"))
+    rig.port.lose_cr_of_next = "ID"                           # the one ID at the meter's own speed is not heard
+    reply, _ = fcall(a, request_)
+    assert reply["ok"] is False and reply["error"] == "ScopeTimeout"        # the original error
+    assert reply["message"].startswith(NO_ANSWER)
+    if command is not None:
+        assert command in rig.port.log
+    assert rig.port.is_open is False and rig.port.meter_baud == 1200        # closed, and found again to do it
+    meter = rig.meter_status()
+    assert meter["state"] == "error" and NO_ANSWER in meter["error"] and "opened again" in meter["error"]
+    assert "could not confirm" not in meter["error"]
+    b = rig.fluke("B")
+    assert ok(exchange(b, "IS"))[1] == b"13416"
+    assert rig.port.opens == 2
+    meter = rig.meter_status()
+    assert meter["state"] == "open" and meter["error"] is None
+
+
+def test_a_lost_meter_that_cannot_be_put_back_says_both(rig, no_retry_pauses):
+    a = rig.fluke("A")
+    ok(exchange(a, "IS"))
+    rig.port.lose_cr_of_next = ["ID"] * 20                    # deaf to ID: the resync and the close both fail
+    reply, _ = fcall(a, {"op": "fluke_resync"})
+    assert reply["message"].startswith(NO_ANSWER)
+    assert rig.port.is_open is False
+    meter = rig.meter_status()
+    assert meter["state"] == "error" and NO_ANSWER in meter["error"] and UNRESTORED in meter["error"]
+    rig.port.lose_cr_of_next = None
+    assert ok(exchange(a, "IS"))[1] == b"13416"
+    assert rig.meter_status()["error"] is None
+
+
+def test_one_refused_pc_1200_at_close_is_retried(rig, no_retry_pauses):
+    f = rig.fluke()
+    ok(exchange(f, "IS"))
+    rig.port.reject_next = [2]
+    assert rig.slot.idle_close() is True
+    assert rig.port.meter_baud == 1200 and not rig.port.is_open
+    meter = rig.meter_status()
+    assert meter["state"] == "closed" and meter["error"] is None
+
+
+def test_a_close_that_cannot_confirm_1200_shows_in_the_status(rig, no_retry_pauses):
+    f = rig.fluke()
+    ok(exchange(f, "IS"))
+    mend = refuse_pc_1200(rig.port)
+    assert rig.slot.idle_close() is True
+    assert rig.port.meter_baud == 19200 and not rig.port.is_open
+    meter = rig.meter_status()
+    assert meter["state"] == "closed" and meter["error"].startswith(UNRESTORED + "Fluke PC 1200 rejected")
+    assert rig.service.status_v2()["instruments"]["fluke123"]["error"] == meter["error"]
+    mend()
+    assert ok(exchange(f, "IS"))[1] == b"13416"               # the next op opens the port: found at 19200
+    assert rig.meter_status()["error"] is None
+    assert rig.slot.idle_close() is True
+    assert rig.meter_status()["error"] is None and rig.port.meter_baud == 1200
+
+
+@pytest.mark.parametrize("closed_before_the_stop", [False, True])
+def test_stop_reports_a_meter_it_could_not_put_back(rig, no_retry_pauses, tmp_path, caplog,
+                                                    closed_before_the_stop):
+    f = rig.fluke()
+    ok(exchange(f, "IS"))
+    refuse_pc_1200(rig.port)
+    if closed_before_the_stop:
+        assert rig.slot.idle_close() is True
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="freescope.service"):
+        rig.service.stop()
+    said = [r.getMessage() for r in caplog.records if r.name == "freescope.service" and "COM6" in r.getMessage()]
+    assert any("stopping" in line and UNRESTORED in line for line in said), said
+    report = json.loads((tmp_path / "stopping.json").read_text(encoding="utf-8"))
+    assert report["ports"] == [] and list(report["unrestored"]) == ["COM6"]
+    assert report["unrestored"]["COM6"].startswith(UNRESTORED)
+
+
+def test_stop_command_says_which_meter_was_not_put_back(tmp_path, capsys):
+    (tmp_path / "stopping.json").write_text(
+        json.dumps({"ports": [], "unrestored": {"COM6": UNRESTORED + "no reason"}}), encoding="utf-8")
+    app._wait_for_exit(lambda timeout_s: True, tmp_path)      # the service has gone
+    assert capsys.readouterr().err.splitlines() == [f"warning: the Fluke on COM6: {UNRESTORED}no reason"]
 
 
 # ---- ports ----------------------------------------------------------------------------------------
