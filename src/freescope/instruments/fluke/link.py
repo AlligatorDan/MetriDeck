@@ -185,7 +185,7 @@ class SerialLink:
         if self._uncertain:
             self._recover()
         failure: Exception | None = None
-        for baud in dict.fromkeys((self._port.baudrate, DEFAULT_BAUD, TRANSFER_BAUD)):
+        for baud in dict.fromkeys((self._port.baudrate, DEFAULT_BAUD, self._transfer_baud, TRANSFER_BAUD)):
             try:
                 self._identify(baud)
                 break
@@ -531,18 +531,20 @@ class SerialLink:
     def _find(self) -> str:
         """The ID, from a meter at 1200 baud or left at the transfer speed by an interrupted session."""
         failure: Exception | None = None
-        for baud in (DEFAULT_BAUD, TRANSFER_BAUD):
+        speeds = tuple(dict.fromkeys((DEFAULT_BAUD, self._transfer_baud, TRANSFER_BAUD)))
+        for baud in speeds:
             try:
                 return self._identify(baud)
             except FlukeRejected:
                 raise                            # it answered, so this is its speed
             except (ProtocolError, ScopeTimeout) as e:
                 failure = e
-        raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at 1200 or 19200 baud: {failure}") from failure
+        named = ", ".join(map(str, speeds[:-1])) + f" or {speeds[-1]}"
+        raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at {named} baud: {failure}") from failure
 
     def _switch_baud(self, baud: int) -> None:
         self._requested_baud = baud
-        self._uncertain = True                   # before the write: it, or its acknowledge, may be lost
+        self._uncertain, self._recovery_failed = True, False     # before the write: it, or its acknowledge, may be lost
         command = f"PC {baud}"
         try:
             # A real 123 now and then refuses a good PC with acknowledge 1 (seen on PC 1200 at close, which

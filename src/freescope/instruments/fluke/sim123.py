@@ -333,7 +333,9 @@ class FakeFluke123Port:
         self._output += payload
 
     def _change_baud(self, baud: int) -> None:
-        if not self.drop_ack_after_baud_change:
+        if self.drop_ack_after_baud_change:
+            self.drop_ack_after_baud_change = False     # this one only
+        else:
             self._acknowledge(0)                    # sent at the old speed
         self.meter_baud = baud
         if self.garble_after_next_baud_change:

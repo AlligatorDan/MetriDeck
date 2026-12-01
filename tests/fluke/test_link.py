@@ -104,6 +104,51 @@ def test_lost_pc_ack_still_restores_1200():
     assert port.meter_baud == 1200 and not port.is_open
 
 
+def test_fake_drops_the_acknowledge_of_one_baud_change_only():
+    port = FakeFluke123Port(drop_ack_after_baud_change=True)
+    port.write(b"PC 2400\r")
+    assert port.in_waiting == 0 and port.meter_baud == 2400     # heard, not acknowledged
+    port.baudrate = 2400
+    port.write(b"PC 1200\r")
+    assert port.read(2) == b"0\r" and port.meter_baud == 1200
+
+
+def test_a_failed_open_recovers_once_not_twice(monkeypatch):
+    """The meter takes PC 19200 and then does not answer at any speed. open() fails; the recovery it ran
+    for that failure is the only one (each is bounded, but each costs seconds on a real meter)."""
+    port = FakeFluke123Port()
+    link = link_over(port)
+    recoveries, recover = [], link._recover
+    monkeypatch.setattr(link, "_recover", lambda: (recoveries.append(1), recover())[1])
+    write, sent = port.write, bytearray()
+
+    def vanishing(data):
+        sent.extend(data)
+        written = write(data)
+        if sent.endswith(b"PC 19200\r"):
+            port.meter_baud = 2400                          # gone, as far as the host can tell
+        return written
+
+    port.write = vanishing
+    with pytest.raises(ScopeTimeout):
+        link.open()
+    assert len(recoveries) == 1 and not port.is_open
+
+
+def test_open_finds_a_meter_left_at_the_configured_transfer_baud():
+    port = FakeFluke123Port(meter_baud=9600)                # left there by an interrupted session
+    link = opened(port, transfer_baud=9600)
+    assert link.identity.startswith("FLUKE 123") and port.meter_baud == 9600
+    link.close()
+    assert port.meter_baud == 1200
+
+
+def test_open_names_every_speed_it_tried():
+    port = FakeFluke123Port(meter_baud=2400)
+    with pytest.raises(ScopeTimeout, match="1200, 9600 or 19200"):
+        link_over(port, transfer_baud=9600).open()
+
+
 def test_failed_pc_write_recovers_at_last_confirmed_baud():
     port = FakeFluke123Port(meter_baud=19200)
     port.fail_next_write_of = "PC 9600"                     # write raises, meter stays at 19200
