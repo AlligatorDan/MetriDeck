@@ -68,11 +68,14 @@ def _reserve(path: Path, tag: str, avoid: Iterable[Path] = ()) -> Path:
     """A new, empty file next to `path` that nobody else can be using: a unique name that keeps the suffix
     last (numpy adds .npz to any other name), made by the system, and never one of the paths in `avoid`
     (the command's other outputs, which may not exist yet)."""
-    taken = {os.path.normcase(os.path.realpath(other)) for other in avoid}
+    avoid = list(avoid)
     while True:
         descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.stem}.", suffix=f".{tag}{path.suffix}")
         os.close(descriptor)
-        if os.path.normcase(os.path.realpath(name)) not in taken:
+        # Resolved now that the candidate exists: Windows maps names such as "x.npz." onto "x.npz" only then.
+        taken = {os.path.normcase(os.path.realpath(other)) for other in avoid}
+        if os.path.normcase(os.path.realpath(name)) not in taken and not any(
+                _same_file(name, str(other)) for other in avoid):
             return Path(name)
         os.unlink(name)                                         # new a moment ago: nothing else is lost
 
@@ -98,14 +101,16 @@ def _publish(parts: list[tuple[Path, Path]]) -> None:
                 try:
                     os.replace(path, aside)
                 except BaseException:
-                    # Ctrl-C can land after the rename took effect: then `aside` is the only copy
-                    if path.exists():
-                        aside.unlink(missing_ok=True)           # the move did not happen
-                    else:
-                        try:
+                    # Ctrl-C can land after the rename took effect: then `aside` is the only copy. A failure or
+                    # a second Ctrl-C while putting it back must not lose track of it; the first error is raised.
+                    try:
+                        if path.exists():
+                            aside.unlink(missing_ok=True)       # the move did not happen
+                        else:
                             os.replace(aside, path)             # it did: put it back
-                        except OSError as e:
-                            log.warning("could not put %s back (the earlier file is %s): %s", path, aside, e)
+                    except BaseException as e:
+                        if aside.exists() and not path.exists():
+                            log.warning("could not put %s back (the earlier file is %s): %r", path, aside, e)
                     raise
             done.append((path, aside))
             os.replace(temporary, path)

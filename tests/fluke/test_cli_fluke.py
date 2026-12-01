@@ -387,6 +387,51 @@ def test_a_reserved_name_is_never_another_output_that_does_not_exist_yet(monkeyp
     assert reserved != other and not other.exists() and len(calls) == 2
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows drops a trailing dot from a file name")
+def test_a_reserved_name_is_never_an_output_spelled_differently(monkeypatch, tmp_path):
+    """Sol, final review round 4: the CSV `capture.forced.old.npz.` is the file `capture.forced.old.npz` on
+    Windows, but only resolves to it once that file exists."""
+    candidate = tmp_path / "capture.forced.old.npz"
+    real = cli_fluke.tempfile.mkstemp
+    calls = []
+
+    def mkstemp(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_RDWR), str(candidate)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli_fluke.tempfile, "mkstemp", mkstemp)
+    reserved = cli_fluke._reserve(tmp_path / "capture.npz", "old", [Path(str(candidate) + ".")])
+    assert reserved != candidate and not candidate.exists() and len(calls) == 2
+
+
+def test_a_second_ctrl_c_while_putting_a_set_aside_file_back_keeps_track_of_it(monkeypatch, tmp_path, caplog):
+    """Sol, final review round 4: a second Ctrl-C before the restoring rename left the earlier file in its
+    backup with no warning, and hid the first interrupt."""
+    earlier = tmp_path / "a.csv"
+    earlier.write_text("earlier\n", encoding="utf-8")
+    new = tmp_path / "new.tmp"
+    new.write_text("new\n", encoding="utf-8")
+    real = os.replace
+    first = KeyboardInterrupt("first")
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst) == earlier:
+            raise KeyboardInterrupt("second")               # before the restoring rename
+        real(src, dst, *args, **kwargs)
+        if Path(src) == earlier:
+            raise first                                     # the set-aside rename happened; no return
+
+    monkeypatch.setattr(os, "replace", replace)
+    with caplog.at_level("WARNING"), pytest.raises(KeyboardInterrupt) as raised:
+        cli_fluke._publish([(new, earlier)])
+    assert raised.value is first
+    backups = [p for p in tmp_path.iterdir() if ".old" in p.name]
+    assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == "earlier\n"
+    assert str(backups[0]) in caplog.text
+
+
 def test_a_ctrl_c_just_after_an_earlier_file_was_set_aside_puts_it_back(monkeypatch, tmp_path):
     """Sol, final review round 3: Ctrl-C after os.replace(path, aside) took effect but before it returned made
     the handler delete the only copy of the earlier file."""
