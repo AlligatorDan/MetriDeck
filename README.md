@@ -318,7 +318,7 @@ Every command accepts `--json` (before the subcommand, e.g. `freescope-cli --jso
 
 ## Fluke 123 ScopeMeter
 
-FreeScope can also drive a **Fluke 123** over its optical serial cable: status and readings, waveform captures, TrendPlot download, screenshots, setups, front-panel actions and the clock. Tested on one meter with firmware `V02.04`. So far only the read-only side (readings, captures, TrendPlot download, screenshot) has been tried on the real meter; sending a setup back, the front-panel actions and setting the clock have only run against the simulator. See [what is not yet verified](docs/hardware-notes.md#f6-not-yet-verified-on-the-real-meter). Other ScopeMeter models are not supported.
+FreeScope can also drive a **Fluke 123** over its optical serial cable: status and readings, waveform captures, TrendPlot download, screenshots, setups, front-panel actions and the clock. Tested on one meter with firmware `V02.04`. On the real meter so far: readings, captures, TrendPlot download, screenshot, sending a setup back (`PS`), the default setup and reset, setting the clock, and a transfer cut off part-way (2026-11-30, see [F5a](docs/hardware-notes.md#f5a-verified-on-the-bench-on-2026-11-30)). The other front-panel actions, the meter's setup registers and switching it off and on have only run against the simulator. See [what is not yet verified](docs/hardware-notes.md#f6-not-yet-verified-on-the-real-meter). Other ScopeMeter models are not supported.
 
 **Install** the `fluke` extra (pyserial):
 
@@ -356,7 +356,7 @@ freescope-cli fluke setup recall 1
 freescope-cli fluke clock                     # --sync sets it from the PC
 freescope-cli fluke auto                      # also: arm, trigger, default, reset
 freescope-cli fluke keypad lock               # or unlock
-freescope-cli fluke power off                 # power on works only on the power adapter
+freescope-cli fluke power off                 # `power on` works only on the power adapter; both untested on a real meter
 freescope-cli fluke clear-memory --yes        # erases all of the meter's memories
 ```
 
