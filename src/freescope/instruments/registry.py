@@ -8,12 +8,13 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from ..errors import DsoError
+from ..service.endpoint import file_lock, instance_lock, process_alive, read_endpoint, service_dir
 from .models import MODELS
 
 log = logging.getLogger(__name__)
@@ -21,7 +22,8 @@ log = logging.getLogger(__name__)
 _FORMAT = 1
 _PORT = re.compile(r"COM[1-9][0-9]{0,2}")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_CHANGE_WAIT_S = 60.0          # an add, a remove or a scan waits this long for the lock, which a scan holds
+_CHANGE_WAIT_S = 60.0          # an add, a remove or a scan waits this long for a lock, which a scan holds
+_SERVICE_ANSWER_S = 5.0         # a scan waits this long for a running service to say which ports it has
 # What a reload that cannot have the lock soon says (the service waits much less long: its client is waiting).
 RELOAD_LOCKED = ("the instrument list is locked by another FreeScope program (a scan?); "
                  "try again when it has finished")
@@ -123,35 +125,18 @@ def load_instruments(path: Path | None = None, *, strict: bool = False) -> list[
     return [HANTEK, *configured]
 
 
-@contextlib.contextmanager
-def _locked(path: Path, wait_s: float) -> Iterator[None]:
+def _locked(path: Path, wait_s: float) -> contextlib.AbstractContextManager[None]:
     """Hold the registry's exclusive lock (a lock on `<file>.lock`, between threads and processes). Not
     re-entrant. Raises RegistryLocked after `wait_s`.
 
     It is held by an add or a remove, by a scan for its whole run, and by a running service's reload from
-    reading the list until the new slots are published. The reload takes it before `ScopeService._state`;
-    nothing takes it while holding that, so `status`, which a scan asks for, never waits for it."""
-    import msvcrt
-
-    path.parent.mkdir(parents=True, exist_ok=True)
+    reading the list until the new slots are published. A scan and a reload take the service folder's lock
+    (`instance_lock`) first. The reload takes both before `ScopeService._state`; nothing takes them while
+    holding that, so `status`, which a scan asks for, never waits for them."""
     lock_path = path.with_name(f"{path.name}.lock")
-    with open(lock_path, "a+b") as lock:
-        deadline = time.monotonic() + wait_s
-        while True:
-            lock.seek(0)
-            try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                break
-            except OSError as e:
-                if time.monotonic() >= deadline:
-                    raise RegistryLocked(f"could not lock {lock_path} within {wait_s:g} s: another program "
-                                         "is changing the instrument list or scanning for instruments") from e
-                time.sleep(0.05)
-        try:
-            yield
-        finally:
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    return file_lock(lock_path, wait_s, lambda: RegistryLocked(
+        f"could not lock {lock_path} within {wait_s:g} s: another program is changing the instrument list or "
+        "scanning for instruments"))
 
 
 def registry_lock(path: Path | None = None, *, wait_s: float) -> contextlib.AbstractContextManager[None]:
@@ -221,16 +206,21 @@ def _computer_ports() -> list[str]:
 
 def _reserved_ports() -> set[str]:
     """The ports the running service has, or is about to have, a slot on (none if no service is running). A
-    slot being removed keeps its port until it has closed it, though the registry no longer lists it."""
+    slot being removed keeps its port until it has closed it, though the registry no longer lists it.
+
+    A service is running if the endpoint file names a live process. One that then does not answer, a stopping
+    one included, may own any port: DsoError."""
     from ..service import launch                    # launch imports this module
 
-    ep = launch.find_service()                      # never starts one
-    if ep is None:
+    ep = read_endpoint()
+    if ep is None or not process_alive(ep.pid):
         return set()
-    status = launch.fetch_status(ep, protocol=2)    # the service answers without the registry lock
+    # the service answers without either lock
+    status = launch.fetch_status(ep, _SERVICE_ANSWER_S, protocol=2)
     if status is None:
-        raise DsoError("the running FreeScope service did not say which ports it is using, so no port was "
-                       "scanned; try again")
+        raise DsoError(f"the running FreeScope service (PID {ep.pid}) did not answer, so the scan cannot tell "
+                       "which ports it owns; no port was scanned. Try again (if no FreeScope service is "
+                       f"running, delete {service_dir() / 'service.json'})")
     # an older service has no such field: it knows only the scope, which is on no serial port
     return {normalize_port(port) for port in status.get("reserved_ports", ())}
 
@@ -240,14 +230,15 @@ def scan(*, list_ports: Callable[[], list[str]] | None = None, open_port: Callab
     """Look for meters on the serial ports that are neither configured nor reserved by the running service.
     Nothing is added, and no meter's state is changed.
 
-    The registry lock is held throughout, so neither the list nor the service's slots can gain a port
-    meanwhile: the scan never speaks on a port the service may use. A port that cannot be opened, or that
-    does not answer (each of two speeds has `timeout_s`), is logged and skipped. Raises, with no port opened,
-    if the list cannot be read in full or a running service does not say which ports it has."""
+    The service folder's lock and the registry's are held throughout, so neither the list nor the service's
+    slots can gain a port meanwhile (whatever list the service reads, and while one is starting): the scan
+    never speaks on a port the service may use. A port that cannot be opened, or that does not answer (each of
+    two speeds has `timeout_s`), is logged and skipped. Raises, with no port opened, if the list cannot be
+    read in full or a running service does not say which ports it has."""
     from .fluke.link import SerialLink
 
     path = instruments_path()
-    with _locked(path, _CHANGE_WAIT_S):
+    with instance_lock(wait_s=_CHANGE_WAIT_S), _locked(path, _CHANGE_WAIT_S):
         taken = {config.port for config in load_instruments(path, strict=True)} | _reserved_ports()
         found = []
         for port in dict.fromkeys(map(normalize_port, (list_ports or _computer_ports)())):

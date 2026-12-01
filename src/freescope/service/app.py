@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ from pathlib import Path
 from ..errors import DsoError
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
 from .client import RemoteTransport
-from .endpoint import service_dir
+from .endpoint import instance_lock, service_dir
 from .launch import fetch_status, find_service
 
 
@@ -42,6 +43,7 @@ def _status() -> int:
 
 
 _STOP_REPORT_AFTER_S = 5.0         # then say which meters the stopping service is still waiting for
+_STARTUP_LOCK_WAIT_S = 60.0        # a starting service waits this long for a scan to finish
 
 
 def _process_waiter(pid: int) -> Callable[[float], bool] | None:
@@ -185,9 +187,13 @@ def _run(args: argparse.Namespace) -> int:
             from ..transport import VisaTransport
             factory = VisaTransport.open
         try:
-            service = ScopeService(factory, idle_s=args.idle_minutes * 60, endpoint_dir=directory,
-                                   **_instruments(args.fake))
-            service.start()
+            # From the reading of the instrument list until the endpoint is published, a scan cannot tell
+            # which ports this service will own: it is kept out. A simulated service owns none.
+            with (contextlib.nullcontext() if args.fake
+                  else instance_lock(directory, wait_s=_STARTUP_LOCK_WAIT_S)):
+                service = ScopeService(factory, idle_s=args.idle_minutes * 60, endpoint_dir=directory,
+                                       **_instruments(args.fake))
+                service.start()
         except Exception:  # noqa: BLE001
             log.exception("service failed to start")
             return 1

@@ -30,7 +30,7 @@ from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
 from ..instruments.registry import HANTEK, RELOAD_LOCKED, InstrumentConfig, RegistryLocked, registry_lock
 from ..transport import Transport
 from .broker import Broker, ClientInfo
-from .endpoint import Endpoint, remove_endpoint, service_dir, write_endpoint
+from .endpoint import Endpoint, InstanceLocked, instance_lock, remove_endpoint, service_dir, write_endpoint
 from .events import EventHub, Subscriber
 from .guard import TransferGuard
 from .protocol import (FLUKE_COMMAND, PROTOCOL, drain_payload, error_header, recv_header, recv_msg,
@@ -40,7 +40,7 @@ from .slots import InstrumentSlot
 log = logging.getLogger("freescope.service")
 
 _OK = {"ok": True}
-# A reload waits this long for the registry's lock: its client waits 30 s, and closing ports may take 27.
+# A reload waits this long for its two locks together: its client waits 30 s, and closing ports may take 27.
 _REGISTRY_LOCK_WAIT_S = 2.0
 
 STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters still being waited for
@@ -145,7 +145,8 @@ class ScopeService:
         self._open_fluke_link = open_fluke_link or _open_serial_link
         self._load_registry = load_registry
         self._registry_path = registry_path
-        # reloads publish in the order they read. Taken in this order: this, the registry's lock, `_state`
+        # reloads publish in the order they read. Taken in this order: this, the service folder's lock
+        # (`instance_lock`), the registry's lock, `_state`
         self._reload_lock = threading.Lock()
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
@@ -433,18 +434,21 @@ class ScopeService:
         if self._load_registry is None:
             return {"added": [], "removed": [], "replaced": []}
         with self._reload_lock:                 # held from the read to the publish, both here
-            # The registry's lock too, which a scan holds: no slot appears on a port while one runs, and none
-            # starts between the read and the publish, when a port is on its way to being used.
+            # The two locks a scan holds: this service folder's, which a scan shares whatever registry it
+            # reads, and this registry's, which its changes take. No slot appears on a port while a scan runs,
+            # and none starts between the read and the publish, when a port is on its way to being used.
+            deadline = time.monotonic() + _REGISTRY_LOCK_WAIT_S
             try:
-                with registry_lock(self._registry_path, wait_s=_REGISTRY_LOCK_WAIT_S):
+                with instance_lock(self._endpoint_dir, wait_s=_REGISTRY_LOCK_WAIT_S), registry_lock(
+                        self._registry_path, wait_s=max(0.0, deadline - time.monotonic())):
                     try:
                         configs = self._load_registry()
                     except (OSError, ValueError, DsoError) as e:
                         raise DsoError(f"the instruments were not reloaded: {e}") from e
                     changes, closing = self._publish_instruments(configs)
-            except RegistryLocked as e:
+            except (InstanceLocked, RegistryLocked) as e:
                 raise DsoError(RELOAD_LOCKED) from e
-            except OSError as e:                # the lock file cannot be made or opened
+            except OSError as e:                # a lock file cannot be made or opened
                 raise DsoError(f"the instruments were not reloaded: {e}") from e
         self._join_closing(closing)             # with no lock held: closing a port takes time
         return changes
