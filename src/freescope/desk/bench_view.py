@@ -1,0 +1,364 @@
+﻿"""The "All instruments" page: one compact lane per instrument, and one Capture all button.
+
+The lanes are a second view of the same panels the instrument list switches between: each shows what the
+service reports about its instrument, the settings and the latest capture its own panel already has, and
+clicking its name switches to that panel. Nothing here opens an instrument or waits for one: a Capture all
+asks each panel in turn for its own capture, and waits on `bench_capture_done(tag, record, reason)` - the
+one answer every request always gives, whether it was captured, refused, cancelled or never started.
+
+`BENCH_WAIT_S` is how long one instrument is willing to *wait for a lock* another program holds before it
+is given up on. It is not a time limit on a capture: once an instrument is answering, however long its
+transfer takes, the Capture all waits for it.
+"""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
+
+from ..instruments.models import MODELS
+from ..instruments.registry import HANTEK, InstrumentConfig
+from . import colours
+from .plot import WaveformView
+from .status import StatusView, instrument_view, view
+
+BENCH_WAIT_S = 5.0                  # at most this long waiting for an instrument someone else is using
+CAPTURE_ALL = "Capture all"
+CAPTURING = "Capturing…"
+NOT_READ = "settings not read"
+CANCELLED = "cancelled"
+
+
+def display_name(ident: str, config: InstrumentConfig | None) -> str:
+    """What an instrument is called in a sentence and on its lane: "Fluke 123"."""
+    if ident == HANTEK.id:
+        return MODELS[HANTEK.model].display_name
+    return MODELS[config.model].display_name if config is not None else ident
+
+
+class _Dot(QLabel):
+    """The lane's status dot, in the colours the status bar and the instrument list use."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.color = "green"
+        self.setFixedSize(14, 14)
+        self.setAccessibleName("status")
+
+    def show_view(self, shown: StatusView, dark: bool) -> None:
+        self.color = shown.color
+        self.setToolTip(shown.text)
+        self.setStyleSheet(f"background: {colours.trace(shown.color, dark)}; border-radius: 7px;")
+
+
+class Lane(QWidget):
+    """One instrument: its name (click it to go to its panel), status, key settings and last capture."""
+
+    selected = Signal(str)              # its name was clicked: show this instrument
+
+    def __init__(self, ident: str, title: str, dark: bool) -> None:
+        super().__init__()
+        self.ident = ident
+        self._dark = dark
+        self.shown: object = None       # the capture its plot is showing, so it is never drawn twice
+
+        self.name = QPushButton(title)
+        self.name.setFlat(True)
+        self.name.setCursor(Qt.PointingHandCursor)
+        self.name.setToolTip(f"Show {title}")
+        self.state = _Dot()
+        self.status = QLabel("")
+        self.settings_label = QLabel(NOT_READ)
+        self.outcome = QLabel("")
+        self.plot = WaveformView()
+        self.plot.set_empty_text("no capture yet")
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addWidget(self.state)
+        top.addWidget(self.name)
+        top.addWidget(self.status, 1)
+        body = QVBoxLayout(self)
+        body.setContentsMargins(6, 4, 6, 4)
+        body.addLayout(top)
+        body.addWidget(self.settings_label)
+        body.addWidget(self.outcome)
+        body.addWidget(self.plot, 1)
+        self.name.clicked.connect(lambda: self.selected.emit(self.ident))
+        self.apply_theme(dark)
+
+    def set_title(self, title: str) -> None:
+        self.name.setText(title)
+        self.name.setToolTip(f"Show {title}")
+
+    def set_status(self, shown: StatusView, dark: bool) -> None:
+        self._dark = dark
+        self.state.show_view(shown, dark)
+        self.status.setText("" if shown.color == "green" else shown.text)
+        self.status.setStyleSheet(f"color: {colours.trace(shown.color, dark)};")
+
+    def set_settings(self, text: str) -> None:
+        self.settings_label.setText(text or NOT_READ)
+
+    def show_capture(self, cap: object) -> None:
+        """Its latest capture, as its own panel has it in memory: never read back off the disk here."""
+        if cap is None or cap is self.shown:
+            return
+        self.shown = cap
+        self.plot.show_capture(cap)
+
+    def say(self, text: str, colour: str | None) -> None:
+        self.outcome.setText(text)
+        self.outcome.setStyleSheet("" if colour is None else f"color: {colours.trace(colour, self._dark)};")
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = dark
+        self.plot.apply_theme(dark)
+
+
+class BenchView(QWidget):
+    """Every instrument at once, and one Capture all button that asks them one instrument at a time."""
+
+    message = Signal(str)
+    selected = Signal(str)              # a lane's name was clicked: show that instrument
+
+    def __init__(self, library, panels: dict[str, object], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.library = library
+        self.panels = panels            # the page's live instrument -> panel map, so a reload needs no notice
+        self.lanes: dict[str, Lane] = {}
+        self.group: dict | None = None      # the Capture all being taken, or the last one taken
+        self.manifest: dict | None = None   # its outcome, as written; None until every one has answered
+        self._configs: dict[str, InstrumentConfig] = {}
+        self._names: dict[str, str] = {}          # instrument -> what it was called when the run started
+        self._views: dict[str, StatusView] = {}
+        self._me_pid = 0
+        self._dark = True
+        self._seq: list[str] = []           # who has not been asked yet
+        self._outstanding: dict[str, object] = {}   # asked and not answered yet: instrument -> its tag
+        self._captured: dict[str, str] = {}         # instrument -> the file its record went to
+        self._skipped: dict[str, str] = {}          # instrument -> why it was not captured
+        self._watched: list[object] = []            # panels whose `bench_capture_done` we listen to
+        self._aborted = self._advancing = self._taken = False
+
+        self.capture_button = QPushButton(CAPTURE_ALL)
+        self.capture_button.setToolTip(
+            "One capture from every instrument, one after the other. An instrument another program is using "
+            f"is waited for for {BENCH_WAIT_S:g} s and then skipped.")
+        self.note = QLabel("")
+        self.note.setWordWrap(True)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._lane_box = QWidget()
+        self._lane_layout = QVBoxLayout(self._lane_box)
+        self._lane_layout.setContentsMargins(0, 0, 0, 0)
+        self._lane_layout.addStretch(1)
+        self._scroll.setWidget(self._lane_box)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.capture_button)
+        layout.addWidget(self.note)
+        layout.addWidget(self._scroll, 1)
+        self.capture_button.clicked.connect(self.capture)
+
+    # ---- what the page tells us ---------------------------------------------------------------------
+    def set_instruments(self, items: list[InstrumentConfig]) -> None:
+        """One lane per instrument, in the order of the instrument list: the Hantek first, then the meters."""
+        wanted = [HANTEK] + [config for config in items if config.id != HANTEK.id]
+        self._configs = {config.id: config for config in wanted}
+        for ident in [gone for gone in self.lanes if gone not in self._configs]:
+            lane = self.lanes.pop(ident)
+            self._lane_layout.removeWidget(lane)
+            lane.hide()
+            lane.deleteLater()
+        for position, config in enumerate(wanted):
+            lane = self.lanes.get(config.id)
+            if lane is None:
+                lane = Lane(config.id, display_name(config.id, config), self._dark)
+                lane.selected.connect(self.selected)
+                self.lanes[config.id] = lane
+                self._lane_layout.insertWidget(position, lane)
+            else:
+                lane.set_title(display_name(config.id, config))
+        for ident, panel in self.panels.items():
+            answer = getattr(panel, "bench_capture_done", None)
+            if answer is None or any(watched is panel for watched in self._watched):
+                continue
+            # the one answer this panel owes a Capture all, whatever else it reports along the way
+            self._watched.append(panel)
+            answer.connect(lambda *response, ident=ident: self._on_done(ident, *response))
+        self._paint()
+
+    def set_status(self, status: dict | None, me_pid: int) -> None:
+        """The dots and words the service reports for each instrument."""
+        self._me_pid = me_pid
+        self._views = {HANTEK.id: view(status, me_pid)}
+        instruments = (status or {}).get("instruments") or {}
+        for ident in self.lanes:
+            if ident != HANTEK.id:
+                self._views[ident] = instrument_view(instruments.get(ident), me_pid)
+        self._paint()
+
+    def refresh(self) -> None:
+        """What each panel shows now: its key settings, and the capture it last took."""
+        for ident, lane in self.lanes.items():
+            panel = self.panels.get(ident)
+            if panel is None:
+                continue
+            lane.set_settings(getattr(panel, "bench_summary", lambda: NOT_READ)())
+            lane.show_capture(getattr(panel, "last_capture", None))
+
+    def set_capturing(self, ident: str, on: bool) -> None:
+        """One of these instruments is mid-capture in its own panel: its lane says so too."""
+        lane = self.lanes.get(ident)
+        if lane is not None and self.group is None:
+            lane.say("capturing…" if on else "", None if on else "green")
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = dark
+        for lane in self.lanes.values():
+            lane.apply_theme(dark)
+        self._paint()
+
+    # ---- Capture all --------------------------------------------------------------------------------
+    def capture(self) -> None:
+        """The button. Asks for one capture at a time, in the order of the list, and returns at once: the
+        rest happens by itself as each panel answers."""
+        if self.running() or not self.lanes:
+            return
+        self.group = {"id": uuid.uuid4().hex,
+                      "started": datetime.now().astimezone().isoformat(timespec="seconds"),
+                      "instruments": list(self.lanes)}
+        # what each instrument was called when the run started: one may be removed before it ends
+        self._names = {ident: display_name(ident, self._configs.get(ident))
+                       for ident in self.group["instruments"]}
+        self.manifest = None
+        self._captured, self._skipped = {}, {}
+        self._seq, self._outstanding = list(self.group["instruments"]), {}
+        self._aborted = self._taken = False
+        for lane in self.lanes.values():
+            lane.say("", None)
+        self._paint()
+        self._advance()
+
+    def running(self) -> bool:
+        """A Capture all whose instruments have not all been answered yet."""
+        return self.group is not None and not self._taken
+
+    def abort(self) -> None:
+        """The window is closing: nothing more is asked. Everything outstanding is answered now as
+        cancelled, except a record that is still being written - it answers when it lands, and the note for
+        the run waits for it, because a record that is in the library belongs in the note."""
+        if not self.running():
+            return
+        self._aborted = True
+        for ident in self._seq:                     # never even asked: that is a skip like any other
+            self._skipped[ident] = CANCELLED
+            lane = self.lanes.get(ident)
+            if lane is not None:
+                lane.say(CANCELLED, "amber")
+        self._seq = []
+        for ident, tag in list(self._outstanding.items()):
+            if self._saving(ident) != tag:
+                self._resolve(ident, tag, None, CANCELLED)
+        self._advance()
+
+    def instrument_closing(self, ident: str) -> None:
+        """One instrument is being taken out of the bench during a run: whatever it still owes is answered
+        now, unless its record is on its way to the library, in which case that answer still counts."""
+        tag = self._outstanding.get(ident)
+        if tag is None or self._saving(ident) == tag:
+            return
+        self._resolve(ident, tag, None, CANCELLED)
+        self._advance()
+
+    def shutdown(self) -> None:
+        """The page is closing: nothing may be left owing an answer."""
+        self.abort()
+
+    def _saving(self, ident: str) -> object:
+        """The tag whose record this instrument's panel is still writing (None: it is capturing, not saving)."""
+        panel = self.panels.get(ident)
+        return None if panel is None else getattr(panel, "bench_saving", lambda: None)()
+
+    def _advance(self) -> None:
+        """Ask the next instrument - and keep going while the answers arrive as fast as the questions."""
+        if self._advancing:
+            return
+        self._advancing = True
+        try:
+            while self._seq and not self._aborted:
+                ident = self._seq.pop(0)
+                tag = (str(self.group["id"]), ident)
+                panel = self.panels.get(ident)
+                ask = getattr(panel, "request_bench_capture", None) if panel is not None else None
+                if ask is None:
+                    self._resolve(ident, tag, None, "this instrument cannot be captured")
+                    continue
+                self._outstanding[ident] = tag
+                ask(tag, self.group)
+                if ident in self._outstanding:
+                    return                      # it is still working: its answer continues the run
+        finally:
+            self._advancing = False
+        if self.group is not None and not self._seq and not self._outstanding:
+            self._finish()
+
+    def _on_done(self, ident: str, tag: object, record: object, reason: str | None) -> None:
+        """The panel's one answer to one request. Anything else that comes for the same request is ignored:
+        the bench counts each instrument once, however many ways the panel also has of reporting."""
+        if self.group is None or self._outstanding.get(ident) != tag:
+            return
+        self._resolve(ident, tag, record, reason)
+        self._advance()
+
+    def _resolve(self, ident: str, tag: object, record: object, reason: str | None) -> None:
+        self._outstanding.pop(ident, None)
+        lane = self.lanes.get(ident)
+        if record is not None:
+            self._captured[ident] = str(record.npz.name)
+            self._taken = True
+            if lane is not None:
+                lane.show_capture(getattr(self.panels.get(ident), "last_capture", None))
+                lane.say(f"captured {getattr(record, 'created_label', '')}", "green")
+        else:
+            self._skipped[ident] = reason or "not captured"
+            if lane is not None:
+                lane.say(self._skipped[ident], "amber")
+
+    def _finish(self) -> None:
+        """Every instrument of this run has been answered: write its note, once, and say what happened."""
+        self._taken = True
+        self.manifest = dict(self.group, finished=datetime.now().astimezone().isoformat(timespec="seconds"),
+                             captured=dict(self._captured), skipped=dict(self._skipped))
+        try:
+            self.library.write_group_manifest(self.manifest)
+        except OSError as e:
+            self.message.emit(f"Could not write the note for this Capture all: {e}")
+        self._paint()
+        self.message.emit(self._summary())
+
+    def _summary(self) -> str:
+        """The run in one line: what was captured, and why anything was not."""
+        order = self.group["instruments"]
+        names = self._names
+        got = [names[ident] for ident in order if ident in self._captured]
+        missed = [f"{names[ident]}: {self._skipped[ident]}" for ident in order if ident in self._skipped]
+        line = f"Captured {', '.join(got)}" if got else "Captured nothing"
+        if missed:
+            line += ("; skipped " if got else "; ") + "; ".join(missed)
+        return line
+
+    # ---- painting -----------------------------------------------------------------------------------
+    def _paint(self) -> None:
+        busy = self.running()
+        self.capture_button.setEnabled(not busy)
+        self.capture_button.setText(CAPTURING if busy else CAPTURE_ALL)
+        for ident, lane in self.lanes.items():
+            shown = self._views.get(ident)
+            if shown is not None:
+                lane.set_status(shown, self._dark)
+            if ident in self._skipped:
+                lane.status.setToolTip(self._skipped[ident])
+        self.note.setText("" if self.group is None or not self._taken else self._summary())

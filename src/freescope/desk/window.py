@@ -774,11 +774,19 @@ class MainWindow(QMainWindow):
             return
         self._close_timer.stop()
         QCoreApplication.sendPostedEvents()     # a capture already on its way is delivered (and saved)
-        self._drain(self.capture_tab)
-        self._drain(self.instruments_page)
-        self._drain(self.analyse_tab)
-        self._drain(self.report_tab)
-        self._drain(self.library_tab)
+        draining = [self._drain(tab) for tab in (self.capture_tab, self.instruments_page,
+                                                 self.analyse_tab, self.report_tab, self.library_tab)]
+        if False in draining:
+            # A capture is still being written. Its record and the note for the Capture all it was part of
+            # are only known when that finishes, and the result has nowhere to come back to in a closed
+            # window: hide, and close again once it has landed, exactly as a stubborn meter is waited for.
+            self.hide()
+            event.ignore()
+            self._close_timer.start()
+            if not self._close_waiting:
+                self._close_waiting = True
+                self.show_message("FreeScope is saving a capture. It closes as soon as that is finished.")
+            return
         self.lister.shutdown()
         QCoreApplication.sendPostedEvents()
         super().closeEvent(event)
@@ -799,14 +807,16 @@ class MainWindow(QMainWindow):
         self.close()
 
     @staticmethod
-    def _drain(tab) -> None:
+    def _drain(tab) -> bool:
         """Let a tab's background work finish AND deliver its result.
 
         `waitForDone` blocks the event loop, so the queued slot that shows the result (a failed export
         raises its message box there) would never run: the window would close and the user would never
-        learn that the export failed."""
-        tab.shutdown()
+        learn that the export failed. False: the tab says a job is still on its way, so the window must
+        stay alive (hidden) until it reports."""
+        draining = tab.shutdown() is not False
         QCoreApplication.sendPostedEvents()
+        return draining
 
 
 def main(argv=None) -> int:

@@ -117,6 +117,51 @@ def test_errored_record_disabled(rig):
     assert not (it.flags() & Qt.ItemIsEnabled) and it.toolTip()
 
 
+# ---- a whole Capture all group -------------------------------------------------------------------
+
+GROUP = {"id": "12cd34ef56ab78cd90ab12cd34ef56ab", "started": "2026-11-18T09:30:00",
+         "instruments": ["hantek", "fluke123"]}
+
+
+def _group_rig(rig):
+    from dataclasses import replace
+    from datetime import datetime
+
+    library = rig.win.library
+    first = library.save_capture(make_capture(), name="scope member", settings={}, group=GROUP)
+    second = library.save_capture(replace(make_capture(), timestamp=datetime(2026, 11, 18, 9, 31)),
+                                  name="meter member", settings={}, group=GROUP)
+    alone = library.save_capture(replace(make_capture(), timestamp=datetime(2026, 11, 18, 9, 32)),
+                                 name="in between", settings={})
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    rows = {rig.tab.capture_list.item(i).data(Qt.UserRole).name: i
+            for i in range(rig.tab.capture_list.count())}
+    return rows, (first, second, alone)
+
+
+def test_add_whole_group_ticks_every_member_of_the_group(rig):
+    """One click takes the picked capture's whole group into the report; its own tick is not enough."""
+    rows, (first, second, alone) = _group_rig(rig)
+    assert rig.tab.group_button is not None
+    rig.tab.capture_list.setCurrentRow(rows["in between"])
+    assert not rig.tab.group_button.isEnabled()               # nothing grouped to add
+    rig.tab.capture_list.setCurrentRow(rows["meter member"])
+    assert rig.tab.group_button.isEnabled()
+    rig.tab.group_button.click()
+    assert {r.npz for r in rig.tab._checked()} == {first.npz, second.npz}
+    assert alone.npz not in {r.npz for r in rig.tab._checked()}
+    assert rig.tab.export_button.isEnabled()                  # and the report can be written from here
+
+
+def test_add_whole_group_leaves_a_ungrouped_picking_itself_out(rig):
+    """`add_group` on a capture with no group adds that one capture, which is all its group is."""
+    rows, (_first, _second, alone) = _group_rig(rig)
+    rig.tab.capture_list.setCurrentRow(rows["in between"])
+    rig.tab.add_group(alone)
+    assert [r.npz for r in rig.tab._checked()] == [alone.npz]
+
+
 def test_export_runs_and_enables_buttons(rig, monkeypatch):
     calls = []
     monkeypatch.setattr(rt.os, "startfile", lambda p: calls.append(str(p)), raising=False)

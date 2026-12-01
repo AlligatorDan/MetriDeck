@@ -20,6 +20,18 @@ READ_TRIES, READ_DELAY = 5, 0.1
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 # a capture being written: it ends in .npz (numpy insists), but it is never a capture of its own
 TMP_PREFIX = ".capture-tmp-"
+# one Capture all (a Capture across every instrument): its folder, and what an id of one may look like
+GROUPS_DIR = "groups"
+_GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
+
+
+def group_mark(group: dict | None) -> str:
+    """A capture's Capture all in a few words: the instant the run started ("" if it belongs to no run).
+    The full outcome of the run is its manifest, not this."""
+    if group is None:
+        return ""
+    started = str(group.get("started") or "")
+    return f"Capture all {started[11:16]}" if len(started) >= 16 else "Capture all"
 # Windows device names: "CON", "con.txt", "COM1.npz" ... open the device, never a file
 RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"}
                            | {f"{p}{d}" for p in ("COM", "LPT") for d in "123456789¹²³"})
@@ -47,6 +59,7 @@ class CaptureRecord:
     client: str
     analyses: list[dict] = field(default_factory=list)
     error: str | None = None
+    group: dict | None = None    # the Capture all this is part of: {"id", "started", "instruments"}
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -81,6 +94,8 @@ def _same_run(a: dict, b: dict) -> bool:
 def _write_sidecar(rec: CaptureRecord) -> None:
     data = {"name": rec.name, "notes": rec.notes, "created": rec.created.isoformat(), "points": rec.points,
             "channels": rec.channels, "settings": rec.settings, "client": rec.client, "analyses": rec.analyses}
+    if rec.group is not None:
+        data["group"] = rec.group
     atomic_write_text(rec.sidecar, json.dumps(data, indent=2))
 
 
@@ -102,7 +117,8 @@ def _parse_sidecar(npz: Path, raw: bytes) -> CaptureRecord:
         npz, str(d.get("name") or npz.stem), str(d.get("notes", "")), datetime.fromisoformat(d["created"]),
         int(d["points"]), [int(c) for c in d["channels"]],
         {str(k): str(v) for k, v in dict(d.get("settings", {})).items()}, str(d.get("client", "")),
-        list(d.get("analyses", [])))
+        list(d.get("analyses", [])),
+        group=dict(d["group"]) if isinstance(d.get("group"), dict) else None)
 
 
 def _file_version(npz: Path) -> tuple[int, int, int, int]:
@@ -182,7 +198,10 @@ class Library:
         self._bare: dict[Path, tuple] = {}      # npz without sidecar -> (file version, record)
 
     def save_capture(self, cap: Capture, *, name: str, notes: str = "", settings: dict[str, str],
-                     client: str = "FreeScope") -> CaptureRecord:
+                     client: str = "FreeScope", group: dict | None = None) -> CaptureRecord:
+        """Writes the record, with `group` if it is one instrument's part of a Capture all: the id of the
+        bench run, when it started and which instruments were in it. The run's outcome is written separately,
+        once, by `write_group_manifest`: this record is never rewritten to say what happened to the others."""
         self.dir.mkdir(parents=True, exist_ok=True)
         stem = f"{cap.timestamp:%Y-%m-%d_%H%M%S}_{safe_name(name)}"
         npz, n = self.dir / f"{stem}.npz", 1
@@ -203,7 +222,9 @@ class Library:
                 _write_capture(cap, npz)       # the data first: a failed sidecar leaves a listable capture
                 published = True
                 rec = CaptureRecord(npz, name, notes, cap.timestamp, cap.points, sorted(cap.traces),
-                                    dict(settings), client, [], _file_version=_file_version(npz))
+                                    dict(settings), client, [],
+                                    group=dict(group) if group is not None else None,
+                                    _file_version=_file_version(npz))
                 _write_sidecar(rec)
                 return rec
         except BaseException:
@@ -216,6 +237,41 @@ class Library:
         finally:
             with self._lock:
                 self._saving.discard(npz)
+
+    def group_dir(self) -> Path:
+        """Where a Capture all's manifest lives: a folder of its own, so a manifest is never listed as a
+        capture and a capture's folder never has to be scanned for one."""
+        return self.dir / GROUPS_DIR
+
+    def write_group_manifest(self, manifest: dict) -> Path:
+        """One file per Capture all, written whole, and only when every instrument in it has been answered.
+
+        Written atomically (a temp file beside it, then os.replace), so a reader never sees half a manifest.
+        It is the only place the outcome of a run is kept: the records themselves are written once, each with
+        the group it belongs to, and are never rewritten to say who was skipped. Rewriting a manifest (the
+        same group id again) changes nothing else, so a rerun cannot disturb the captures."""
+        path = self._manifest_path(str(manifest.get("id") or ""))
+        if path is None:
+            raise ValueError(f"{manifest.get('id')!r} is not a Capture all id")
+        atomic_write_text(path, json.dumps(manifest, indent=2))
+        return path
+
+    def group_manifest(self, group_id: str | None) -> dict | None:
+        """The outcome of a Capture all, as written; None if there is no manifest for it (or it is half
+        written, which there is no way to read)."""
+        path = self._manifest_path(str(group_id or ""))
+        if path is None:
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def _manifest_path(self, group_id: str) -> Path | None:
+        """A manifest path only for an id that can be one: never a path out of the groups folder."""
+        if not _GROUP_ID.match(group_id):
+            return None
+        return self.group_dir() / f"{group_id}.json"
 
     def list_captures(self) -> list[CaptureRecord]:
         """Every capture, newest first. A capture still being saved is left out: one this library writes,

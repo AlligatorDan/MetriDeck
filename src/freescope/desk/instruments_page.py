@@ -11,12 +11,13 @@ from collections.abc import Callable
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QStackedWidget, QWidget
 
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
 from . import colours
 from .add_instrument import AddInstrumentDialog
+from .bench_view import BenchView
 from .fluke_panel import FlukePanel
 from .status import StatusView, instrument_view, view
 
@@ -173,7 +174,7 @@ class InstrumentsPage(QWidget):
         self.instrument_list.setMinimumWidth(LIST_WIDTH)
         self.instrument_list.setMaximumWidth(LIST_WIDTH)
         self.stack = QStackedWidget()
-        self.bench_page = _BenchPage()
+        self.bench_page = BenchView(library, self.panels)     # "All instruments": every lane at once
         self.stack.addWidget(self.bench_page)
         self.stack.addWidget(capture_tab)
         layout = QHBoxLayout(self)
@@ -182,6 +183,11 @@ class InstrumentsPage(QWidget):
 
         self.instrument_list.selected.connect(self.select)
         self.instrument_list.add_requested.connect(self.add_requested)
+        self.bench_page.selected.connect(self.select)         # clicking a lane goes to that instrument
+        self.bench_page.message.connect(self.message)
+        # a lane shows what its panel shows: refresh it when that panel changes or captures
+        capture_tab.capture_saved.connect(lambda _rec: self.refresh_bench())
+        capture_tab.controls_changed.connect(self.refresh_bench)
         capture_tab.capture_saved.connect(self.capture_saved)
         capture_tab.message.connect(self.message)
         self.reload()
@@ -282,6 +288,7 @@ class InstrumentsPage(QWidget):
         self._configs = {config.id: config for config in items}
         self.instrument_list.set_instruments(items)
         self.instrument_list.select(self._selected)
+        self.bench_page.set_instruments(items)
         if self._selected not in (BENCH, *self.panels):
             self.select(HANTEK.id)
 
@@ -301,15 +308,19 @@ class InstrumentsPage(QWidget):
         self.stack.addWidget(panel)
 
     def _close_panel(self, ident: str) -> None:
-        panel = self.panels.pop(ident, None)
+        panel = self.panels.get(ident)
         if panel is None:
             return
+        self.bench_page.instrument_closing(ident)       # while the panel can still say what it is saving
+        self.panels.pop(ident)
         self.stack.removeWidget(panel)
         self._stop_worker(panel)                    # no capture may arrive after the saves are drained
-        panel.shutdown()
+        draining = panel.shutdown()
         panel.hide()
-        if getattr(panel.worker, "qthread", None) is not None and not panel.worker.qthread.isFinished():
-            self._closing.append(panel)             # its saves are still its own until its thread stops
+        worker_thread = getattr(panel.worker, "qthread", None)
+        if (worker_thread is not None and not worker_thread.isFinished()) or not draining:
+            # its saves are still its own until its thread stops and its records have all landed
+            self._closing.append(panel)
 
     def _stop_worker(self, panel) -> bool:
         """Stop one meter's thread. Its own `shutdown` cuts any call it is waiting on short, so this returns
@@ -329,14 +340,20 @@ class InstrumentsPage(QWidget):
     def set_status(self, status: dict | None, me_pid: int) -> None:
         self._service, self._me_pid = status, me_pid
         self.instrument_list.set_status(status, me_pid)
+        self.bench_page.set_status(status, me_pid)
         instruments = (status or {}).get("instruments") or {}
         for ident, panel in self.panels.items():
             if ident != HANTEK.id:
                 panel.set_status(instruments.get(ident), me_pid)
 
+    def refresh_bench(self) -> None:
+        """The bench lanes show what their own panels show now: the key settings, and the last capture."""
+        self.bench_page.refresh()
+
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
         self.instrument_list.apply_theme(dark)
+        self.bench_page.apply_theme(dark)
         for ident, panel in self.panels.items():
             if ident != HANTEK.id:
                 panel.apply_theme(dark)
@@ -346,32 +363,25 @@ class InstrumentsPage(QWidget):
         thread stopped. Every one of them is asked whatever happened to the others - a worker that will not
         stop must not hide the rest from the window, or their threads outlive it. False: one of them is
         still talking to its meter, and the window asks again later without having drained any saves."""
+        self.bench_page.abort()                 # nothing of a Capture all is to be started any more
         panels = [panel for ident, panel in sorted(self.panels.items()) if ident != HANTEK.id]
         panels += self._closing
         results = [self._stop_worker(panel) for panel in panels]
         return all(results)
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
         """Close the page: every meter's thread is stopped first, so no capture can arrive after the saves
         are drained, then every page is left to finish the saves it started. Its Add dialog goes with them:
         it is a window of its own, and left open it would be the last window of the program. Closing it does
         not wait for a job it is still running; a job that is still running keeps that hidden dialog alive
-        until it has reported, and then it goes (see `_retire_add_dialog`)."""
+        until it has reported, and then it goes (see `_retire_add_dialog`).
+
+        False: a record is still being written somewhere under this page, so its result has nowhere to come
+        back to yet. The window keeps itself open, hidden, until it lands: either it is in the library or it
+        is not, and the note for the Capture all it was part of has to say which."""
         if self.add_dialog is not None:
             self.add_dialog.close()
         self.stop_workers()
-        for panel in list(self.panels.values()) + self._closing:
-            panel.shutdown()
-
-
-class _BenchPage(QWidget):
-    """The "All instruments" page. Task 4 replaces it with the bench view; until then it says what comes."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        layout = QVBoxLayout(self)
-        label = QLabel("Every instrument FreeScope is set up to use will be listed here, "
-                       "with one Capture all button.")
-        label.setWordWrap(True)
-        layout.addWidget(label)
-        layout.addStretch(1)
+        self.bench_page.shutdown()
+        draining = [panel.shutdown() for panel in list(self.panels.values()) + self._closing]
+        return all(result is not False for result in draining)

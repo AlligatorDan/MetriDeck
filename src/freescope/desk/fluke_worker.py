@@ -52,6 +52,7 @@ class FlukeWorker(QObject):
     clock = Signal(object)                   # the meter's own clock, as a datetime
     captured = Signal(object, dict, object)  # Capture, the settings at that moment, the caller's tag
     capture_skipped = Signal(object, str)    # the tag, and why the meter was not free in time
+    capture_failed = Signal(object, str)     # the tag, and what the meter said when it refused the capture
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
     done = Signal(str)                       # one action the panel asked for is finished
@@ -292,6 +293,12 @@ class FlukeWorker(QObject):
             except ScopeBusy as e:
                 self._emit(self.capture_skipped, tag, str(e))
                 return
+            except Cancelled:
+                raise                          # the worker is closing: its panel already knows
+            except Exception as e:             # the meter refused: a tagged request hears what it refused,
+                if tag is not None:            # the Capture all cannot wait on a bare `failed`
+                    self._emit(self.capture_failed, tag, _explain(e))
+                raise
             self._emit(self.captured, capture, settings, tag)
             self._emit(self.settings, settings)    # what the meter was set to, from the same hold
         self._run(act, name="capture")

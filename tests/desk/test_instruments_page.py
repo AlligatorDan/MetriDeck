@@ -49,10 +49,11 @@ class StubbornWorker(StubFlukeWorker):
 
 
 class StubCaptureTab(QWidget):
-    """What the page needs of the Hantek's page: its plot, its two signals and the close calls."""
+    """What the page needs of the Hantek's page: its plot, its signals and the close calls."""
 
     capture_saved = Signal(object)
     message = Signal(str)
+    controls_changed = Signal()             # the bench lane re-reads this panel's settings on it
 
     def __init__(self) -> None:
         super().__init__()

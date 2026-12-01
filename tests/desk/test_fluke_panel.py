@@ -59,6 +59,7 @@ class StubFlukeWorker(QObject):
     clock = Signal(object)
     captured = Signal(object, dict, object)
     capture_skipped = Signal(object, str)
+    capture_failed = Signal(object, str)
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
     done = Signal(str)

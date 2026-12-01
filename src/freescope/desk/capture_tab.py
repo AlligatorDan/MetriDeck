@@ -34,6 +34,7 @@ FLASH_MS = 1500
 _OK_STYLE = "background-color: rgba(60, 180, 75, 90);"
 _DIFF_STYLE = "background-color: rgba(245, 166, 35, 110);"
 STATUS_HEIGHT = 44                          # the progress / message row never changes height: the plot doesn't jump
+SAVE_WAIT_MS = 60_000                       # a save is compressing a record: the window waits this long
 SLOPES = ("rise", "fall", "either")
 SWEEPS = ("auto", "normal", "single")
 SHAPES = tuple(hw.DDS_SHAPES)
@@ -300,6 +301,7 @@ class TriggerModeDialog(QDialog):
 class CaptureTab(QWidget):
     capture_saved = Signal(object)          # CaptureRecord
     message = Signal(str)
+    bench_capture_done = Signal(object, object, object)   # Capture all: tag, CaptureRecord | None, reason
     controls_changed = Signal()
     read_requested = Signal()               # "Read settings" clicked: the window asks the worker
     cancelling = Signal()                   # Cancel clicked: the capture ends once the transfer is finished
@@ -316,6 +318,11 @@ class CaptureTab(QWidget):
         self._save_pool = QThreadPool(self)     # one thread: saves finish in capture order
         self._save_pool.setMaxThreadCount(1)
         self._saving: set = set()           # running save tasks (kept alive until they report)
+        self._bench_tag: object = None      # Capture all: the request that has not been answered yet
+        self._bench_group: dict | None = None       # the run it belongs to, as the Library records it
+        self._bench_saving: object = None   # its save task, while that record is being written
+        self._closing = False               # closing: a save may still be on its way after `shutdown`
+        self._last_capture = None           # the capture this panel last took, for the bench lane to show
         self._apply.connect(worker.apply_settings)
         if hasattr(worker, "set_live_session"):
             self._live_with_session.connect(worker.set_live_session)
@@ -873,6 +880,51 @@ class CaptureTab(QWidget):
         """A Capture click is still waiting for its capture (not just saving it)."""
         return self._explicit
 
+    # ---- Capture all: this panel's part of a run across every instrument ------------------------------
+    def request_bench_capture(self, tag: object, group: dict | None) -> None:
+        """Capture all: this panel's own capture, its own name and settings, saved as part of `group`.
+
+        It asks and returns at once: the answer is `bench_capture_done`, exactly once per request, whether
+        the scope captured, refused, found itself busy or was told to stop - and whatever else the panel
+        reports along the way. Nothing here waits for anything."""
+        if self._bench_tag is not None or self.capture_in_progress():
+            self.bench_capture_done.emit(tag, None, "this instrument is already capturing")
+            return
+        self._bench_tag, self._bench_group = tag, group
+        self._explicit = True                   # the same capturing state a Capture click puts up
+        self._waiting = True
+        self.error_label.hide()
+        self.progress.setRange(0, 100)
+        self._set_capturing(True)
+        self.progress.setFormat(WAITING)
+        self.worker.request_capture(self.points())
+
+    def bench_saving(self) -> object:
+        """The tag whose record this panel is still writing; None while it is capturing instead."""
+        return self._bench_tag if self._bench_saving is not None else None
+
+    def _end_bench(self, record, reason: str | None) -> None:
+        """The one answer the outstanding Capture all request gets, from capture, save, failure or closing."""
+        tag = self._bench_tag
+        self._bench_tag, self._bench_group, self._bench_saving = None, None, None
+        if tag is not None:
+            self.bench_capture_done.emit(tag, record, None if record is not None else (reason or "cancelled"))
+
+    @property
+    def last_capture(self):
+        """The capture this panel took last, still in memory for the bench lane to show."""
+        return self._last_capture
+
+    def bench_summary(self) -> str:
+        """The few settings a bench lane shows for this scope, in the panel's own words."""
+        parts = []
+        for label, edit in (("s/div", self.timebase_edit), ("CH1 V/div", self.vdiv_edits[1]),
+                            ("CH2 V/div", self.vdiv_edits[2]), ("Level", self.level_edit)):
+            text = edit.text().strip()
+            if text:
+                parts.append(f"{label} {text}")
+        return "  ".join(parts)
+
     def _on_cancel(self) -> None:
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText("Cancelling…")
@@ -894,6 +946,8 @@ class CaptureTab(QWidget):
             self.error_label.show()
         self._set_capturing(False, saving=bool(self._saving))
         self._update_block()
+        if self._bench_tag is not None and self._bench_saving is None:
+            self._end_bench(None, message)      # the capture is over and no record came out of it
 
     def _on_live(self, on: bool) -> None:
         self._live_running = False
@@ -971,22 +1025,36 @@ class CaptureTab(QWidget):
             self.view.show_capture(cap)
             return
         self._set_capturing(False, saving=True)        # the transfer is over: no Cancel any more
+        self._last_capture = cap
         name = self.name_edit.text().strip() or DEFAULT_NAME
-        task = _SaveTask(self.library, cap, dict(
-            name=name, notes=self.notes_edit.text(), settings=settings, client=CLIENT))
+        kwargs = dict(name=name, notes=self.notes_edit.text(), settings=settings, client=CLIENT)
+        if self._bench_tag is not None:
+            kwargs["group"] = self._bench_group       # one record, written once, already knowing its group
+        task = _SaveTask(self.library, cap, kwargs)
         self._saving.add(task)
+        if self._bench_tag is not None:
+            self._bench_saving = task                 # the run waits for the record, not just the capture
         task.signals.done.connect(self._on_saved)
         self._update_block()
         self._save_pool.start(task)
 
-    def shutdown(self) -> None:
-        """Let saves in flight finish (the window calls this when it closes)."""
-        self._save_pool.waitForDone(60_000)
+    def shutdown(self) -> bool:
+        """Let saves in flight finish (the window calls this when it closes). False: one is still being
+        written, and the window must stay open until its result lands - a capture the user asked for is not
+        lost by closing, and a Capture all's note waits for that record too."""
+        done = self._save_pool.waitForDone(SAVE_WAIT_MS)
+        if not done:
+            self._closing = True          # the task still reports back here, to the hidden window
+        if self._bench_tag is not None and self._bench_saving is None:
+            self._end_bench(None, "cancelled")
+        return done
 
     def _on_saved(self, cap, record, error, task) -> None:
         live_save = task in self._live_saves
         self._live_saves.discard(task)
         self._saving.discard(task)
+        if task is self._bench_saving:
+            self._end_bench(record, error)    # the Capture all hears about this instrument now, exactly once
         if not self._saving and not self._explicit:
             self._set_capturing(False)
         self._update_block()

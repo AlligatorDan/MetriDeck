@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QHBoxLayout, QHe
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig
 from . import colours
+from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an instrument it does not hold
 from .library import Library
 from .plot import WaveformView
 from .status import StatusView, instrument_view
@@ -28,7 +29,6 @@ TIMED = {"max": "max_time", "avg": "avg_time", "min": "min_time"}
 CHANNELS = {"A": "A", "B": "B", "A+B": "AB"}
 REFRESH_AFTER = ("auto_set", "default_setup", "recall_setup", "load_setup", "reset")
 CLOCK_OFF_S = 60                    # more than this off the PC's clock: offer to sync the meter
-BENCH_WAIT_S = 5.0                  # how long Capture all waits for this meter (Task 4)
 SAVE_WAIT_MS = 60_000               # a save is compressing a record: as long as CaptureTab waits
 POWER_ON_TIP = ("A meter that is off cannot be reached through the FreeScope service: switch it on with "
                 "its power button")
@@ -61,6 +61,7 @@ class FlukePanel(QWidget):
 
     capture_saved = Signal(object)          # CaptureRecord
     message = Signal(str)
+    bench_capture_done = Signal(object, object, object)   # Capture all: tag, CaptureRecord | None, reason
 
     _ask_refresh = Signal()
     _ask_read_setup = Signal()
@@ -94,6 +95,9 @@ class FlukePanel(QWidget):
         self._busy = False
         self._saving: set = set()
         self._pending: dict[object, tuple[str, dict | None]] = {}
+        self._bench_tag: object = None      # Capture all: the request that has not been answered yet
+        self._bench_saving: object = None   # its save task, while that record is being written
+        self._last_capture = None           # the capture this panel took last, for the bench lane to show
         self._request = 0
         self._keypad_locked = False
         self._raw_dialog = None
@@ -195,6 +199,8 @@ class FlukePanel(QWidget):
                 ("captured", self._on_captured), ("capture_skipped", self._on_capture_skipped),
                 ("screenshot_saved", self._tell), ("setup_saved", self._tell), ("released", self._on_released)):
             getattr(self.worker, signal).connect(slot)
+        if hasattr(self.worker, "capture_failed"):      # which capture a refusal is the answer to
+            self.worker.capture_failed.connect(self._on_capture_failed)
         self._ask_refresh.connect(self.worker.refresh)
         self._ask_read_setup.connect(self.worker.read_setup)
         self._ask_capture.connect(self.worker.capture)
@@ -304,11 +310,41 @@ class FlukePanel(QWidget):
         self._paint_controls()
 
     def request_bench_capture(self, tag: object, group: dict | None = None) -> None:
-        """Capture all (Task 4): this meter's own capture, on this same save path. It waits `BENCH_WAIT_S`
-        for the meter and is skipped, not started later, if the meter is not free by then."""
+        """Capture all: this meter's own A+B capture, saved as part of `group`. It waits `BENCH_WAIT_S` for
+        the meter and is skipped, not started later, if the meter is not free by then.
+
+        It asks and returns at once. The answer the bench waits for is `bench_capture_done`, exactly once per
+        request - captured, refused, busy, cancelled, or never started because this panel is being closed."""
+        if tag in self._pending or self._bench_tag is not None or self._bench_saving is not None:
+            self.bench_capture_done.emit(tag, None, "this meter is already capturing")
+            return
+        self._bench_tag = tag
         self._pending[tag] = ("A+B", group)
         self._ask_capture.emit("AB", False, tag, BENCH_WAIT_S)
         self._paint_controls()
+
+    def bench_saving(self) -> object:
+        """The tag whose record this panel is still writing; None while it is capturing instead."""
+        return self._bench_tag if self._bench_saving is not None else None
+
+    def _end_bench(self, record, reason: str | None) -> None:
+        """The one answer the outstanding Capture all request gets, from capture, save, failure or closing."""
+        tag = self._bench_tag
+        self._bench_tag, self._bench_saving = None, None
+        if tag is not None:
+            self.bench_capture_done.emit(tag, record, None if record is not None else (reason or "cancelled"))
+
+    @property
+    def last_capture(self):
+        """The capture this panel took last, still in memory for the bench lane to show."""
+        return self._last_capture
+
+    def bench_summary(self) -> str:
+        """The few settings a bench lane shows for this meter, in the words its own panel uses."""
+        values = list(self.setting_values().items())
+        if not values:
+            return ""
+        return "  ".join(f"{name} {value}" for name, value in values[:4])
 
     def run_action(self, name: str, confirm: tuple[str, str] | None = None) -> None:
         """One of the meter's actions. The ones that destroy something or change its setup are asked about
@@ -383,11 +419,13 @@ class FlukePanel(QWidget):
         """One request went wrong. The thread is still running and the panel stays open: the text is the
         meter's own words, never a traceback."""
         self._failure = why
-        for tag in list(self._pending):
-            del self._pending[tag]
+        outstanding = list(self._pending)
+        self._pending.clear()
         self._tell(why)
         self._paint_status()
         self._paint_controls()
+        if any(tag == self._bench_tag for tag in outstanding) and self._bench_saving is None:
+            self._end_bench(None, why)      # a Capture all is waiting on this request, whatever said no
 
     @Slot(str)
     def _on_identity(self, identity: str) -> None:
@@ -436,9 +474,15 @@ class FlukePanel(QWidget):
 
     @Slot(object, dict, object)
     def _on_captured(self, capture, settings: dict, tag: object) -> None:
-        label, _group = self._pending.pop(tag, ("A+B", None))
+        label, group = self._pending.pop(tag, ("A+B", None))
+        self._last_capture = capture
         saved = dict(settings, **({"Serial port": self.config.port} if self.config.port else {}))
-        self._save(capture, dict(name=f"{self.display} {label}", notes="", settings=saved, client=CLIENT))
+        kwargs = dict(name=f"{self.display} {label}", notes="", settings=saved, client=CLIENT)
+        if group is not None:
+            kwargs["group"] = group       # one record, written once, already knowing the run it belongs to
+        task = self._save(capture, kwargs)
+        if tag == self._bench_tag:
+            self._bench_saving = task     # the run waits for that record, not just for the capture
 
     @Slot(object, str)
     def _on_capture_skipped(self, tag: object, why: str) -> None:
@@ -446,6 +490,16 @@ class FlukePanel(QWidget):
         self._tell(f"Not captured: {why}")
         self._paint_status()
         self._paint_controls()
+        if tag == self._bench_tag and self._bench_saving is None:
+            self._end_bench(None, why)
+
+    @Slot(object, str)
+    def _on_capture_failed(self, tag: object, why: str) -> None:
+        """The meter refused this capture. Its tag is what makes it this request's answer: a bare `failed`
+        could be anything the meter was doing."""
+        self._pending.pop(tag, None)
+        if tag == self._bench_tag and self._bench_saving is None:
+            self._end_bench(None, why)
 
     @Slot(str)
     def _tell(self, text: str) -> None:
@@ -477,12 +531,13 @@ class FlukePanel(QWidget):
                 error = str(e)
             self.signals.done.emit(self.capture, record, error, self)
 
-    def _save(self, capture, kwargs: dict) -> None:
+    def _save(self, capture, kwargs: dict):
         task = FlukePanel._SaveTask(self, capture, kwargs)
         self._saving.add(task)
         task.signals.done.connect(self._on_saved)
         self._save_pool.start(task)
         self._paint_controls()
+        return task
 
     @Slot(object, object, object, object)
     def _on_saved(self, capture, record, error, task) -> None:
@@ -498,6 +553,8 @@ class FlukePanel(QWidget):
             self.capture_saved.emit(record)
         self._paint_status()
         self._paint_controls()
+        if task is self._bench_saving:
+            self._end_bench(record, error)        # the Capture all hears about this meter now, exactly once
 
     # ---- status, and what the panel may do --------------------------------------------------------
     def set_status(self, public: dict | None, me_pid: int) -> None:
@@ -570,10 +627,15 @@ class FlukePanel(QWidget):
         self.view.apply_theme(dark)
         self._paint_status()
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
         """Let the saves this panel started finish (the window calls this when it closes, after it has
-        stopped the worker, so no capture can arrive afterwards)."""
-        self._save_pool.waitForDone(SAVE_WAIT_MS)
+        stopped the worker, so no capture can arrive afterwards). False: a save is still on its way, and the
+        panel must stay alive until it reports - the record belongs in the library, and in the note for the
+        Capture all it was part of."""
+        done = self._save_pool.waitForDone(SAVE_WAIT_MS)
+        if self._bench_tag is not None and self._bench_saving is None:
+            self._end_bench(None, "cancelled")   # nothing will answer this request now the meter is closed
+        return done
 
 
 class _RawSetup(QDialog):

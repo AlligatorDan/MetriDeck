@@ -39,7 +39,7 @@ FLUKE, FLUKE2 = test_slots.FLUKE, test_slots.FLUKE2
 
 METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig` has its slots
 SIGNALS = ("busy", "failed", "identity", "settings", "setup_block", "readings", "clock", "captured",
-           "capture_skipped", "screenshot_saved", "setup_saved", "done", "released")
+           "capture_skipped", "capture_failed", "screenshot_saved", "setup_saved", "done", "released")
 
 
 @pytest.fixture(autouse=True)
@@ -362,6 +362,23 @@ def test_worker_failure_does_not_stop_thread(qtbot, workers):
     until(qtbot, lambda: rec.args("captured"), timeout=5000)
     assert len(rec.args("failed")) == 1
     assert meter.calls[-1] == "capture A minmax=False"
+
+
+def test_worker_refusal_carries_the_capture_tag(qtbot, workers):
+    """A capture the meter refuses is answered to *that* request: a Capture all cannot wait on a bare
+    `failed`, which could be anything else the meter was doing. The panel still hears about it normally."""
+    meter = StubMeter()
+    meter.refuse_once = [FlukeRejected("QW 11", 2, 0, "execution error")]
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    tag = ("fluke123", "0f2c1a5b")
+    drv.capture.emit("AB", False, tag, 5.0)
+    until(qtbot, lambda: rec.args("capture_failed"), timeout=5000)
+    (got_tag, why), = rec.args("capture_failed")
+    assert got_tag is tag and "QW 11" in why
+    assert rec.args("captured") == [] and rec.args("capture_skipped") == []
+    assert rec.args("failed"), "the meter's refusal is still reported the way the panel shows it"
+    assert worker.qthread.isRunning()
 
 
 def test_worker_reconnects_after_service_restart(qtbot, rig, make_service, workers):
