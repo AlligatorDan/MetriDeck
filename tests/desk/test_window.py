@@ -614,3 +614,16 @@ def test_help_user_guide_uses_packaged_resource(made, monkeypatch):
     assert opened[0].isLocalFile()
     assert opened[0].toLocalFile().endswith("help.html")
     assert win_mod._help_file_path().is_file()
+
+
+def test_help_copy_in_the_temp_folder_is_named_for_freescope(monkeypatch, tmp_path):
+    # used when the package has no help.html beside it (a zipped install): the copy is written to the temp folder
+    from freescope.desk import window as win_mod
+    from freescope.desk.report import app_version
+    folder = tmp_path / "temp"
+    folder.mkdir()
+    monkeypatch.setattr(win_mod, "__file__", str(tmp_path / "nowhere" / "window.py"))
+    monkeypatch.setattr(win_mod.tempfile, "gettempdir", lambda: str(folder))
+    path = win_mod._help_file_path()
+    assert path == folder / f"freescope_help_{app_version()}.html"
+    assert "WinUSB" in path.read_text(encoding="utf-8")

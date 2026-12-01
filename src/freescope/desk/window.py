@@ -50,7 +50,7 @@ def _help_file_path() -> Path:
     direct = Path(__file__).with_name("help.html")
     if direct.is_file():
         return direct
-    target = Path(tempfile.gettempdir()) / f"scope_desk_help_{app_version()}.html"
+    target = Path(tempfile.gettempdir()) / f"freescope_help_{app_version()}.html"
     target.write_text(help_html(), encoding="utf-8")
     return target
 
