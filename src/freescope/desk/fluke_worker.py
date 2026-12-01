@@ -13,7 +13,7 @@ import socket
 import threading
 from typing import Callable
 
-from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, SignalInstance, Slot
 
 from ..errors import DsoError, Preempted, ScopeBusy
 from ..instruments.fluke import Fluke123
@@ -59,7 +59,6 @@ class FlukeWorker(QObject):
         self._sockets: list[socket.socket] = []
         self._socket_lock = threading.Lock()  # shutdown() closes these from the GUI thread
         self._cleaned = False
-        self._job_active = False
         self._job_seq = 0
         self._outage: str | None = None      # reported once: the service or the meter link is gone
         self._override_held = False
@@ -89,7 +88,7 @@ class FlukeWorker(QObject):
         thread stopped. Called from the GUI thread, which must never wait for a meter: a screen transfer
         takes 20 s, so a blocked call is aborted instead. The window that gets False keeps itself open
         (hidden) and tries again until it is True."""
-        self._stopping.set()                # read before `_job_active` (the worker sets them the other way)
+        self._stopping.set()                # from here on `_emit` drops every result
         t = self.qthread
         if t is None or not t.isRunning():
             self._cleanup()
@@ -98,9 +97,11 @@ class FlukeWorker(QObject):
             self._cleanup()
             t.quit()
             return True
+        # Cut the connection whatever is running, without asking the worker thread: a blocked call need not
+        # belong to a job at all - `_release_override()` waits for the meter off the override timer, and a
+        # connect in progress is not one either - and `abort()`/`close()` do nothing when the link is idle.
+        self._abort()
         QMetaObject.invokeMethod(self, "_finish", Qt.QueuedConnection)
-        if self._job_active:
-            self._abort()                   # a connect still in progress is cancelled the same way
         return t.wait(int(timeout_s * 1000))
 
     def _abort(self) -> None:
@@ -189,6 +190,14 @@ class FlukeWorker(QObject):
             except Exception:  # noqa: BLE001 - it is already gone
                 pass
 
+    # ---- results --------------------------------------------------------------------------
+    def _emit(self, signal: SignalInstance, *args: object) -> None:
+        """One result for the panel, dropped once `shutdown()` has begun: a call that was cut short, or one
+        that answers anyway after the window started closing, must not reach a panel that is going away."""
+        if self._stopping.is_set():
+            return
+        signal.emit(*args)
+
     # ---- running a job ----------------------------------------------------------------
     def _run(self, fn: Callable[[], object], *, name: str = "", busy: bool = True) -> object:
         """Run `fn` on this thread, turning every error into `failed`. A meter being busy or refusing one
@@ -197,22 +206,20 @@ class FlukeWorker(QObject):
             return None
         self._job_seq += 1
         job = self._job_seq
-        self._job_active = True
         if busy:
-            self.busy.emit(True)
+            self._emit(self.busy, True)
         try:
             result = fn()
             self._outage = None
             if name:
-                self.done.emit(name)
+                self._emit(self.done, name)
             return result
         except Exception as e:  # noqa: BLE001 - the worker thread must survive anything
             self._failure(e)
             return None
         finally:
-            self._job_active = False
             if busy:
-                self.busy.emit(False)
+                self._emit(self.busy, False)
             # an override is for one action: this job was the action it was granted for, or the next one
             if self._override_held and job != self._override_job:
                 self._release_override()
@@ -222,19 +229,19 @@ class FlukeWorker(QObject):
             return                          # the worker is closing: nothing to report, and no retry
         if isinstance(e, Preempted):        # another FreeScope took the meter for good
             self._drop()
-            self.failed.emit(str(e))
+            self._emit(self.failed, str(e))
             return
         if is_outage(e) or str(e).startswith(SLOT_STOPPING):
             self._drop()                    # the next call reconnects to the service
             if self._outage is None:
                 self._outage = str(e)
-                self.failed.emit(str(e))
+                self._emit(self.failed, str(e))
             return
         if isinstance(e, (DsoError, ValueError, TypeError)):
-            self.failed.emit(str(e))
+            self._emit(self.failed, str(e))
             return
         log.exception("fluke worker job failed")
-        self.failed.emit(f"{type(e).__name__}: {e}")
+        self._emit(self.failed, f"{type(e).__name__}: {e}")
 
     # ---- what the panel asks for -------------------------------------------------------
     @Slot()
@@ -242,16 +249,16 @@ class FlukeWorker(QObject):
         """Read what the panel shows: what meter this is, its settings and its numbers."""
         def act() -> None:
             meter = self._ensure()
-            self.identity.emit(meter.identity)
-            self.settings.emit(meter.settings())
-            self.readings.emit(meter.readings())
+            self._emit(self.identity, meter.identity)
+            self._emit(self.settings, meter.settings())
+            self._emit(self.readings, meter.readings())
         self._run(act, name="refresh")
 
     @Slot()
     def read_setup(self) -> None:
         """The meter's whole setup, as the block that `load_setup` writes back."""
         def act() -> None:
-            self.setup_block.emit(self._ensure().setup())
+            self._emit(self.setup_block, self._ensure().setup())
         self._run(act, name="read_setup")
 
     @Slot(str, bool, object, object)
@@ -269,17 +276,19 @@ class FlukeWorker(QObject):
                 with meter.hold(wait_s=wait_s):
                     capture, settings = meter.capture(channels, minmax=bool(minmax))
             except ScopeBusy as e:
-                self.capture_skipped.emit(tag, str(e))
+                self._emit(self.capture_skipped, tag, str(e))
                 return
-            self.captured.emit(capture, settings, tag)
-            self.settings.emit(settings)     # what the meter was set to, from the same hold
+            self._emit(self.captured, capture, settings, tag)
+            self._emit(self.settings, settings)    # what the meter was set to, from the same hold
         self._run(act, name="capture")
 
     @Slot(str)
     def run_action(self, name: str) -> None:
         """One of the meter's own actions (the panel offers them as buttons)."""
+        if self._stopping.is_set():
+            return
         if name not in self.ACTIONS:
-            self.failed.emit(f"{name} is not an action the meter panel offers")
+            self._emit(self.failed, f"{name} is not an action the meter panel offers")
             return
 
         def act() -> None:
@@ -301,7 +310,7 @@ class FlukeWorker(QObject):
     @Slot(str)
     def save_setup(self, path: str) -> None:
         def act() -> None:
-            self.setup_saved.emit(str(self._ensure().save_setup(path)))
+            self._emit(self.setup_saved, str(self._ensure().save_setup(path)))
         self._run(act, name="save_setup")
 
     @Slot(str)
@@ -314,7 +323,7 @@ class FlukeWorker(QObject):
     @Slot(str)
     def save_screenshot(self, path: str) -> None:
         def act() -> None:
-            self.screenshot_saved.emit(str(self._ensure().save_screenshot(path)))
+            self._emit(self.screenshot_saved, str(self._ensure().save_screenshot(path)))
         self._run(act, name="save_screenshot")
 
     @Slot()
@@ -323,7 +332,7 @@ class FlukeWorker(QObject):
         def act() -> None:
             meter = self._ensure()
             meter.sync_clock()
-            self.clock.emit(meter.clock())
+            self._emit(self.clock, meter.clock())
         self._run(act, name="sync_clock")
 
     @Slot(float)
@@ -341,7 +350,7 @@ class FlukeWorker(QObject):
     @Slot()
     def _poll_tick(self) -> None:
         def act() -> None:
-            self.readings.emit(self._ensure().readings())
+            self._emit(self.readings, self._ensure().readings())
         self._run(act, busy=False)
 
     # ---- the meter another program is holding -------------------------------------------
@@ -370,8 +379,10 @@ class FlukeWorker(QObject):
 
     @Slot()
     def _release_override(self) -> None:
-        """Let go of a meter taken by `override()`: its action is over, or `OVERRIDE_KEEP_S` has passed."""
-        if not self._override_held:
+        """Let go of a meter taken by `override()`: its action is over, or `OVERRIDE_KEEP_S` has passed.
+        Nothing when the worker is closing: `shutdown()` has already cut the link, and `_cleanup` lets go of
+        the meter, so the blocking call here must not be made then."""
+        if self._stopping.is_set() or not self._override_held:
             return
         self._override_held = False
         if self._override_timer is not None:
@@ -382,4 +393,4 @@ class FlukeWorker(QObject):
                 meter.release()
             except Exception:  # noqa: BLE001 - the connection going with it is just as good
                 pass
-        self.released.emit()
+        self._emit(self.released)

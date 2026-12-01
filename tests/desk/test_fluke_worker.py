@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import threading
 import time
 from datetime import datetime
 
@@ -174,6 +175,44 @@ class StubMeter:
         self.calls.append("close")
 
 
+class GatedCaptureMeter(StubMeter):
+    """Its capture waits for the test, so it answers only after `shutdown()` has already begun - which is
+    what a 20 s screen transfer or a deep capture does when the window closes."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_capture = threading.Event()
+        self.gate = threading.Event()
+
+    def capture(self, channels: str = "A", *, minmax: bool = False):
+        self.in_capture.set()
+        self.gate.wait(10)
+        return super().capture(channels, minmax=minmax)
+
+
+class CutReleaseMeter(StubMeter):
+    """`override()`/`release()` like a service link, and its `release()` waits for the meter the way a real
+    one waits for the service. Only `abort()` - what `shutdown()` calls - cuts that wait short."""
+
+    def __init__(self):
+        super().__init__()
+        self.releasing = threading.Event()
+        self._cut = threading.Event()
+
+    def override(self) -> None:
+        self.calls.append("override")
+
+    def release(self) -> None:
+        self.calls.append("release")
+        self.releasing.set()
+        assert self._cut.wait(10), "nothing ever cut the connection"
+        raise ConnectionError("the connection was cut while the meter was being released")
+
+    def abort(self) -> None:
+        self.calls.append("abort")
+        self._cut.set()
+
+
 @pytest.fixture
 def workers():
     """`workers(instrument_id, **kw)` starts a FlukeWorker; every one is shut down and joined at teardown."""
@@ -210,7 +249,7 @@ def test_worker_connects_for_its_own_meter(qtbot, workers):
     worker = workers("fluke123", connect=connect)
     rec, drv = Recorder(worker), Driver(worker)
     drv.refresh.emit()
-    until(qtbot, lambda: rec.args("identity"), timeout=10000)
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
     assert seen["instrument"] == "fluke123" and seen["expect_port"] == "COM6"
     assert (seen["kind"], seen["share"], seen["name"]) == ("gui", True, "FreeScope")
     assert seen["cancel"].is_set() is False
@@ -225,7 +264,7 @@ def test_worker_never_asks_for_another_meter(qtbot, rig, workers):
     worker = workers("fluke123-2")
     rec, drv = Recorder(worker), Driver(worker)
     drv.refresh.emit()
-    until(qtbot, lambda: rec.args("identity"), timeout=10000)
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
     assert rig.port.opens == 0 and rig.port.log == []          # fluke123 on COM6 never spoke
     assert rig.port2.opens == 1 and rig.port2.log[0] == "ID"   # fluke123-2 on COM7 did
 
@@ -308,7 +347,7 @@ def test_worker_reconnects_after_service_restart(qtbot, rig, make_service, worke
     worker = workers()
     rec, drv = Recorder(worker), Driver(worker)
     drv.refresh.emit()
-    until(qtbot, lambda: rec.args("identity"), timeout=10000)
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
     rig.service.stop()
     # both services live in this process, so the old one removes its endpoint file a moment later: wait for
     # that, or the new service's file is the one it removes
@@ -320,8 +359,9 @@ def test_worker_reconnects_after_service_restart(qtbot, rig, make_service, worke
     make_service(lambda resource, ms: FakeTransport(), instruments=[HANTEK, FLUKE, FLUKE2],
                  open_fluke_link=rig.bench.open)
     drv.refresh.emit()
-    until(qtbot, lambda: len(rec.args("identity")) == 2, timeout=15000)
+    until(qtbot, lambda: len(rec.args("done")) == 2, timeout=15000)   # the whole refresh, not only its first read
     assert worker.qthread.isRunning() and len(rec.args("failed")) == 1
+    assert len(rec.args("settings")) == 2 and len(rec.args("readings")) == 2   # the meter was read again
 
 
 def test_worker_runs_the_panel_actions(qtbot, workers, tmp_path):
@@ -361,10 +401,15 @@ def test_poll_readings_repeats_until_stopped(qtbot, workers):
     drv.poll_readings.emit(0.05)
     until(qtbot, lambda: len(rec.args("readings")) >= 3, timeout=5000)
     drv.stop_polling.emit()
+    # `stop_polling` is only queued: a job after it means the worker has handled it and delivered everything
+    # before it, so the count taken below cannot still grow out of a poll that was already on its way
+    drv.read_setup.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
     n = len(rec.args("readings"))
     qtbot.wait(400)
     assert len(rec.args("readings")) == n
-    assert rec.args("failed") == [] and rec.args("busy") == []     # polling never says "busy"
+    assert rec.args("failed") == []
+    assert rec.args("busy") == [(True,), (False,)]            # only that job spoke: polling never says "busy"
 
 
 # ---- closing it --------------------------------------------------------------------------------
@@ -412,6 +457,37 @@ def test_shutdown_is_repeatable_and_needs_no_connection(qtbot, workers):
     worker = workers(connect=lambda *a, **kw: StubMeter())
     assert worker.shutdown(2.0) is True
     assert worker.shutdown(2.0) is True
+
+
+def test_shutdown_drops_results_after_it_began(qtbot, workers):
+    """Results emitted after `shutdown()` began are dropped deliberately. The meter answers a call that was
+    already running - nothing here cuts a stub - but the panel is closing and must hear nothing of it."""
+    meter = GatedCaptureMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("A", False, object(), None)
+    until(qtbot, lambda: meter.in_capture.is_set(), timeout=10000)
+    threading.Timer(0.3, meter.gate.set).start()        # the meter answers while the window is closing
+    assert worker.shutdown(5.0) is True
+    assert worker.qthread.isFinished()
+    qtbot.wait(400)                                    # a late result would have reached the panel by now
+    assert rec.args("captured") == [] and rec.args("done") == []
+    assert rec.args("settings") == [] and rec.args("failed") == []
+
+
+def test_shutdown_cuts_a_release_that_is_not_a_job(qtbot, workers, monkeypatch):
+    """`_release_override()` runs off the override timer, not from `_run`: `shutdown()` has to cut the
+    connection it is waiting for whatever it finds, or the GUI thread waits out its whole timeout."""
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.3)
+    meter = CutReleaseMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    drv = Driver(worker)
+    drv.override.emit()
+    assert meter.releasing.wait(10), "the override timer never released the meter"
+    started = time.monotonic()
+    assert worker.shutdown(5.0) is True
+    assert time.monotonic() - started < 4.0
+    assert "abort" in meter.calls and "release" in meter.calls
 
 
 # ---- ask and override ----------------------------------------------------------------------------
@@ -478,4 +554,4 @@ def test_no_meter_io_while_the_gui_waits(qtbot, rig, workers):
     assert time.monotonic() - started < 0.2                    # the GUI thread never entered the meter
     assert rig.port.entered.wait(10), "the meter was not reached off the GUI thread"
     rig.port.gate.set()
-    until(qtbot, lambda: rec.args("identity"), timeout=10000)
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
