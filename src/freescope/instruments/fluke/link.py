@@ -293,7 +293,10 @@ class SerialLink:
         undisturbed, stop whatever it is doing, find its speed again. The block is not sent again. A Ctrl-C
         that arrived during the settle is raised in place of any other error."""
         held = self._hold_settle()
-        self._abort()
+        try:
+            self._abort()
+        except KeyboardInterrupt as e:
+            held = held or e                    # the drain finished; the resync still runs
         self._resync_after_failure()
         if held is not None and not isinstance(error, KeyboardInterrupt):
             raise held
@@ -349,8 +352,13 @@ class SerialLink:
             # deadline) may have left one running, and a screen may not have sent its first byte yet.
             silent = isinstance(e, ScopeTimeout) and not self._reply_acked
             held = self._hold_settle() if settles else None        # DS and RI may have run: no ESC yet
-            self._abort(reply=None if silent else self._reply_kind, started=self._reply_started,
-                        acked=self._reply_acked)
+            try:
+                self._abort(reply=None if silent else self._reply_kind, started=self._reply_started,
+                            acked=self._reply_acked)
+            except KeyboardInterrupt as interrupt:
+                if not settles:
+                    raise
+                held = held or interrupt        # the drain finished; the resync still runs
             if settles:
                 self._resync_after_failure()        # the reset may have changed the meter's speed
                 if held is not None and not isinstance(e, KeyboardInterrupt):
@@ -388,31 +396,47 @@ class SerialLink:
         `reply` is the kind of reply in progress and `started` whether any byte after its acknowledge has
         arrived (`acked`: whether the acknowledge has been read). A QP can be silent for up to 15 s before its
         first payload byte, so quiet before that byte is not the end of the transfer: wait for it first.
-        Everything is under one deadline. Never hides the original error."""
+        Everything is under one deadline. Never hides the original error.
+
+        Ctrl-C does not cut the drain short, as in `close()`: the first one is held, the drain goes on under
+        its original deadline (at most `_HELD_INTERRUPTS` more are absorbed), and then it is raised."""
+        held: list[KeyboardInterrupt] = []
+
+        def hold(call: Callable[..., Any], *args: Any) -> Any:
+            while True:
+                try:
+                    return call(*args)
+                except KeyboardInterrupt as e:
+                    held.append(e)
+                    if len(held) > _HELD_INTERRUPTS:
+                        raise held[0] from None
+
         try:
-            self._port.write(_ESC + _XON)       # ESC first: it also ends the wait for a PS block
+            hold(self._port.write, _ESC + _XON)     # ESC first: it also ends the wait for a PS block
             deadline = time.monotonic() + _SCREEN_DEADLINE_S
             if reply is Reply.SCREEN and not started:
-                self._await_screen_start(deadline, acked)
+                self._await_screen_start(deadline, acked, lambda size: hold(self._port.read, size))
             while True:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     break
                 self._port.timeout = min(quiet_s, left)     # each read returns what arrived in that time
-                if not self._port.read(4096):
+                if not hold(self._port.read, 4096):
                     break
-            self._port.reset_input_buffer()
+            hold(self._port.reset_input_buffer)
         except Exception as e:
             log.warning("Fluke 123 on %s: abort failed: %s", self.port, e)
+        if held:
+            raise held[0]
 
-    def _await_screen_start(self, deadline: float, acked: bool) -> None:
+    def _await_screen_start(self, deadline: float, acked: bool, read: Callable[[int], bytes]) -> None:
         """Read until the first payload byte of a screen reply, for at most `_SCREEN_FIRST_BYTE_S`. If the
         acknowledge has not been read, its two bytes come first."""
         window = min(deadline, time.monotonic() + _SCREEN_FIRST_BYTE_S)
         wanted = 1 if acked else 3
         while wanted > 0 and (left := window - time.monotonic()) > 0:
             self._port.timeout = left
-            got = self._port.read(1)
+            got = read(1)
             if not got:
                 return                          # the window is over: nothing is coming
             wanted -= len(got)

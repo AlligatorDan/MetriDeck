@@ -401,6 +401,22 @@ def test_abort_waits_for_a_screen_reply_that_has_not_started_to_arrive(delay_s):
     assert port.meter_baud == 1200 and not port.busy
 
 
+def test_a_second_ctrl_c_during_the_abort_does_not_cut_the_drain_short(clock, monkeypatch):
+    """With the screen 14 s late, a second Ctrl-C while the abort waits for it left the meter busy and at 19200
+    after close. The abort finishes its drain, then raises the interrupt."""
+    port = FakeFluke123Port(interrupt_after="QP 0,0", first_byte_delay_s=14.0)
+    link = opened(port)
+    fired = hold_a_second_ctrl_c_during_the_settle(monkeypatch, clock)
+    start = clock.now
+    with pytest.raises(KeyboardInterrupt):
+        link.exchange("QP 0,0", Reply.SCREEN)
+    assert fired and not port.busy and port.in_waiting == 0         # the whole screen was waited for and dropped
+    assert clock.now - start < 60                                   # under the one original deadline
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    link.close()
+    assert port.meter_baud == 1200 and not port.busy and not port.is_open
+
+
 def test_abort_does_not_wait_for_a_first_byte_after_a_reply_that_is_not_a_screen():
     port = FakeFluke123Port(interrupt_after="QS", first_byte_delay_s=14.0)
     link = opened(port)
