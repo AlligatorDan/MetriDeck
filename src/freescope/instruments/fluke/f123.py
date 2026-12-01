@@ -233,6 +233,31 @@ class Fluke123:
         hold = getattr(self._link, "hold", None)
         return contextlib.nullcontext() if hold is None else hold(wait_s)
 
+    def ask_release(self) -> bool:
+        """Ask the meter's current holder to let go (True when it listens for release requests). Through the
+        service only: a meter reached directly has no one to ask."""
+        ask = getattr(self._link, "ask_release", None)
+        return False if ask is None else ask()
+
+    def override(self) -> dict | None:
+        """Take the meter from its holder (FreeScope only), without waiting for it; `release()` lets go again.
+        Nothing is sent to the meter. Returns the revoked holder, or None when nobody was revoked."""
+        over = getattr(self._link, "override", None)
+        return None if over is None else over()
+
+    def release(self) -> None:
+        """Let go of the meter taken by `override()` (a no-op otherwise)."""
+        release = getattr(self._link, "release", None)
+        if release is not None:
+            release()
+
+    def abort(self) -> None:
+        """Cut the connection from another thread while a request is outstanding: nothing is waited for, and
+        the service finishes the transaction it is in by itself."""
+        abort = getattr(self._link, "abort", None)
+        if abort is not None:
+            abort()
+
     def __enter__(self) -> Fluke123:
         return self
 

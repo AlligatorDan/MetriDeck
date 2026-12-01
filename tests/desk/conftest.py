@@ -75,6 +75,13 @@ def _desk_home(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _temp_registry(tmp_path, monkeypatch):
+    """No desk test may read, write or lock the owner's instrument registry: every one gets a private, empty
+    file (as the service tests do). A test that wants meters writes entries into that file itself."""
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+
+
+@pytest.fixture(autouse=True)
 def _no_service_process(monkeypatch):
     """No desk test may start a real scope-service process: fail loudly (also when the code under test
     swallows the error, as the worker does)."""
@@ -98,20 +105,22 @@ _WORKERS: "weakref.WeakSet" = weakref.WeakSet()
 
 @pytest.fixture(scope="session", autouse=True)
 def _track_workers():
-    """Record every ScopeWorker started in the session (checked after each test by `_no_leaked_workers`)."""
+    """Record every worker thread started in the session (checked after each test by `_no_leaked_workers`)."""
     pytest.importorskip("PySide6")
+    from freescope.desk.fluke_worker import FlukeWorker
     from freescope.desk.worker import ScopeWorker
 
-    real = ScopeWorker.start
-
-    def start(self):
-        _WORKERS.add(self)
-        return real(self)
-    ScopeWorker.start = start
+    reals = {cls: cls.start for cls in (ScopeWorker, FlukeWorker)}
+    for cls, real in reals.items():
+        def start(self, real=real):
+            _WORKERS.add(self)
+            return real(self)
+        cls.start = start
     yield _WORKERS
-    ScopeWorker.start = real
+    for cls, real in reals.items():
+        cls.start = real
     running = [w for w in list(_WORKERS) if w.qthread is not None and w.qthread.isRunning()]
-    assert not running, f"{len(running)} scope worker thread(s) still running at the end of the session"
+    assert not running, f"{len(running)} worker thread(s) still running at the end of the session"
 
 
 def _event_threads():
@@ -133,7 +142,7 @@ def _no_leaked_workers(_gc_on_gui_thread, _track_workers):
     events = set(_event_threads()) - before
     problems = []
     if running:
-        problems.append(f"{len(running)} ScopeWorker thread(s) still running after the test")
+        problems.append(f"{len(running)} worker thread(s) still running after the test")
     if events:
         problems.append(f"{len(events)} service event subscription thread(s) still running after the test")
     if problems:

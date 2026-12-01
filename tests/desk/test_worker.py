@@ -18,6 +18,8 @@ from freescope.scope import Scope  # noqa: E402
 from freescope.service.client import RemoteTransport  # noqa: E402
 from freescope.transport import VisaTransport  # noqa: E402
 
+from service import test_slots  # noqa: E402
+
 
 class Driver(QObject):
     """Queued calls into the worker thread, the way the window makes them."""
@@ -45,10 +47,13 @@ class Recorder(QObject):
         self.failed, self.busy, self.released = [], [], []
         self.release_asked = []
         self.finished, self.live_states = [], []
+        self.service_statuses = []
         w.release_asked.connect(self.release_asked.append)
         if hasattr(w, "capture_finished"):
             w.capture_finished.connect(self.on_finished)
             w.live_state.connect(self.on_live_state)
+        if hasattr(w, "service_status"):
+            w.service_status.connect(self.on_service_status)
         w.status_changed.connect(self.on_view)
         w.settings_read.connect(self.on_settings)
         w.progress.connect(self.on_progress)
@@ -60,6 +65,10 @@ class Recorder(QObject):
     @Slot(object)
     def on_view(self, v):
         self.views.append(v)
+
+    @Slot(object)
+    def on_service_status(self, status):
+        self.service_statuses.append(status)
 
     @Slot(dict)
     def on_settings(self, s):
@@ -366,7 +375,7 @@ def test_never_owns_usb_directly(qtbot, desk, monkeypatch):
         raise DsoError("could not start the scope service: test")
     monkeypatch.setattr(launch, "ensure_service", no_service)
     monkeypatch.setattr(VisaTransport, "open", classmethod(direct))
-    monkeypatch.setattr(worker_mod, "fetch_status", lambda ep, timeout_s=1.0: None)   # the poll agrees
+    monkeypatch.setattr(worker_mod, "fetch_status", lambda ep, timeout_s=1.0, **kw: None)   # the poll agrees
     for _ in range(2):
         n = len(rec.busy)
         drv.capture.emit(None)
@@ -722,7 +731,7 @@ def test_capture_finished_once_per_capture(qtbot, desk, monkeypatch):
     service.stop()
     until(qtbot, lambda: rec.failed and rec.failed[-1].startswith("lost connection"))
     monkeypatch.setattr(launch, "ensure_service", no_service)
-    monkeypatch.setattr(worker_mod, "fetch_status", lambda ep, timeout_s=1.0: None)
+    monkeypatch.setattr(worker_mod, "fetch_status", lambda ep, timeout_s=1.0, **kw: None)
     nfail = len(rec.failed)
     drv.capture.emit(None)                              # an outage already reported: no new message ...
     drv.capture.emit(None)
@@ -994,3 +1003,89 @@ def test_startup_settings_read_is_small(qtbot, desk, monkeypatch):
     drv.capture.emit(None)
     until(qtbot, lambda: rec.captured, timeout=10000)
     assert set(rec.captured[0][1]) == set(PANEL_KEYS)
+
+
+# ---- the status of every instrument (Plan 3, Task 1) ----------------------------------------
+
+rig = test_slots.rig            # an in-process service with two simulated Fluke 123 meters
+
+
+def test_status_changed_still_carries_statusview(qtbot, desk):
+    """A1: `status_changed` still carries a `StatusView` and `last_view` is unchanged; behind it the worker
+    now publishes the service's own status, which covers every instrument."""
+    from freescope.desk.status import StatusView
+
+    w, drv, rec, fake, ep, _ = desk
+    drv.capture.emit(None)
+    until(qtbot, lambda: rec.captured, timeout=10000)
+    assert rec.views and all(isinstance(v, StatusView) for v in rec.views)
+    assert w.last_view is rec.views[-1]
+    assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Scope free")
+    until(qtbot, lambda: rec.service_statuses and "instruments" in rec.service_statuses[-1])
+    assert w.last_service_status == rec.service_statuses[-1]
+
+    n = len(rec.service_statuses)
+    nb = RemoteTransport.connect(ep, name="notebook", pid=77, share=True)   # follows changes, not just polls
+    try:
+        until(qtbot, lambda: len(rec.service_statuses) > n, timeout=1500)
+    finally:
+        nb.close()
+
+
+def test_service_status_emitted_for_fluke_only_change(qtbot, rig):
+    """One meter's slot changing is news of its own: the Hantek's `StatusView` never moves."""
+    w = ScopeWorker().start()
+    rec = Recorder(w)
+    holder = None
+    try:
+        until(qtbot, lambda: rec.service_statuses and "instruments" in rec.service_statuses[-1], timeout=8000)
+        idle = rec.service_statuses[-1]["instruments"]["fluke123"]
+        assert (idle["id"], idle["port"], idle["state"]) == ("fluke123", "COM6", "closed")
+        assert idle["holder"] is None and idle["retiring"] is False
+        views = list(rec.views)
+        holder = rig.fluke("A", share=True)                       # a share client, and it takes the meter
+        test_slots.ok(test_slots.fcall(holder, {"op": "acquire"}))
+        until(qtbot, lambda: (rec.service_statuses[-1]["instruments"]["fluke123"]["holder"] or {}).get("name")
+                          == "A", timeout=8000)
+        assert rec.views == views          # nothing about the Hantek changed, and its share client locks nothing
+        assert w.last_service_status == rec.service_statuses[-1]
+        assert w.last_view is views[-1]
+    finally:
+        if holder is not None:
+            holder.close()
+        w.shutdown()
+        assert w.qthread.wait(5000)
+
+
+@pytest.fixture
+def v1_service(monkeypatch):
+    """The in-process service exactly as an older one answers: no `protocol` field ever reaches it."""
+    from freescope.service import server
+
+    real_hello = server.ScopeService._op_hello
+    real_subscribe = server.ScopeService._serve_subscriber
+
+    def without_protocol(header):
+        return {k: v for k, v in header.items() if k != "protocol"}
+
+    def hello(self, conn, header, payload=b""):
+        return real_hello(self, conn, without_protocol(header), payload)
+
+    def subscribe(self, conn, header):
+        return real_subscribe(self, conn, without_protocol(header))
+
+    monkeypatch.setattr(server.ScopeService, "_op_hello", hello)
+    monkeypatch.setattr(server.ScopeService, "_serve_subscriber", subscribe)
+
+
+def test_hantek_against_v1_service_unchanged(qtbot, v1_service, desk):
+    """A service older than protocol 2 keeps today's behaviour: the capture works, the status is the v1 dict,
+    and the Hantek page shows what it always showed."""
+    w, drv, rec, fake, ep, _ = desk
+    drv.capture.emit(None)
+    until(qtbot, lambda: rec.captured, timeout=10000)
+    assert rec.failed == []
+    assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Scope free")
+    assert rec.service_statuses
+    assert all("instruments" not in s and "protocol" not in s for s in rec.service_statuses)
+    assert set(rec.service_statuses[-1]) == {"usb", "resource", "holder", "waiting", "clients"}

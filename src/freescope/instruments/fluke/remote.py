@@ -110,6 +110,26 @@ class ServiceFlukeLink(FlukeLink):
     def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
         return self.transport.hold(wait_s=wait_s)
 
+    def ask_release(self) -> bool:
+        """Ask the meter's holder to let go. True when it listens for release requests."""
+        return self.transport.ask_release()
+
+    def override(self) -> dict | None:
+        """Pre-empt the holder (FreeScope only) and take the meter; `close()` or `release()` lets go again.
+
+        It needs no access to the meter and does not queue for it, so it works while another program holds it.
+        """
+        return self.transport.override()
+
+    def release(self) -> None:
+        """Let go of the meter taken by `override()` (a no-op otherwise)."""
+        self.transport.release()
+
+    def abort(self) -> None:
+        """Cut the connection from another thread, while a request is outstanding: the service finishes the
+        transaction by itself and this does not wait for the meter."""
+        self.transport.abort()
+
     def close(self) -> None:
         self.transport.close()
 

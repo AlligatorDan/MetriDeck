@@ -22,6 +22,7 @@ from ..service import launch
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint, read_endpoint, service_dir
 from ..service.launch import fetch_status
+from ..service.protocol import PROTOCOL
 from . import changes as ch
 from . import status as st
 from .status import StatusView
@@ -37,12 +38,14 @@ class Cancelled(Exception):
     """Raised from the capture progress callback after cancel(), so the library drains and restores."""
 
 
-def _is_outage(e: BaseException) -> bool:
+def is_outage(e: BaseException) -> bool:
+    """The error says the service or the instrument is gone, not that what we asked was refused."""
     return isinstance(e, ScopeNotFound) or (isinstance(e, DsoError) and str(e).startswith(_OUTAGE))
 
 
 class ScopeWorker(QObject):
-    status_changed = Signal(object)        # StatusView
+    status_changed = Signal(object)        # StatusView, the Hantek's place in the service's status
+    service_status = Signal(object)        # the service's own status dict, every instrument (None: no service)
     settings_read = Signal(dict)
     diagnostic_error = Signal(str)
     capture_stage = Signal(str)            # fixed, non-sensitive capture phase
@@ -77,6 +80,7 @@ class ScopeWorker(QObject):
         self._scope: Scope | None = None
         self._gen = 0                       # bumped on every (dis)connect: stale events are ignored
         self._view: StatusView | None = None
+        self._latest_status: dict | None = None   # the service's own status dict, every instrument
         self._outage: str | None = None     # "service" / "scope": reported, no slot has succeeded since
         self._stopping = threading.Event()  # shutdown(): run nothing more
         self._job_lock = threading.Lock()   # job id/kind/active and the cancel token change together
@@ -230,8 +234,10 @@ class ScopeWorker(QObject):
                     log.warning("could not start the scope service: %s", e)
                     raise DsoError("could not start the scope service") from e
             try:
+                # protocol 2: the status and the events then cover every instrument. A service that speaks
+                # an older one answers its own way (the hello negotiates it), so this never needs a fallback.
                 transport = RemoteTransport.connect(ep, name="FreeScope", kind="gui", wait_s=5,
-                                                    pid=self.me_pid)
+                                                    pid=self.me_pid, protocol=PROTOCOL)
                 break
             except DsoError as e:       # the service may have idle-stopped since it was found: once more
                 if given is None and attempt == 0 and str(e).startswith("lost connection to the scope service"):
@@ -250,12 +256,30 @@ class ScopeWorker(QObject):
             raise
         self._scope = scope
         self._settings_stale = True
+        try:
+            self._publish_status(scope.transport.status())   # every instrument, not only the Hantek's view
+        except BaseException:  # noqa: BLE001 - the events and the next poll bring the status as well
+            pass
         return scope
 
     @property
     def last_view(self) -> StatusView | None:
         """The most recent status view (the window reads it once after connecting its slots)."""
         return self._view
+
+    @property
+    def last_service_status(self) -> dict | None:
+        """The most recent status dict from the service: `instruments` for every meter as well (None: no
+        service, or one too old to say). Read it once, then follow `service_status`."""
+        return self._latest_status
+
+    def _publish_status(self, status: dict | None) -> None:
+        """The service's own status, whenever it changes: a meter being taken changes no `StatusView`, and
+        the instrument list and the meter panels still have to show it."""
+        if status == self._latest_status:
+            return
+        self._latest_status = status
+        self.service_status.emit(status)
 
     def _set_view(self, view: StatusView) -> None:
         if view != self._view:
@@ -267,29 +291,32 @@ class ScopeWorker(QObject):
         return self._view
 
     @staticmethod
-    def _service_endpoint() -> tuple[Endpoint | None, dict | None]:
+    def _service_endpoint(protocol: int = 1) -> tuple[Endpoint | None, dict | None]:
         """(endpoint, status) of the running service, or (None, None). Never starts it."""
         try:
             ep = read_endpoint(service_dir())
-            status = fetch_status(ep) if ep is not None else None
+            status = fetch_status(ep, protocol=protocol) if ep is not None else None
         except Exception:  # noqa: BLE001 - no service is a status, not an error
             return None, None
         return (ep, status) if status is not None else (None, None)
 
-    @classmethod
-    def _service_status(cls) -> dict | None:
-        return cls._service_endpoint()[1]
-
     @Slot()
     def _poll(self) -> None:
-        if self._cleaned or self._scope is not None:
+        if self._cleaned:
             return
-        status = self._service_status()
-        if self._scope is None:
-            self._set_view(st.view(status, self.me_pid))
-            if status is not None and self._outage == "service":
-                self._outage = None         # the service is back: Live may reconnect
-                                            # (a "scope" outage waits for the user: it would repeat)
+        if self._scope is not None:
+            # connected: the event stream carries the status, but a quiet read every 2 s keeps it true
+            try:
+                self._publish_status(self._scope.transport.status())
+            except BaseException:  # noqa: BLE001 - a lost connection reports itself
+                pass
+            return
+        _, status = self._service_endpoint(protocol=PROTOCOL)
+        self._set_view(st.view(status, self.me_pid))
+        self._publish_status(status)
+        if status is not None and self._outage == "service":
+            self._outage = None         # the service is back: Live may reconnect
+                                        # (a "scope" outage waits for the user: it would repeat)
 
     @Slot(int, object)
     def _on_event(self, gen: int, ev: dict) -> None:
@@ -297,6 +324,7 @@ class ScopeWorker(QObject):
             return
         kind = ev.get("event")
         if kind == "status":
+            self._publish_status(ev.get("status"))
             view = st.view(ev.get("status"), self.me_pid)
             self._set_view(view)
             self._track_holder(view.holder)
@@ -383,7 +411,7 @@ class ScopeWorker(QObject):
         if isinstance(e, Preempted):        # taken over for good: this client is finished
             self._drop()
             msg = str(e)
-        elif _is_outage(e):
+        elif is_outage(e):
             self._job_error = str(e)
             self._lost(str(e), "scope" if isinstance(e, ScopeNotFound) else "service", quiet)
             if live:
