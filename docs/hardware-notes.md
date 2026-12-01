@@ -503,7 +503,7 @@ DC staircase on A from −1.4 to −2.5 V in 12 steps; 500 mV/div, DC, zero at t
 - `DS` (default setup) worked: the text went from the owner's `A V 500mV B V 2 V T:500µs MANUAL` to `A mV 200mV T: 10µs AUTO`.
 - `WD` / `WT` set the clock (`test_hw_clock_sync`; it read 1995-01-02 before).
 - A `QW` cut off part-way, followed by close, leaves the meter at 1200 baud, once the abort waits out the transfer (`test_hw_link_left_at_1200`; see the note on ESC above).
-- **Unexplained, twice:** the first command after opening (an `IS`, and later a `QS`), sent right after `PC 19200` was acknowledged, got no acknowledge within 10 s; the next session worked. Both came after a few minutes of no traffic. Twelve raw open/switch/query cycles and eight FreeScope opens in a row did not reproduce it.
+- **The meter honours XOFF from the PC.** Three times the first command after a baud change (an `IS` after opening, a `QS` after opening, a `QS` after `DS`) got no acknowledge within 10 s, after a few minutes of no traffic. On the meter: `XOFF`, then `ID`, got nothing for 2 s; `XON` then released the reply; and an `XON` in front of a command does no harm. So a stray 0x13, presumably noise while the port changes speed, silences the meter until it hears XON. FreeScope sends XON in front of every command and after every ESC.
 
 ## F6. Not yet verified on the real meter
 

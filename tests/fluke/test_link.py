@@ -131,7 +131,7 @@ def test_ctrl_c_during_the_restore_in_close_still_leaves_1200():
     write = port.write
 
     def interrupted_once(data):
-        if data == b"PC 1200\r":
+        if data == b"\x11PC 1200\r":
             port.write = write
             raise KeyboardInterrupt                          # the meter never gets it
         return write(data)
@@ -186,7 +186,7 @@ def test_bytes_command_is_sent_exactly_as_given():
     write = port.write
     port.write = lambda data: (written.append(bytes(data)), write(data))[1]
     assert link.exchange(b"IS\r", Reply.LINE) == b"13416"
-    assert written == [b"IS\r"]
+    assert written == [b"\x11IS\r"]        # XON first
 
 
 def test_line_reply_is_paced(clock):
@@ -332,7 +332,7 @@ def test_retry_backs_off_and_clears_input_before_each_resend(clock):
     clock.sleeps.clear()
     link.exchange("QW 11", Reply.BLOCKS, retry_rejected=True)
     assert clock.sleeps[:3] == [0.3, 0.6, 1.2]
-    sends = [i for i, event in enumerate(events) if event == b"QW 11\r"]
+    sends = [i for i, event in enumerate(events) if event == b"\x11QW 11\r"]
     assert len(sends) == 4 and all(events[i - 1] == "reset" for i in sends[1:])
 
 
@@ -408,6 +408,15 @@ def test_program_setup_sends_the_block_unchanged_and_settles(clock):
     assert port.setup == block and clock.now - start >= 2.0
     assert link.exchange("QS", Reply.SETUP) == block
     assert port.first_command_after_block_ack_s() >= 2.0
+
+
+def test_a_stray_xoff_does_not_silence_the_meter():
+    """Seen on the bench: the meter honours XOFF from the host, and a stray 0x13 left it silent."""
+    link = fake_link()
+    port = link._port
+    port.write(b"\x13")                                     # e.g. noise while the baud rate changed
+    assert port.held
+    assert link.exchange("IS", Reply.LINE).isdigit()        # the XON in front of the command releases it
 
 
 @pytest.mark.parametrize("reaches_host", [False, True])

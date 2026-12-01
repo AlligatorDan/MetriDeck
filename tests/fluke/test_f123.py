@@ -327,11 +327,11 @@ def test_default_setup_and_reset_resync(clock, monkeypatch, method, command, res
         monkeypatch.setattr(time, "sleep", lambda s: (events.append(s), clock.sleep(s))[1])
         getattr(meter, method)()
         meter.auto_set()
-        sent = events.index(command.encode("ascii") + b"\r")
+        sent = events.index(b"\x11" + command.encode("ascii") + b"\r")
         settle = events.index(2.0)
         assert sent < settle
         assert not any(isinstance(event, bytes) for event in events[sent + 1:settle])   # nothing while it settles
-        assert settle < events.index(b"ID\r") < events.index(b"AS\r")
+        assert settle < events.index(b"\x11ID\r") < events.index(b"\x11AS\r")
         assert events.count(2.0) == 1
         assert port.meter_baud == 19200 and port.log[-1] == "AS"
 
@@ -363,8 +363,8 @@ def test_ctrl_c_during_the_reset_settle_still_leaves_1200(clock, monkeypatch, ca
         port.write = lambda data: (writes.append((clock.now, bytes(data))), write(data))[1]
         monkeypatch.setattr(time, "sleep", interrupted)
         meter.reset()
-    sent_at = next(t for t, data in writes if data == b"RI\r")
-    assert all(t >= sent_at + 2.0 for t, data in writes if data != b"RI\r")   # the settle was waited out
+    sent_at = next(t for t, data in writes if data == b"\x11RI\r")
+    assert all(t >= sent_at + 2.0 for t, data in writes if data != b"\x11RI\r")   # the settle was waited out
     assert port.meter_baud == 1200 and not port.is_open
     assert not [r for r in caplog.records if r.levelname == "WARNING"]
 

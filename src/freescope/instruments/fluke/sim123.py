@@ -56,6 +56,7 @@ class FakeFluke123Port:
         self.write_timeout: float | None = 1.0
         self.is_open = True
         self.xonxoff = False
+        self.held = False                           # the meter received XOFF: it sends nothing until XON
         # the meter
         self.meter_baud = meter_baud
         self.mode = mode                            # "scope", "trend" or "roll"
@@ -100,11 +101,20 @@ class FakeFluke123Port:
 
     @property
     def in_waiting(self) -> int:
-        return len(self._output)
+        return 0 if self.held else len(self._output)
 
     def write(self, data: bytes) -> int:
         self._check_open()
         data = bytes(data)
+        if len(data) > 1 and data.startswith(b"\x1b"):     # ESC, then more: as two writes
+            return self.write(data[:1]) + self.write(data[1:])
+        if self._block is None and self.baudrate == self.meter_baud:
+            for byte in data:                       # XON/XOFF from the host: the real meter honours them
+                if byte in (0x11, 0x13):
+                    self.held = byte == 0x13
+            data = data.replace(b"\x11", b"").replace(b"\x13", b"")
+            if not data:
+                return 1
         if self.fail_next_write_of is not None and data == self.fail_next_write_of.encode("ascii") + b"\r":
             self.fail_next_write_of = None
             raise OSError("Write timeout")
@@ -179,6 +189,8 @@ class FakeFluke123Port:
         self._reads_before_interrupt -= 1
 
     def _deliver(self, size: int) -> bytes:
+        if self.held:                               # stopped by an XOFF from the host: nothing arrives
+            return b""
         out = bytearray()
         waited = 0.0
         while len(out) < size and self._output:

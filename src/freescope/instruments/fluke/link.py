@@ -19,6 +19,9 @@ log = logging.getLogger(__name__)
 DEFAULT_BAUD = 1200            # the meter's speed at power-on, and how every session leaves it
 TRANSFER_BAUD = 19200
 _ESC = b"\x1b"
+# The meter honours XOFF from the host: one stray 0x13 (noise while the baud rate changes, or bytes sent at
+# the wrong speed) silences it until XON. Every command and ESC goes after an XON, which it otherwise ignores.
+_XON = b"\x11"
 _XON_XOFF = b"\x11\x13"
 
 _REPLY_DEADLINE_S = 10.0
@@ -234,7 +237,7 @@ class SerialLink:
         if self._port.in_waiting:
             log.debug("Fluke 123 on %s: dropping %d stray bytes", self.port, self._port.in_waiting)
             self._port.reset_input_buffer()
-        self._port.write(wire)
+        self._port.write(_XON + wire)
         return self._read_ack(deadline)
 
     def _abort(self, quiet_s: float = _QUIET_S) -> None:
@@ -243,7 +246,7 @@ class SerialLink:
         pauses up to about 1 s between bands), and does not hear commands until it has. Never hides the
         original error."""
         try:
-            self._port.write(_ESC)
+            self._port.write(_ESC + _XON)       # ESC first: it also ends the wait for a PS block
             deadline = time.monotonic() + _SCREEN_DEADLINE_S
             self._port.timeout = quiet_s        # each read returns what arrived in that time
             while self._port.read(4096) and time.monotonic() < deadline:

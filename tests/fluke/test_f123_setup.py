@@ -162,7 +162,7 @@ def test_save_then_load_sends_identical_bytes(meter, wire, saved):
     port.setup = TREND                                  # the meter was changed after the save
     wire.clear()
     meter.load_setup(str(saved))
-    assert wire == [b"PS\r", SCOPE]                     # the recorded block, byte for byte, and no more
+    assert wire == [b"\x11PS\r", SCOPE]                     # the recorded block, byte for byte, and no more
     assert port.setup == SCOPE
     meter.status()
     assert port.first_command_after_block_ack_s() >= 2.0
