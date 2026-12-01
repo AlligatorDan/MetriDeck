@@ -313,6 +313,28 @@ def test_trend_pair_with_one_marker_is_nan_both_ends(trend_meter):
     assert record.step_s == 0.5
 
 
+def test_trend_start_counts_the_unfilled_slots_between_filled_ones(trend_meter):
+    # pairs 0, 1 and 3 hold no value (invalid) but keep their slots in the time grid; 2 and 4 are filled
+    counts = [255, 255, 255, 255, 10, 20, 255, 255, 30, 40]
+    port_of(trend_meter).replies["QW 10"] = qw_reply(counts, **TREND)
+    record = trend_meter.trend("A")
+    assert len(record.minimum) == 5 and record.step_s == 0.5
+    assert record.meter_stamp == datetime(1995, 1, 1, 0, 14, 24)
+    assert record.meter_start == datetime(1995, 1, 1, 0, 14, 21, 500000)       # 5 slots x 0.5 s back, not 2
+
+
+def test_trend_start_ignores_slots_after_the_last_filled_one(trend_meter):
+    counts = [10, 20, 255, 255, 30, 40, 255, 255, 255, 255]
+    port_of(trend_meter).replies["QW 10"] = qw_reply(counts, **TREND)
+    assert trend_meter.trend("A").meter_start == datetime(1995, 1, 1, 0, 14, 22, 500000)    # 3 slots
+
+
+def test_trend_start_of_a_record_with_nothing_in_it_is_its_stamp(trend_meter):
+    port_of(trend_meter).replies["QW 10"] = qw_reply([255, 255, 255, 255], **TREND)
+    record = trend_meter.trend("A")
+    assert record.meter_start == record.meter_stamp == datetime(1995, 1, 1, 0, 14, 24)
+
+
 def test_each_trend_record_takes_its_own_scaling(trend_meter):
     # a TrendPlot rescales itself mid-run and its time step doubles as it fills
     names = ("qw10_trend_sweep_01.bin", "qw10_trend_long.bin")

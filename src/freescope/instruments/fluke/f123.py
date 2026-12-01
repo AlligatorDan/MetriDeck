@@ -278,8 +278,11 @@ class Fluke123:
             raise ProtocolError("Fluke TrendPlot record does not hold min/max pairs")
         pairs = self._scaled(admin, block).reshape(-1, 2)
         pairs[~sample_mask(block, trend=True).reshape(-1, 2).all(axis=1)] = np.nan
-        filled = int((block.values.reshape(-1, 2) != block.invalid).all(axis=1).sum())
-        start = admin.stamp - timedelta(seconds=filled * admin.x_resolution) if admin.stamp else None
+        # Pairs that hold no value keep their slots in the time grid, so the record spans up to the last
+        # filled slot, not as many slots as there are filled pairs.
+        populated = np.flatnonzero((block.values.reshape(-1, 2) != block.invalid).all(axis=1))
+        filled = int(populated[-1]) + 1 if len(populated) else 0
+        start =admin.stamp - timedelta(seconds=filled * admin.x_resolution) if admin.stamp else None
         return TrendRecord(channel, admin.y_unit, admin.x_resolution, start,
                            minimum=pairs[:, 0].copy(), maximum=pairs[:, 1].copy(), meter_stamp=admin.stamp)
 
