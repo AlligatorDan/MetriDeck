@@ -19,7 +19,7 @@ from freescope.fake import FakeTransport
 from freescope.instruments import registry
 from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke import link as link_module
-from freescope.instruments.registry import add_instrument, load_instruments
+from freescope.instruments.registry import add_instrument, load_instruments, remove_instrument
 from freescope.service import launch, server
 from freescope.service.server import ScopeService
 from freescope.waveform import Capture
@@ -634,6 +634,35 @@ def test_fluke_group_i_beats_the_port_variable_when_direct(configured, monkeypat
     assert result.exit_code == 2 and direct_opens == ["COM7"]       # the named meter's port
     result = run(*args, "--port", "COM8", "id")
     assert direct_opens == ["COM7", "COM8"]                         # --port is as it was
+
+
+def repoint_without_reload(ident, port):
+    """The registry on disk changes; the running service has not been told."""
+    remove_instrument(ident)
+    add_instrument("fluke123", port, id=ident)
+
+
+@pytest.mark.parametrize("args", [
+    ["fluke", "--port", "COM6", "id"],
+    ["fluke", "--port", "COM6", "clear-memory", "--yes"],
+    ["fluke", "--port", "COM6", "power", "off"],
+    ["fluke", "--port", "com6", "reset"],
+    ["fluke", "id"],
+    ["-i", "fluke123", "fluke", "id"],
+    ["-i", "fluke123", "measure", "A", "main"],
+])
+def test_a_meter_the_service_has_on_another_port_is_not_touched(make_service, direct_opens, args):
+    """`--port COM6` (or the registry) says COM6, but the running service still has that id on COM7."""
+    add_instrument("fluke123", "COM7")
+    service = make_service()
+    repoint_without_reload("fluke123", "COM6")
+    result = run(*args)
+    assert result.exit_code == 2, result.output
+    assert ("instrument 'fluke123' is on COM7 in the running service, not COM6 (the registry changed; run "
+            "freescope-cli instruments list)") in result.stderr
+    assert result.stdout == ""
+    assert service.bench.asked == [] and direct_opens == []             # not a byte to the meter on COM7
+    assert service.service.status_v2()["clients"] == []
 
 
 def test_fluke_group_unconfigured_port_is_direct(service, direct_opens):

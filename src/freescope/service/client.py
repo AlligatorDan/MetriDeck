@@ -65,10 +65,11 @@ class RemoteTransport:
                 share: bool = False, resource: str | None = None, wait_s: float | None = None,
                 timeout_ms: int = 3000,
                 on_wait: Callable[[dict], None] | None = None,
-                instrument: str | None = None, protocol: int = 1,
+                instrument: str | None = None, protocol: int = 1, serial_port: str | None = None,
                 cancel: threading.Event | None = None,
                 on_socket: Callable[[socket.socket], None] | None = None) -> "RemoteTransport":
-        """Connect and say hello. `instrument` (None: the Hantek) needs `protocol` 2.
+        """Connect and say hello. `instrument` (None: the Hantek) needs `protocol` 2. With `serial_port` (also
+        protocol 2) the service refuses the hello unless it has the instrument on that port.
 
         `cancel` and `on_socket` let another thread end a connect that is blocked, a `hello` queued for the
         lock included: it sets `cancel`, then closes every socket `on_socket` was given, and the connect
@@ -89,6 +90,8 @@ class RemoteTransport:
             header["protocol"] = protocol
         if instrument is not None:
             header["instrument"] = instrument       # left out for the default: null is no instrument
+        if serial_port is not None:
+            header["port"] = serial_port
         try:
             reply, _ = self._request(header, waits=True)
             self.client_id = reply.get("client_id")

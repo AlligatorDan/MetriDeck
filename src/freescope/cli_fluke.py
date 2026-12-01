@@ -202,8 +202,11 @@ def _command_name(ctx: click.Context) -> str:
     return " ".join(["freescope-cli", *reversed(names)])
 
 
-def _connect(ctx: click.Context, instrument: str) -> Fluke123:
-    """The configured meter `instrument` through the service, queueing for it if another program has it."""
+def _connect(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
+    """The configured meter `config` through the service, queueing for it if another program has it. The
+    service refuses if it has that id on another port than `config` says (it has not reloaded the registry): a
+    command meant for one meter never reaches another."""
+    instrument = config.id
     noticed = []
 
     def on_wait(holder):
@@ -213,7 +216,8 @@ def _connect(ctx: click.Context, instrument: str) -> Fluke123:
         click.echo(f"waiting for {holder.get('name', '?')} (PID {holder.get('pid', '?')}) to finish with the "
                    f"meter ({instrument})…" if holder else f"waiting for the meter ({instrument})…", err=True)
 
-    return Fluke123.connect(instrument, name=_command_name(ctx), wait_s=ctx.obj["wait_scope"], on_wait=on_wait)
+    return Fluke123.connect(instrument, name=_command_name(ctx), wait_s=ctx.obj["wait_scope"], on_wait=on_wait,
+                            expect_port=config.port)
 
 
 def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
@@ -222,7 +226,7 @@ def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
         return Fluke123.connect(fake=True, fake_mode=_fake_mode())
     if ctx.obj["direct"]:
         return Fluke123.connect(direct=True, port=config.port)
-    return _connect(ctx, config.id)
+    return _connect(ctx, config)
 
 
 def _direct_port(ctx: click.Context) -> str:
@@ -239,9 +243,9 @@ def _configured_meters() -> list[InstrumentConfig]:
     return [config for config in load_instruments() if config.model == _MODEL]
 
 
-def _service_instrument(ctx: click.Context) -> str | None:
-    """The id of the configured meter the `fluke` group reaches through the service, or None if it is to open
-    the serial port itself: with --direct, or with a port no configured meter is on."""
+def _service_instrument(ctx: click.Context) -> InstrumentConfig | None:
+    """The configured meter the `fluke` group reaches through the service, or None if it is to open the serial
+    port itself: with --direct, or with a port no configured meter is on."""
     if ctx.obj["fluke_direct"]:
         return None
     port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
@@ -250,20 +254,20 @@ def _service_instrument(ctx: click.Context) -> str | None:
         raise click.UsageError(f"-i must name a Fluke for the fluke commands, not {selected.id!r}", ctx)
     meters = _configured_meters()
     if port:
-        on_port = next((c.id for c in meters if c.port == normalize_port(port)), None)
-        if named and on_port != selected.id:                # never guess which of the two meters was meant
+        on_port = next((c for c in meters if c.port == normalize_port(port)), None)
+        if named and (on_port is None or on_port.id != selected.id):     # never guess which meter was meant
             raise click.UsageError(f"-i {selected.id} is on {selected.port}, but --port says {port}: leave one "
                                    f"of them out, or add --direct to open {port} itself", ctx)
         return on_port
     if named:
-        return selected.id
+        return selected
     if not meters:
         raise click.UsageError(f"{_NO_FLUKE} (or give --port, or set {_PORT_ENV}, to open a serial port "
                                "directly; --fake uses a simulated meter instead)", ctx)
     if len(meters) > 1:
         raise click.UsageError(f"several Fluke meters are configured ({', '.join(c.id for c in meters)}): choose "
                                "one with freescope-cli -i NAME fluke ...", ctx)
-    return meters[0].id
+    return meters[0]
 
 
 def _open(ctx: click.Context) -> Fluke123:

@@ -140,7 +140,7 @@ class Fluke123:
                 fake: bool = False, fake_mode: str = "scope", name: str | None = None, kind: str = "client",
                 share: bool = False, wait_s: float | None = None,
                 on_wait: Callable[[dict | None], None] | None = None,
-                cancel: threading.Event | None = None,
+                expect_port: str | None = None, cancel: threading.Event | None = None,
                 on_socket: Callable[[socket.socket], None] | None = None) -> Fluke123:
         """The configured meter `instrument`, through the FreeScope service (started on demand), which lets
         several programs take turns. With `fake` a simulated meter of this program's own. With `direct` the
@@ -148,7 +148,9 @@ class Fluke123:
 
         `name`, `kind`, `share`, `wait_s` and `on_wait` are as for `Scope.open`: a `client` that does not
         `share` holds the meter until it is closed (and queues for it here); the others take it for one
-        command, or for a `hold()`. `cancel` and `on_socket` are as for `RemoteTransport.connect`."""
+        command, or for a `hold()`. `expect_port`: the serial port the caller believes the meter is on (it read
+        the registry, or was told a port); the service refuses the connection if it has the meter on another.
+        `cancel` and `on_socket` are as for `RemoteTransport.connect`."""
         if fake:
             return cls.open(None, fake=True, fake_mode=fake_mode)
         from ...service import launch
@@ -166,7 +168,7 @@ class Fluke123:
             try:
                 link = ServiceFlukeLink.connect(
                     ep, instrument, name=name or Path(sys.argv[0]).stem or "python", kind=kind, share=share,
-                    wait_s=wait_s, on_wait=on_wait, cancel=cancel, on_socket=on_socket)
+                    wait_s=wait_s, on_wait=on_wait, expect_port=expect_port, cancel=cancel, on_socket=on_socket)
             except DsoError as e:
                 # the service may have idle-stopped between finding it and the hello: find/start it once more
                 if attempt == 0 and str(e).startswith("lost connection to the scope service"):

@@ -371,6 +371,49 @@ def test_non_hantek_requires_protocol_2(rig, protocol):
 
 # ---- Fluke ops ------------------------------------------------------------------------------------
 
+def hello_for(rig, **fields):
+    """The reply to a protocol-2 hello for the meter on COM6, lifetime unless said otherwise."""
+    sock = connect(rig.ep)
+    sock.settimeout(10)
+    rig.sockets.append(sock)
+    header = hello_header(rig.ep, **{"name": "N", "protocol": 2, "instrument": "fluke123", **fields})
+    return call(sock, header)[0]
+
+
+@pytest.mark.parametrize("port, shown", [("COM7", "COM7"), ("com9", "COM9"), ("\\\\.\\COM7", "COM7")])
+def test_hello_for_another_port_than_the_slots_is_refused_before_anything(rig, port, shown):
+    holder = rig.fluke("A")
+    ok(call(holder, {"op": "acquire"}))                       # a lifetime hello would queue behind this
+    reply = hello_for(rig, port=port)
+    assert reply == {"ok": False, "error": "DsoError", "message":
+                     f"instrument 'fluke123' is on COM6 in the running service, not {shown} (the registry "
+                     "changed; run freescope-cli instruments list)"}
+    assert names(rig.status()["clients"]) == ["A"] and rig.meter_status()["waiting"] == []
+    assert rig.port.opens == 0 and holder_name(rig.meter_status()) == "A"
+
+
+@pytest.mark.parametrize("port", ["COM6", "com6", "\\\\.\\COM6", None])
+def test_hello_for_the_slots_port_is_accepted(rig, port):
+    assert hello_for(rig, port=port)["ok"] is True
+    assert holder_name(rig.meter_status()) == "N"
+
+
+@pytest.mark.parametrize("fields, shown", [
+    ({"port": 6}, "bad port"),
+    ({"instrument": "hantek", "port": "COM6"}, "'hantek' is on no serial port"),
+])
+def test_hello_with_a_port_that_cannot_be_checked_is_refused(rig, fields, shown):
+    reply = hello_for(rig, **fields)
+    assert reply["ok"] is False and shown in reply["message"]
+    assert rig.status()["clients"] == []
+
+
+def test_protocol_1_hello_ignores_a_port(rig):
+    sock = rig.scope("old", port="COM7")
+    assert names(rig.service.status_v1()["clients"]) == ["old"]
+    ok(call(sock, {"op": "bye"}))
+
+
 def test_fluke_exchange_is(rig):
     f = rig.fluke()
     reply, data = ok(exchange(f, "IS"))

@@ -58,10 +58,11 @@ class ServiceFlukeLink(FlukeLink):
     @classmethod
     def connect(cls, ep: Endpoint, instrument: str, *, name: str, kind: str = "client", share: bool = False,
                 wait_s: float | None = None, on_wait: Callable[[dict | None], None] | None = None,
-                cancel: threading.Event | None = None,
+                expect_port: str | None = None, cancel: threading.Event | None = None,
                 on_socket: Callable[[socket.socket], None] | None = None) -> ServiceFlukeLink:
         """A connection to the meter `instrument`. Nothing is sent to the meter. A `client` that does not
-        `share` queues for it and holds it until `close()`; the others take no lock here. `cancel` and
+        `share` queues for it and holds it until `close()`; the others take no lock here. With `expect_port`
+        the service refuses the connection, before any lock, unless it has the meter on that port. `cancel` and
         `on_socket` are as for `RemoteTransport.connect`."""
         if instrument == HANTEK.id:                 # its hello would queue for the scope
             raise DsoError(f"{instrument!r} is the oscilloscope, not a Fluke meter")
@@ -74,7 +75,7 @@ class ServiceFlukeLink(FlukeLink):
             raise DsoError(_OLD_SERVICE)
         transport = RemoteTransport.connect(
             ep, name=name, kind=kind, share=share, wait_s=wait_s, on_wait=on_wait, instrument=instrument,
-            protocol=2, cancel=cancel, on_socket=on_socket)
+            protocol=2, serial_port=expect_port, cancel=cancel, on_socket=on_socket)
         return cls(transport, transport.model)
 
     @property

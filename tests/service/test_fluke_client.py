@@ -313,9 +313,10 @@ def test_connect_passes_its_arguments_on(monkeypatch):
     monkeypatch.setattr(ServiceFlukeLink, "connect", classmethod(link))
     on_wait = print
     with pytest.raises(DsoError, match="enough"):
-        Fluke123.connect("fluke123-2", name="N", kind="gui", share=True, wait_s=4.0, on_wait=on_wait)
+        Fluke123.connect("fluke123-2", name="N", kind="gui", share=True, wait_s=4.0, on_wait=on_wait,
+                         expect_port="COM7")
     assert seen == {"instrument": "fluke123-2", "name": "N", "kind": "gui", "share": True, "wait_s": 4.0,
-                    "on_wait": on_wait, "cancel": None, "on_socket": None}
+                    "on_wait": on_wait, "cancel": None, "on_socket": None, "expect_port": "COM7"}
 
 
 def test_connect_closes_the_link_it_cannot_use(monkeypatch):
@@ -333,6 +334,16 @@ def test_connect_closes_the_link_it_cannot_use(monkeypatch):
     with pytest.raises(DsoError, match="not as a Fluke 123"):
         Fluke123.connect()
     assert closed == [1]
+
+
+def test_connect_expecting_another_port_is_refused(rig, meters, starts):
+    for expect in (None, "com6"):
+        assert meters(expect_port=expect).identity.startswith("FLUKE 123")
+    with pytest.raises(DsoError, match="is on COM6 in the running service, not COM7"):
+        meters(expect_port="COM7")
+    with pytest.raises(DsoError, match="is on COM6 in the running service, not COM7"):
+        ServiceFlukeLink.connect(rig.ep, "fluke123", name="L", expect_port="COM7")
+    assert rig.meter_status()["holder"] is None and starts == []
 
 
 def test_flukerejected_reraised_with_all_fields(rig, meters):

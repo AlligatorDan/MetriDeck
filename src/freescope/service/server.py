@@ -27,7 +27,8 @@ from typing import Callable
 from ..errors import DsoError, ScopeNotFound, ScopeTimeout
 from ..instruments.fluke.codec import parse_setup
 from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
-from ..instruments.registry import HANTEK, RELOAD_LOCKED, InstrumentConfig, RegistryLocked, registry_lock
+from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, RegistryLocked, normalize_port,
+                                    registry_lock)
 from ..transport import Transport
 from .broker import Broker, ClientInfo
 from .endpoint import Endpoint, InstanceLocked, instance_lock, remove_endpoint, service_dir, write_endpoint
@@ -805,6 +806,10 @@ class ScopeService:
         instrument = h.get("instrument", HANTEK.id)
         if instrument != HANTEK.id and protocol < PROTOCOL:
             raise DsoError(f"the instrument {instrument!r} needs protocol {PROTOCOL}")
+        # the serial port the client believes the instrument is on (protocol 2 only)
+        expected = h.get("port") if protocol >= PROTOCOL else None
+        if expected is not None and not isinstance(expected, str):
+            raise DsoError(f"bad port {expected!r}")
         resource = h.get("resource")
         owned = self._resource          # single attribute read: never wait for a USB op here
         if instrument == HANTEK.id and resource is not None and owned is not None and resource != owned:
@@ -819,7 +824,10 @@ class ScopeService:
             configured = self._instrument_ids_locked()          # without the retiring ones
             if instrument not in configured:                    # refused before any lock is taken
                 raise DsoError(f"no instrument named {instrument!r} (configured: {', '.join(configured)})")
-            conn.slot = None if instrument == HANTEK.id else self._slots[instrument]
+            slot = None if instrument == HANTEK.id else self._slots[instrument]
+            if expected is not None:                            # refused before anything is bound or taken
+                self._check_port(instrument, slot, expected)
+            conn.slot = slot
             conn.protocol = protocol
             conn.client = c
             reply = {"ok": True, "client_id": c.id}
@@ -840,6 +848,17 @@ class ScopeService:
                 conn.send(error_header(e))
                 raise _Closed() from e
         return reply, b""
+
+    @staticmethod
+    def _check_port(instrument: str, slot: InstrumentSlot | None, expected: str) -> None:
+        """The client resolved `instrument` against a registry that may be newer than this service's slots: a
+        command meant for the meter on one port must never reach the meter on another."""
+        expected = normalize_port(expected)
+        if slot is None:
+            raise DsoError(f"instrument '{instrument}' is on no serial port in the running service, not {expected}")
+        if slot.config.port != expected:
+            raise DsoError(f"instrument '{instrument}' is on {slot.config.port} in the running service, not "
+                           f"{expected} (the registry changed; run freescope-cli instruments list)")
 
     def _instrument_ids_locked(self) -> list[str]:
         ids = [HANTEK.id]
