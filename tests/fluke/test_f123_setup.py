@@ -15,6 +15,8 @@ from freescope.instruments.fluke import Fluke123
 from freescope.instruments.fluke.codec import parse_setup
 from freescope.instruments.fluke.setup_map_123 import decode_settings
 
+from .wire import sent
+
 SIM = files("freescope.instruments.fluke") / "sim_data/123"
 SCOPE = (SIM / "qs_scope.bin").read_bytes()
 TREND = (SIM / "qs_trend.bin").read_bytes()
@@ -149,7 +151,7 @@ def test_a_saved_setup_without_settings_still_loads(meter, wire, saved):
     saved.write_text(json.dumps(data), encoding="utf-8")
     wire.clear()
     meter.load_setup(saved)
-    assert wire == [b"\x11PS\r", SCOPE]                     # the block, verbatim
+    assert sent(wire) == [b"\x11PS\r", SCOPE]               # the block, verbatim
 
 
 @pytest.mark.parametrize("name, expected", [
@@ -181,7 +183,7 @@ def test_save_then_load_sends_identical_bytes(meter, wire, saved):
     port.setup = TREND                                  # the meter was changed after the save
     wire.clear()
     meter.load_setup(str(saved))
-    assert wire == [b"\x11PS\r", SCOPE]                     # the recorded block, byte for byte, and no more
+    assert sent(wire) == [b"\x11PS\r", SCOPE]               # the recorded block, byte for byte, and no more
     assert port.setup == SCOPE
     meter.status()
     assert port.first_command_after_block_ack_s() >= 2.0

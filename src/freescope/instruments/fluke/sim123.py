@@ -69,6 +69,7 @@ class FakeFluke123Port:
         self.busy = False                           # a binary reply is unfinished: only ESC is heard
         self.escapes = 0
         self.log: list[str] = []                    # the commands the meter received
+        self.writes: list[bytes] = []               # every write call the host made, as made
         # faults to inject
         self.replies: dict[str, bytes] = {}         # payload (after the ack) to send for a command
         self.reject_next: list[int] = []            # acknowledges for the next commands, which then do nothing
@@ -81,7 +82,7 @@ class FakeFluke123Port:
         self._garbled = 0
         self._deaf = False
         self.fail_next_write_of: str | None = None
-        self.lose_cr_of_next: str | None = None     # this command arrives without its CR
+        self.lose_cr_of_next: str | list[str] | None = None     # these commands lose their CR, once each
         self.reset_resets_baud = reset_resets_baud  # the manual says both
         self.pace_s = pace_s
         self.xon_xoff_reaches_host = False          # the driver passes the meter's XOFF/XON on
@@ -98,6 +99,7 @@ class FakeFluke123Port:
         self._cut_short = False
         self._block: bytearray | None = None        # collecting the block that follows PS
         self._reads_before_interrupt: int | None = None
+        self._typed = bytearray()                   # what the host wrote since the last CR or ESC, at any speed
         self._block_acked_at: float | None = None
         self._after_block_s: float | None = None
 
@@ -107,11 +109,19 @@ class FakeFluke123Port:
     def in_waiting(self) -> int:
         return 0 if self.held else len(self._output)
 
+    def flush(self) -> None:
+        self._check_open()
+
     def write(self, data: bytes) -> int:
         self._check_open()
         data = bytes(data)
+        self.writes.append(data)
+        return self._write(data)
+
+    def _write(self, data: bytes) -> int:
         if len(data) > 1 and data.startswith(b"\x1b"):     # ESC, then more: as two writes
-            return self.write(data[:1]) + self.write(data[1:])
+            return self._write(data[:1]) + self._write(data[1:])
+        line = self._completes_line(data)           # the command this write ends with its CR, if any
         if self._block is None and self.baudrate == self.meter_baud:
             for byte in data:                       # XON/XOFF from the host: the real meter honours them
                 if byte in (0x11, 0x13):
@@ -119,9 +129,11 @@ class FakeFluke123Port:
             data = data.replace(b"\x11", b"").replace(b"\x13", b"")
             if not data:
                 return 1
-        if self.lose_cr_of_next is not None and data == self.lose_cr_of_next.encode("ascii") + b"\r":
-            self.lose_cr_of_next, data = None, data[:-1]       # bench fault: the meter missed the CR
-        if self.fail_next_write_of is not None and data == self.fail_next_write_of.encode("ascii") + b"\r":
+        if line is not None and self._lose_cr(line):
+            if len(data) == 1:
+                return 1                            # written byte by byte: the CR is the byte that goes missing
+            data = data[:-1]                        # written whole: all but the CR arrives
+        if line is not None and line == self.fail_next_write_of:
             self.fail_next_write_of = None
             raise OSError("Write timeout")
         if self.interrupt_after_ps_ack and self._block is not None and data != b"\x1b":
@@ -143,6 +155,28 @@ class FakeFluke123Port:
                 self._input = bytearray(rest)
                 self._command(line.decode("ascii", "replace"))
         return len(data)
+
+    def _completes_line(self, data: bytes) -> str | None:
+        """The command the host has now written in full (all of it in one write, or its last byte, the CR)."""
+        typed = self._typed
+        if data == b"\x1b":
+            typed.clear()
+            return None
+        typed += data
+        if not typed.endswith(b"\r"):
+            return None
+        line = bytes(typed[:-1]).decode("ascii", "replace")
+        typed.clear()
+        return line.replace("\x11", "")
+
+    def _lose_cr(self, line: str) -> bool:
+        """True, once, for a command that is to lose its CR (bench fault: the meter hears the rest and waits)."""
+        lost = [self.lose_cr_of_next] if isinstance(self.lose_cr_of_next, str) else list(self.lose_cr_of_next or ())
+        if line not in lost:
+            return False
+        lost.remove(line)
+        self.lose_cr_of_next = lost or None
+        return True
 
     def read(self, size: int = 1) -> bytes:
         self._check_open()

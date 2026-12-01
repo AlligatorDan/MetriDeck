@@ -12,8 +12,10 @@ import pytest
 
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke.codec import split_waveform
-from freescope.instruments.fluke.link import Reply, SerialLink
+from freescope.instruments.fluke.link import _CHAR_GAP_S, Reply, SerialLink
 from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
+
+from .wire import sent, sent_lines
 
 SIM = files("freescope.instruments.fluke") / "sim_data/123"
 
@@ -128,12 +130,13 @@ def test_ctrl_c_after_pc_was_accepted_closes_at_1200(clock, monkeypatch):
 def test_ctrl_c_during_the_restore_in_close_still_leaves_1200():
     link = fake_link()
     port = link._port
-    write = port.write
+    write, sent = port.write, bytearray()
 
     def interrupted_once(data):
-        if data == b"\x11PC 1200\r":
+        sent.extend(data)
+        if sent.endswith(b"PC 1200\r"):
             port.write = write
-            raise KeyboardInterrupt                          # the meter never gets it
+            raise KeyboardInterrupt                          # the meter never gets the CR
         return write(data)
 
     port.write = interrupted_once
@@ -182,18 +185,17 @@ def test_exchange_shapes():
 
 def test_bytes_command_is_sent_exactly_as_given():
     link = fake_link()
-    port, written = link._port, []
-    write = port.write
-    port.write = lambda data: (written.append(bytes(data)), write(data))[1]
+    port = link._port
+    port.writes.clear()
     assert link.exchange(b"IS\r", Reply.LINE) == b"13416"
-    assert written == [b"\x11IS\r"]        # XON first
+    assert sent(port.writes) == [b"\x11IS\r"]        # XON first
 
 
 def test_line_reply_is_paced(clock):
     link = fake_link()
     clock.sleeps.clear()
     link.exchange("IS", Reply.LINE)
-    assert clock.sleeps == [0.2]
+    assert [seconds for seconds in clock.sleeps if seconds != _CHAR_GAP_S] == [0.2]
 
 
 def test_stale_input_is_dropped_before_a_command():
@@ -259,6 +261,35 @@ def test_close_recovers_a_meter_still_mid_transfer():
     port.busy = True                                        # as if the abort itself had been cut off
     link.close()
     assert port.meter_baud == 1200 and not port.is_open
+
+
+# ---- pacing ---------------------------------------------------------------------------------------------
+
+def test_every_command_is_written_one_byte_at_a_time(clock):
+    """Bench, 2026-11-30: at 19200 baud the meter misheard 7-10 % of commands sent whole, and none sent one
+    byte at a time with about 15 ms between the bytes (0 in 600)."""
+    link = fake_link()
+    port = link._port
+    port.writes.clear()
+    clock.sleeps.clear()
+    assert link.exchange("QM 11", Reply.LINE)
+    assert port.writes == [bytes([byte]) for byte in b"\x11QM 11\r"]
+    assert clock.sleeps.count(0.01) == len(b"\x11QM 11\r") - 1          # a gap between the bytes, not after the last
+
+
+def test_a_setup_block_is_written_whole_and_so_is_escape():
+    """The block is flow-controlled by the meter, and ESC must not wait behind a paced command."""
+    link = fake_link()
+    port = link._port
+    port.writes.clear()
+    block = sim_data("qs_trend.bin")
+    link.program_setup(block)
+    assert [write for write in port.writes if len(write) > 1] == [block]
+    port.writes.clear()
+    port.lose_cr_of_next = "IS"
+    with pytest.raises(ScopeTimeout):
+        link.exchange("IS", Reply.LINE)                     # unanswered: aborted with ESC
+    assert port.writes.count(b"\x1b\x11") == 1
 
 
 # ---- rejections and retries ---------------------------------------------------------------------------
@@ -331,9 +362,10 @@ def test_retry_backs_off_and_clears_input_before_each_resend(clock):
     port.reject_next = [1, 1, 1]
     clock.sleeps.clear()
     link.exchange("QW 11", Reply.BLOCKS, retry_rejected=True)
-    assert clock.sleeps[:3] == [0.3, 0.6, 1.2]
-    sends = [i for i, event in enumerate(events) if event == b"\x11QW 11\r"]
-    assert len(sends) == 4 and all(events[i - 1] == "reset" for i in sends[1:])
+    assert [seconds for seconds in clock.sleeps if seconds != _CHAR_GAP_S][:3] == [0.3, 0.6, 1.2]
+    sends = [(i, line) for i, line in sent_lines(events) if line == b"\x11QW 11\r"]
+    first_bytes = [i for i, _ in sends]     # position of each command's last write; its first is 6 earlier
+    assert len(sends) == 4 and all(events[i - 7] == "reset" for i in first_bytes[1:])
 
 
 @pytest.mark.parametrize("acks, retry", [([2], True), ([1], False)])

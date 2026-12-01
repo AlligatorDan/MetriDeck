@@ -20,6 +20,8 @@ from freescope.instruments.fluke.codec import decode_epson
 from freescope.instruments.fluke.f123 import READING_FIELDS, MeterStatus
 from freescope.instruments.fluke.sim123 import FakeFluke123Port
 
+from .wire import sent_lines
+
 SIM = files("freescope.instruments.fluke") / "sim_data/123"
 MAIN_SUB = ["A.main", "A.sub", "B.main", "B.sub"]
 
@@ -318,21 +320,22 @@ def test_register_range_checked_before_sending(meter, register):
 
 @pytest.mark.parametrize("resets_baud", [False, True])
 @pytest.mark.parametrize("method, command", [("default_setup", "DS"), ("reset", "RI")])
-def test_default_setup_and_reset_resync(clock, monkeypatch, method, command, resets_baud):
+def test_default_setup_and_reset_resync(clock, method, command, resets_baud):
     with Fluke123.open(None, fake=True) as meter:
-        port, events = port_of(meter), []
+        port, times = port_of(meter), []
         port.reset_resets_baud = resets_baud                # the manual says both
+        port.writes.clear()
         write = port.write
-        port.write = lambda data: (events.append(bytes(data)), write(data))[1]
-        monkeypatch.setattr(time, "sleep", lambda s: (events.append(s), clock.sleep(s))[1])
+        port.write = lambda data: (times.append(clock.now), write(data))[1]
+        clock.sleeps.clear()
         getattr(meter, method)()
         meter.auto_set()
-        sent = events.index(b"\x11" + command.encode("ascii") + b"\r")
-        settle = events.index(2.0)
-        assert sent < settle
-        assert not any(isinstance(event, bytes) for event in events[sent + 1:settle])   # nothing while it settles
-        assert settle < events.index(b"\x11ID\r") < events.index(b"\x11AS\r")
-        assert events.count(2.0) == 1
+        lines = [(times[position], data) for position, data in sent_lines(port.writes)]
+        by_name = {data.strip(b"\x11\r"): at for at, data in lines if data.startswith(b"\x11")}
+        assert by_name[b"ID"] >= by_name[command.encode("ascii")] + 2.0 - 1e-6     # nothing while it settles
+        assert [data for _, data in lines if data.startswith(b"\x11")][-1] == b"\x11AS\r"
+        assert by_name[b"AS"] > by_name[b"ID"]
+        assert sum(abs(seconds - 2.0) < 1e-6 for seconds in clock.sleeps) == 1     # one settle, not two
         assert port.meter_baud == 19200 and port.log[-1] == "AS"
 
 
@@ -350,7 +353,7 @@ def test_ctrl_c_during_the_reset_settle_still_leaves_1200(clock, monkeypatch, ca
     interrupts = [KeyboardInterrupt]            # Ctrl-C once, part-way into the 2 s settle
 
     def interrupted(seconds):
-        if seconds == 2.0 and interrupts:
+        if abs(seconds - 2.0) < 1e-6 and interrupts:
             clock.sleep(0.5)
             raise interrupts.pop()
         clock.sleep(seconds)
@@ -358,13 +361,15 @@ def test_ctrl_c_during_the_reset_settle_still_leaves_1200(clock, monkeypatch, ca
     with pytest.raises(KeyboardInterrupt), Fluke123.open(None, fake=True) as meter:
         port = port_of(meter)
         port.reset_resets_baud = resets_baud
-        writes = []
+        port.writes.clear()
+        times = []
         write = port.write
-        port.write = lambda data: (writes.append((clock.now, bytes(data))), write(data))[1]
+        port.write = lambda data: (times.append(clock.now), write(data))[1]
         monkeypatch.setattr(time, "sleep", interrupted)
         meter.reset()
-    sent_at = next(t for t, data in writes if data == b"\x11RI\r")
-    assert all(t >= sent_at + 2.0 for t, data in writes if data != b"\x11RI\r")   # the settle was waited out
+    lines = [(times[position], data) for position, data in sent_lines(port.writes)]
+    sent_at = next(t for t, data in lines if data == b"\x11RI\r")
+    assert all(t >= sent_at + 2.0 - 1e-6 for t, data in lines if data != b"\x11RI\r")   # the settle was waited out
     assert port.meter_baud == 1200 and not port.is_open
     assert not [r for r in caplog.records if r.levelname == "WARNING"]
 

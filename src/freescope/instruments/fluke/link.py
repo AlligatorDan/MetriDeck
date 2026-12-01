@@ -36,6 +36,12 @@ _SETTLE_S = 2.0                # after a setup block
 _RETRIED_ACKS = (1, 3, 4)      # a 123 that is busy re-acquiring refuses a good query, sometimes twice
 _RETRY_PAUSES_S = (0.3, 0.6, 1.2)
 _CONFIRM_S = 2.0               # for an acknowledge that is asked for again if it does not come
+# A command goes out one byte at a time with a gap between the bytes. Bench, 2026-11-30: at 19200 baud
+# the meter misheard 7 to 10 % of commands sent whole (acknowledge 1, or no answer until ESC); sent one
+# byte at a time about 15 ms apart there were none in 600, and at 1200 baud none in 401. The sleep is asked
+# for 10 ms because on Windows with Python 3.10 a sleep that short lasts about 15 ms, which is the gap that
+# was measured. A PS block is not paced (the meter flow-controls it) and neither is ESC.
+_CHAR_GAP_S = 0.01
 
 _NOT_IN_THIS_STATE = "execution error: the command is not valid in the meter's present state"
 _TRENDPLOT_HINT = " (for example TrendPlot is off)"     # for readings and waveforms only
@@ -255,7 +261,12 @@ class SerialLink:
         if self._port.in_waiting:
             log.debug("Fluke 123 on %s: dropping %d stray bytes", self.port, self._port.in_waiting)
             self._port.reset_input_buffer()
-        self._port.write(_XON + wire)
+        command = _XON + wire
+        for i in range(len(command)):
+            if i:
+                time.sleep(_CHAR_GAP_S)
+            self._port.write(command[i:i + 1])
+            self._port.flush()
         return self._read_ack(deadline)
 
     def _abort(self, quiet_s: float = _QUIET_S) -> None:
