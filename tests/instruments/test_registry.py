@@ -113,7 +113,7 @@ def test_hantek_cannot_be_removed(reg):
 
 @pytest.mark.parametrize("content", [
     b"not json{", b"\xff\xfe\x00garbage", b"[]", b'{"instruments": []}', b'{"format": 2, "instruments": []}',
-    b'{"format": 1}', b'{"format": 1, "instruments": {}}'])
+    b'{"format": 1}', b'{"format": 1, "instruments": {}}', b'{"format": true, "instruments": []}'])
 def test_registry_tolerates_bad_file(reg, caplog, content):
     reg.write_bytes(content)
     with caplog.at_level(logging.WARNING, logger="freescope"):
@@ -127,6 +127,34 @@ def test_registry_tolerates_bad_file(reg, caplog, content):
         with pytest.raises(ValueError):
             mutate()
         assert reg.read_bytes() == content                 # never overwritten
+
+
+def test_a_file_held_open_for_a_moment_is_read_and_written_after_a_retry(reg, monkeypatch):
+    """Task 1 review: Windows refuses a file another program has open; a lenient read then dropped every meter."""
+    _write(reg, _entry())
+    monkeypatch.setattr(registry, "_SHARING_PAUSE_S", 0.0)
+    real_read, real_replace = Path.read_bytes, os.replace
+    refusals = {"read": 2, "replace": 2}
+
+    def read_bytes(self):
+        if self == reg and refusals["read"]:
+            refusals["read"] -= 1
+            raise PermissionError(13, "in use", str(self))
+        return real_read(self)
+
+    def replace(src, dst):
+        if Path(dst) == reg and refusals["replace"]:
+            refusals["replace"] -= 1
+            raise PermissionError(13, "in use", str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(os, "replace", replace)
+    assert load_instruments(reg) == [HANTEK, InstrumentConfig("fluke123", "fluke123", "COM6")]
+    add_instrument("fluke123", "COM7", path=reg)
+    assert refusals == {"read": 0, "replace": 0}
+    monkeypatch.undo()
+    assert [c.port for c in load_instruments(reg)] == [None, "COM6", "COM7"]
 
 
 def test_registry_tolerates_bad_file_entries(reg, caplog):

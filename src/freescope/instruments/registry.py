@@ -20,6 +20,18 @@ _FORMAT = 1
 _PORT = re.compile(r"COM[1-9][0-9]{0,2}")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _LOCK_WAIT_S = 5.0
+_SHARING_TRIES = 10            # Windows refuses a file another program has open for a moment (a reader, a
+_SHARING_PAUSE_S = 0.1         # virus scanner, OneDrive): try again for up to a second before giving up
+
+
+def _retry_sharing(action):
+    for attempt in range(_SHARING_TRIES):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == _SHARING_TRIES - 1:
+                raise
+            time.sleep(_SHARING_PAUSE_S)
 
 
 @dataclass(frozen=True)
@@ -83,13 +95,13 @@ def load_instruments(path: Path | None = None, *, strict: bool = False) -> list[
         log.warning("%s: %s; ignored", path, message)
 
     try:
-        data = json.loads(path.read_bytes().decode("utf-8-sig"))
+        data = json.loads(_retry_sharing(path.read_bytes).decode("utf-8-sig"))
     except FileNotFoundError:
         return [HANTEK]
     except (OSError, ValueError) as e:
         invalid(f"cannot read the instrument list: {e}", e)
         return [HANTEK]
-    if not (isinstance(data, dict) and data.get("format") == _FORMAT
+    if not (isinstance(data, dict) and type(data.get("format")) is int and data["format"] == _FORMAT
             and isinstance(data.get("instruments"), list)):
         invalid(f"not an instrument list of format {_FORMAT}")
         return [HANTEK]
@@ -133,7 +145,7 @@ def _save(path: Path, configured: list[InstrumentConfig]) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")       # only the lock holder writes
     try:
         tmp.write_bytes(json.dumps(data, indent=2).encode("utf-8"))
-        os.replace(tmp, path)
+        _retry_sharing(lambda: os.replace(tmp, path))
     finally:
         tmp.unlink(missing_ok=True)
 
