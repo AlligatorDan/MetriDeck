@@ -6,33 +6,60 @@ import shlex
 import socket
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from ..errors import DsoError
 from ..instruments.registry import instruments_path
 from .endpoint import Endpoint, read_endpoint, service_dir
-from .protocol import raise_for, recv_msg, send_msg
+from .protocol import check_cancel, raise_for, recv_msg, register_socket, send_msg
 
 
-def fetch_status(ep: Endpoint, timeout_s: float = 1.0) -> dict | None:
-    """The service's status through a one-way subscription (not a client), or None if it does not answer."""
+# Throughout, `cancel` and `on_socket` are those of `RemoteTransport.connect`: a cancelled call raises
+# `DsoError("cancelled")`, never "no service", so nothing is started or asked again on its account.
+
+def _watched(cancel: threading.Event | None, on_socket: Callable[[socket.socket], None] | None) -> dict:
+    """`cancel` and `on_socket` as arguments to pass on: none at all when neither was given."""
+    if cancel is None and on_socket is None:
+        return {}
+    return {"cancel": cancel, "on_socket": on_socket}
+
+
+def fetch_status(ep: Endpoint, timeout_s: float = 1.0, *, protocol: int = 1,
+                 cancel: threading.Event | None = None,
+                 on_socket: Callable[[socket.socket], None] | None = None) -> dict | None:
+    """The service's status through a one-way subscription (not a client: it never takes a lock), or None
+    if it does not answer. With `protocol` 2 a service that speaks it shows every instrument; an older one
+    answers with its protocol-1 status."""
+    check_cancel(cancel)
+    request = {"op": "subscribe", "token": ep.token, "client_id": None}
+    if protocol >= 2:
+        request["protocol"] = protocol
+    status = None
     try:
         with socket.create_connection(("127.0.0.1", ep.port), timeout=timeout_s) as sock:
+            register_socket(sock, cancel, on_socket)
             sock.settimeout(timeout_s)
-            send_msg(sock, {"op": "subscribe", "token": ep.token, "client_id": None})
+            send_msg(sock, request)
             raise_for(recv_msg(sock)[0])
             event, _ = recv_msg(sock)
-            return event.get("status")
+            status = event.get("status")
     except (OSError, ValueError, DsoError):
-        return None
+        pass
+    check_cancel(cancel)
+    return status
 
 
-def find_service(directory: Path | None = None) -> Endpoint | None:
+def find_service(directory: Path | None = None, *, cancel: threading.Event | None = None,
+                 on_socket: Callable[[socket.socket], None] | None = None) -> Endpoint | None:
     """The running service's endpoint, or None (no file, or a stale one nobody answers on)."""
+    check_cancel(cancel)
     directory = directory if directory is not None else service_dir()
     ep = read_endpoint(directory)
-    if ep is None or fetch_status(ep) is None:
+    if ep is None or fetch_status(ep, **_watched(cancel, on_socket)) is None:
+        check_cancel(cancel)
         return None
     return ep
 
@@ -44,7 +71,8 @@ def _executable() -> str:
 
 
 def start_service(directory: Path | None = None, *, timeout_s: float = 10.0,
-                  extra_args: list[str] = ()) -> Endpoint:
+                  extra_args: list[str] = (), cancel: threading.Event | None = None,
+                  on_socket: Callable[[socket.socket], None] | None = None) -> Endpoint:
     """Start the service as a detached background process and wait until it answers.
 
     The environment variable FREESCOPE_SERVICE_EXTRA_ARGS (e.g. "--fake --no-tray --idle-minutes 1") is split
@@ -65,6 +93,7 @@ def start_service(directory: Path | None = None, *, timeout_s: float = 10.0,
         subprocess.Popen(args, creationflags=creationflags, env=env, cwd=str(directory),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          close_fds=True)
+    check_cancel(cancel)
     try:
         try:
             spawn(flags | breakaway)
@@ -76,14 +105,20 @@ def start_service(directory: Path | None = None, *, timeout_s: float = 10.0,
         raise DsoError(f"could not start the scope service: {e}") from e
     deadline = time.monotonic() + timeout_s
     while True:
-        ep = find_service(directory)
+        check_cancel(cancel)
+        ep = find_service(directory, **_watched(cancel, on_socket))
         if ep is not None:
             return ep
         if time.monotonic() >= deadline:
             raise DsoError(f"the scope service did not start within {timeout_s:g} s; "
                            f"see {directory / 'service.log'}")
-        time.sleep(0.1)
+        if cancel is None:
+            time.sleep(0.1)
+        else:
+            cancel.wait(0.1)
 
 
-def ensure_service(directory: Path | None = None) -> Endpoint:
-    return find_service(directory) or start_service(directory)
+def ensure_service(directory: Path | None = None, *, cancel: threading.Event | None = None,
+                   on_socket: Callable[[socket.socket], None] | None = None) -> Endpoint:
+    watched = _watched(cancel, on_socket)
+    return find_service(directory, **watched) or start_service(directory, **watched)

@@ -14,7 +14,6 @@ import itertools
 import json
 import logging
 import os
-import re
 import secrets
 import select
 import socket
@@ -32,8 +31,8 @@ from .broker import Broker, ClientInfo
 from .endpoint import Endpoint, remove_endpoint, service_dir, write_endpoint
 from .events import EventHub, Subscriber
 from .guard import TransferGuard
-from .protocol import (PROTOCOL, drain_payload, error_header, recv_header, recv_msg, recv_payload,
-                       send_msg)
+from .protocol import (FLUKE_COMMAND, PROTOCOL, drain_payload, error_header, recv_header, recv_msg,
+                       recv_payload, send_msg)
 from .slots import InstrumentSlot
 
 log = logging.getLogger("freescope.service")
@@ -41,7 +40,6 @@ log = logging.getLogger("freescope.service")
 _OK = {"ok": True}
 
 STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters still being waited for
-_FLUKE_COMMAND = re.compile(r"[A-Z]{2}( [ -~]*)?")        # one command, no CR or LF (use with fullmatch)
 # Not through fluke_exchange: a setup block, the baud rate, the commands the meter must settle after and
 # power off and on. Each has an operation that does the whole job, or is not available through the service.
 _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
@@ -888,7 +886,7 @@ class ScopeService:
         timeout_s, retry = h.get("timeout_s"), h.get("retry_rejected", False)
         if payload or "command_hex" in h:
             raise DsoError("fluke_exchange takes a text command only, no raw bytes")
-        if not isinstance(command, str) or not _FLUKE_COMMAND.fullmatch(command):
+        if not isinstance(command, str) or not FLUKE_COMMAND.fullmatch(command):
             raise DsoError(f"fluke_exchange: {command!r} is not one Fluke command")
         if command[:2] in _RESERVED_COMMANDS:
             raise DsoError(f"fluke_exchange does not send {command[:2]}: it has an operation of its own, "

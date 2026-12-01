@@ -4,6 +4,7 @@ ends with the meter back at 1200 baud.
 """
 from __future__ import annotations
 
+import contextlib
 import enum
 import logging
 import time
@@ -124,6 +125,10 @@ class SerialLink:
         self._reply_acked = False
         self._reply_started = False
         self._settle_end: float | None = None       # when the meter may be spoken to again after an action
+
+    def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
+        """Nothing to take: a direct link has no broker, and the port is this program's alone."""
+        return contextlib.nullcontext()
 
     # ---- session ----------------------------------------------------------------------------------
 

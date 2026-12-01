@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import struct
+import threading
+from collections.abc import Callable
 
 from ..errors import (DsoError, FlukeRejected, NoTrigger, Preempted, ProtocolError, ScopeBusy,
                       ScopeNotFound, ScopeTimeout)
@@ -18,8 +21,31 @@ MAX_HEADER = 1 << 16
 # local process can make the service allocate, so it stays close to that.
 MAX_PAYLOAD = 1 << 16
 
+# What `fluke_exchange` takes: one command, no CR or LF (use with fullmatch).
+FLUKE_COMMAND = re.compile(r"[A-Z]{2}( [ -~]*)?")
+
 WIRE_ERRORS = {cls.__name__: cls for cls in (DsoError, ScopeNotFound, ScopeTimeout, ProtocolError,
                                              NoTrigger, ScopeBusy, Preempted)}
+
+
+def check_cancel(cancel: threading.Event | None) -> None:
+    """Raise if the owner of a connect has cancelled it."""
+    if cancel is not None and cancel.is_set():
+        raise DsoError("cancelled")
+
+
+def register_socket(sock: socket.socket, cancel: threading.Event | None,
+                    on_socket: Callable[[socket.socket], None] | None) -> None:
+    """Give a socket opened during a connect to its owner, who may close it from another thread to end a
+    blocked read. The owner sets `cancel` first and then closes. The socket is handed over before `cancel`
+    is looked at, so whichever of the two comes second closes it."""
+    try:
+        if on_socket is not None:
+            on_socket(sock)
+        check_cancel(cancel)
+    except BaseException:
+        sock.close()
+        raise
 
 
 def send_msg(sock: socket.socket, header: dict, payload: bytes = b"") -> None:
