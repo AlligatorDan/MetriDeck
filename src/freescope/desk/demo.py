@@ -54,6 +54,7 @@ def session():
     """Use a new endpoint owned by this process for the lifetime of the demo."""
     from ..fake import FakeTransport
     from ..instruments.fluke.sim123 import fake_link
+    from ..instruments.registry import load_instruments
     from ..service.server import ScopeService
 
     saved = {key: os.environ.get(key) for key in ENV_KEYS}
@@ -65,9 +66,13 @@ def session():
             fake.closed = False
             return fake
 
+        # `load_registry` is what a reload reads: without it the demo's service keeps the meters it started
+        # with, and Add instrument in the demo would only work after a restart. `open_fluke_link` answers every
+        # meter with a simulated one, so a meter added in the demo is a meter the demo can actually use.
         service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None,
                                instruments=[HANTEK_ENTRY, SIMULATED_METER],
-                               open_fluke_link=lambda config: fake_link())
+                               open_fluke_link=lambda config: fake_link(),
+                               load_registry=lambda: load_instruments(registry_path(), strict=True))
         try:
             cfg = configure(demo_root(), endpoint_dir=endpoint_dir)
             service.start()
@@ -95,6 +100,8 @@ def sample(library: Library):
 def install_controls(win) -> None:
     from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QToolBar
 
+    # the demo answers its own simulated meters, so Add instrument must not go looking for real ones
+    win.instruments_page.set_demo(True)
     win.setWindowTitle(win.windowTitle() + " — Demo")
     win.library_tab.folders_button.hide()
     bar = QToolBar("Demo guide", win)

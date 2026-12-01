@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
 from . import colours
+from .add_instrument import AddInstrumentDialog
 from .fluke_panel import FlukePanel
 from .status import StatusView, instrument_view, view
 
@@ -165,6 +166,8 @@ class InstrumentsPage(QWidget):
         self._dark = True                              # the theme the window is using, for a panel built later
         self._service: dict | None = None              # the last status the window passed in, and who we are
         self._me_pid = 0
+        self.demo = False                              # `freescope --demo`: its own meters, nothing to scan for
+        self.add_dialog: AddInstrumentDialog | None = None   # the "+ Add instrument…" dialog, while it is open
 
         self.instrument_list = InstrumentList()
         self.instrument_list.setMinimumWidth(LIST_WIDTH)
@@ -219,6 +222,35 @@ class InstrumentsPage(QWidget):
         """Reread the instrument list: a new meter gets a panel, one that went away or changed its model or
         port is shut down and rebuilt, and one that is untouched keeps its panel, its worker and its plot."""
         self.set_instruments(load_instruments())
+
+    def set_demo(self, demo: bool) -> None:
+        """`freescope --demo` has meters of its own, so the Add dialog must not go looking for real ones."""
+        self.demo = bool(demo)
+        if self.add_dialog is not None:
+            self.add_dialog.set_demo(self.demo)
+
+    def open_add_dialog(self) -> None:
+        """The "+ Add instrument…" row. One dialog at a time: it changes the instrument list itself (off the
+        GUI thread) and tells us when it has, which is where a new meter gets its panel and a removed one
+        loses it - its meter thread stopped and its saves drained before the page goes."""
+        if self.add_dialog is not None:
+            self.add_dialog.raise_()
+            self.add_dialog.activateWindow()
+            return
+        dialog = AddInstrumentDialog(demo=self.demo, parent=self)
+        dialog.message.connect(self.message)
+        dialog.change_finished.connect(self._on_instruments_changed)
+        dialog.finished.connect(self._closed_add_dialog)
+        self.add_dialog = dialog
+        dialog.show()
+
+    def _closed_add_dialog(self) -> None:
+        self.add_dialog = None
+
+    def _on_instruments_changed(self, note: str) -> None:
+        if note:
+            self.message.emit(note)
+        self.reload()
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
         wanted = {config.id: config for config in items if config.id != HANTEK.id}
@@ -309,7 +341,10 @@ class InstrumentsPage(QWidget):
 
     def shutdown(self) -> None:
         """Close the page: every meter's thread is stopped first, so no capture can arrive after the saves
-        are drained, then every page is left to finish the saves it started."""
+        are drained, then every page is left to finish the saves it started. Its Add dialog goes with them:
+        it is a window of its own, and left open it would be the last window of the program."""
+        if self.add_dialog is not None:
+            self.add_dialog.close()
         self.stop_workers()
         for panel in list(self.panels.values()) + self._closing:
             panel.shutdown()

@@ -234,11 +234,9 @@ class MainWindow(QMainWindow):
         self.instruments_page.capture_saved.connect(self.report_tab.on_capture_saved)
         self.instruments_page.message.connect(self.show_message)
         self.instruments_page.selected.connect(lambda _ident: self._on_instrument_changed())
-        # Task 3 puts a dialog on this row; until then the row says where meters are added, rather than doing
-        # nothing when it is clicked
-        self.instruments_page.add_requested.connect(lambda: self.show_message(
-            "Meters are added by the owner of this bench: freescope-cli instruments add fluke123 COM6, "
-            "then restart FreeScope."))
+        # The "+ Add instrument…" row: the dialog writes the instrument list and tells a running service
+        # about it, and the page follows what it changed - a new meter gets a panel, a removed one loses it.
+        self.instruments_page.add_requested.connect(self.instruments_page.open_add_dialog)
         self.capture_tab.message.connect(self.show_message)
         self.capture_tab.cancelling.connect(self._on_cancelling)
         self.capture_tab.controls_changed.connect(self._apply_controls)

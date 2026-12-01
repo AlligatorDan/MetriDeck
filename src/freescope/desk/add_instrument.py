@@ -1,0 +1,359 @@
+"""The instrument list's "+ Add instrument…" row: add a meter, scan for one, remove one.
+
+Nothing clicked here is done on the GUI thread. The instrument list can wait a minute for its lock (a scan
+holds it), a scan tries every port on the computer, and telling the running service is a socket round trip -
+so the scan and each change run on a thread of this dialog's own pool and come back as a signal. The page
+rereads the instrument list when a change lands, which is also what stops a removed meter's thread and drains
+its saves.
+
+A change is always saved first and the service is told afterwards, through a connection that owns nothing:
+`find_service` never starts a service, and the hello is a sharing protocol-2 client that names no instrument
+(the Hantek is the default there and naming it would queue us behind whoever is using it).
+"""
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal, Slot
+from PySide6.QtWidgets import (QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel, QListWidget,
+                               QListWidgetItem, QPushButton, QVBoxLayout, QWidget)
+
+from ..errors import DsoError
+from ..instruments import registry
+from ..instruments.models import MODELS
+from ..instruments.registry import HANTEK, Found, InstrumentConfig, load_instruments
+from ..service import launch
+from ..service.client import RemoteTransport
+
+log = logging.getLogger(__name__)
+
+# What each outcome needs the person to know, after the change itself was saved.
+SAVED = "The running FreeScope service is using the new instrument list."
+NOT_RUNNING = ("No FreeScope service is running, so it was not told; it will use the new instrument list "
+               "when one starts.")
+OLDER_SERVICE = ("The running FreeScope service is older than this FreeScope; restart it to use the new "
+                 "instrument list.")
+LOCKED = f"The running service could not read the instrument list again: {registry.RELOAD_LOCKED}"
+NOT_TOLD = "The running service could not be told: {error}"
+
+SCAN_TIP = ("Ask every COM port that is neither configured nor one the FreeScope service has to identify "
+            "itself. Nothing is changed, and the ports the service has are never opened.")
+DEMO_SCAN_TIP = "The demo has its own simulated meters, so there is nothing here to scan for."
+
+
+def tell_service() -> str:
+    """Have a running service read the instrument list again, and say what the person has to do next.
+
+    Never starts a service and never works on an instrument: an older service would take a protocol-1 hello
+    for the scope's and queue it behind its lock, so one that does not speak protocol 2 is not asked at all.
+    """
+    try:
+        endpoint = launch.find_service()
+        if endpoint is None:
+            return NOT_RUNNING
+        status = launch.fetch_status(endpoint, protocol=2)
+        if status is None:                      # it stopped between looking and asking
+            return NOT_RUNNING
+        if status.get("protocol", 1) < 2:
+            return OLDER_SERVICE
+        connection = RemoteTransport.connect(endpoint, kind="client", share=True, protocol=2, name="FreeScope")
+        try:
+            connection.reload_instruments()     # the one request that needs no instrument
+        finally:
+            connection.close()                  # says bye: nothing of ours is left connected
+    except (DsoError, OSError) as e:
+        if str(e) == registry.RELOAD_LOCKED:    # a scan has the list: its own message, not "restart it"
+            return LOCKED
+        log.warning("could not tell the FreeScope service about the instrument list: %s", e)
+        return NOT_TOLD.format(error=e)
+    return SAVED
+
+
+class AddInstrumentDialog(QDialog):
+    """Model and port to add, a scan to fill them in, and the configured list with Remove (never on the Hantek)."""
+
+    message = Signal(str)                   # a refusal or a scan that could not run: nothing changed
+    change_finished = Signal(str)           # the list changed; the sentence about the running service
+
+    def __init__(self, *, scan: Callable[..., list[Found]] = registry.scan,
+                 list_ports: Callable[[], list[str]] | None = None,
+                 demo: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Add instrument")
+        self._scan = scan
+        # `registry` keeps its port lister private; the dialog only uses it to fill the port box, and a stub
+        # one here (or a machine without pyserial) never stops a change being made.
+        self._list_ports = list_ports if list_ports is not None else registry._computer_ports
+        self._demo = False
+        self._busy = False                      # one job at a time: a scan holds the list's lock
+        self._change: _ChangeTask | None = None
+        self._scan_task: _ScanTask | None = None
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(1)
+
+        self.model_combo = QComboBox()
+        for model in MODELS.values():
+            if model.addable:
+                self.model_combo.addItem(model.display_name, model.id)
+        self.port_combo = QComboBox()
+        self.port_combo.setEditable(True)
+        self.port_combo.setToolTip("A COM port that no other instrument is using")
+
+        self.scan_button = QPushButton("Scan")
+        self.scan_button.clicked.connect(self._on_scan)
+        self.scan_status = QLabel("")
+        self.scan_status.setWordWrap(True)
+        self.results = QListWidget()
+        self.results.itemDoubleClicked.connect(self._fill_form)
+        self.add_button = QPushButton("Add")
+        self.add_button.clicked.connect(self._on_add)
+
+        self.configured_list = QListWidget()
+        self.configured_list.currentItemChanged.connect(lambda *_: self._paint_buttons())
+        self.remove_button = QPushButton("Remove")
+        self.remove_button.clicked.connect(self._on_remove)
+
+        self.result_label = QLabel("")
+        self.result_label.setWordWrap(True)
+        self.close_button = QPushButton("Close")
+        self.close_button.clicked.connect(self.close)
+
+        form = QGridLayout()
+        form.addWidget(QLabel("Model"), 0, 0)
+        form.addWidget(self.model_combo, 0, 1)
+        form.addWidget(QLabel("Port"), 1, 0)
+        form.addWidget(self.port_combo, 1, 1)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.add_button)
+        buttons.addStretch(1)
+        buttons.addWidget(self.remove_button)
+        scan_row = QHBoxLayout()
+        scan_row.addWidget(self.scan_button)
+        scan_row.addWidget(self.scan_status, 1)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addLayout(scan_row)
+        layout.addWidget(self.results)
+        layout.addWidget(QLabel("Configured instruments"))
+        layout.addWidget(self.configured_list)
+        layout.addLayout(buttons)
+        layout.addWidget(self.result_label)
+        layout.addWidget(self.close_button)
+        self.setMinimumWidth(460)
+
+        self.set_demo(demo)
+        self.refresh()
+
+    # ---- what may be asked ----------------------------------------------------------------------------
+    def set_demo(self, demo: bool) -> None:
+        """Demo mode answers its own simulated meters: there is nothing on this computer to scan for."""
+        self._demo = bool(demo)
+        self.scan_button.setToolTip(DEMO_SCAN_TIP if self._demo else SCAN_TIP)
+        self._paint_buttons()
+
+    def refresh(self) -> None:
+        """Reread the ports and the instrument list: another FreeScope program may have changed either."""
+        configured = load_instruments()
+        self._fill_ports(configured)
+        self._fill_configured(configured)
+        self._paint_buttons()
+
+    def configured_ids(self) -> list[str]:
+        return [self.configured_list.item(row).data(Qt.UserRole) for row in range(self.configured_list.count())]
+
+    def select_configured(self, ident: str) -> None:
+        for row, row_ident in enumerate(self.configured_ids()):
+            if row_ident == ident:
+                self.configured_list.setCurrentRow(row)
+                return
+
+    def _paint_buttons(self) -> None:
+        ident = self._current_configured()
+        self.add_button.setEnabled(not self._busy)
+        self.scan_button.setEnabled(not self._busy and not self._demo)
+        self.remove_button.setEnabled(not self._busy and ident is not None and ident != HANTEK.id)
+        if ident is None:
+            self.remove_button.setToolTip("Choose the instrument to remove")
+        elif ident == HANTEK.id:
+            self.remove_button.setToolTip("The Hantek is built in: it cannot be removed")
+        else:
+            self.remove_button.setToolTip("Remove this instrument from FreeScope")
+
+    def _current_configured(self) -> str | None:
+        item = self.configured_list.currentItem()
+        return None if item is None else item.data(Qt.UserRole)
+
+    # ---- filling the form ------------------------------------------------------------------------------
+    def _fill_ports(self, configured: list[InstrumentConfig]) -> None:
+        taken = {registry.normalize_port(c.port) for c in configured if c.port}
+        ports = list(dict.fromkeys(registry.normalize_port(port)
+                                   for port in self._seen_ports() if registry.normalize_port(port) not in taken))
+        current = registry.normalize_port(self.port_combo.currentText())
+        self.port_combo.blockSignals(True)
+        self.port_combo.clear()
+        self.port_combo.addItems(ports)
+        self.port_combo.setCurrentText("" if current in taken else current)
+        self.port_combo.blockSignals(False)
+
+    def _seen_ports(self) -> list[str]:
+        try:
+            return list(self._list_ports())
+        except Exception as e:  # noqa: BLE001 - no pyserial, or Windows is being difficult about its ports
+            log.info("the COM ports could not be listed: %s", e)
+            self.scan_status.setText("The COM ports could not be listed; type the port instead.")
+            return []
+
+    def _fill_configured(self, configured: list[InstrumentConfig]) -> None:
+        was = self._current_configured()
+        self.configured_list.blockSignals(True)
+        self.configured_list.clear()
+        for config in configured:
+            name = MODELS[config.model].display_name
+            item = QListWidgetItem(f"{name} (built in)" if config.id == HANTEK.id else f"{name} · {config.port}")
+            item.setData(Qt.UserRole, config.id)
+            self.configured_list.addItem(item)
+        self.configured_list.blockSignals(False)
+        self.select_configured(was if was in self.configured_ids() else HANTEK.id)
+
+    @Slot(object)
+    def _fill_form(self, item: QListWidgetItem) -> None:
+        """Double-clicking a scan result fills the form with it: the port and model the meter named."""
+        found = item.data(Qt.UserRole)
+        if found is None:
+            return
+        row = self.model_combo.findData(found.model)
+        if row >= 0:
+            self.model_combo.setCurrentIndex(row)
+        self.port_combo.setCurrentText(found.port)
+        self.result_label.setText(f"{MODELS[found.model].display_name} on {found.port}: "
+                                  "press Add to use it, or Scan again")
+
+    # ---- the jobs, off the GUI thread -------------------------------------------------------------------
+    @Slot()
+    def _on_scan(self) -> None:
+        if self._busy or self._demo:
+            return
+        task = _ScanTask(self._scan)
+        task.reports.done.connect(self._on_scan_done)
+        self._scan_task = task
+        self._start(task)
+
+    @Slot(object, str)
+    def _on_scan_done(self, found: object, error: str) -> None:
+        self._scan_task = None
+        self._finish()
+        self.results.clear()
+        if error:
+            self.scan_status.setText("The scan stopped; nothing was changed.")
+            self.message.emit(f"The scan stopped: {error}")
+        elif not found:
+            self.scan_status.setText("Nothing else answered. Nothing was changed.")
+        else:
+            for item in found:
+                row = QListWidgetItem(f"{MODELS[item.model].display_name} on {item.port} — {item.identity}")
+                row.setData(Qt.UserRole, item)
+                self.results.addItem(row)
+            self.scan_status.setText(f"Found {len(found)}. Double-click one to fill the form, then Add.")
+        self.refresh()
+
+    @Slot()
+    def _on_add(self) -> None:
+        if self._busy:
+            return
+        model, port = self.model_combo.currentData(), self.port_combo.currentText().strip()
+        if not port:
+            self._refuse("Not added: choose or type the COM port the meter is on.")
+            return
+        task = _ChangeTask(lambda: self._added(model, port))
+        task.reports.done.connect(self._on_change_done)
+        self._change = task
+        self._start(task)
+
+    def _added(self, model: str, port: str) -> str:
+        config = registry.add_instrument(model, port)   # waits for the list's lock, which a scan holds
+        name = MODELS[config.model].display_name
+        return f"Added {name} on {config.port}. {tell_service()}"
+
+    @Slot()
+    def _on_remove(self) -> None:
+        ident = self._current_configured()
+        if self._busy or ident is None or ident == HANTEK.id:
+            return
+        task = _ChangeTask(lambda: self._removed(ident))
+        task.reports.done.connect(self._on_change_done)
+        self._change = task
+        self._start(task)
+
+    def _removed(self, ident: str) -> str:
+        config = next((c for c in load_instruments() if c.id == ident), None)
+        registry.remove_instrument(ident)
+        name = MODELS[config.model].display_name if config is not None else ident
+        return f"Removed {name}. {tell_service()}"
+
+    def _start(self, task: QRunnable) -> None:
+        self._busy = True
+        self._paint_buttons()
+        self._pool.start(task)
+
+    def _finish(self) -> None:
+        self._busy = False
+        self._paint_buttons()
+
+    @Slot(str, str)
+    def _on_change_done(self, note: str, error: str) -> None:
+        self._change = None
+        self._finish()
+        if error:
+            self._refuse(f"Not changed: {error}")
+            self.refresh()                          # whatever the list says now, including this change
+            return
+        self.refresh()
+        self.result_label.setText(note)
+        self.change_finished.emit(note)
+
+    def _refuse(self, text: str) -> None:
+        self.result_label.setText(text)
+        self.message.emit(text)
+
+
+class _ChangeTask(QRunnable):
+    """One change to the instrument list: the list itself, then the running service. Both may wait; neither
+    waits on the GUI thread, and the change is saved even when the service cannot be told."""
+
+    class Reports(QObject):
+        done = Signal(str, str)         # what to tell the person, and what went wrong (one of them empty)
+
+    def __init__(self, change: Callable[[], str]) -> None:
+        super().__init__()
+        self.change = change
+        self.reports = self.Reports()
+
+    def run(self) -> None:
+        try:
+            note, error = self.change(), ""
+        except Exception as e:  # noqa: BLE001 - the dialog says what went wrong and lets the person try again
+            log.warning("the instrument list was not changed: %s", e)
+            note, error = "", str(e)
+        self.reports.done.emit(note, error)
+
+
+class _ScanTask(QRunnable):
+    """The scan: every port that is neither configured nor one the service has, asked to identify itself."""
+
+    class Reports(QObject):
+        done = Signal(object, str)      # the meters found (None: the scan could not run), and the error
+
+    def __init__(self, scan: Callable[[], list[Found]]) -> None:
+        super().__init__()
+        self.scan = scan
+        self.reports = self.Reports()
+
+    def run(self) -> None:
+        try:
+            found, error = self.scan(), ""
+        except Exception as e:  # noqa: BLE001 - a scan that cannot run says why, and changes nothing
+            log.warning("the scan stopped: %s", e)
+            found, error = None, str(e)
+        self.reports.done.emit(found, error)
