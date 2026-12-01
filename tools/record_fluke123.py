@@ -37,11 +37,18 @@ from pathlib import Path
 DEFAULT_BAUD = 1200
 TRANSFER_BAUD = 19200
 ESC = b"\x1b"
+# The meter honours an XOFF from the host (one stray 0x13 silences it until XON), so every command and ESC goes
+# after an XON, and a command goes out one byte at a time with a gap, as freescope.instruments.fluke.link does:
+# sent whole at 19200 baud 7 to 10 % of commands were misheard, paced there were none in 600 (bench, 2026-11-30).
+XON = b"\x11"
+CHAR_GAP_S = 0.01        # asked for 10 ms; on Windows with Python 3.10 that lasts about 15 ms, the measured gap
 
 QUIET_S = 1.0            # a payload has ended after this long without a byte
 SCREEN_QUIET_S = 2.5     # QP pauses longer between bands
 FIRST_BYTE_S = 15.0
 PAYLOAD_DEADLINE_S = 90.0
+ABORT_QUIET_S = 1.5      # after ESC: no byte for this long means an abandoned transfer has ended
+ABORT_DEADLINE_S = 60.0  # and the whole abort, a screen dump included, is over by then
 
 QM_FIELDS = (11, 12, 13, 14, 15, 16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28)
 SCOPE_WAVEFORMS = (10, 11, 20, 21)
@@ -209,6 +216,7 @@ class Meter:
         # No xonxoff: waveform, setup and screen replies are binary and contain 0x11/0x13.
         self.port = Serial(port, DEFAULT_BAUD, timeout=3, write_timeout=1)
         self.dirty = False              # a command was sent and its reply not fully read
+        self.screen_pending = False     # a QP was acknowledged and its first payload byte has not come
         self.identity = ""
         time.sleep(0.2)
         self.port.reset_input_buffer()
@@ -225,13 +233,29 @@ class Meter:
                 time.sleep(0.02)
         return total
 
+    def _write(self, data: bytes) -> None:
+        """One byte at a time with a gap between them."""
+        for i in range(len(data)):
+            if i:
+                time.sleep(CHAR_GAP_S)
+            self.port.write(data[i:i + 1])
+            self.port.flush()
+
     def abort(self) -> None:
-        """ESC ends an unfinished transfer; then throw away whatever is still arriving."""
-        self.port.write(ESC)
+        """ESC ends an unfinished transfer; then throw away whatever is still arriving. A real 123 ignores ESC
+        during a waveform or screen transfer and sends it to the end, and a screen can be silent for up to
+        FIRST_BYTE_S before its first byte, so that is waited for first. Everything is under one deadline."""
+        deadline = time.monotonic() + ABORT_DEADLINE_S
+        self.port.write(ESC + XON)
+        self.port.flush()
         time.sleep(0.2)
-        self._drain()
+        if self.screen_pending:
+            end = min(deadline, time.monotonic() + FIRST_BYTE_S)
+            while time.monotonic() < end and not self.port.in_waiting:
+                time.sleep(0.02)
+        self._drain(ABORT_QUIET_S, max(0.0, deadline - time.monotonic()))
         self.port.reset_input_buffer()
-        self.dirty = False
+        self.dirty = self.screen_pending = False
 
     def send(self, command: str, timeout_s: float = 5.0) -> int:
         """Send one command and return the acknowledge digit."""
@@ -239,14 +263,16 @@ class Meter:
         if stray:
             say(f"  note: {stray} stray byte(s) before {command}")
             self.port.reset_input_buffer()
-        self.dirty = True
-        self.port.write(command.encode("ascii") + b"\r")
+        self.dirty, self.screen_pending = True, False
+        self._write(XON + command.encode("ascii") + b"\r")
         self.port.timeout = timeout_s
         ack = self.port.read(2)
         if len(ack) != 2 or not ack[:1].isdigit() or ack[1:] != b"\r":
             raise RecorderError(f"{command}: no valid acknowledge at {self.port.baudrate} baud (got {ack!r})")
         if ack != b"0\r":
             self.dirty = False
+        else:
+            self.screen_pending = command.startswith("QP")
         return int(ack[:1])
 
     def _read_line(self, command: str) -> str:
@@ -311,6 +337,7 @@ class Meter:
             if waiting:
                 buf += self.port.read(waiting)
                 last = time.monotonic()
+                self.screen_pending = False
             elif buf and now - last >= quiet_s:
                 break
             elif not buf and now - start > FIRST_BYTE_S:
@@ -319,7 +346,7 @@ class Meter:
                 time.sleep(0.02)
             if now - start > PAYLOAD_DEADLINE_S:
                 raise RecorderError(f"{command}: still receiving after {PAYLOAD_DEADLINE_S:g} s")
-        self.dirty = False
+        self.dirty = self.screen_pending = False
         time.sleep(0.2)
         return bytes(buf)
 
@@ -361,9 +388,9 @@ class Meter:
                 self.abort()
         first = self.port.baudrate
         for baud in dict.fromkeys((first, TRANSFER_BAUD, DEFAULT_BAUD)):
-            self.port.baudrate = baud
-            self.port.reset_input_buffer()
             try:
+                self.port.baudrate = baud
+                self.port.reset_input_buffer()
                 self.set_baud(DEFAULT_BAUD)
                 self.identify()
                 say("meter confirmed at 1200 baud")
@@ -380,12 +407,23 @@ def meter_session(port: str):
     try:
         meter._find()
         say(f"meter: {meter.identity}")
+        failure: BaseException | None = None
         try:
             meter.set_baud(TRANSFER_BAUD)
             yield meter
+        except BaseException as e:
+            failure = e
+            raise
         finally:
             with no_ctrl_c():
-                meter.restore_baud()
+                try:
+                    meter.restore_baud()
+                except RecorderError as e:
+                    if failure is None:
+                        raise
+                    # an error is already on its way out (the generator's restore instructions may be in
+                    # it): say this one here, and let that one go on
+                    say(f"error: {e}")
     finally:
         meter.port.close()
 
@@ -723,6 +761,7 @@ def drop_old_sweep(out: Output, mode: str) -> None:
         path.unlink()
         out.manifest["files"].pop(path.name, None)
         out.manifest["waveforms"].pop(path.name, None)
+    out.save()                          # the files are gone: the manifest must say so before recording starts
 
 
 def sweep_readings(meter: Meter, step: dict) -> None:
