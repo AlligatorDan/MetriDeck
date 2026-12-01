@@ -344,6 +344,11 @@ class FlukePanel(QWidget):
         """The one answer the outstanding Capture all request gets, from capture, save, failure or closing."""
         tag = self._bench_tag
         self._bench_tag, self._bench_saving = None, None
+        if tag is not None and record is None:
+            # answered with no record: the run will say this meter was skipped, so a capture that turns up
+            # afterwards must not be saved into it (the scope's tab drops its group the same way)
+            self._pending.pop(tag, None)
+            self._paint_controls()
         if tag is not None:
             self.bench_capture_done.emit(tag, record, None if record is not None else (reason or "cancelled"))
 

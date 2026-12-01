@@ -480,9 +480,12 @@ def test_a_late_capture_is_not_saved_into_a_run_that_already_skipped_it(qtbot, d
     desk.bench.capture_button.click()
     qtbot.waitUntil(lambda: bool(worker.hold_waits), timeout=10000)
     desk.page.stop_workers()                             # closing: nothing more is asked or started
+    panel = desk.page.panels[FLUKE.id]
+    panel.shutdown()                                     # the panel answers first, as the page's own close does
     desk.page.bench_page.shutdown()                      # and the run answers for the meter mid-transfer
     manifest = desk.wait_for_manifest()
     assert manifest["skipped"] == {FLUKE.id: "cancelled"}
+    assert not panel.capture_in_progress()               # it owes the run nothing, and keeps no group for it
 
     worker.finish()                                      # the traces turn up, after the note was written
     qtbot.waitUntil(lambda: len(desk.library.list_captures()) == 2, timeout=10000)
