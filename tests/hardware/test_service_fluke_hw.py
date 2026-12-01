@@ -4,7 +4,9 @@ default.
 
 Bench wiring (assumed): the DSO2D15's generator output is split to BOTH the DSO2D15's CH1 input and the Fluke
 123's input A. This differs from the other Hantek hardware tests, which have CH1 on the 1 kHz reference. The
-meter's optical cable is on FREESCOPE_FLUKE_PORT, as in docs/hardware-notes.md (Fluke 123 section). On the meter:
+meter's optical cable is on FREESCOPE_FLUKE_PORT, as in docs/hardware-notes.md (Fluke 123 section). The test
+configures CH1 for a 1x probe, and the software setting cannot move a probe's own switch: connect CH1 with a
+direct BNC cable, or with a probe switched to 1x (a probe left at 10x shows a tenth of the signal). On the meter:
 scope mode, A on, manual ranging, A about 200-500 mV/div, timebase 0.5 ms/div (any setting from 0.1 to
 5 ms/div works), not on HOLD. Close FreeScope and any other program using either instrument.
 
@@ -99,8 +101,9 @@ def test_hw_two_instruments_at_once(request, instrument):
     (1.3 kHz at 0.5 ms/div, where the meter samples every 5 us). Every later capture must still hold at least
     4 periods at 10 samples each.
 
-    Only the Hantek's settings are changed, and `preserved()` restores them, generator included. The meter is
-    only read. Closing its connection at the end of the run lets the service close the port (30 s later), which
+    The Hantek is started if it was stopped (a stopped scope hands out its frozen frame, which may predate the
+    generator change), and its capture must be a fresh one. Only the Hantek's settings and run state are
+    changed, and `preserved()` restores them, generator included. The meter is only read. Closing its connection at the end of the run lets the service close the port (30 s later), which
     leaves the meter at 1200 baud.
     """
     if request.config.getoption("--freescope-fake") or request.config.getoption("--freescope-direct"):
@@ -134,14 +137,18 @@ def test_hw_two_instruments_at_once(request, instrument):
         scope.timebase.scale = timebase
         scope.trigger.edge(source=1, level=0.0, slope="rise")
         scope.trigger.sweep = "auto"
+        scope.running = True                    # after the sweep: AUTO alone does not restart a stopped scope
         scope.gen.set("sine", freq, _AMPLITUDE)
         time.sleep(_SETTLE_S)
 
         with ThreadPoolExecutor(max_workers=1) as pool:        # the meter's transfer runs beside the scope's
             meter_peak = pool.submit(_meter_peak, meter, freq)
-            hantek_peak = _peak(scope.capture().channel(1))
+            hantek = scope.capture()
             fluke_peak = meter_peak.result()
 
+        assert hantek.fresh, ("the Hantek's capture is not a fresh acquisition (is the scope still stopped?), so "
+                              "it says nothing about the generator's present signal")
+        hantek_peak = _peak(hantek.channel(1))
         assert hantek_peak == pytest.approx(freq, rel=_TOLERANCE), \
             "Hantek CH1 does not show the generator: is the generator output wired to CH1 too?"
         reporter = request.config.pluginmanager.get_plugin("terminalreporter")
