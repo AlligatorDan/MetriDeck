@@ -22,7 +22,7 @@ from PySide6.QtCore import QObject, Signal  # noqa: E402
 
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.worker import ScopeWorker  # noqa: E402
-from freescope.errors import FlukeRejected  # noqa: E402
+from freescope.errors import DsoError, FlukeRejected  # noqa: E402
 from freescope.fake import FakeTransport  # noqa: E402
 from freescope.instruments.fluke import Fluke123  # noqa: E402
 from freescope.instruments.registry import HANTEK, instruments_path  # noqa: E402
@@ -378,6 +378,26 @@ def test_worker_refusal_carries_the_capture_tag(qtbot, workers):
     assert got_tag is tag and "QW 11" in why
     assert rec.args("captured") == [] and rec.args("capture_skipped") == []
     assert rec.args("failed"), "the meter's refusal is still reported the way the panel shows it"
+    assert worker.qthread.isRunning()
+
+
+def test_worker_answers_a_capture_its_meter_cannot_be_reached_for(qtbot, workers):
+    """Connecting is part of the capture, and a connection failure that repeats an outage already reported is
+    not said twice: the tagged request still has to be answered, or whoever asked it waits forever."""
+    def gone(*_args, **_kwargs):
+        raise DsoError("lost connection to the scope service")
+
+    worker = workers("fluke123", connect=gone)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("failed"), timeout=5000)       # the outage, reported once
+    tag = ("fluke123", "0f2c1a5b")
+    drv.capture.emit("AB", False, tag, 5.0)
+    until(qtbot, lambda: rec.args("capture_failed"), timeout=5000)
+    (got_tag, why), = rec.args("capture_failed")
+    assert got_tag is tag and "scope service" in why
+    assert rec.args("captured") == [] and rec.args("capture_skipped") == []
+    assert len(rec.args("failed")) == 1, "the same outage was reported to the panel twice"
     assert worker.qthread.isRunning()
 
 

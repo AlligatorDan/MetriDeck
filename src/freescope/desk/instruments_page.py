@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QCoreApplication, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QStackedWidget, QWidget
 
@@ -204,6 +204,8 @@ class InstrumentsPage(QWidget):
         self._selected = ident
         self.stack.setCurrentWidget(page)
         self.instrument_list.select(ident)
+        if ident == BENCH:
+            self.refresh_bench()                    # showing every instrument shows what each one says now
         self.selected.emit(ident)
 
     def visible_plot(self):
@@ -300,6 +302,9 @@ class InstrumentsPage(QWidget):
         panel = FlukePanel(config, self.library, self._make_worker(config.id))
         panel.capture_saved.connect(self.capture_saved)
         panel.message.connect(self.message)
+        # a lane shows what its own panel shows, so it follows what that panel reads and saves
+        panel.capture_saved.connect(lambda _rec: self.refresh_bench())
+        panel.settings_changed.connect(self.refresh_bench)
         # A panel built after the window painted itself starts where the others are: the theme in use, and
         # what the service already said about its meter (else it sits there saying nothing is wrong).
         panel.apply_theme(self._dark)
@@ -308,14 +313,22 @@ class InstrumentsPage(QWidget):
         self.stack.addWidget(panel)
 
     def _close_panel(self, ident: str) -> None:
+        """Take one instrument's page away, mid-Capture all or not.
+
+        What its panel already sent is still its answer: its worker is stopped, the results that had already
+        been sent are delivered, and the panel is left to answer for its part of a run itself. Only then does
+        the bench answer for whatever that panel could not answer for. The panel stays in `panels` through
+        all of it, so the bench can still ask it whether a record is on its way to the library."""
         panel = self.panels.get(ident)
         if panel is None:
             return
-        self.bench_page.instrument_closing(ident)       # while the panel can still say what it is saving
+        self.bench_page.instrument_leaving(ident)      # nothing more is to be asked of this one
+        self._stop_worker(panel)                       # no capture may arrive after the saves are drained
+        QCoreApplication.sendPostedEvents()            # its capture already on its way lands, and is saved
+        draining = panel.shutdown()                    # and it answers its part of a Capture all itself
+        self.bench_page.instrument_closing(ident)      # what it still owes is cancelled only now
         self.panels.pop(ident)
         self.stack.removeWidget(panel)
-        self._stop_worker(panel)                    # no capture may arrive after the saves are drained
-        draining = panel.shutdown()
         panel.hide()
         worker_thread = getattr(panel.worker, "qthread", None)
         if (worker_thread is not None and not worker_thread.isFinished()) or not draining:
@@ -362,7 +375,11 @@ class InstrumentsPage(QWidget):
         """Stop every meter thread: the panels that are showing, and the ones a reload parked until their
         thread stopped. Every one of them is asked whatever happened to the others - a worker that will not
         stop must not hide the rest from the window, or their threads outlive it. False: one of them is
-        still talking to its meter, and the window asks again later without having drained any saves."""
+        still talking to its meter, and the window asks again later without having drained any saves.
+
+        This is the half of closing that stops *asking*: a Capture all starts nothing more here. What its
+        instruments still owe is answered by `shutdown`, once these threads have stopped and the captures
+        they had already sent have been delivered."""
         self.bench_page.abort()                 # nothing of a Capture all is to be started any more
         panels = [panel for ident, panel in sorted(self.panels.items()) if ident != HANTEK.id]
         panels += self._closing
@@ -371,7 +388,8 @@ class InstrumentsPage(QWidget):
 
     def shutdown(self) -> bool:
         """Close the page: every meter's thread is stopped first, so no capture can arrive after the saves
-        are drained, then every page is left to finish the saves it started. Its Add dialog goes with them:
+        are drained, then every page is left to finish the saves it started - the Hantek's page with them,
+        which is why the window does not drain that one a second time itself. Its Add dialog goes with them:
         it is a window of its own, and left open it would be the last window of the program. Closing it does
         not wait for a job it is still running; a job that is still running keeps that hidden dialog alive
         until it has reported, and then it goes (see `_retire_add_dialog`).
@@ -381,7 +399,8 @@ class InstrumentsPage(QWidget):
         is not, and the note for the Capture all it was part of has to say which."""
         if self.add_dialog is not None:
             self.add_dialog.close()
-        self.stop_workers()
-        self.bench_page.shutdown()
+        self.stop_workers()                         # no capture can arrive after the saves are drained
+        QCoreApplication.sendPostedEvents()         # the captures those threads had sent land, and are saved
         draining = [panel.shutdown() for panel in list(self.panels.values()) + self._closing]
+        self.bench_page.shutdown()                  # the bench answers for what no panel could answer for
         return all(result is not False for result in draining)

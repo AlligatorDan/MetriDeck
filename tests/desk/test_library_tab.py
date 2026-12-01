@@ -262,6 +262,52 @@ def test_a_captures_group_is_shown_together_with_its_outcome(rig):
     assert second.group == GROUP
     assert t.item(rows["in between"], lt.GROUP_COL).toolTip() == ""
 
+def test_a_group_s_outcome_is_read_off_the_gui_thread(rig, monkeypatch):
+    """A Capture all's outcome is a file, and there is one per group: reading them belongs with listing the
+    captures, off the GUI thread. Filling the table reads nothing, and the tooltip still says what happened."""
+    import threading
+
+    library = rig.win.library
+    _save_grouped(rig, "scope member", 5, GROUP)
+    library.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:25",
+                                      captured={HANTEK.id: "x.npz"}, skipped={FLUKE.id: "meter busy"}))
+    on_gui_thread: list[bool] = []
+    real = library.group_manifest
+
+    def read(group_id):
+        on_gui_thread.append(threading.current_thread() is threading.main_thread())
+        return real(group_id)
+    monkeypatch.setattr(library, "group_manifest", read)
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    assert on_gui_thread, "the group's manifest was never read at all"
+    assert not any(on_gui_thread), "a group manifest was read while the GUI thread filled the table"
+    t = rig.tab.captures_table
+    rows = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    assert "captured hantek" in t.item(rows["scope member"], lt.GROUP_COL).toolTip()
+
+
+def test_a_group_with_no_readable_outcome_says_so(rig):
+    """A run whose manifest was never written, and one whose manifest cannot be read: both rows say the
+    outcome is missing, and neither shows another run's or an empty note."""
+    library = rig.win.library
+    _save_grouped(rig, "no note", 5, GROUP)
+    other = dict(GROUP, id="cd34ef56ab12cd34ef56ab12cd34ef56", started="2026-11-18T09:31:00")
+    _save_grouped(rig, "broken note", 20, other)
+    broken = library.group_dir() / f"{other['id']}.json"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("{ not json at all", encoding="utf-8")
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    rows = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    for name in ("no note", "broken note"):
+        tip = t.item(rows[name], lt.GROUP_COL).toolTip()
+        assert "its outcome was not written" in tip, f"{name}: {tip!r}"
+
+
 # ---- colour ------------------------------------------------------------------------------------
 
 def _slots(icon):

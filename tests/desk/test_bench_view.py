@@ -20,8 +20,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import QTimer, Slot  # noqa: E402
-from PySide6.QtWidgets import QMessageBox  # noqa: E402
+from PySide6.QtCore import Qt, QTimer, Slot  # noqa: E402
+from PySide6.QtWidgets import QMainWindow, QMessageBox  # noqa: E402
 
 from freescope.desk import capture_tab as capture_tab_module  # noqa: E402
 from freescope.desk import fluke_panel as fluke_module  # noqa: E402
@@ -29,10 +29,11 @@ from freescope.desk.bench_view import BENCH_WAIT_S  # noqa: E402
 from freescope.desk.capture_tab import CaptureTab  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.instruments_page import InstrumentsPage  # noqa: E402
+from freescope.desk.instruments_page import BENCH, InstrumentsPage  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
 from freescope.desk.worker import ScopeWorker  # noqa: E402
+from freescope.errors import DsoError  # noqa: E402
 from freescope.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
 from freescope.service.client import RemoteTransport  # noqa: E402
 
@@ -353,6 +354,213 @@ def _heartbeat() -> _Ticks:
     return _Ticks()
 
 
+# ---- a run ends when every instrument has answered, not when the first one did (C1) ------------------
+
+def test_a_run_is_still_running_after_its_first_instrument_captured(qtbot, desk):
+    """One capture down is not the run being over: the bench still says it is running, its button stays
+    locked across a status tick, a second Capture all cannot start over it, and closing still answers for
+    the instrument that is mid-transfer."""
+    desk.worker().answer = "never"                       # the meter is transferring for the whole test
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(desk.dones_for(HANTEK.id)), timeout=10000)   # the scope's record landed
+
+    assert desk.bench.running(), "the run counted itself over after one instrument"
+    desk.bench.set_status({"instruments": {}}, ME)       # a status tick repaints every lane
+    assert desk.bench.running(), "a status tick ended the run"
+    assert not desk.bench.capture_button.isEnabled(), "Capture all could be clicked again mid-run"
+    assert not desk.bench.note.text(), "it announced a run that is still going"
+    desk.bench.capture()                                 # and it must not start a second one
+    assert desk.hantek.depths == [desk.tab.points()], "the scope was asked twice: the run restarted"
+
+    desk.close()                                         # closing answers for the meter, and writes the note
+    manifest = desk.wait_for_manifest()
+    assert set(manifest["captured"]) == {HANTEK.id}
+    assert manifest["skipped"] == {FLUKE.id: "cancelled"}
+    assert len(desk.dones_for(HANTEK.id)) == 1 and len(desk.dones_for(FLUKE.id)) == 1
+    _note_matches_the_library(desk, manifest)
+
+
+def test_a_failed_refresh_is_not_the_meter_s_answer_to_the_bench(qtbot, desk):
+    """`failed` is not the answer to a Capture all request: the worker answers that with `capture_failed`.
+    A refresh that went wrong on the way must not skip the meter and then save its capture ungrouped."""
+    worker = desk.worker()
+    worker.answer = "never"                              # the meter is mid-transfer when the refresh fails
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(worker.hold_waits), timeout=10000)
+    worker.failed.emit("lost connection to the scope service")    # something else the meter was doing
+
+    assert desk.bench.running(), "a bare failure ended the run"
+    assert desk.dones_for(FLUKE.id) == [], "a bare failure answered the meter's request"
+
+    worker.finish()                                      # the capture lands after all
+    manifest = desk.wait_for_manifest()
+    assert manifest["captured"].get(FLUKE.id), f"the meter was skipped: {manifest['skipped']}"
+    _note_matches_the_library(desk, manifest)
+
+
+# ---- a capture already on its way when the bench stops owing it (C3) --------------------------------
+
+def _note_matches_the_library(desk, manifest) -> None:
+    """A run's note and the Library say the same thing: the grouped records the Library holds are exactly
+    the ones the note names as captured - never a record for a run that listed that instrument as skipped."""
+    grouped = {rec.npz.name for rec in desk.library.list_captures()
+               if rec.group is not None and str(rec.group.get("id")) == str(manifest["id"])}
+    assert grouped == set(manifest["captured"].values()), (
+        f"the note captured {manifest['captured']} and skipped {manifest['skipped']}, "
+        f"while the Library holds {sorted(grouped)}")
+
+
+def _queued_capture(worker, panel) -> None:
+    """The meter's traces come back as a queued result, the way they do from its own thread: they are on
+    their way already, and it is the flush of a close (or of a removal) that delivers them to the panel."""
+    worker.captured.disconnect()
+    worker.captured.connect(panel._on_captured, Qt.QueuedConnection)
+
+
+def _watch_base_close(monkeypatch):
+    """A predicate that is true once the window's base `closeEvent` has run: it really finished closing,
+    rather than only hiding itself to wait for a save or a meter thread."""
+    base = QMainWindow.closeEvent
+    done: list[bool] = []
+
+    def close(self, event) -> None:
+        done.append(True)
+        base(self, event)
+    monkeypatch.setattr(QMainWindow, "closeEvent", close)
+    return lambda: bool(done)
+
+
+def test_a_capture_on_its_way_at_close_is_counted_once(qtbot, monkeypatch, make_desk):
+    """The meter's traces had already been sent when the window closed. The run's note and the Library must
+    agree about it: the record is in both of them, and the instrument is not listed as skipped."""
+    desk = make_desk(FLUKE, window=True)
+    panel, worker = desk.panel(), desk.worker()
+    worker.answer = "never"
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    closed = _watch_base_close(monkeypatch)
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(desk.dones_for(HANTEK.id)), timeout=10000)   # the scope's record landed
+
+    _queued_capture(worker, panel)
+    worker.finish()                                      # posted, not delivered: the close starts now
+    desk.win.close()
+    manifest = desk.wait_for_manifest()
+    qtbot.waitUntil(closed, timeout=10000)               # the hidden window really finished closing
+
+    assert manifest["captured"].get(FLUKE.id), f"its capture was skipped: {manifest['skipped']}"
+    assert len(desk.dones_for(FLUKE.id)) == 1
+    _note_matches_the_library(desk, manifest)
+
+
+def test_a_capture_on_its_way_when_a_panel_goes_is_counted_once(qtbot, make_desk):
+    """The same, one instrument removed mid-flight instead of the whole window: what its panel had already
+    been sent is still its answer, so the note names its record instead of skipping it."""
+    desk = make_desk(FLUKE)
+    panel, worker = desk.panel(), desk.worker()
+    worker.answer = "never"
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(desk.dones_for(HANTEK.id)), timeout=10000)
+
+    _queued_capture(worker, panel)
+    worker.finish()                                      # posted, not delivered: the removal starts now
+    desk.without(FLUKE.id)
+    manifest = desk.wait_for_manifest()
+
+    assert manifest["captured"].get(FLUKE.id), f"its capture was skipped: {manifest['skipped']}"
+    assert len(desk.dones_for(FLUKE.id)) == 1
+    _note_matches_the_library(desk, manifest)
+
+
+def test_a_late_capture_is_not_saved_into_a_run_that_already_skipped_it(qtbot, desk):
+    """Where a capture cannot be waited for, the run answers for that instrument and a capture that turns up
+    afterwards is an ordinary one: the Library never holds a grouped record for a run that listed that
+    instrument as skipped."""
+    worker = desk.worker()
+    worker.answer = "never"
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(worker.hold_waits), timeout=10000)
+    desk.page.stop_workers()                             # closing: nothing more is asked or started
+    desk.page.bench_page.shutdown()                      # and the run answers for the meter mid-transfer
+    manifest = desk.wait_for_manifest()
+    assert manifest["skipped"] == {FLUKE.id: "cancelled"}
+
+    worker.finish()                                      # the traces turn up, after the note was written
+    qtbot.waitUntil(lambda: len(desk.library.list_captures()) == 2, timeout=10000)
+    _note_matches_the_library(desk, manifest)
+    assert desk.manifest() == manifest                   # the note of a finished run is not rewritten
+
+
+# ---- a meter whose link is gone still answers (C2) ---------------------------------------------------
+
+def test_a_meter_whose_link_is_gone_is_skipped_not_left_owing(qtbot, tmp_path):
+    """A real `FlukeWorker` whose service link is gone, twice over: the second outage is not said again, but
+    the Capture all request is still answered - or the run waits forever for an answer that will never come."""
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": FLUKE.id, "model": FLUKE.model, "port": FLUKE.port}]}), encoding="utf-8")
+    library = Library(tmp_path / "caps")
+
+    def gone(*_args, **_kwargs):
+        raise DsoError("lost connection to the scope service")
+
+    meter = FlukeWorker(FLUKE.id, connect=gone).start()
+    tab = CaptureTab(HantekStub(), library, lambda _w: None, lambda _w: None)
+    qtbot.addWidget(tab)
+    page = InstrumentsPage(tab, library, lambda _ident: meter)
+    qtbot.addWidget(page)
+    try:
+        panel = page.panels[FLUKE.id]
+        panel.refresh()                                  # its link is gone: the panel says so, once
+        qtbot.waitUntil(lambda: panel.last_failure, timeout=10000)
+        started = time.monotonic()
+        page.bench_page.capture_button.click()
+        page.panels[FLUKE.id].refresh()                  # a second outage: reported once, not twice
+        qtbot.waitUntil(lambda: page.bench_page.manifest is not None, timeout=20000)
+        taken = time.monotonic() - started
+    finally:
+        meter.shutdown()
+        assert meter.qthread is None or meter.qthread.wait(5000)
+        page.shutdown()
+
+    manifest = page.bench_page.manifest
+    assert taken < BENCH_WAIT_S, f"the run waited {taken:.1f} s on a meter that had already failed"
+    assert set(manifest["captured"]) == {HANTEK.id}
+    assert "scope service" in manifest["skipped"][FLUKE.id]
+    records = library.list_captures()
+    assert len(records) == 1 and records[0].name == "Capture 1"    # only the scope's record landed
+
+
+# ---- the lanes keep up with their own panels (I2) ---------------------------------------------------
+
+def test_the_bench_does_not_keep_a_removed_panel_alive(qtbot, desk):
+    """The bench listens for its panels' one answer, but it must not be what keeps a page that left the bench
+    alive: once its instrument is gone the bench has forgotten the panel - and a late answer of that panel's
+    still counts, because the connection belongs to the panel, not to the bench's list."""
+    panel = desk.panel()
+    assert any(watched is panel for watched in desk.bench._watched)
+    desk.without(FLUKE.id)
+    assert not any(watched is panel for watched in desk.bench._watched), "the bench holds its removed panel"
+
+
+def test_a_meter_panel_keeps_its_own_lane_up_to_date(qtbot, desk):
+
+    """A lane shows what its panel shows, without the bench being asked: the meter reads its settings and
+    saves a capture, and its lane follows both - and switching to the bench re-reads them anyway."""
+    panel, worker = desk.panel(), desk.worker()
+    lane = desk.bench.lanes[FLUKE.id]
+    assert lane.settings_label.text() == "settings not read"
+
+    worker.refresh()                                     # the panel reads the meter: its settings land
+    assert "Timebase 1 ms/div" in lane.settings_label.text(), "the lane never heard about its panel's read"
+
+    panel.capture_ab_button.click()                      # a normal capture, through the panel's own button
+    qtbot.waitUntil(lambda: bool(lane.plot.curves), timeout=10000)
+    assert len(desk.files()) == 1                        # and it is the panel's own save
+
+    lane.set_settings("")                                # forget it: only a fresh read can put it back
+    desk.page.select(BENCH)
+    assert "Timebase 1 ms/div" in lane.settings_label.text(), "showing the bench did not re-read the lanes"
+
+
 # ---- an instrument another program is holding (review focus 3) ---------------------------------------
 
 def test_capture_all_skips_held_instrument(qtbot, tmp_path, rig, no_link_pauses):
@@ -406,6 +614,7 @@ def test_capture_all_skips_held_instrument(qtbot, tmp_path, rig, no_link_pauses)
 
 CASES = ["saved", "not granted", "meter refusal", "save failure", "cancelled",
          "panel removed mid-capture", "window closed while a save runs",
+         "window closed after the first instrument has captured",
          "panel removed while its save is queued", "save slower than the close drain"]
 
 EXPECTS = {
@@ -416,6 +625,7 @@ EXPECTS = {
     "cancelled": ({FLUKE.id}, {HANTEK.id}),
     "panel removed mid-capture": ({HANTEK.id}, {FLUKE.id}),
     "window closed while a save runs": ({HANTEK.id}, {FLUKE.id}),
+    "window closed after the first instrument has captured": ({HANTEK.id}, {FLUKE.id}),
     "panel removed while its save is queued": ({HANTEK.id, FLUKE.id}, set()),
     "save slower than the close drain": ({HANTEK.id}, {FLUKE.id}),
 }
@@ -425,6 +635,7 @@ EXPECTS = {
 def test_bench_done_exactly_once_on_every_path(qtbot, monkeypatch, make_desk, case):
     desk = make_desk(FLUKE, window=case.startswith("window") or case.startswith("save slower"))
     panel, worker = desk.panel(), desk.worker()
+    closed = None                           # set by the cases that close the window: did it really close?
 
     if case == "not granted":
         desk.hantek.failure = "scope busy: held by pytest (PID 4120)"
@@ -451,10 +662,22 @@ def test_bench_done_exactly_once_on_every_path(qtbot, monkeypatch, make_desk, ca
     elif case == "window closed while a save runs":
         entered, gate = threading.Event(), threading.Event()
         _gate_first_save(monkeypatch, desk.library, entered, gate)
-        threading.Timer(0.4, gate.set).start()                 # the save finishes while the window drains
         monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+        closed = _watch_base_close(monkeypatch)
         desk.bench.capture_button.click()
         qtbot.waitUntil(entered.is_set, timeout=10000)
+        timer = threading.Timer(0.4, gate.set)     # the drain waits its full save timeout: the gate opens
+        timer.start()                              # part way through it, and the close lands on the record
+        desk.win.close()
+        timer.join(10)
+        assert closed(), "it closed before the capture it was waiting for had landed"
+    elif case == "window closed after the first instrument has captured":
+        worker.answer = "never"                    # the meter is mid-transfer when the window closes
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+        closed = _watch_base_close(monkeypatch)
+        desk.bench.capture_button.click()
+        qtbot.waitUntil(lambda: bool(desk.dones_for(HANTEK.id)), timeout=10000)
+        assert desk.bench.running(), "the run called itself over after one instrument"
         desk.win.close()
     elif case == "panel removed while its save is queued":
         monkeypatch.setattr(fluke_module, "SAVE_WAIT_MS", 50)  # its own drain gives up: the save stays queued
@@ -466,22 +689,26 @@ def test_bench_done_exactly_once_on_every_path(qtbot, monkeypatch, make_desk, ca
         qtbot.waitUntil(lambda: panel._bench_saving is not None, timeout=10000)   # the bench's save is queued
         desk.without(FLUKE.id)                                 # removed with a save still in its queue
         gate.set()
-    else:                                                      # "saved", and the two slow-save cases
+    else:                                                      # "saved", and the slow-save case
         if case == "save slower than the close drain":
             monkeypatch.setattr(capture_tab_module, "SAVE_WAIT_MS", 50)
             monkeypatch.setattr(fluke_module, "SAVE_WAIT_MS", 50)
             entered, gate = threading.Event(), threading.Event()
             _gate_first_save(monkeypatch, desk.library, entered, gate)
-            threading.Timer(0.5, gate.set).start()
             monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+            closed = _watch_base_close(monkeypatch)
             desk.bench.capture_button.click()
             qtbot.waitUntil(entered.is_set, timeout=10000)
-            desk.win.close()
+            desk.win.close()                                   # it gives up on the save and hides, waiting
+            assert not closed(), "it closed while a capture was still being written"
+            gate.set()                                         # and that save lands while it waits
         else:
             desk.bench.capture_button.click()
 
     captured, skipped = EXPECTS[case]
     manifest = desk.wait_for_manifest()
+    if closed is not None:
+        qtbot.waitUntil(closed, timeout=10000)     # the hidden window has finished closing, not just waited
     assert set(manifest["captured"]) == captured and set(manifest["skipped"]) == skipped
     # every instrument the run actually asked answered exactly once; one it never reached is answered for,
     # once, by the bench itself - and either way the run's note counts it exactly once

@@ -144,7 +144,6 @@ class LibraryTab(QWidget):
         self.lister = lister if lister is not None else CaptureLister(library, self)
         self.lister.listed.connect(self._fill_captures)
         self._filling = False
-        self._manifests: dict[str, dict | None] = {}     # group id -> its Capture all note, for this fill
         self._open_pool = QThreadPool(self)          # one thread: a capture file is read off the GUI thread
         self._open_pool.setMaxThreadCount(1)
         self._open_tasks: set = set()                # kept alive until they report
@@ -241,11 +240,12 @@ class LibraryTab(QWidget):
                 it.setIcon(channels_icon(rec.channels, dark))
 
     def _group_note(self, rec: CaptureRecord) -> str:
-        """The tooltip of a Capture all's row: what became of the whole run, from its manifest."""
+        """The tooltip of a Capture all's row: what became of the whole run. Its manifest came with the
+        listing (`CaptureLister.group_notes`), so filling a row reads no file."""
         group = getattr(rec, "group", None)
         if group is None:
             return ""
-        manifest = self._manifests.get(str(group.get("id")))
+        manifest = self.lister.group_notes.get(str(group.get("id")))
         if manifest is None:
             return f"Capture all {group.get('started', '')} - its outcome was not written"
         captured = ", ".join(manifest.get("captured") or {})
@@ -260,11 +260,6 @@ class LibraryTab(QWidget):
     def _fill_captures(self, recs: list) -> None:
         keep = self._selected()
         self._filling = True
-        self._manifests = {}                      # group id -> its manifest, read once per fill
-        for rec in recs:
-            group = getattr(rec, "group", None)
-            if group is not None and str(group.get("id")) not in self._manifests:
-                self._manifests[str(group.get("id"))] = self.library.group_manifest(str(group.get("id")))
         t = self.captures_table
         t.setSortingEnabled(False)                  # rows move while sorting is on: fill, then sort
         try:

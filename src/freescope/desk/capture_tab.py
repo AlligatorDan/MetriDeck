@@ -903,6 +903,13 @@ class CaptureTab(QWidget):
         """The tag whose record this panel is still writing; None while it is capturing instead."""
         return self._bench_tag if self._bench_saving is not None else None
 
+    def bench_capture_abandoned(self, tag: object) -> None:
+        """The Capture all has answered this request itself - the run is closing, and its note will say this
+        instrument was skipped. So stop owing it, and drop the group it was to be saved under: a capture that
+        turns up afterwards is an ordinary one, never a Library record of a run that skipped this scope."""
+        if tag is not None and tag == self._bench_tag and self._bench_saving is None:
+            self._bench_tag, self._bench_group = None, None
+
     def _end_bench(self, record, reason: str | None) -> None:
         """The one answer the outstanding Capture all request gets, from capture, save, failure or closing."""
         tag = self._bench_tag

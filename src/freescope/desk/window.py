@@ -774,7 +774,9 @@ class MainWindow(QMainWindow):
             return
         self._close_timer.stop()
         QCoreApplication.sendPostedEvents()     # a capture already on its way is delivered (and saved)
-        draining = [self._drain(tab) for tab in (self.capture_tab, self.instruments_page,
+        # the Hantek's page is one of the instrument page's panels: that page drains its saves, so the window
+        # must not wait for them a second time itself (a slow save would block a close attempt twice over)
+        draining = [self._drain(tab) for tab in (self.instruments_page,
                                                  self.analyse_tab, self.report_tab, self.library_tab)]
         if False in draining:
             # A capture is still being written. Its record and the note for the Capture all it was part of

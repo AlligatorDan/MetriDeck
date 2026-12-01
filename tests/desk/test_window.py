@@ -289,14 +289,32 @@ def test_close_shuts_every_meter_down_and_drains_its_saves(made, monkeypatch):
     add_meters(win, FLUKE)
     meter_worker = win.instruments_page.panels[FLUKE.id].worker
     meter_worker.shutdown = lambda timeout_s=10.0: order.append("fluke worker") or True
-    for name in ("capture_tab", "analyse_tab", "report_tab", "library_tab"):
+    for name in ("analyse_tab", "report_tab", "library_tab"):
         monkeypatch.setattr(getattr(win, name), "shutdown", lambda n=name: order.append(n))
+    # the Hantek's page is one of the instrument page's panels: that page drains it, the window does not
+    page_shutdown = win.instruments_page.shutdown
+    monkeypatch.setattr(win.instruments_page, "shutdown",
+                        lambda: order.append("instruments_page") or page_shutdown())
     win.instruments_page.panels[FLUKE.id].shutdown = lambda: order.append("fluke panel")
+    win.capture_tab.shutdown = lambda: order.append("capture_tab")
     win.show()
     win.close()
     assert order[0] == "worker"
     assert "fluke worker" in order and order.index("fluke worker") < order.index("fluke panel")
-    assert {"capture_tab", "analyse_tab", "report_tab", "library_tab", "fluke panel"} <= set(order[1:])
+    assert ({"capture_tab", "instruments_page", "analyse_tab", "report_tab", "library_tab",
+             "fluke panel"} <= set(order[1:]))
+    assert order.index("capture_tab") > order.index("instruments_page")
+
+
+def test_close_waits_once_for_the_hantek_page_s_saves(made, monkeypatch):
+    """The Hantek's page is one of the instrument page's panels, so that page drains its saves. The window
+    must not wait for them again itself: a slow save would block a close attempt for two full drains."""
+    win, w, cfg = made
+    drained: list[str] = []
+    monkeypatch.setattr(win.capture_tab, "shutdown", lambda: drained.append("capture_tab") or True)
+    win.show()
+    win.close()
+    assert drained == ["capture_tab"], f"the Hantek page was drained {len(drained)} times"
 
 
 def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qtbot):
@@ -313,7 +331,6 @@ def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qt
 
     meter_worker.shutdown = shutdown
     drained: list[str] = []
-    monkeypatch.setattr(win.capture_tab, "shutdown", lambda: drained.append("capture_tab"))
     monkeypatch.setattr(win.instruments_page, "shutdown", lambda: drained.append("instruments_page"))
     quits: list[bool] = []
     monkeypatch.setattr(QApplication.instance(), "quit", lambda: quits.append(True))
@@ -323,7 +340,7 @@ def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qt
     assert not win.isVisible()                     # hidden, and still open: it waits for its meter
     assert drained == [], "it drained the saves while a meter thread was still working"
     qtbot.wait(1500)                               # the retry interval is a second
-    assert drained == ["capture_tab", "instruments_page"], "it never finished closing"
+    assert drained == ["instruments_page"], "it never finished closing"   # that page drains the Hantek's too
     assert not win._close_timer.isActive()
     assert len(asks) > WORKER_TRIES                # and it asked its meter again in the meantime
     # it closed while hidden, so Qt never saw a visible last window close: the program is ended by hand

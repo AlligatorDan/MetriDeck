@@ -61,6 +61,7 @@ class FlukePanel(QWidget):
 
     capture_saved = Signal(object)          # CaptureRecord
     message = Signal(str)
+    settings_changed = Signal()             # the panel re-read what its meter is set to: a lane re-reads it
     bench_capture_done = Signal(object, object, object)   # Capture all: tag, CaptureRecord | None, reason
 
     _ask_refresh = Signal()
@@ -201,6 +202,9 @@ class FlukePanel(QWidget):
             getattr(self.worker, signal).connect(slot)
         if hasattr(self.worker, "capture_failed"):      # which capture a refusal is the answer to
             self.worker.capture_failed.connect(self._on_capture_failed)
+        # a worker with `capture_failed` answers a Capture all request itself, by its tag: a bare `failed`
+        # is then something else the meter was doing, and never that request's answer
+        self._tagged_failures = hasattr(self.worker, "capture_failed")
         self._ask_refresh.connect(self.worker.refresh)
         self._ask_read_setup.connect(self.worker.read_setup)
         self._ask_capture.connect(self.worker.capture)
@@ -327,6 +331,15 @@ class FlukePanel(QWidget):
         """The tag whose record this panel is still writing; None while it is capturing instead."""
         return self._bench_tag if self._bench_saving is not None else None
 
+    def bench_capture_abandoned(self, tag: object) -> None:
+        """The Capture all has answered this request itself - the run is closing and will write that this
+        meter was skipped. So stop owing it, and drop the group it was to be saved under: a capture that
+        turns up afterwards is an ordinary one, never a Library record of a run that skipped this meter."""
+        if tag is not None and tag == self._bench_tag and self._bench_saving is None:
+            self._bench_tag = None
+            self._pending.pop(tag, None)
+            self._paint_controls()
+
     def _end_bench(self, record, reason: str | None) -> None:
         """The one answer the outstanding Capture all request gets, from capture, save, failure or closing."""
         tag = self._bench_tag
@@ -417,14 +430,23 @@ class FlukePanel(QWidget):
     @Slot(str)
     def _on_failed(self, why: str) -> None:
         """One request went wrong. The thread is still running and the panel stays open: the text is the
-        meter's own words, never a traceback."""
+        meter's own words, never a traceback.
+
+        With a worker that reports a failed capture by its tag - every real one - a bare `failed` is not that
+        capture's answer: it is something else the meter was doing, a read that went wrong on the way. So it
+        drops the requests that have no answer of their own, and leaves the Capture all's request, and its
+        pending capture, exactly as they were: `capture_failed`, `capture_skipped` or the capture itself
+        answers that one."""
         self._failure = why
         outstanding = list(self._pending)
-        self._pending.clear()
+        for tag in outstanding:
+            if not (self._tagged_failures and tag == self._bench_tag):
+                self._pending.pop(tag, None)
         self._tell(why)
         self._paint_status()
         self._paint_controls()
-        if any(tag == self._bench_tag for tag in outstanding) and self._bench_saving is None:
+        if (not self._tagged_failures and any(tag == self._bench_tag for tag in outstanding)
+                and self._bench_saving is None):
             self._end_bench(None, why)      # a Capture all is waiting on this request, whatever said no
 
     @Slot(str)
@@ -441,6 +463,7 @@ class FlukePanel(QWidget):
         for row, (name, value) in enumerate(self._settings.items()):
             self.settings_table.setItem(row, 0, QTableWidgetItem(name))
             self.settings_table.setItem(row, 1, QTableWidgetItem(value))
+        self.settings_changed.emit()          # whatever shows these settings, the bench lane among them
 
     @Slot(dict)
     def _on_readings(self, readings: dict) -> None:

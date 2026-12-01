@@ -285,9 +285,11 @@ class FlukeWorker(QObject):
         nothing is asked of it and the request is answered with `capture_skipped` - it is not started later,
         when the meter happens to come free."""
         def act() -> None:
-            meter = self._ensure()
             wait_s = None if hold_wait_s is None else float(hold_wait_s)
             try:
+                # connecting is part of the capture: a link that cannot be made answers the request too,
+                # even when the outage behind it has already been reported and is not said again
+                meter = self._ensure()
                 with meter.hold(wait_s=wait_s):
                     capture, settings = meter.capture(channels, minmax=bool(minmax))
             except ScopeBusy as e:

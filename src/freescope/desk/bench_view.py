@@ -1,4 +1,4 @@
-﻿"""The "All instruments" page: one compact lane per instrument, and one Capture all button.
+"""The "All instruments" page: one compact lane per instrument, and one Capture all button.
 
 The lanes are a second view of the same panels the instrument list switches between: each shows what the
 service reports about its instrument, the settings and the latest capture its own panel already has, and
@@ -138,10 +138,11 @@ class BenchView(QWidget):
         self._dark = True
         self._seq: list[str] = []           # who has not been asked yet
         self._outstanding: dict[str, object] = {}   # asked and not answered yet: instrument -> its tag
+        self._asked: dict[str, object] = {}         # instrument -> the panel it was asked by, while it owes
         self._captured: dict[str, str] = {}         # instrument -> the file its record went to
         self._skipped: dict[str, str] = {}          # instrument -> why it was not captured
         self._watched: list[object] = []            # panels whose `bench_capture_done` we listen to
-        self._aborted = self._advancing = self._taken = False
+        self._aborted = self._advancing = self._finished = False
 
         self.capture_button = QPushButton(CAPTURE_ALL)
         self.capture_button.setToolTip(
@@ -181,6 +182,11 @@ class BenchView(QWidget):
                 self._lane_layout.insertWidget(position, lane)
             else:
                 lane.set_title(display_name(config.id, config))
+        # a panel that has left the bench is dropped here, so the bench is never what keeps a removed
+        # instrument's page alive: the connection belongs to the panel itself, so a result that arrives while
+        # it is still closing (the page parks those) reaches the run it was asked by all the same
+        self._watched = [watched for watched in self._watched
+                         if any(watched is live for live in self.panels.values())]
         for ident, panel in self.panels.items():
             answer = getattr(panel, "bench_capture_done", None)
             if answer is None or any(watched is panel for watched in self._watched):
@@ -209,12 +215,6 @@ class BenchView(QWidget):
             lane.set_settings(getattr(panel, "bench_summary", lambda: NOT_READ)())
             lane.show_capture(getattr(panel, "last_capture", None))
 
-    def set_capturing(self, ident: str, on: bool) -> None:
-        """One of these instruments is mid-capture in its own panel: its lane says so too."""
-        lane = self.lanes.get(ident)
-        if lane is not None and self.group is None:
-            lane.say("capturing…" if on else "", None if on else "green")
-
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
         for lane in self.lanes.values():
@@ -235,21 +235,24 @@ class BenchView(QWidget):
                        for ident in self.group["instruments"]}
         self.manifest = None
         self._captured, self._skipped = {}, {}
-        self._seq, self._outstanding = list(self.group["instruments"]), {}
-        self._aborted = self._taken = False
+        self._seq, self._outstanding, self._asked = list(self.group["instruments"]), {}, {}
+        self._aborted = self._advancing = self._finished = False
         for lane in self.lanes.values():
             lane.say("", None)
         self._paint()
         self._advance()
 
     def running(self) -> bool:
-        """A Capture all whose instruments have not all been answered yet."""
-        return self.group is not None and not self._taken
+        """A Capture all whose instruments have not all been answered yet. One instrument being captured is
+        not the run being over: it stays running, and its button stays locked, until the last answer lands."""
+        return self.group is not None and not self._finished
 
     def abort(self) -> None:
-        """The window is closing: nothing more is asked. Everything outstanding is answered now as
-        cancelled, except a record that is still being written - it answers when it lands, and the note for
-        the run waits for it, because a record that is in the library belongs in the note."""
+        """The window is closing: nothing more of a Capture all is to be asked or started. Every instrument
+        the run never reached is answered for now, as a skip like any other. What an instrument still owes
+        is *not* answered here: its worker has not been stopped yet and a capture may already be on its way
+        to its panel, which is the one that answers for itself. `shutdown` answers for anything left over,
+        once the workers have stopped and the results that were already sent have been delivered."""
         if not self.running():
             return
         self._aborted = True
@@ -259,27 +262,46 @@ class BenchView(QWidget):
             if lane is not None:
                 lane.say(CANCELLED, "amber")
         self._seq = []
+        self._advance()
+
+    def instrument_leaving(self, ident: str) -> None:
+        """One instrument is being taken out of the bench during a run: nothing more may be asked of it, and
+        what it still owes is answered by `instrument_closing` once its worker has stopped."""
+        if ident in self._seq:
+            self._seq.remove(ident)
+            self._skipped[ident] = CANCELLED
+            lane = self.lanes.get(ident)
+            if lane is not None:
+                lane.say(CANCELLED, "amber")
+
+    def instrument_closing(self, ident: str) -> None:
+        """Its worker has stopped and its results already on their way have been delivered: whatever it still
+        owes is answered now, unless its record is on its way to the library, in which case that answer still
+        counts, because a record that is in the library belongs in the note for the run."""
+        tag = self._outstanding.get(ident)
+        if tag is not None and self._saving(ident) != tag:
+            self._resolve(ident, tag, None, CANCELLED)
+        self._advance()
+
+    def shutdown(self) -> None:
+        """The page is closing: its instrument threads have stopped, their results already on their way have
+        been delivered and every panel has been left to answer for itself, so nothing may be left owing an
+        answer. A record its panel is still writing answers for itself, when it lands."""
+        self.abort()
         for ident, tag in list(self._outstanding.items()):
             if self._saving(ident) != tag:
                 self._resolve(ident, tag, None, CANCELLED)
         self._advance()
 
-    def instrument_closing(self, ident: str) -> None:
-        """One instrument is being taken out of the bench during a run: whatever it still owes is answered
-        now, unless its record is on its way to the library, in which case that answer still counts."""
-        tag = self._outstanding.get(ident)
-        if tag is None or self._saving(ident) == tag:
-            return
-        self._resolve(ident, tag, None, CANCELLED)
-        self._advance()
-
-    def shutdown(self) -> None:
-        """The page is closing: nothing may be left owing an answer."""
-        self.abort()
+    def _panel(self, ident: str) -> object:
+        """The panel this run asked `ident` through: the live one while it is on the bench, and the one that
+        was taken out of it while it still owes an answer, so a parked panel can still be asked whether it is
+        writing a record."""
+        return self._asked.get(ident) or self.panels.get(ident)
 
     def _saving(self, ident: str) -> object:
         """The tag whose record this instrument's panel is still writing (None: it is capturing, not saving)."""
-        panel = self.panels.get(ident)
+        panel = self._panel(ident)
         return None if panel is None else getattr(panel, "bench_saving", lambda: None)()
 
     def _advance(self) -> None:
@@ -296,13 +318,13 @@ class BenchView(QWidget):
                 if ask is None:
                     self._resolve(ident, tag, None, "this instrument cannot be captured")
                     continue
-                self._outstanding[ident] = tag
+                self._outstanding[ident], self._asked[ident] = tag, panel
                 ask(tag, self.group)
                 if ident in self._outstanding:
                     return                      # it is still working: its answer continues the run
         finally:
             self._advancing = False
-        if self.group is not None and not self._seq and not self._outstanding:
+        if self.group is not None and not self._finished and not self._seq and not self._outstanding:
             self._finish()
 
     def _on_done(self, ident: str, tag: object, record: object, reason: str | None) -> None:
@@ -315,10 +337,11 @@ class BenchView(QWidget):
 
     def _resolve(self, ident: str, tag: object, record: object, reason: str | None) -> None:
         self._outstanding.pop(ident, None)
+        panel = self._asked.pop(ident, None)    # this request is answered: its panel no longer owes one
+        self._abandon(panel, tag)
         lane = self.lanes.get(ident)
         if record is not None:
             self._captured[ident] = str(record.npz.name)
-            self._taken = True
             if lane is not None:
                 lane.show_capture(getattr(self.panels.get(ident), "last_capture", None))
                 lane.say(f"captured {getattr(record, 'created_label', '')}", "green")
@@ -327,9 +350,18 @@ class BenchView(QWidget):
             if lane is not None:
                 lane.say(self._skipped[ident], "amber")
 
+    def _abandon(self, panel: object, tag: object) -> None:
+        """Tell the panel this request is answered. A capture that turns up afterwards - one its worker had
+        already sent, too late for the note - is then an ordinary capture, never a record filed under a run
+        that has written that this instrument was skipped."""
+        give_up = getattr(panel, "bench_capture_abandoned", None) if panel is not None else None
+        if give_up is not None:
+            give_up(tag)
+
     def _finish(self) -> None:
         """Every instrument of this run has been answered: write its note, once, and say what happened."""
-        self._taken = True
+        self._finished = True
+        self._asked = {}                        # the run holds no panel any more
         self.manifest = dict(self.group, finished=datetime.now().astimezone().isoformat(timespec="seconds"),
                              captured=dict(self._captured), skipped=dict(self._skipped))
         try:
@@ -361,4 +393,4 @@ class BenchView(QWidget):
                 lane.set_status(shown, self._dark)
             if ident in self._skipped:
                 lane.status.setToolTip(self._skipped[ident])
-        self.note.setText("" if self.group is None or not self._taken else self._summary())
+        self.note.setText("" if self.group is None or not self._finished else self._summary())
