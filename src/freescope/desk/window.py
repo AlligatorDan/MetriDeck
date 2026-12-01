@@ -784,6 +784,16 @@ class MainWindow(QMainWindow):
         self.lister.shutdown()
         QCoreApplication.sendPostedEvents()
         super().closeEvent(event)
+        if self._close_waiting:
+            # Qt ends the program when the last *visible* window closes; this one hid itself while it
+            # waited for a meter, so that never happens on its own and the program would linger unseen
+            self._quit_if_last_window()
+
+    def _quit_if_last_window(self) -> None:
+        app = QApplication.instance()
+        if app is not None and app.quitOnLastWindowClosed() and not any(
+                w.isVisible() for w in app.topLevelWidgets()):
+            app.quit()
 
     def _retry_close(self) -> None:
         """The timer's turn, while a meter thread has not stopped: close again. `closeEvent` asks every

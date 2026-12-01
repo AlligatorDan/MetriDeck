@@ -57,7 +57,10 @@ def test_demo_captures_the_simulated_meter(tmp_path, monkeypatch, qtbot):
             assert meter_id in win.desk_status.text() or win.desk_status.text() == "Free"
             panel = win.instruments_page.panels[meter_id]
             panel.capture_ab_button.click()
-            qtbot.waitUntil(lambda: bool(win.library.list_captures()), timeout=30000)
+            # the file can be written before the panel hears its save finished: closing in between asks
+            # "close during a capture?", which the test's dialog guard reports as a failure
+            qtbot.waitUntil(lambda: bool(win.library.list_captures()) and not panel.capture_in_progress(),
+                            timeout=30000)
             records = win.library.list_captures()
             assert len(records) == 1
             assert records[0].client == "Fluke 123"

@@ -315,6 +315,8 @@ def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qt
     drained: list[str] = []
     monkeypatch.setattr(win.capture_tab, "shutdown", lambda: drained.append("capture_tab"))
     monkeypatch.setattr(win.instruments_page, "shutdown", lambda: drained.append("instruments_page"))
+    quits: list[bool] = []
+    monkeypatch.setattr(QApplication.instance(), "quit", lambda: quits.append(True))
     win.show()
     win.close()
     assert len(asks) == WORKER_TRIES
@@ -324,6 +326,8 @@ def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qt
     assert drained == ["capture_tab", "instruments_page"], "it never finished closing"
     assert not win._close_timer.isActive()
     assert len(asks) > WORKER_TRIES                # and it asked its meter again in the meantime
+    # it closed while hidden, so Qt never saw a visible last window close: the program is ended by hand
+    assert quits == [True], "the hidden window closed but the program would keep running"
 
 
 def test_close_during_a_fluke_transfer_finishes_promptly(qtbot, tmp_path, monkeypatch, rig):
