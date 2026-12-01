@@ -5,11 +5,9 @@ Every command goes through the link's `exchange()`, so a different `FlukeLink` c
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
-import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -42,7 +40,6 @@ _MINMAX_TRACE = {"A": 10, "B": 20}      # its min/max record; the TrendPlot reco
 _SETUP_REGISTERS = range(1, 11)
 _SETUP_SUFFIX = ".fluke-setup.json"
 _SETUP_FORMAT = 1
-_RESET_SETTLE_S = 2.0          # the manual: wait 2 s after DS and RI
 
 # IS status bits
 _REMOTE, _TRIGGERED, _ON = 16, 4096, 8192
@@ -426,21 +423,9 @@ class Fluke123:
         self._link.exchange(command, Reply.ACK)
 
     def _do_and_resync(self, command: str) -> None:
+        """DS and RI. The link holds the meter's 2 s of quiet after the command, and if it is interrupted it
+        waits that out, stops the meter and finds its speed again before it lets the exception go."""
         self._do(command)
-        settled = time.monotonic() + _RESET_SETTLE_S
-        try:
-            time.sleep(_RESET_SETTLE_S)
-        except BaseException:
-            # Interrupted (Ctrl-C) while the meter resets: it must not hear from us before the settle is
-            # over, and the link must learn the meter's speed again before anything (close too) talks.
-            while (left := settled - time.monotonic()) > 0:
-                with contextlib.suppress(KeyboardInterrupt):
-                    time.sleep(left)
-            try:
-                self._link.resync()
-            except Exception:
-                log.warning("Fluke 123: could not find the meter again after %s", command, exc_info=True)
-            raise
         self._link.resync()                 # the meter may be back at its power-on speed
 
     def _line(self, command: str, *, retry_rejected: bool = True) -> str:

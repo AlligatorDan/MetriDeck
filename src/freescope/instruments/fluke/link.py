@@ -4,7 +4,6 @@ ends with the meter back at 1200 baud.
 """
 from __future__ import annotations
 
-import contextlib
 import enum
 import logging
 import time
@@ -32,7 +31,8 @@ _SCREEN_FIRST_BYTE_S = 15.0    # the meter takes a while to start a screen dump
 _PAUSE_S = 0.2                 # after a line reply or a baud switch the meter needs a moment
 _QUIET_S = 1.5                 # no byte for this long: an abandoned transfer has ended (QP pauses ~1 s)
 _STATUS_PAUSE_S = 0.3         # before asking ST why a command was rejected
-_SETTLE_S = 2.0                # after a setup block
+_SETTLE_S = 2.0                # after a setup block, DS and RI: the meter must not hear anything meanwhile
+_SETTLING_COMMANDS = ("DS", "RI")
 _RETRIED_ACKS = (1, 3, 4)      # a 123 that is busy re-acquiring refuses a good query, sometimes twice
 _RETRY_PAUSES_S = (0.3, 0.6, 1.2)
 _CONFIRM_S = 2.0               # for an acknowledge that is asked for again if it does not come
@@ -117,6 +117,7 @@ class SerialLink:
         self._reply_kind: Reply | None = None
         self._reply_acked = False
         self._reply_started = False
+        self._settle_end: float | None = None       # when the meter may be spoken to again after an action
 
     # ---- session ----------------------------------------------------------------------------------
 
@@ -209,6 +210,7 @@ class SerialLink:
 
     def program_setup(self, raw: bytes) -> None:
         """PS: send a setup block exactly as given (it ends in its own CR) and let the meter settle."""
+        self._settle_end = None
         try:
             self._transact("PS", b"PS\r", Reply.ACK)
             deadline = time.monotonic() + _REPLY_DEADLINE_S
@@ -216,27 +218,54 @@ class SerialLink:
             # control is on for the block and its acknowledge only: every reply that could contain
             # 0x11 or 0x13 is read with it off.
             write_timeout = self._port.write_timeout
-            self._port.xonxoff, self._port.write_timeout = True, _REPLY_DEADLINE_S
             try:
+                self._port.xonxoff = True
+                self._port.write_timeout = _REPLY_DEADLINE_S
+                # The meter may act on the block as soon as it has it, so from the write on, whatever
+                # happens, it hears nothing for the settle time.
+                self._settle_end = time.monotonic() + _SETTLE_S
                 self._port.write(raw)
                 ack = self._read_ack(deadline, skip=_XON_XOFF)
             finally:
                 self._port.xonxoff, self._port.write_timeout = False, write_timeout
             if ack:
+                self._settle_end = None             # refused: nothing was taken
                 self._reject("PS", ack)
-        except BaseException:
-            self._abort()
-            self._resync_after_failure()
+            self._settle()
+        except BaseException as e:
+            self._after_failed_action(e)
             raise
-        settled = time.monotonic() + _SETTLE_S
-        try:
+
+    def _settle(self) -> None:
+        """Wait out the settle time after an action the meter accepted (counted from its acknowledge)."""
+        if self._settle_end is not None:
+            self._settle_end = time.monotonic() + _SETTLE_S
             time.sleep(_SETTLE_S)
-        except BaseException:
-            while (left := settled - time.monotonic()) > 0:      # the meter must not hear from us yet
-                with contextlib.suppress(KeyboardInterrupt):
-                    time.sleep(left)
-            self._resync_after_failure()
-            raise
+            self._settle_end = None
+
+    def _hold_settle(self) -> KeyboardInterrupt | None:
+        """After a failure: wait out the rest of the settle time of an action that may have run, however
+        often Ctrl-C comes meanwhile (the first one that does is returned). Bounded by the settle time."""
+        end, self._settle_end = self._settle_end, None
+        held = None
+        for _ in range(_HELD_INTERRUPTS * 4):
+            if end is None or (left := end - time.monotonic()) <= 0:
+                break
+            try:
+                time.sleep(left)
+            except KeyboardInterrupt as e:
+                held = held or e
+        return held
+
+    def _after_failed_action(self, error: BaseException) -> None:
+        """A PS block failed or was interrupted after it may have reached the meter: let the meter settle
+        undisturbed, stop whatever it is doing, find its speed again. The block is not sent again. A Ctrl-C
+        that arrived during the settle is raised in place of any other error."""
+        held = self._hold_settle()
+        self._abort()
+        self._resync_after_failure()
+        if held is not None and not isinstance(error, KeyboardInterrupt):
+            raise held
 
     def _resync_after_failure(self) -> None:
         try:
@@ -254,9 +283,12 @@ class SerialLink:
         if retry_unanswered is None:
             retry_unanswered = retry_rejected
         self._reply_kind, self._reply_acked, self._reply_started = reply, False, False
+        settles = name.split(" ")[0] in _SETTLING_COMMANDS
+        if settles:
+            self._settle_end = None
         try:
             deadline = time.monotonic() + timeout_s
-            ack = self._send_or_none(wire, deadline, retry_unanswered)
+            ack = self._send_or_none(wire, deadline, retry_unanswered, settles)
             for pause in _RETRY_PAUSES_S if retry_rejected else ():
                 if ack is None:
                     self._abort()               # ESC clears the half command the meter is holding
@@ -265,13 +297,16 @@ class SerialLink:
                 time.sleep(pause)
                 self._port.reset_input_buffer()
                 deadline = time.monotonic() + timeout_s
-                ack = self._send_or_none(wire, deadline, retry_unanswered)
+                ack = self._send_or_none(wire, deadline, retry_unanswered, settles)
             if ack is None:
                 raise self._silent()
             self._reply_acked = True
             if ack:
+                self._settle_end = None             # refused: it did nothing
                 self._reject(name, ack)
             if reply is Reply.ACK:
+                if settles:
+                    self._settle()
                 return b""
             readers = {Reply.LINE: self._read_line, Reply.BLOCKS: self._read_blocks,
                        Reply.SETUP: self._read_setup, Reply.SCREEN: self._read_screen}
@@ -282,19 +317,25 @@ class SerialLink:
             # Silence after the command means no reply is coming; anything else (Ctrl-C, a bad reply, the
             # deadline) may have left one running, and a screen may not have sent its first byte yet.
             silent = isinstance(e, ScopeTimeout) and not self._reply_acked
+            held = self._hold_settle() if settles else None        # DS and RI may have run: no ESC yet
             self._abort(reply=None if silent else self._reply_kind, started=self._reply_started,
                         acked=self._reply_acked)
+            if settles:
+                self._resync_after_failure()        # the reset may have changed the meter's speed
+                if held is not None and not isinstance(e, KeyboardInterrupt):
+                    raise held
             raise
 
-    def _send_or_none(self, wire: bytes, deadline: float, unanswered_is_none: bool) -> int | None:
+    def _send_or_none(self, wire: bytes, deadline: float, unanswered_is_none: bool,
+                      settles: bool = False) -> int | None:
         if not unanswered_is_none:
-            return self._send(wire, deadline)
+            return self._send(wire, deadline, settles)
         try:
-            return self._send(wire, min(deadline, time.monotonic() + _CONFIRM_S))
+            return self._send(wire, min(deadline, time.monotonic() + _CONFIRM_S), settles)
         except ScopeTimeout:
             return None
 
-    def _send(self, wire: bytes, deadline: float) -> int:
+    def _send(self, wire: bytes, deadline: float, settles: bool = False) -> int:
         if self._port.in_waiting:
             log.debug("Fluke 123 on %s: dropping %d stray bytes", self.port, self._port.in_waiting)
             self._port.reset_input_buffer()
@@ -302,6 +343,8 @@ class SerialLink:
         for i in range(len(command)):
             if i:
                 time.sleep(_CHAR_GAP_S)
+            if settles and i == len(command) - 1:
+                self._settle_end = time.monotonic() + _SETTLE_S     # the CR may be heard even if we hear no more
             self._port.write(command[i:i + 1])
             self._port.flush()
         return self._read_ack(deadline)

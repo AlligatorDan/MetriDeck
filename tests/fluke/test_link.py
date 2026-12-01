@@ -660,6 +660,94 @@ def test_program_setup_interrupted_during_settle_waits_it_out(clock):
     assert link.exchange("IS", Reply.LINE).isdigit()
 
 
+# ---- an action that may have run gets its settle time -------------------------------------------------------
+
+def timed_writes(port, clock):
+    """The time of each write from now on (parallel to `port.writes`, which is cleared)."""
+    times = []
+    write = port.write
+    port.write = lambda data: (times.append(clock.now), write(data))[1]
+    port.writes.clear()
+    return times
+
+
+def hold_a_second_ctrl_c_during_the_settle(monkeypatch, clock):
+    """The next sleep of a second or more (the settle) is interrupted half a second in, once."""
+    fired = []
+
+    def sleep(seconds):
+        if seconds >= 1.0 and not fired:
+            fired.append(seconds)
+            clock.sleep(0.5)
+            raise KeyboardInterrupt
+        clock.sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    return fired
+
+
+@pytest.mark.parametrize("second_ctrl_c", [False, True], ids=["one Ctrl-C", "a second Ctrl-C in the settle"])
+def test_ctrl_c_at_the_ps_block_acknowledge_waits_out_the_settle_before_anything_is_sent(clock, monkeypatch,
+                                                                                         second_ctrl_c):
+    """The manual wants 2 s of quiet after the meter takes a block; an ESC sent at once would break it."""
+    port = FakeFluke123Port(interrupt_at_block_ack=True)
+    link = opened(port)
+    block, fired = sim_data("qs_trend.bin"), []
+    if second_ctrl_c:
+        fired = hold_a_second_ctrl_c_during_the_settle(monkeypatch, clock)
+    with pytest.raises(KeyboardInterrupt):
+        link.program_setup(block)
+    assert port.first_command_after_block_ack_s() >= 2.0
+    assert bool(fired) == second_ctrl_c
+    assert port.log.count("PS") == 1 and port.setup == block        # the action ran once, and was not repeated
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    assert link.exchange("IS", Reply.LINE).isdigit()
+    link.close()
+    assert port.meter_baud == 1200
+
+
+@pytest.mark.parametrize("second_ctrl_c", [False, True], ids=["one Ctrl-C", "a second Ctrl-C in the settle"])
+@pytest.mark.parametrize("command", ["DS", "RI"])
+def test_ctrl_c_at_the_acknowledge_of_a_reset_waits_out_the_settle(clock, monkeypatch, command, second_ctrl_c):
+    port = FakeFluke123Port(interrupt_at_ack_of=command)
+    link = opened(port)
+    times = timed_writes(port, clock)
+    fired = hold_a_second_ctrl_c_during_the_settle(monkeypatch, clock) if second_ctrl_c else []
+    with pytest.raises(KeyboardInterrupt):
+        link.exchange(command, Reply.ACK)
+    lines = [(times[position], data) for position, data in sent_lines(port.writes)]
+    index = next(i for i, (_, data) in enumerate(lines) if data == b"\x11" + command.encode("ascii") + b"\r")
+    sent_at, after = lines[index][0], [at for at, _ in lines[index + 1:]]
+    assert after and all(at >= sent_at + 2.0 - 1e-6 for at in after)      # nothing, not even ESC, for 2 s
+    assert bool(fired) == second_ctrl_c
+    assert port.log.count(command) == 1                                  # never sent twice
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    assert link.exchange("IS", Reply.LINE).isdigit()                    # the link was resynchronised
+    link.close()
+    assert port.meter_baud == 1200 and not port.is_open
+
+
+@pytest.mark.parametrize("command", ["DS", "RI"])
+def test_a_reset_is_not_returned_from_before_its_settle_is_over(clock, command):
+    link = fake_link()
+    port = link._port
+    times = timed_writes(port, clock)
+    link.exchange(command, Reply.ACK)
+    sent_at = next(times[position] for position, data in sent_lines(port.writes) if command.encode() in data)
+    assert clock.now >= sent_at + 2.0 - 1e-6
+    assert sum(abs(seconds - 2.0) < 1e-6 for seconds in clock.sleeps) >= 1
+
+
+@pytest.mark.parametrize("command", ["DS", "RI"])
+def test_a_refused_reset_does_not_settle(clock, command):
+    link = fake_link()
+    link._port.reject_next = [2]
+    clock.sleeps.clear()
+    with pytest.raises(FlukeRejected):
+        link.exchange(command, Reply.ACK)
+    assert not any(seconds > 1.0 for seconds in clock.sleeps)
+
+
 @pytest.mark.parametrize("resets", [False, True])
 def test_resync_after_reset_either_way(resets):
     link = fake_link(reset_resets_baud=resets)

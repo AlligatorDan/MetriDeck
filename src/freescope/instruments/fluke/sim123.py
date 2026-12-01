@@ -48,7 +48,8 @@ class FakeFluke123Port:
 
     def __init__(self, *, meter_baud: int = 1200, mode: str = "scope", pace_s: float = 0.0,
                  reset_resets_baud: bool = False, drop_ack_after_baud_change: bool = False,
-                 interrupt_after: str | None = None, first_byte_delay_s: float = 0.0):
+                 interrupt_after: str | None = None, first_byte_delay_s: float = 0.0,
+                 interrupt_at_ack_of: str | None = None, interrupt_at_block_ack: bool = False):
         # the serial port, as the host sets it
         self.port = "FAKE"
         self.baudrate = 1200
@@ -77,6 +78,8 @@ class FakeFluke123Port:
         self.interrupt_after = interrupt_after
         self.interrupt_after_ps_ack = False
         self.interrupt_in_settle = False
+        self.interrupt_at_ack_of = interrupt_at_ack_of      # Ctrl-C as the host reads this command's acknowledge
+        self.interrupt_at_block_ack = interrupt_at_block_ack    # ... or the acknowledge of a PS block
         self.drop_ack_after_baud_change = drop_ack_after_baud_change
         self.garble_after_next_baud_change = False  # bench fault: two acknowledges 1, then deaf until ESC
         self._garbled = 0
@@ -299,6 +302,9 @@ class FakeFluke123Port:
         if line == self.interrupt_after:
             self.interrupt_after = None
             self._reads_before_interrupt = 1        # the acknowledge arrives, then Ctrl-C
+        if line == self.interrupt_at_ack_of:
+            self.interrupt_at_ack_of = None
+            self._reads_before_interrupt = 0        # Ctrl-C instead of the acknowledge (which the meter has sent)
         if self.reject_next:
             self._acknowledge(self.reject_next.pop(0))
             return
@@ -415,6 +421,9 @@ class FakeFluke123Port:
             self._output += b""              # the real meter paces a block with XOFF, XON
         self._acknowledge(0)
         self._block_acked_at = time.monotonic()
+        if self.interrupt_at_block_ack:
+            self.interrupt_at_block_ack = False
+            self._reads_before_interrupt = 0
         if self.interrupt_in_settle:
             self._interrupt_next_sleep()
 
