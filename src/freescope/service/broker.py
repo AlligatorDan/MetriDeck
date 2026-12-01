@@ -257,11 +257,15 @@ class Broker:
         self._changed()
         return True
 
-    def retire(self, reason: str) -> None:
+    def retire(self, reason: str) -> bool:
         """From now on only the current holder is served: its release (and bye) still work.
 
-        Everyone else's acquire and override raise `DsoError(reason)`, and the waiters are dropped with it."""
+        Everyone else's acquire and override raise `DsoError(reason)`, and the waiters are dropped with it.
+        True if no client held the lock or was being cleaned up after: `wait_free` then waits for nobody
+        else. A `try_reserve` reservation is not a client's hold."""
         with self._cond:
+            # while `_reserved` is set, whoever holds or is being cleaned up after is the reservation
+            free = self._reserved is not None or (self._holder is None and not self._handover)
             self._retired = reason
             for w in self._queue:
                 w.cancelled = True
@@ -269,6 +273,7 @@ class Broker:
             self._queue.clear()
             self._cond.notify_all()
         self._changed()
+        return free
 
     def wait_free(self) -> bool:
         """Block until nobody holds the lock and no hand-over cleanup is running; False once the broker is

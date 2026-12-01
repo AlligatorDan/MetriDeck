@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import logging
 import threading
 
 import pytest
@@ -15,6 +16,8 @@ import pytest
 from freescope.errors import DsoError
 from freescope.fake import FakeTransport
 from freescope.instruments.registry import add_instrument, load_instruments, remove_instrument
+from freescope.service import server
+from freescope.service.broker import Broker, ClientInfo
 from freescope.service.protocol import send_msg
 
 from . import test_slots
@@ -210,12 +213,122 @@ def test_reload_removes_a_free_open_slot_at_once(make_rig):
     assert rig.com6.is_open and rig.com6.meter_baud == 19200
     rig.remove()
     assert rig.reload() == {**NOTHING, "removed": ["fluke123"]}
-    wait_until(lambda: rig.instruments() == {}, timeout=5)   # not after the 30 s idle close
+    assert rig.instruments() == {}                           # by the reply, not after the 30 s idle close
     assert_closed_at_1200(rig.com6)
     assert err(exchange(a, "IS")) == REMOVED                 # a client connected before is told
     assert err(call(a, {"op": "acquire"})) == REMOVED
     assert rig.com6.opens == 1
     assert rig.hello()["message"] == "no instrument named 'fluke123' (configured: hantek)"
+
+
+# ---- free slots: settled by the time of the reply ------------------------------------------------
+
+def test_reload_answers_once_a_never_opened_slot_is_replaced(make_rig, monkeypatch):
+    rig = make_rig()
+    go = threading.Event()
+    real = rig.service._finish_retiring
+
+    def held_back(slot):                                     # a never-opened slot has no port to stall
+        assert go.wait(20)
+        real(slot)
+
+    monkeypatch.setattr(rig.service, "_finish_retiring", held_back)
+    rig.repoint("COM7")
+    try:
+        reply = Bg(rig.reload)
+        assert reply.still_running()
+    finally:
+        go.set()
+    assert reply.get(5) == {**NOTHING, "replaced": ["fluke123"]}
+    assert rig.instruments() == {"fluke123": "COM7"} and rig.meter()["retiring"] is False
+    assert rig.com6.opens == 0 and rig.com7.opens == 0
+    assert rig.hello()["ok"] is True
+
+
+def test_hello_for_a_replaced_id_works_right_after_the_reply(make_rig):
+    rig = make_rig()
+    a = rig.client("A")
+    ok(exchange(a, "IS"))                                    # open, and nobody holds it
+    rig.repoint("COM7")
+    rig.com6.arm("PC 1200")                                  # closing the old port stops half way
+    reply = Bg(rig.reload)
+    assert rig.com6.entered.wait(10)
+    assert reply.still_running()
+    # neither the reload lock nor `_state` is held while the port closes
+    assert Bg(rig.status).get(2)["instruments"]["fluke123"]["retiring"] is True
+    assert Bg(rig.service.reload_instruments).get(2) == {"added": [], "removed": [], "replaced": []}
+    rig.com6.gate.set()
+    assert reply.get(5) == {**NOTHING, "replaced": ["fluke123"]}
+
+    answer = rig.hello()                                     # at once: no polling
+    assert answer["ok"] is True, answer
+    assert_closed_at_1200(rig.com6)
+    assert rig.instruments() == {"fluke123": "COM7"} and rig.meter()["retiring"] is False
+    b = rig.client("B")
+    ok(exchange(b, "IS"))
+    assert rig.bench.asked == [("fluke123", "COM6"), ("fluke123", "COM7")]
+
+
+def test_reload_waits_for_an_idle_close_in_progress(make_rig):
+    """The service's own reservation, held while it closes an idle port, is no client's hold."""
+    rig = make_rig()
+    a = rig.client("A")
+    ok(exchange(a, "IS"))
+    rig.com6.arm("PC 1200")
+    closing = Bg(rig.service._slots["fluke123"].idle_close)
+    assert rig.com6.entered.wait(10)
+    rig.remove()
+    reply = Bg(rig.reload)
+    assert reply.still_running()
+    rig.com6.gate.set()
+    assert reply.get(5) == {**NOTHING, "removed": ["fluke123"]}
+    assert rig.instruments() == {}
+    assert_closed_at_1200(rig.com6)
+    assert closing.get(5) is True
+
+
+def test_reload_answers_although_a_close_is_stuck(make_rig, monkeypatch, caplog):
+    rig = make_rig()
+    a = rig.client("A")
+    ok(exchange(a, "IS"))
+    monkeypatch.setattr(server, "_CLOSE_WAIT_S", 0.2)
+    rig.repoint("COM7")
+    rig.com6.arm("PC 1200")                                  # never gets further while the reload waits
+    with caplog.at_level(logging.WARNING, logger="freescope.service"):
+        assert rig.reload() == {**NOTHING, "replaced": ["fluke123"]}
+    assert "fluke123 on COM6 has not closed" in caplog.text
+    assert rig.meter()["port"] == "COM6" and rig.meter()["retiring"] is True
+    rig.com6.gate.set()                                      # the replacement still follows the close
+    wait_until(lambda: rig.instruments() == {"fluke123": "COM7"}, timeout=5)
+    assert_closed_at_1200(rig.com6)
+
+
+@pytest.mark.parametrize("state, free", [
+    ("never held", True), ("held", False), ("handing over", False),
+    ("reserved", True), ("handing the reservation over", True)])
+def test_retire_says_whether_a_client_held_the_broker(state, free):
+    in_cleanup, proceed = threading.Event(), threading.Event()
+
+    def cleanup(client, abnormal):
+        in_cleanup.set()
+        assert proceed.wait(20)
+
+    broker = Broker(cleanup)
+    c = ClientInfo(id=1, name="A", pid=1, kind="client")
+    releasing = None
+    if state in ("held", "handing over"):
+        broker.acquire(c, 0)
+    elif state.endswith(("reserved", "reservation over")):
+        assert broker.try_reserve(c)
+    if state.startswith("handing"):
+        releasing = Bg(lambda: broker.release(c))
+        assert in_cleanup.wait(5)
+    try:
+        assert broker.retire(REMOVED) is free
+    finally:
+        proceed.set()
+    if releasing is not None:
+        releasing.get(5)
 
 
 # ---- in use ---------------------------------------------------------------------------------------
@@ -451,7 +564,7 @@ def test_reloads_publish_in_the_order_they_read(make_rig):
         proceed.set()
     assert first.get(5)["added"] == ["fluke123-2"]
     assert second.get(5)["removed"] == ["fluke123-2"]
-    wait_until(lambda: rig.instruments() == {"fluke123": "COM6"}, timeout=5)
+    assert rig.instruments() == {"fluke123": "COM6"}
 
 
 def test_reload_after_stop_is_refused(make_rig):

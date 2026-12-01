@@ -5,7 +5,8 @@ cleanup run under one USB mutex; inside it each op re-checks that its client sti
 drop or revoke can end a lock while the old holder's op is still in flight. Each configured Fluke meter is an
 `InstrumentSlot` with its own lock and I/O mutex (slots.py, which also states the lock order), so a meter
 never waits for the scope, nor the scope for a meter. `reload_instruments` changes the set of slots while the
-service runs; a slot in use is retired and replaced only once its port has been closed.
+service runs; a slot in use is retired and replaced only once its port has been closed. It answers once that
+is done for every slot nobody held, and does not wait for the others.
 
 Protocol 1 sees the Hantek only. Protocol 2 (asked for in `hello` and `subscribe`) sees every instrument.
 """
@@ -45,6 +46,9 @@ STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters
 # power off and on. Each has an operation that does the whole job, or is not available through the service.
 _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
 _MAX_TIMEOUT_S = 120
+# The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
+# stopped answering takes about 24 s; the client gives up on a reply after 30 s.
+_CLOSE_WAIT_S = 27.0
 
 
 def _open_serial_link(config: InstrumentConfig) -> FlukeLink:
@@ -410,7 +414,11 @@ class ScopeService:
     # ---- the set of meters -----------------------------------------------------------
     def reload_instruments(self) -> dict:
         """Take the registry as it is now: `{"added": [ids], "removed": [ids], "replaced": [ids]}`, against
-        what it said last time. It does not wait for a slot in use to be removed or replaced."""
+        what it said last time.
+
+        A retired slot nobody held is closed and gone, and what was waiting only for such slots is created,
+        when this returns (unless the close takes more than `_CLOSE_WAIT_S`). It does not wait for a slot in
+        use to be removed or replaced."""
         if self._load_registry is None:
             return {"added": [], "removed": [], "replaced": []}
         with self._reload_lock:                 # held from the read to the publish, both here
@@ -418,9 +426,14 @@ class ScopeService:
                 configs = self._load_registry()
             except (OSError, ValueError, DsoError) as e:
                 raise DsoError(f"the instruments were not reloaded: {e}") from e
-            return self._publish_instruments(configs)
+            changes, closing = self._publish_instruments(configs)
+        self._join_closing(closing)             # with no lock held: closing a port takes time
+        return changes
 
-    def _publish_instruments(self, configs: list[InstrumentConfig]) -> dict:
+    def _publish_instruments(
+            self, configs: list[InstrumentConfig]) -> tuple[dict, list[tuple[InstrumentSlot, threading.Thread]]]:
+        """The changes, and each slot retired with no holder, with the thread that is closing it."""
+        closing = []
         wanted = {config.id: config for config in configs if config.id != HANTEK.id}
         with self._state:                       # serialized with `hello` and `stop`
             if self._stopping:
@@ -432,12 +445,25 @@ class ScopeService:
             for ident, slot in list(self._slots.items()):
                 if not slot.retiring and wanted.get(ident) != slot.config:
                     log.info("%s on %s was removed from the registry or changed", ident, slot.config.port)
-                    slot.retire(f"instrument '{ident}' was removed")
-                    threading.Thread(target=self._finish_retiring, args=(slot,), name="scope-service-retire",
-                                     daemon=True).start()
+                    free = slot.retire(f"instrument '{ident}' was removed")
+                    thread = threading.Thread(target=self._finish_retiring, args=(slot,),
+                                              name="scope-service-retire", daemon=True)
+                    thread.start()
+                    if free:
+                        closing.append((slot, thread))
             self._add_wanted_slots_locked()
         self._changed()
-        return changes
+        return changes, closing
+
+    @staticmethod
+    def _join_closing(closing: list[tuple[InstrumentSlot, threading.Thread]]) -> None:
+        """Wait for these retirements, which no client holds up, under one deadline: they run side by side."""
+        deadline = time.monotonic() + _CLOSE_WAIT_S
+        for slot, thread in closing:
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                log.warning("%s on %s has not closed after %g s: answering the reload without waiting longer",
+                            slot.config.id, slot.config.port, _CLOSE_WAIT_S)
 
     def _add_wanted_slots_locked(self) -> None:
         """Create each wanted meter that has no slot, unless a slot, a retiring one included, still has its id

@@ -172,11 +172,12 @@ class InstrumentSlot:
 
     # ---- removal ----------------------------------------------------------------------------------
 
-    def retire(self, reason: str) -> None:
-        """The meter was removed or re-pointed: only the holder is served from now on, until it lets go."""
+    def retire(self, reason: str) -> bool:
+        """The meter was removed or re-pointed: only the holder is served from now on, until it lets go.
+        True if there was no holder (see `Broker.retire`): `close_when_free` then waits for no client."""
         with self.state_lock:
             self.retiring = True
-        self.broker.retire(reason)
+        return self.broker.retire(reason)
 
     def close_when_free(self) -> bool:
         """For a retired slot: wait for its holder to let go, then close the link for good (nobody can become

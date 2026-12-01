@@ -316,7 +316,7 @@ def test_real_service_takes_its_instruments_from_the_registry(tmp_path, monkeypa
         add_instrument("fluke123", "COM251")
         remove_instrument("bench")
         assert _reload(ep) == {**NOTHING, "added": ["fluke123"], "removed": ["bench"]}
-        wait_until(lambda: _meters(ep) == {"hantek": None, "fluke123": "COM251"}, timeout=5)
+        assert _meters(ep) == {"hantek": None, "fluke123": "COM251"}    # never opened: done by the reply
     finally:
         if launch.find_service(tmp_path) is not None:
             app.main(["--stop", "--force"])
