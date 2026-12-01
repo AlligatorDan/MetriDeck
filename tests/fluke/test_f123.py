@@ -490,6 +490,58 @@ def test_short_screen_reply_refused(meter, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def break_the_write(monkeypatch):
+    real = os.fdopen
+
+    def fdopen(fd, mode="r", *args, **kwargs):
+        handle = real(fd, mode, *args, **kwargs)
+        write = handle.write
+
+        def failing(data):
+            write(data[:len(data) // 2])
+            raise OSError(28, "No space left on device")
+
+        handle.write = failing
+        return handle
+
+    monkeypatch.setattr(os, "fdopen", fdopen)
+
+
+def test_a_failed_screenshot_save_keeps_the_earlier_file_and_leaves_no_temp_file(meter, tmp_path, monkeypatch):
+    path = tmp_path / "screen.png"
+    path.write_bytes(b"the earlier file")
+    break_the_write(monkeypatch)
+    with pytest.raises(OSError) as e:
+        meter.save_screenshot(path)
+    assert e.value.errno == 28
+    assert path.read_bytes() == b"the earlier file"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_a_failed_screenshot_save_to_a_new_name_leaves_nothing(meter, tmp_path, monkeypatch):
+    break_the_write(monkeypatch)
+    with pytest.raises(OSError):
+        meter.save_screenshot(tmp_path / "new")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_screenshot_to_a_missing_folder_is_refused_before_any_qp_is_sent(meter, tmp_path):
+    port = port_of(meter)
+    before = len(port.log)
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        meter.save_screenshot(tmp_path / "absent" / "screen.png")
+    assert port.log[before:] == []
+
+
+def test_screenshot_to_a_folder_is_refused_before_any_qp_is_sent(meter, tmp_path):
+    (tmp_path / "shot.png").mkdir()
+    port = port_of(meter)
+    before = len(port.log)
+    with pytest.raises(IsADirectoryError):
+        meter.save_screenshot(tmp_path / "shot.png")
+    assert port.log[before:] == []
+
+
 @pytest.mark.parametrize("call, command", [("status", "IS"), ("interface_version", "CV"), ("clock", "RD")])
 def test_read_only_queries_retry_a_spurious_refusal(meter, call, command):
     port = port_of(meter)

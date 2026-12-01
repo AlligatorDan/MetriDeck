@@ -5,9 +5,12 @@ Every command goes through the link's `exchange()`, so a different `FlukeLink` c
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
+import os
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -78,6 +81,31 @@ class SetupBlock:
     raw: bytes                      # the whole QS reply: `#0`, the nodes, the final CR
     nodes: list[SetupNode]
     text: str                       # the readable words of the closing node
+
+
+def _check_destination(path: Path) -> None:
+    """Refuse a file that cannot be written, before anything slow is done for it."""
+    if path.is_dir():
+        raise IsADirectoryError(f"{path} is a folder, not a file")
+    if not path.parent.is_dir():
+        raise FileNotFoundError(f"the folder {path.parent} does not exist")
+
+
+def _write_whole(path: Path, data: bytes) -> None:
+    """Write `data` to a temporary file beside `path` and move it onto `path` only once it is all written, so
+    a full disk or an interruption cannot destroy an earlier file. The temporary file is removed on failure,
+    and that never hides the error that caused it."""
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".part")
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            Path(name).unlink()
+        raise
 
 
 class Fluke123:
@@ -271,11 +299,13 @@ class Fluke123:
 
     def save_screenshot(self, path: str | Path) -> Path:
         """Save the screen as a PNG, adding ".png" to a name without it, and return the file's path.
-        Nothing is written unless the whole screen arrived."""
+        Nothing is written unless the whole screen arrived, and an earlier file stays unless the new one is
+        written whole."""
         path = Path(path)
         if path.suffix.lower() != ".png":
             path = path.with_name(path.name + ".png")
-        path.write_bytes(png_bytes(self.screenshot()))
+        _check_destination(path)                # before the transfer, which takes about 20 s
+        _write_whole(path, png_bytes(self.screenshot()))
         return path
 
     # ---- setups -----------------------------------------------------------------------------------
@@ -300,16 +330,18 @@ class Fluke123:
 
     def save_setup(self, path: str | Path) -> Path:
         """Save the present setup to a file, adding ".fluke-setup.json" to a name without it, and
-        return the file's path. Nothing is written unless the whole setup arrived."""
+        return the file's path. Nothing is written unless the whole setup arrived, and
+        an earlier file stays unless the new one is written whole."""
         path = Path(path)
         if not path.name.lower().endswith(_SETUP_SUFFIX):
             path = path.with_name(path.name + _SETUP_SUFFIX)
+        _check_destination(path)
         block = self.setup()
         saved = {"format": _SETUP_FORMAT, "model": self.MODEL, "firmware": self.firmware,
                  "saved": datetime.now().isoformat(timespec="seconds"), "text": block.text,
                  "settings": decode_settings(block.raw), "raw_hex": block.raw.hex(),
                  "sha256": hashlib.sha256(block.raw).hexdigest()}
-        path.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
+        _write_whole(path, json.dumps(saved, indent=2, ensure_ascii=False).encode("utf-8"))
         return path
 
     def load_setup(self, path: str | Path) -> None:

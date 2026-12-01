@@ -4,9 +4,11 @@
 test_link.py."""
 import hashlib
 import json
+import os
 import time
 from datetime import datetime
 from importlib.resources import files
+from pathlib import Path
 
 import pytest
 
@@ -174,6 +176,71 @@ def test_save_setup_writes_nothing_when_the_read_fails(meter, tmp_path, exists):
     with pytest.raises((ProtocolError, ScopeTimeout)):
         meter.save_setup(path)
     assert (path.read_bytes() == b"the earlier file") if exists else not path.exists()
+
+
+def break_the_write(monkeypatch, half=True):
+    """The file write fails part-way (a full disk): `half` of the bytes get written first."""
+    real = os.fdopen
+
+    def fdopen(fd, mode="r", *args, **kwargs):
+        handle = real(fd, mode, *args, **kwargs)
+        write = handle.write
+
+        def failing(data):
+            if half:
+                write(data[:len(data) // 2])
+            raise OSError(28, "No space left on device")
+
+        handle.write = failing
+        return handle
+
+    monkeypatch.setattr(os, "fdopen", fdopen)
+
+
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_a_failed_save_setup_keeps_the_earlier_file_and_leaves_no_temp_file(meter, tmp_path, monkeypatch, failure):
+    path = tmp_path / "bench.fluke-setup.json"
+    path.write_bytes(b"the earlier file")
+    if failure == "write":
+        break_the_write(monkeypatch)
+    else:
+        monkeypatch.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("denied")))
+    with pytest.raises(OSError) as e:
+        meter.save_setup(path)
+    assert e.value.args[0] in (28, "denied")                  # the original error, not a cleanup error
+    assert path.read_bytes() == b"the earlier file"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_a_failed_save_setup_to_a_new_name_leaves_nothing(meter, tmp_path, monkeypatch):
+    break_the_write(monkeypatch)
+    with pytest.raises(OSError):
+        meter.save_setup(tmp_path / "new")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failed_cleanup_does_not_hide_the_write_error(meter, tmp_path, monkeypatch):
+    break_the_write(monkeypatch)
+    monkeypatch.setattr(Path, "unlink", lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError("busy")))
+    with pytest.raises(OSError) as e:
+        meter.save_setup(tmp_path / "new")
+    assert e.value.errno == 28
+
+
+def test_save_setup_replaces_an_earlier_file_whole(meter, tmp_path):
+    path = tmp_path / "bench.fluke-setup.json"
+    path.write_bytes(b"x" * 100_000)                          # longer than the new file
+    meter.save_setup(path)
+    assert contents(path)["raw_hex"] == SCOPE.hex()
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_save_setup_to_a_missing_folder_is_refused_before_the_meter_is_asked(meter, tmp_path):
+    port = port_of(meter)
+    before = len(port.log)
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        meter.save_setup(tmp_path / "absent" / "bench")
+    assert port.log[before:] == []
 
 
 # ---- load ---------------------------------------------------------------------------------------------
