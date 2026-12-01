@@ -842,6 +842,68 @@ def test_ctrl_c_at_the_acknowledge_of_a_reset_waits_out_the_settle(clock, monkey
     assert port.meter_baud == 1200 and not port.is_open
 
 
+class SlowWrite:
+    """The write for which `is_the_one(data)` is true takes `seconds` of simulated time; with `fails` it then
+    raises OSError without the meter hearing it (a write that failed part-way: the meter may have heard some).
+    `times` holds the (start, end) of every write, parallel to `port.writes`."""
+
+    def __init__(self, port, clock, is_the_one, *, fails=False, seconds=1.0):
+        self.times, self.slow_index, self.clock = [], None, clock
+        self.fails, self.seconds, self.is_the_one, self.write = fails, seconds, is_the_one, port.write
+        port.write = self
+        port.writes.clear()
+
+    def __call__(self, data):
+        start, slow = self.clock.now, self.is_the_one(data)
+        if slow and self.fails:
+            self.clock.sleep(self.seconds)
+            self.slow_index = len(self.times)
+            self.times.append((start, self.clock.now))
+            raise OSError("Write timeout")
+        result = self.write(data)
+        if slow:
+            self.clock.sleep(self.seconds)
+            self.slow_index = len(self.times)
+        self.times.append((start, self.clock.now))
+        return result
+
+    def assert_quiet_for_the_settle(self):
+        """Nothing at all, not even ESC, for the settle time after the slow write ended (or failed)."""
+        ended = self.times[self.slow_index][1]
+        later = [start for start, _ in self.times[self.slow_index + 1:]]
+        assert later and all(start >= ended + _SETTLE_S - 1e-6 for start in later), (ended, later)
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["write returns", "write fails part-way"])
+def test_the_settle_after_a_setup_block_counts_from_the_end_of_the_write(clock, fails):
+    """A block that takes a second to write must not be followed by ESC a second after the meter took it."""
+    port = FakeFluke123Port(interrupt_at_block_ack=not fails)
+    link = opened(port)
+    block = sim_data("qs_trend.bin")
+    slow = SlowWrite(port, clock, lambda data: data == block, fails=fails)
+    with pytest.raises(OSError if fails else KeyboardInterrupt):
+        link.program_setup(block)
+    slow.assert_quiet_for_the_settle()
+    assert port.log.count("PS") == 1 and port.writes.count(block) == (0 if fails else 1)    # never sent again
+    link.close()
+    assert port.meter_baud == 1200
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["write returns", "write fails part-way"])
+@pytest.mark.parametrize("command", ["DS", "RI"])
+def test_the_settle_after_a_reset_counts_from_the_end_of_its_cr(clock, command, fails):
+    port = FakeFluke123Port(interrupt_at_ack_of=None if fails else command)
+    link = opened(port)
+    slow = SlowWrite(port, clock, lambda data: data == b"\r" and bytes(port._typed).endswith(command.encode()),
+                     fails=fails)
+    with pytest.raises(OSError if fails else KeyboardInterrupt):
+        link.exchange(command, Reply.ACK)
+    slow.assert_quiet_for_the_settle()
+    assert port.log.count(command) == (0 if fails else 1)               # never sent again
+    link.close()
+    assert port.meter_baud == 1200
+
+
 @pytest.mark.parametrize("command", ["DS", "RI"])
 def test_a_reset_is_not_returned_from_before_its_settle_is_over(clock, command):
     link = fake_link()

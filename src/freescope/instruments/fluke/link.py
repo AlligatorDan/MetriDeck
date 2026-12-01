@@ -252,10 +252,13 @@ class SerialLink:
             try:
                 self._port.xonxoff = True
                 self._port.write_timeout = _REPLY_DEADLINE_S
-                # The meter may act on the block as soon as it has it, so from the write on, whatever
-                # happens, it hears nothing for the settle time.
-                self._settle_end = time.monotonic() + _SETTLE_S
-                self._port.write(raw)
+                try:
+                    self._port.write(raw)
+                finally:
+                    # The meter may act on the block as soon as it has it, so from the end of the write,
+                    # whatever happens, it hears nothing for the settle time. A write that failed part-way
+                    # may have been heard in part: the settle then counts from the failure.
+                    self._settle_end = time.monotonic() + _SETTLE_S
                 ack = self._read_ack(deadline, skip=_XON_XOFF)
             finally:
                 self._port.xonxoff, self._port.write_timeout = False, write_timeout
@@ -383,8 +386,14 @@ class SerialLink:
             if i:
                 time.sleep(_CHAR_GAP_S)
             if settles and i == len(command) - 1:
-                self._settle_end = time.monotonic() + _SETTLE_S     # the CR may be heard even if we hear no more
-            self._port.write(command[i:i + 1])
+                try:
+                    self._port.write(command[i:i + 1])
+                finally:
+                    # The CR may be heard even if the write fails or we hear no more: the settle counts from the
+                    # end of the write, or from its failure.
+                    self._settle_end = time.monotonic() + _SETTLE_S
+            else:
+                self._port.write(command[i:i + 1])
         return self._read_ack(deadline)
 
     def _abort(self, quiet_s: float = _QUIET_S, *, reply: Reply | None = None, started: bool = True,
