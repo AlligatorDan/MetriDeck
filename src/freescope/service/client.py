@@ -315,6 +315,12 @@ class RemoteTransport:
         """Ask the service to stop (refused with a DsoError while other clients are connected, unless `force`)."""
         self._request({"op": "shutdown", "force": bool(force)})
 
+    def reload_instruments(self) -> dict:
+        """Have the service read the instrument registry again: `{"added", "removed", "replaced"}`. It needs
+        a protocol-2 connection."""
+        reply = self._request({"op": "reload_instruments"})[0]
+        return {key: reply[key] for key in ("added", "removed", "replaced")}
+
     def release(self) -> None:
         """Let go of the scope taken by `override()`.
 

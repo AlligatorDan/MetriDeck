@@ -1,4 +1,8 @@
-"""`freescope-cli fluke ...`: a Fluke 123 ScopeMeter, driven directly on its serial port.
+"""A Fluke 123 ScopeMeter on the command line: `freescope-cli fluke ...`, and the Fluke versions of `capture`,
+`measure` and `watch` that `freescope-cli -i NAME` runs.
+
+A configured meter is reached through the FreeScope service, which lets several programs take turns. With
+`--direct` (or a `--port` no configured meter is on) the serial port is opened by this program.
 
 Exit codes as for the rest of `freescope-cli`: 0 ok, 2 error (meter, port, file or arguments), 130
 interrupted. The meter is closed, back at 1200 baud, before any error is reported.
@@ -13,20 +17,30 @@ import logging
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import click
 import numpy as np
 
-from .errors import DsoError, ProtocolError
+from .errors import DsoError, FlukeRejected, ProtocolError
 from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
+from .instruments.fluke.remote import refuse_port_held_by_service
+from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 from .units import format_eng
 from .waveform import Capture
 
 log = logging.getLogger(__name__)
 
+_MODEL = "fluke123"                             # the registry's model id
+_NO_FLUKE = "no Fluke configured: freescope-cli instruments add fluke123 COMx"
+_SWITCH_ON_IS_DIRECT = "switching on needs --direct --port COMx (the service cannot reach a meter that is off)"
+_ITEMS = tuple(dict.fromkeys(name.split(".")[1] for name in READING_FIELDS))
+_CHANNELS = {"a": "A", "b": "B", "1": "A", "2": "B", "ch1": "A", "ch2": "B"}
+_B_WAVEFORMS = ("QW 21", "QW 20")
+_NOT_AVAILABLE = 2                              # the acknowledge for what the meter's present state has not
 _PORT_ENV = "FREESCOPE_FLUKE_PORT"
 _FAKE_MODE_ENV = "FREESCOPE_FLUKE_FAKE_MODE"
 _FAKE_MODES = ("scope", "trend", "roll")
@@ -172,21 +186,110 @@ def _output_files(*destinations: str | None) -> Iterator[Callable[[str], Path]]:
                 temporary.unlink(missing_ok=True)
 
 
-def _target(ctx: click.Context) -> tuple[str | None, bool, str]:
-    """The port, whether it is the simulated meter, and that meter's mode."""
-    port, fake = ctx.obj["fluke_port"], ctx.obj["fluke_fake"]
+def _fake_mode() -> str:
     mode = os.environ.get(_FAKE_MODE_ENV) or "scope"
-    if fake and mode not in _FAKE_MODES:
+    if mode not in _FAKE_MODES:
         raise ValueError(f"{_FAKE_MODE_ENV} must be one of {', '.join(_FAKE_MODES)}, not {mode!r}")
-    if not fake and not port:
-        raise click.UsageError(f"no meter port: give --port (for example: freescope-cli fluke --port COM6 id) "
-                               f"or set {_PORT_ENV}. --fake uses a simulated meter instead.", ctx)
-    return port, fake, mode
+    return mode
+
+
+def _command_name(ctx: click.Context) -> str:
+    """How other programs see this one while it holds or waits for the meter: `freescope-cli fluke screen`."""
+    names = []
+    while ctx.parent is not None:
+        names.append(ctx.info_name)
+        ctx = ctx.parent
+    return " ".join(["freescope-cli", *reversed(names)])
+
+
+def _connect(ctx: click.Context, instrument: str) -> Fluke123:
+    """The configured meter `instrument` through the service, queueing for it if another program has it."""
+    noticed = []
+
+    def on_wait(holder):
+        if noticed:
+            return
+        noticed.append(True)
+        click.echo(f"waiting for {holder.get('name', '?')} (PID {holder.get('pid', '?')}) to finish with the "
+                   f"meter ({instrument})…" if holder else f"waiting for the meter ({instrument})…", err=True)
+
+    return Fluke123.connect(instrument, name=_command_name(ctx), wait_s=ctx.obj["wait_scope"], on_wait=on_wait)
+
+
+def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
+    """The meter `-i` named, honouring the global --fake and --direct."""
+    if ctx.obj["fake"]:
+        return Fluke123.connect(fake=True, fake_mode=_fake_mode())
+    if ctx.obj["direct"]:
+        return Fluke123.connect(direct=True, port=config.port)
+    return _connect(ctx, config.id)
+
+
+def _direct_port(ctx: click.Context) -> str:
+    port = ctx.obj["fluke_port"]
+    if not port:
+        raise click.UsageError(f"no meter port: give --port (for example: freescope-cli fluke --direct --port COM6 "
+                               f"id) or set {_PORT_ENV}. --fake uses a simulated meter instead.", ctx)
+    return port
+
+
+def _configured_meters() -> list[InstrumentConfig]:
+    return [config for config in load_instruments() if config.model == _MODEL]
+
+
+def _service_instrument(ctx: click.Context) -> str | None:
+    """The id of the configured meter the `fluke` group reaches through the service, or None if it is to open
+    the serial port itself: with --direct, or with a port no configured meter is on."""
+    if ctx.obj["fluke_direct"]:
+        return None
+    port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
+    named = ctx.obj["instrument_name"] is not None          # -i was given
+    if named and selected.model != _MODEL:
+        raise click.UsageError(f"-i must name a Fluke for the fluke commands, not {selected.id!r}", ctx)
+    meters = _configured_meters()
+    if port:
+        on_port = next((c.id for c in meters if c.port == normalize_port(port)), None)
+        if named and on_port != selected.id:                # never guess which of the two meters was meant
+            raise click.UsageError(f"-i {selected.id} is on {selected.port}, but --port (or {_PORT_ENV}) says "
+                                   f"{port}: leave one of them out, or add --direct to open {port} itself", ctx)
+        return on_port
+    if named:
+        return selected.id
+    if not meters:
+        raise click.UsageError(f"{_NO_FLUKE} (or give --port, or set {_PORT_ENV}, to open a serial port "
+                               "directly; --fake uses a simulated meter instead)", ctx)
+    if len(meters) > 1:
+        raise click.UsageError(f"several Fluke meters are configured ({', '.join(c.id for c in meters)}): choose "
+                               "one with freescope-cli -i NAME fluke ...", ctx)
+    return meters[0].id
 
 
 def _open(ctx: click.Context) -> Fluke123:
-    port, fake, mode = _target(ctx)
-    return Fluke123.open(port, fake=fake, fake_mode=mode)
+    """The meter of a `fluke` command."""
+    if ctx.obj["fluke_fake"]:
+        return Fluke123.open(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
+    instrument = _service_instrument(ctx)
+    if instrument is not None:
+        return _connect(ctx, instrument)
+    return Fluke123.connect(direct=True, port=_direct_port(ctx))
+
+
+def _switch_on(ctx: click.Context) -> None:
+    """SO. A meter that is off does not identify itself, which the service needs before anything else, so only
+    the direct path (and the simulated meter) can send it."""
+    if ctx.obj["fluke_fake"]:
+        Fluke123.switch_on(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
+        return
+    if not ctx.obj["fluke_direct"]:
+        if ctx.obj["fluke_port"]:
+            through_service = _service_instrument(ctx) is not None
+        else:
+            through_service = bool(_configured_meters())
+        if through_service:
+            raise click.UsageError(_SWITCH_ON_IS_DIRECT, ctx)
+    port = _direct_port(ctx)
+    refuse_port_held_by_service(port)
+    Fluke123.switch_on(port)
 
 
 @contextlib.contextmanager
@@ -226,17 +329,25 @@ def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None):
 
 @click.group()
 @click.option("--port", envvar=_PORT_ENV, metavar="PORT",
-              help=f"Serial port of the meter's optical cable, for example COM6 (default: ${_PORT_ENV}).")
+              help=f"Serial port of the meter's optical cable, for example COM6 (default: ${_PORT_ENV}). The "
+                   "configured meter on that port is used through the service; any other port is opened directly.")
+@click.option("--direct", is_flag=True,
+              help="Open the serial port given by --port directly, not through the FreeScope service.")
 @click.option("--fake", is_flag=True,
               help=f"Use the built-in simulated meter (no hardware, no port); ${_FAKE_MODE_ENV} is "
                    "scope (default), trend or roll.")
 @click.pass_context
-def fluke(ctx: click.Context, port, fake):
-    """Control a Fluke 123 ScopeMeter over its serial cable: freescope-cli fluke --port COM6 id
+def fluke(ctx: click.Context, port, direct, fake):
+    """Control a Fluke 123 ScopeMeter over its serial cable: freescope-cli fluke id
 
-    --json goes before `fluke`: freescope-cli --json fluke --port COM6 readings
+    The meter is the only configured one (freescope-cli instruments add fluke123 COM6), or the one named by
+    freescope-cli -i NAME fluke ..., and is shared through the FreeScope service. To open a serial port
+    yourself: freescope-cli fluke --direct --port COM6 id
+
+    --json goes before `fluke`: freescope-cli --json fluke readings
     """
     ctx.obj["fluke_port"] = port
+    ctx.obj["fluke_direct"] = direct or ctx.obj["direct"]
     ctx.obj["fluke_fake"] = fake or ctx.obj["fake"]
 
 
@@ -329,8 +440,14 @@ def capture(ctx, meter: Fluke123, inputs, minmax, csv_path, npz_path):
         if csv_path:
             write_fluke_csv(captured, part(csv_path))
             saved["csv"] = csv_path
+    _emit(ctx, *_capture_report(captured, saved))
+
+
+def _capture_report(captured: Capture, saved: dict[str, str]) -> tuple[dict, str]:
+    """What a capture command prints, as data and as text."""
     data = {"triggered": captured.triggered, "timestamp": captured.timestamp.isoformat(), "channels": {}, **saved}
-    lines = [f"captured {' and '.join(inputs)}" + ("" if captured.triggered else "  (NOT triggered)")]
+    letters = " and ".join(_INPUT_NAMES[channel] for channel in sorted(captured.traces))
+    lines = [f"captured {letters}" + ("" if captured.triggered else "  (NOT triggered)")]
     for channel, trace in sorted(captured.traces.items()):
         low, high = trace.envelope if trace.envelope is not None else (trace.volts, trace.volts)
         summary = {"points": len(trace.volts), "srate": trace.srate, "unit": trace.unit,
@@ -340,7 +457,7 @@ def capture(ctx, meter: Fluke123, inputs, minmax, csv_path, npz_path):
         lines.append(f"  {letter}: {summary['points']} points @ {format_eng(trace.srate, 'Sa/s')}, "
                      f"min {format_eng(summary['min'], trace.unit)}, max {format_eng(summary['max'], trace.unit)}")
     lines += [f"  saved {path}" for path in saved.values()]
-    _emit(ctx, data, "\n".join(lines))
+    return data, "\n".join(lines)
 
 
 # ---- TrendPlot -----------------------------------------------------------------------------------------
@@ -504,13 +621,13 @@ def power(ctx, state):
     """Switch the meter off, or on again (it only switches on while on its power adapter).
 
     A meter that is off hears nothing but the switch-on command, at 1200 baud, so `on` does not look for
-    the meter first. Following the manual; not yet verified on a real meter.
+    the meter first, and needs --direct --port: the service cannot reach a meter that is off. Following the
+    manual; not yet verified on a real meter.
     """
     on = state.lower() == "on"
     with _exit_codes(ctx):
         if on:
-            port, fake, mode = _target(ctx)
-            Fluke123.switch_on(port, fake=fake, fake_mode=mode)
+            _switch_on(ctx)
         else:
             with _open(ctx) as meter:
                 meter.power_off()               # the meter is then off and at 1200 baud: closing sends nothing
@@ -547,3 +664,114 @@ def clock(ctx, meter: Fluke123, sync):
     previous = meter.sync_clock().isoformat()
     now = meter.clock().isoformat()
     _emit(ctx, {"clock": now, "previous": previous}, f"meter clock set to {now} (it was {previous})")
+
+
+# ---- freescope-cli -i NAME capture / measure / watch --------------------------------------------------
+
+# command name -> its Fluke implementation, called as fn(ctx, config, **the command's arguments) with nothing
+# opened yet: it refuses what it cannot do, then opens the meter itself.
+FLUKE_VARIANTS: dict[str, Callable[..., None]] = {}
+
+
+def fluke_variant(command_name: str):
+    """Register the function as what `freescope-cli -i <a Fluke> <command_name>` runs."""
+    def register(fn):
+        FLUKE_VARIANTS[command_name] = fn
+        return fn
+
+    return register
+
+
+def fluke_channel(value: str) -> str:
+    """A, B, 1, 2, ch1 or ch2 as the meter's input letter."""
+    try:
+        return _CHANNELS[value.lower()]
+    except KeyError:
+        raise click.BadParameter(f"channel must be A or B (or 1, 2, ch1, ch2), got {value!r}") from None
+
+
+def _refuse_options(ctx: click.Context, given: dict[str, bool]) -> None:
+    for option, used in given.items():
+        if used:
+            raise click.UsageError(f"{option} is not available on a Fluke 123", ctx)
+
+
+def _reading_names(channel: str, items: tuple[str, ...]) -> list[str]:
+    unknown = [item for item in items if item.lower() not in _ITEMS]
+    if unknown:
+        raise ValueError(f"unknown Fluke 123 item {', '.join(map(repr, unknown))}; choose from {', '.join(_ITEMS)}")
+    return [f"{channel}.{item.lower()}" for item in items]
+
+
+def _reading_line(name: str, value: float | None, equals: str) -> str:
+    """`A main = 0.361`. A bare number: a reading comes without a unit, and the setup's decoded settings give
+    ranges, not what each reading measures."""
+    channel, item = name.split(".")
+    return f"{channel} {item}{equals}{'--' if value is None else format(value, '.9g')}"
+
+
+def _b_is_off(meter: Fluke123) -> bool:
+    """The manual: B has readings only while it is on, so a refused B reading is the evidence that it is off."""
+    try:
+        meter.reading("B.main")
+    except FlukeRejected as e:
+        return e.ack == _NOT_AVAILABLE
+    return False
+
+
+def _capture_inputs(meter: Fluke123) -> Capture:
+    """A and B, or A alone if B is off. Any other refusal or failure is the caller's."""
+    try:
+        return meter.capture("AB")[0]
+    except FlukeRejected as e:
+        if not (e.command in _B_WAVEFORMS and e.ack == _NOT_AVAILABLE and _b_is_off(meter)):
+            raise
+    captured = meter.capture("A")[0]
+    click.echo("B not captured: channel B is off", err=True)
+    return captured
+
+
+@fluke_variant("capture")
+def _instrument_capture(ctx: click.Context, config: InstrumentConfig, csv_path, npz_path, plot_path, wait, points):
+    defaults = {param.name: param.get_default(ctx) for param in ctx.command.params}
+    _refuse_options(ctx, {"--points": points != defaults["points"], "--wait": wait != defaults["wait"]})
+    _check_capture_outputs({"npz_path": npz_path, "csv_path": csv_path})
+    with _open_instrument(ctx, config) as meter:
+        captured = _capture_inputs(meter)
+    saved = {}
+    if npz_path:
+        npz_path = _npz_name(npz_path)
+        captured.save(npz_path)                     # the npz first: it is never lost to a later error
+        saved["npz"] = npz_path
+    if plot_path:
+        captured.plot(plot_path)
+        saved["plot"] = plot_path
+    if csv_path:
+        write_fluke_csv(captured, csv_path)
+        saved["csv"] = csv_path
+    _emit(ctx, *_capture_report(captured, saved))
+
+
+@fluke_variant("measure")
+def _instrument_measure(ctx: click.Context, config: InstrumentConfig, channel, items, computed, enable):
+    _refuse_options(ctx, {"--computed": computed, "--enable": enable})
+    names = _reading_names(channel, items)
+    with _open_instrument(ctx, config) as meter:
+        values = meter.readings(names)
+    _emit(ctx, values, "\n".join(_reading_line(name, value, " = ") for name, value in values.items()))
+
+
+@fluke_variant("watch")
+def _instrument_watch(ctx: click.Context, config: InstrumentConfig, channel, items, every, count, computed):
+    _refuse_options(ctx, {"--computed": computed})
+    names = _reading_names(channel, items)
+    with _open_instrument(ctx, config) as meter:
+        n = 0
+        while count == 0 or n < count:
+            values = meter.readings(names)
+            stamp = time.strftime("%H:%M:%S")
+            _emit(ctx, {"time": stamp, **values},
+                  f"{stamp}  " + "  ".join(_reading_line(name, value, "=") for name, value in values.items()))
+            n += 1
+            if count == 0 or n < count:
+                time.sleep(every)

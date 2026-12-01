@@ -158,7 +158,7 @@ class Fluke123:
             if port:
                 refuse_port_held_by_service(port, cancel=cancel, on_socket=on_socket)
             check_cancel(cancel)
-            return cls.open(port)
+            return cls.open(port, fake=False, fake_mode=fake_mode)
         watched = {} if cancel is None and on_socket is None else {"cancel": cancel, "on_socket": on_socket}
         for attempt in range(2):
             check_cancel(cancel)

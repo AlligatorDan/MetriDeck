@@ -1,10 +1,14 @@
 """`freescope-cli` command-line interface.
 
+Commands act on the Hantek scope unless `-i NAME` names a configured Fluke 123, for which `capture`, `measure`
+and `watch` have versions of their own (cli_fluke.py).
+
 Exit codes: 0 ok/pass, 1 check failed (including no signal), 2 error (scope/USB/arguments).
 """
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import json
 import logging
@@ -16,15 +20,24 @@ import click
 
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
-from .cli_fluke import fluke
+from .cli_fluke import FLUKE_VARIANTS, _exit_codes, fluke, fluke_channel
 from .errors import CheckFailed, DsoError, NoTrigger
+from .instruments import registry
+from .instruments.models import MODELS
+from .instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, remove_instrument
 from .scope import COMPUTED_ITEMS, Scope
+from .service import launch
+from .service.client import RemoteTransport
 from .units import format_eng, parse_eng, parse_range
 from .waveform import Capture
 
 _UNITS = {"scale": "V/div", "offset": "V", "level": "V", "freq": "Hz", "amplitude": "V", "position": "s",
           "srate": "Sa/s", "duty": "%", "width": "s", "time": "s", "holdoff": "s", "high": "V", "low": "V",
           "scl_level": "V", "sda_level": "V", "clk_level": "V", "data_level": "V", "deviation": "Hz", "depth": "%"}
+_ACTION_ORDER = ("capture", "measure", "watch", "fluke", "log")     # how "(available: ...)" lists them
+_NOT_RUNNING = "FreeScope service not running"
+_OLD_SERVICE_NOTICE = "The running service is older: restart it to see other instruments."
+_SAVED_NOTICE = "Saved; the running service will use it after a restart."
 
 
 def _channel(value: str) -> int:
@@ -32,6 +45,31 @@ def _channel(value: str) -> int:
     if v not in ("1", "2"):
         raise click.BadParameter(f"channel must be ch1 or ch2, got {value!r}")
     return int(v)
+
+
+def _channel_arg(ctx: click.Context, param: click.Parameter, value: str) -> int | str:
+    """A CHANNEL argument as the instrument `-i` named takes it: 1 or 2 for the Hantek, A or B for a Fluke."""
+    instrument = (ctx.obj or {}).get("instrument", HANTEK)
+    return _channel(value) if instrument.model == HANTEK.model else fluke_channel(value)
+
+
+def _instrument(ctx: click.Context, name: str | None) -> InstrumentConfig:
+    if name is None or name == HANTEK.id:
+        return HANTEK                       # the registry is not read for the scope
+    configs = load_instruments()
+    for config in configs:
+        if config.id == name:
+            return config
+    raise click.UsageError(f"no instrument named {name!r} (configured: {', '.join(c.id for c in configs)})", ctx)
+
+
+def _run_variant(ctx: click.Context, instrument: InstrumentConfig, args: tuple, kwargs: dict):
+    """The command as an instrument other than the Hantek does it, if it can."""
+    model, name = MODELS[instrument.model], ctx.command.name
+    if name not in model.actions or name not in FLUKE_VARIANTS:
+        available = ", ".join(action for action in _ACTION_ORDER if action in model.actions)
+        raise DsoError(f"{name} is not available on {model.display_name} (available: {available})")
+    return FLUKE_VARIANTS[name](ctx, instrument, *args, **kwargs)
 
 
 def _units_for(target: str) -> dict:
@@ -91,7 +129,8 @@ def _refuse_big_csv(fn):
 
 
 def command(fn=None, *, lazy: bool = False):
-    """Open the scope, run, close; map errors to exit codes without tracebacks.
+    """Open the scope, run, close; map errors to exit codes without tracebacks. With `-i` naming another
+    instrument, that instrument's version of the command runs instead (it opens the instrument itself).
 
     lazy=True passes a function that opens the scope on first call instead (for commands that can work on a
     saved capture without touching the scope).
@@ -103,6 +142,9 @@ def command(fn=None, *, lazy: bool = False):
     @click.pass_context
     def wrapper(ctx: click.Context, *args, **kwargs):
         try:
+            instrument = ctx.obj["instrument"]
+            if instrument.model != HANTEK.model:            # decided before anything is opened
+                return _run_variant(ctx, instrument, args, kwargs)
             if lazy:
                 with contextlib.ExitStack() as stack:
                     holder: list[Scope] = []
@@ -128,7 +170,7 @@ def command(fn=None, *, lazy: bool = False):
                 ctx.exit(0)                      # Ctrl-C is how watch is meant to end
             click.echo("interrupted", err=True)
             ctx.exit(130)                        # never 0: an aborted check is not a pass
-        except click.exceptions.Exit:
+        except (click.ClickException, click.exceptions.Exit):
             raise
         except Exception as e:  # noqa: BLE001 - anything unexpected is an error (2), not a check failure (1)
             click.echo(f"error: {type(e).__name__}: {e}", err=True)
@@ -137,20 +179,26 @@ def command(fn=None, *, lazy: bool = False):
 
 
 @click.group()
-@click.option("--fake", is_flag=True, help="Use the built-in simulated scope (no hardware).")
+@click.option("-i", "--instrument", "instrument_name", metavar="NAME",
+              help="The instrument to use: hantek (the default) or a configured one (freescope-cli instruments "
+                   "list). On a Fluke 123: capture, measure, watch and fluke.")
+@click.option("--fake", is_flag=True, help="Use the built-in simulated instrument (no hardware).")
 @click.option("--resource", default=None, help="VISA resource string (default: first DSO2000 found).")
 @click.option("--timeout", default=3.0, show_default=True, help="I/O timeout in seconds.")
 @click.option("--strict", is_flag=True, help="Error if the scope keeps a different value than requested.")
 @click.option("--json", "as_json", is_flag=True, help="Print JSON instead of text.")
-@click.option("--direct", is_flag=True, help="Open the scope over USB directly, not through the scope service.")
+@click.option("--direct", is_flag=True,
+              help="Open the instrument directly (USB or serial port), not through the scope service.")
 @click.option("--wait-scope", "wait_scope", type=float, default=None, metavar="S",
-              help="Seconds to wait for another program to finish with the scope (default: wait indefinitely).")
+              help="Seconds to wait for another program to finish with the instrument (default: wait "
+                   "indefinitely).")
 @click.pass_context
-def main(ctx: click.Context, fake, resource, timeout, strict, as_json, direct, wait_scope):
+def main(ctx: click.Context, instrument_name, fake, resource, timeout, strict, as_json, direct, wait_scope):
     """Control a Hantek DSO2000-series oscilloscope (DSO2D15) over USB."""
     logging.basicConfig(level=logging.WARNING, format="warning: %(message)s", stream=sys.stderr)
     ctx.obj = {"fake": fake, "resource": resource, "timeout": timeout, "strict": strict, "json": as_json,
-               "direct": direct, "wait_scope": wait_scope}
+               "direct": direct, "wait_scope": wait_scope, "instrument_name": instrument_name}
+    ctx.obj["instrument"] = _instrument(ctx, instrument_name)
 
 
 @main.command()
@@ -437,11 +485,12 @@ class _Enabled:
 
 
 _ITEM_HELP = (f"Scope items: {', '.join(hw.MEASURE_ITEMS)}. "
-              f"With --computed: {', '.join(COMPUTED_ITEMS)}.")
+              f"With --computed: {', '.join(COMPUTED_ITEMS)}. "
+              "On a Fluke 123 (-i), inputs A and B: main, sub, max, avg, min, max_time, avg_time, min_time.")
 
 
 @main.command()
-@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("channel", callback=_channel_arg)
 @click.argument("items", nargs=-1, required=True)
 @click.option("--computed", is_flag=True, help="Compute from a captured waveform instead of the scope's own measurement.")
 @click.option("--enable", is_flag=True, help="Turn the channel on for this command only.")
@@ -564,7 +613,7 @@ def _event_dict(e) -> dict:
 
 
 @main.command()
-@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("channel", callback=_channel_arg)
 @click.argument("kind", type=click.Choice(tuple(_FINDER_KEYS), case_sensitive=False))
 @click.argument("pairs", nargs=-1)
 @click.option("--captures", default=1, show_default=True, type=click.IntRange(1),
@@ -612,7 +661,7 @@ def find(ctx, get_scope, channel, kind, pairs, captures, points, from_path, wait
 
 
 @main.command()
-@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("channel", callback=_channel_arg)
 @click.option("--window", default="hann", show_default=True, type=click.Choice(WINDOWS))
 @click.option("--unit", default="dBV", show_default=True, type=click.Choice(UNITS))
 @click.option("--peaks", "n_peaks", default=5, show_default=True, type=click.IntRange(1))
@@ -649,7 +698,7 @@ def spectrum(ctx, get_scope, channel, window, unit, n_peaks, harmonics, csv_path
 
 
 @main.command()
-@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("channel", callback=_channel_arg)
 @click.argument("what", default="periods", type=click.Choice(("periods", "widths", "duty", "histogram")))
 @click.option("--polarity", default="positive", show_default=True, type=click.Choice(("positive", "negative")),
               help="For widths: high or low pulses.")
@@ -682,7 +731,7 @@ def stats(ctx, get_scope, channel, what, polarity, points, from_path, wait):
 
 
 @main.command()
-@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("channel", callback=_channel_arg)
 @click.argument("item")
 @click.argument("limits")
 @click.option("--computed", is_flag=True, help="Compute from a captured waveform.")
@@ -700,7 +749,7 @@ def check(ctx, scope: Scope, channel, item, limits, computed, enable, wait):
 
 
 @main.command()
-@click.argument("channel", callback=lambda c, p, v: _channel(v))
+@click.argument("channel", callback=_channel_arg)
 @click.argument("items", nargs=-1, required=True)
 @click.option("--every", default=0.5, show_default=True, help="Seconds between readings.")
 @click.option("--count", default=0, help="Stop after N readings (0 = until Ctrl-C).")
@@ -726,6 +775,140 @@ def raw(ctx, scope: Scope, cmd):
     """Send any SCPI command (freescope-cli raw ":TIMebase:SCALe?")."""
     reply = scope.raw(cmd)
     _emit(ctx, {"command": cmd, "reply": reply}, reply if reply is not None else "ok")
+
+
+# ---- the service and the instrument list ------------------------------------------------------------------
+
+def _service_status() -> dict | None:
+    """The running service's status (protocol 2 if it speaks it), or None. Starts none and takes no lock."""
+    ep = launch.find_service()
+    return None if ep is None else launch.fetch_status(ep, protocol=2)
+
+
+def _status_line(ident: str, entry: dict) -> str:
+    # a meter has a port and a state of its own; the Hantek has its USB state
+    where, state = (entry["port"], entry["state"]) if "port" in entry else ("USB", entry["usb"])
+    holder = entry.get("holder")
+    use = "free" if holder is None else f"held by {holder['name']} (PID {holder['pid']})"
+    if entry.get("waiting"):
+        use += f", {len(entry['waiting'])} waiting"
+    notes = (["being removed"] if entry.get("retiring") else []) + ([entry["error"]] if entry.get("error") else [])
+    return f"{ident:<12} {where:<6} {state:<7} {use}" + (f"  ({'; '.join(notes)})" if notes else "")
+
+
+@main.command()
+@click.pass_context
+def status(ctx: click.Context):
+    """Who is using each instrument, as the running FreeScope service sees it (none is started)."""
+    with _exit_codes(ctx):
+        current = _service_status()
+        if current is None:
+            if ctx.obj["json"]:
+                click.echo(json.dumps({"instruments": {}}))      # stdout stays JSON
+            click.echo(_NOT_RUNNING, err=ctx.obj["json"])
+            return
+        if "instruments" in current:
+            data = {"instruments": current["instruments"]}
+        else:
+            hantek = {key: current.get(key) for key in ("usb", "resource", "holder", "waiting")}
+            data = {"protocol": 1, "instruments": {HANTEK.id: hantek}}
+            click.echo(_OLD_SERVICE_NOTICE, err=True)
+        _emit(ctx, data, "\n".join(_status_line(*item) for item in data["instruments"].items()))
+
+
+def _tell_service() -> None:
+    """Have a running service read the instrument list again. The change is saved whether or not it can be told."""
+    try:
+        ep = launch.find_service()
+        current = None if ep is None else launch.fetch_status(ep, protocol=2)
+        # an older service would take this hello for the scope's, and queue it for the scope's lock
+        if current is not None and current.get("protocol", 1) >= 2:
+            connection = RemoteTransport.connect(ep, name="freescope-cli instruments", share=True, protocol=2)
+            try:
+                connection.reload_instruments()
+            finally:
+                connection.close()
+            return
+    except (DsoError, OSError) as e:
+        click.echo(f"warning: {e}", err=True)
+    click.echo(_SAVED_NOTICE, err=True)
+
+
+def _added(config: InstrumentConfig) -> str:
+    return f"added {config.id}: {MODELS[config.model].display_name} on {config.port}"
+
+
+def _live_state(config: InstrumentConfig, live: dict) -> str:
+    """The state the running service reports for this entry, or "unknown": no service, an older one, or one that
+    has not read this entry."""
+    entry = live.get(config.id)
+    if entry is None:
+        return "unknown"
+    if config.id == HANTEK.id:
+        return entry["usb"]
+    return entry["state"] if (entry["model"], entry["port"]) == (config.model, config.port) else "unknown"
+
+
+@main.group()
+def instruments():
+    """The instruments FreeScope knows: the Hantek, and the meters added here."""
+
+
+@instruments.command(name="list")
+@click.pass_context
+def instruments_list(ctx: click.Context):
+    """The configured instruments, with their state in the running service."""
+    with _exit_codes(ctx):
+        configs = load_instruments()
+        live = (_service_status() or {}).get("instruments", {})
+        rows = [{**dataclasses.asdict(config), "state": _live_state(config, live)} for config in configs]
+        _emit(ctx, rows, "\n".join(f"{row['id']:<12} {row['model']:<9} {row['port'] or '-':<6} {row['state']}"
+                                    for row in rows))
+
+
+@instruments.command(name="add")
+@click.argument("model")
+@click.argument("port")
+@click.option("--id", "ident", metavar="ID", help="Its name for -i (default: the model, then model-2, ...).")
+@click.pass_context
+def instruments_add(ctx: click.Context, model, port, ident):
+    """Add an instrument: freescope-cli instruments add fluke123 COM6"""
+    with _exit_codes(ctx):
+        new = add_instrument(model, port, id=ident)
+        _emit(ctx, dataclasses.asdict(new), _added(new))
+        _tell_service()
+
+
+@instruments.command(name="remove")
+@click.argument("ident", metavar="ID")
+@click.pass_context
+def instruments_remove(ctx: click.Context, ident):
+    """Remove a configured instrument."""
+    with _exit_codes(ctx):
+        remove_instrument(ident)
+        _emit(ctx, {"removed": ident}, f"removed {ident}")
+        _tell_service()
+
+
+@instruments.command(name="scan")
+@click.option("--add", "add_found", is_flag=True, help="Add every meter found.")
+@click.pass_context
+def instruments_scan(ctx: click.Context, add_found):
+    """Look for meters on the serial ports that no configured instrument is on."""
+    with _exit_codes(ctx):
+        found = registry.scan()
+        rows = [{"model": f.model, "port": f.port, "identity": f.identity} for f in found]
+        _emit(ctx, rows, "\n".join(f"{row['port']:<6} {row['model']:<9} {row['identity']}" for row in rows)
+              or "no new instruments found")
+        added = []
+        try:
+            for f in found if add_found else ():
+                added.append(add_instrument(f.model, f.port))
+                if not ctx.obj["json"]:
+                    click.echo(_added(added[-1]))
+        finally:
+            if added:                       # also when a later one could not be added
+                _tell_service()
 
 
 main.add_command(fluke)                          # the Fluke 123 meter: freescope-cli fluke ...

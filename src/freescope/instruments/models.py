@@ -29,7 +29,8 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         readings=tuple(f"ch{c}.{i}" for c in (1, 2) for i in hw.MEASURE_ITEMS),
         # listed here, not read from `cli.main`: importing the CLI from this module would invite a cycle
         actions=frozenset({"acquire", "arb", "burst", "capture", "check", "find", "fluke", "gen", "get",
-                           "info", "measure", "mod", "raw", "set", "spectrum", "stats", "trigger", "watch"}),
+                           "info", "instruments", "measure", "mod", "raw", "set", "spectrum", "stats", "status",
+                           "trigger", "watch"}),
         has_generator=True, decodable_setup=False, addable=False),
     ModelDescription(
         id="fluke123", display_name="Fluke 123", connection="serial", channels=("A", "B"),
