@@ -77,6 +77,24 @@ def test_every_command_goes_out_after_an_xon_one_byte_at_a_time(recorder, make_p
     assert clock.sleeps.count(recorder.CHAR_GAP_S) == 3          # a gap between the bytes, none after the last
 
 
+def test_the_recorder_never_waits_on_an_unbounded_flush(recorder, make_port):
+    """pySerial's flush() on Windows polls out_waiting with no timeout; the abort and the restore must not hang."""
+    meter, port = opened(recorder, make_port)
+
+    def flush():
+        raise AssertionError("flush() has no timeout and may block forever")
+
+    port.flush = flush
+    port.writes.clear()
+    assert meter.send("ID") == 0
+    assert all(len(write) == 1 for write in port.writes)
+    meter.abort()
+    meter._find()
+    meter.set_baud(19200)
+    meter.restore_baud()
+    assert port.meter_baud == 1200
+
+
 def test_escape_is_followed_by_an_xon(recorder, make_port):
     meter, port = opened(recorder, make_port)
     port.writes.clear()

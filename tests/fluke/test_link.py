@@ -453,6 +453,27 @@ def test_every_command_is_written_one_byte_at_a_time(clock):
     assert clock.sleeps.count(0.01) == len(b"\x11QM 11\r") - 1          # a gap between the bytes, not after the last
 
 
+def never_flush(port):
+    """pySerial's flush() on Windows polls out_waiting with no timeout: a stalled transmit queue hangs it for good."""
+    def flush():
+        raise AssertionError("flush() has no timeout and may block forever")
+    port.flush = flush
+
+
+def test_no_command_waits_on_an_unbounded_flush(clock):
+    link = fake_link()
+    port = link._port
+    never_flush(port)
+    port.writes.clear()
+    assert link.exchange("QM 11", Reply.LINE)
+    assert port.writes == [bytes([byte]) for byte in b"\x11QM 11\r"]      # still one byte per write
+    port.lose_cr_of_next = "IS"
+    with pytest.raises(ScopeTimeout):
+        link.exchange("IS", Reply.LINE)                     # the abort's ESC does not flush either
+    link.close()                                            # nor does the baud restore
+    assert port.meter_baud == 1200
+
+
 def test_a_setup_block_is_written_whole_and_so_is_escape():
     """The block is flow-controlled by the meter, and ESC must not wait behind a paced command."""
     link = fake_link()

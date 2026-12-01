@@ -238,8 +238,7 @@ class Meter:
         for i in range(len(data)):
             if i:
                 time.sleep(CHAR_GAP_S)
-            self.port.write(data[i:i + 1])
-            self.port.flush()
+            self.port.write(data[i:i + 1])      # no flush(): pySerial's has no timeout on Windows
 
     def abort(self) -> None:
         """ESC ends an unfinished transfer; then throw away whatever is still arriving. A real 123 ignores ESC
@@ -247,7 +246,6 @@ class Meter:
         FIRST_BYTE_S before its first byte, so that is waited for first. Everything is under one deadline."""
         deadline = time.monotonic() + ABORT_DEADLINE_S
         self.port.write(ESC + XON)
-        self.port.flush()
         time.sleep(0.2)
         if self.screen_pending:
             end = min(deadline, time.monotonic() + FIRST_BYTE_S)

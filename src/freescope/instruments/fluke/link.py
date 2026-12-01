@@ -41,7 +41,9 @@ _HELD_INTERRUPTS = 5           # Ctrl-C presses close() absorbs while it restore
 # the meter misheard 7 to 10 % of commands sent whole (acknowledge 1, or no answer until ESC); sent one
 # byte at a time about 15 ms apart there were none in 600, and at 1200 baud none in 401. The sleep is asked
 # for 10 ms because on Windows with Python 3.10 a sleep that short lasts about 15 ms, which is the gap that
-# was measured. A PS block is not paced (the meter flow-controls it) and neither is ESC.
+# was measured. A PS block is not paced (the meter flow-controls it) and neither is ESC. There is no flush()
+# after a byte: pySerial's polls out_waiting on Windows with no timeout, so a stalled transmit queue would hang
+# the command. Each write is bounded by write_timeout, and the gap is about 30 times a byte's time on the wire.
 _CHAR_GAP_S = 0.01
 
 _NOT_IN_THIS_STATE = "execution error: the command is not valid in the meter's present state"
@@ -375,7 +377,6 @@ class SerialLink:
             if settles and i == len(command) - 1:
                 self._settle_end = time.monotonic() + _SETTLE_S     # the CR may be heard even if we hear no more
             self._port.write(command[i:i + 1])
-            self._port.flush()
         return self._read_ack(deadline)
 
     def _abort(self, quiet_s: float = _QUIET_S, *, reply: Reply | None = None, started: bool = True,
