@@ -134,7 +134,7 @@ with Scope.open() as scope:                 # Scope.open(fake=True) = simulator
 
 FreeScope has four tabs:
 
-- **Capture:** configure channels, timebase, trigger, and generator, then click **Capture** (up to 8M points on one channel, with progress and **Cancel**) or **Live**. Every capture is saved to the library automatically. In **Live**, use **Save current frame** to save the displayed waveform while Live continues. Scope setup is read once at start (about 5 s on the real scope) and again after another program uses the scope; **Read settings** reads on demand. An instrument list on the left switches the page between the scope, one page per configured meter, an **All instruments** bench view, and **+ Add instrument…** (see [Several instruments](#several-instruments)).
+- **Capture:** configure channels, timebase, trigger, and generator, then click **Capture** (up to 8M points on one channel, with progress and **Cancel**) or **Live**. Every capture is saved to the library automatically. In **Live**, use **Save current frame** to save the displayed waveform while Live continues. Scope setup is read once at start (about 5 s on the real scope) and again after another program uses the scope; **Read settings** reads on demand. An instrument list on the left switches the page between an **All instruments** bench view, the scope, one page per configured meter, and **+ Add instrument…** (see [Several instruments](#several-instruments)).
 - **Analyse:** pick a capture and channel, then run **Measurements**, **Statistics**, **Find events** (pulses, gaps, runts, outside limits, period outliers), or **Spectrum** (THD uses the strongest spectral peak as its fundamental). Click any event row to jump to that event on the waveform. Results are saved with the capture. Meter captures keep their own units and A/B channel labels, and min/max captures draw as a band around the midpoint.
 - **Report:** tick captures and sections and export an Excel report folder: `<name>.xlsx` with **Summary** and **Chart data** sheets, plus CSV files of the traces and events. Your section choices are remembered. **Add whole group** ticks every capture of a Capture all run at once; per-channel CSV headers name the trace's unit (`time_s,volts` for a scope trace, `time_s,value_A` for a meter measured in amps).
 - **Library:** browse captures, edit names and notes in place, delete to the Recycle Bin (after confirmation), open external `.npz` files into Analyse, open exported report folders, or change storage folders. The **Group** column marks captures taken together by **Capture all**.
@@ -381,7 +381,7 @@ Worth knowing:
 - A trace with any overloaded or invalid sample is refused: check the meter's range. Gaps in a TrendPlot (unfilled or off-scale steps) are NaN in Python and empty cells in the CSV.
 - TrendPlot times come from the meter's clock, which may never have been set; set it with `freescope-cli fluke clock --sync`.
 - `setup load` sends a saved setup back byte for byte, and only if the file is unchanged and comes from the same model and firmware. Fluke's manual warns that a wrong or altered setup block can crash the meter.
-- In the desktop app each configured meter has its own page under the **Capture** tab (see [Several instruments](#several-instruments)): status, readings, settings and clock, **Capture A / B / A+B** into the Library with a **Min/Max (deep)** checkbox, and a **Meter** menu (Auto set, Arm, Force trigger, setups, screenshot, clock, keypad lock, Power off, Reset, Clear memories). Everything goes through the scope service, so the window shares the meter instead of fighting over the COM port. **Power on** is greyed out on purpose: a meter that is off cannot be reached through the service — wake it with its own power button, or `freescope-cli fluke --direct power on`.
+- In the desktop app each configured meter has its own page under the **Capture** tab (see [Several instruments](#several-instruments)): status, readings, settings and clock, **Capture A / B / A+B** into the Library with a **Min/Max (deep)** checkbox, **Auto set**, **Arm** and **Force trigger** buttons, and a **Meter** menu (default setup, stored setups, setup files, screenshot, clock, keypad lock, Power off, Reset, Clear memories). Everything goes through the scope service, so the window shares the meter instead of fighting over the COM port. **Power on** is greyed out on purpose: a meter that is off cannot be reached through the service — wake it with its own power button, or `freescope-cli fluke --direct power on`.
 
 The meter's observed behaviour is written up in [docs/hardware-notes.md](docs/hardware-notes.md#fluke-123-scopemeter).
 
@@ -453,18 +453,18 @@ freescope-cli -i fluke123 watch a main --every 1
 
 ### In the desktop app
 
-The **Capture** tab keeps every instrument FreeScope knows in a list on the left: the Hantek, one row per configured meter, **All instruments**, and **+ Add instrument…**. Selecting a row shows that instrument's own capture page.
+The **Capture** tab keeps every instrument FreeScope knows in a list on the left: **All instruments**, the Hantek, one row per configured meter, and **+ Add instrument…**. Selecting a row shows that instrument's own capture page.
 
 ![The Capture tab with the instrument list and a Fluke 123 panel (demo mode)](docs/images/freescope-demo-instruments.png)
 
-- **Meter pages** show the meter's identity, status, readings, settings and clock, and capture input A, B or A+B into the Library; tick **Min/Max (deep)** to ask for the meter's min/max record as well. A **Meter** menu has the front-panel actions, setups and the screenshot. **Power on** is greyed out: a meter that is off can't be reached through the service.
+- **Meter pages** show the meter's identity, status, readings, settings and clock, and capture input A, B or A+B into the Library; tick **Min/Max (deep)** to ask for the meter's min/max record as well. **Auto set**, **Arm** and **Force trigger** are buttons on the page; the **Meter** menu has the setups, the screenshot, the clock and the other front-panel actions. **Power on** is greyed out: a meter that is off can't be reached through the service.
 - **All instruments** is a bench view: one lane per instrument, with its status dot, its key settings and its latest capture. **Capture all** captures them one after the other; an instrument another program is using is waited for for 5 s and then skipped, with the reason shown on its lane. Each run writes a note beside the captures (`captures\groups\<id>.json`) naming every file it captured or skipped, and its captures share one group.
 
 ![The All instruments bench view after a Capture all (demo mode)](docs/images/freescope-demo-capture-all.png)
 
 - **+ Add instrument…** opens a dialog that **Scan**s the free COM ports for meters, **Add**s one to the instrument list and **Remove**s configured ones, telling a running service to read the list again.
 
-![The Add instrument dialog (demo mode)](docs/images/freescope-demo-add-instrument.png)
+![The Add instrument dialog](docs/images/freescope-demo-add-instrument.png)
 
 - Meter captures keep their own identity and units in the Library: the **Group** column links captures from one Capture all run, Analyse and Report label the meter's channels A and B and carry their units, and Report's **Add whole group** ticks every capture of a group at once. The screenshots above come from demo mode; re-shoot them with `python tools/desk_screenshots.py`.
 

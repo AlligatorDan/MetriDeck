@@ -101,6 +101,8 @@ def main() -> int:
             with demo.session() as config:
                 app = QApplication([sys.argv[0]])
                 _use_windows_fonts(app)
+                # set_demo(True) is left out on purpose: in demo mode the Add dialog's Scan is greyed out, and
+                # the README shot is meant to show the dialog as it is on a real bench
                 win = MainWindow(config)
                 win.resize(1720, 1000)               # wide enough that the meter panel needs no scrolling
                 win.show()

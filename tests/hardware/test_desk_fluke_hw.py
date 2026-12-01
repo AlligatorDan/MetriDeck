@@ -23,6 +23,9 @@ meter connection and the service closes the port 30 s later, at 1200 baud.
 The captures and the window's settings go to a temporary folder, never to the owner's
 Documents\\FreeScope\\captures or %APPDATA%\\freescope\\freescope.json.
 
+Run this file on its own, as below: in one pytest run after another hardware file has used the `scope`
+fixture, that run holds the Hantek and Capture all skips it.
+
 Run:
     freescope-cli instruments add fluke123 COM6          (once)
     $env:FREESCOPE_FLUKE_PORT="COM6"; $env:QT_QPA_PLATFORM="offscreen"
