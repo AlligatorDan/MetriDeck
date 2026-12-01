@@ -77,7 +77,11 @@ class FakeFluke123Port:
         self.interrupt_after_ps_ack = False
         self.interrupt_in_settle = False
         self.drop_ack_after_baud_change = drop_ack_after_baud_change
+        self.garble_after_next_baud_change = False  # bench fault: two acknowledges 1, then deaf until ESC
+        self._garbled = 0
+        self._deaf = False
         self.fail_next_write_of: str | None = None
+        self.lose_cr_of_next: str | None = None     # this command arrives without its CR
         self.reset_resets_baud = reset_resets_baud  # the manual says both
         self.pace_s = pace_s
         self.xon_xoff_reaches_host = False          # the driver passes the meter's XOFF/XON on
@@ -115,6 +119,8 @@ class FakeFluke123Port:
             data = data.replace(b"\x11", b"").replace(b"\x13", b"")
             if not data:
                 return 1
+        if self.lose_cr_of_next is not None and data == self.lose_cr_of_next.encode("ascii") + b"\r":
+            self.lose_cr_of_next, data = None, data[:-1]       # bench fault: the meter missed the CR
         if self.fail_next_write_of is not None and data == self.fail_next_write_of.encode("ascii") + b"\r":
             self.fail_next_write_of = None
             raise OSError("Write timeout")
@@ -218,6 +224,7 @@ class FakeFluke123Port:
         """ESC: drop a half-typed command and any wait for a setup block. Like the real meter, a binary
         reply that is still being sent is not stopped: it goes on to its end."""
         self.escapes += 1
+        self._deaf = False
         if self._sending_binary and not self._cut_short and self._output:
             return
         self.busy = self._sending_binary = self._cut_short = False
@@ -233,6 +240,13 @@ class FakeFluke123Port:
 
     def _command(self, line: str) -> None:
         self.log.append(line)
+        if self._deaf:
+            return
+        if self._garbled:
+            self._garbled -= 1
+            self._deaf = not self._garbled
+            self._acknowledge(1)
+            return
         self._sending_binary = False
         if line == self.interrupt_after:
             self.interrupt_after = None
@@ -266,6 +280,8 @@ class FakeFluke123Port:
         if not self.drop_ack_after_baud_change:
             self._acknowledge(0)                    # sent at the old speed
         self.meter_baud = baud
+        if self.garble_after_next_baud_change:
+            self.garble_after_next_baud_change, self._garbled = False, 2
 
     def _execute(self, name: str, argument: str) -> bytes:
         """Carry out a command; the return value is what follows the acknowledge."""

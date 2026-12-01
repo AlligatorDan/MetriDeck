@@ -410,6 +410,31 @@ def test_program_setup_sends_the_block_unchanged_and_settles(clock):
     assert port.first_command_after_block_ack_s() >= 2.0
 
 
+def test_a_meter_confused_by_the_speed_change_is_brought_back():
+    """Seen on the bench about once in 15 opens: after PC 19200 the first two commands got acknowledge 1,
+    the third no answer at all, until ESC."""
+    port = FakeFluke123Port()
+    port.garble_after_next_baud_change = True
+    link = opened(port)
+    assert port.meter_baud == 19200 and port.escapes >= 2
+    assert link.exchange("QM 11", Reply.LINE)                # the first real command is answered
+    link.close()
+    assert port.meter_baud == 1200
+
+
+def test_a_query_the_meter_half_heard_is_asked_again_after_escape(clock):
+    """Seen on the bench: a query left unanswered (the meter missed its CR and waits for the rest)."""
+    link = fake_link()
+    port = link._port
+    port.lose_cr_of_next = "QM 11"
+    before, start = port.escapes, clock.now
+    assert link.exchange("QM 11", Reply.LINE, retry_rejected=True)
+    assert port.escapes == before + 1 and clock.now - start < 5       # 2 s for the missing ack, not 10
+    port.lose_cr_of_next = "DS"
+    with pytest.raises(ScopeTimeout):                                  # actions are never sent twice
+        link.exchange("DS", Reply.ACK)
+
+
 def test_a_stray_xoff_does_not_silence_the_meter():
     """Seen on the bench: the meter honours XOFF from the host, and a stray 0x13 left it silent."""
     link = fake_link()

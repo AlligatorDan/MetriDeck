@@ -35,6 +35,7 @@ _STATUS_PAUSE_S = 0.3         # before asking ST why a command was rejected
 _SETTLE_S = 2.0                # after a setup block
 _RETRIED_ACKS = (1, 3, 4)      # a 123 that is busy re-acquiring refuses a good query, sometimes twice
 _RETRY_PAUSES_S = (0.3, 0.6, 1.2)
+_CONFIRM_S = 2.0               # for an acknowledge that is asked for again if it does not come
 
 _NOT_IN_THIS_STATE = "execution error: the command is not valid in the meter's present state"
 _TRENDPLOT_HINT = " (for example TrendPlot is off)"     # for readings and waveforms only
@@ -207,19 +208,28 @@ class SerialLink:
             log.warning("Fluke 123 on %s: resync failed: %s", self.port, e)
 
     def _transact(self, name: str, wire: bytes, reply: Reply, timeout_s: float | None = None,
-                  retry_rejected: bool = False) -> bytes:
+                  retry_rejected: bool = False, retry_unanswered: bool | None = None) -> bytes:
+        """`retry_rejected`: resend after acknowledge 1, 3 or 4. `retry_unanswered` (default: the same):
+        also resend, after ESC, when no acknowledge comes within 2 s. Seen on the bench: the meter now and
+        then misses part of a command (it then waits for the rest, or refuses it glued to the next one)."""
         if timeout_s is None:
             timeout_s = _SCREEN_DEADLINE_S if reply is Reply.SCREEN else _REPLY_DEADLINE_S
+        if retry_unanswered is None:
+            retry_unanswered = retry_rejected
         try:
             deadline = time.monotonic() + timeout_s
-            ack = self._send(wire, deadline)
+            ack = self._send_or_none(wire, deadline, retry_unanswered)
             for pause in _RETRY_PAUSES_S if retry_rejected else ():
-                if ack not in _RETRIED_ACKS:
+                if ack is None:
+                    self._abort(_PAUSE_S)       # ESC clears the half command the meter is holding
+                elif ack not in _RETRIED_ACKS:
                     break
                 time.sleep(pause)
                 self._port.reset_input_buffer()
                 deadline = time.monotonic() + timeout_s
-                ack = self._send(wire, deadline)
+                ack = self._send_or_none(wire, deadline, retry_unanswered)
+            if ack is None:
+                raise self._silent()
             if ack:
                 self._reject(name, ack)
             if reply is Reply.ACK:
@@ -232,6 +242,14 @@ class SerialLink:
         except BaseException:
             self._abort()
             raise
+
+    def _send_or_none(self, wire: bytes, deadline: float, unanswered_is_none: bool) -> int | None:
+        if not unanswered_is_none:
+            return self._send(wire, deadline)
+        try:
+            return self._send(wire, min(deadline, time.monotonic() + _CONFIRM_S))
+        except ScopeTimeout:
+            return None
 
     def _send(self, wire: bytes, deadline: float) -> int:
         if self._port.in_waiting:
@@ -389,7 +407,8 @@ class SerialLink:
     def _identify(self, baud: int) -> str:
         self._port.baudrate = baud
         self._abort(_PAUSE_S)                    # a dead session's leftovers; short, as every open does this
-        line = self._transact("ID", b"ID\r", Reply.LINE, _PROBE_S, retry_rejected=True)
+        line = self._transact("ID", b"ID\r", Reply.LINE, _PROBE_S, retry_rejected=True,
+                              retry_unanswered=False)             # silent: perhaps the other speed
         self._confirmed_baud, self._uncertain = baud, False
         return line.decode("ascii", "replace")
 
@@ -412,14 +431,35 @@ class SerialLink:
         try:
             # A real 123 now and then refuses a good PC with acknowledge 1 (seen on PC 1200 at close, which
             # left the meter at 19200); a refused PC changed nothing, so asking again is safe.
-            self._transact(command, command.encode("ascii") + b"\r", Reply.ACK, _PROBE_S, retry_rejected=True)
+            self._transact(command, command.encode("ascii") + b"\r", Reply.ACK, _PROBE_S, retry_rejected=True,
+                           retry_unanswered=False)          # silent: it may have switched; _recover finds out
         except FlukeRejected:
             self._uncertain = False              # refused: the meter has not changed speed
             raise
         self._port.baudrate = baud
-        self._confirmed_baud, self._uncertain = baud, False
         time.sleep(_PAUSE_S)
         self._port.reset_input_buffer()
+        self._confirm_speed()
+        self._confirmed_baud, self._uncertain = baud, False
+
+    def _confirm_speed(self) -> None:
+        """Prove the new speed with IS before anything else is sent. Seen on the bench about once in 15
+        switches: the first commands at the new speed were refused with acknowledge 1, then one went
+        unanswered, and only ESC brought the meter back. So each failed try ends with ESC."""
+        failure: Exception | None = None
+        for pause in (0.0, *_RETRY_PAUSES_S):
+            time.sleep(pause)
+            try:
+                ack = self._send(b"IS\r", time.monotonic() + _CONFIRM_S)
+                if ack == 0:
+                    self._read_line(time.monotonic() + _PROBE_S)
+                    return
+                failure = ProtocolError(f"acknowledge {ack} to IS")
+            except (ScopeTimeout, ProtocolError) as e:
+                failure = e
+            self._abort(_PAUSE_S)
+        raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer properly at {self._port.baudrate} baud "
+                           f"after the speed change: {failure}") from failure
 
     def _set_baud(self, baud: int) -> None:
         try:
