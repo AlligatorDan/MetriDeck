@@ -61,6 +61,10 @@ class Reply(enum.Enum):
     SCREEN = "screen"    # QP: `<digits>,` and Epson graphics up to the footer
 
 
+class _Refused(ProtocolError):
+    """`identify_only`: something answered `ID` with a refusal."""
+
+
 class FlukeLink(Protocol):
     """Everything the meter model needs from a connection to a meter."""
 
@@ -145,6 +149,46 @@ class SerialLink:
         except BaseException:
             self.close()
             raise
+
+    def identify_only(self, timeout_s: float) -> str | None:
+        """For a scan: the ID of whatever is on the port, or None if nothing answers. Open at 1200 baud, ESC,
+        drain, `ID`; if that goes unanswered, the same at 19200 baud. The port is closed again whatever happens.
+
+        Nothing that could change a meter is sent: no `PC`, so the meter stays at the speed it was at, and no
+        `ST` after a refusal, which would clear its error word. `timeout_s` bounds, at each speed, both the
+        wait for the line to fall quiet before `ID` and the wait for the reply. A device that goes on refusing
+        `ID` is an error."""
+        self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=timeout_s, write_timeout=1)
+        try:
+            time.sleep(_PAUSE_S)
+            for baud in (DEFAULT_BAUD, TRANSFER_BAUD):
+                try:
+                    return self._ask_id(baud, timeout_s)
+                except _Refused:
+                    raise                       # it answered, so this is its speed
+                except (ProtocolError, ScopeTimeout) as e:
+                    log.debug("%s: no ID at %d baud: %s", self.port, baud, e)
+            return None
+        finally:
+            try:
+                self._port.close()
+            except OSError as e:
+                log.warning("closing %s failed: %s", self.port, e)
+
+    def _ask_id(self, baud: int, timeout_s: float) -> str:
+        """`ID` at `baud` for `identify_only`, asked again if refused as a busy meter refuses a good query."""
+        self._port.baudrate = baud
+        ack = 0
+        for pause in (0.0, *_RETRY_PAUSES_S):
+            time.sleep(pause)
+            self._abort(_PAUSE_S, limit_s=timeout_s)        # ESC and XON, then drop what is left over
+            deadline = time.monotonic() + timeout_s
+            ack = self._send(b"ID\r", deadline)
+            if ack == 0:
+                return self._read_line(deadline).decode("ascii", "replace")
+            if ack not in _RETRIED_ACKS:
+                break
+        raise _Refused(f"the device on {self.port} refused ID (acknowledge {ack})")
 
     def identify(self) -> None:
         """Find the meter (at 1200 baud, or left at the transfer speed), read its identity, go to the
@@ -410,7 +454,7 @@ class SerialLink:
         return self._read_ack(deadline)
 
     def _abort(self, quiet_s: float = _QUIET_S, *, reply: Reply | None = None, started: bool = True,
-               acked: bool = True) -> None:
+               acked: bool = True, limit_s: float | None = None) -> None:
         """Send ESC, then drop everything until the line is quiet. A real 123 ignores ESC during a waveform
         or screen transfer and sends it to the end (about 1 s for QW 11 at 19200 baud, up to 20 s for QP, which
         pauses up to about 1 s between bands), and does not hear commands until it has.
@@ -418,7 +462,8 @@ class SerialLink:
         `reply` is the kind of reply in progress and `started` whether any byte after its acknowledge has
         arrived (`acked`: whether the acknowledge has been read). A QP can be silent for up to 15 s before its
         first payload byte, so quiet before that byte is not the end of the transfer: wait for it first.
-        Everything is under one deadline. Never hides the original error.
+        Everything is under one deadline (`limit_s`, or else long enough for a whole screen). Never hides the
+        original error.
 
         Ctrl-C does not cut the drain short, as in `close()`: the first one is held, the drain goes on under
         its original deadline (at most `_HELD_INTERRUPTS` more are absorbed), and then it is raised."""
@@ -447,7 +492,7 @@ class SerialLink:
 
         try:
             hold(self._port.write, _ESC + _XON)     # ESC first: it also ends the wait for a PS block
-            deadline = time.monotonic() + _SCREEN_DEADLINE_S
+            deadline = time.monotonic() + (_SCREEN_DEADLINE_S if limit_s is None else limit_s)
             if reply is Reply.SCREEN and not started:
                 self._await_screen_start(deadline, acked, read_for)
             while (left := deadline - time.monotonic()) > 0:

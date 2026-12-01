@@ -1,4 +1,5 @@
-"""The configured instruments: the Hantek, plus the meters listed in `instruments.json`."""
+"""The configured instruments: the Hantek, plus the meters listed in `instruments.json`; and the scan that
+finds meters."""
 from __future__ import annotations
 
 import contextlib
@@ -7,9 +8,10 @@ import logging
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from ..errors import DsoError
 from .models import MODELS
@@ -19,7 +21,10 @@ log = logging.getLogger(__name__)
 _FORMAT = 1
 _PORT = re.compile(r"COM[1-9][0-9]{0,2}")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_LOCK_WAIT_S = 5.0
+_CHANGE_WAIT_S = 60.0          # an add, a remove or a scan waits this long for the lock, which a scan holds
+# What a reload that cannot have the lock soon says (the service waits much less long: its client is waiting).
+RELOAD_LOCKED = ("the instrument list is locked by another FreeScope program (a scan?); "
+                 "try again when it has finished")
 _SHARING_TRIES = 10            # Windows refuses a file another program has open for a moment (a reader, a
 _SHARING_PAUSE_S = 0.1         # virus scanner, OneDrive): try again for up to a second before giving up
 
@@ -32,6 +37,10 @@ def _retry_sharing(action):
             if attempt == _SHARING_TRIES - 1:
                 raise
             time.sleep(_SHARING_PAUSE_S)
+
+
+class RegistryLocked(DsoError):
+    """The registry's lock stayed taken for as long as the caller would wait."""
 
 
 @dataclass(frozen=True)
@@ -115,14 +124,19 @@ def load_instruments(path: Path | None = None, *, strict: bool = False) -> list[
 
 
 @contextlib.contextmanager
-def _locked(path: Path) -> Iterator[None]:
-    """Hold the registry's exclusive lock (a lock on `<file>.lock`, between threads and processes)."""
+def _locked(path: Path, wait_s: float) -> Iterator[None]:
+    """Hold the registry's exclusive lock (a lock on `<file>.lock`, between threads and processes). Not
+    re-entrant. Raises RegistryLocked after `wait_s`.
+
+    It is held by an add or a remove, by a scan for its whole run, and by a running service's reload from
+    reading the list until the new slots are published. The reload takes it before `ScopeService._state`;
+    nothing takes it while holding that, so `status`, which a scan asks for, never waits for it."""
     import msvcrt
 
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(f"{path.name}.lock")
     with open(lock_path, "a+b") as lock:
-        deadline = time.monotonic() + _LOCK_WAIT_S
+        deadline = time.monotonic() + wait_s
         while True:
             lock.seek(0)
             try:
@@ -130,14 +144,19 @@ def _locked(path: Path) -> Iterator[None]:
                 break
             except OSError as e:
                 if time.monotonic() >= deadline:
-                    raise DsoError(f"could not lock {lock_path} within {_LOCK_WAIT_S:g} s: "
-                                   "another program is changing the instrument list") from e
+                    raise RegistryLocked(f"could not lock {lock_path} within {wait_s:g} s: another program "
+                                         "is changing the instrument list or scanning for instruments") from e
                 time.sleep(0.05)
         try:
             yield
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def registry_lock(path: Path | None = None, *, wait_s: float) -> contextlib.AbstractContextManager[None]:
+    """The lock of the registry at `path` (default: `instruments_path()`): see `_locked`."""
+    return _locked(Path(path) if path is not None else instruments_path(), wait_s)
 
 
 def _save(path: Path, configured: list[InstrumentConfig]) -> None:
@@ -155,7 +174,7 @@ def add_instrument(model: str, port: str, *, id: str | None = None,  # noqa: A00
     """Add an instrument. The default id is the model id, then `<model>-2`, `<model>-3`, ...
     Raises ValueError, and changes nothing, if the new entry or the present file is invalid."""
     path = Path(path) if path is not None else instruments_path()
-    with _locked(path):
+    with _locked(path, _CHANGE_WAIT_S):
         configs = load_instruments(path, strict=True)
         if id is None:
             taken = {c.id for c in configs}
@@ -172,9 +191,77 @@ def remove_instrument(id: str, path: Path | None = None) -> None:  # noqa: A002
     if id == HANTEK.id:
         raise ValueError(f"{id!r} is built in and cannot be removed")
     path = Path(path) if path is not None else instruments_path()
-    with _locked(path):
+    with _locked(path, _CHANGE_WAIT_S):
         configured = load_instruments(path, strict=True)[1:]
         kept = [c for c in configured if c.id != id]
         if len(kept) == len(configured):
             raise ValueError(f"no instrument {id!r} in {path}")
         _save(path, kept)
+
+
+# ---- finding meters ----------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Found:
+    """A meter a scan found."""
+
+    model: str
+    port: str
+    identity: str
+
+
+def _computer_ports() -> list[str]:
+    try:
+        from serial.tools import list_ports
+    except ImportError as e:
+        raise DsoError("scanning needs pyserial. Install freescope[fluke] and check that the unrelated "
+                       "'serial' package is not shadowing pyserial.") from e
+    return [port.device for port in list_ports.comports()]
+
+
+def _reserved_ports() -> set[str]:
+    """The ports the running service has, or is about to have, a slot on (none if no service is running). A
+    slot being removed keeps its port until it has closed it, though the registry no longer lists it."""
+    from ..service import launch                    # launch imports this module
+
+    ep = launch.find_service()                      # never starts one
+    if ep is None:
+        return set()
+    status = launch.fetch_status(ep, protocol=2)    # the service answers without the registry lock
+    if status is None:
+        raise DsoError("the running FreeScope service did not say which ports it is using, so no port was "
+                       "scanned; try again")
+    # an older service has no such field: it knows only the scope, which is on no serial port
+    return {normalize_port(port) for port in status.get("reserved_ports", ())}
+
+
+def scan(*, list_ports: Callable[[], list[str]] | None = None, open_port: Callable[..., Any] | None = None,
+         timeout_s: float = 1.5) -> list[Found]:
+    """Look for meters on the serial ports that are neither configured nor reserved by the running service.
+    Nothing is added, and no meter's state is changed.
+
+    The registry lock is held throughout, so neither the list nor the service's slots can gain a port
+    meanwhile: the scan never speaks on a port the service may use. A port that cannot be opened, or that
+    does not answer (each of two speeds has `timeout_s`), is logged and skipped. Raises, with no port opened,
+    if the list cannot be read in full or a running service does not say which ports it has."""
+    from .fluke.link import SerialLink
+
+    path = instruments_path()
+    with _locked(path, _CHANGE_WAIT_S):
+        taken = {config.port for config in load_instruments(path, strict=True)} | _reserved_ports()
+        found = []
+        for port in dict.fromkeys(map(normalize_port, (list_ports or _computer_ports)())):
+            if port in taken:
+                continue
+            try:
+                identity = SerialLink(port, open_port=open_port).identify_only(timeout_s)
+            except Exception as e:  # noqa: BLE001 - whatever is wrong with one port, the others are scanned
+                log.warning("scan: %s skipped: %s", port, e)
+                continue
+            if identity is None:
+                log.info("scan: nothing answers on %s", port)
+            elif identity.split(";")[0].strip().upper() == "FLUKE 123":
+                found.append(Found("fluke123", port, identity))
+            else:
+                log.info("scan: %s is not a supported meter: %r", port, identity)
+    return found

@@ -27,7 +27,7 @@ from typing import Callable
 from ..errors import DsoError, ScopeNotFound, ScopeTimeout
 from ..instruments.fluke.codec import parse_setup
 from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
-from ..instruments.registry import HANTEK, InstrumentConfig
+from ..instruments.registry import HANTEK, RELOAD_LOCKED, InstrumentConfig, RegistryLocked, registry_lock
 from ..transport import Transport
 from .broker import Broker, ClientInfo
 from .endpoint import Endpoint, remove_endpoint, service_dir, write_endpoint
@@ -40,6 +40,8 @@ from .slots import InstrumentSlot
 log = logging.getLogger("freescope.service")
 
 _OK = {"ok": True}
+# A reload waits this long for the registry's lock: its client waits 30 s, and closing ports may take 27.
+_REGISTRY_LOCK_WAIT_S = 2.0
 
 STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters still being waited for
 # Not through fluke_exchange: a setup block, the baud rate, the commands the meter must settle after and
@@ -106,8 +108,10 @@ class ScopeService:
         instruments: list[InstrumentConfig] | None = None,
         open_fluke_link: Callable[[InstrumentConfig], FlukeLink] | None = None,
         load_registry: Callable[[], list[InstrumentConfig]] | None = None,
+        registry_path: Path | None = None,
     ):
-        """`load_registry` is what `reload_instruments` reads; without it the instruments never change."""
+        """`load_registry` is what `reload_instruments` reads; without it the instruments never change.
+        `registry_path` is the file it reads, whose lock a reload takes (None: `instruments_path()`)."""
         self._open_transport = open_transport
         self.token = token if token is not None else secrets.token_hex(16)
         self._port = port
@@ -140,7 +144,9 @@ class ScopeService:
         # what exists. They differ while a removed or re-pointed slot, still in use, keeps its id and port.
         self._open_fluke_link = open_fluke_link or _open_serial_link
         self._load_registry = load_registry
-        self._reload_lock = threading.Lock()        # reloads publish in the order they read; before `_state`
+        self._registry_path = registry_path
+        # reloads publish in the order they read. Taken in this order: this, the registry's lock, `_state`
+        self._reload_lock = threading.Lock()
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
         self._add_wanted_slots_locked()             # nothing else sees this object yet
@@ -332,7 +338,12 @@ class ScopeService:
         instruments = {HANTEK.id: {k: v1[k] for k in ("usb", "resource", "holder", "waiting")}}
         for ident, slot in self._slots.items():
             instruments[ident] = slot.public()
-        return {"protocol": PROTOCOL, **v1, "clients": clients, "instruments": instruments}
+        # for a scan: the port of every slot (a retiring one until it has closed and gone) and of every meter
+        # still waiting for its slot
+        reserved = {slot.config.port for slot in self._slots.values()}
+        reserved.update(config.port for config in self._wanted.values())
+        return {"protocol": PROTOCOL, **v1, "clients": clients, "instruments": instruments,
+                "reserved_ports": sorted(reserved)}
 
     @staticmethod
     def _status_event(sub: Subscriber, v1: dict, v2: dict) -> dict | None:
@@ -422,11 +433,19 @@ class ScopeService:
         if self._load_registry is None:
             return {"added": [], "removed": [], "replaced": []}
         with self._reload_lock:                 # held from the read to the publish, both here
+            # The registry's lock too, which a scan holds: no slot appears on a port while one runs, and none
+            # starts between the read and the publish, when a port is on its way to being used.
             try:
-                configs = self._load_registry()
-            except (OSError, ValueError, DsoError) as e:
+                with registry_lock(self._registry_path, wait_s=_REGISTRY_LOCK_WAIT_S):
+                    try:
+                        configs = self._load_registry()
+                    except (OSError, ValueError, DsoError) as e:
+                        raise DsoError(f"the instruments were not reloaded: {e}") from e
+                    changes, closing = self._publish_instruments(configs)
+            except RegistryLocked as e:
+                raise DsoError(RELOAD_LOCKED) from e
+            except OSError as e:                # the lock file cannot be made or opened
                 raise DsoError(f"the instruments were not reloaded: {e}") from e
-            changes, closing = self._publish_instruments(configs)
         self._join_closing(closing)             # with no lock held: closing a port takes time
         return changes
 

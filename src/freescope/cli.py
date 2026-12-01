@@ -830,6 +830,9 @@ def _tell_service() -> None:
                 connection.close()
             return
     except (DsoError, OSError) as e:
+        if str(e) == registry.RELOAD_LOCKED:        # it goes on with the old list, restart or no restart
+            click.echo(f"warning: saved, but the running service's reload failed: {e}", err=True)
+            return
         click.echo(f"warning: {e}", err=True)
     click.echo(_SAVED_NOTICE, err=True)
 
@@ -898,8 +901,12 @@ def instruments_scan(ctx: click.Context, add_found):
     with _exit_codes(ctx):
         found = registry.scan()
         rows = [{"model": f.model, "port": f.port, "identity": f.identity} for f in found]
-        _emit(ctx, rows, "\n".join(f"{row['port']:<6} {row['model']:<9} {row['identity']}" for row in rows)
-              or "no new instruments found")
+        report = functools.partial(
+            _emit, ctx, rows, "\n".join(f"{row['port']:<6} {row['model']:<9} {row['identity']}" for row in rows)
+            or "no new instruments found")
+        after_adding = add_found and ctx.obj["json"]        # a failed add must leave no JSON on stdout
+        if not after_adding:
+            report()
         added = []
         try:
             for f in found if add_found else ():
@@ -909,6 +916,8 @@ def instruments_scan(ctx: click.Context, add_found):
         finally:
             if added:                       # also when a later one could not be added
                 _tell_service()
+        if after_adding:
+            report()
 
 
 main.add_command(fluke)                          # the Fluke 123 meter: freescope-cli fluke ...

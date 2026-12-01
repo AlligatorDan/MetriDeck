@@ -14,12 +14,13 @@ from click.testing import CliRunner
 
 from freescope import cli
 from freescope.cli import main
+from freescope.errors import DsoError
 from freescope.fake import FakeTransport
 from freescope.instruments import registry
 from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke import link as link_module
 from freescope.instruments.registry import add_instrument, load_instruments
-from freescope.service import launch
+from freescope.service import launch, server
 from freescope.service.server import ScopeService
 from freescope.waveform import Capture
 
@@ -423,12 +424,8 @@ def scanned(monkeypatch):
     """What a scan finds. (The scan itself is the registry's.)"""
     found = []
 
-    class Found:
-        def __init__(self, model, port, identity):
-            self.model, self.port, self.identity = model, port, identity
-
-    monkeypatch.setattr(registry, "scan", lambda: list(found), raising=False)
-    return lambda *ports: found.extend(Found("fluke123", port, "FLUKE 123;V02.04") for port in ports)
+    monkeypatch.setattr(registry, "scan", lambda: list(found))
+    return lambda *ports: found.extend(registry.Found("fluke123", port, "FLUKE 123;V02.04") for port in ports)
 
 
 def test_instruments_json_outputs(scanned):
@@ -495,6 +492,30 @@ def test_scan_add_reloads_what_it_added_before_a_failure(service, scanned):
     assert service.reloads == 1 and sorted(service.meters()) == ["fluke123", "fluke123-2"]
 
 
+@pytest.mark.parametrize("text", [False, True])
+def test_scan_add_json_writes_nothing_if_an_add_fails(service, scanned, text):
+    scanned("COM8", "COM6")                             # COM6 is taken: the second add fails
+    result = run(*([] if text else ["--json"]), "instruments", "scan", "--add")
+    assert result.exit_code == 2 and "already used" in result.stderr
+    assert service.reloads == 1                         # the first one was added, and the service told
+    if text:
+        assert "added fluke123-2: Fluke 123 on COM8" in result.stdout
+    else:
+        assert result.stdout == ""
+
+
+def test_scan_add_json_writes_its_result_after_the_additions(configured, scanned, monkeypatch):
+    scanned("COM8")
+    done = []
+    add, emit = cli.add_instrument, cli._emit
+
+    monkeypatch.setattr(cli, "add_instrument", lambda *a, **k: done.append("add") or add(*a, **k))
+    monkeypatch.setattr(cli, "_emit", lambda *a: done.append("emit") or emit(*a))
+    assert out_json("instruments", "scan", "--add") == [
+        {"model": "fluke123", "port": "COM8", "identity": "FLUKE 123;V02.04"}]
+    assert done == ["add", "emit"]
+
+
 def test_list_state_is_unknown_for_what_the_service_does_not_have(service):
     add_instrument("fluke123", "COM7")                  # the service has not been told
     states = {entry["id"]: entry["state"] for entry in out_json("instruments", "list")}
@@ -537,6 +558,35 @@ def test_a_reload_the_service_refuses_is_reported_and_the_change_kept(service, m
     assert [c.port for c in load_instruments()[1:]] == ["COM6", "COM7"]
 
 
+@pytest.mark.parametrize("change", ["add", "remove"])
+def test_a_reload_that_finds_the_list_locked_is_not_called_saved_for_a_restart(service, monkeypatch, change):
+    def locked():
+        raise DsoError(registry.RELOAD_LOCKED)
+
+    monkeypatch.setattr(service.service, "reload_instruments", locked)
+    args = ["add", "fluke123", "COM7"] if change == "add" else ["remove", "fluke123"]
+    result = run("instruments", *args)
+    assert result.exit_code == 0                        # the change itself is made
+    assert "reload failed" in result.stderr and registry.RELOAD_LOCKED in result.stderr
+    assert SAVED_NOTICE not in result.output and "restart" not in result.output
+    assert [c.port for c in load_instruments()[1:]] == (["COM6", "COM7"] if change == "add" else [])
+
+
+def test_the_lock_message_is_the_services(service, monkeypatch):
+    """Through the wire, from a service that really finds the list locked."""
+    monkeypatch.setattr(server, "_REGISTRY_LOCK_WAIT_S", 0.1)
+    real = service.service.reload_instruments
+
+    def while_locked():
+        with registry.registry_lock(wait_s=0):          # taken between the CLI's add and the reload
+            return real()
+
+    monkeypatch.setattr(service.service, "reload_instruments", while_locked)
+    result = run("instruments", "add", "fluke123", "COM7")
+    assert "reload failed" in result.stderr and "locked by another FreeScope program" in result.stderr
+    assert SAVED_NOTICE not in result.output
+
+
 # ---- the fluke group ----------------------------------------------------------------------------------
 
 def test_fluke_group_uses_service_by_default(service, tmp_path):
@@ -564,6 +614,26 @@ def test_fluke_group_configured_port_goes_through_the_service(service, monkeypat
         monkeypatch.setenv("FREESCOPE_FLUKE_PORT", env)
     assert ok("fluke", *args, "id").stdout.startswith("FLUKE 123")
     assert service.bench.asked == ["fluke123"] and direct_opens == []
+
+
+@pytest.mark.parametrize("env", ["COM6", "COM9"])      # the other meter's port, and nobody's
+def test_fluke_group_i_beats_the_port_variable(configured, make_service, monkeypatch, direct_opens, env):
+    add_instrument("fluke123", "COM7")
+    service = make_service()
+    monkeypatch.setenv("FREESCOPE_FLUKE_PORT", env)
+    ok("-i", "fluke123-2", "fluke", "id")
+    assert service.bench.asked == ["fluke123-2"] and direct_opens == []
+
+
+@pytest.mark.parametrize("args", [["-i", "fluke123-2", "fluke", "--direct"],
+                                  ["--direct", "-i", "fluke123-2", "fluke"]])
+def test_fluke_group_i_beats_the_port_variable_when_direct(configured, monkeypatch, direct_opens, args):
+    add_instrument("fluke123", "COM7")
+    monkeypatch.setenv("FREESCOPE_FLUKE_PORT", "COM9")
+    result = run(*args, "id")
+    assert result.exit_code == 2 and direct_opens == ["COM7"]       # the named meter's port
+    result = run(*args, "--port", "COM8", "id")
+    assert direct_opens == ["COM7", "COM8"]                         # --port is as it was
 
 
 def test_fluke_group_unconfigured_port_is_direct(service, direct_opens):

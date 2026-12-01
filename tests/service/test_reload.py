@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import logging
 import threading
 
@@ -56,7 +57,8 @@ class Rig:
         self.load = functools.partial(load_instruments, self.path, strict=True)
         self.service, self.ep = self.make_service(
             lambda resource, ms: FakeTransport(), instruments=self.load(), open_fluke_link=self.bench.open,
-            load_registry=lambda: self.load())          # looked up each time: a test may gate it
+            load_registry=lambda: self.load(),          # looked up each time: a test may gate it
+            registry_path=self.path)
         return self
 
     def add(self, port, ident="fluke123"):
@@ -557,7 +559,9 @@ def test_reloads_publish_in_the_order_they_read(make_rig):
         first = Bg(rig.service.reload_instruments)           # has read both meters, not yet published
         assert reading.wait(5)
         assert list(Bg(rig.status).get(2)["instruments"]) == ["hantek", "fluke123"]      # no lock status needs
-        rig.remove("fluke123-2")
+        # edited by hand: `remove_instrument` would wait for the first reload, which has the registry's lock
+        rig.path.write_text(json.dumps({"format": 1, "instruments": [
+            {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
         second = Bg(rig.service.reload_instruments)
         assert second.still_running()
     finally:

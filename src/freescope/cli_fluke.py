@@ -226,7 +226,9 @@ def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
 
 
 def _direct_port(ctx: click.Context) -> str:
-    port = ctx.obj["fluke_port"]
+    port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
+    if not port and ctx.obj["instrument_name"] is not None and selected.model == _MODEL:
+        port = selected.port                                # --direct with -i: the named meter's port
     if not port:
         raise click.UsageError(f"no meter port: give --port (for example: freescope-cli fluke --direct --port COM6 "
                                f"id) or set {_PORT_ENV}. --fake uses a simulated meter instead.", ctx)
@@ -250,8 +252,8 @@ def _service_instrument(ctx: click.Context) -> str | None:
     if port:
         on_port = next((c.id for c in meters if c.port == normalize_port(port)), None)
         if named and on_port != selected.id:                # never guess which of the two meters was meant
-            raise click.UsageError(f"-i {selected.id} is on {selected.port}, but --port (or {_PORT_ENV}) says "
-                                   f"{port}: leave one of them out, or add --direct to open {port} itself", ctx)
+            raise click.UsageError(f"-i {selected.id} is on {selected.port}, but --port says {port}: leave one "
+                                   f"of them out, or add --direct to open {port} itself", ctx)
         return on_port
     if named:
         return selected.id
@@ -329,8 +331,9 @@ def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None):
 
 @click.group()
 @click.option("--port", envvar=_PORT_ENV, metavar="PORT",
-              help=f"Serial port of the meter's optical cable, for example COM6 (default: ${_PORT_ENV}). The "
-                   "configured meter on that port is used through the service; any other port is opened directly.")
+              help=f"Serial port of the meter's optical cable, for example COM6 (default: ${_PORT_ENV}, which "
+                   "-i overrides). The configured meter on that port is used through the service; any other "
+                   "port is opened directly.")
 @click.option("--direct", is_flag=True,
               help="Open the serial port given by --port directly, not through the FreeScope service.")
 @click.option("--fake", is_flag=True,
@@ -346,6 +349,9 @@ def fluke(ctx: click.Context, port, direct, fake):
 
     --json goes before `fluke`: freescope-cli --json fluke readings
     """
+    from_command_line = ctx.get_parameter_source("port") == click.core.ParameterSource.COMMANDLINE
+    if ctx.obj["instrument_name"] is not None and not from_command_line:
+        port = None                                     # -i NAME beats $FREESCOPE_FLUKE_PORT
     ctx.obj["fluke_port"] = port
     ctx.obj["fluke_direct"] = direct or ctx.obj["direct"]
     ctx.obj["fluke_fake"] = fake or ctx.obj["fake"]
