@@ -420,17 +420,26 @@ class SerialLink:
                     if len(held) > _HELD_INTERRUPTS:
                         raise held[0] from None
 
+        def read_for(limit_s: float, size: int) -> bytes | None:
+            """One read lasting at most `limit_s`; None when Ctrl-C cut it (or setting its timeout) short, so
+            the caller works out the time left again before trying again."""
+            try:
+                self._port.timeout = limit_s
+                return self._port.read(size)
+            except KeyboardInterrupt as e:
+                held.append(e)
+                if len(held) > _HELD_INTERRUPTS:
+                    raise held[0] from None
+                return None
+
         try:
             hold(self._port.write, _ESC + _XON)     # ESC first: it also ends the wait for a PS block
             deadline = time.monotonic() + _SCREEN_DEADLINE_S
             if reply is Reply.SCREEN and not started:
-                self._await_screen_start(deadline, acked, lambda size: hold(self._port.read, size))
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
-                self._port.timeout = min(quiet_s, left)     # each read returns what arrived in that time
-                if not hold(self._port.read, 4096):
+                self._await_screen_start(deadline, acked, read_for)
+            while (left := deadline - time.monotonic()) > 0:
+                data = read_for(min(quiet_s, left), 4096)   # each read returns what arrived in that time
+                if data is not None and not data:
                     break
             hold(self._port.reset_input_buffer)
         except Exception as e:
@@ -438,14 +447,16 @@ class SerialLink:
         if held:
             raise held[0]
 
-    def _await_screen_start(self, deadline: float, acked: bool, read: Callable[[int], bytes]) -> None:
+    def _await_screen_start(self, deadline: float, acked: bool,
+                            read_for: Callable[[float, int], bytes | None]) -> None:
         """Read until the first payload byte of a screen reply, for at most `_SCREEN_FIRST_BYTE_S`. If the
         acknowledge has not been read, its two bytes come first."""
         window = min(deadline, time.monotonic() + _SCREEN_FIRST_BYTE_S)
         wanted = 1 if acked else 3
         while wanted > 0 and (left := window - time.monotonic()) > 0:
-            self._port.timeout = left
-            got = read(1)
+            got = read_for(left, 1)
+            if got is None:
+                continue                        # cut short by Ctrl-C: again, with the time left
             if not got:
                 return                          # the window is over: nothing is coming
             wanted -= len(got)

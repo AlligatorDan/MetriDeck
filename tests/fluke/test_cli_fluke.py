@@ -369,6 +369,46 @@ def test_publishing_succeeds_with_the_other_output_named_like_the_old_backup(tmp
     assert Capture.load(first).points == 1000 and rows(second)[0][0] == "A time_s"
 
 
+def test_a_reserved_name_is_never_another_output_that_does_not_exist_yet(monkeypatch, tmp_path):
+    """Sol, final review round 3: mkstemp avoids existing files only, so it could pick the name of an output
+    not written yet; a successful publish then deleted that output while cleaning up its backups."""
+    other = tmp_path / "capture.forced.part.npz"
+    real = cli_fluke.tempfile.mkstemp
+    calls = []
+
+    def mkstemp(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:                                  # the system happens to choose the other output
+            return os.open(other, os.O_CREAT | os.O_EXCL | os.O_RDWR), str(other)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli_fluke.tempfile, "mkstemp", mkstemp)
+    reserved = cli_fluke._reserve(tmp_path / "capture.npz", "part", [tmp_path / "capture.npz", other])
+    assert reserved != other and not other.exists() and len(calls) == 2
+
+
+def test_a_ctrl_c_just_after_an_earlier_file_was_set_aside_puts_it_back(monkeypatch, tmp_path):
+    """Sol, final review round 3: Ctrl-C after os.replace(path, aside) took effect but before it returned made
+    the handler delete the only copy of the earlier file."""
+    earlier = tmp_path / "a.csv"
+    earlier.write_text("earlier\n", encoding="utf-8")
+    new = tmp_path / "new.tmp"
+    new.write_text("new\n", encoding="utf-8")
+    real = os.replace
+
+    def replace(src, dst, *args, **kwargs):
+        real(src, dst, *args, **kwargs)
+        if Path(src) == earlier and ".old" in Path(dst).name:
+            monkeypatch.setattr(os, "replace", real)
+            raise KeyboardInterrupt                         # the rename happened; the call never returned
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(KeyboardInterrupt):
+        cli_fluke._publish([(new, earlier)])
+    assert earlier.read_text(encoding="utf-8") == "earlier\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.csv", "new.tmp"]
+
+
 def test_fluke_capture_refuses_a_destination_that_is_a_folder_before_opening_the_meter(ports, tmp_path):
     (tmp_path / "shot.npz").mkdir()
     result = run("capture", "--npz", str(tmp_path / "shot"))

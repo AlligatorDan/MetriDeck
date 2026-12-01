@@ -13,7 +13,7 @@ import logging
 import os
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import click
@@ -64,12 +64,17 @@ def _same_file(first: str, second: str) -> bool:
         return False                                            # one of them does not exist yet
 
 
-def _reserve(path: Path, tag: str) -> Path:
+def _reserve(path: Path, tag: str, avoid: Iterable[Path] = ()) -> Path:
     """A new, empty file next to `path` that nobody else can be using: a unique name that keeps the suffix
-    last (numpy adds .npz to any other name), made by the system so it cannot alias another output."""
-    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.stem}.", suffix=f".{tag}{path.suffix}")
-    os.close(descriptor)
-    return Path(name)
+    last (numpy adds .npz to any other name), made by the system, and never one of the paths in `avoid`
+    (the command's other outputs, which may not exist yet)."""
+    taken = {os.path.normcase(os.path.realpath(other)) for other in avoid}
+    while True:
+        descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.stem}.", suffix=f".{tag}{path.suffix}")
+        os.close(descriptor)
+        if os.path.normcase(os.path.realpath(name)) not in taken:
+            return Path(name)
+        os.unlink(name)                                         # new a moment ago: nothing else is lost
 
 
 def _not_a_folder(path: Path) -> None:
@@ -89,11 +94,18 @@ def _publish(parts: list[tuple[Path, Path]]) -> None:
             aside = None
             _not_a_folder(path)                                 # and again, right before it is set aside
             if path.exists():
-                aside = _reserve(path, "old")
+                aside = _reserve(path, "old", [p for _, p in parts] + [t for t, _ in parts])
                 try:
                     os.replace(path, aside)
                 except BaseException:
-                    aside.unlink(missing_ok=True)
+                    # Ctrl-C can land after the rename took effect: then `aside` is the only copy
+                    if path.exists():
+                        aside.unlink(missing_ok=True)           # the move did not happen
+                    else:
+                        try:
+                            os.replace(aside, path)             # it did: put it back
+                        except OSError as e:
+                            log.warning("could not put %s back (the earlier file is %s): %s", path, aside, e)
                     raise
             done.append((path, aside))
             os.replace(temporary, path)
@@ -114,14 +126,16 @@ def _publish(parts: list[tuple[Path, Path]]) -> None:
 
 
 @contextlib.contextmanager
-def _output_files() -> Iterator[Callable[[str], Path]]:
+def _output_files(*destinations: str | None) -> Iterator[Callable[[str], Path]]:
     """Files that appear only if every one of them was written whole, so a failed command creates nothing
-    and leaves earlier files alone. Yields a function: destination -> the temporary file to write instead."""
+    and leaves earlier files alone. `destinations`: every file the command may write (None ignored), so no
+    temporary name can be one of them. Yields a function: destination -> the temporary file to write instead."""
     parts: list[tuple[Path, Path]] = []
+    outputs = [Path(d) for d in destinations if d]
 
     def part(destination: str) -> Path:
         path = Path(destination)
-        temporary = _reserve(path, "part")
+        temporary = _reserve(path, "part", outputs + [path])
         parts.append((temporary, path))
         return temporary
 
@@ -283,7 +297,7 @@ def capture(ctx, meter: Fluke123, inputs, minmax, csv_path, npz_path):
     """Download the present trace of input A (default), B or both."""
     captured, _settings = meter.capture(inputs, minmax=minmax)
     saved = {}
-    with _output_files() as part:
+    with _output_files(npz_path and _npz_name(npz_path), csv_path) as part:
         if npz_path:
             npz_path = _npz_name(npz_path)
             captured.save(part(npz_path))
@@ -339,7 +353,7 @@ def download(ctx, meter: Fluke123, channel, csv_path):
              f"{missing} without a value, in {record.unit}",
              f"  meter clock: first pair {start or 'unknown'}, newest pair {stamp or 'unknown'}"]
     if csv_path:
-        with _output_files() as part:
+        with _output_files(csv_path) as part:
             _write_trend_csv(record, part(csv_path))
         data["csv"] = csv_path
         lines.append(f"  saved {csv_path}")

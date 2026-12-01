@@ -417,6 +417,46 @@ def test_a_second_ctrl_c_during_the_abort_does_not_cut_the_drain_short(clock, mo
     assert port.meter_baud == 1200 and not port.busy and not port.is_open
 
 
+class _TimeoutInterruptedOnce(FakeFluke123Port):
+    """Ctrl-C arrives while the abort sets the port's read timeout (after the ESC went out), once."""
+
+    def __init__(self, **kwargs):
+        self._armed = self.fired = self.arm_on_escape = False
+        self._timeout = 3.0
+        super().__init__(**kwargs)
+
+    @property
+    def timeout(self):
+        return self._timeout
+
+    @timeout.setter
+    def timeout(self, value):
+        self._timeout = value
+        if self._armed and not self.fired:
+            self.fired = True
+            raise KeyboardInterrupt
+
+    def write(self, data):
+        if self.arm_on_escape and bytes(data).startswith(b"\x1b"):
+            self._armed = True
+        return super().write(data)
+
+
+def test_a_ctrl_c_while_the_abort_sets_a_timeout_does_not_cut_the_drain_short(clock):
+    """Sol, final review round 3: a second Ctrl-C at the timeout assignment cut the screen drain short and
+    close then left the meter at 19200."""
+    port = _TimeoutInterruptedOnce(interrupt_after="QP 0,0", first_byte_delay_s=14.0)
+    link = opened(port)
+    port.arm_on_escape = True                               # the next ESC is the abort's
+    start = clock.now
+    with pytest.raises(KeyboardInterrupt):
+        link.exchange("QP 0,0", Reply.SCREEN)
+    assert port.fired and not port.busy and port.in_waiting == 0
+    assert clock.now - start <= 60.5                        # under the one original deadline
+    link.close()
+    assert port.meter_baud == 1200 and not port.busy
+
+
 def test_abort_does_not_wait_for_a_first_byte_after_a_reply_that_is_not_a_screen():
     port = FakeFluke123Port(interrupt_after="QS", first_byte_delay_s=14.0)
     link = opened(port)
