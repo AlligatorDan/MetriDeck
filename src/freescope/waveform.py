@@ -493,6 +493,10 @@ class Capture:
                 trig = int(meta[3]) if len(meta) > 3 else None      # older files: the middle sample
                 resolution_key = f"ch{ch}_sample_resolution"
                 unit_key, min_key, max_key = f"ch{ch}_unit", f"ch{ch}_env_min", f"ch{ch}_env_max"
+                if (min_key in z) != (max_key in z):
+                    have, lack = (min_key, max_key) if min_key in z else (max_key, min_key)
+                    raise ValueError(f"channel {ch} has only half of its min/max envelope ({have} is in the "
+                                     f"file, {lack} is not): the file is damaged")
                 traces[int(ch)] = Trace(int(ch), volts, srate, vdiv, offset,
                                         trigger_offset=None if trig == len(volts) // 2 else trig,
                                         sample_resolution=float(z[resolution_key]) if resolution_key in z else None,

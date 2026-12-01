@@ -219,6 +219,17 @@ def test_unit_and_envelope_survive_save_load(tmp_path):
         assert not {"ch2_unit", "ch2_env_min", "ch2_env_max"} & set(z.files)
 
 
+@pytest.mark.parametrize("missing", ["ch1_env_min", "ch1_env_max"])
+def test_a_file_with_half_an_envelope_is_refused(tmp_path, missing):
+    path, damaged = tmp_path / "amps.npz", tmp_path / "damaged.npz"
+    Capture({1: _amps_trace()}, True, fresh=None).save(path)
+    with np.load(path, allow_pickle=False) as z:
+        np.savez_compressed(damaged, **{name: z[name] for name in z.files if name != missing})
+    with pytest.raises(ValueError, match="envelope") as e:
+        Capture.load(damaged)
+    assert "channel 1" in str(e.value) and missing in str(e.value)
+
+
 def test_old_capture_files_load_with_defaults(tmp_path):
     # exactly the keys FreeScope wrote before units and envelopes, for a Hantek and a Fluke trace
     path = tmp_path / "old.npz"
