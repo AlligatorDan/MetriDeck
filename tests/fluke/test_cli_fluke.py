@@ -3,13 +3,16 @@ is the real `Fluke123` on a real `SerialLink`; only the serial port is simulated
 import csv
 import json
 import math
+import os
 import time
 from importlib.resources import files
+from pathlib import Path
 
 import numpy as np
 import pytest
 from click.testing import CliRunner
 
+from freescope import cli_fluke
 from freescope.cli import main
 from freescope.instruments.fluke import Fluke123, sim123
 from freescope.waveform import Capture
@@ -283,6 +286,82 @@ def test_fluke_csv_write_that_fails_part_way_leaves_the_old_file_alone(monkeypat
     assert "No space left on device" in result.stderr
     assert list(tmp_path.iterdir()) == [out]
     assert out.read_text(encoding="utf-8") == "earlier data\n"
+
+
+@pytest.mark.parametrize("npz, csv_", [("out.npz", "out.npz"), ("out", "out.npz"),
+                                       ("out.npz", "sub/../out.npz")])
+def test_fluke_capture_refuses_two_outputs_that_are_the_same_file(ports, tmp_path, npz, csv_):
+    result = run("capture", "--npz", str(tmp_path / npz), "--csv", str(tmp_path / csv_))
+    assert result.exit_code == 2
+    assert "same file" in result.stderr and "Traceback" not in result.output
+    assert ports == []                          # refused before the meter heard anything
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_fluke_capture_accepts_two_different_outputs(tmp_path):
+    result = run("capture", "--npz", str(tmp_path / "out"), "--csv", str(tmp_path / "out.csv"))
+    assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.csv", "out.npz"]
+
+
+def fail_publishing(monkeypatch, name):
+    """os.replace fails when a finished temporary file is moved to its place under `name`."""
+    real = os.replace
+
+    def replace(src, dst, *args, **kwargs):
+        if ".part" in Path(src).name and Path(dst).name == name:
+            raise OSError(13, "Permission denied")
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
+@pytest.mark.parametrize("fails", ["a.csv", "a.npz"])
+def test_fluke_capture_keeps_every_earlier_file_when_a_later_publish_fails(monkeypatch, tmp_path, fails):
+    for name in ("a.npz", "a.csv"):
+        (tmp_path / name).write_text(f"earlier {name}\n", encoding="utf-8")
+    fail_publishing(monkeypatch, fails)
+    result = run("capture", "--npz", str(tmp_path / "a.npz"), "--csv", str(tmp_path / "a.csv"))
+    assert result.exit_code == 2
+    assert "Permission denied" in result.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.csv", "a.npz"]
+    for name in ("a.npz", "a.csv"):
+        assert (tmp_path / name).read_text(encoding="utf-8") == f"earlier {name}\n"
+
+
+def test_fluke_capture_removes_a_new_file_when_a_later_publish_fails(monkeypatch, tmp_path):
+    fail_publishing(monkeypatch, "a.csv")
+    result = run("capture", "--npz", str(tmp_path / "a.npz"), "--csv", str(tmp_path / "a.csv"))
+    assert result.exit_code == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_fluke_capture_publishing_replaces_earlier_files_and_leaves_no_leftovers(tmp_path):
+    for name in ("a.npz", "a.csv"):
+        (tmp_path / name).write_text("earlier\n", encoding="utf-8")
+    result = run("capture", "--npz", str(tmp_path / "a.npz"), "--csv", str(tmp_path / "a.csv"))
+    assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.csv", "a.npz"]
+    assert Capture.load(tmp_path / "a.npz").points == 1000 and rows(tmp_path / "a.csv")[0][0] == "A time_s"
+
+
+def test_a_failed_cleanup_does_not_hide_the_original_error(tmp_path, monkeypatch):
+    def stuck(self, *args, **kwargs):
+        raise PermissionError("the file is in use")
+
+    with pytest.raises(RuntimeError, match="the real error"):
+        with cli_fluke._output_files() as part:
+            part(str(tmp_path / "a.csv")).write_text("x", encoding="utf-8")
+            monkeypatch.setattr(Path, "unlink", stuck)
+            raise RuntimeError("the real error")
+
+
+def test_a_failed_publish_and_a_failed_cleanup_report_the_publish_error(tmp_path, monkeypatch):
+    fail_publishing(monkeypatch, "a.csv")
+    monkeypatch.setattr(Path, "unlink", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("in use")))
+    with pytest.raises(OSError, match="Permission denied"):
+        with cli_fluke._output_files() as part:
+            part(str(tmp_path / "a.csv")).write_text("x", encoding="utf-8")
 
 
 def test_fluke_capture_defaults_to_a_and_accepts_lower_case(ports):

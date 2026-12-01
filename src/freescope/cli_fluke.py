@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import functools
+import logging
 import os
 import sys
 from collections.abc import Callable, Iterator
@@ -21,6 +22,8 @@ from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
 from .units import format_eng
 from .waveform import Capture
+
+log = logging.getLogger(__name__)
 
 _PORT_ENV = "FREESCOPE_FLUKE_PORT"
 _FAKE_MODE_ENV = "FREESCOPE_FLUKE_FAKE_MODE"
@@ -43,6 +46,51 @@ def _emit(ctx: click.Context, data: dict, human: str) -> None:
     emit(ctx, data, human)
 
 
+def _npz_name(path: str) -> str:
+    return path if path.endswith(".npz") else path + ".npz"       # numpy would add it: name the file written
+
+
+def _same_file(first: str, second: str) -> bool:
+    def key(path: str) -> str:
+        return os.path.normcase(os.path.realpath(path))
+
+    if key(first) == key(second):
+        return True
+    try:
+        return os.path.samefile(first, second)                  # a link to the same file
+    except OSError:
+        return False                                            # one of them does not exist yet
+
+
+def _publish(parts: list[tuple[Path, Path]]) -> None:
+    """Move each finished temporary file onto its destination. An earlier file is set aside first, and if any
+    step fails every destination goes back to what it was, so the command leaves either all of its files or
+    none of them. The original error is the one raised, whatever the cleanup does."""
+    done: list[tuple[Path, Path | None]] = []                   # destination, its earlier file set aside
+    try:
+        for temporary, path in parts:
+            aside = None
+            if path.exists():
+                aside = path.with_name(f"{path.stem}.{os.getpid()}.old{path.suffix}")
+                os.replace(path, aside)
+            done.append((path, aside))
+            os.replace(temporary, path)
+    except BaseException:
+        for path, aside in reversed(done):
+            try:
+                if aside is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    os.replace(aside, path)
+            except OSError as e:
+                log.warning("could not put %s back%s: %s", path, f" (the earlier file is {aside})" if aside else "", e)
+        raise
+    for _, aside in done:
+        if aside is not None:
+            with contextlib.suppress(OSError):
+                aside.unlink()
+
+
 @contextlib.contextmanager
 def _output_files() -> Iterator[Callable[[str], Path]]:
     """Files that appear only if every one of them was written whole, so a failed command creates nothing
@@ -57,11 +105,11 @@ def _output_files() -> Iterator[Callable[[str], Path]]:
 
     try:
         yield part
-        for temporary, path in parts:
-            os.replace(temporary, path)
+        _publish(parts)
     finally:
         for temporary, _ in parts:
-            temporary.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # never hides the error that got us here
+                temporary.unlink(missing_ok=True)
 
 
 def _open(ctx: click.Context) -> Fluke123:
@@ -75,26 +123,39 @@ def _open(ctx: click.Context) -> Fluke123:
     return Fluke123.open(port, fake=fake, fake_mode=mode)
 
 
-def _meter_command(fn):
-    """Open the meter, run, close; map errors to exit codes without tracebacks."""
-    @functools.wraps(fn)
-    @click.pass_context
-    def wrapper(ctx: click.Context, *args, **kwargs):
-        try:
-            with _open(ctx) as meter:           # closed before any handler below runs
-                fn(ctx, meter, *args, **kwargs)
-        except (click.ClickException, click.exceptions.Exit):
-            raise
-        except (DsoError, ValueError, OSError) as e:
-            click.echo(f"error: {e}", err=True)
-            ctx.exit(2)
-        except KeyboardInterrupt:
-            click.echo("interrupted", err=True)
-            ctx.exit(130)
-        except Exception as e:  # noqa: BLE001 - anything unexpected is an error (2), never a traceback
-            click.echo(f"error: {type(e).__name__}: {e}", err=True)
-            ctx.exit(2)
-    return wrapper
+@contextlib.contextmanager
+def _exit_codes(ctx: click.Context) -> Iterator[None]:
+    """Map errors to exit codes without tracebacks."""
+    try:
+        yield
+    except (click.ClickException, click.exceptions.Exit):
+        raise
+    except (DsoError, ValueError, OSError) as e:
+        click.echo(f"error: {e}", err=True)
+        ctx.exit(2)
+    except KeyboardInterrupt:
+        click.echo("interrupted", err=True)
+        ctx.exit(130)
+    except Exception as e:  # noqa: BLE001 - anything unexpected is an error (2), never a traceback
+        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        ctx.exit(2)
+
+
+def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None):
+    """Open the meter, run, close; map errors to exit codes without tracebacks. `check(arguments)` runs first,
+    before the meter is opened, and refuses with a ValueError."""
+    def decorate(fn):
+        @functools.wraps(fn)
+        @click.pass_context
+        def wrapper(ctx: click.Context, *args, **kwargs):
+            with _exit_codes(ctx):
+                if check is not None:
+                    check(kwargs)
+                with _open(ctx) as meter:           # closed before any handler above runs
+                    fn(ctx, meter, *args, **kwargs)
+        return wrapper
+
+    return decorate if fn is None else decorate(fn)
 
 
 @click.group()
@@ -173,21 +234,27 @@ def write_fluke_csv(capture: Capture, path) -> None:
         writer.writerows([column[i] if i < len(column) else "" for column in columns] for i in range(rows))
 
 
+def _check_capture_outputs(arguments: dict) -> None:
+    """Two outputs must not be the same file, whatever suffix each gets: the second would replace the first."""
+    npz, csv_path = arguments.get("npz_path"), arguments.get("csv_path")
+    if npz and csv_path and _same_file(_npz_name(npz), csv_path):
+        raise ValueError(f"--npz and --csv name the same file ({_npz_name(npz)}); nothing was sent to the meter")
+
+
 @fluke.command()
 @click.argument("inputs", type=click.Choice(("A", "B", "AB"), case_sensitive=False), default="A",
                 metavar="[A|B|AB]")
 @click.option("--minmax", is_flag=True, help="Download the min/max record (not while TrendPlot is on).")
 @click.option("--csv", "csv_path", type=click.Path(dir_okay=False), help="Save samples as CSV.")
 @click.option("--npz", "npz_path", type=click.Path(dir_okay=False), help="Save capture as NumPy .npz.")
-@_meter_command
+@_meter_command(check=_check_capture_outputs)
 def capture(ctx, meter: Fluke123, inputs, minmax, csv_path, npz_path):
     """Download the present trace of input A (default), B or both."""
     captured, _settings = meter.capture(inputs, minmax=minmax)
     saved = {}
     with _output_files() as part:
         if npz_path:
-            if not npz_path.endswith(".npz"):
-                npz_path += ".npz"              # numpy would add it: report the file that is written
+            npz_path = _npz_name(npz_path)
             captured.save(part(npz_path))
             saved["npz"] = npz_path
         if csv_path:
