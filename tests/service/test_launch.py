@@ -1,7 +1,6 @@
 """Starting the service on demand, the freescope-service command, and Scope.open routing."""
 from __future__ import annotations
 
-import io
 import json
 import logging
 import os

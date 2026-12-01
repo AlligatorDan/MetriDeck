@@ -1,11 +1,15 @@
-"""pytest plugin: a `scope` fixture for board tests.
+"""pytest plugin: a `scope` fixture for board tests, and `instrument()` for tests that use a meter.
 
 - `freescope_session` (session scope): one connection for the whole run.
 - `scope` (function scope): the same connection, with every setting restored after each test.
+- `instrument` (function scope): `instrument("fluke123")` is the configured meter of that id, connected through
+  the scope service when first asked for and kept for the whole run; `instrument("hantek")` is `scope`. A run
+  that only asks for meters never opens the scope. A meter's settings are not restored.
 - Options: --freescope-fake (simulated scope), --freescope-resource, --freescope-artifacts DIR (default freescope-artifacts),
-  --freescope-direct (open USB itself, bypassing the scope service), --freescope-wait-scope S (give up waiting for
-  another program's turn on the scope after S seconds; default: wait indefinitely).
-- The scope is shared through the scope service; if FreeScope overrides this run, it stops cleanly
+  --freescope-direct (open the scope's USB itself, bypassing the scope service; meters still go through it),
+  --freescope-wait-scope S (give up waiting for another program's turn on the scope or a meter after S seconds;
+  default: wait indefinitely).
+- The scope and the meters are shared through the scope service; if FreeScope overrides this run, it stops cleanly
   (interrupted, not failed).
 - When a test using `scope` fails, its last capture (or a fresh one, if it took none) is saved to
   DIR/<test id>.npz, plus a .png when matplotlib is installed.
@@ -18,7 +22,9 @@ from pathlib import Path
 
 import pytest
 
-from .errors import Preempted
+from .errors import DsoError, Preempted
+from .instruments.fluke import Fluke123
+from .instruments.registry import HANTEK
 from .scope import Scope
 
 
@@ -29,7 +35,8 @@ def pytest_addoption(parser):
     g.addoption("--freescope-direct", action="store_true",
                 help="open the scope over USB directly, not through the scope service")
     g.addoption("--freescope-wait-scope", type=float, default=None, metavar="S",
-                help="seconds to wait for another program to finish with the scope (default: forever)")
+                help="seconds to wait for another program to finish with the scope or a meter "
+                     "(default: forever)")
     g.addoption("--freescope-artifacts", default="freescope-artifacts", help="where to save captures of failed tests")
 
 
@@ -104,11 +111,11 @@ def pytest_runtest_teardown(item):
     return (yield from _stop_if_preempted(item.config))
 
 
-def _waiting_notice(config):
+def _waiting_notice(config, what: str = "the scope"):
     def on_wait(holder):
         tr = config.pluginmanager.get_plugin("terminalreporter")
-        text = (f"waiting for {holder.get('name', '?')} (PID {holder.get('pid', '?')}) to finish with the scope…"
-                if holder else "waiting for the scope…")
+        text = (f"waiting for {holder.get('name', '?')} (PID {holder.get('pid', '?')}) to finish with {what}…"
+                if holder else f"waiting for {what}…")
         if tr is not None:
             tr.write_line(text)
         else:
@@ -170,3 +177,40 @@ def scope(freescope_session: Scope, request):
         # FreeScope took the scope: nothing left to restore or save; the next test's setup (or
         # sessionfinish, after the last test) stops the run
         _run(request.config).late = str(e)
+
+
+@pytest.fixture(scope="session")
+def _freescope_meters():
+    """The meters this run has connected to, by id; all are closed when the run ends."""
+    meters: dict[str, Fluke123] = {}
+    with ExitStack() as closing:
+        yield meters, closing
+
+
+@pytest.fixture
+def instrument(request, _freescope_meters):
+    """`instrument(id)`: "hantek" is the `scope` fixture; any other id is that Fluke meter."""
+    config = request.config
+    meters, closing = _freescope_meters
+
+    def factory(id: str) -> Fluke123 | Scope:  # noqa: A002
+        if id == HANTEK.id:
+            return request.getfixturevalue("scope")     # only now: a meter-only test never opens the scope
+        if id not in meters:
+            meters[id] = closing.enter_context(Fluke123.connect(
+                id, fake=config.getoption("--freescope-fake"), name="pytest",
+                wait_s=config.getoption("--freescope-wait-scope"),
+                on_wait=_waiting_notice(config, f"the meter ({id})")))
+        return meters[id]
+
+    yield factory
+    for meter in list(meters.values()):
+        # A meter has nothing to restore, so ask whether it was taken, as the scope's restore would find out.
+        # Taking one more hold sends nothing to the meter.
+        try:
+            with meter.hold():
+                pass
+        except Preempted as e:
+            _run(config).late = str(e)
+        except DsoError:
+            pass            # the connection is gone (the test saw why, or closed it): nothing to find out

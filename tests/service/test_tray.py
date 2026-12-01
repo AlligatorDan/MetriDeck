@@ -55,14 +55,14 @@ def test_tray_tooltip_follows_status(qtbot, fake_service):
     tray = ServiceTray(service, QApplication.instance())
     try:
         assert tray.tooltip() == "Scope free"
-        sock = raw_client(ep, name="pytest", pid=4)
         # a lifetime client (kind client, not share) holds the scope for as long as it is connected
-        qtbot.waitUntil(lambda: tray.tooltip() == "In use by pytest (PID 4)", timeout=3000)
-        assert tray.color_name() == "amber"
-        service._usb = "error"
-        service._changed()
-        qtbot.waitUntil(lambda: tray.tooltip() == "Scope not connected", timeout=3000)
-        assert tray.color_name() == "red"
+        with raw_client(ep, name="pytest", pid=4):
+            qtbot.waitUntil(lambda: tray.tooltip() == "In use by pytest (PID 4)", timeout=3000)
+            assert tray.color_name() == "amber"
+            service._usb = "error"
+            service._changed()
+            qtbot.waitUntil(lambda: tray.tooltip() == "Scope not connected", timeout=3000)
+            assert tray.color_name() == "red"
     finally:
         tray.close()
 
@@ -74,14 +74,14 @@ def test_stop_asks_when_clients_connected(qtbot, fake_service, monkeypatch):
     monkeypatch.setattr(QMessageBox, "question",
                         lambda *a, **k: asked.append(a) or QMessageBox.StandardButton.No)
     try:
-        sock = raw_client(ep, name="pytest", pid=4)
-        wait_until(lambda: service.status()["clients"])
-        tray.stop_service()
-        assert asked
-        assert not service.is_stopped()
-        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-        tray.stop_service()
-        wait_until(service.is_stopped, 5)
+        with raw_client(ep, name="pytest", pid=4):
+            wait_until(lambda: service.status()["clients"])
+            tray.stop_service()
+            assert asked
+            assert not service.is_stopped()
+            monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+            tray.stop_service()
+            wait_until(service.is_stopped, 5)
     finally:
         tray.close()
 

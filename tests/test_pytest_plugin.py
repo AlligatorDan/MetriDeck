@@ -1,3 +1,72 @@
+"""The pytest plugin: the `scope` and `instrument` fixtures."""
+import contextlib
+import re
+import threading
+import time
+
+import pytest
+
+from freescope.instruments.fluke import Fluke123
+from freescope.service import app, launch
+from freescope.service.client import RemoteTransport
+
+
+@pytest.fixture
+def service_run(tmp_path, monkeypatch):
+    """A real service process with a simulated scope and meter, started by whoever first needs it, with its
+    folder and the instrument list under tmp_path. Whatever is running there is stopped at teardown."""
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("FREESCOPE_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
+    yield
+    if launch.find_service() is not None:
+        app.main(["--stop", "--force"])             # returns once the service's process has ended
+    assert launch.find_service() is None, "the test's service is still running"
+
+
+def _status() -> dict:
+    return launch.fetch_status(launch.find_service(), protocol=2)
+
+
+def _wait_for(condition, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached in time"
+        time.sleep(0.02)
+
+
+@contextlib.contextmanager
+def _overriding_the_meter(flag, done):
+    """While the block runs: once the file `flag` appears, FreeScope takes the meter over, then creates `done`.
+    It keeps the meter until the block ends. Yields what it found: `by_name`, whose hold it ended."""
+    found, finished = {}, threading.Event()
+
+    def overrider():
+        deadline = time.monotonic() + 30
+        while not flag.exists():
+            if finished.is_set() or time.monotonic() > deadline:
+                return
+            time.sleep(0.01)
+        gui = RemoteTransport.connect(launch.find_service(), name="FreeScope", kind="gui", instrument="fluke123",
+                                      protocol=2)
+        try:
+            found["by_name"] = gui.override()["name"]
+            done.write_text("x")
+            finished.wait(30)
+        finally:
+            gui.release()
+            gui.close()
+
+    thread = threading.Thread(target=overrider)
+    thread.start()
+    try:
+        yield found
+    finally:
+        finished.set()
+        thread.join(10)
+        assert not thread.is_alive()
+
+
 def test_fixture_fake_pass(pytester):
     pytester.makepyfile("""
         def test_board(scope):
@@ -68,3 +137,153 @@ def test_session_is_shared(pytester):
     """)
     r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=2)
+
+
+# ---- the instrument() fixture -------------------------------------------------------------------------
+
+def test_instrument_fixture_through_service(pytester, service_run):
+    pytester.makepyfile("""
+        from freescope.instruments.fluke import Fluke123
+        from freescope.service import launch
+
+        seen = []
+
+        def test_one(instrument):
+            meter = instrument("fluke123")
+            assert isinstance(meter, Fluke123)
+            assert set(meter.readings()) == {"A.main", "A.sub", "B.main", "B.sub"}
+            seen.append(meter)
+
+        def test_two(instrument):                      # the run keeps one connection, and holds the meter
+            assert instrument("fluke123") is seen[0]
+            status = launch.fetch_status(launch.find_service(), protocol=2)
+            assert status["instruments"]["fluke123"]["holder"]["name"] == "pytest"
+    """)
+    r = pytester.runpytest("-p", "no:cacheprovider")
+    r.assert_outcomes(passed=2)
+    _wait_for(lambda: _status()["instruments"]["fluke123"]["holder"] is None)      # closed at the run's end
+    _wait_for(lambda: _status()["clients"] == [])
+
+
+def test_fluke_only_run_leaves_hantek_free(pytester, service_run):
+    pytester.makepyfile("""
+        from freescope.service import launch
+
+        def test_meter(instrument):
+            instrument("fluke123").readings()
+            status = launch.fetch_status(launch.find_service(), protocol=2)
+            assert status["instruments"]["hantek"]["holder"] is None
+            assert [c["name"] for c in status["clients"]] == ["pytest"]     # no second client for the scope
+            assert status["instruments"]["hantek"]["usb"] != "open"
+    """)
+    r = pytester.runpytest("-p", "no:cacheprovider")
+    r.assert_outcomes(passed=1)
+
+
+def test_override_ends_run(pytester, service_run, tmp_path):
+    flag, done = tmp_path / "in-test-two", tmp_path / "overridden"
+    pytester.makepyfile(test_three=f"""
+        import time
+        from pathlib import Path
+
+        def test_one(instrument):
+            instrument("fluke123").readings()
+
+        def test_two(instrument):
+            meter = instrument("fluke123")
+            meter.readings()
+            Path({str(flag)!r}).write_text("x")
+            deadline = time.monotonic() + 20
+            while not Path({str(done)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            meter.readings()
+            Path({str(tmp_path / "read-after")!r}).write_text("x")
+
+        def test_three():
+            Path({str(tmp_path / "three-ran")!r}).write_text("x")
+    """)
+    with _overriding_the_meter(flag, done) as found:
+        r = pytester.runpytest("-p", "no:cacheprovider")
+    out = r.stdout.str()
+    assert r.ret == pytest.ExitCode.INTERRUPTED, out
+    assert "pre-empted by FreeScope" in out
+    assert "remaining tests not run" in out
+    assert "failed" not in r.parseoutcomes()
+    assert not (tmp_path / "read-after").exists()
+    assert not (tmp_path / "three-ran").exists()
+    assert found["by_name"] == "pytest"
+
+
+@pytest.mark.parametrize("tests_after", [0, 1])
+def test_override_after_the_last_meter_call_still_ends_run(pytester, service_run, tmp_path, tests_after):
+    """A meter has nothing to restore, so nothing else would notice: as with the scope's restore, the
+    fixture's teardown finds the meter taken, and no further test starts."""
+    flag, done = tmp_path / "in-test", tmp_path / "overridden"
+    test_file = f"""
+import time
+from pathlib import Path
+
+def test_only(instrument):
+    instrument("fluke123").readings()
+    Path({str(flag)!r}).write_text("x")
+    deadline = time.monotonic() + 20
+    while not Path({str(done)!r}).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+"""
+    if tests_after:
+        test_file += f"""
+def test_later():
+    Path({str(tmp_path / "later-ran")!r}).write_text("x")
+"""
+    pytester.makepyfile(test_idle=test_file)
+    with _overriding_the_meter(flag, done):
+        r = pytester.runpytest("-p", "no:cacheprovider")
+    out = r.stdout.str()
+    assert r.ret == pytest.ExitCode.INTERRUPTED, out
+    assert "pre-empted by FreeScope" in out
+    assert "remaining tests not run" in out
+    assert "ERROR" not in out, out
+    assert not (tmp_path / "later-ran").exists()
+
+
+def test_instrument_wait_notice_names_the_meter(pytester, service_run):
+    holder = Fluke123.connect("fluke123", name="holder-app")
+    try:
+        pytester.makepyfile("def test_x(instrument):\n    instrument('fluke123')\n")
+        r = pytester.runpytest("--freescope-wait-scope", "0.3", "-p", "no:cacheprovider")
+    finally:
+        holder.close()
+    r.assert_outcomes(failed=1)
+    out = r.stdout.str()
+    assert re.search(r"waiting for holder-app \(PID \d+\) to finish with the meter \(fluke123\)", out), out
+    assert "ScopeBusy" in out
+
+
+def test_instrument_hantek_is_the_scope_fixture(pytester):
+    pytester.makepyfile("""
+        def test_one(instrument, request):
+            s = instrument("hantek")
+            assert s is request.getfixturevalue("scope")
+            s.ch1.scale = 2
+
+        def test_two(instrument):                      # restored, as with the `scope` fixture
+            assert instrument("hantek").ch1.scale == 10.0
+    """)
+    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r.assert_outcomes(passed=2)
+
+
+def test_instrument_fake_uses_no_service(pytester, tmp_path, monkeypatch):
+    def no_service(*args, **kwargs):
+        raise AssertionError("--freescope-fake must not use the service")
+
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setattr(launch, "ensure_service", no_service)
+    pytester.makepyfile("""
+        def test_meter(instrument):
+            meter = instrument("fluke123")
+            assert meter.readings()["A.main"] is not None
+            assert instrument("fluke123") is meter
+    """)
+    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r.assert_outcomes(passed=1)

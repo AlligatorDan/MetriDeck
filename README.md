@@ -326,12 +326,12 @@ FreeScope can also drive a **Fluke 123** over its optical serial cable: status a
 python -m pip install "freescope-0.1.0-py3-none-any.whl[fluke]"     # [gui,fluke] with the desktop app
 ```
 
-**Connect** the meter's optical serial cable to the PC and note its COM port (Device Manager → **Ports (COM & LPT)**). There is no baud rate to set: FreeScope finds the meter at 1200 or 19200 baud, transfers at 19200 and leaves it at 1200. Wire inputs A and B to your circuit as usual. The meter is opened directly on its serial port, not through the scope service, so only one program can use it at a time.
+**Connect** the meter's optical serial cable to the PC and note its COM port (Device Manager → **Ports (COM & LPT)**). There is no baud rate to set: FreeScope finds the meter at 1200 or 19200 baud, transfers at 19200 and leaves it at 1200. Wire inputs A and B to your circuit as usual. The CLI, `Fluke123.connect()` and the `pytest` plugin share the meter through the scope service (see [Several instruments](#several-instruments)).
 
-**Command line:** give the port with `--port`, or set `FREESCOPE_FLUKE_PORT` once. Replace `COM6` with your port.
+**Command line:** add the meter once, then use the `fluke` commands. Replace `COM6` with your port.
 
 ```powershell
-$env:FREESCOPE_FLUKE_PORT = "COM6"            # or: freescope-cli fluke --port COM6 id
+freescope-cli instruments add fluke123 COM6   # once
 
 freescope-cli fluke id                        # identity, firmware, interface version
 freescope-cli fluke status                    # status and error words
@@ -356,7 +356,7 @@ freescope-cli fluke setup recall 1
 freescope-cli fluke clock                     # --sync sets it from the PC
 freescope-cli fluke auto                      # also: arm, trigger, default, reset
 freescope-cli fluke keypad lock               # or unlock
-freescope-cli fluke power off                 # `power on` works only on the power adapter; both untested on a real meter
+freescope-cli fluke power off                 # `power on`: only on the power adapter, needs --direct; both untested on a real meter
 freescope-cli fluke clear-memory --yes        # erases all of the meter's memories
 ```
 
@@ -367,7 +367,7 @@ Try it without a meter with `freescope-cli fluke --fake readings`. The simulated
 ```python
 from freescope.instruments.fluke import Fluke123
 
-with Fluke123.open("COM6") as meter:              # Fluke123.open(None, fake=True) = simulator
+with Fluke123.connect("fluke123") as meter:       # through the scope service; fake=True = simulator
     print(meter.identity, meter.readings())
     capture, settings = meter.capture("AB")       # A is channel 1, B is channel 2
     capture.save("fluke.npz")
@@ -380,7 +380,7 @@ Worth knowing:
 - A trace with any overloaded or invalid sample is refused: check the meter's range. Gaps in a TrendPlot (unfilled or off-scale steps) are NaN in Python and empty cells in the CSV.
 - TrendPlot times come from the meter's clock, which may never have been set; set it with `freescope-cli fluke clock --sync`.
 - `setup load` sends a saved setup back byte for byte, and only if the file is unchanged and comes from the same model and firmware. Fluke's manual warns that a wrong or altered setup block can crash the meter.
-- The desktop app's **Fluke 123** tab captures Channel A into the Library.
+- The desktop app's **Fluke 123** tab captures Channel A into the Library. It still opens the COM port itself, so it can't read a meter while the scope service has that port open.
 
 The meter's observed behaviour is written up in [docs/hardware-notes.md](docs/hardware-notes.md#fluke-123-scopemeter).
 
@@ -405,6 +405,8 @@ python -m pytest path/to/test_board.py -v --freescope-fake   # simulator
 
 Options: `--freescope-fake`, `--freescope-resource <visa string>`, `--freescope-artifacts DIR`, `--freescope-direct`, `--freescope-wait-scope S`.
 
+For tests that use a Fluke 123, the plugin also provides [`instrument()`](#meters-in-pytest).
+
 **Speed:** on the real unit each query takes about 0.15 s, and every check makes a fresh acquisition (about 1.5 s) before measuring (about 0.9 s per scope measurement). Putting related checks in one test, and computing several items from one `capture()`, is much faster than many tiny tests.
 
 ---
@@ -423,8 +425,65 @@ Scope.open(share=True)                       # take the scope per operation, not
 - **Lock rules:** a normal client holds the scope from `Scope.open()` until it closes; other programs queue FIFO. A `share=True` client holds it only during one call or a `with scope.transport.hold():` block. FreeScope is served after waiting programs, and can pre-empt a holder (`Preempted` on the holder's next call).
 - **Be polite:** `scope.on_release_request(fn)` calls `fn(requester)` on a background thread when another program asks you to let go.
 - **Command line:** `freescope-cli --direct ...`, `freescope-cli --wait-scope S ...`.
-- **Service commands:** `freescope-service --status` (JSON state), `freescope-service --stop [--force]`, `freescope-service --fake --no-tray`.
+- **Service commands:** `freescope-service --status` (JSON state), `freescope-service --stop [--force]`, `freescope-service --fake --no-tray` (a simulated scope and one simulated meter, `fluke123`, whatever the instrument list says).
 - **Service log:** `%LOCALAPPDATA%\freescope\service\service.log`.
+
+---
+
+## Several instruments
+
+The scope service also shares Fluke 123 meters (they need the `fluke` extra, see [Fluke 123 ScopeMeter](#fluke-123-scopemeter)). Each instrument has its own lock, so one program can use the scope while another uses a meter. The scope is always there as `hantek`; add each meter once, with the COM port of its cable.
+
+```powershell
+freescope-cli instruments add fluke123 COM6   # named fluke123, then fluke123-2, ...; or --id NAME
+freescope-cli instruments scan                # look for meters on other COM ports; --add adds them
+freescope-cli instruments list                # also: freescope-cli instruments remove ID
+freescope-cli status                          # who is using each instrument (starts no service)
+
+freescope-cli -i fluke123 capture --npz a.npz --csv a.csv    # inputs A and B (A alone if B is off)
+freescope-cli -i fluke123 measure a main sub                 # main sub max avg min max_time avg_time min_time
+freescope-cli -i fluke123 watch a main --every 1
+```
+
+- **`-i NAME`** (before the command) picks the instrument; the default is `hantek`. A Fluke takes `capture`, `measure`, `watch` and `fluke`. Other commands, and the options `--points`, `--wait`, `--computed` and `--enable`, are refused on it.
+- **`scan`** sends the Fluke identity query (`ID`) to each COM port that is neither configured nor in use by the service, so other devices on those ports receive it too. It adds nothing without `--add`.
+- **The instrument list** is `%APPDATA%\freescope\instruments.json` (`FREESCOPE_INSTRUMENTS` names another file). `add` and `remove` tell a running service to read it again.
+- **Lock rules** are the scope's: a program holds a meter from connecting until it closes, others queue, and `--wait-scope S` gives up. The service closes a meter's port, leaving the meter at 1200 baud, once nobody has held or waited for it for 30 s.
+
+### The `fluke` commands
+
+`freescope-cli fluke ...` goes through the service too.
+
+- **Which meter:** the one named by `-i`, else the only configured one. With several, choose with `-i` or `--port`.
+- **`--port`** (or `FREESCOPE_FLUKE_PORT`): a configured meter's port selects that meter, still through the service. A port that no configured meter is on is opened directly, so commands that only give a port keep working without `instruments add`. `-i` overrides the variable; a `--port` on the command line that disagrees with `-i` is an error.
+- **`--direct`** opens the serial port in this program: `freescope-cli fluke --direct --port COM6 id` (with `-i`, `--port` can be left out). It is refused while the service has that port open.
+- **`fluke power on` needs `--direct`** (`freescope-cli fluke --direct --port COM6 power on`), because the service can't reach a meter that is off.
+
+### Meters in Python
+
+```python
+from freescope.instruments.fluke import Fluke123
+
+with Fluke123.connect("fluke123") as meter:             # through the service; held until closed
+    print(meter.readings())
+
+Fluke123.connect("fluke123", share=True)                # held per command, or in `with meter.hold():`
+Fluke123.connect(direct=True, port="COM6")              # opens the port here, not through the service
+Fluke123.connect(fake=True)                             # this program's own simulated meter, no service
+```
+
+### Meters in pytest
+
+The `instrument(id)` fixture gives a test any instrument. `instrument("hantek")` is the `scope` fixture, and the scope is opened only when it is asked for, so a run that uses only meters leaves the scope free.
+
+```python
+def test_both(instrument):
+    meter = instrument("fluke123")
+    assert meter.readings(["A.main"])["A.main"] is not None
+    instrument("hantek").check(1, "freq", 990, 1010)
+```
+
+A meter is connected when first asked for and held until the run ends. Unlike the scope's, **a meter's settings are not restored** after a test. As with the scope, if another client takes a meter over, the run stops as interrupted. `--freescope-wait-scope S` applies to meters too, `--freescope-fake` gives a simulated meter without the service, and `--freescope-direct` affects only the scope.
 
 ---
 
