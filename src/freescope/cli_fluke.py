@@ -85,6 +85,26 @@ def _not_a_folder(path: Path) -> None:
         raise IsADirectoryError(errno.EISDIR, "that is a directory, not a file", str(path))
 
 
+def _could_not_put_back(path: Path, aside: Path | None, error: BaseException) -> None:
+    """Say where the earlier file is after putting it back failed. Best effort: nothing here may raise, so the
+    caller's first error is still the one raised; if the files cannot be checked the backup is named anyway."""
+    try:
+        try:
+            if aside is None:
+                state = "it did not exist before"
+            elif not aside.exists():
+                return                                          # it went back after all
+            elif path.exists():
+                state = f"the earlier file is also in {aside}"
+            else:
+                state = f"the earlier file is {aside}"
+        except BaseException:                                   # cannot look, or a further Ctrl-C
+            state = f"the earlier file may be {aside}"
+        log.warning("could not put %s back (%s): %r", path, state, error)
+    except BaseException:
+        pass
+
+
 def _publish(parts: list[tuple[Path, Path]]) -> None:
     """Move each finished temporary file onto its destination. An earlier file is set aside first, and if any
     step fails every destination goes back to what it was, so the command leaves either all of its files or
@@ -109,8 +129,7 @@ def _publish(parts: list[tuple[Path, Path]]) -> None:
                         else:
                             os.replace(aside, path)             # it did: put it back
                     except BaseException as e:
-                        if aside.exists() and not path.exists():
-                            log.warning("could not put %s back (the earlier file is %s): %r", path, aside, e)
+                        _could_not_put_back(path, aside, e)
                     raise
             done.append((path, aside))
             os.replace(temporary, path)
@@ -121,8 +140,8 @@ def _publish(parts: list[tuple[Path, Path]]) -> None:
                     path.unlink(missing_ok=True)
                 else:
                     os.replace(aside, path)
-            except OSError as e:
-                log.warning("could not put %s back%s: %s", path, f" (the earlier file is {aside})" if aside else "", e)
+            except BaseException as e:                          # a failure or a second Ctrl-C: carry on
+                _could_not_put_back(path, aside, e)
         raise
     for _, aside in done:
         if aside is not None:

@@ -432,6 +432,69 @@ def test_a_second_ctrl_c_while_putting_a_set_aside_file_back_keeps_track_of_it(m
     assert str(backups[0]) in caplog.text
 
 
+def test_a_backup_that_cannot_be_checked_is_still_named_and_the_first_ctrl_c_raised(monkeypatch, tmp_path, caplog):
+    """Sol, a31b443 check: when checking the backup failed after a failed restore, that error replaced the
+    first interrupt and the backup went unnamed."""
+    earlier = tmp_path / "a.csv"
+    earlier.write_text("earlier\n", encoding="utf-8")
+    new = tmp_path / "new.tmp"
+    new.write_text("new\n", encoding="utf-8")
+    real_replace, real_exists = os.replace, Path.exists
+    first = KeyboardInterrupt("first")
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst) == earlier:
+            raise KeyboardInterrupt("second")               # the restoring rename
+        real_replace(src, dst, *args, **kwargs)
+        if Path(src) == earlier:
+            raise first                                     # the set-aside rename happened; no return
+
+    def exists(self, *args, **kwargs):
+        if ".old" in self.name:
+            raise PermissionError(13, "access denied", str(self))
+        return real_exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(Path, "exists", exists)
+    with caplog.at_level("WARNING"), pytest.raises(KeyboardInterrupt) as raised:
+        cli_fluke._publish([(new, earlier)])
+    monkeypatch.undo()
+    assert raised.value is first
+    backups = [p for p in tmp_path.iterdir() if ".old" in p.name]
+    assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == "earlier\n"
+    assert str(backups[0]) in caplog.text
+
+
+def test_a_second_ctrl_c_during_rollback_names_the_backup_and_rolls_back_the_rest(monkeypatch, tmp_path, caplog):
+    """Sol, a31b443 check: a second Ctrl-C while rolling back escaped, so the first interrupt was lost, the
+    backup went unnamed and earlier destinations were not put back."""
+    a, b = tmp_path / "a.csv", tmp_path / "b.npz"
+    a.write_text("earlier a\n", encoding="utf-8")
+    b.write_text("earlier b\n", encoding="utf-8")
+    new_a, new_b = tmp_path / "a.tmp", tmp_path / "b.tmp"
+    new_a.write_text("new a\n", encoding="utf-8")
+    new_b.write_text("new b\n", encoding="utf-8")
+    real = os.replace
+    first = KeyboardInterrupt("first")
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(src) == new_b:
+            raise first                                     # publishing b is interrupted
+        if Path(dst) == b and ".old" in Path(src).name:
+            raise KeyboardInterrupt("second")               # and so is putting b's earlier file back
+        real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with caplog.at_level("WARNING"), pytest.raises(KeyboardInterrupt) as raised:
+        cli_fluke._publish([(new_a, a), (new_b, b)])
+    monkeypatch.undo()
+    assert raised.value is first
+    assert a.read_text(encoding="utf-8") == "earlier a\n"   # the rest of the rollback still ran
+    backups = [p for p in tmp_path.iterdir() if p.name.startswith("b.") and ".old" in p.name]
+    assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == "earlier b\n"
+    assert str(backups[0]) in caplog.text
+
+
 def test_a_ctrl_c_just_after_an_earlier_file_was_set_aside_puts_it_back(monkeypatch, tmp_path):
     """Sol, final review round 3: Ctrl-C after os.replace(path, aside) took effect but before it returned made
     the handler delete the only copy of the earlier file."""
