@@ -203,6 +203,13 @@ def test_override_targets_the_selected_instrument(made, monkeypatch):
     worker.service_status.emit({"instruments": {FLUKE.id: held}, "usb": "ok", "holder": None, "clients": []})
     win.instruments_page.select(FLUKE.id)
     assert win.desk_status.override_button.isVisible() and win.desk_status.ask_button.isVisible()
+    # the panel's own refusal (the meter is held elsewhere) shows red, and Ask/Override stay on offer
+    win.instruments_page.panels[FLUKE.id]._failure = "the meter is in use by notebook"
+    win._paint_status_bar()
+    assert win.desk_status._colour == "red"
+    assert win.desk_status.override_button.isVisible() and win.desk_status.ask_button.isVisible()
+    win.instruments_page.panels[FLUKE.id]._failure = None
+    win._paint_status_bar()
     asked: list[str] = []
     Btn = QMessageBox.StandardButton
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or Btn.Yes)

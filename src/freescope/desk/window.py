@@ -608,19 +608,28 @@ class MainWindow(QMainWindow):
         if ident == HANTEK.id:
             return self._view or st.view(self._service_status, self._me_pid)
         panel = self.instruments_page.panels[ident]
-        slot = ((self._service_status or {}).get("instruments") or {}).get(ident)
-        view = st.instrument_view(slot, self._me_pid)
+        view = self._meter_view(ident)
         # a panel that failed its own request says why: the slot may still look fine, and its words are better
         return view if panel.last_failure is None else StatusView(
             "red", panel.last_failure, view.holder, view.can_use_scope, view.reason, None)
 
+    def _meter_view(self, ident: str) -> StatusView:
+        slot = ((self._service_status or {}).get("instruments") or {}).get(ident)
+        return st.instrument_view(slot, self._me_pid)
+
     def _paint_status_bar(self) -> None:
         """The status bar speaks of the instrument being shown. Ask/Override need one target, so they are not
-        offered while the bench view (which shows every instrument) is up."""
+        offered while the bench view (which shows every instrument) is up. They follow whether someone else
+        holds the instrument, not the colour: a meter panel's own failure shows red, and that failure is
+        often the very refusal Ask/Override exist for."""
         v = self._shown_status()
         mine = st.is_me(v.holder, self._me_pid)
-        one = self.instruments_page.current() != BENCH
-        self.desk_status.set_state(v.color, v.text, buttons=one and v.color == "amber" and not mine)
+        ident = self.instruments_page.current()
+        one = ident != BENCH
+        held = v.color == "amber"
+        if one and ident != HANTEK.id and ident in self.instruments_page.panels:
+            held = self._meter_view(ident).color == "amber"
+        self.desk_status.set_state(v.color, v.text, buttons=one and held and not mine)
 
     def _on_instrument_changed(self) -> None:
         if not self._capturing:
