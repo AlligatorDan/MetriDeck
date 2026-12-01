@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from ..errors import DsoError
+from ..instruments.registry import instruments_path
 from .endpoint import Endpoint, read_endpoint, service_dir
 from .protocol import raise_for, recv_msg, send_msg
 
@@ -55,7 +56,8 @@ def start_service(directory: Path | None = None, *, timeout_s: float = 10.0,
     if os.name == "nt":
         flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
                  | subprocess.CREATE_NO_WINDOW)
-    env = {**os.environ, "FREESCOPE_SERVICE_DIR": str(directory)}
+    env = {**os.environ, "FREESCOPE_SERVICE_DIR": str(directory),
+           "FREESCOPE_INSTRUMENTS": str(instruments_path())}      # resolved here, against our folder
     breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0) if os.name == "nt" else 0
 
     def spawn(creationflags: int) -> None:
