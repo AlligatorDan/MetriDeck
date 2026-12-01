@@ -1,0 +1,154 @@
+"""Re-shoots FreeScope's multi-instrument screens into docs/images, offscreen and from demo mode.
+
+    set QT_QPA_PLATFORM=offscreen
+    python tools/desk_screenshots.py
+
+The window is the real `MainWindow`; what it talks to is `freescope.desk.demo.session()` - the same in-process
+fake service `freescope --demo` uses, with its own simulated scope, its own simulated Fluke 123, its own
+instrument list and its own folders. `demo_root` is pointed at a temporary folder (as tests/desk/test_demo.py
+does), so no real instrument is opened and the owner's %LOCALAPPDATA%\\FreeScope Demo, Documents\\FreeScope
+and %APPDATA%\\freescope are left alone.
+
+Each picture is the widget drawn to a PNG with `QWidget.grab()` - the pixels a person would see, without a
+screen grab - so run it after changing the desk UI and look at the files: they are the screenshots README.md
+shows. Nothing is staged or committed here; the three names are the ones README.md links.
+
+Qt's offscreen platform has no system font database, so offscreen it would draw every glyph as an empty box:
+`_use_windows_fonts` registers the faces FreeScope uses from `C:\\Windows\\Fonts` and makes Segoe UI the
+application font, which is what the desktop app is handed by Windows anyway.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+OUT = ROOT / "docs" / "images"
+LIST_SHOT = "freescope-demo-instruments.png"      # the instrument list and the Fluke 123 panel
+BENCH_SHOT = "freescope-demo-capture-all.png"     # All instruments after a Capture all
+ADD_SHOT = "freescope-demo-add-instrument.png"    # the Add instrument dialog
+NOT_READ = "settings not read"
+
+
+def _use_windows_fonts(app) -> None:
+    """Give an offscreen run the fonts the desktop app gets from Windows, or its text is all empty boxes."""
+    from PySide6.QtGui import QFont, QFontDatabase
+
+    if QFontDatabase.families():
+        return
+    fonts = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
+    faces = ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf",         # FreeScope's UI font
+             "consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf")         # and its fixed font
+    added = [face for face in faces
+             if (fonts / face).is_file() and QFontDatabase.addApplicationFont(str(fonts / face)) >= 0]
+    if not added:
+        raise RuntimeError(f"offscreen Qt has no fonts and {fonts} gave none of {', '.join(faces)}")
+    app.setFont(QFont("Segoe UI", 9))        # what Windows hands the desktop app, in place of the fixed font
+    print(f"offscreen: no system font database, so the text is drawn from {', '.join(added)}")
+
+
+def _panel_answered(panel) -> bool:
+    """The meter panel has read its meter and can be asked for something: nothing of it is greyed out."""
+    return (bool(panel.setting_values()) and any(panel.reading_values().values())
+            and not panel.clock_label.text().endswith("not read yet")
+            and panel.capture_ab_button.isEnabled() and panel.meter_button.isEnabled())
+
+
+def _wait(app, fn, what: str, timeout_s: float = 30.0) -> None:
+    """Keep processing events until `fn()`: the service, the meter thread and the plots all answer later, and
+    a screenshot of a panel that is still waiting for its meter says nothing about how it looks."""
+    deadline = time.monotonic() + timeout_s
+    while not fn():
+        app.processEvents()
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+
+
+def _shoot(widget, name: str) -> Path:
+    OUT.mkdir(parents=True, exist_ok=True)
+    path = OUT / name
+    image = widget.grab()
+    small = image.toImage().scaled(64, 64)
+    colours = {small.pixel(x, y) for y in range(small.height()) for x in range(small.width())}
+    if len(colours) < 8:
+        raise RuntimeError(f"{name} is {len(colours)} flat colours: that widget had nothing to show")
+    if not image.save(str(path)):
+        raise RuntimeError(f"could not write {path}")
+    print(f"{path.relative_to(ROOT)}: {image.width()} x {image.height()} px, {len(colours)} colours sampled")
+    return path
+
+
+def main() -> int:
+    from PySide6.QtWidgets import QApplication, QSplitter
+
+    from freescope.desk import demo
+    from freescope.desk.instruments_page import BENCH
+    from freescope.desk.window import MainWindow
+
+    with tempfile.TemporaryDirectory(prefix="freescope-shots-") as temp:
+        root = Path(temp) / "demo"
+        real_demo_root = demo.demo_root
+        demo.demo_root = lambda: root           # the demo's private folder, in the temp dir
+        try:
+            with demo.session() as config:
+                app = QApplication([sys.argv[0]])
+                _use_windows_fonts(app)
+                win = MainWindow(config)
+                win.resize(1720, 1000)               # wide enough that the meter panel needs no scrolling
+                win.show()
+                _wait(app, lambda: win.desk_status.color() == "green", "the demo service to answer")
+
+                page = win.instruments_page
+                meter = demo.SIMULATED_METER.id
+                assert meter in page.panels, f"the demo's meter has no panel: {sorted(page.panels)}"
+                page.select(meter)
+                panel = page.panels[meter]
+                # what a person does with the splitter handle: the controls column wants the whole
+                # "Capture A / B / A+B / Min/Max" row on screen, which its share at this size would hide
+                panel.findChild(QSplitter).setSizes([790, 900])
+                panel.refresh()
+                _wait(app, lambda: _panel_answered(panel), "the meter panel to read its meter")
+                _shoot(win, LIST_SHOT)
+
+                page.select(BENCH)
+                bench = page.bench_page
+                win.resize(1720, 1300)      # tall enough for both lanes and their plots, like a maximized window
+                _wait(app, lambda: all(lane.settings_label.text() != NOT_READ for lane in bench.lanes.values()),
+                      "every bench lane to show its settings")
+                bench.capture_button.click()
+                _wait(app, lambda: not bench.running() and bench.manifest is not None,
+                      "Capture all to finish", timeout_s=120.0)
+                page.select(BENCH)              # the lanes show what their panels captured
+                _wait(app, lambda: all(lane.shown is not None for lane in bench.lanes.values()),
+                      "every lane to have a capture to show")
+                _shoot(win, BENCH_SHOT)
+
+                page.open_add_dialog()
+                dialog = page.add_dialog
+                assert dialog is not None, "the Add instrument row did not open its dialog"
+                _wait(app, lambda: dialog.isVisible() and dialog.configured_ids(),
+                      "the Add instrument dialog to show the instrument list")
+                dialog.select_configured(meter)     # a meter selected: Remove is live, as it is in use
+                app.processEvents()
+                _shoot(dialog, ADD_SHOT)
+
+                _wait(app, lambda: not win.instruments_page.capture_in_progress()
+                      and not win.capture_tab.capture_in_progress(), "the captures to be saved")
+                dialog.close()
+                win.close()
+        finally:
+            demo.demo_root = real_demo_root
+    print(f"three screenshots in {OUT}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
