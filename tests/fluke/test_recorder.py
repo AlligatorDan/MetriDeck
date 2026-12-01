@@ -125,6 +125,40 @@ def test_abort_waits_for_the_first_byte_of_a_screen_that_is_slow_to_start(record
     assert not port.busy and not port._output                    # it was waited out, not left to arrive later
 
 
+@pytest.mark.parametrize("delay_s", [2.0, 10.0])
+def test_abort_after_an_interrupt_while_the_qp_acknowledge_is_read_waits_for_the_screen(recorder, make_port, delay_s):
+    """The screen counts as pending from the moment QP is sent: an interrupt during the read of its acknowledge
+    let abort() finish after 1.8 s while an accepted QP was still going to send."""
+    meter, port = opened(recorder, make_port, first_byte_delay_s=delay_s, interrupt_at_ack_of="QP 0,0")
+    meter._find()
+    with pytest.raises(KeyboardInterrupt):
+        meter.send("QP 0,0")
+    assert meter.screen_pending                                  # the acknowledge was never read
+    meter.abort()
+    assert not port.busy and not port._output and port.in_waiting == 0
+    assert not meter.screen_pending and not meter.dirty
+
+
+def test_abort_waits_for_the_acknowledge_and_then_for_the_first_byte(recorder, make_port):
+    """The unread acknowledge arrives at once, and the payload long after it: quiet after the acknowledge is
+    not the end of the transfer."""
+    meter, port = opened(recorder, make_port, first_byte_delay_s=12.0)
+    meter._find()
+    meter.screen_pending = meter.ack_unread = True               # as if the host stopped right after writing QP
+    for byte in b"\x11QP 0,0\r":
+        port.write(bytes([byte]))
+    meter.abort()
+    assert not port.busy and not port._output
+
+
+def test_a_refused_qp_is_not_a_pending_screen(recorder, make_port):
+    meter, port = opened(recorder, make_port)
+    meter._find()
+    port.reject_next = [1]
+    assert meter.send("QP 0,0") == 1
+    assert not meter.screen_pending and not meter.dirty
+
+
 def test_abort_does_not_wait_for_a_first_byte_when_no_screen_is_coming(recorder, make_port, clock):
     meter, port = opened(recorder, make_port)
     meter._find()

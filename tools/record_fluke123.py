@@ -216,7 +216,8 @@ class Meter:
         # No xonxoff: waveform, setup and screen replies are binary and contain 0x11/0x13.
         self.port = Serial(port, DEFAULT_BAUD, timeout=3, write_timeout=1)
         self.dirty = False              # a command was sent and its reply not fully read
-        self.screen_pending = False     # a QP was acknowledged and its first payload byte has not come
+        self.screen_pending = False     # a QP was sent and its first payload byte has not come
+        self.ack_unread = False         # a command was sent and its acknowledge has not been read
         self.identity = ""
         time.sleep(0.2)
         self.port.reset_input_buffer()
@@ -248,9 +249,17 @@ class Meter:
         self.port.write(ESC + XON)
         time.sleep(0.2)
         if self.screen_pending:
+            # An acknowledge that was not read comes first (two bytes), then the screen's first byte: the quiet
+            # between them is not the end of the transfer.
             end = min(deadline, time.monotonic() + FIRST_BYTE_S)
-            while time.monotonic() < end and not self.port.in_waiting:
-                time.sleep(0.02)
+            wanted = 3 if self.ack_unread else 1
+            while wanted > 0 and time.monotonic() < end:
+                waiting = self.port.in_waiting
+                if waiting:
+                    wanted -= len(self.port.read(min(waiting, wanted)))
+                else:
+                    time.sleep(0.02)
+        self.ack_unread = False
         self._drain(ABORT_QUIET_S, max(0.0, deadline - time.monotonic()))
         self.port.reset_input_buffer()
         self.dirty = self.screen_pending = False
@@ -261,16 +270,17 @@ class Meter:
         if stray:
             say(f"  note: {stray} stray byte(s) before {command}")
             self.port.reset_input_buffer()
-        self.dirty, self.screen_pending = True, False
+        # A QP that is accepted starts a screen, so it is pending from the moment the command is sent: an
+        # interrupt while its acknowledge is being read must not let abort() end the drain early.
+        self.dirty, self.screen_pending, self.ack_unread = True, command.startswith("QP"), True
         self._write(XON + command.encode("ascii") + b"\r")
         self.port.timeout = timeout_s
         ack = self.port.read(2)
+        self.ack_unread = False
         if len(ack) != 2 or not ack[:1].isdigit() or ack[1:] != b"\r":
             raise RecorderError(f"{command}: no valid acknowledge at {self.port.baudrate} baud (got {ack!r})")
         if ack != b"0\r":
-            self.dirty = False
-        else:
-            self.screen_pending = command.startswith("QP")
+            self.dirty = self.screen_pending = False
         return int(ack[:1])
 
     def _read_line(self, command: str) -> str:
