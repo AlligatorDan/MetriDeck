@@ -15,6 +15,7 @@ dependencies = ["numpy", "pyvisa", "pyvisa-py", "pyusb", "libusb-package", "clic
 [project.optional-dependencies]
 plot = ["matplotlib"]
 gui = ["PySide6", "pyqtgraph", "xlsxwriter"]
+fluke = ["pyserial>=3.5"]
 dev = ["pytest>=8", "pytest-qt", "openpyxl"]   # the plugin uses hookimpl(wrapper=True); Qt and report tests
 
 [project.scripts]
@@ -30,11 +31,16 @@ freescope = "freescope.pytest_plugin"
 
 [tool.setuptools.package-data]
 "freescope.desk" = ["*.ico", "*.html"]
+"freescope.instruments.fluke" = ["sim_data/123/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["hardware: needs the real scope connected", "slow: takes minutes on the real scope (deep capture)"]
+markers = [
+    "hardware: needs the real scope connected",
+    "slow: takes minutes on the real scope (deep capture)",
+    "trend: needs the Fluke 123 running TrendPlot (A and B on)",
+]
 addopts = "-m 'not hardware'"

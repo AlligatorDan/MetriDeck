@@ -16,6 +16,7 @@ import click
 
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
+from .cli_fluke import fluke
 from .errors import CheckFailed, DsoError, NoTrigger
 from .scope import COMPUTED_ITEMS, Scope
 from .units import format_eng, parse_eng, parse_range
@@ -725,6 +726,9 @@ def raw(ctx, scope: Scope, cmd):
     """Send any SCPI command (freescope-cli raw ":TIMebase:SCALe?")."""
     reply = scope.raw(cmd)
     _emit(ctx, {"command": cmd, "reply": reply}, reply if reply is not None else "ok")
+
+
+main.add_command(fluke)                          # the Fluke 123 meter: freescope-cli fluke ...
 
 
 if __name__ == "__main__":

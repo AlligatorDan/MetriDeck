@@ -287,7 +287,8 @@ class WaveformView(QWidget):
         reference = panel_settings if cap.fresh is True else None
         settings = dict(reference or {})
         for ch, trace in cap.traces.items():
-            settings[f":CHANnel{ch}:SCALe"] = trace.vdiv
+            if trace.vdiv > 0:
+                settings[f":CHANnel{ch}:SCALe"] = trace.vdiv
         if reference:
             title += " · Panel reference"
         self.set_info(title, settings)

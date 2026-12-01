@@ -316,6 +316,76 @@ Every command accepts `--json` (before the subcommand, e.g. `freescope-cli --jso
 
 ---
 
+## Fluke 123 ScopeMeter
+
+FreeScope can also drive a **Fluke 123** over its optical serial cable: status and readings, waveform captures, TrendPlot download, screenshots, setups, front-panel actions and the clock. Tested on one meter with firmware `V02.04`. On the real meter so far: readings, captures, TrendPlot download, screenshot, sending a setup back (`PS`), the default setup and reset, setting the clock, and a transfer cut off part-way (2026-11-30, see [F5a](docs/hardware-notes.md#f5a-verified-on-the-bench-on-2026-11-30)). Setup-register queries (`QS n`) have run on the real meter (all ten registers were empty); writing and recalling registers (`SS`, `RS`), the other front-panel actions and switching the meter off and on have only run against the simulator. See [what is not yet verified](docs/hardware-notes.md#f6-not-yet-verified-on-the-real-meter). Other ScopeMeter models are not supported.
+
+**Install** the `fluke` extra (pyserial):
+
+```powershell
+python -m pip install "freescope-0.1.0-py3-none-any.whl[fluke]"     # [gui,fluke] with the desktop app
+```
+
+**Connect** the meter's optical serial cable to the PC and note its COM port (Device Manager → **Ports (COM & LPT)**). There is no baud rate to set: FreeScope finds the meter at 1200 or 19200 baud, transfers at 19200 and leaves it at 1200. Wire inputs A and B to your circuit as usual. The meter is opened directly on its serial port, not through the scope service, so only one program can use it at a time.
+
+**Command line:** give the port with `--port`, or set `FREESCOPE_FLUKE_PORT` once. Replace `COM6` with your port.
+
+```powershell
+$env:FREESCOPE_FLUKE_PORT = "COM6"            # or: freescope-cli fluke --port COM6 id
+
+freescope-cli fluke id                        # identity, firmware, interface version
+freescope-cli fluke status                    # status and error words
+freescope-cli fluke readings                  # main and sub readings (plus statistics in TrendPlot)
+freescope-cli fluke readings A.main B.main
+freescope-cli --json fluke readings           # --json goes before `fluke`
+
+freescope-cli fluke capture AB --csv ab.csv --npz ab.npz     # present traces
+freescope-cli fluke capture A --minmax --csv minmax.csv      # min/max record (TrendPlot off)
+
+freescope-cli fluke trend download A --csv trend-a.csv       # the meter's TrendPlot (TrendPlot on)
+freescope-cli fluke trend stats
+
+freescope-cli fluke screen meter.png          # screenshot, about 20 s
+
+freescope-cli fluke setup show                # also --raw, and --register 1..10
+freescope-cli fluke setup save bench          # writes bench.fluke-setup.json
+freescope-cli fluke setup load bench.fluke-setup.json
+freescope-cli fluke setup store 1             # the meter's own registers
+freescope-cli fluke setup recall 1
+
+freescope-cli fluke clock                     # --sync sets it from the PC
+freescope-cli fluke auto                      # also: arm, trigger, default, reset
+freescope-cli fluke keypad lock               # or unlock
+freescope-cli fluke power off                 # `power on` works only on the power adapter; both untested on a real meter
+freescope-cli fluke clear-memory --yes        # erases all of the meter's memories
+```
+
+Try it without a meter with `freescope-cli fluke --fake readings`. The simulated meter is in scope mode; set `FREESCOPE_FLUKE_FAKE_MODE=trend` for TrendPlot.
+
+**Python:**
+
+```python
+from freescope.instruments.fluke import Fluke123
+
+with Fluke123.open("COM6") as meter:              # Fluke123.open(None, fake=True) = simulator
+    print(meter.identity, meter.readings())
+    capture, settings = meter.capture("AB")       # A is channel 1, B is channel 2
+    capture.save("fluke.npz")
+    if meter.trend_active():
+        record = meter.trend("A")                 # record.minimum, record.maximum, record.step_s
+```
+
+Worth knowing:
+
+- A trace with any overloaded or invalid sample is refused: check the meter's range. Gaps in a TrendPlot (unfilled or off-scale steps) are NaN in Python and empty cells in the CSV.
+- TrendPlot times come from the meter's clock, which may never have been set; set it with `freescope-cli fluke clock --sync`.
+- `setup load` sends a saved setup back byte for byte, and only if the file is unchanged and comes from the same model and firmware. Fluke's manual warns that a wrong or altered setup block can crash the meter.
+- The desktop app's **Fluke 123** tab captures Channel A into the Library.
+
+The meter's observed behaviour is written up in [docs/hardware-notes.md](docs/hardware-notes.md#fluke-123-scopemeter).
+
+---
+
 ## Board tests with pytest
 
 Installing `freescope` registers a `pytest` plugin providing the `scope` fixture. The fixture restores every setting a test changes. When a test fails, its last capture (or a fresh one) is saved to `freescope-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed). See [examples/test_example_board.py](examples/test_example_board.py).
@@ -419,7 +489,7 @@ Zadig replaces the Windows driver for **DSO2D15** with **WinUSB**, which Hantek'
 
 ## More about FreeScope
 
-- [Hardware quirks](docs/hardware-notes.md) documents firmware behavior, waveform metadata, and deep-transfer recovery.
+- [Hardware quirks](docs/hardware-notes.md) documents firmware behavior, waveform metadata, and deep-transfer recovery, and what the Fluke 123 was observed to do.
 - [Lessons learned](docs/lessons-learned.md) covers reliable captures and automated bench tests.
 - [Planned features](docs/planned-features.md) outlines ideas for future releases.
 

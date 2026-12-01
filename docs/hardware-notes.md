@@ -418,3 +418,119 @@ Evidence: `tools/probe7_results.json`, `probe7_log.txt`, plus an index-syntax ch
 - **Trigger levels are stored per source channel.** After setting the UART source to CH2, `:TRIGger:UART:ALEVel?`
   read CH2's stored level (1.6 V), not the 0 V it showed for CH1. The library journals a mode's levels whenever
   its source changes, so restore puts back the level that belongs to the restored source.
+
+# Fluke 123 ScopeMeter
+
+Observed on one Fluke 123 with firmware `V02.04` on 2026-11-29, over the optical serial cable (COM6). Input A was on the DSO2D15's generator output and input B on its 5 V / 1 kHz probe-compensation reference. Other meters, models and firmware versions may behave differently. The recorded replies and the conditions of each run are in [`sim_data/123`](../src/freescope/instruments/fluke/sim_data/123/) (`manifest.json`; recorder: `tools/record_fluke123.py`); the simulated meter and the codec tests use them. The command reference is Fluke's [Remote control and programming reference for the Fluke 123](https://assets.fluke.com/manuals/123_____rmeng0000.pdf).
+
+## F1. Link and command behaviour
+
+- 8N1. The meter powers on at 1200 baud; `PC 19200` switches it for transfers. A meter left at 19200 answers only at 19200, so FreeScope looks at both speeds when it opens and sets 1200 again when it closes. No flow control for replies: waveform, setup and screen replies are binary and contain 0x11 and 0x13, so the port runs without XON/XOFF. Software flow control is on only while a `PS` block is sent (F5a).
+- Every command is two letters, optional parameters and CR, and gets an acknowledge digit and CR: 0 ok, 1 syntax error, 2 execution error, 3 synchronisation error, 4 communication error. After a non-zero acknowledge, `ST` returns the error word. The reference says ESC aborts a transfer, but this meter ignores it: ESC sent 0.3 s into a `QW 11` at 19200 baud was followed by the remaining ~1.7 kB over about 1 s, and ESC 2 s into a `QP` by the whole screen (7905 bytes, 20 s, with pauses of up to about 1 s between bands). Commands sent meanwhile go unheard, and their acknowledge would be read from transfer bytes; this desynchronised the first bench run of `test_hw_link_left_at_1200` (2026-11-30). So after an abandoned transfer FreeScope sends ESC and then reads and discards until the line has been quiet for 1.5 s.
+- **The meter sometimes refuses a good command with acknowledge 1.** Queries sent again were accepted. Seen on:
+  - `QW` while the meter was re-acquiring after a signal change, twice in a row (error word 2);
+  - `QM 13` and `QM 23` while TrendPlot was on;
+  - `QM 11` / `QM 12` during the scope-mode DC sweep (error word 2, once 0; the recorder noted these and moved on);
+  - `QS 9`, once (error word 2);
+  - `PC 1200` while closing. That left the meter at 19200 until the link learned to ask again.
+
+  FreeScope retries read-only queries and `PC` up to three times (pauses of 0.3, 0.6 and 1.2 s) after acknowledge 1, 3 or 4. It doesn't resend actions or `ST`.
+- **Acknowledge 2 with error word 0** came back for `QM 13`–`18` and `QM 23`–`28` with TrendPlot off (all twelve, recorded in scope mode) and for `QS <n>` of an empty setup register (all ten registers were empty; one of the `ST` reads that followed timed out). The manual's error bit 3 ("not valid in the present state") didn't appear in these cases.
+- `CV` answers `1993.0`.
+- `IS` read 13416 (auto-ranging, battery connected, power adapter connected, triggered, on), 13408 (the same without auto-ranging) and 9248 (on, battery connected, not triggered, no adapter). All three also have bit 1024 set, which the manual doesn't name.
+- **The meter's clock had never been set:** `RD` read `1995,1,1`. Every waveform stamp from these runs is in 1995.
+
+## F2. Readings (`QM`)
+
+- Fields: 11 / 21 main reading A / B, 12 / 22 sub reading, 13 / 23 maximum, 14 / 24 average, 15 / 25 minimum, 16–18 / 26–28 the times of maximum, average and minimum. 13–18 and 23–28 exist only while TrendPlot is on, so `QM 13` is how FreeScope tells whether it is.
+- Values look like `-0.016E+00`. `9.9E+37`, with either sign, means no reading. In the DC staircases, A's readings went to `±9.9E+37` once the level was far enough off scale.
+- Which quantity is main and which is sub follows the meter's display. In the first recording A's main reading was V AC and its sub reading V DC; for the TrendPlot staircase the main reading was V DC.
+- TrendPlot's times are seconds since midnight on the meter's clock (`21.73E+03` goes with a waveform stamp just after 06:02).
+
+## F3. Waveforms (`QW`)
+
+- `QW 11` / `21` is the present trace of A / B, `QW 10` / `20` its min/max record. A reply is an administration block (31 bytes: process, result (1 acquisition, 2 TrendPlot, 3 Touch Hold), coupling, y and x units, y and x zero, y and x resolution, date and time stamp) and a sample block (format, overload / underload / invalid markers, count, samples), each with a checksum.
+- **For min/max data the count is the number of pairs:** a count of 250 is followed by 500 values.
+- Recorded in scope mode at 500 µs/div: `QW 11` / `21` had 1000 signed 2-byte samples, 5 µs apart; `QW 10` / `20` had 250 unsigned 1-byte pairs, 20 µs per pair step. Both cover 5 ms. In the TrendPlot recording the normal trace was again 1000 samples, 200 ns apart.
+- **While TrendPlot is on, `QW 11` / `21` still return a normal trace** (result 1), and `QW 10` / `20` return the TrendPlot record (result 2).
+- Roll mode was not recorded. The manual says `QW` is refused with acknowledge 2 there.
+
+### Markers come from each block's header
+
+| data | overload | underload | invalid |
+| --- | --- | --- | --- |
+| scope `QW 11` (A), first recording | 14070 | −14087 | −32767 |
+| `QW 11` (A), DC sweep at 500 mV/div, and the later trace taken with TrendPlot on | 14491 | −13666 | −32767 |
+| `QW 21` (B), both recordings | 17294 | −10873 | −32767 |
+| scope `QW 10` / `20` (A and B) | 238 | 18 | **0** |
+| TrendPlot `QW 10` / `20` | 250 | **0** | **255** |
+
+They differ between channels, setups and modes, so FreeScope reads them from every reply and never assumes them. In particular, 0 means "invalid" in a scope min/max block and "underload" in a TrendPlot record.
+
+### Bottom of the range, scope mode
+
+DC staircase on A from −1.4 to −2.5 V in 12 steps; 500 mV/div, DC, zero at the centre, manual range, so the bottom of the screen is −2.0 V (`qw11_sweep_*.bin`, `qw10_sweep_*.bin`).
+
+- The owner watched the trace start to be cut off at about −1.8 V and leave the screen at −2.0 V.
+- The underload number corresponds to about −2.14 V, below the screen edge, in both formats.
+- **Signed `QW 11` samples go below the underload number** (−13719 and −13729 against −13666). The underload marker is therefore a threshold: a value at or below it is not a sample, and likewise at or above the overload marker. `QW 10` clipped at exactly 18.
+- A step that is entirely off screen is all markers: 1000 samples of −13666 in `QW 11` (from −2.3 V), 500 of 18 in `QW 10` (from −2.2 V). At −2.2 V, `QW 11` still had three of 1000 samples above the marker (plus two at −13729, below it).
+- The meter's own `QM 11` / `QM 12` readings read `±9.9E+37` from −2.1 V in this run.
+- The recorded run was on battery. With the charger connected, channel A showed about four times more noise.
+
+## F4. TrendPlot
+
+- A record is 240 min/max pairs. Unfilled pairs hold the invalid marker (255) at both ends. Each reply has its own scaling and time step.
+- **A running TrendPlot rescales itself.** In the staircase run the record was at y zero −0.15 V and 0.001 V/count before the steps, −1.5 V and 0.01 after the first step, and −3 V and 0.02 from the second.
+- **The time step grows as the record fills:** 0.5 s after about a minute and a half, then 1 s and 2 s later in the same run (when it went from 1 s to 2 s the filled part was merged into half as many pairs), and **7.5 s at 21.6 minutes** (173 of 240 pairs filled, 1297.5 s; `qw10_trend_long.bin`). The changes between 2 s and 7.5 s weren't observed, and 7.5 s is not 0.5 s doubled a whole number of times, so don't compute the step: read the x resolution from each reply.
+- **The stamp in the administration block is the time of the newest pair, not of the first.** At the long download it read 06:22:13, within a second of the meter's clock as recorded with it (06:22:12), and 173 pairs × 7.5 s matched how long TrendPlot had run (timed on the PC, about 19:29 to 19:51). FreeScope keeps it as `meter_stamp` and derives `meter_start` as stamp − filled pairs × step, which is good to about one step.
+- **In a TrendPlot, 0 is the underload marker.** In the staircase (`qw10_trend_sweep_*.bin`; one TrendPlot run, each level held while it filled its own pairs), −1.4 to −1.7 V plotted as counts 10, 75, 70 and 65 with no zeros. Zeros first appeared at −1.8 V, the step where the meter's own V DC reading went to `-9.9E+37`, and every settled pair from then on was 0. The screen edge was −2.0 V, and on the trend's scale at that moment (−3 V, 0.02 V/count) −1.8 V would have been count 60, well above 0. So a zero means "off scale", judged by the meter's reading rather than by the screen, and FreeScope shows it as a gap. The evidence is one staircase on channel A, with the charger connected.
+  - The design first assumed 0 could also be an ordinary sample in a TrendPlot, to be kept. The recordings showed no zero while the reading was on scale, so FreeScope has no such exception.
+  - A pair with a marker at either end is a gap at both ends. The long record has two pairs with only one end at 0, where the level changed within a pair.
+- **Don't use a TrendPlot record's coupling byte:** A's was `0x00` (no DC bit) although A was DC coupled. B's record from the same TrendPlot had the DC bit.
+
+## F5. Setup, screen and speed
+
+- `QS` returns `#0`, then nodes (header `0x20`, or `0xA0` for the last; id; 2-byte length; data; sum checksum), then CR. The scope-mode block was 262 bytes and the TrendPlot one 243, with 29 nodes each. The last node holds the screen's annotation text, such as `A V 500mV B V 2 V T:500µs AUTO` or `A:V B:V TREND`; µ is byte 0xB5. What the other nodes mean is not yet known.
+- `QP 0,0` returns Epson FX graphics; `screenshot()` took 20 s on the meter. The number before the comma (7417) is **not** the byte count (7898 bytes followed it), so the end has to be found by walking the commands. The picture is 30 bands of 256 columns, of which the left 240 × 240 dots are the screen.
+- Opening the link takes about 2 s.
+
+## F5a. Verified on the bench on 2026-11-30
+
+- **After `RI` (reset) the meter answers at 1200 baud** (`test_hw_reset_baud`).
+- **`PS` is flow-controlled:** while the meter takes a setup block at 19200 baud it sends XOFF and XON, which arrived ahead of the acknowledge when the port had no flow control (`b''`). FreeScope turns software flow control on for the block and its acknowledge only, and skips XON/XOFF before the acknowledge; every other reply is binary-safe with it off. With it on, `PS` of a 264-byte block took about 2.2 s including the 2 s settle, and the acknowledge was clean.
+- **A loaded setup reads back the same except nodes 17 and 27.** Each `PS` stored the second byte of both nodes as one more than was sent (00 02 … → 00 03 …), and a block whose nodes 17 and 27 were all zero (as made on the meter's own front panel) came back as `00 01 00 99 99 b1`. The annotation text and every other node came back exactly. What the two nodes mean is unknown (one per channel, judging by the ids).
+- `DS` (default setup) worked: the text went from the owner's `A V 500mV B V 2 V T:500µs MANUAL` to `A mV 200mV T: 10µs AUTO`.
+- `WD` / `WT` set the clock (`test_hw_clock_sync`; it read 1995-01-02 before).
+- A `QW` cut off part-way, followed by close, leaves the meter at 1200 baud, once the abort waits out the transfer (`test_hw_link_left_at_1200`; see the note on ESC above).
+- **"Calibration necessary" (status bit 128) follows the meter's clock.** It appeared once the clock was synced from 1995 to 2026, survived a power cycle and showed no message on screen. With the clock set to 2010 the bit was clear; with 2015, 2020 and 2026 it was set. So it reports that the meter's calibration is due by date (this one says 2009 in its `ID`), not a fault, and FreeScope only shows it.
+- **The meter honours XOFF from the PC.** `XOFF`, then `ID`, got nothing for 2 s; `XON` then released the reply; an `XON` in front of a command does no harm. FreeScope sends XON in front of every command and after every ESC, so a stray 0x13 cannot leave the meter silent.
+- **The meter sometimes mishears a command.** Over 15 back-to-back sessions (open, `IS`, `QM` ×4, twice, `QS`, close) about one query per session got acknowledge 1 (its ack came about 0.1 s late instead of 0.02 s), and in 4 of 15 one query got no acknowledge at all: three times the first command after `PC 19200`, once in mid-session after a `QM`. The meter then waits for the rest of the command until ESC. 160 raw `PC` switches and 200 raw `IS` queries in a row, and 48 raw open/switch/close cycles, had no such error, so it seems to come with the meter being busy after `QM` and `QS` rather than with the switch itself. FreeScope therefore proves each new speed with an `IS` (ESC and again on failure), and resends a read-only query, after ESC, when its acknowledge has not come within 2 s, as it already did after acknowledge 1. With that, 35 sessions and 175 queries had no failure (12 recoveries). It is not the owner's external switch-mode supply: the same 35-session run (open, `IS`, `QM` ×4, twice, `QS`, close) on battery alone had 43 acknowledges 1 and 8 unanswered commands in 744 (6.9 %), and with the supply connected 67 and 8 in 770 (9.7 %); no failures either way. Actions are not resent; `ST` is not either, since a refused `ST` replaces the error word it was asked for.
+- **Pacing the bytes stops the mishearing.** Sending each command one byte at a time, about 15 ms apart (a 10 ms sleep lasts about 15 ms on Windows with Python 3.10), gave 0 errors in 600 commands at 19200 baud, against 7 to 10 % of commands misheard when they were sent whole; at 1200 baud it gave 0 in 401. FreeScope now sends every command that way (a `PS` block and ESC are written whole), which costs about 0.1 s for a six-byte command. The retry after acknowledge 1 and after silence stays as a safeguard.
+
+## F5b. Setup nodes (mapped on 2026-11-30)
+
+The owner changed one setting at a time on the meter while FreeScope read `QS` before and after; the 17 blocks are in `tests/fluke/setup_map/` (`00_trend_on_baseline.bin` … `16_restored_owner.bin`, named for the change). Node numbers are the ids in the `QS` reply; bytes are counted from the start of the node's data.
+
+| Node | What changed it | Reading |
+|---|---|---|
+| 10 / 20 | A / B on and off, A coupling | bit 0x80: channel on; bit 0x40: AC coupled (else DC). Seen 0x80, 0xC0, 0x00. Both places on the meter that set A's coupling (the menu's AC/DC and the A meter options' "AC only" / "AC+DC") change this one bit. |
+| 11 | A probe 1:1 → 10:1 | 0x01 = 1:1, 0x03 = 10:1. Node 21 (B) held 0x01 throughout. |
+| 14 / 24 | A / B range | byte 1: 0x04, 0x08 or 0x10 = 0.5, 1 or 2; byte 2: a signed power of ten. Volts per division = that × 10^byte 2, before the probe factor (the screen showed 2 V/div for 200 mV × 10:1). Seen: 500 mV, 1 V, 2 V, 5 V, 200 mV. |
+| 31 | TrendPlot on → off | byte 0 bit 0x20 set while TrendPlot ran (20 01 00 → 00 01 00). Node 110 also went 00 03 → 00 00. |
+| 101 | trigger slope | byte 1 bit 0x80: rising (0xA8 rising, 0x28 falling). |
+| 102 | trigger source | 0x00 = A, 0x01 = B. |
+| 103 | trigger level, and the source change | a 16-bit count: up about one division added 324 (0x01B6 → 0x02FA). Its zero and scale are unknown, so FreeScope shows the raw count. |
+| 111 | timebase | byte 1 × 10^byte 2 (signed) seconds is the 10-division screen: 05 FD = 5 ms (500 µs/div), 01 FE = 10 ms (1 ms/div); in ohms mode 02 FC (20 µs/div). |
+| 12 | measurement functions | byte 1 was 0x01 for volts and 0x03 for ohms; bytes 3–5 changed with B on and off. Not decoded beyond that. |
+| 130 | — | the closing node: the annotation text FreeScope already shows. |
+
+Not identified, listed as follow-ups: nodes 13 and 23 (changed by the trip through ohms mode; perhaps trace positions), 17 and 27 (rewritten by every `PS`), 110 (with TrendPlot), 115 (00 → 01 after ohms mode and stayed), B's probe (node 21 presumably, never changed), and every value of a known node that was not seen. Switching to ohms mode also turned B off, changed the timebase and reset the trigger slope and level; choosing V DC again went back to scope mode.
+
+## F6. Not yet verified on the real meter
+
+Besides reading (identity, status, readings, empty setup registers, captures of A and B, a TrendPlot download, a screenshot), changing its baud rate and what F5a lists (`PS` setup load, `DS`, `RI`, the clock writes `WD` and `WT`, and a transfer cut off part-way), the following have run only against the simulator. `tests/hardware/test_fluke123_hw.py` covers some of them; add its results here.
+
+- `AS`, `AT`, `TA`, `CM`, `SS`, `RS`, `GR`, `GL`, `SO` and `GD` have no hardware test (`SO` and `GD` are the next item).
+- **Power off and power on:** follow the manual and are untested on the bench, deliberately not in the hardware tests because `GD` switches the meter off. `GD` switches the meter off and `SO` switches it on, and `SO` only works while the meter is on its power adapter. A meter that is off cannot answer the usual `ID` and `PC 19200`, so FreeScope's `power off` first goes back to 1200 baud (where the meter will be when it is switched on again), sends `GD`, and then closes without trying to restore a speed on a meter that is off. `power on` opens the port at 1200 baud without identifying the meter, sends `SO`, reads the acknowledge and waits the 2 s settle time; only then (if the port is to stay open) does it identify the meter in the usual way. Whether a meter that is off really listens at 1200 baud, and what a meter that is already on answers to `SO`, are not known. The simulator models it: after `GD` it answers nothing but `SO`.
+- **Channel B reference level:** in the recorded 500 µs/div scope-mode capture of the 5 V reference (`qw21_scope.bin`, wired without a probe), the samples ran from −0.80 to 5.42 V, 6.22 V from minimum to maximum, because of spikes at the edges (5th to 95th percentile: 5.27 V). The capture in `qw21_trend.bin` spans 6.30 V.

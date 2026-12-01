@@ -1,0 +1,4568 @@
+{
+ "model": "Fluke 123",
+ "firmware": "V02.04",
+ "identity": "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese,Korean,Chinese",
+ "date": "2026-11-29T19:51:39-05:00",
+ "wiring": {
+  "port": "COM6",
+  "A": "Hantek DSO2D15 generator output",
+  "B": "Hantek DSO2D15 5 V / 1 kHz reference (probe compensation)"
+ },
+ "files": {
+  "id.txt": {
+   "command": "ID",
+   "meter_mode": "trendplot",
+   "run": "trend",
+   "date": "2026-11-29T19:31:40-05:00",
+   "bytes": 105
+  },
+  "qs_scope.bin": {
+   "command": "QS",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:12-05:00",
+   "bytes": 262
+  },
+  "qw10_scope.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:14-05:00",
+   "bytes": 551
+  },
+  "qw11_scope.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:16-05:00",
+   "bytes": 2054
+  },
+  "qw20_scope.bin": {
+   "command": "QW 20",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:18-05:00",
+   "bytes": 551
+  },
+  "qw21_scope.bin": {
+   "command": "QW 21",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:20-05:00",
+   "bytes": 2054
+  },
+  "qm_scope.json": {
+   "command": "QM 11/12/13/14/15/16/17/18/21/22/23/24/25/26/27/28",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:28-05:00",
+   "bytes": 240
+  },
+  "qp0.bin": {
+   "command": "QP 0,0",
+   "meter_mode": "scope",
+   "run": "scope",
+   "date": "2026-11-29T18:11:49-05:00",
+   "bytes": 7903
+  },
+  "rd_rt.json": {
+   "command": "RD, RT",
+   "meter_mode": "trendplot",
+   "run": "trend",
+   "date": "2026-11-29T19:31:52-05:00",
+   "bytes": 39
+  },
+  "qw11_sweep_01.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:57:37-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_01.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:57:39-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_02.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:57:49-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_02.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:57:51-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_03.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:03-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_03.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:05-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_04.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:16-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_04.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:18-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_05.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:29-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_05.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:31-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_06.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:41-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_06.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:43-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_07.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:54-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_07.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:58:56-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_08.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:07-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_08.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:08-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_09.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:19-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_09.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:21-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_10.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:32-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_10.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:34-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_11.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:45-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_11.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:46-05:00",
+   "bytes": 551
+  },
+  "qw11_sweep_12.bin": {
+   "command": "QW 11",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T18:59:58-05:00",
+   "bytes": 2054
+  },
+  "qw10_sweep_12.bin": {
+   "command": "QW 10",
+   "meter_mode": "scope",
+   "run": "sweep",
+   "date": "2026-11-29T19:00:00-05:00",
+   "bytes": 551
+  },
+  "qs_trend.bin": {
+   "command": "QS",
+   "meter_mode": "trendplot",
+   "run": "trend",
+   "date": "2026-11-29T19:31:42-05:00",
+   "bytes": 243
+  },
+  "qw10_trend.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend",
+   "date": "2026-11-29T19:31:43-05:00",
+   "bytes": 531
+  },
+  "qw20_trend.bin": {
+   "command": "QW 20",
+   "meter_mode": "trendplot",
+   "run": "trend",
+   "date": "2026-11-29T19:31:45-05:00",
+   "bytes": 531
+  },
+  "qm_trend.json": {
+   "command": "QM 11/12/13/14/15/16/17/18/21/22/23/24/25/26/27/28",
+   "meter_mode": "trendplot",
+   "run": "trend",
+   "date": "2026-11-29T19:31:52-05:00",
+   "bytes": 327
+  },
+  "qw10_trend_sweep_01.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:32:38-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_02.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:33:01-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_03.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:33:24-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_04.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:33:47-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_05.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:34:10-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_06.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:34:33-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_07.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:34:58-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_08.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:35:24-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_09.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:35:49-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_10.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:36:13-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_11.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:36:38-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_sweep_12.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:37:02-05:00",
+   "bytes": 531
+  },
+  "qw10_trend_long.bin": {
+   "command": "QW 10",
+   "meter_mode": "trendplot",
+   "run": "trend-long",
+   "date": "2026-11-29T19:51:48-05:00",
+   "bytes": 531
+  }
+ },
+ "waveforms": {
+  "qw10_scope.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.56,
+   "x_zero": -0.001,
+   "y_resolution": 0.02,
+   "x_resolution": 2e-05,
+   "stamp": "19950101044139",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 84,
+   "count_max": 164,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_scope.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 5e-06,
+   "stamp": "19950101044141",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14070,
+    "underload": -14087,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -5165,
+   "count_max": 4269,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw20_scope.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -8.24,
+   "x_zero": -0.001,
+   "y_resolution": 0.08,
+   "x_resolution": 2e-05,
+   "stamp": "19950101044143",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 91,
+   "count_max": 172,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw21_scope.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.001,
+   "y_resolution": 0.000625,
+   "x_resolution": 5e-06,
+   "stamp": "19950101044145",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 17294,
+    "underload": -10873,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -1287,
+   "count_max": 8669,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_01.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052802",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -9428,
+   "count_max": -8481,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_01.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052804",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 50,
+   "count_max": 59,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_02.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052814",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -10013,
+   "count_max": -9125,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_02.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052816",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 46,
+   "count_max": 53,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_03.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052828",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -10716,
+   "count_max": -9810,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_03.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052830",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 41,
+   "count_max": 48,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_04.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052841",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -11298,
+   "count_max": -10274,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_04.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052843",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 37,
+   "count_max": 44,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_05.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052853",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -11961,
+   "count_max": -10957,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_05.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052856",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 31,
+   "count_max": 39,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_06.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052906",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -12615,
+   "count_max": -11791,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_06.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052908",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 27,
+   "count_max": 35,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_07.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052919",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -13348,
+   "count_max": -12213,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_07.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052921",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 19,
+   "count_max": 28,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_08.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052931",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -13719,
+   "count_max": -12956,
+   "n_overload": 0,
+   "n_underload": 38,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_08.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052934",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": 19,
+   "count_max": 23,
+   "n_overload": 0,
+   "n_underload": 213,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_09.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052944",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": -13729,
+   "count_max": -13649,
+   "n_overload": 0,
+   "n_underload": 995,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_09.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052946",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": null,
+   "count_max": null,
+   "n_overload": 0,
+   "n_underload": 500,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_10.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101052957",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": null,
+   "count_max": null,
+   "n_overload": 0,
+   "n_underload": 1000,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_10.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101052959",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": null,
+   "count_max": null,
+   "n_overload": 0,
+   "n_underload": 500,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_11.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101053009",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": null,
+   "count_max": null,
+   "n_overload": 0,
+   "n_underload": 1000,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_11.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101053012",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": null,
+   "count_max": null,
+   "n_overload": 0,
+   "n_underload": 500,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw11_sweep_12.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": 0.0,
+   "x_zero": -0.0001,
+   "y_resolution": 0.00015625,
+   "x_resolution": 2e-07,
+   "stamp": "19950101053022",
+   "format_byte": 130,
+   "signed": true,
+   "minmax": false,
+   "width": 2,
+   "markers": {
+    "overload": 14491,
+    "underload": -13666,
+    "invalid": -32767
+   },
+   "count_field": 1000,
+   "count_means": "values",
+   "n_values": 1000,
+   "count_min": null,
+   "count_max": null,
+   "n_overload": 0,
+   "n_underload": 1000,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_sweep_12.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 1,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -2.5,
+   "x_zero": -0.0001,
+   "y_resolution": 0.02,
+   "x_resolution": 8e-07,
+   "stamp": "19950101053025",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 238,
+    "underload": 18,
+    "invalid": 0
+   },
+   "count_field": 250,
+   "count_means": "pairs",
+   "n_values": 500,
+   "count_min": null,
+   "count_max": null,
+   "n_overload": 0,
+   "n_underload": 500,
+   "n_invalid": 0,
+   "n_zero": 0
+  },
+  "qw10_trend.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -0.15,
+   "x_zero": 0.0,
+   "y_resolution": 0.001,
+   "x_resolution": 0.5,
+   "stamp": "19950101060208",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 137,
+   "count_max": 141,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 116,
+   "n_zero": 0
+  },
+  "qw20_trend.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 128,
+   "dc_coupled": true,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -5.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.05,
+   "x_resolution": 0.5,
+   "stamp": "19950101060210",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 101,
+   "count_max": 199,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 110,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_01.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -1.5,
+   "x_zero": 0.0,
+   "y_resolution": 0.01,
+   "x_resolution": 1.0,
+   "stamp": "19950101060303",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 10,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 188,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_02.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 1.0,
+   "stamp": "19950101060327",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 75,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 142,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_03.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 1.0,
+   "stamp": "19950101060349",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 70,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 96,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_04.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 1.0,
+   "stamp": "19950101060412",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 65,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 0,
+   "n_invalid": 50,
+   "n_zero": 0
+  },
+  "qw10_trend_sweep_05.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 1.0,
+   "stamp": "19950101060435",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 35,
+   "n_invalid": 4,
+   "n_zero": 35
+  },
+  "qw10_trend_sweep_06.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060458",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 41,
+   "n_invalid": 218,
+   "n_zero": 41
+  },
+  "qw10_trend_sweep_07.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060523",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 65,
+   "n_invalid": 194,
+   "n_zero": 65
+  },
+  "qw10_trend_sweep_08.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060549",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 91,
+   "n_invalid": 168,
+   "n_zero": 91
+  },
+  "qw10_trend_sweep_09.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060614",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 115,
+   "n_invalid": 144,
+   "n_zero": 115
+  },
+  "qw10_trend_sweep_10.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060638",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 141,
+   "n_invalid": 118,
+   "n_zero": 141
+  },
+  "qw10_trend_sweep_11.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060703",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 165,
+   "n_invalid": 94,
+   "n_zero": 165
+  },
+  "qw10_trend_sweep_12.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 2.0,
+   "stamp": "19950101060727",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 149,
+   "n_overload": 0,
+   "n_underload": 189,
+   "n_invalid": 70,
+   "n_zero": 189
+  },
+  "qw10_trend_long.bin": {
+   "block_headers": [
+    128,
+    129
+   ],
+   "admin_bytes": 31,
+   "trace_process": 1,
+   "trace_result": 2,
+   "coupling_byte": 0,
+   "dc_coupled": false,
+   "y_unit_code": 1,
+   "x_unit_code": 7,
+   "y_zero": -3.0,
+   "x_zero": 0.0,
+   "y_resolution": 0.02,
+   "x_resolution": 7.5,
+   "stamp": "19950101062213",
+   "format_byte": 65,
+   "signed": false,
+   "minmax": true,
+   "width": 1,
+   "markers": {
+    "overload": 250,
+    "underload": 0,
+    "invalid": 255
+   },
+   "count_field": 240,
+   "count_means": "pairs",
+   "n_values": 480,
+   "count_min": 0,
+   "count_max": 150,
+   "n_overload": 0,
+   "n_underload": 50,
+   "n_invalid": 134,
+   "n_zero": 50
+  }
+ },
+ "reading_rejections": {
+  "qm_scope.json": {
+   "13": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "14": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "15": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "16": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "17": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "18": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "23": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "24": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "25": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "26": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "27": {
+    "ack": 2,
+    "error_word": 0
+   },
+   "28": {
+    "ack": 2,
+    "error_word": 0
+   }
+  },
+  "qm_trend.json": {}
+ },
+ "runs": [
+  {
+   "run": "scope",
+   "date": "2026-11-29T18:11:58-05:00",
+   "meter_mode": "scope",
+   "IS": "13416",
+   "ST": 0,
+   "qm13_ack": 2,
+   "qm13_error_word": 0,
+   "generator": {
+    "shape": "sine",
+    "freq": 1000.0,
+    "amplitude": 1.0,
+    "offset": 0.0,
+    "duty": 50.0,
+    "enabled": true
+   },
+   "IS_after": "13416"
+  },
+  {
+   "run": "sweep",
+   "date": "2026-11-29T18:54:20-05:00",
+   "meter_mode": "scope",
+   "IS": "13408",
+   "ST": 0,
+   "qm13_ack": 2,
+   "qm13_error_word": 0,
+   "IS_after": "13408"
+  },
+  {
+   "run": "sweep",
+   "date": "2026-11-29T19:00:11-05:00",
+   "meter_mode": "scope",
+   "IS": "9248",
+   "ST": 0,
+   "qm13_ack": 2,
+   "qm13_error_word": 0,
+   "IS_after": "9248"
+  },
+  {
+   "run": "trend",
+   "date": "2026-11-29T19:31:52-05:00",
+   "meter_mode": "trendplot",
+   "IS": "13408",
+   "ST": 0,
+   "qm13_ack": 0,
+   "qm13_error_word": null,
+   "generator": {
+    "enabled": false,
+    "shape": "ramp",
+    "freq": 1000000.0,
+    "amplitude": 0.8,
+    "offset": 0.0,
+    "duty": 50.0,
+    "modulation": {
+     "on": false,
+     "kind": "am",
+     "freq": 44500.0,
+     "depth": 100.0,
+     "wave": "sine"
+    },
+    "burst": {
+     "on": false,
+     "cycles": 3
+    }
+   },
+   "IS_after": "13408"
+  },
+  {
+   "run": "trend-sweep",
+   "date": "2026-11-29T19:37:12-05:00",
+   "meter_mode": "trendplot",
+   "IS": "13408",
+   "ST": 0,
+   "qm13_ack": 0,
+   "qm13_error_word": null,
+   "IS_after": "13408"
+  },
+  {
+   "run": "trend-long",
+   "date": "2026-11-29T19:51:48-05:00",
+   "meter_mode": "trendplot",
+   "IS": "13408",
+   "ST": 0,
+   "qm13_ack": 0,
+   "qm13_error_word": null,
+   "generator": {
+    "enabled": false,
+    "shape": "ramp",
+    "freq": 1000000.0,
+    "amplitude": 0.8,
+    "offset": 0.0,
+    "duty": 50.0,
+    "modulation": {
+     "on": false,
+     "kind": "am",
+     "freq": 44500.0,
+     "depth": 100.0,
+     "wave": "sine"
+    },
+    "burst": {
+     "on": false,
+     "cycles": 3
+    }
+   },
+   "IS_after": "13408"
+  }
+ ],
+ "sweep": {
+  "date": "2026-11-29T18:57:26-05:00",
+  "bottom_v": -2.0,
+  "settle_s": 3.0,
+  "generator_saved": {
+   "enabled": false,
+   "shape": "ramp",
+   "freq": 1000000.0,
+   "amplitude": 0.8,
+   "offset": 0.0,
+   "duty": 50.0,
+   "modulation": {
+    "on": false,
+    "kind": "am",
+    "freq": 44500.0,
+    "depth": 100.0,
+    "wave": "sine"
+   },
+   "burst": {
+    "on": false,
+    "cycles": 3
+   }
+  },
+  "in_range_rule": "a step is in range when level_v >= bottom_v (bottom edge of the meter's screen) and neither QM 11 nor QM 12 reads 9.9E+37 (the meter's own 'no reading': its reading is off scale)",
+  "complete": true,
+  "steps": [
+   {
+    "n": 1,
+    "level_v": -1.4,
+    "requested_v": -1.4,
+    "files": {
+     "qw11": "qw11_sweep_01.bin",
+     "qw10": "qw10_sweep_01.bin"
+    },
+    "qm11": null,
+    "qm11_rejected": {
+     "ack": 1,
+     "error_word": 2
+    },
+    "qm12": "-1.402E+00",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -9428,
+     "count_max": -8481,
+     "counts": {
+      "-9428": 1,
+      "-9390": 1,
+      "-9387": 1,
+      "-9368": 1,
+      "-9367": 1,
+      "-9364": 1,
+      "-9303": 1,
+      "-9302": 1,
+      "-9301": 1,
+      "-9299": 2,
+      "-9298": 1,
+      "-9291": 1,
+      "-9288": 1,
+      "-9267": 1,
+      "-9261": 2,
+      "-9253": 5,
+      "-9251": 6,
+      "-9246": 4,
+      "-9244": 6,
+      "-9242": 1,
+      "-9241": 1,
+      "-9238": 5,
+      "-9176": 9,
+      "-9172": 11,
+      "-9171": 4,
+      "-9162": 3,
+      "-9159": 4,
+      "-9135": 5,
+      "-9134": 9,
+      "-9133": 7,
+      "-9132": 10,
+      "-9129": 8,
+      "-9128": 9,
+      "-9126": 15,
+      "-9125": 14,
+      "-9121": 22,
+      "-9120": 6,
+      "-9119": 9,
+      "-9118": 4,
+      "-9117": 15,
+      "-9115": 9,
+      "-9114": 3,
+      "-9113": 6,
+      "-9111": 6,
+      "-9109": 7,
+      "-9108": 1,
+      "-9103": 11,
+      "-9050": 11,
+      "-9047": 12,
+      "-9046": 4,
+      "-9045": 6,
+      "-9036": 8,
+      "-9035": 16,
+      "-9010": 10,
+      "-9008": 20,
+      "-9007": 3,
+      "-9006": 7,
+      "-9005": 9,
+      "-9004": 9,
+      "-9002": 11,
+      "-9000": 33,
+      "-8999": 14,
+      "-8998": 12,
+      "-8997": 12,
+      "-8996": 12,
+      "-8995": 9,
+      "-8993": 16,
+      "-8992": 14,
+      "-8991": 9,
+      "-8990": 8,
+      "-8989": 11,
+      "-8987": 7,
+      "-8986": 11,
+      "-8984": 3,
+      "-8983": 11,
+      "-8975": 9,
+      "-8974": 9,
+      "-8919": 36,
+      "-8910": 14,
+      "-8908": 12,
+      "-8882": 22,
+      "-8879": 21,
+      "-8878": 6,
+      "-8875": 7,
+      "-8873": 11,
+      "-8872": 8,
+      "-8871": 39,
+      "-8870": 5,
+      "-8867": 16,
+      "-8866": 12,
+      "-8865": 22,
+      "-8862": 8,
+      "-8861": 6,
+      "-8858": 17,
+      "-8857": 3,
+      "-8848": 21,
+      "-8845": 5,
+      "-8794": 5,
+      "-8793": 8,
+      "-8783": 3,
+      "-8778": 4,
+      "-8757": 6,
+      "-8755": 3,
+      "-8754": 1,
+      "-8753": 4,
+      "-8752": 10,
+      "-8747": 12,
+      "-8746": 2,
+      "-8745": 3,
+      "-8744": 2,
+      "-8743": 2,
+      "-8742": 4,
+      "-8740": 2,
+      "-8739": 4,
+      "-8738": 4,
+      "-8737": 2,
+      "-8736": 1,
+      "-8734": 6,
+      "-8731": 2,
+      "-8729": 1,
+      "-8724": 1,
+      "-8721": 5,
+      "-8720": 4,
+      "-8719": 4,
+      "-8667": 2,
+      "-8657": 5,
+      "-8627": 2,
+      "-8619": 4,
+      "-8616": 2,
+      "-8607": 1,
+      "-8606": 1,
+      "-8605": 2,
+      "-8595": 3,
+      "-8594": 1,
+      "-8531": 1,
+      "-8486": 1,
+      "-8481": 1
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": 50,
+     "count_max": 59,
+     "counts": {
+      "50": 1,
+      "52": 15,
+      "53": 67,
+      "54": 119,
+      "55": 82,
+      "56": 109,
+      "57": 82,
+      "58": 22,
+      "59": 3
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 2,
+    "level_v": -1.5,
+    "requested_v": -1.5,
+    "files": {
+     "qw11": "qw11_sweep_02.bin",
+     "qw10": "qw10_sweep_02.bin"
+    },
+    "qm11": "0.004E+00",
+    "qm12": "-1.502E+00",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -10013,
+     "count_max": -9125,
+     "counts": {
+      "-10013": 1,
+      "-10011": 1,
+      "-10007": 1,
+      "-10001": 1,
+      "-9999": 2,
+      "-9944": 1,
+      "-9943": 5,
+      "-9942": 2,
+      "-9933": 1,
+      "-9899": 2,
+      "-9890": 3,
+      "-9889": 7,
+      "-9887": 3,
+      "-9884": 3,
+      "-9883": 6,
+      "-9881": 1,
+      "-9879": 4,
+      "-9876": 2,
+      "-9874": 6,
+      "-9873": 2,
+      "-9871": 1,
+      "-9869": 3,
+      "-9866": 5,
+      "-9817": 8,
+      "-9816": 13,
+      "-9812": 6,
+      "-9810": 5,
+      "-9809": 5,
+      "-9808": 4,
+      "-9806": 6,
+      "-9805": 6,
+      "-9801": 7,
+      "-9768": 5,
+      "-9767": 2,
+      "-9765": 9,
+      "-9763": 14,
+      "-9760": 11,
+      "-9758": 10,
+      "-9756": 9,
+      "-9754": 14,
+      "-9750": 15,
+      "-9747": 7,
+      "-9746": 13,
+      "-9743": 8,
+      "-9741": 8,
+      "-9740": 8,
+      "-9691": 28,
+      "-9686": 13,
+      "-9682": 23,
+      "-9681": 12,
+      "-9680": 19,
+      "-9675": 7,
+      "-9648": 6,
+      "-9644": 8,
+      "-9643": 10,
+      "-9640": 4,
+      "-9639": 12,
+      "-9638": 5,
+      "-9634": 14,
+      "-9633": 23,
+      "-9629": 5,
+      "-9628": 23,
+      "-9627": 13,
+      "-9623": 15,
+      "-9621": 10,
+      "-9620": 37,
+      "-9618": 8,
+      "-9617": 9,
+      "-9615": 7,
+      "-9614": 19,
+      "-9564": 10,
+      "-9560": 5,
+      "-9556": 20,
+      "-9555": 7,
+      "-9554": 13,
+      "-9553": 20,
+      "-9551": 13,
+      "-9549": 5,
+      "-9523": 8,
+      "-9520": 8,
+      "-9514": 19,
+      "-9510": 12,
+      "-9507": 10,
+      "-9505": 8,
+      "-9504": 11,
+      "-9501": 8,
+      "-9500": 10,
+      "-9496": 12,
+      "-9495": 5,
+      "-9494": 15,
+      "-9493": 18,
+      "-9490": 3,
+      "-9489": 8,
+      "-9488": 9,
+      "-9486": 2,
+      "-9429": 6,
+      "-9428": 4,
+      "-9427": 9,
+      "-9424": 16,
+      "-9423": 3,
+      "-9422": 7,
+      "-9397": 4,
+      "-9390": 2,
+      "-9388": 3,
+      "-9387": 7,
+      "-9385": 4,
+      "-9380": 7,
+      "-9378": 14,
+      "-9376": 2,
+      "-9375": 5,
+      "-9373": 4,
+      "-9372": 4,
+      "-9370": 5,
+      "-9368": 7,
+      "-9367": 3,
+      "-9366": 4,
+      "-9364": 1,
+      "-9363": 2,
+      "-9360": 1,
+      "-9302": 1,
+      "-9301": 2,
+      "-9299": 1,
+      "-9298": 2,
+      "-9291": 5,
+      "-9288": 4,
+      "-9263": 2,
+      "-9261": 1,
+      "-9260": 1,
+      "-9257": 1,
+      "-9253": 2,
+      "-9251": 1,
+      "-9246": 1,
+      "-9244": 1,
+      "-9242": 1,
+      "-9238": 1,
+      "-9172": 1,
+      "-9162": 1,
+      "-9126": 1,
+      "-9125": 1
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": 46,
+     "count_max": 53,
+     "counts": {
+      "46": 1,
+      "47": 29,
+      "48": 80,
+      "49": 113,
+      "50": 95,
+      "51": 106,
+      "52": 70,
+      "53": 6
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 3,
+    "level_v": -1.6,
+    "requested_v": -1.6,
+    "files": {
+     "qw11": "qw11_sweep_03.bin",
+     "qw10": "qw10_sweep_03.bin"
+    },
+    "qm11": "0.005E+00",
+    "qm12": "-1.600E+00",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -10716,
+     "count_max": -9810,
+     "counts": {
+      "-10716": 1,
+      "-10696": 1,
+      "-10656": 2,
+      "-10585": 1,
+      "-10575": 14,
+      "-10545": 7,
+      "-10535": 6,
+      "-10525": 12,
+      "-10515": 25,
+      "-10505": 1,
+      "-10455": 38,
+      "-10445": 23,
+      "-10415": 15,
+      "-10404": 23,
+      "-10394": 85,
+      "-10384": 21,
+      "-10324": 119,
+      "-10314": 12,
+      "-10284": 14,
+      "-10274": 60,
+      "-10264": 140,
+      "-10254": 11,
+      "-10204": 19,
+      "-10194": 89,
+      "-10184": 8,
+      "-10153": 25,
+      "-10143": 53,
+      "-10133": 54,
+      "-10073": 32,
+      "-10063": 12,
+      "-10053": 3,
+      "-10027": 5,
+      "-10023": 2,
+      "-10021": 2,
+      "-10017": 6,
+      "-10015": 6,
+      "-10014": 2,
+      "-10013": 7,
+      "-10011": 4,
+      "-10010": 2,
+      "-10009": 4,
+      "-10008": 4,
+      "-10007": 4,
+      "-10001": 6,
+      "-9999": 1,
+      "-9995": 3,
+      "-9944": 2,
+      "-9943": 4,
+      "-9937": 1,
+      "-9935": 1,
+      "-9889": 1,
+      "-9886": 1,
+      "-9883": 1,
+      "-9881": 2,
+      "-9874": 1,
+      "-9866": 1,
+      "-9810": 1
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": 41,
+     "count_max": 48,
+     "counts": {
+      "41": 3,
+      "42": 15,
+      "43": 76,
+      "44": 114,
+      "45": 80,
+      "46": 120,
+      "47": 68,
+      "48": 24
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 4,
+    "level_v": -1.7,
+    "requested_v": -1.7,
+    "files": {
+     "qw11": "qw11_sweep_04.bin",
+     "qw10": "qw10_sweep_04.bin"
+    },
+    "qm11": null,
+    "qm11_rejected": {
+     "ack": 1,
+     "error_word": 2
+    },
+    "qm12": "-1.700E+00",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -11298,
+     "count_max": -10274,
+     "counts": {
+      "-11298": 1,
+      "-11288": 1,
+      "-11228": 1,
+      "-11218": 2,
+      "-11188": 2,
+      "-11178": 10,
+      "-11168": 5,
+      "-11158": 25,
+      "-11097": 3,
+      "-11087": 13,
+      "-11077": 9,
+      "-11067": 7,
+      "-11057": 3,
+      "-11047": 42,
+      "-11037": 24,
+      "-11027": 39,
+      "-11017": 9,
+      "-10967": 41,
+      "-10957": 50,
+      "-10937": 9,
+      "-10927": 24,
+      "-10917": 36,
+      "-10907": 99,
+      "-10896": 45,
+      "-10846": 20,
+      "-10836": 64,
+      "-10826": 39,
+      "-10816": 8,
+      "-10796": 23,
+      "-10786": 55,
+      "-10776": 58,
+      "-10766": 47,
+      "-10716": 34,
+      "-10706": 31,
+      "-10696": 24,
+      "-10666": 11,
+      "-10656": 30,
+      "-10645": 19,
+      "-10635": 2,
+      "-10585": 5,
+      "-10575": 14,
+      "-10545": 1,
+      "-10535": 1,
+      "-10525": 3,
+      "-10515": 7,
+      "-10505": 1,
+      "-10455": 1,
+      "-10415": 1,
+      "-10274": 1
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": 37,
+     "count_max": 44,
+     "counts": {
+      "37": 11,
+      "38": 71,
+      "39": 112,
+      "40": 85,
+      "41": 100,
+      "42": 93,
+      "43": 24,
+      "44": 4
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 5,
+    "level_v": -1.8,
+    "requested_v": -1.8,
+    "files": {
+     "qw11": "qw11_sweep_05.bin",
+     "qw10": "qw10_sweep_05.bin"
+    },
+    "qm11": "0.003E+00",
+    "qm12": "-1.802E+00",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -11961,
+     "count_max": -10957,
+     "counts": {
+      "-11961": 1,
+      "-11951": 1,
+      "-11941": 2,
+      "-11931": 2,
+      "-11860": 1,
+      "-11850": 2,
+      "-11840": 6,
+      "-11830": 4,
+      "-11820": 6,
+      "-11810": 26,
+      "-11800": 9,
+      "-11790": 4,
+      "-11740": 2,
+      "-11730": 10,
+      "-11720": 17,
+      "-11710": 20,
+      "-11700": 25,
+      "-11690": 23,
+      "-11680": 53,
+      "-11670": 36,
+      "-11660": 20,
+      "-11619": 13,
+      "-11609": 6,
+      "-11599": 48,
+      "-11589": 53,
+      "-11569": 19,
+      "-11559": 69,
+      "-11549": 66,
+      "-11539": 44,
+      "-11529": 13,
+      "-11489": 8,
+      "-11479": 27,
+      "-11469": 31,
+      "-11459": 53,
+      "-11439": 17,
+      "-11429": 82,
+      "-11419": 31,
+      "-11409": 22,
+      "-11348": 12,
+      "-11338": 21,
+      "-11328": 4,
+      "-11318": 3,
+      "-11308": 11,
+      "-11298": 35,
+      "-11288": 9,
+      "-11278": 5,
+      "-11228": 3,
+      "-11218": 9,
+      "-11208": 6,
+      "-11178": 5,
+      "-11158": 2,
+      "-11087": 1,
+      "-11077": 1,
+      "-10957": 1
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": 31,
+     "count_max": 39,
+     "counts": {
+      "31": 2,
+      "32": 13,
+      "33": 84,
+      "34": 103,
+      "35": 89,
+      "36": 106,
+      "37": 81,
+      "38": 18,
+      "39": 4
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 6,
+    "level_v": -1.9,
+    "requested_v": -1.9,
+    "files": {
+     "qw11": "qw11_sweep_06.bin",
+     "qw10": "qw10_sweep_06.bin"
+    },
+    "qm11": "0.003E+00",
+    "qm12": "-1.903E+00",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -12615,
+     "count_max": -11791,
+     "counts": {
+      "-12615": 2,
+      "-12605": 1,
+      "-12585": 1,
+      "-12575": 2,
+      "-12494": 1,
+      "-12484": 5,
+      "-12464": 3,
+      "-12454": 19,
+      "-12444": 2,
+      "-12364": 17,
+      "-12354": 32,
+      "-12334": 26,
+      "-12324": 117,
+      "-12233": 80,
+      "-12223": 21,
+      "-12213": 15,
+      "-12203": 104,
+      "-12193": 86,
+      "-12183": 14,
+      "-12113": 6,
+      "-12103": 88,
+      "-12093": 37,
+      "-12083": 10,
+      "-12072": 87,
+      "-12062": 51,
+      "-12052": 21,
+      "-11992": 3,
+      "-11982": 39,
+      "-11972": 14,
+      "-11962": 7,
+      "-11952": 10,
+      "-11942": 28,
+      "-11932": 20,
+      "-11922": 6,
+      "-11872": 1,
+      "-11862": 3,
+      "-11852": 3,
+      "-11842": 6,
+      "-11831": 1,
+      "-11821": 2,
+      "-11811": 6,
+      "-11801": 2,
+      "-11791": 1
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": 27,
+     "count_max": 35,
+     "counts": {
+      "27": 11,
+      "28": 73,
+      "29": 123,
+      "30": 77,
+      "31": 114,
+      "32": 84,
+      "33": 16,
+      "34": 1,
+      "35": 1
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 7,
+    "level_v": -2.0,
+    "requested_v": -2.0,
+    "files": {
+     "qw11": "qw11_sweep_07.bin",
+     "qw10": "qw10_sweep_07.bin"
+    },
+    "qm11": "0.005E+00",
+    "qm12": null,
+    "qm12_rejected": {
+     "ack": 1,
+     "error_word": 2
+    },
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -13348,
+     "count_max": -12213,
+     "counts": {
+      "-13348": 1,
+      "-13257": 3,
+      "-13227": 1,
+      "-13217": 2,
+      "-13137": 2,
+      "-13127": 2,
+      "-13107": 6,
+      "-13097": 14,
+      "-13087": 7,
+      "-13016": 7,
+      "-13006": 19,
+      "-12996": 6,
+      "-12986": 9,
+      "-12976": 23,
+      "-12966": 50,
+      "-12956": 32,
+      "-12886": 38,
+      "-12876": 46,
+      "-12866": 50,
+      "-12856": 23,
+      "-12846": 55,
+      "-12836": 78,
+      "-12826": 53,
+      "-12765": 18,
+      "-12755": 17,
+      "-12745": 50,
+      "-12735": 47,
+      "-12725": 32,
+      "-12715": 43,
+      "-12705": 126,
+      "-12635": 2,
+      "-12625": 14,
+      "-12615": 20,
+      "-12605": 12,
+      "-12595": 2,
+      "-12585": 32,
+      "-12575": 27,
+      "-12494": 5,
+      "-12484": 9,
+      "-12464": 1,
+      "-12454": 11,
+      "-12444": 2,
+      "-12354": 2,
+      "-12213": 1
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": 19,
+     "count_max": 28,
+     "counts": {
+      "19": 1,
+      "21": 6,
+      "22": 37,
+      "23": 97,
+      "24": 87,
+      "25": 110,
+      "26": 101,
+      "27": 50,
+      "28": 11
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 8,
+    "level_v": -2.1,
+    "requested_v": -2.1,
+    "files": {
+     "qw11": "qw11_sweep_08.bin",
+     "qw10": "qw10_sweep_08.bin"
+    },
+    "qm11": "9.9E+37",
+    "qm12": "-9.9E+37",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -13719,
+     "count_max": -12956,
+     "counts": {
+      "-13719": 1,
+      "-13666": 38,
+      "-13659": 11,
+      "-13649": 23,
+      "-13639": 2,
+      "-13629": 8,
+      "-13619": 19,
+      "-13609": 25,
+      "-13599": 63,
+      "-13529": 43,
+      "-13519": 50,
+      "-13508": 18,
+      "-13488": 36,
+      "-13478": 111,
+      "-13468": 58,
+      "-13398": 58,
+      "-13388": 42,
+      "-13378": 32,
+      "-13358": 74,
+      "-13348": 91,
+      "-13338": 12,
+      "-13267": 33,
+      "-13257": 19,
+      "-13247": 15,
+      "-13227": 42,
+      "-13217": 39,
+      "-13147": 3,
+      "-13137": 3,
+      "-13127": 6,
+      "-13117": 2,
+      "-13107": 2,
+      "-13097": 12,
+      "-13087": 1,
+      "-13016": 2,
+      "-13006": 1,
+      "-12996": 1,
+      "-12986": 1,
+      "-12966": 2,
+      "-12956": 1
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": 19,
+     "count_max": 23,
+     "counts": {
+      "18": 213,
+      "19": 81,
+      "21": 117,
+      "22": 79,
+      "23": 10
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 9,
+    "level_v": -2.2,
+    "requested_v": -2.2,
+    "files": {
+     "qw11": "qw11_sweep_09.bin",
+     "qw10": "qw10_sweep_09.bin"
+    },
+    "qm11": "9.9E+37",
+    "qm12": "-9.9E+37",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": -13729,
+     "count_max": -13649,
+     "counts": {
+      "-13729": 2,
+      "-13666": 995,
+      "-13659": 1,
+      "-13649": 2
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": null,
+     "count_max": null,
+     "counts": {
+      "18": 500
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 10,
+    "level_v": -2.3,
+    "requested_v": -2.3,
+    "files": {
+     "qw11": "qw11_sweep_10.bin",
+     "qw10": "qw10_sweep_10.bin"
+    },
+    "qm11": "9.9E+37",
+    "qm12": "-9.9E+37",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": null,
+     "count_max": null,
+     "counts": {
+      "-13666": 1000
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": null,
+     "count_max": null,
+     "counts": {
+      "18": 500
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 11,
+    "level_v": -2.4,
+    "requested_v": -2.4,
+    "files": {
+     "qw11": "qw11_sweep_11.bin",
+     "qw10": "qw10_sweep_11.bin"
+    },
+    "qm11": "9.9E+37",
+    "qm12": "-9.9E+37",
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": null,
+     "count_max": null,
+     "counts": {
+      "-13666": 1000
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": null,
+     "count_max": null,
+     "counts": {
+      "18": 500
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 12,
+    "level_v": -2.5,
+    "requested_v": -2.5,
+    "files": {
+     "qw11": "qw11_sweep_12.bin",
+     "qw10": "qw10_sweep_12.bin"
+    },
+    "qm11": "9.9E+37",
+    "qm12": null,
+    "qm12_rejected": {
+     "ack": 1,
+     "error_word": 0
+    },
+    "qw11": {
+     "markers": {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     },
+     "count_min": null,
+     "count_max": null,
+     "counts": {
+      "-13666": 1000
+     },
+     "y_zero": 0.0,
+     "y_resolution": 0.00015625
+    },
+    "qw10": {
+     "markers": {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     },
+     "count_min": null,
+     "count_max": null,
+     "counts": {
+      "18": 500
+     },
+     "y_zero": -2.5,
+     "y_resolution": 0.02
+    }
+   }
+  ],
+  "formats": {
+   "qw11": {
+    "markers_seen_in_headers": [
+     {
+      "overload": 14491,
+      "underload": -13666,
+      "invalid": -32767
+     }
+    ],
+    "lowest_count_in_range": -13348,
+    "zero_seen_in_range": false,
+    "counts_below_range": {
+     "-13729": 2,
+     "-13719": 1,
+     "-13666": 4033,
+     "-13659": 12,
+     "-13649": 25,
+     "-13639": 2,
+     "-13629": 8,
+     "-13619": 19,
+     "-13609": 25,
+     "-13599": 63,
+     "-13529": 43,
+     "-13519": 50,
+     "-13508": 18,
+     "-13488": 36,
+     "-13478": 111,
+     "-13468": 58,
+     "-13398": 58,
+     "-13388": 42,
+     "-13378": 32,
+     "-13358": 74,
+     "-13348": 91,
+     "-13338": 12,
+     "-13267": 33,
+     "-13257": 19,
+     "-13247": 15,
+     "-13227": 42,
+     "-13217": 39,
+     "-13147": 3,
+     "-13137": 3,
+     "-13127": 6,
+     "-13117": 2,
+     "-13107": 2,
+     "-13097": 12,
+     "-13087": 1,
+     "-13016": 2,
+     "-13006": 1,
+     "-12996": 1,
+     "-12986": 1,
+     "-12966": 2,
+     "-12956": 1
+    },
+    "zero_seen_below_range": false
+   },
+   "qw10": {
+    "markers_seen_in_headers": [
+     {
+      "overload": 238,
+      "underload": 18,
+      "invalid": 0
+     }
+    ],
+    "lowest_count_in_range": 19,
+    "zero_seen_in_range": false,
+    "counts_below_range": {
+     "18": 2213,
+     "19": 81,
+     "21": 117,
+     "22": 79,
+     "23": 10
+    },
+    "zero_seen_below_range": false
+   }
+  }
+ },
+ "sweep_owner_observation": "Owner, watching the meter (500 mV/div DC, zero at centre, manual range): the trace started to be cut off at about -1.8 V and had left the screen at -2.0 V. This run was taken with the meter's charger disconnected; with it connected, channel A showed about 4x more noise.",
+ "trend_clock": {
+  "RD": "1995,1,1",
+  "RT": "6,2,19"
+ },
+ "trend_sweep": {
+  "date": "2026-11-29T19:32:14-05:00",
+  "bottom_v": -2.0,
+  "dwell_s": null,
+  "generator_saved": {
+   "enabled": false,
+   "shape": "ramp",
+   "freq": 1000000.0,
+   "amplitude": 0.8,
+   "offset": 0.0,
+   "duty": 50.0,
+   "modulation": {
+    "on": false,
+    "kind": "am",
+    "freq": 44500.0,
+    "depth": 100.0,
+    "wave": "sine"
+   },
+   "burst": {
+    "on": false,
+    "cycles": 3
+   }
+  },
+  "method": "one TrendPlot run, a held-step DC staircase; each record is cumulative, new_pairs are the pairs filled during that step; only the later half of them (settled at the new level) is counted, because the first ones were plotted before the level changed",
+  "complete": true,
+  "steps": [
+   {
+    "n": 1,
+    "level_v": -1.4,
+    "requested_v": -1.4,
+    "dwell_s": 15.0,
+    "qm11": "-1.402E+00",
+    "qm12": "0.086E+00",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.177E+00",
+     "15": "-1.403E+00"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_01.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 146,
+    "new_pairs": [
+     [
+      148,
+      149
+     ],
+     [
+      148,
+      149
+     ],
+     [
+      149,
+      149
+     ],
+     [
+      149,
+      149
+     ],
+     [
+      149,
+      149
+     ],
+     [
+      149,
+      149
+     ],
+     [
+      10,
+      149
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      10,
+      10
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "10": 24
+     },
+     "y_zero": -1.5,
+     "y_resolution": 0.01
+    }
+   },
+   {
+    "n": 2,
+    "level_v": -1.5,
+    "requested_v": -1.5,
+    "dwell_s": 15.0,
+    "qm11": "-1.500E+00",
+    "qm12": "0.086E+00",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.356E+00",
+     "15": "-1.503E+00"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_02.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 169,
+    "new_pairs": [
+     [
+      80,
+      80
+     ],
+     [
+      80,
+      80
+     ],
+     [
+      80,
+      80
+     ],
+     [
+      80,
+      80
+     ],
+     [
+      80,
+      80
+     ],
+     [
+      75,
+      80
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "75": 24
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 3,
+    "level_v": -1.6,
+    "requested_v": -1.6,
+    "dwell_s": 15.0,
+    "qm11": "-1.601E+00",
+    "qm12": "0.086E+00",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.500E+00",
+     "15": "-1.602E+00"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_03.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 192,
+    "new_pairs": [
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      75,
+      75
+     ],
+     [
+      70,
+      75
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "70": 24
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 4,
+    "level_v": -1.7,
+    "requested_v": -1.7,
+    "dwell_s": 15.0,
+    "qm11": "-1.700E+00",
+    "qm12": "0.086E+00",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.626E+00",
+     "15": "-1.703E+00"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_04.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 215,
+    "new_pairs": [
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      70,
+      70
+     ],
+     [
+      65,
+      70
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "65": 24
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 5,
+    "level_v": -1.8,
+    "requested_v": -1.8,
+    "dwell_s": 15.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_05.bin"
+    },
+    "x_resolution_s": 1.0,
+    "filled_pairs": 238,
+    "new_pairs": [
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      65,
+      65
+     ],
+     [
+      0,
+      65
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 24
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 6,
+    "level_v": -1.9,
+    "requested_v": -1.9,
+    "dwell_s": 15.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_06.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 131,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 12
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 7,
+    "level_v": -2.0,
+    "requested_v": -2.0,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_07.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 143,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 12
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 8,
+    "level_v": -2.1,
+    "requested_v": -2.1,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_08.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 156,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 14
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 9,
+    "level_v": -2.2,
+    "requested_v": -2.2,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_09.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 168,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 12
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 10,
+    "level_v": -2.3,
+    "requested_v": -2.3,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_10.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 181,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 14
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 11,
+    "level_v": -2.4,
+    "requested_v": -2.4,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_11.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 193,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 12
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   },
+   {
+    "n": 12,
+    "level_v": -2.5,
+    "requested_v": -2.5,
+    "dwell_s": 16.0,
+    "qm11": "-9.9E+37",
+    "qm12": "9.9E+37",
+    "scale_changed": true,
+    "readings_13_15": {
+     "13": "-0.006E+00",
+     "14": "-0.645E+00",
+     "15": "-9.9E+37"
+    },
+    "files": {
+     "qw10_trend": "qw10_trend_sweep_12.bin"
+    },
+    "x_resolution_s": 2.0,
+    "filled_pairs": 205,
+    "new_pairs": [
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ],
+     [
+      0,
+      0
+     ]
+    ],
+    "qw10_trend": {
+     "markers": {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     },
+     "counts": {
+      "0": 12
+     },
+     "y_zero": -3.0,
+     "y_resolution": 0.02
+    }
+   }
+  ],
+  "before": {
+   "x_resolution_s": 1.0,
+   "filled_pairs": 123,
+   "dc_coupled": false,
+   "y_zero": -0.15,
+   "y_resolution": 0.001
+  },
+  "formats": {
+   "qw10_trend": {
+    "markers_seen_in_headers": [
+     {
+      "overload": 250,
+      "underload": 0,
+      "invalid": 255
+     }
+    ],
+    "lowest_count_in_range": 10,
+    "zero_seen_in_range": false,
+    "counts_below_range": {
+     "0": 112
+    },
+    "zero_seen_below_range": true
+   }
+  },
+  "in_range_rule": "a step is in range when level_v >= bottom_v (bottom edge of the meter's screen) and neither QM 11 nor QM 12 reads 9.9E+37 (the meter's own 'no reading': its reading is off scale)",
+  "notes": "The meter's V DC reading went off scale (9.9E+37) at -1.8 V, the step where zeros first appear; the screen edge was -2.0 V. The TrendPlot rescaled itself after step 1 (y_zero -1.5 V, 0.01 V/count -> -3 V, 0.02 V/count) and its x resolution doubled as it filled (1 s -> 2 s). The meter's charger was connected (more noise on A). The admin coupling byte had no DC bit although A was DC coupled."
+ },
+ "trend_long": {
+  "file": "qw10_trend_long.bin",
+  "date": "2026-11-29T19:51:48-05:00",
+  "x_resolution_s": 7.5,
+  "x_zero": 0.0,
+  "pairs": 240,
+  "filled_pairs": 173,
+  "filled_span_s": 1297.5,
+  "admin_stamp": "19950101062213",
+  "meter_clock": {
+   "RD": "1995,1,1",
+   "RT": "6,22,12"
+  }
+ },
+ "normal_trace_in_trendplot": {
+  "date": "2026-11-29T20:29:13",
+  "note": "Recorded by the controller with the Task 3 SerialLink while TrendPlot was on: QW 11/21 still answer with a normal scope trace (trace_result 1), not a TrendPlot record.",
+  "files": {
+   "qw11_trend.bin": {
+    "trace_result": 1,
+    "process": 1,
+    "points": 1000,
+    "x_resolution": 2.0000000000000002e-07,
+    "y_unit": "V"
+   },
+   "qw21_trend.bin": {
+    "trace_result": 1,
+    "process": 1,
+    "points": 1000,
+    "x_resolution": 2.0000000000000002e-07,
+    "y_unit": "V"
+   }
+  }
+ }
+}

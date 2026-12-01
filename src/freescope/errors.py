@@ -18,6 +18,17 @@ class ProtocolError(DsoError):
     """The scope sent something that doesn't match the expected format."""
 
 
+class FlukeRejected(ProtocolError):
+    """A Fluke meter answered a command with a non-zero acknowledge.
+
+    `error_word` is the ST reply read afterwards (None if it could not be read).
+    """
+
+    def __init__(self, command: str, ack: int, error_word: int | None, explanation: str):
+        self.command, self.ack, self.error_word, self.explanation = command, ack, error_word, explanation
+        super().__init__(f"Fluke {command} rejected (acknowledge {ack}): {explanation}")
+
+
 class NoTrigger(DsoError):
     """No trigger / no waveform data arrived before the timeout (e.g. Normal sweep, no signal)."""
 

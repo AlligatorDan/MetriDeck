@@ -191,3 +191,136 @@ def test_legacy_npz_has_unknown_freshness_after_rewrite(tmp_path):
     updated = tmp_path / "updated.npz"
     cap.save(updated)
     assert Capture.load(updated).fresh is None
+
+
+# ---- units and envelopes (instruments other than a voltage-only scope) ----------------------------
+
+def _amps_trace():
+    lo = np.array([-1.0, 0.0, 1.0, 2.0, 1.0, 0.0])
+    hi = lo + np.array([0.5, 1.0, 0.5, 1.0, 0.5, 1.0])
+    return Trace(1, (lo + hi) / 2, 1000.0, 0.0, 0.0, trigger_offset=2, sample_resolution=0.5,
+                 unit="A", envelope=(lo, hi))
+
+
+def test_unit_and_envelope_survive_save_load(tmp_path):
+    trace = _amps_trace()
+    plain = Trace(2, np.zeros(6), 1000.0, 0.0, 0.0, trigger_offset=2, sample_resolution=0.5)
+    path = tmp_path / "amps.npz"
+    Capture({1: trace, 2: plain}, True, fresh=None).save(path)
+    restored = Capture.load(path)
+    assert restored.ch1.unit == "A" and restored.ch2.unit == "V"
+    np.testing.assert_array_equal(restored.ch1.envelope[0], trace.envelope[0])
+    np.testing.assert_array_equal(restored.ch1.envelope[1], trace.envelope[1])
+    assert restored.ch2.envelope is None
+    with np.load(path, allow_pickle=False) as z:
+        assert z["ch1_unit"].dtype.kind == "U" and str(z["ch1_unit"]) == "A"
+        assert {"ch1_env_min", "ch1_env_max"} <= set(z.files)
+        # a plain voltage trace adds no keys: its arrays are what they always were
+        assert not {"ch2_unit", "ch2_env_min", "ch2_env_max"} & set(z.files)
+
+
+@pytest.mark.parametrize("missing", ["ch1_env_min", "ch1_env_max"])
+def test_a_file_with_half_an_envelope_is_refused(tmp_path, missing):
+    path, damaged = tmp_path / "amps.npz", tmp_path / "damaged.npz"
+    Capture({1: _amps_trace()}, True, fresh=None).save(path)
+    with np.load(path, allow_pickle=False) as z:
+        np.savez_compressed(damaged, **{name: z[name] for name in z.files if name != missing})
+    with pytest.raises(ValueError, match="envelope") as e:
+        Capture.load(damaged)
+    assert "channel 1" in str(e.value) and missing in str(e.value)
+
+
+def test_old_capture_files_load_with_defaults(tmp_path):
+    # exactly the keys FreeScope wrote before units and envelopes, for a Hantek and a Fluke trace
+    path = tmp_path / "old.npz"
+    np.savez_compressed(path, triggered=True, timestamp="2026-11-18T14:32:00+00:00", channels=np.array([1, 2]),
+                        fresh=True, ch1_volts=np.array([0.0, 1.0, 2.0]), ch1_meta=np.array([1000.0, 2.0, 0.0, 1]),
+                        ch2_volts=np.array([0.0, 1.0, 2.0]), ch2_meta=np.array([1000.0, 0.0, 0.0, 0]),
+                        ch2_sample_resolution=0.001)
+    cap = Capture.load(path)
+    for trace in cap.traces.values():
+        assert trace.unit == "V"
+        assert trace.envelope is None
+    cap.save(tmp_path / "new.npz")
+    with np.load(path, allow_pickle=False) as old, np.load(tmp_path / "new.npz", allow_pickle=False) as new:
+        assert set(new.files) == set(old.files)
+
+
+def test_window_keeps_unit_and_envelope():
+    trace = _amps_trace()
+    part = trace.window(0.0, 0.001, 0.002)             # samples 1 to 4
+    assert part.unit == "A"
+    np.testing.assert_array_equal(part.volts, trace.volts[1:5])
+    np.testing.assert_array_equal(part.envelope[0], trace.envelope[0][1:5])
+    np.testing.assert_array_equal(part.envelope[1], trace.envelope[1][1:5])
+    part.envelope[0][0] = 99.0                          # a copy, like volts
+    assert trace.envelope[0][1] == 0.0
+
+
+def test_spectrum_refuses_non_voltage_trace():
+    trace = _amps_trace()
+    for unit in ("dBV", "V", "Vrms"):
+        with pytest.raises(ValueError, match=r"only for voltage traces \(this trace is in A\)"):
+            trace.spectrum(unit=unit)
+    volts = Trace(1, np.sin(np.arange(1000) / 5.0), 1000.0, 1.0, 0.0)
+    assert len(volts.spectrum().amplitude) > 2
+
+
+def test_non_voltage_trace_is_never_clipped():
+    # the Hantek ADC rails mean nothing for another unit
+    assert not Trace(1, np.array([-10.0, 10.0]), 1000.0, 1.0, 0.0, unit="A").clipped
+    assert Trace(1, np.array([-10.0, 10.0]), 1000.0, 1.0, 0.0).clipped
+
+
+def _plotted_figure(cap, path, monkeypatch):
+    """Capture.plot(path), and the figure it drew."""
+    from matplotlib.figure import Figure
+
+    seen = []
+    real = Figure.savefig
+
+    def savefig(self, *args, **kwargs):
+        seen.append(self)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", savefig)
+    cap.plot(path)
+    assert path.stat().st_size > 1000
+    return seen[0]
+
+
+def test_plot_labels_unit(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib").use("Agg")
+    volts = Trace(2, np.array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0]), 1000.0, 1.0, 0.0)
+    fig = _plotted_figure(Capture({1: _amps_trace(), 2: volts}, True), tmp_path / "a.png", monkeypatch)
+    amps_axis, volts_axis = fig.axes
+    assert amps_axis.get_ylabel() == "CH1 (A)"
+    assert "App" in amps_axis.get_title() and "Vpp" not in amps_axis.get_title()
+    assert volts_axis.get_ylabel() == "CH2 (V)"
+    assert "1 Vpp" in volts_axis.get_title()
+    assert not volts_axis.collections                    # no band without an envelope
+
+
+def test_plot_draws_envelope_as_a_band(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib").use("Agg")
+    trace = _amps_trace()
+    fig = _plotted_figure(Capture({1: trace}, True), tmp_path / "band.png", monkeypatch)
+    (band,) = fig.axes[0].collections
+    points = band.get_paths()[0].vertices
+    assert points[:, 1].min() == trace.envelope[0].min()
+    assert points[:, 1].max() == trace.envelope[1].max()
+    assert points[:, 0].min() == pytest.approx(-2.0)      # ms from the trigger
+    assert points[:, 0].max() == pytest.approx(3.0)
+    assert len(fig.axes[0].lines) == 1                    # the midpoint
+
+
+def test_plot_of_a_long_envelope_keeps_the_extremes(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib").use("Agg")
+    monkeypatch.setattr(Capture, "PLOT_MAX_PAIRS", 50)
+    lo, hi = np.zeros(1003), np.ones(1003)
+    lo[501], hi[1002] = -7.0, 9.0                         # one pair each; the last is in the ragged tail
+    trace = Trace(1, (lo + hi) / 2, 1000.0, 0.0, 0.0, trigger_offset=0, envelope=(lo, hi))
+    fig = _plotted_figure(Capture({1: trace}, True), tmp_path / "long.png", monkeypatch)
+    points = fig.axes[0].collections[0].get_paths()[0].vertices
+    assert (points[:, 1].min(), points[:, 1].max()) == (-7.0, 9.0)
+    assert len(points) <= 2 * 50 + 3                      # decimated

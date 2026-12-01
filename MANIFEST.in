@@ -4,6 +4,7 @@ include pyproject.toml
 include examples/test_example_board.py
 include src/freescope/desk/freescope.ico
 include src/freescope/desk/help.html
+recursive-include src/freescope/instruments/fluke/sim_data *
 prune tests
 prune docs
 prune tools
