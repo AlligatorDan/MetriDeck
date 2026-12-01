@@ -17,6 +17,7 @@ import pytest
 
 from freescope.errors import DsoError, FlukeRejected
 from freescope.fake import FakeTransport
+from freescope.instruments.fluke import link as link_module
 from freescope.instruments.fluke.link import Reply, SerialLink
 from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
 from freescope.instruments.registry import HANTEK, InstrumentConfig
@@ -36,6 +37,15 @@ REMOVED = "instrument 'fluke123' was removed"
 V1_KEYS = {"usb", "resource", "holder", "waiting", "clients"}
 PUBLIC_KEYS = {"id", "name", "pid", "kind", "share"}
 SLOT_KEYS = ["id", "model", "port", "state", "error", "identity", "holder", "since", "waiting", "retiring"]
+SETTLE_S = 0.2          # for the tests that need a settle time: far above what the rest of an op takes
+
+
+@pytest.fixture(autouse=True)
+def no_link_pauses(monkeypatch):
+    """The pauses a real meter needs; the simulated one needs none. Set up before every other fixture, so
+    they stay off while the service stops."""
+    for name in ("_PAUSE_S", "_CHAR_GAP_S", "_SETTLE_S", "_STATUS_PAUSE_S"):
+        monkeypatch.setattr(link_module, name, 0.0)
 
 
 # ---- the bench ------------------------------------------------------------------------------------
@@ -79,8 +89,6 @@ class Bench:
     def __init__(self, *configs):
         self.ports = {c.id: MeterPort() for c in configs}
         self.failures: list[Exception] = []     # raised by the next opens, one each
-        self.links: list[SerialLink] = []
-        self.closed_links: list[SerialLink] = []
 
     def open(self, config) -> SerialLink:
         if self.failures:
@@ -95,15 +103,7 @@ class Bench:
 
         link = SerialLink(config.port, open_port=open_port)
         link.open()
-        close = link.close
-
-        def record_close():
-            self.closed_links.append(link)
-            close()
-
-        link.close = record_close
-        self.links.append(link)
-        return link
+        return link         # not kept: a port is shut only if the service closes its link
 
 
 class Rig:
@@ -413,7 +413,14 @@ def test_exchange_refuses_ps_pc_ri_ds_and_malformed(rig, header, payload):
     assert "fluke_exchange" in message
     assert interim == [] and rig.port.opens == 0 and rig.port.log == []     # refused before anything happens
     assert rig.meter_status()["holder"] is None
-    ok(exchange(f, "IS"))                                    # the connection is still usable
+
+
+def test_connection_is_still_usable_after_refused_exchanges(rig):
+    f = rig.fluke()
+    for header, payload in (({"command": "PS"}, b""), ({"command_hex": "49530d"}, b""),
+                            ({"command": "IS"}, b"GD\r")):    # one of each kind of refusal
+        err(fcall(f, {"op": "fluke_exchange", "reply": "ACK", **header}, payload))
+    assert ok(exchange(f, "IS"))[1] == b"13416"
 
 
 @pytest.mark.parametrize("bad", [
@@ -429,13 +436,14 @@ def test_exchange_refuses_bad_arguments(rig, bad):
     assert rig.port.opens == 0
 
 
-def test_fluke_program_setup(rig):
+def test_fluke_program_setup(rig, monkeypatch):
+    monkeypatch.setattr(link_module, "_SETTLE_S", SETTLE_S)
     block = rig.port.setup                                   # the recorded block, unmodified
     rig.port.setup = b""
     f = rig.fluke()
-    started = time.monotonic()
+    started = time.perf_counter()                            # `monotonic` ticks only every 16 ms on Windows
     ok(fcall(f, {"op": "fluke_program_setup"}, block))
-    assert time.monotonic() - started >= 2.0                 # the settle is inside the service's call
+    assert time.perf_counter() - started >= 0.9 * SETTLE_S   # the settle is inside the service's call
     assert rig.port.setup == block and "PS" in rig.port.log
 
 
@@ -448,14 +456,15 @@ def test_program_setup_refuses_a_block_that_does_not_parse(rig, payload):
 
 
 @pytest.mark.parametrize("command", ["RI", "DS"])
-def test_fluke_settle_command(rig, command):
+def test_fluke_settle_command(rig, monkeypatch, command):
+    monkeypatch.setattr(link_module, "_SETTLE_S", SETTLE_S)
     rig.port.reset_resets_baud = True
     f = rig.fluke()
     ok(exchange(f, "IS"))
     mark = len(rig.port.log)
-    started = time.monotonic()
+    started = time.perf_counter()
     ok(fcall(f, {"op": "fluke_settle_command", "command": command}))
-    assert time.monotonic() - started >= 2.0
+    assert time.perf_counter() - started >= 0.9 * SETTLE_S
     sent = rig.port.log[mark:]
     assert sent[0] == command and "ID" in sent[1:]           # the resync is part of the same call
     assert ok(exchange(f, "IS"))[1] == b"13416"
@@ -736,13 +745,15 @@ def test_client_dies_during_exchange(rig):
     assert rig.meter_status()["holder"] is None
 
 
-def test_client_dies_during_settle_command(rig):
+def test_client_dies_during_settle_command(rig, monkeypatch):
+    monkeypatch.setattr(link_module, "_SETTLE_S", SETTLE_S)  # long enough for the client to die inside it
     rig.port.reset_resets_baud = True
     a = rig.fluke("A")
     ok(exchange(a, "IS"))
     send_msg(a, {"op": "fluke_settle_command", "command": "RI"})
     assert recv_msg(a)[0] == {"started": True}
     a.close()
+    assert rig.slot.active_ops == 1                           # it died with the command still running
     b = rig.fluke("B")
     assert ok(exchange(b, "IS"))[1] == b"13416"
 
@@ -776,26 +787,32 @@ def test_lost_port_during_op_is_reported_and_reopened(rig):
     assert rig.port.opens == 2 and rig.meter_status()["state"] == "open"
 
 
-def test_power_off_closes_slot_without_restoring(rig):
+def test_power_off_closes_the_port_and_says_nothing_after_gd(rig):
     f = rig.fluke()
     ok(exchange(f, "IS"))
     interim = []
     ok(fcall(f, {"op": "fluke_power_off"}, interim=interim))
     assert interim == [{"started": True}]
-    assert rig.port.log[-1] == "GD" and rig.port.ignored == []          # nothing was sent after GD
-    assert rig.port.writes[-1] == b"\r" and rig.port.meter_baud == 1200
-    assert rig.bench.closed_links == []                       # the link was dropped, not closed
+    assert rig.port.is_open is False                          # the handle is released by the time of the reply
+
+    def nothing_after_gd():
+        assert rig.port.log[-1] == "GD" and rig.port.ignored == []
+        assert b"".join(rig.port.writes).endswith(b"GD\r")    # not a byte, not even ESC or XON
+        assert rig.port.meter_baud == 1200
+
+    nothing_after_gd()
     meter = rig.meter_status()
     assert meter["state"] == "closed" and meter["error"] is None and meter["holder"] is None
     assert rig.slot.idle_close() is True                      # nothing left to close
-    assert rig.bench.closed_links == []
+    nothing_after_gd()
     f.settimeout(60)
     reply, _ = exchange(f, "IS")                              # the meter is still off: an ordinary open failure
     assert reply["ok"] is False and "does not answer" in reply["message"]
     assert rig.meter_status()["state"] == "error" and rig.port.opens == 2
+    assert rig.port.is_open is False
     rig.port.powered = True                                   # switched on at the meter
-    assert ok(exchange(f, "IS"))[1] == b"13416"
-    assert rig.port.opens == 3 and rig.meter_status()["state"] == "open"
+    assert ok(exchange(f, "IS"))[1] == b"13416"               # the next op reopens the port
+    assert rig.port.opens == 3 and rig.port.is_open and rig.meter_status()["state"] == "open"
 
 
 def test_idle_close_default():
@@ -903,8 +920,6 @@ def test_idle_stop_counts_fluke_connections(make_service):
 
 
 def test_default_link_is_a_serial_link_on_the_configured_port(make_service, monkeypatch):
-    from freescope.instruments.fluke import link as link_module
-
     port = MeterPort()
     opened = []
 

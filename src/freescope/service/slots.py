@@ -68,7 +68,7 @@ class InstrumentSlot:
         """Run `fn(link)` for `conn`'s client, under its explicit lock or one taken for this op alone.
 
         `started()` is called once any queueing is over. `powers_off`: `fn` switches the meter off, so the
-        link is forgotten afterwards without being closed."""
+        link is closed once it has."""
         with self.state_lock:
             if self.stopping:
                 raise DsoError("the FreeScope service is stopping")
@@ -133,9 +133,8 @@ class InstrumentSlot:
                 self._close_link()
             else:
                 if powers_off:
-                    # Not closed: the meter is off, and was left at 1200 baud before it was told to be.
-                    # Dropping the last reference releases the port (pyserial closes it when finalised).
-                    self._link = None
+                    # Sends nothing: the meter was put back to 1200 baud before it was told to switch off.
+                    self._close_link()
         if failure is not None:
             self._set_state("error", str(failure))
             raise DsoError(f"lost the Fluke on {self.config.port}: {failure}") from failure
