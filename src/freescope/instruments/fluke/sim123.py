@@ -55,6 +55,7 @@ class FakeFluke123Port:
         self.timeout: float | None = 3.0
         self.write_timeout: float | None = 1.0
         self.is_open = True
+        self.xonxoff = False
         # the meter
         self.meter_baud = meter_baud
         self.mode = mode                            # "scope", "trend" or "roll"
@@ -78,6 +79,8 @@ class FakeFluke123Port:
         self.fail_next_write_of: str | None = None
         self.reset_resets_baud = reset_resets_baud  # the manual says both
         self.pace_s = pace_s
+        self.xon_xoff_reaches_host = False          # the driver passes the meter's XOFF/XON on
+        self.block_flow_control: list[bool] = []    # host's xonxoff while each PS block arrived
 
         self._readings = {mode_: json.loads((_DATA / f"qm_{mode_}.json").read_text(encoding="utf-8"))
                           for mode_ in ("scope", "trend")}
@@ -329,6 +332,9 @@ class FakeFluke123Port:
         except ProtocolError:
             return                                  # still waiting for a whole, sound block
         self.setup, self._block = bytes(self._block), None
+        self.block_flow_control.append(self.xonxoff)
+        if not self.xonxoff or self.xon_xoff_reaches_host:
+            self._output += b""              # the real meter paces a block with XOFF, XON
         self._acknowledge(0)
         self._block_acked_at = time.monotonic()
         if self.interrupt_in_settle:

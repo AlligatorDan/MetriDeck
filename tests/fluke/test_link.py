@@ -410,6 +410,19 @@ def test_program_setup_sends_the_block_unchanged_and_settles(clock):
     assert port.first_command_after_block_ack_s() >= 2.0
 
 
+@pytest.mark.parametrize("reaches_host", [False, True])
+def test_program_setup_honours_the_meters_xoff(reaches_host):
+    """Seen on the bench: the meter sends XOFF, XON while it takes a PS block."""
+    link = fake_link()
+    port = link._port
+    port.xon_xoff_reaches_host = reaches_host               # whether the driver hides them or passes them on
+    write_timeout = port.write_timeout
+    link.program_setup(sim_data("qs_trend.bin"))
+    assert port.block_flow_control == [True] and port.setup == sim_data("qs_trend.bin")
+    assert port.xonxoff is False and port.write_timeout == write_timeout
+    assert link.exchange("IS", Reply.LINE).isdigit()
+
+
 def test_program_setup_rejected_raises_and_leaves_the_link_usable():
     link = fake_link()
     link._port.reject_next = [2]

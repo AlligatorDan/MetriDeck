@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 DEFAULT_BAUD = 1200            # the meter's speed at power-on, and how every session leaves it
 TRANSFER_BAUD = 19200
 _ESC = b"\x1b"
+_XON_XOFF = b"\x11\x13"
 
 _REPLY_DEADLINE_S = 10.0
 _SCREEN_DEADLINE_S = 60.0      # a screen transfer takes about 20 s
@@ -67,7 +68,8 @@ def _open_serial(port: str, baud: int, **kwargs: Any) -> Any:
     except ImportError as e:
         raise ProtocolError("Fluke capture requires pyserial. Install freescope[fluke] and check "
                             "that the unrelated 'serial' package is not shadowing pyserial.") from e
-    # Never xonxoff: waveform, setup and screen replies are binary and contain 0x11 and 0x13.
+    # No xonxoff: waveform, setup and screen replies are binary and contain 0x11 and 0x13. It is turned on
+    # only while a PS block is sent (SerialLink.program_setup).
     return Serial(port, baud, **kwargs)
 
 
@@ -169,8 +171,16 @@ class SerialLink:
         try:
             self._transact("PS", b"PS\r", Reply.ACK)
             deadline = time.monotonic() + _REPLY_DEADLINE_S
-            self._port.write(raw)
-            ack = self._read_ack(deadline)
+            # The meter paces the block it receives with XOFF/XON (seen on the bench), so software flow
+            # control is on for the block and its acknowledge only: every reply that could contain
+            # 0x11 or 0x13 is read with it off.
+            write_timeout = self._port.write_timeout
+            self._port.xonxoff, self._port.write_timeout = True, _REPLY_DEADLINE_S
+            try:
+                self._port.write(raw)
+                ack = self._read_ack(deadline, skip=_XON_XOFF)
+            finally:
+                self._port.xonxoff, self._port.write_timeout = False, write_timeout
             if ack:
                 self._reject("PS", ack)
         except BaseException:
@@ -274,9 +284,13 @@ class SerialLink:
             raise self._silent()
         return data
 
-    def _read_ack(self, deadline: float) -> int:
+    def _read_ack(self, deadline: float, skip: bytes = b"") -> int:
+        """`skip`: bytes that may come before the acknowledge and are not part of it (flow control)."""
         self._wait(deadline)                    # some actions take a while to be acknowledged
         ack = self._port.read(2)
+        while skip and ack and ack[:1] in skip:
+            self._wait(deadline)
+            ack = ack[1:] + self._port.read(1)
         if not ack:
             raise self._silent()
         if len(ack) != 2 or not ack[:1].isdigit() or ack[1:] != b"\r":

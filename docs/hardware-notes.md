@@ -495,14 +495,20 @@ DC staircase on A from −1.4 to −2.5 V in 12 steps; 500 mV/div, DC, zero at t
 - `QP 0,0` returns Epson FX graphics; `screenshot()` took 20 s on the meter. The number before the comma (7417) is **not** the byte count (7898 bytes followed it), so the end has to be found by walking the commands. The picture is 30 bands of 256 columns, of which the left 240 × 240 dots are the screen.
 - Opening the link takes about 2 s.
 
+## F5a. Verified on the bench on 2026-11-30
+
+- **After `RI` (reset) the meter answers at 1200 baud** (`test_hw_reset_baud`).
+- **`PS` is flow-controlled:** while the meter takes a setup block at 19200 baud it sends XOFF and XON, which arrived ahead of the acknowledge when the port had no flow control (`b''`). FreeScope turns software flow control on for the block and its acknowledge only, and skips XON/XOFF before the acknowledge; every other reply is binary-safe with it off. With it on, `PS` of a 264-byte block took about 2.2 s including the 2 s settle, and the acknowledge was clean.
+- **A loaded setup reads back the same except nodes 17 and 27.** Each `PS` stored the second byte of both nodes as one more than was sent (00 02 … → 00 03 …), and a block whose nodes 17 and 27 were all zero (as made on the meter's own front panel) came back as `00 01 00 99 99 b1`. The annotation text and every other node came back exactly. What the two nodes mean is unknown (one per channel, judging by the ids).
+- `DS` (default setup) worked: the text went from the owner's `A V 500mV B V 2 V T:500µs MANUAL` to `A mV 200mV T: 10µs AUTO`.
+- `WD` / `WT` set the clock (`test_hw_clock_sync`; it read 1995-01-02 before).
+- A `QW` cut off part-way, followed by close, leaves the meter at 1200 baud, once the abort waits out the transfer (`test_hw_link_left_at_1200`; see the note on ESC above).
+- **Unexplained, twice:** the first command after opening (an `IS`, and later a `QS`), sent right after `PC 19200` was acknowledged, got no acknowledge within 10 s; the next session worked. Both came after a few minutes of no traffic. Twelve raw open/switch/query cycles and eight FreeScope opens in a row did not reproduce it.
+
 ## F6. Not yet verified on the real meter
 
-So far FreeScope's driver has only read from the real meter (identity, status, readings, empty setup registers, captures of A and B, a TrendPlot download, a screenshot) and changed its baud rate. The following have run only against the simulator. `tests/hardware/test_fluke123_hw.py` covers some of them; add its results here.
+Besides reading (identity, status, readings, empty setup registers, captures of A and B, a TrendPlot download, a screenshot), changing its baud rate and what F5a lists, the following have run only against the simulator. `tests/hardware/test_fluke123_hw.py` covers some of them; add its results here.
 
-- **The baud rate after `RI` (reset):** the manual says both. `test_hw_reset_baud` prints the speed at which the meter answered. Result: not yet run.
-- `DS` (default setup) and `PS` (sending a saved setup back), including whether the setup then reads back byte for byte: `test_hw_setup_save_restore_roundtrip`.
-- `WD` / `WT` (setting the clock): `test_hw_clock_sync`.
-- A `QW` cut off part-way, followed by close: `test_hw_link_left_at_1200`.
 - `AS`, `AT`, `TA`, `CM`, `SS`, `RS`, `GR`, `GL`, `SO` and `GD` have no hardware test.
 - **Power off, then close:** unverified, and deliberately not in the hardware tests, because it would switch the meter off. A meter that is off presumably can't answer `PC 1200`; if so, closing would wait through the probe timeouts (about 10 s, judging by the code) and log that it could not restore 1200 baud. The manual says the meter can only be switched on over the link while it is on its power adapter. The simulator doesn't model power-off.
 - **Setup nodes:** which node holds which setting (ranges, coupling, timebase, trigger, mode) needs a session at the meter, changing one setting at a time between `QS` readings. Until then FreeScope shows only the annotation text and the raw nodes.

@@ -30,7 +30,8 @@ import pytest
 
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import decode_admin, decode_samples, sample_mask, split_waveform
+from freescope.instruments.fluke.codec import (decode_admin, decode_samples, parse_setup, sample_mask,
+                                               split_waveform)
 from freescope.instruments.fluke.link import Reply
 
 PORT = os.environ.get("FREESCOPE_FLUKE_PORT")
@@ -301,7 +302,11 @@ def test_hw_setup_save_restore_roundtrip(meter, artifacts, tell):
         meter.load_setup(saved)
         restored = meter.setup()
         assert restored.text == owner["text"]
-        assert restored.raw == owner_raw
+        # Nodes 17 and 27 are not restored as sent: on the bench (2026-11-30) each PS stored their second byte
+        # plus one, and all-zero nodes came back as 00 01 00 99 99 b1. Every other node comes back exactly.
+        varying = {17, 27}
+        assert ({n.id: n.data for n in restored.nodes if n.id not in varying}
+                == {n.id: n.data for n in parse_setup(owner_raw) if n.id not in varying})
     finally:
         try:
             meter.load_setup(saved)
