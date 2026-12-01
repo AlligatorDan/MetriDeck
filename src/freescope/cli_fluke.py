@@ -112,7 +112,8 @@ def _output_files() -> Iterator[Callable[[str], Path]]:
                 temporary.unlink(missing_ok=True)
 
 
-def _open(ctx: click.Context) -> Fluke123:
+def _target(ctx: click.Context) -> tuple[str | None, bool, str]:
+    """The port, whether it is the simulated meter, and that meter's mode."""
     port, fake = ctx.obj["fluke_port"], ctx.obj["fluke_fake"]
     mode = os.environ.get(_FAKE_MODE_ENV) or "scope"
     if fake and mode not in _FAKE_MODES:
@@ -120,6 +121,11 @@ def _open(ctx: click.Context) -> Fluke123:
     if not fake and not port:
         raise click.UsageError(f"no meter port: give --port (for example: freescope-cli fluke --port COM6 id) "
                                f"or set {_PORT_ENV}. --fake uses a simulated meter instead.", ctx)
+    return port, fake, mode
+
+
+def _open(ctx: click.Context) -> Fluke123:
+    port, fake, mode = _target(ctx)
     return Fluke123.open(port, fake=fake, fake_mode=mode)
 
 
@@ -430,14 +436,22 @@ def keypad(ctx, meter: Fluke123, state):
 
 @fluke.command()
 @click.argument("state", type=click.Choice(("on", "off"), case_sensitive=False), metavar="on|off")
-@_meter_command
-def power(ctx, meter: Fluke123, state):
-    """Switch the meter off, or on again (it only switches on while on its power adapter)."""
-    on = state == "on"
-    meter.power(on)
-    # printed before the link closes: a meter that is off may not answer, and closing then takes a while
-    _emit(ctx, {"command": "power", "on": on},
-          "meter switched on" if on else "meter switched off (closing the link may take a few seconds and warn)")
+@click.pass_context
+def power(ctx, state):
+    """Switch the meter off, or on again (it only switches on while on its power adapter).
+
+    A meter that is off hears nothing but the switch-on command, at 1200 baud, so `on` does not look for
+    the meter first. Following the manual; not yet verified on a real meter.
+    """
+    on = state.lower() == "on"
+    with _exit_codes(ctx):
+        if on:
+            port, fake, mode = _target(ctx)
+            Fluke123.switch_on(port, fake=fake, fake_mode=mode)
+        else:
+            with _open(ctx) as meter:
+                meter.power_off()               # the meter is then off and at 1200 baud: closing sends nothing
+        _emit(ctx, {"command": "power", "on": on}, "meter switched on" if on else "meter switched off")
 
 
 def _require_yes(ctx: click.Context, param: click.Parameter, yes: bool) -> bool:

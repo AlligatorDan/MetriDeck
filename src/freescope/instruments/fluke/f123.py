@@ -137,6 +137,32 @@ class Fluke123:
             link.close()                    # never leave the port open (and the meter at 19200)
             raise
 
+    @classmethod
+    def switch_on(cls, port: str | None, *, fake: bool = False, fake_mode: str = "scope",
+                  stay_open: bool = False) -> Fluke123 | None:
+        """Switch on a meter that is off (SO; it only switches on while on its power adapter). A meter that is
+        off hears nothing but SO, at 1200 baud, so the port is opened and SO sent without identifying it.
+        After the settle time the port is closed and None returned, or, with `stay_open`, the meter is
+        identified as `open()` does and returned. With `fake` the simulated meter starts off."""
+        if fake:
+            from .sim123 import fake_link
+            link = fake_link(mode=fake_mode, identify=False, powered_off=True)
+        else:
+            if not port:
+                raise ValueError("a serial port is required to open a Fluke 123 (for example COM6)")
+            link = SerialLink(port)
+            link.open(identify=False)
+        try:
+            link.power_on()
+            if not stay_open:
+                link.close()
+                return None
+            link.identify()
+            return cls(link)
+        except BaseException:
+            link.close()
+            raise
+
     def close(self) -> None:
         self._link.close()
 
@@ -408,9 +434,11 @@ class Fluke123:
         """Clear all the meter's memories."""
         self._do("CM")
 
-    def power(self, on: bool) -> None:
-        """Switch off, or on again (the meter only switches on while on its power adapter)."""
-        self._do("SO" if on else "GD")
+    def power_off(self) -> None:
+        """Switch the meter off (GD). It goes back to 1200 baud first, and nothing is sent afterwards: the
+        meter is off and at 1200, so closing leaves it alone. To switch it on again use `switch_on()`, which
+        works on a meter that is off. Per the manual; not verified on a real meter."""
+        self._link.power_off()
 
     def keypad(self, locked: bool) -> None:
         """Lock the keypad (remote; F4 stays live) or hand it back."""

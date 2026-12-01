@@ -270,17 +270,71 @@ def test_trend_active_does_not_take_another_rejection_for_off(trend_meter):
     (lambda m: m.force_trigger(), "TA"),
     (lambda m: m.keypad(True), "GR"),
     (lambda m: m.keypad(False), "GL"),
-    (lambda m: m.power(False), "GD"),
-    (lambda m: m.power(True), "SO"),
     (lambda m: m.clear_memory(), "CM"),
     (lambda m: m.store_setup(1), "SS 1"),
     (lambda m: m.store_setup(10), "SS 10"),
-], ids=["AS", "AT", "TA", "GR", "GL", "GD", "SO", "CM", "SS1", "SS10"])
+], ids=["AS", "AT", "TA", "GR", "GL", "CM", "SS1", "SS10"])
 def test_actions_send_expected_commands(meter, action, command):
     port = port_of(meter)
     before = len(port.log)
     action(meter)
     assert port.log[before:] == [command]
+
+
+@pytest.fixture
+def ports(monkeypatch):
+    """Every simulated meter port opened from here on."""
+    from freescope.instruments.fluke import sim123
+    made = []
+
+    class RecordedPort(sim123.FakeFluke123Port):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(sim123, "FakeFluke123Port", RecordedPort)
+    return made
+
+
+def test_power_off_goes_to_1200_baud_then_sends_gd_and_closing_sends_nothing_more():
+    with Fluke123.open(None, fake=True) as meter:
+        port = port_of(meter)
+        meter.power_off()
+        assert port.log[-3:] == ["PC 1200", "IS", "GD"] and not port.powered and port.meter_baud == 1200
+    assert port.log[-1] == "GD" and port.ignored == [] and not port.is_open
+
+
+def test_switch_on_speaks_to_a_meter_that_is_off_without_identifying_it(ports):
+    assert Fluke123.switch_on(None, fake=True) is None
+    (port,) = ports
+    assert port.log == ["SO"] and port.ignored == [] and port.powered
+    assert port.baudrate == 1200 and not port.is_open
+
+
+def test_switch_on_can_stay_open_and_then_identifies_the_meter_normally(ports):
+    with Fluke123.switch_on(None, fake=True, stay_open=True) as meter:
+        (port,) = ports
+        assert port.log[0] == "SO" and port.log[1] == "ID" and port.meter_baud == 19200
+        assert meter.identity.startswith("FLUKE 123") and meter.status().on
+    assert port.meter_baud == 1200 and not port.is_open
+
+
+def test_switch_on_closes_the_port_when_the_meter_does_not_answer(ports, monkeypatch):
+    from freescope.errors import ScopeTimeout
+    from freescope.instruments.fluke import sim123
+    original = sim123.FakeFluke123Port.__init__
+
+    def deaf(self, *args, **kwargs):
+        original(self, *args, **{**kwargs, "meter_baud": 19200})
+    monkeypatch.setattr(sim123.FakeFluke123Port, "__init__", deaf)
+    with pytest.raises(ScopeTimeout, match="power adapter"):
+        Fluke123.switch_on(None, fake=True)
+    assert not ports[0].is_open
+
+
+def test_switch_on_needs_a_port_unless_fake():
+    with pytest.raises(ValueError, match="serial port is required"):
+        Fluke123.switch_on(None)
 
 
 @pytest.mark.parametrize("action, command", [(lambda m: m.default_setup(), "DS"),

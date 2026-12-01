@@ -68,6 +68,8 @@ class FlukeLink(Protocol):
 
     def program_setup(self, raw: bytes) -> None: ...
 
+    def power_off(self) -> None: ...
+
     def resync(self) -> None: ...
 
     def close(self) -> None: ...
@@ -121,23 +123,50 @@ class SerialLink:
 
     # ---- session ----------------------------------------------------------------------------------
 
-    def open(self) -> None:
+    def open(self, *, identify: bool = True) -> None:
+        """Open the port at 1200 baud and, unless `identify` is False, find the meter and go to the transfer
+        speed. Without it nothing is sent: for a meter that is off, which only `power_on()` can speak to."""
         self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=_READ_BASE_S, write_timeout=1)
         self._confirmed_baud = self._requested_baud = None
         self._uncertain = self._recovery_failed = False
         try:
             time.sleep(_PAUSE_S)
-            identity = self._find()
-            fields = [field.strip() for field in identity.split(";")]
-            if fields[0].upper() != "FLUKE 123":
-                raise ProtocolError(f"{self.port} does not identify as a Fluke 123")
-            self.identity = identity
-            self.firmware = fields[1] if len(fields) > 1 else ""
-            if self._confirmed_baud != self._transfer_baud:
-                self._set_baud(self._transfer_baud)
+            if identify:
+                self.identify()
         except BaseException:
             self.close()
             raise
+
+    def identify(self) -> None:
+        """Find the meter (at 1200 baud, or left at the transfer speed), read its identity, go to the
+        transfer speed."""
+        identity = self._find()
+        fields = [field.strip() for field in identity.split(";")]
+        if fields[0].upper() != "FLUKE 123":
+            raise ProtocolError(f"{self.port} does not identify as a Fluke 123")
+        self.identity = identity
+        self.firmware = fields[1] if len(fields) > 1 else ""
+        if self._confirmed_baud != self._transfer_baud:
+            self._set_baud(self._transfer_baud)
+
+    def power_off(self) -> None:
+        """GD: the meter switches itself off. It goes back to 1200 baud first, which is where it will be when it
+        is switched on again, and nothing is sent after GD: `close()` has no speed to restore on a meter that
+        is off. Per the manual; not verified on a real meter."""
+        self._restore_default_baud()
+        self._transact("GD", b"GD\r", Reply.ACK)
+
+    def power_on(self) -> None:
+        """SO: switch a meter that is off on (it only does on its power adapter). It hears 1200 baud and nothing
+        else, so no identification comes first; the settle time follows the acknowledge. Per the manual; not
+        verified on a real meter."""
+        try:
+            self._transact("SO", b"SO\r", Reply.ACK)
+        except ScopeTimeout as e:
+            raise ScopeTimeout(f"Fluke 123 on {self.port} did not answer SO. A meter that is off switches on "
+                               "only while it is on its power adapter (the cable's port must also be at 1200 "
+                               "baud, which is where a meter that is off listens).") from e
+        time.sleep(_SETTLE_S)
 
     def close(self) -> None:
         """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged.

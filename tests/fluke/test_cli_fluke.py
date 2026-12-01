@@ -629,6 +629,39 @@ def test_fluke_power_off_says_the_meter_was_switched_off():
     assert "switched off" in result.stdout
 
 
+def test_fluke_power_off_goes_to_1200_baud_sends_gd_and_then_closes_without_a_restore(ports):
+    result = run("power", "off")
+    assert result.exit_code == 0, result.output
+    (port,) = ports
+    assert port.log[-3:] == ["PC 1200", "IS", "GD"] and not port.powered
+    assert port.ignored == []
+    assert_closed(ports)
+
+
+def test_fluke_power_on_sends_only_so_to_a_meter_that_is_off(ports):
+    result = run("power", "on")
+    assert result.exit_code == 0, result.output
+    assert "switched on" in result.stdout
+    (port,) = ports
+    assert port.log == ["SO"] and port.ignored == [] and port.powered
+    assert_closed(ports)
+    assert run_json("power", "on") == {"command": "power", "on": True}
+
+
+def test_fluke_power_on_that_is_not_answered_says_what_to_check(ports, faulty):
+    faulty(meter_baud=19200)                    # not where a meter that is off listens
+    result = run("power", "on")
+    assert result.exit_code == 2
+    assert "power adapter" in result.stderr and "Traceback" not in result.output
+    assert not ports[0].is_open
+
+
+def test_fluke_power_needs_a_port_or_fake(ports):
+    result = CliRunner().invoke(main, ["fluke", "power", "on"])
+    assert result.exit_code == 2 and "no meter port" in result.stderr
+    assert ports == []
+
+
 def test_fluke_clear_memory_needs_yes(ports):
     result = run("clear-memory")
     assert result.exit_code == 2

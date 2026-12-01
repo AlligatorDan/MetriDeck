@@ -49,7 +49,8 @@ class FakeFluke123Port:
     def __init__(self, *, meter_baud: int = 1200, mode: str = "scope", pace_s: float = 0.0,
                  reset_resets_baud: bool = False, drop_ack_after_baud_change: bool = False,
                  interrupt_after: str | None = None, first_byte_delay_s: float = 0.0,
-                 interrupt_at_ack_of: str | None = None, interrupt_at_block_ack: bool = False):
+                 interrupt_at_ack_of: str | None = None, interrupt_at_block_ack: bool = False,
+                 powered_off: bool = False):
         # the serial port, as the host sets it
         self.port = "FAKE"
         self.baudrate = 1200
@@ -70,6 +71,8 @@ class FakeFluke123Port:
         self.busy = False                           # a binary reply is unfinished: only ESC is heard
         self.escapes = 0
         self.log: list[str] = []                    # the commands the meter received
+        self.powered = not powered_off              # after GD the meter hears nothing but SO
+        self.ignored: list[str] = []                # commands the host sent to a meter that was off
         self.writes: list[bytes] = []               # every write call the host made, as made
         # faults to inject
         self.replies: dict[str, bytes] = {}         # payload (after the ack) to send for a command
@@ -290,6 +293,11 @@ class FakeFluke123Port:
         self._unpaced = len(self._output)
 
     def _command(self, line: str) -> None:
+        if not self.powered:
+            if line != "SO":
+                self.ignored.append(line)
+                return
+            self.powered, self.meter_baud = True, 1200      # it comes up at its power-on speed
         self.log.append(line)
         if self._deaf:
             return
@@ -319,6 +327,8 @@ class FakeFluke123Port:
             self._change_baud(int(argument))
             return
         self._acknowledge(0)
+        if name == "GD":
+            self.powered = False
         if name == "RI" and self.reset_resets_baud:
             self.meter_baud = 1200
         if name in _BINARY:
@@ -442,9 +452,9 @@ class FakeFluke123Port:
         time.sleep = interrupted
 
 
-def fake_link(*, mode: str = "scope", **port_kwargs: Any) -> SerialLink:
-    """An open `SerialLink` to a simulated meter."""
+def fake_link(*, mode: str = "scope", identify: bool = True, **port_kwargs: Any) -> SerialLink:
+    """An open `SerialLink` to a simulated meter (`identify=False`: opened without speaking to it)."""
     port = FakeFluke123Port(mode=mode, **port_kwargs)
     link = SerialLink(port.port, open_port=lambda *args, **kwargs: port)
-    link.open()
+    link.open(identify=identify)
     return link

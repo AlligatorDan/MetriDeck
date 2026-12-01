@@ -12,7 +12,7 @@ import pytest
 
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke.codec import split_waveform
-from freescope.instruments.fluke.link import _CHAR_GAP_S, _PAUSE_S, _QUIET_S, Reply, SerialLink
+from freescope.instruments.fluke.link import _CHAR_GAP_S, _PAUSE_S, _QUIET_S, _SETTLE_S, Reply, SerialLink
 from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
 
 from .wire import sent, sent_lines
@@ -911,7 +911,7 @@ def test_fake_keeps_clock_keypad_and_setup_registers():
     assert link.exchange("QS 3", Reply.SETUP) == sim_data("qs_scope.bin") == port.registers[3]
     link.exchange("RS 3", Reply.ACK)
     assert port.setup == sim_data("qs_scope.bin")
-    for command in ("AS", "TA", "CM", "DS", "GD", "SO"):
+    for command in ("AS", "TA", "CM", "DS"):               # GD and SO have tests of their own below
         assert link.exchange(command, Reply.ACK) == b""
     assert link.exchange("CV", Reply.LINE)
 
@@ -952,3 +952,114 @@ def test_a_spuriously_refused_baud_change_is_asked_again(when):
         port.reject_next = [1]
     link.close()
     assert port.meter_baud == 1200 and not port.is_open
+
+
+# ---- power: GD switches the meter off, SO switches it on ----------------------------------------------
+
+def test_the_fake_meter_that_is_off_answers_nothing_but_so():
+    port = FakeFluke123Port(powered_off=True)
+    for command in (b"ID\r", b"IS\r", b"PC 19200\r"):
+        port.write(command)
+    assert port.in_waiting == 0 and port.log == [] and port.ignored == ["ID", "IS", "PC 19200"]
+    port.write(b"SO\r")
+    assert port.read(2) == b"0\r" and port.log == ["SO"]
+    port.write(b"ID\r")
+    assert port.read(2) == b"0\r"                           # on again, at the power-on speed
+
+
+def test_the_fake_meter_goes_off_after_gd_and_comes_back_at_1200():
+    port = FakeFluke123Port(meter_baud=19200)
+    port.baudrate = 19200
+    port.write(b"GD\r")
+    assert port.read(2) == b"0\r"
+    port.write(b"ID\r")
+    assert port.in_waiting == 0 and port.ignored == ["ID"]
+    port.write(b"SO\r")
+    port.baudrate = 1200
+    assert port.meter_baud == 1200
+
+
+def test_power_off_goes_back_to_1200_baud_first_and_then_sends_gd_and_nothing_after():
+    port = FakeFluke123Port()
+    link = opened(port)
+    assert port.meter_baud == 19200
+    link.power_off()
+    assert port.meter_baud == 1200 and port.log[-3:] == ["PC 1200", "IS", "GD"] and not port.powered
+    log = list(port.log)
+    link.close()
+    assert port.log == log and port.ignored == [] and not port.is_open     # no restore attempt on an off meter
+
+
+def test_power_off_sends_gd_one_byte_at_a_time_like_any_command():
+    port = FakeFluke123Port()
+    link = opened(port)
+    port.writes.clear()
+    link.power_off()
+    assert b"\x11GD\r" in sent(port.writes) and [w for w in port.writes if w == b"G"] == [b"G"]
+    link.close()
+
+
+def test_power_off_does_not_send_gd_when_1200_baud_cannot_be_reached():
+    port = FakeFluke123Port()
+    link = opened(port)
+    port.fail_next_write_of = "PC 1200"
+    with pytest.raises(OSError):
+        link.power_off()
+    assert "GD" not in port.log and port.powered
+    link.close()
+
+
+def test_power_off_that_fails_still_leaves_nothing_to_restore():
+    port = FakeFluke123Port()
+    link = opened(port)
+    port.fail_next_write_of = "GD"
+    with pytest.raises(OSError):
+        link.power_off()
+    link.close()
+    assert port.log.count("PC 1200") == 1 and port.meter_baud == 1200       # the one before GD, no more
+
+
+def test_open_without_identifying_sends_nothing():
+    port = FakeFluke123Port(powered_off=True)
+    link = link_over(port)
+    link.open(identify=False)
+    assert port.writes == [] and port.baudrate == 1200 and link.identity == ""
+    link.close()
+    assert port.writes == [] and not port.is_open           # nothing to restore: the speed was never changed
+
+
+def test_power_on_sends_so_at_1200_and_identifies_nothing():
+    port = FakeFluke123Port(powered_off=True)
+    link = link_over(port)
+    link.open(identify=False)
+    link.power_on()
+    assert port.log == ["SO"] and port.powered and port.baudrate == 1200
+    link.close()
+    assert port.log == ["SO"] and not port.is_open
+
+
+def test_power_on_waits_the_settle_time_before_anything_more_is_sent(clock, monkeypatch):
+    port = FakeFluke123Port(powered_off=True)
+    times = []
+    write = port.write
+    monkeypatch.setattr(port, "write", lambda data: (times.append((time.monotonic(), bytes(data))), write(data))[1])
+    link = link_over(port)
+    link.open(identify=False)
+    link.power_on()
+    cr = [t for t, data in times if data == b"\r"][-1]
+    assert clock.now - cr >= _SETTLE_S
+    link.identify()                                         # only now is the meter asked who it is
+    assert link.identity.startswith("FLUKE 123") and port.meter_baud == 19200
+    assert port.log[:2] == ["SO", "ID"] and min(t for t, d in times if d == b"I") - cr >= _SETTLE_S
+    link.close()
+    assert port.meter_baud == 1200 and port.powered
+
+
+def test_power_on_that_the_meter_does_not_answer_says_what_to_check():
+    port = FakeFluke123Port(powered_off=True, meter_baud=19200)     # not at the speed the host uses
+    link = link_over(port)
+    link.open(identify=False)
+    with pytest.raises(ScopeTimeout, match="power adapter"):
+        link.power_on()
+    link.close()
+    assert not port.is_open
