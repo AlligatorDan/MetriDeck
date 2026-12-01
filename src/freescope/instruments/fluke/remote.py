@@ -19,29 +19,27 @@ from ...service.client import RemoteTransport
 from ...service.endpoint import Endpoint
 from ...service.protocol import FLUKE_COMMAND, check_cancel
 from ..registry import HANTEK, normalize_port
-from .link import _REPLY_DEADLINE_S, _SCREEN_DEADLINE_S, FlukeLink, Reply
+from .link import FlukeLink, Reply, worst_case_s
 
-# The link sends a command up to four times (the first, then a resend after each of three refusals or
-# silences), and each try may last the whole reply deadline. The margin covers the pauses and ESC drains
-# between the tries, and opening the port.
-EXCHANGE_ATTEMPTS = 4
-EXCHANGE_MARGIN_S = 20.0
-IDENTITY_BUDGET_S = 40.0            # it may have to open the port
-PROGRAM_SETUP_BUDGET_S = 40.0
-SETTLE_COMMAND_BUDGET_S = 40.0
-RESYNC_BUDGET_S = 40.0
-POWER_OFF_BUDGET_S = 40.0
+# Each budget is the link's own worst case for what the service does for that request (`worst_case_s` has the
+# arithmetic). `attempts`: the commands that may each last their reply deadline and then drain. `sessions`: the
+# open before the op, then each resync or restore of 1200 baud, the close of a link that lost the meter's speed
+# included, which is over before the reply is sent.
+IDENTITY_BUDGET_S = worst_case_s(Reply.LINE, attempts=0, sessions=2)         # open; if it fails, its close
+# PS, then the block (its write and its acknowledge each have 10 s, and a drain follows a failure)
+PROGRAM_SETUP_BUDGET_S = worst_case_s(Reply.ACK, attempts=3, sessions=3)     # open, resync, close
+SETTLE_COMMAND_BUDGET_S = worst_case_s(Reply.ACK, attempts=1, sessions=3)    # RI or DS; open, resync, close
+RESYNC_BUDGET_S = worst_case_s(Reply.ACK, attempts=0, sessions=3)            # open, resync, close
+POWER_OFF_BUDGET_S = worst_case_s(Reply.ACK, attempts=1, sessions=3)         # GD; open, 1200 baud, close
 
 _OLD_SERVICE = ("the running FreeScope service is older than this FreeScope; restart it "
                 "(freescope-service --stop)")
 
 
 def exchange_budget_s(reply: Reply, timeout_s: float | None = None) -> float:
-    """The budget of one exchange: 60 s for most replies, 260 s for a screen (`timeout_s`: the reply
-    deadline asked for, if not the link's own)."""
-    if timeout_s is None:
-        timeout_s = _SCREEN_DEADLINE_S if reply is Reply.SCREEN else _REPLY_DEADLINE_S
-    return EXCHANGE_ATTEMPTS * timeout_s + EXCHANGE_MARGIN_S
+    """The budget of one exchange, every try of it and the open before it: about 8 minutes for most replies and
+    11 for a screen (`timeout_s`: the reply deadline asked for, if not the link's own)."""
+    return worst_case_s(reply, timeout_s)
 
 
 class ServiceFlukeLink(FlukeLink):

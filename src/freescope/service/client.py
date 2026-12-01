@@ -149,9 +149,8 @@ class RemoteTransport:
                                 raise socket.timeout("timed out")
                         if not unbounded:
                             deadline = time.monotonic() + self._socket_timeout()
-                        elif started:                   # a reply cut off half way must not outlast it
-                            self._sock.settimeout(max(deadline - time.monotonic(), _POLL_S))
-                        reply, data = recv_msg(self._sock)
+                        # once started, the deadline holds for the whole of each frame, however it trickles in
+                        reply, data = recv_msg(self._sock, deadline if started else None)
                         if "ok" in reply:
                             break
                         if "waiting" in reply:

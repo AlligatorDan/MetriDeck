@@ -6,6 +6,7 @@ import re
 import socket
 import struct
 import threading
+import time
 from collections.abc import Callable
 
 from ..errors import (DsoError, FlukeRejected, NoTrigger, Preempted, ProtocolError, ScopeBusy,
@@ -53,9 +54,18 @@ def send_msg(sock: socket.socket, header: dict, payload: bytes = b"") -> None:
     sock.sendall(struct.pack(">II", len(head), len(payload)) + head + payload)
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _time_left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:                               # (a timeout of 0 would make the socket non-blocking)
+        raise socket.timeout("timed out")
+    return left
+
+
+def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes:
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None:
+            sock.settimeout(_time_left(deadline))
         chunk = sock.recv(n - len(buf))
         if not chunk:
             raise ConnectionError("connection closed mid-frame")
@@ -63,24 +73,24 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def recv_header(sock: socket.socket) -> tuple[dict, int]:
+def recv_header(sock: socket.socket, deadline: float | None = None) -> tuple[dict, int]:
     """Read a frame's header and the length of its payload; the payload is read separately.
 
     Split so the caller can check the token before a payload of the announced size is allocated.
     """
-    hlen, plen = struct.unpack(">II", _recv_exact(sock, 8))
+    hlen, plen = struct.unpack(">II", _recv_exact(sock, 8, deadline))
     if hlen > MAX_HEADER or plen > MAX_PAYLOAD:
         raise ConnectionError(f"frame too large (header {hlen}, payload {plen})")
     try:
-        header = json.loads(_recv_exact(sock, hlen).decode("utf-8"))
+        header = json.loads(_recv_exact(sock, hlen, deadline).decode("utf-8"))
     except ValueError as e:
         raise ConnectionError(f"bad header: {e}") from e
     return header, plen
 
 
-def recv_payload(sock: socket.socket, n: int) -> bytes:
+def recv_payload(sock: socket.socket, n: int, deadline: float | None = None) -> bytes:
     """Read a frame's payload (n bytes)."""
-    return _recv_exact(sock, n) if n else b""
+    return _recv_exact(sock, n, deadline) if n else b""
 
 
 def drain_payload(sock: socket.socket, n: int) -> None:
@@ -89,9 +99,15 @@ def drain_payload(sock: socket.socket, n: int) -> None:
         n -= len(_recv_exact(sock, min(n, 8192)))
 
 
-def recv_msg(sock: socket.socket) -> tuple[dict, bytes]:
-    header, plen = recv_header(sock)
-    return header, recv_payload(sock, plen)
+def recv_msg(sock: socket.socket, deadline: float | None = None) -> tuple[dict, bytes]:
+    """One frame. With `deadline` (a `time.monotonic` time) the whole frame must have arrived by then: each
+    receive gets only the time left (the socket's timeout is changed), and `socket.timeout` is raised for a
+    frame that is not complete in time. Without it, the socket's own timeout applies to each receive."""
+    header, plen = recv_header(sock, deadline)
+    payload = recv_payload(sock, plen, deadline)
+    if deadline is not None:
+        _time_left(deadline)
+    return header, payload
 
 
 def error_header(exc: BaseException) -> dict:

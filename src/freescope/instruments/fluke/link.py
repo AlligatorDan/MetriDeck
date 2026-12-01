@@ -31,6 +31,9 @@ _READ_BASE_S = 3.0             # per read, plus the time its bytes take on the w
 _SCREEN_FIRST_BYTE_S = 15.0    # the meter takes a while to start a screen dump
 _PAUSE_S = 0.2                 # after a line reply or a baud switch the meter needs a moment
 _QUIET_S = 1.5                 # no byte for this long: an abandoned transfer has ended (QP pauses ~1 s)
+_ABORT_LIMIT_S = _SCREEN_DEADLINE_S         # an abort drains for at most this long: a whole screen
+_SPEEDS_SEARCHED = 3           # open, resync and the recovery of 1200 baud each look for the meter at up to 3
+_IDS_PER_SPEED = 2             # ... and a recovery asks a silent one twice at each
 _STATUS_PAUSE_S = 0.3         # before asking ST why a command was rejected
 _SETTLE_S = 2.0                # after a setup block, DS and RI: the meter must not hear anything meanwhile
 _SETTLING_COMMANDS = ("DS", "RI")
@@ -59,6 +62,49 @@ class Reply(enum.Enum):
     BLOCKS = "blocks"    # QW: `#0` blocks, `,` between them, final CR
     SETUP = "setup"      # QS: `#0`, nodes, final CR
     SCREEN = "screen"    # QP: `<digits>,` and Epson graphics up to the footer
+
+
+def session_allowance_s() -> float:
+    """What finding the meter and agreeing on a speed with it may take once: an open with its identification, a
+    resync, or the restore of 1200 baud when a link is closed.
+
+    One whole drain of what an earlier transfer or session left running (_ABORT_LIMIT_S, 60 s); at each of 3
+    speeds 2 unanswered `ID`s, each its probe deadline and the quiet that ends the abort after it
+    (3 x 2 x (3 + 1.5) = 27 s); one `PC` (3 + 0.2 s); and the proof of the new speed, 4 tries that each wait
+    for the acknowledge and the reply and then abort (4 x (2 + 3 + 1.5) = 26 s, and 2.1 s of pauses between
+    them): 118.3 s.
+
+    It is not the time on a line that never falls quiet, where every one of those aborts would drain for its
+    whole 60 s: a session is allowed one such drain."""
+    unanswered_id = _PROBE_S + _QUIET_S
+    proof = (1 + len(_RETRY_PAUSES_S)) * (_CONFIRM_S + _PROBE_S + _QUIET_S) + sum(_RETRY_PAUSES_S)
+    return _ABORT_LIMIT_S + _SPEEDS_SEARCHED * _IDS_PER_SPEED * unanswered_id + _PROBE_S + _PAUSE_S + proof
+
+
+def worst_case_s(reply: Reply, timeout_s: float | None = None, *, attempts: int | None = None,
+                 sessions: int = 1) -> float:
+    """How long one operation on a meter may take while the link is still recovering by its own bounded paths:
+    what a caller's watchdog must outlast.
+
+        attempts x (the reply deadline + the longest drain of the abort that may end that try)
+        + the pauses between the tries
+        + after a refusal, the `ST` that asks why: its pause, its deadline and its abort
+        + the settle time after an action
+        + sessions x `session_allowance_s()`: the open before the operation, and each resync or restore of
+          1200 baud (the close of a link that lost the meter's speed included)
+
+    The reply deadline is `timeout_s`, else the link's own for `reply`: 60 s for a screen, 10 s otherwise.
+    `attempts`: how many tries, each with its deadline and drain (None: as `exchange` makes them, the first and
+    a resend after each of 3 refusals or silences).
+
+    For an exchange: 4 x (10 + 60) + 2.1 + (0.3 + 10 + 60) + 2 + 118.3 = 472.7 s; a screen, 672.7 s."""
+    if timeout_s is None:
+        timeout_s = _SCREEN_DEADLINE_S if reply is Reply.SCREEN else _REPLY_DEADLINE_S
+    if attempts is None:
+        attempts = 1 + len(_RETRY_PAUSES_S)
+    refusal = _STATUS_PAUSE_S + _REPLY_DEADLINE_S + _ABORT_LIMIT_S
+    return (attempts * (timeout_s + _ABORT_LIMIT_S) + sum(_RETRY_PAUSES_S) + refusal + _SETTLE_S
+            + sessions * session_allowance_s())
 
 
 class _Refused(ProtocolError):
@@ -524,7 +570,7 @@ class SerialLink:
 
         try:
             hold(self._port.write, _ESC + _XON)     # ESC first: it also ends the wait for a PS block
-            deadline = time.monotonic() + (_SCREEN_DEADLINE_S if limit_s is None else limit_s)
+            deadline = time.monotonic() + (_ABORT_LIMIT_S if limit_s is None else limit_s)
             if reply is Reply.SCREEN and not started:
                 self._await_screen_start(deadline, acked, read_for)
             while (left := deadline - time.monotonic()) > 0:

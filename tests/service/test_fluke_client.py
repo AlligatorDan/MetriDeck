@@ -12,6 +12,7 @@ import os
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from numpy.testing import assert_array_equal, assert_equal  # loading it starts a subprocess
@@ -19,11 +20,12 @@ from numpy.testing import assert_array_equal, assert_equal  # loading it starts 
 from freescope.errors import DsoError, FlukeRejected, ScopeBusy, ScopeTimeout
 from freescope.instruments.fluke import Fluke123, remote
 from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke.link import Reply, SerialLink
+from freescope.instruments.fluke.link import Reply, SerialLink, worst_case_s
 from freescope.instruments.fluke.remote import ServiceFlukeLink
 from freescope.instruments.fluke.sim123 import fake_link
 from freescope.service import client as client_module
 from freescope.service import launch
+from freescope.service import protocol as protocol_module
 from freescope.service.client import RemoteTransport
 from freescope.service.endpoint import Endpoint, remove_endpoint, write_endpoint
 from freescope.service.protocol import recv_msg, send_msg
@@ -388,9 +390,13 @@ def test_each_op_sends_its_request_budget():
     link.resync()
     link.power_off()
     assert [(h["op"], budget) for h, _, budget in transport.calls] == [
-        ("fluke_exchange", 60.0), ("fluke_exchange", 60.0), ("fluke_exchange", 260.0),
-        ("fluke_exchange", 140.0), ("fluke_identity", 40.0), ("fluke_program_setup", 40.0),
-        ("fluke_settle_command", 40.0), ("fluke_resync", 40.0), ("fluke_power_off", 40.0)]
+        ("fluke_exchange", worst_case_s(Reply.LINE)), ("fluke_exchange", worst_case_s(Reply.BLOCKS)),
+        ("fluke_exchange", worst_case_s(Reply.SCREEN)), ("fluke_exchange", worst_case_s(Reply.ACK, 30)),
+        ("fluke_identity", remote.IDENTITY_BUDGET_S), ("fluke_program_setup", remote.PROGRAM_SETUP_BUDGET_S),
+        ("fluke_settle_command", remote.SETTLE_COMMAND_BUDGET_S), ("fluke_resync", remote.RESYNC_BUDGET_S),
+        ("fluke_power_off", remote.POWER_OFF_BUDGET_S)]
+    budgets = [budget for _, _, budget in transport.calls]
+    assert budgets[2] > budgets[0] and budgets[3] > budgets[0]     # a longer reply deadline, a longer budget
     assert transport.calls[1][0] == {"op": "fluke_exchange", "command": "QW 11", "reply": "BLOCKS",
                                      "timeout_s": None, "retry_rejected": True}
     assert [p for h, p, _ in transport.calls if h["op"] == "fluke_program_setup"] == [b"block"]
@@ -724,6 +730,91 @@ def test_request_past_its_deadline_drops_the_connection(monkeypatch, sent):
             request.get(5)
         with pytest.raises(DsoError, match="^lost connection"):
             transport._request({"op": "x"})
+
+
+def frame(header: dict, payload: bytes = b"") -> bytes:
+    """One frame as it goes over the wire."""
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        send_msg(ours, header, payload)
+        ours.shutdown(socket.SHUT_WR)
+        out = bytearray()
+        while chunk := theirs.recv(65536):
+            out += chunk
+    return bytes(out)
+
+
+def test_a_reply_that_trickles_past_the_deadline_is_refused(monkeypatch):
+    """Each piece arrives well within the time that was left when the first one did."""
+    monkeypatch.setattr(client_module, "_MIN_SOCKET_TIMEOUT_S", 20.0)
+    data = frame({"ok": True}, bytes(300))
+    pieces = [data[:4], data[4:-200], data[-200:-100], data[-100:]]
+
+    def script(sock, done):
+        send_msg(sock, {"started": True})
+        for piece, gap in zip(pieces, (0.15, 0.2, 0.2, 0.2)):     # the last one at 0.75 s of a 0.6 s budget
+            done.wait(gap)
+            with contextlib.suppress(OSError):
+                sock.sendall(piece)
+
+    with scripted_service(script) as transport:
+        request = Bg(lambda: transport._request({"op": "fluke_x"}, deadline_s=0.6))
+        with pytest.raises(ScopeTimeout, match="did not finish fluke_x within 0.6 s"):
+            request.get(5)
+        with pytest.raises(DsoError, match="^lost connection"):
+            transport._request({"op": "x"})
+
+
+class TimedSocket:
+    """`recv` hands out one piece of a frame per call, and takes `step_s` of simulated time to do it."""
+
+    def __init__(self, pieces, step_s):
+        self.pieces, self.step_s = list(pieces), step_s
+        self.now = 100.0
+        self.timeouts: list[float] = []
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+    def recv(self, n):
+        self.now += self.step_s
+        piece = self.pieces.pop(0)
+        if len(piece) > n:
+            self.pieces.insert(0, piece[n:])
+        return piece[:n]
+
+
+def timed_socket(monkeypatch, step_s):
+    data = frame({"ok": True}, bytes(30))
+    sock = TimedSocket([data[:8], data[8:-30], data[-30:-10], data[-10:]], step_s)
+    monkeypatch.setattr(protocol_module, "time", SimpleNamespace(monotonic=lambda: sock.now))
+    return sock
+
+
+def test_each_receive_of_a_frame_gets_only_the_time_left(monkeypatch):
+    sock = timed_socket(monkeypatch, 1.0)
+    assert protocol_module.recv_msg(sock, deadline=110.0) == ({"ok": True}, bytes(30))
+    assert sock.timeouts == [10.0, 9.0, 8.0, 7.0]
+
+
+def test_a_frame_whose_last_bytes_come_late_is_refused(monkeypatch):
+    sock = timed_socket(monkeypatch, 1.0)
+    with pytest.raises(socket.timeout):
+        protocol_module.recv_msg(sock, deadline=103.5)          # the fourth receive returns at 104
+    assert sock.pieces == []
+
+
+def test_nothing_more_is_received_once_the_deadline_has_passed(monkeypatch):
+    sock = timed_socket(monkeypatch, 1.0)
+    with pytest.raises(socket.timeout):
+        protocol_module.recv_msg(sock, deadline=101.5)
+    assert len(sock.pieces) == 2 and all(t > 0 for t in sock.timeouts)   # never a non-blocking socket
+
+
+def test_a_frame_without_a_deadline_is_received_as_before(monkeypatch):
+    sock = timed_socket(monkeypatch, 1000.0)
+    assert protocol_module.recv_msg(sock) == ({"ok": True}, bytes(30))
+    assert sock.timeouts == []
 
 
 # ---- direct -----------------------------------------------------------------------------------------
