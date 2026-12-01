@@ -103,26 +103,35 @@ def test_a_load_that_did_not_happen_is_made_once_more(hardware, meter, tmp_path,
     assert meter._link._port.setup != OTHER                 # the owner's setup is back
 
 
-def test_an_unreadable_meter_gets_the_load_anyway(hardware, meter, tmp_path, monkeypatch):
-    real_setup, real_load, port = meter.setup, meter.load_setup, meter._link._port
+@pytest.mark.parametrize("first_load", ["worked", "unheard", "never sent"])
+def test_an_unreadable_meter_is_not_sent_the_block_again(hardware, meter, tmp_path, monkeypatch, first_load):
+    """With QS unanswered nobody knows whether the meter holds the owner's setup, and every PS changes nodes 17
+    and 27: the block stays unsent, and the saved file is named for a manual load. (The first load: accepted and
+    answered, accepted but the answer was lost, or refused before anything was sent.)"""
+    real_setup, real_load = meter.setup, meter.load_setup
     state = {"loads": 0}
 
     def load(path):
         state["loads"] += 1
-        if state["loads"] == 1:
-            raise RuntimeError("no answer")
+        if first_load == "never sent" and state["loads"] == 1:
+            raise ValueError("refused before anything was sent")
         real_load(path)
+        if first_load == "unheard" and state["loads"] == 1:
+            raise RuntimeError("the cable was pulled")
 
-    def setup_unreadable(*args):
-        if state["loads"] == 1:
+    def setup(*args):
+        if state["loads"] >= 1:
             raise RuntimeError("QS unanswered")
         return real_setup(*args)
 
     monkeypatch.setattr(meter, "load_setup", load)
-    monkeypatch.setattr(meter, "setup", setup_unreadable)
-    with pytest.raises(RuntimeError, match="no answer"):
-        run_roundtrip(hardware, meter, tmp_path)
-    assert state["loads"] == 2 and port.setup != OTHER
+    monkeypatch.setattr(meter, "setup", setup)
+    notes = []
+    with pytest.raises((RuntimeError, ValueError)):
+        hardware.test_hw_setup_save_restore_roundtrip(meter, tmp_path, notes.append)
+    assert state["loads"] == 1 and block_loads(meter) == (0 if first_load == "never sent" else 1)
+    saved = next(path for path in tmp_path.iterdir() if path.name.startswith("fluke123-owner-setup"))
+    assert any("MAY NOT BE RESTORED" in note and "setup load" in note and str(saved) in note for note in notes)
 
 
 def test_a_failed_restore_says_how_to_do_it_by_hand(hardware, meter, tmp_path, monkeypatch):

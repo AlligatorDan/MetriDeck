@@ -283,19 +283,25 @@ def test_hw_trend_download(meter, tell):
 
 def _put_owner_setup_back(meter: Fluke123, saved: Path, owner_text: str, tell) -> None:
     """After a round trip that did not finish cleanly. Every PS changes the meter's nodes 17 and 27, so the
-    block is sent again only if the meter does not already hold the owner's setup: its text is read first
-    (a load whose outcome is unknown may have worked). A meter that cannot be read gets the load."""
+    block is sent again only if a QS that was answered shows a setup other than the owner's (a load whose
+    outcome is unknown may have worked). If QS cannot be read, nothing is sent: the saved file is named so
+    that the owner can load it by hand."""
     try:
         if meter.setup().text == owner_text:
             return
-    except Exception:                       # noqa: BLE001 - cannot tell: load it
-        pass
+    except Exception:                       # noqa: BLE001 - cannot tell whether it is there
+        _say_how_to_restore(saved, tell)
+        return
     try:
         meter.load_setup(saved)
     except BaseException:
-        tell("THE METER'S SETUP MAY NOT BE RESTORED. Once it answers again run: "
-             f'freescope-cli fluke --port {PORT} setup load "{saved}"')
+        _say_how_to_restore(saved, tell)
         raise
+
+
+def _say_how_to_restore(saved: Path, tell) -> None:
+    tell("THE METER'S SETUP MAY NOT BE RESTORED. Once it answers again run: "
+         f'freescope-cli fluke --port {PORT} setup load "{saved}"')
 
 
 def test_hw_setup_save_restore_roundtrip(meter, artifacts, tell):
@@ -303,8 +309,9 @@ def test_hw_setup_save_restore_roundtrip(meter, artifacts, tell):
 
     Changes the meter: sends DS (default setup) and PS (the saved block, byte for byte) to the real meter.
     The owner's setup is saved to a file first. If anything goes wrong before the load was verified, it is
-    sent back (once, and only if the meter does not already show it); otherwise it is not sent a second time,
-    because each PS changes nodes 17 and 27.
+    sent back (once, and only if a QS that was answered shows a different setup; if QS cannot be read it is not
+    sent, and the saved file is named instead); otherwise it is not sent a second time, because each PS
+    changes nodes 17 and 27.
     Change something from the defaults first (for example the A range), or the test skips.
     """
     _need_scope_mode(meter)
@@ -349,8 +356,7 @@ def test_hw_reset_baud(meter, monkeypatch, artifacts, tell):
         try:
             meter.load_setup(saved)
         except BaseException:
-            tell("THE METER'S SETUP MAY NOT BE RESTORED. Once it answers again run: "
-                 f'freescope-cli fluke --port {PORT} setup load "{saved}"')
+            _say_how_to_restore(saved, tell)
             raise
 
 
