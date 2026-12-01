@@ -38,8 +38,8 @@ def _signed(byte: int) -> int:
 
 
 def _scaled(data: bytes) -> Decimal | None:
-    """byte 1 x 10^(byte 2 as a signed int8), or None when the node is too short."""
-    return Decimal(data[1]).scaleb(_signed(data[2])) if len(data) >= 3 else None
+    """byte 1 x 10^(byte 2 as a signed int8), or None when the node is not 3 bytes or byte 1 is 0."""
+    return Decimal(data[1]).scaleb(_signed(data[2])) if len(data) == 3 and data[1] else None
 
 
 def _channel(nodes: dict[int, bytes], node: int) -> tuple[str, str] | None:

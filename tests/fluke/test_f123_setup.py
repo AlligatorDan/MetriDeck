@@ -147,8 +147,9 @@ def test_a_saved_setup_without_settings_still_loads(meter, wire, saved):
     data = contents(saved)
     del data["settings"]
     saved.write_text(json.dumps(data), encoding="utf-8")
+    wire.clear()
     meter.load_setup(saved)
-    assert "PS" in port_of(meter).log
+    assert wire == [b"\x11PS\r", SCOPE]                     # the block, verbatim
 
 
 @pytest.mark.parametrize("name, expected", [

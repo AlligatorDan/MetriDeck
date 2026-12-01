@@ -98,6 +98,8 @@ def test_the_rebuild_helper_is_faithful():
     ({14: b"\x00\x20\x00"}, "A range", "unknown (0x002000)"),
     ({24: b"\x00\x01\x00"}, "B range", "unknown (0x000100)"),
     ({102: b"\x02"}, "Trigger source", "unknown (0x02)"),
+    ({111: b"\x00\x00\xfd"}, "Timebase", "unknown (0x0000fd)"),
+    ({111: b"\x00\x05\xfd\x00"}, "Timebase", "unknown (0x0005fd00)"),
 ])
 def test_an_unseen_code_is_shown_as_unknown_not_guessed(edits, key, shown):
     assert decode_settings(rebuild(BASE, edits))[key] == shown
