@@ -1,0 +1,314 @@
+"""The Capture tab's left-hand instrument list, and the page it switches between.
+
+One row per configured instrument (plus "All instruments" and "Add instrument"), a dot for what the service
+says about it, and a stack holding the Hantek's page - today's `CaptureTab`, unchanged - and one `FlukePanel`
+per configured meter. The window talks to this page: which instrument is showing, what its plot is, and what
+has to be closed when the window closes.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
+
+from ..instruments.models import MODELS
+from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
+from . import colours
+from .fluke_panel import FlukePanel
+from .status import StatusView, instrument_view, view
+
+BENCH = "*bench*"                 # the selection that means "show every instrument"; no registry id has a *
+BENCH_LABEL = "All instruments"
+ADD_LABEL = "+ Add instrument…"
+LIST_WIDTH = 200                  # the mockup's narrow column: model, port and a dot
+WORKER_WAIT_S = 2.0               # one try at stopping a meter thread before trying again
+WORKER_TRIES = 4                  # then the window closes anyway: a stuck thread is logged, not waited on
+
+
+def _dot_pixmap(colour: str, dark: bool) -> QPixmap:
+    """The list's status dot, in the same colours the status bar uses."""
+    pm = QPixmap(14, 14)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor(colours.trace(colour, dark)))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(1, 1, 12, 12)
+    p.end()
+    return pm
+
+
+class InstrumentList(QListWidget):
+    """The rows: "All instruments", one per configured instrument, and "+ Add instrument…"."""
+
+    add_requested = Signal()
+    selected = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._views: dict[str, StatusView] = {}
+        self._dark = True
+        self._ident = HANTEK.id           # what is showing, so "Add instrument" can put it back
+        self.currentRowChanged.connect(self._on_current_row)
+
+    def labels(self) -> list[str]:
+        return [self.item(row).text() for row in range(self.count())]
+
+    def ids(self) -> list[str | None]:
+        """What each row is: an instrument id, `BENCH`, or None for the "Add instrument" row."""
+        return [self.item(row).data(Qt.UserRole) for row in range(self.count())]
+
+    def current_id(self) -> str | None:
+        row = self.currentRow()
+        return None if row < 0 else self.ids()[row]
+
+    def set_instruments(self, items: list[InstrumentConfig]) -> None:
+        """Rebuild the rows from the instrument list, keeping the selection where it still exists."""
+        wanted = {BENCH: BENCH_LABEL, HANTEK.id: MODELS[HANTEK.model].display_name}
+        for config in items:
+            if config.id != HANTEK.id:
+                wanted[config.id] = f"{MODELS[config.model].display_name} · {config.port}"
+        was = self._ident
+        self.blockSignals(True)
+        self.clear()
+        for ident, label in wanted.items():
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, ident)
+            self.addItem(item)
+        add = QListWidgetItem(ADD_LABEL)
+        self.addItem(add)
+        self.blockSignals(False)
+        self._select_row(was if was in wanted else HANTEK.id)
+        self._repaint_rows()
+
+    def select(self, ident: str) -> None:
+        """Show `ident` (the same thing a click on its row does)."""
+        self._select_row(ident)
+
+    def set_status(self, status: dict | None, me_pid: int) -> None:
+        """The dots and tooltips: the Hantek from `view`, every meter from its own slot in the service's
+        protocol-2 status."""
+        self._views = {HANTEK.id: view(status, me_pid)}
+        instruments = (status or {}).get("instruments") or {}
+        for ident in self.ids():
+            if ident not in (BENCH, HANTEK.id, None):
+                self._views[ident] = instrument_view(instruments.get(ident), me_pid)
+        self._repaint_rows()
+
+    def state_of(self, ident: str) -> str:
+        return self._views[ident].color if ident in self._views else "green"
+
+    def tooltip_of(self, ident: str) -> str:
+        return self._views[ident].text if ident in self._views else ""
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = dark
+        self._repaint_rows()
+
+    # ---- internals ---------------------------------------------------------------------------------
+    def _repaint_rows(self) -> None:
+        for row, ident in enumerate(self.ids()):
+            item = self.item(row)
+            if ident is None:                       # "Add instrument…": no instrument, no dot
+                item.setIcon(QIcon())
+                item.setToolTip("Add a meter to the instrument list")
+                continue
+            if ident == BENCH:
+                item.setIcon(QIcon())
+                item.setToolTip("Every instrument at once")
+                continue
+            shown = self._views.get(ident)
+            if shown is None:
+                item.setIcon(QIcon(_dot_pixmap("green", self._dark)))
+                item.setToolTip("")
+                continue
+            item.setIcon(QIcon(_dot_pixmap(shown.color, self._dark)))
+            item.setToolTip(f"{item.text()}: {shown.text}")
+
+    def _select_row(self, ident: str) -> None:
+        for row, row_ident in enumerate(self.ids()):
+            if row_ident == ident:
+                self.setCurrentRow(row)
+                return
+
+    def _on_current_row(self, row: int) -> None:
+        ident = self.current_id()
+        if ident is None:                           # "Add instrument…": ask, and put the page back
+            self._select_row(self._ident)
+            self.add_requested.emit()
+            return
+        self._ident = ident
+        self.selected.emit(ident)
+
+
+class InstrumentsPage(QWidget):
+    """The Capture tab: the list, and the page of whichever instrument it shows."""
+
+    capture_saved = Signal(object)          # whatever the visible page saved
+    message = Signal(str)
+    selected = Signal(str)
+    add_requested = Signal()
+
+    def __init__(self, capture_tab, library, make_fluke_worker: Callable[[str], object],
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.capture_tab = capture_tab
+        self.library = library
+        self._make_worker = make_fluke_worker
+        self.panels: dict[str, QWidget] = {HANTEK.id: capture_tab}
+        self._configs: dict[str, InstrumentConfig] = {}
+        self._selected = HANTEK.id
+        self._stopped: set[int] = set()              # meter workers already shut down, so we do not ask twice
+        self._closing: list[QWidget] = []            # panels whose meter thread has not stopped yet
+
+        self.instrument_list = InstrumentList()
+        self.instrument_list.setMinimumWidth(LIST_WIDTH)
+        self.instrument_list.setMaximumWidth(LIST_WIDTH)
+        self.stack = QStackedWidget()
+        self.bench_page = _BenchPage()
+        self.stack.addWidget(self.bench_page)
+        self.stack.addWidget(capture_tab)
+        layout = QHBoxLayout(self)
+        layout.addWidget(self.instrument_list)
+        layout.addWidget(self.stack, 1)
+
+        self.instrument_list.selected.connect(self.select)
+        self.instrument_list.add_requested.connect(self.add_requested)
+        capture_tab.capture_saved.connect(self.capture_saved)
+        capture_tab.message.connect(self.message)
+        self.reload()
+        self.select(HANTEK.id)
+
+    # ---- what is showing ---------------------------------------------------------------------------
+    def current(self) -> str:
+        return self._selected
+
+    def select(self, ident: str) -> None:
+        page = self.bench_page if ident == BENCH else self.panels.get(ident)
+        if page is None:                            # its instrument went away: the Hantek is always there
+            ident, page = HANTEK.id, self.panels[HANTEK.id]
+        self._selected = ident
+        self.stack.setCurrentWidget(page)
+        self.instrument_list.select(ident)
+        self.selected.emit(ident)
+
+    def visible_plot(self):
+        """The plot the View menu's Fit and Scope view work on."""
+        page = self.panels.get(self._selected)
+        return getattr(page, "view", None) or self.capture_tab.view
+
+    def workers(self) -> list[object]:
+        return [panel.worker for ident, panel in self.panels.items() if ident != HANTEK.id]
+
+    def display_name(self, ident: str) -> str:
+        """What an instrument is called in a sentence: "Fluke 123", not its id or its port."""
+        config = self._configs.get(ident)
+        return MODELS[config.model].display_name if config is not None else ident
+
+    def capture_in_progress(self) -> bool:
+        """A meter is mid-transfer or mid-save: the window asks before it closes."""
+        return any(panel.capture_in_progress() for ident, panel in self.panels.items() if ident != HANTEK.id)
+
+    # ---- the instruments themselves ----------------------------------------------------------------
+    def reload(self) -> None:
+        """Reread the instrument list: a new meter gets a panel, one that went away or changed its model or
+        port is shut down and rebuilt, and one that is untouched keeps its panel, its worker and its plot."""
+        self.set_instruments(load_instruments())
+
+    def set_instruments(self, items: list[InstrumentConfig]) -> None:
+        wanted = {config.id: config for config in items if config.id != HANTEK.id}
+        stale: set[str] = set()
+        for ident, panel in self.panels.items():
+            if ident == HANTEK.id:
+                continue
+            config, was = wanted.get(ident), self._configs.get(ident)
+            if (config is None or not self._is_meter(config.model)
+                    or (was.model, was.port) != (config.model, config.port)):
+                stale.add(ident)
+        for ident in sorted(stale):
+            self._close_panel(ident)
+        for ident, config in wanted.items():
+            if self._is_meter(config.model) and ident not in self.panels:
+                self._add_panel(config)
+        self._configs = {config.id: config for config in items}
+        self.instrument_list.set_instruments(items)
+        self.instrument_list.select(self._selected)
+        if self._selected not in (BENCH, *self.panels):
+            self.select(HANTEK.id)
+
+    @staticmethod
+    def _is_meter(model: str) -> bool:
+        return MODELS[model].connection == "serial"
+
+    def _add_panel(self, config: InstrumentConfig) -> None:
+        panel = FlukePanel(config, self.library, self._make_worker(config.id))
+        panel.capture_saved.connect(self.capture_saved)
+        panel.message.connect(self.message)
+        self.panels[config.id] = panel
+        self.stack.addWidget(panel)
+
+    def _close_panel(self, ident: str) -> None:
+        panel = self.panels.pop(ident, None)
+        if panel is None:
+            return
+        self.stack.removeWidget(panel)
+        self._stop_worker(panel)                    # no capture may arrive after the saves are drained
+        panel.shutdown()
+        panel.hide()
+        if getattr(panel.worker, "qthread", None) is not None and not panel.worker.qthread.isFinished():
+            self._closing.append(panel)             # its saves are still its own until its thread stops
+
+    def _stop_worker(self, panel) -> bool:
+        """Stop one meter's thread. Its own `shutdown` cuts any call it is waiting on short, so this returns
+        quickly even mid-transfer; a worker is only ever stopped once."""
+        worker = panel.worker
+        if id(worker) in self._stopped:
+            return True
+        for _ in range(WORKER_TRIES):
+            if worker.shutdown(WORKER_WAIT_S):
+                self._stopped.add(id(worker))
+                return True
+        self.message.emit(f"{panel.instrument_id}: its meter is still answering; FreeScope closed anyway")
+        return False
+
+    # ---- status, theme and closing -----------------------------------------------------------------
+    def set_status(self, status: dict | None, me_pid: int) -> None:
+        self.instrument_list.set_status(status, me_pid)
+        instruments = (status or {}).get("instruments") or {}
+        for ident, panel in self.panels.items():
+            if ident != HANTEK.id:
+                panel.set_status(instruments.get(ident), me_pid)
+
+    def apply_theme(self, dark: bool) -> None:
+        self.instrument_list.apply_theme(dark)
+        for ident, panel in self.panels.items():
+            if ident != HANTEK.id:
+                panel.apply_theme(dark)
+
+    def stop_workers(self) -> bool:
+        """Stop every meter thread. The window does this before it drains the saves, so a capture cannot
+        arrive after that. False: one of them is still talking to its meter."""
+        return all(self._stop_worker(panel) for ident, panel in sorted(self.panels.items())
+                   if ident != HANTEK.id)
+
+    def shutdown(self) -> None:
+        """Close the page: every meter's thread is stopped first, so no capture can arrive after the saves
+        are drained, then every page is left to finish the saves it started."""
+        self.stop_workers()
+        for panel in list(self.panels.values()) + self._closing:
+            panel.shutdown()
+
+
+class _BenchPage(QWidget):
+    """The "All instruments" page. Task 4 replaces it with the bench view; until then it says what comes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        layout = QVBoxLayout(self)
+        label = QLabel("Every instrument FreeScope is set up to use will be listed here, "
+                       "with one Capture all button.")
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        layout.addStretch(1)

@@ -1,6 +1,7 @@
 ﻿"""Isolated first-run demonstration data and controls."""
 from __future__ import annotations
 
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,22 +9,40 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from ..instruments.registry import HANTEK, InstrumentConfig, instruments_path
 from ..waveform import Capture, Trace
 from .config import DeskConfig
 from .library import Library
+
+# The demo's instrument list, and the meter its own service simulates. The port is only a label here: the demo
+# service answers it with a simulated meter, and the demo's list is separate from the owner's.
+HANTEK_ENTRY = HANTEK
+SIMULATED_METER = InstrumentConfig("fluke123", "fluke123", "COM9")
+ENV_KEYS = ("FREESCOPE_SERVICE_DIR", "FREESCOPE_SERVICE_EXTRA_ARGS", "FREESCOPE_DESK_CONFIG",
+            "FREESCOPE_INSTRUMENTS")
 
 
 def demo_root() -> Path:
     return Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "FreeScope Demo"
 
 
+def registry_path() -> Path:
+    """The instrument list the demo (and its service) reads: its own folder, never the owner's."""
+    return Path(os.environ.get("FREESCOPE_INSTRUMENTS") or instruments_path())
+
+
 def configure(root: Path, *, endpoint_dir: Path | None = None) -> DeskConfig:
     root = Path(root)
     endpoint_dir = endpoint_dir if endpoint_dir is not None else root / "service"
+    root.mkdir(parents=True, exist_ok=True)
     endpoint_dir.mkdir(parents=True, exist_ok=True)
     os.environ["FREESCOPE_SERVICE_DIR"] = str(endpoint_dir)
     os.environ["FREESCOPE_SERVICE_EXTRA_ARGS"] = "--fake --no-tray --idle-minutes 1"
     os.environ["FREESCOPE_DESK_CONFIG"] = str(root / "desk.json")
+    os.environ["FREESCOPE_INSTRUMENTS"] = str(root / "instruments.json")
+    registry_path().write_text(json.dumps(
+        {"format": 1, "instruments": [{"id": SIMULATED_METER.id, "model": SIMULATED_METER.model,
+                                       "port": SIMULATED_METER.port}]}, indent=2), encoding="utf-8")
     cfg = DeskConfig.load(root / "desk.json")
     cfg.captures_dir = root / "captures"
     cfg.reports_dir = root / "reports"
@@ -34,9 +53,10 @@ def configure(root: Path, *, endpoint_dir: Path | None = None) -> DeskConfig:
 def session():
     """Use a new endpoint owned by this process for the lifetime of the demo."""
     from ..fake import FakeTransport
+    from ..instruments.fluke.sim123 import fake_link
     from ..service.server import ScopeService
 
-    saved = {key: os.environ.get(key) for key in ("FREESCOPE_SERVICE_DIR", "FREESCOPE_SERVICE_EXTRA_ARGS", "FREESCOPE_DESK_CONFIG")}
+    saved = {key: os.environ.get(key) for key in ENV_KEYS}
     with TemporaryDirectory(prefix="freescope-demo-") as temp:
         endpoint_dir = Path(temp)
         fake = FakeTransport()
@@ -45,7 +65,9 @@ def session():
             fake.closed = False
             return fake
 
-        service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None)
+        service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None,
+                               instruments=[HANTEK_ENTRY, SIMULATED_METER],
+                               open_fluke_link=lambda config: fake_link())
         try:
             cfg = configure(demo_root(), endpoint_dir=endpoint_dir)
             service.start()

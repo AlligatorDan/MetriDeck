@@ -74,12 +74,13 @@ class Driver(QObject):
     override = Signal()
     poll_readings = Signal(float)
     stop_polling = Signal()
+    set_keypad = Signal(bool)
 
     def __init__(self, w: FlukeWorker):
         super().__init__()
         for name in ("refresh", "read_setup", "run_action", "store_setup", "recall_setup", "save_setup",
                      "load_setup", "save_screenshot", "sync_clock", "ask_release", "override",
-                     "poll_readings", "stop_polling"):
+                     "poll_readings", "stop_polling", "set_keypad"):
             getattr(self, name).connect(getattr(w, name))
         self.capture.connect(w.capture)
 
@@ -167,6 +168,12 @@ class StubMeter:
     def clock(self):
         self.calls.append("clock")
         return datetime(2026, 11, 18, 9, 30, 0)
+
+    def keypad(self, locked: bool) -> None:
+        self.calls.append(f"keypad {locked}")
+
+    def power_off(self) -> None:
+        self.calls.append("power_off")
 
     def abort(self) -> None:
         self.calls.append("abort")
@@ -555,3 +562,45 @@ def test_no_meter_io_while_the_gui_waits(qtbot, rig, workers):
     assert rig.port.entered.wait(10), "the meter was not reached off the GUI thread"
     rig.port.gate.set()
     until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
+
+
+# ---- what the panel asks for besides the readings ----------------------------------------------------
+
+def test_worker_locks_and_unlocks_the_keypad(qtbot, workers):
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_keypad.emit(True)
+    until(qtbot, lambda: rec.args("done"), timeout=5000)
+    assert meter.calls[-1] == "keypad True"
+    drv.set_keypad.emit(False)
+    until(qtbot, lambda: len(rec.args("done")) == 2, timeout=5000)
+    assert meter.calls[-1] == "keypad False"
+    assert rec.args("failed") == []
+
+
+def test_worker_switches_the_meter_off(qtbot, workers):
+    """`power_off` is an action the panel offers; Power on is not (a meter that is off cannot be reached)."""
+    assert "power_off" in FlukeWorker.ACTIONS
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.run_action.emit("power_off")
+    until(qtbot, lambda: rec.args("done"), timeout=5000)
+    assert rec.args("done") == [("power_off",)]
+    assert meter.calls == ["power_off"]
+    assert rec.args("failed") == []
+
+
+def test_worker_explains_a_waveform_the_meter_refuses(qtbot, workers):
+    """What the old Fluke tab told the user, told now through the worker: the meter's own words plus what
+    to change on it, never just an acknowledge number."""
+    meter = StubMeter()
+    meter.refuse_once = [FlukeRejected("QW 11", 2, 8, "not valid in the meter's present state")]
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("A", False, object(), None)
+    until(qtbot, lambda: rec.args("failed"), timeout=5000)
+    (why,), = rec.args("failed")
+    assert "not valid in the meter's present state" in why
+    assert "Roll mode" in why

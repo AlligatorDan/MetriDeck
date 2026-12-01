@@ -1,7 +1,6 @@
 """FreeScope main window (Qt offscreen, stub worker: no real service)."""
+import json
 import os
-import sys
-import types
 
 import pytest
 
@@ -14,15 +13,25 @@ from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
 from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout  # noqa: E402
-from .conftest import make_capture  # noqa: E402
+from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
+from freescope.desk.instruments_page import BENCH  # noqa: E402
 from freescope.desk.status import StatusView  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
+from freescope.desk.worker import ScopeWorker  # noqa: E402
+from freescope.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
 from freescope.service.theme import apply_dark  # noqa: E402
+
+from service import test_slots  # noqa: E402
+from .conftest import make_capture  # noqa: E402
+from .test_fluke_panel import StubFlukeWorker, until  # noqa: E402
+
+rig, no_link_pauses = test_slots.rig, test_slots.no_link_pauses
+FLUKE = InstrumentConfig("fluke123", "fluke123", "COM6")
 
 
 class StubWorker(QObject):
     status_changed = Signal(object)
+    service_status = Signal(object)
     settings_read = Signal(dict)
     progress = Signal(int, int)
     captured = Signal(object, dict, bool)
@@ -77,7 +86,7 @@ RED_USB = StatusView("red", "Scope not connected", None, False, "scope not conne
 def made(qtbot, tmp_path):
     cfg = DeskConfig(path=tmp_path / "cfg.json")
     w = StubWorker()
-    win = MainWindow(cfg, w)
+    win = MainWindow(cfg, w, make_fluke_worker=StubFlukeWorker)
     qtbot.addWidget(win)
     yield win, w, cfg
     apply_dark(QApplication.instance())
@@ -102,88 +111,211 @@ def test_theme_switch_saved(made):
 def test_tabs_in_order(made):
     win, *_ = made
     names = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-    assert names == ["Capture", "Analyse", "Report", "Library", "Fluke 123"]
+    assert names == ["Capture", "Analyse", "Report", "Library"]
 
 
-def test_fluke_capture_is_available_without_hantek_and_enters_library(made, qtbot, monkeypatch):
+def test_it_starts_on_the_hantek_page(made):
+    win, *_ = made
+    assert win.tabs.currentIndex() == 0
+    assert win.instruments_page.current() == "hantek"
+    assert win._hantek_visible()
+
+
+def test_the_hantek_page_is_todays_capture_tab(made):
+    win, *_ = made
+    assert win.instruments_page.panels["hantek"] is win.capture_tab
+    assert win.capture_tab.view is win.instruments_page.visible_plot()
+
+
+def add_meters(win: MainWindow, *configs: InstrumentConfig) -> None:
+    """The owner adds meters to the instrument list, and the window rereads it."""
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": c.id, "model": c.model, "port": c.port} for c in configs]}), encoding="utf-8")
+    win.instruments_page.reload()
+
+
+def test_the_list_shows_what_the_instrument_list_holds(made):
+    win, *_ = made
+    assert win.instruments_page.instrument_list.ids() == [BENCH, "hantek", None]
+    add_meters(win, FLUKE)
+    assert win.instruments_page.instrument_list.labels() == [
+        "All instruments", "Hantek DSO2D15", "Fluke 123 · COM6", "+ Add instrument…"]
+    assert isinstance(win.instruments_page.panels[FLUKE.id].worker, StubFlukeWorker)
+
+
+def test_fluke_capture_enters_the_library(made, qtbot):
+    """The meter's capture is saved once, by its own panel, and the other tabs hear about it."""
+    win, *_ = made
+    add_meters(win, FLUKE)
+    win.instruments_page.select(FLUKE.id)
+    panel = win.instruments_page.panels[FLUKE.id]
+    assert panel.view is win.instruments_page.visible_plot()
+    with qtbot.waitSignal(panel.capture_saved, timeout=10000):
+        panel.capture_ab_button.click()
+    records = win.library.list_captures()
+    assert len(records) == 1
+    assert records[0].client == "Fluke 123" and records[0].channels == [1, 2]
+    assert records[0].settings["Channel 1 label"] == "A"
+    assert win.current_record.npz == records[0].npz
+
+    def in_analyse() -> bool:
+        combo = win.analyse_tab.capture_combo
+        return any(combo.itemData(i) is not None and combo.itemData(i).npz == records[0].npz
+                   for i in range(combo.count()))
+
+    qtbot.waitUntil(in_analyse, timeout=10000)             # Analyse hears about it through the shared listing
+
+
+def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
     win, worker, _ = made
-    cap = make_capture(channels=(1,))
-    calls = []
-
-    class StubMeter:
-        @classmethod
-        def open(cls, port):
-            calls.append(("open", port))
-            return cls()
-
-        def capture(self, channels):
-            calls.append(("capture", channels))
-            return cap, {"Instrument": "Fluke 123"}
-
-        def close(self):
-            calls.append(("close",))
-
-    monkeypatch.setattr("freescope.desk.fluke_tab.Fluke123", StubMeter)
-    worker.status_changed.emit(RED_USB)
-    tab = win.fluke_tab
-    win.tabs.setCurrentWidget(tab)
-    tab.port.setText("COM6")
-    assert tab.capture_button.isEnabled()
-    with qtbot.waitSignal(tab.capture_saved, timeout=5000):
-        tab.capture_button.click()
-    assert calls == [("open", "COM6"), ("capture", "A"), ("close",)]
-    assert win.current_record.client == "Fluke 123"
-    assert win.library.list_captures()[0].npz == win.current_record.npz
-    assert win.current_record.settings["Serial port"] == "COM6"
-    assert tab.view.title().startswith("Fluke 123 Channel A")
+    win.show()
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    assert win.desk_status.text() == "Scope free" and win.desk_status.color() == "green"
+    free = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM6", "state": "closed", "error": None,
+            "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
+    held = dict(free, state="open", holder={"name": "notebook", "pid": 99, "kind": "client"})
+    def status(inst: dict) -> dict:
+        return {"instruments": {FLUKE.id: inst}, "usb": "ok", "holder": None, "clients": []}
+    worker.service_status.emit(status(free))
+    win.instruments_page.select(FLUKE.id)
+    assert win.desk_status.text() == "Free" and win.desk_status.color() == "green"
+    worker.service_status.emit(status(held))
+    assert win.desk_status.text() == "In use by notebook (PID 99)" and win.desk_status.color() == "amber"
+    win.instruments_page.select(BENCH)
+    assert "Hantek DSO2D15" in win.desk_status.text() and "Fluke 123" in win.desk_status.text()
+    assert not win.desk_status.ask_button.isVisible() and not win.desk_status.override_button.isVisible()
 
 
-@pytest.mark.parametrize("error, shown", [
-    (FlukeRejected("QW 11", 2, 8, "not valid in the meter's present state"),
-     "Fluke QW 11 rejected (acknowledge 2): not valid in the meter's present state. "
-     "Enable the Channel A voltage waveform and use a timebase outside Roll mode."),
-    (FlukeRejected("QW 11", 1, 1, "illegal command"),
-     "Fluke QW 11 rejected (acknowledge 1): illegal command"),
-    (ProtocolError("Fluke Channel A contains overloaded or invalid samples. Check its range and try again."),
-     "Fluke Channel A contains overloaded or invalid samples. Check its range and try again."),
-    (ScopeTimeout("Fluke 123 on COM6 stopped responding"), "Fluke 123 on COM6 stopped responding"),
-])
-def test_fluke_capture_errors_are_shown_and_the_port_is_closed(made, qtbot, monkeypatch, error, shown):
+def test_override_targets_the_selected_instrument(made, monkeypatch):
+    """The meter is held elsewhere while the scope is free: Override takes the meter, never the scope."""
+    win, worker, _ = made
+    win.show()
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    held = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM6", "state": "open", "error": None,
+            "identity": None, "holder": {"name": "notebook", "pid": 99, "kind": "client"},
+            "since": None, "waiting": [], "retiring": False}
+    worker.service_status.emit({"instruments": {FLUKE.id: held}, "usb": "ok", "holder": None, "clients": []})
+    win.instruments_page.select(FLUKE.id)
+    assert win.desk_status.override_button.isVisible() and win.desk_status.ask_button.isVisible()
+    asked: list[str] = []
+    Btn = QMessageBox.StandardButton
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or Btn.Yes)
+    win.desk_status.override_button.click()
+    win.desk_status.ask_button.click()
+    meter_worker = win.instruments_page.panels[FLUKE.id].worker
+    assert meter_worker.calls == ["override", "ask_release"]
+    assert "override" not in worker.calls and "ask_release" not in worker.calls
+    assert "notebook" in asked[0] and "meter" in asked[0]
+    win._on_release_asked(True)
+    assert "notebook" in win.statusBar().currentMessage()
+
+    win.instruments_page.select("hantek")               # the scope again: the scope's worker is asked
+    worker.status_changed.emit(AMBER)
+    win.desk_status.override_button.click()
+    assert "override" in worker.calls
+
+
+def test_fit_and_scope_view_act_on_the_visible_plot(made, monkeypatch):
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    entry = next(a for a in win.menuBar().actions() if a.text() == "&View")
+    fit = next(a for a in entry.menu().actions() if "Fit" in a.text())
+    scope = next(a for a in entry.menu().actions() if "Scope view" in a.text())
+    plots = {"hantek": win.capture_tab.view, FLUKE.id: win.instruments_page.panels[FLUKE.id].view}
+    for select, plot in plots.items():
+        win.instruments_page.select(select)
+        seen: list[str] = []
+        monkeypatch.setattr(plot, "fit", lambda s=select: seen.append(f"fit {s}"))
+        monkeypatch.setattr(plot, "reset_view", lambda s=select: seen.append(f"scope {s}"))
+        fit.trigger()
+        scope.trigger()
+        assert seen == [f"fit {select}", f"scope {select}"]
+    win.tabs.setCurrentWidget(win.analyse_tab)
+    seen = []
+    monkeypatch.setattr(win.analyse_tab.view, "fit", lambda: seen.append("analyse"))
+    fit.trigger()
+    assert seen == ["analyse"]
+
+
+def test_hantek_actions_only_on_the_hantek_page(made):
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    actions = win._hantek_actions
+    assert all(a.isEnabled() for a in actions)
+    for select in (FLUKE.id, BENCH):                    # another instrument: no scope keys, no scope menu
+        win.instruments_page.select(select)
+        assert not any(a.isEnabled() for a in actions), select
+    win.instruments_page.select("hantek")
+    assert all(a.isEnabled() for a in actions)
+    for tab in (win.analyse_tab, win.report_tab, win.library_tab):      # or on another outer tab
+        win.tabs.setCurrentWidget(tab)
+        assert not any(a.isEnabled() for a in actions), tab
+    win.tabs.setCurrentWidget(win.instruments_page)
+    assert all(a.isEnabled() for a in actions)
+
+
+def test_a_meter_panel_reloads_when_its_entry_changes(made):
+    """The owner edits the port of a meter: its worker is stopped and the panel is built again."""
     win, *_ = made
-    closed = []
-
-    class StubMeter:
-        @classmethod
-        def open(cls, port):
-            return cls()
-
-        def capture(self, channels):
-            raise error
-
-        def close(self):
-            closed.append(True)
-
-    monkeypatch.setattr("freescope.desk.fluke_tab.Fluke123", StubMeter)
-    tab = win.fluke_tab
-    tab.port.setText("COM6")
-    with qtbot.waitSignal(tab.message, timeout=5000) as sent:
-        tab.capture_button.click()
-    assert sent.args == [f"Could not read Channel A on COM6: {shown}"]
-    assert tab.status.text() == sent.args[0]
-    assert closed == [True]
-    assert tab.capture_button.isEnabled()
-    assert not win.library.list_captures()
+    add_meters(win, FLUKE)
+    panel, worker = win.instruments_page.panels[FLUKE.id], win.instruments_page.panels[FLUKE.id].worker
+    add_meters(win, InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))
+    assert win.instruments_page.panels[FLUKE.id] is not panel
+    assert "shutdown" in worker.calls
+    assert win.instruments_page.panels[FLUKE.id].worker.calls == []
 
 
-def test_fluke_capture_without_pyserial_explains_how_to_install_it(made, qtbot, monkeypatch):
-    win, *_ = made
-    monkeypatch.setitem(sys.modules, "serial", types.SimpleNamespace())     # the unrelated 'serial' package
-    tab = win.fluke_tab
-    tab.port.setText("COM6")
-    with qtbot.waitSignal(tab.message, timeout=5000) as sent:
-        tab.capture_button.click()
-    assert sent.args[0].startswith("Could not read Channel A on COM6: Fluke capture requires pyserial. "
-                                   "Install freescope[fluke]")
+def test_close_shuts_every_meter_down_and_drains_its_saves(made, monkeypatch):
+    win, w, cfg = made
+    order = []
+    w.shutdown = lambda: order.append("worker")
+    add_meters(win, FLUKE)
+    meter_worker = win.instruments_page.panels[FLUKE.id].worker
+    meter_worker.shutdown = lambda timeout_s=10.0: order.append("fluke worker") or True
+    for name in ("capture_tab", "analyse_tab", "report_tab", "library_tab"):
+        monkeypatch.setattr(getattr(win, name), "shutdown", lambda n=name: order.append(n))
+    win.instruments_page.panels[FLUKE.id].shutdown = lambda: order.append("fluke panel")
+    win.show()
+    win.close()
+    assert order[0] == "worker"
+    assert "fluke worker" in order and order.index("fluke worker") < order.index("fluke panel")
+    assert {"capture_tab", "analyse_tab", "report_tab", "library_tab", "fluke panel"} <= set(order[1:])
+
+
+def test_close_during_a_fluke_transfer_finishes_promptly(qtbot, tmp_path, monkeypatch, rig):
+    """A real FlukeWorker mid-transfer while the window closes: the window is gone within seconds, the
+    capture that was already saved stays saved once, and no thread outlives the window."""
+    import time
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json")
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+    win = MainWindow(cfg, ScopeWorker().start(), make_fluke_worker=lambda ident: FlukeWorker(ident).start())
+    qtbot.addWidget(win)
+    win.show()
+    panel = win.instruments_page.panels["fluke123"]
+    until(qtbot, lambda: win.desk_status.color() == "green", timeout=10000)
+    panel.capture_ab_button.click()                      # a first capture, which the meter answers
+    until(qtbot, lambda: win.library.list_captures(), timeout=20000)
+    assert len(win.library.list_captures()) == 1
+
+    rig.port.arm("QW 11")                                # the next transfer stops in front of the meter
+    panel.capture_ab_button.click()
+    assert rig.port.entered.wait(10), "the meter was never reached"
+    Btn = QMessageBox.StandardButton
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: Btn.Yes)   # closing anyway: the transfer is given up
+    started = time.monotonic()
+    win.close()
+    took = time.monotonic() - started
+    rig.port.gate.set()                                   # let the fake meter finish whatever it was asked
+    assert took < 10, f"closing waited {took:.1f} s for the meter"
+    qtbot.waitUntil(lambda: panel.worker.qthread.isFinished(), timeout=10000)
+    qtbot.wait(1000)                                      # a late capture would be saved by now
+    assert len(win.library.list_captures()) == 1
 
 
 def test_status_bar_states(made):
@@ -425,17 +557,6 @@ def test_single_key_shortcuts_leave_lists_and_combos_alone(made):
     assert not overridden(win.library_tab.captures_table, Qt.Key_O, "\x0f", Qt.ControlModifier)
 
 
-def test_capture_and_live_keys_only_on_the_capture_tab(made):
-    win, w, cfg = made
-    cap, live = win._capture_tab_actions
-    assert cap.isEnabled() and live.isEnabled()
-    for tab in (win.analyse_tab, win.report_tab, win.library_tab):
-        win.tabs.setCurrentWidget(tab)
-        assert not cap.isEnabled() and not live.isEnabled()
-    win.tabs.setCurrentWidget(win.capture_tab)
-    assert cap.isEnabled() and live.isEnabled()
-
-
 def test_no_busy_bar_beside_the_capture_progress(made):
     win, w, cfg = made
     w.progress.emit(1, 10)
@@ -577,8 +698,8 @@ def test_primary_controls_visible_on_compact_desktops(qtbot, made, width, height
     win.resize(width, height)
     qtbot.waitUntil(lambda: win.width() == width and win.height() == height)
     for tab, controls in (
-        (win.capture_tab, (win.capture_tab.capture_button, win.capture_tab.live_button,
-                           win.capture_tab.save_frame_button)),
+        (win.instruments_page, (win.capture_tab.capture_button, win.capture_tab.live_button,
+                                win.capture_tab.save_frame_button)),
         (win.analyse_tab, (win.analyse_tab.capture_combo, win.analyse_tab.run_button)),
     ):
         win.tabs.setCurrentWidget(tab)

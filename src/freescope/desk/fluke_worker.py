@@ -15,7 +15,7 @@ from typing import Callable
 
 from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, SignalInstance, Slot
 
-from ..errors import DsoError, Preempted, ScopeBusy
+from ..errors import DsoError, FlukeRejected, Preempted, ScopeBusy
 from ..instruments.fluke import Fluke123
 from ..instruments.registry import load_instruments
 from .worker import Cancelled, ScopeWorker, is_outage
@@ -27,6 +27,17 @@ POLL_MIN_MS = 50                     # a readings poll may not spin
 # A meter's slot says this when the service it belongs to is going away (`service/slots.py`). Like the shared
 # outage rule of `ScopeWorker`, it means: the connection is finished, the next call makes a new one.
 SLOT_STOPPING = "the FreeScope service is stopping"
+
+# What the meter wants before it will give up a waveform, which its acknowledge alone does not say. It is
+# the one refusal a panel can do something about without reading the manual.
+WAVEFORM_HINT = ". Enable the Channel A voltage waveform and use a timebase outside Roll mode."
+
+
+def _explain(e: Exception) -> str:
+    """The meter's own words, with that hint added when it refuses a waveform query."""
+    if isinstance(e, FlukeRejected) and e.command.startswith("QW") and e.ack == 2:
+        return f"{e}{WAVEFORM_HINT}"
+    return str(e)
 
 
 class FlukeWorker(QObject):
@@ -46,7 +57,7 @@ class FlukeWorker(QObject):
     done = Signal(str)                       # one action the panel asked for is finished
     released = Signal()                      # a meter taken by override() was let go again
 
-    ACTIONS = ("auto_set", "default_setup", "reset", "arm", "force_trigger", "clear_memory")
+    ACTIONS = ("auto_set", "default_setup", "reset", "arm", "force_trigger", "clear_memory", "power_off")
 
     def __init__(self, instrument_id: str, *, connect: Callable[..., Fluke123] = Fluke123.connect) -> None:
         super().__init__()
@@ -238,7 +249,7 @@ class FlukeWorker(QObject):
                 self._emit(self.failed, str(e))
             return
         if isinstance(e, (DsoError, ValueError, TypeError)):
-            self._emit(self.failed, str(e))
+            self._emit(self.failed, _explain(e))
             return
         log.exception("fluke worker job failed")
         self._emit(self.failed, f"{type(e).__name__}: {e}")
@@ -294,6 +305,14 @@ class FlukeWorker(QObject):
         def act() -> None:
             getattr(self._ensure(), name)()
         self._run(act, name=name)
+
+    @Slot(bool)
+    def set_keypad(self, locked: bool) -> None:
+        """Lock or unlock the meter's front-panel keys. Its own buttons are what a locked panel gives back
+        to the person standing at it; FreeScope keeps talking to it either way."""
+        def act() -> None:
+            self._ensure().keypad(bool(locked))
+        self._run(act, name="keypad")
 
     @Slot(int)
     def store_setup(self, register: int) -> None:

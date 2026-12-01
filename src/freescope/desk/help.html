@@ -21,7 +21,7 @@
 <h2>1. Try without hardware (Demo mode)</h2>
 <p>Launch <code>freescope --demo</code> to run an isolated simulated scope with its own service, settings, captures, and reports folder (your normal library and USB hardware are untouched).</p>
 <ol>
-  <li>In <strong>Capture</strong>, click <strong>Capture</strong> to record a simulated waveform.</li>
+  <li>In <strong>Capture</strong>, click <strong>Capture</strong> to record a simulated waveform, or select <strong>Fluke 123</strong> in the instrument list and click <strong>Capture A+B</strong> to record the simulated meter.</li>
   <li>Click <strong>Open glitch sample</strong> in the Demo toolbar.</li>
   <li>In <strong>Analyse &rarr; Find events</strong>, select <strong>Pulses</strong>, set <strong>Narrower than</strong> to <code>20u</code>, and click <strong>Run</strong>. Click the found 10 &mu;s event row to center the waveform on it.</li>
   <li>Open <strong>Report</strong>, tick <strong>Demo glitch</strong>, and click <strong>Export</strong> to create an Excel workbook and CSV data files.</li>
@@ -36,7 +36,9 @@
 
 <h2>3. Using FreeScope</h2>
 <ul>
-  <li><strong>Capture:</strong> Configure CH1, CH2, timebase, trigger, and generator, then click <strong>Capture</strong> (up to 8M points on one channel) or <strong>Live</strong>. While Live is running, <strong>Save current frame</strong> saves the displayed waveform without stopping Live.</li>
+  <li><strong>Instruments:</strong> The <strong>Capture</strong> tab lists every instrument FreeScope is set up to use &mdash; <strong>All instruments</strong>, the Hantek DSO2D15, and one row per meter in the instrument list (<code>%APPDATA%\freescope\instruments.json</code>, edited with <code>freescope-cli instruments add&#124;remove&#124;list</code>). The dot on each row and the status bar show what the service says about that instrument; select a row to work with it.</li>
+  <li><strong>Capture:</strong> With the Hantek selected, configure CH1, CH2, timebase, trigger, and generator, then click <strong>Capture</strong> (up to 8M points on one channel) or <strong>Live</strong>. While Live is running, <strong>Save current frame</strong> saves the displayed waveform without stopping Live.</li>
+  <li><strong>Fluke 123:</strong> With a meter selected, its panel reads its settings and readings, and captures <strong>A</strong>, <strong>B</strong> or <strong>A+B</strong> (channel 1 and 2 in the Library) with optional <strong>Min/Max (deep)</strong>. <strong>Auto set</strong>, <strong>Arm</strong>, <strong>Force trigger</strong> and the <strong>Meter</strong> menu (its 10 stored setups, setup file save/load, screenshot, clock, keypad lock, power off, reset, clear memories) are the meter's own controls; anything that destroys something asks first. A meter that stops answering keeps <strong>Refresh</strong> live &mdash; that is how a meter panel retries.</li>
   <li><strong>Frozen frames:</strong> Capturing while the oscilloscope is stopped returns the frozen frame with a <strong>Frozen frame</strong> status label. Saved <code>.npz</code> files preserve freshness; older files without the field display <strong>Unknown</strong>.</li>
   <li><strong>Analyse:</strong> Run Measurements, Statistics, Find events (pulses, gaps, runts, outside limits, period outliers), or Spectrum (THD uses the strongest spectral peak as its fundamental). Click any event row to jump to that event on the plot.</li>
   <li><strong>Report:</strong> Select one or more captures and export an Excel workbook (<code>.xlsx</code>) with charts and linked CSV trace/event files.</li>
