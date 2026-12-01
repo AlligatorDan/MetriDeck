@@ -286,12 +286,13 @@ class AddInstrumentDialog(QDialog):
         if not port:
             self._refuse("Not added: choose or type the COM port the meter is on.")
             return
-        task = _ChangeTask(lambda: self._added(model, port))
+        task = _ChangeTask(lambda: AddInstrumentDialog._added(model, port))   # pins no dialog in _IN_FLIGHT
         task.reports.done.connect(self._on_change_done)
         self._change = task
         self._start(task)
 
-    def _added(self, model: str, port: str) -> str:
+    @staticmethod
+    def _added(model: str, port: str) -> str:
         config = registry.add_instrument(model, port)   # waits for the list's lock, which a scan holds
         name = MODELS[config.model].display_name
         return f"Added {name} on {config.port}. {tell_service()}"
@@ -301,12 +302,13 @@ class AddInstrumentDialog(QDialog):
         ident = self._current_configured()
         if self._busy or ident is None or ident == HANTEK.id:
             return
-        task = _ChangeTask(lambda: self._removed(ident))
+        task = _ChangeTask(lambda: AddInstrumentDialog._removed(ident))
         task.reports.done.connect(self._on_change_done)
         self._change = task
         self._start(task)
 
-    def _removed(self, ident: str) -> str:
+    @staticmethod
+    def _removed(ident: str) -> str:
         config = next((c for c in load_instruments() if c.id == ident), None)
         registry.remove_instrument(ident)
         name = MODELS[config.model].display_name if config is not None else ident

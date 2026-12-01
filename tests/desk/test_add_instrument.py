@@ -85,6 +85,15 @@ def _own_service_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
 
 
+@pytest.fixture(autouse=True)
+def _no_job_outlives_the_test(_own_service_dir):
+    """Every dialog job runs on the global pool, which no dialog waits for: wait here, before monkeypatch puts
+    the owner's FREESCOPE_SERVICE_DIR / FREESCOPE_INSTRUMENTS back (this fixture depends on the one that set
+    them, so it is torn down first). A job that outlived its test could reach the owner's running service."""
+    yield
+    assert QThreadPool.globalInstance().waitForDone(30_000), "a dialog job was still running 30 s after its test"
+
+
 @pytest.fixture
 def registry_file(tmp_path, monkeypatch):
     """The instrument list the dialog and the page read: the Hantek, then whatever `write` puts in the file."""
