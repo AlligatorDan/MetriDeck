@@ -13,10 +13,16 @@ pytest.importorskip("pytestqt")
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
+from freescope.fake import FakeTransport  # noqa: E402
+from freescope.instruments.registry import HANTEK  # noqa: E402
 from freescope.service.theme import apply_dark  # noqa: E402
 from freescope.service.tray import ServiceTray  # noqa: E402
 
-from .conftest import raw_client, wait_until  # noqa: E402
+from . import test_slots  # noqa: E402
+from .conftest import call, raw_client, wait_until  # noqa: E402
+from .test_slots import FLUKE, FLUKE2, Bench, err, exchange, ok  # noqa: E402
+
+no_link_pauses = test_slots.no_link_pauses                  # autouse here too
 
 
 @pytest.fixture(autouse=True)
@@ -145,3 +151,133 @@ def test_tray_app_path_collects_garbage_on_the_gui_thread(qtbot, monkeypatch):
     assert seen["gc_enabled"] is False
     assert seen["collected_on"] == "MainThread"
     assert stopped == [True]
+
+
+# ---- one line per instrument --------------------------------------------------------------------------
+
+@pytest.fixture
+def metered(make_service):
+    """A service with the Hantek and two meters (COM6, COM7); a reload reads `registry`."""
+    bench = Bench(FLUKE, FLUKE2)
+    registry = [HANTEK, FLUKE, FLUKE2]
+    service, ep = make_service(lambda r, ms: FakeTransport(), instruments=list(registry),
+                               open_fluke_link=bench.open, load_registry=lambda: list(registry))
+    sockets = []
+
+    def client(name, pid, *, instrument, share=True, kind="client"):
+        s = raw_client(ep, name=name, pid=pid, kind=kind, share=share, protocol=2, instrument=instrument)
+        s.settimeout(20)
+        sockets.append(s)
+        return s
+
+    yield service, bench, client, registry
+    for s in sockets:
+        s.close()
+
+
+def shows(qtbot, tray, colour, *lines):
+    tip = "\n".join(lines)
+    try:
+        qtbot.waitUntil(lambda: (tray.tooltip(), tray.color_name()) == (tip, colour), timeout=5000)
+    except Exception:
+        assert (tray.tooltip(), tray.color_name()) == (tip, colour)
+        raise
+
+
+def test_tray_hantek_only_unchanged(qtbot, fake_service):
+    service, fake, ep = fake_service
+    tray = ServiceTray(service, QApplication.instance())
+    try:
+        shows(qtbot, tray, "green", "Scope free")
+        sock = raw_client(ep, name="pytest", pid=12, share=True, protocol=2)
+        shows(qtbot, tray, "green", "Scope free")
+        ok(call(sock, {"op": "acquire"}))
+        shows(qtbot, tray, "amber", "In use by pytest (PID 12)")
+        service._usb = "error"
+        service._changed()
+        shows(qtbot, tray, "red", "Scope not connected")      # an error outranks a holder
+        sock.close()
+    finally:
+        tray.close()
+
+
+def test_tray_mixed_states_and_red_precedence(qtbot, metered):
+    service, bench, client, _ = metered
+    tray = ServiceTray(service, QApplication.instance())
+    try:
+        shows(qtbot, tray, "green", "Hantek DSO2D15: free", "Fluke 123 (COM6): free",
+              "Fluke 123 (COM7): free")
+        a = client("pytest", 12, instrument="fluke123")
+        ok(call(a, {"op": "acquire"}))
+        shows(qtbot, tray, "amber", "Hantek DSO2D15: free", "Fluke 123 (COM6): in use by pytest (PID 12)",
+              "Fluke 123 (COM7): free")
+        bench.failures.append(PermissionError(13, "Access is denied", "COM7"))
+        b = client("cli", 13, instrument="fluke123-2")
+        message = err(exchange(b, "IS"))
+        error = service.status_v2()["instruments"]["fluke123-2"]["error"]
+        assert "Access is denied" in error and error in message
+        shows(qtbot, tray, "red", "Hantek DSO2D15: free", "Fluke 123 (COM6): in use by pytest (PID 12)",
+              f"Fluke 123 (COM7): error: {error}")
+        ok(exchange(b, "IS"))                                 # the next op opens the port
+        shows(qtbot, tray, "amber", "Hantek DSO2D15: free", "Fluke 123 (COM6): in use by pytest (PID 12)",
+              "Fluke 123 (COM7): free")
+        ok(call(a, {"op": "release"}))
+        shows(qtbot, tray, "green", "Hantek DSO2D15: free", "Fluke 123 (COM6): free",
+              "Fluke 123 (COM7): free")
+    finally:
+        tray.close()
+
+
+def test_tray_hantek_line_among_meters(qtbot, metered):
+    service, bench, client, _ = metered
+    tray = ServiceTray(service, QApplication.instance())
+    try:
+        h = client("pytest", 12, instrument="hantek", share=False)
+        shows(qtbot, tray, "amber", "Hantek DSO2D15: in use by pytest (PID 12)", "Fluke 123 (COM6): free",
+              "Fluke 123 (COM7): free")
+        service._usb = "error"
+        service._changed()
+        shows(qtbot, tray, "red", "Hantek DSO2D15: error: not connected", "Fluke 123 (COM6): free",
+              "Fluke 123 (COM7): free")
+        h.close()
+    finally:
+        tray.close()
+
+
+def test_tray_follows_a_reload(qtbot, metered):
+    service, bench, client, registry = metered
+    tray = ServiceTray(service, QApplication.instance())
+    try:
+        del registry[2]
+        service.reload_instruments()
+        shows(qtbot, tray, "green", "Hantek DSO2D15: free", "Fluke 123 (COM6): free")
+        del registry[1]
+        service.reload_instruments()
+        shows(qtbot, tray, "green", "Scope free")             # only the Hantek: as it always was
+    finally:
+        tray.close()
+
+
+def test_stop_warning_and_client_list_count_meter_clients(qtbot, metered, monkeypatch):
+    service, bench, client, _ = metered
+    tray = ServiceTray(service, QApplication.instance())
+    asked, informed = [], []
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.No)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: informed.append(a[2]))
+    try:
+        client("pytest", 12, instrument="fluke123")           # the only client is a meter's
+        qtbot.waitUntil(lambda: tray.client_count() == 1, timeout=3000)
+        tray.stop_service()
+        assert asked == ["These programs are connected: pytest (PID 12).\nStop the service anyway?"]
+        assert not service.is_stopped()
+        client("scope-user", 13, instrument="hantek")
+        client("logger", 14, instrument="fluke123-2")
+        tray.stop_service()
+        assert asked[1] == ("These programs are connected: pytest (PID 12), scope-user (PID 13), "
+                            "logger (PID 14).\nStop the service anyway?")
+        tray.show_clients()
+        assert informed == ["pytest (PID 12)\nscope-user (PID 13)\nlogger (PID 14)"]
+        qtbot.waitUntil(lambda: tray.client_count() == 3, timeout=3000)
+    finally:
+        tray.close()

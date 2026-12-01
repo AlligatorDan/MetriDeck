@@ -170,6 +170,24 @@ class InstrumentSlot:
         self._rearm()
         self._changed()
 
+    # ---- removal ----------------------------------------------------------------------------------
+
+    def retire(self, reason: str) -> None:
+        """The meter was removed or re-pointed: only the holder is served from now on, until it lets go."""
+        with self.state_lock:
+            self.retiring = True
+        self.broker.retire(reason)
+
+    def close_when_free(self) -> bool:
+        """For a retired slot: wait for its holder to let go, then close the link for good (nobody can become
+        the holder again, so no op opens it again). False if the service is stopping: its `stop()` closes it.
+
+        Blocks, so never call it with any of the three locks of the module docstring held."""
+        if not self.broker.wait_free():
+            return False
+        self.close()
+        return True
+
     # ---- the broker -------------------------------------------------------------------------------
 
     def _cleanup(self, c: ClientInfo, abnormal: bool) -> None:

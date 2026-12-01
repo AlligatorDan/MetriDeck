@@ -4,7 +4,8 @@ One thread per client connection, and one connection per instrument. Every USB o
 cleanup run under one USB mutex; inside it each op re-checks that its client still holds the scope, because a
 drop or revoke can end a lock while the old holder's op is still in flight. Each configured Fluke meter is an
 `InstrumentSlot` with its own lock and I/O mutex (slots.py, which also states the lock order), so a meter
-never waits for the scope, nor the scope for a meter.
+never waits for the scope, nor the scope for a meter. `reload_instruments` changes the set of slots while the
+service runs; a slot in use is retired and replaced only once its port has been closed.
 
 Protocol 1 sees the Hantek only. Protocol 2 (asked for in `hello` and `subscribe`) sees every instrument.
 """
@@ -100,7 +101,9 @@ class ScopeService:
         hello_timeout_s: float = 10.0,
         instruments: list[InstrumentConfig] | None = None,
         open_fluke_link: Callable[[InstrumentConfig], FlukeLink] | None = None,
+        load_registry: Callable[[], list[InstrumentConfig]] | None = None,
     ):
+        """`load_registry` is what `reload_instruments` reads; without it the instruments never change."""
         self._open_transport = open_transport
         self.token = token if token is not None else secrets.token_hex(16)
         self._port = port
@@ -129,9 +132,14 @@ class ScopeService:
         self._idle: threading.Timer | None = None
         self._stopping = False
         self._stopped = threading.Event()
-        # the meters; the Hantek has the fields above
-        self._slots = {config.id: self._new_slot(config, open_fluke_link or _open_serial_link)
-                       for config in instruments or () if config.id != HANTEK.id}
+        # The meters; the Hantek has the fields above. `_wanted` is what the registry last said; `_slots` is
+        # what exists. They differ while a removed or re-pointed slot, still in use, keeps its id and port.
+        self._open_fluke_link = open_fluke_link or _open_serial_link
+        self._load_registry = load_registry
+        self._reload_lock = threading.Lock()        # reloads publish in the order they read; before `_state`
+        self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
+        self._slots: dict[str, InstrumentSlot] = {}
+        self._add_wanted_slots_locked()             # nothing else sees this object yet
         self._stopping_file_lock = threading.Lock()
         self._draining = False                      # stopping, with every broker closed
         self._ops = {
@@ -140,7 +148,7 @@ class ScopeService:
             "query": self._op_query, "timeout": self._op_timeout, "status": self._op_status,
             "activity": self._op_activity, "bye": self._op_bye,
             "ask_release": self._op_ask_release, "override": self._op_override,
-            "shutdown": self._op_shutdown,
+            "shutdown": self._op_shutdown, "reload_instruments": self._op_reload_instruments,
             "fluke_identity": self._op_fluke_identity, "fluke_exchange": self._op_fluke_exchange,
             "fluke_program_setup": self._op_fluke_program_setup,
             "fluke_settle_command": self._op_fluke_settle_command, "fluke_resync": self._op_fluke_resync,
@@ -398,6 +406,60 @@ class ScopeService:
                 if conn.client is c:
                     conn.activity = None
                     conn.implicit = False
+
+    # ---- the set of meters -----------------------------------------------------------
+    def reload_instruments(self) -> dict:
+        """Take the registry as it is now: `{"added": [ids], "removed": [ids], "replaced": [ids]}`, against
+        what it said last time. It does not wait for a slot in use to be removed or replaced."""
+        if self._load_registry is None:
+            return {"added": [], "removed": [], "replaced": []}
+        with self._reload_lock:                 # held from the read to the publish, both here
+            try:
+                configs = self._load_registry()
+            except (OSError, ValueError, DsoError) as e:
+                raise DsoError(f"the instruments were not reloaded: {e}") from e
+            return self._publish_instruments(configs)
+
+    def _publish_instruments(self, configs: list[InstrumentConfig]) -> dict:
+        wanted = {config.id: config for config in configs if config.id != HANTEK.id}
+        with self._state:                       # serialized with `hello` and `stop`
+            if self._stopping:
+                raise DsoError("the FreeScope service is stopping")
+            old, self._wanted = self._wanted, wanted
+            changes = {"added": [i for i in wanted if i not in old],
+                       "removed": [i for i in old if i not in wanted],
+                       "replaced": [i for i in wanted if i in old and wanted[i] != old[i]]}
+            for ident, slot in list(self._slots.items()):
+                if not slot.retiring and wanted.get(ident) != slot.config:
+                    log.info("%s on %s was removed from the registry or changed", ident, slot.config.port)
+                    slot.retire(f"instrument '{ident}' was removed")
+                    threading.Thread(target=self._finish_retiring, args=(slot,), name="scope-service-retire",
+                                     daemon=True).start()
+            self._add_wanted_slots_locked()
+        self._changed()
+        return changes
+
+    def _add_wanted_slots_locked(self) -> None:
+        """Create each wanted meter that has no slot, unless a slot, a retiring one included, still has its id
+        or its port: that one is created when the retiring slot has closed."""
+        ports = {slot.config.port for slot in self._slots.values()}
+        for ident, config in self._wanted.items():
+            if ident not in self._slots and config.port not in ports:
+                self._slots[ident] = self._new_slot(config, self._open_fluke_link)
+                ports.add(config.port)
+
+    def _finish_retiring(self, slot: InstrumentSlot) -> None:
+        """On its own thread: once the retired slot is free and its port closed, forget it and create what was
+        waiting for its id or port. `_state` is taken only after the close."""
+        if not slot.close_when_free():
+            return
+        with self._state:
+            if self._stopping:
+                return
+            del self._slots[slot.config.id]
+            self._add_wanted_slots_locked()
+        log.info("%s on %s is gone", slot.config.id, slot.config.port)
+        self._changed()
 
     # ---- broker cleanup --------------------------------------------------------------
     def _cleanup(self, c: ClientInfo, abnormal: bool) -> None:
@@ -924,6 +986,11 @@ class ScopeService:
         self._meter_only(conn)
         self._meter_op(conn, lambda link: link.power_off(), powers_off=True)
         return _OK, b""
+
+    def _op_reload_instruments(self, conn: _Conn, h: dict, payload: bytes):
+        if conn.protocol < PROTOCOL:
+            raise DsoError(f"reload_instruments needs protocol {PROTOCOL}")
+        return {"ok": True, **self.reload_instruments()}, b""
 
     def _op_shutdown(self, conn: _Conn, h: dict, payload: bytes):
         """Stop the service (reply first). Refused while other clients are connected, unless `force`."""

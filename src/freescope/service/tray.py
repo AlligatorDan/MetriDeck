@@ -1,4 +1,5 @@
-"""The scope service's tray icon: green (free), amber (held), red (USB error / not connected)."""
+"""The scope service's tray icon: green (free), amber (held), red (USB error / not connected, or a meter in
+error). With meters configured the tooltip has a line for each instrument."""
 from __future__ import annotations
 
 import os
@@ -10,6 +11,8 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+from ..instruments.models import MODELS
+from ..instruments.registry import HANTEK
 from .server import ScopeService
 from .theme import apply_dark
 
@@ -26,6 +29,35 @@ def _icon(name: str) -> QIcon:
     painter.drawEllipse(3, 3, 26, 26)
     painter.end()
     return QIcon(pm)
+
+
+def _summary(status: dict) -> tuple[str, str]:
+    """The icon's colour and tooltip for a protocol-2 status: red if any instrument is in error, else amber if
+    any is held, else green."""
+    instruments = status["instruments"]
+    if len(instruments) == 1:                    # only the Hantek
+        holder = status["holder"]
+        if status["usb"] == "error":
+            return "red", "Scope not connected"
+        if holder is not None:
+            return "amber", f"In use by {holder['name']} (PID {holder['pid']})"
+        return "green", "Scope free"
+    lines, in_error, held = [], False, False
+    for ident, entry in instruments.items():
+        if ident == HANTEK.id:                   # its entry says how USB is, and gives no message
+            name = MODELS[HANTEK.model].display_name
+            error = "not connected" if entry["usb"] == "error" else None
+        else:
+            name = f"{MODELS[entry['model']].display_name} ({entry['port']})"
+            error = " ".join(str(entry["error"]).split()) if entry["state"] == "error" else None
+        if error is not None:
+            state, in_error = f"error: {error}", True
+        elif entry["holder"] is not None:
+            state, held = f"in use by {entry['holder']['name']} (PID {entry['holder']['pid']})", True
+        else:
+            state = "free"
+        lines.append(f"{name}: {state}")
+    return "red" if in_error else "amber" if held else "green", "\n".join(lines)
 
 
 class ServiceTray(QObject):
@@ -78,15 +110,9 @@ class ServiceTray(QObject):
 
     # ---- state ---------------------------------------------------------------------------
     def refresh(self) -> None:
-        st = self._service.status()
+        st = self._service.status_v2()
         self._status = st
-        holder = st.get("holder")
-        if st.get("usb") == "error":
-            colour, tip = "red", "Scope not connected"
-        elif holder is not None:
-            colour, tip = "amber", f"In use by {holder['name']} (PID {holder['pid']})"
-        else:
-            colour, tip = "green", "Scope free"
+        colour, tip = _summary(st)
         if colour != self._color:
             self._color = colour
             self._tray.setIcon(_icon(colour))
@@ -117,12 +143,12 @@ class ServiceTray(QObject):
             QMessageBox.warning(None, "FreeScope", f"Could not start FreeScope: {e}")
 
     def show_clients(self) -> None:
-        clients = self._service.status()["clients"]
+        clients = self._service.status_v2()["clients"]       # the meters' clients too
         text = "\n".join(f"{c['name']} (PID {c['pid']})" for c in clients) or "No programs connected."
         QMessageBox.information(None, "Scope service clients", text)
 
     def stop_service(self) -> None:
-        clients = self._service.status()["clients"]
+        clients = self._service.status_v2()["clients"]
         if clients:
             names = ", ".join(f"{c['name']} (PID {c['pid']})" for c in clients)
             answer = QMessageBox.question(None, "Stop scope service",

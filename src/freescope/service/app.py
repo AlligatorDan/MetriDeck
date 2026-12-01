@@ -8,10 +8,12 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from ..errors import DsoError
+from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
 from .client import RemoteTransport
 from .endpoint import service_dir
 from .launch import fetch_status, find_service
@@ -19,7 +21,8 @@ from .launch import fetch_status, find_service
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="freescope-service", description="The Hantek DSO2000 scope service.")
-    p.add_argument("--fake", action="store_true", help="serve a simulated scope instead of USB")
+    p.add_argument("--fake", action="store_true",
+                   help="serve a simulated scope and Fluke meter instead of the real instruments")
     p.add_argument("--idle-minutes", type=float, default=10.0, help="stop after this long with no clients")
     p.add_argument("--no-tray", action="store_true", help="run headless, without the tray icon")
     p.add_argument("--status", action="store_true", help="print the running service's status as JSON")
@@ -30,7 +33,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _status() -> int:
     ep = find_service()
-    status = fetch_status(ep) if ep is not None else None
+    status = fetch_status(ep, protocol=2) if ep is not None else None
     if status is None:
         print("the scope service is not running", file=sys.stderr)
         return 1
@@ -135,6 +138,18 @@ def _run_tray(service, log) -> bool:
     return True
 
 
+def _instruments(fake: bool) -> dict:
+    """The instrument arguments of `ScopeService`. A real service has what the registry lists and rereads it
+    when told to; a simulated one has the simulated scope and one simulated meter, whatever the registry says."""
+    if fake:
+        from ..instruments.fluke.sim123 import fake_link
+
+        meter = InstrumentConfig("fluke123", "fluke123", "FAKE")
+        return {"instruments": [HANTEK, meter], "open_fluke_link": lambda config: fake_link()}
+    # strict on a reload: a file that cannot be read in full must not remove the meters in use
+    return {"instruments": load_instruments(), "load_registry": partial(load_instruments, strict=True)}
+
+
 def _run(args: argparse.Namespace) -> int:
     import msvcrt
 
@@ -170,7 +185,8 @@ def _run(args: argparse.Namespace) -> int:
             from ..transport import VisaTransport
             factory = VisaTransport.open
         try:
-            service = ScopeService(factory, idle_s=args.idle_minutes * 60, endpoint_dir=directory)
+            service = ScopeService(factory, idle_s=args.idle_minutes * 60, endpoint_dir=directory,
+                                   **_instruments(args.fake))
             service.start()
         except Exception:  # noqa: BLE001
             log.exception("service failed to start")

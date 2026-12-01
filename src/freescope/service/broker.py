@@ -270,6 +270,16 @@ class Broker:
             self._cond.notify_all()
         self._changed()
 
+    def wait_free(self) -> bool:
+        """Block until nobody holds the lock and no hand-over cleanup is running; False once the broker is
+        closed. After `retire`, free stays free: only `try_reserve` can make anyone the holder again."""
+        with self._cond:
+            while not self._closed:
+                if self._holder is None and not self._handover:
+                    return True
+                self._cond.wait()
+            return False
+
     def revoke(self, by: ClientInfo) -> ClientInfo | None:
         """End the holder's lock for good and hand the scope to `by` (ahead of the queue) after its cleanup.
 
