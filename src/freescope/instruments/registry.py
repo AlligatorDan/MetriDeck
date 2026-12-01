@@ -204,6 +204,21 @@ def _computer_ports() -> list[str]:
     return [port.device for port in list_ports.comports()]
 
 
+def _service_endpoint():
+    """The running service's endpoint, or None if there is no endpoint file. A file that exists but cannot be
+    read (its writer holds it for a moment, or it is damaged) is read again for up to a second, then is an
+    error: it may belong to a live service, whose ports must not be probed."""
+    path = service_dir() / "service.json"
+    for attempt in range(_SHARING_TRIES):
+        ep = read_endpoint()
+        if ep is not None or not path.exists():
+            return ep
+        if attempt < _SHARING_TRIES - 1:
+            time.sleep(_SHARING_PAUSE_S)
+    raise DsoError(f"{path} cannot be read, so the scan cannot tell whether a FreeScope service owns a port; "
+                   "no port was scanned. Try again (if no FreeScope service is running, delete that file)")
+
+
 def _reserved_ports() -> set[str]:
     """The ports the running service has, or is about to have, a slot on (none if no service is running). A
     slot being removed keeps its port until it has closed it, though the registry no longer lists it.
@@ -212,7 +227,7 @@ def _reserved_ports() -> set[str]:
     one included, may own any port: DsoError."""
     from ..service import launch                    # launch imports this module
 
-    ep = read_endpoint()
+    ep = _service_endpoint()
     if ep is None or not process_alive(ep.pid):
         return set()
     # the service answers without either lock

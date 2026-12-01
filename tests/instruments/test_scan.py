@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -331,6 +332,48 @@ def test_scan_probes_nothing_if_the_service_does_not_say_which_ports_it_has(tmp_
     with pytest.raises(DsoError, match="did not answer.*cannot tell which ports"):
         ports.scan()
     assert ports.opened == []
+
+
+@pytest.mark.parametrize("content", [b"{not json", b'{"port": 1}', None])
+def test_scan_probes_nothing_while_the_services_endpoint_file_cannot_be_read(tmp_path, monkeypatch, content):
+    """Final re-review: an endpoint file that exists but cannot be read (held open by its writer, half
+    written, damaged) was taken for "no service", and the scan probed ports a live service may own."""
+    monkeypatch.setattr(registry, "_SHARING_PAUSE_S", 0.0)
+    endpoint = tmp_path / "svc" / "service.json"
+    if content is None:                                 # present, but Windows refuses the read
+        endpoint.write_bytes(b"{}")
+        real = Path.read_bytes
+
+        def refused(self):
+            if self == endpoint:
+                raise PermissionError(13, "in use", str(self))
+            return real(self)
+
+        monkeypatch.setattr(Path, "read_bytes", refused)
+    else:
+        endpoint.write_bytes(content)
+    ports = Ports(COM6=FakeFluke123Port())
+    with pytest.raises(DsoError, match="cannot be read.*no port was scanned"):
+        ports.scan()
+    assert ports.opened == []
+
+
+def test_scan_reads_an_endpoint_file_that_was_being_replaced_a_moment_ago(tmp_path, monkeypatch):
+    monkeypatch.setattr(registry, "_SHARING_PAUSE_S", 0.0)
+    endpoint = tmp_path / "svc" / "service.json"
+    write_endpoint(Endpoint(port=1, token="stub", pid=999_999_999), tmp_path / "svc")    # no such process
+    real, refusals = Path.read_bytes, [2]
+
+    def briefly_refused(self):
+        if self == endpoint and refusals[0]:
+            refusals[0] -= 1
+            raise PermissionError(13, "in use", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", briefly_refused)
+    ports = Ports(COM6=FakeFluke123Port())
+    assert [f.port for f in ports.scan()] == ["COM6"]   # read on the third try: a dead service owns nothing
+    assert refusals == [0]
 
 
 def test_scan_beside_an_older_service_probes_the_ports(status_stub):
