@@ -10,9 +10,9 @@ import time
 from contextlib import contextmanager
 from typing import Callable, Iterator
 
-from ..errors import DsoError, Preempted
+from ..errors import DsoError, Preempted, ScopeTimeout
 from .endpoint import Endpoint
-from .protocol import raise_for, recv_msg, send_msg
+from .protocol import check_cancel, raise_for, recv_msg, register_socket, send_msg
 
 log = logging.getLogger("freescope")
 
@@ -54,6 +54,8 @@ class RemoteTransport:
         self._closed = False
         self._last_activity = float("-inf")
         self.client_id: int | None = None
+        self.protocol = 1                       # what the hello negotiated
+        self.model: str | None = None           # the instrument's model (a protocol-2 hello says)
         self._ep: Endpoint | None = None
         self._subs: list[Callable[[], None]] = []      # unsubscribe functions of open subscriptions
 
@@ -62,21 +64,44 @@ class RemoteTransport:
     def connect(cls, ep: Endpoint, *, name: str, pid: int | None = None, kind: str = "client",
                 share: bool = False, resource: str | None = None, wait_s: float | None = None,
                 timeout_ms: int = 3000,
-                on_wait: Callable[[dict], None] | None = None) -> "RemoteTransport":
+                on_wait: Callable[[dict], None] | None = None,
+                instrument: str | None = None, protocol: int = 1, serial_port: str | None = None,
+                cancel: threading.Event | None = None,
+                on_socket: Callable[[socket.socket], None] | None = None) -> "RemoteTransport":
+        """Connect and say hello. `instrument` (None: the Hantek) needs `protocol` 2. With `serial_port` (also
+        protocol 2) the service refuses the hello unless it has the instrument on that port.
+
+        `cancel` and `on_socket` let another thread end a connect that is blocked, a `hello` queued for the
+        lock included: it sets `cancel`, then closes every socket `on_socket` was given, and the connect
+        raises `DsoError("cancelled")`."""
+        check_cancel(cancel)
         try:
             sock = socket.create_connection(("127.0.0.1", ep.port), timeout=5)
         except OSError as e:
+            check_cancel(cancel)
             raise DsoError(f"lost connection to the scope service: {e}") from e
+        register_socket(sock, cancel, on_socket)
         self = cls(sock, timeout_ms, on_wait, queues=share or kind == "gui")
         self._ep = ep
+        header = {"op": "hello", "token": ep.token, "name": name, "pid": os.getpid() if pid is None else pid,
+                  "kind": kind, "share": share, "resource": resource, "wait_s": wait_s,
+                  "timeout_ms": timeout_ms}
+        if protocol >= 2:
+            header["protocol"] = protocol
+        if instrument is not None:
+            header["instrument"] = instrument       # left out for the default: null is no instrument
+        if serial_port is not None:
+            header["port"] = serial_port
         try:
-            reply, _ = self._request({
-                "op": "hello", "token": ep.token, "name": name, "pid": os.getpid() if pid is None else pid,
-                "kind": kind, "share": share, "resource": resource, "wait_s": wait_s,
-                "timeout_ms": timeout_ms}, waits=True)
+            reply, _ = self._request(header, waits=True)
             self.client_id = reply.get("client_id")
-        except BaseException:
+            self.protocol = reply.get("protocol", 1)
+            self.model = reply.get("model")
+            check_cancel(cancel)                    # cancelled while the reply was on its way
+        except BaseException as e:
             self._drop_socket()
+            if isinstance(e, Exception):
+                check_cancel(cancel)                # a socket closed under the hello is how a cancel arrives
             raise
         return self
 
@@ -92,8 +117,12 @@ class RemoteTransport:
         return max(_MIN_SOCKET_TIMEOUT_S, 3 * self._timeout_ms / 1000)
 
     def _request(self, header: dict, payload: bytes = b"", *, waits: bool = False,
-                 allow_closing: bool = False) -> tuple[dict, bytes]:
+                 allow_closing: bool = False, deadline_s: float | None = None) -> tuple[dict, bytes]:
         """One request and its reply. `waits`: the service may queue us (no socket timeout, `waiting` notice).
+
+        `deadline_s`, for an operation that sends `started` once any queueing is over (the Fluke ones): the
+        wait is unbounded until that frame; from it, the reply must arrive within `deadline_s`, or the
+        connection is dropped with `ScopeTimeout` (the service still finishes the transaction).
 
         The socket carries one request/reply at a time: `_lock` holds the traffic. A queued `acquire` can
         take minutes, so it must not keep the client from being closed - `close()` never waits for it.
@@ -106,8 +135,9 @@ class RemoteTransport:
             self._in_flight += 1
         try:
             with self._lock:
-                notified = False
-                unbounded = waits or (self._queues and self._depth == 0 and not self._override_held)
+                notified = started = False
+                unbounded = (waits or deadline_s is not None
+                             or (self._queues and self._depth == 0 and not self._override_held))
                 try:
                     self._sock.settimeout(self._socket_timeout())
                     send_msg(self._sock, header, payload)
@@ -119,7 +149,8 @@ class RemoteTransport:
                                 raise socket.timeout("timed out")
                         if not unbounded:
                             deadline = time.monotonic() + self._socket_timeout()
-                        reply, data = recv_msg(self._sock)
+                        # once started, the deadline holds for the whole of each frame, however it trickles in
+                        reply, data = recv_msg(self._sock, deadline if started else None)
                         if "ok" in reply:
                             break
                         if "waiting" in reply:
@@ -129,9 +160,15 @@ class RemoteTransport:
                                     self._on_wait(reply["waiting"])
                                 except Exception:  # noqa: BLE001 - a notice must never break the call
                                     log.exception("on_wait callback failed")
+                        elif deadline_s is not None and not started and reply.get("started"):
+                            started = True
+                            deadline = time.monotonic() + deadline_s
                 except BaseException as e:
                     # the socket is out of step with the service (a late reply would be read as the next one)
                     self._drop_socket()
+                    if started and isinstance(e, socket.timeout):
+                        raise ScopeTimeout(f"the FreeScope service did not finish {header['op']} within "
+                                           f"{deadline_s:g} s of starting it") from e
                     if isinstance(e, (OSError, ValueError)):   # ConnectionError and socket.timeout are OSErrors
                         raise DsoError(f"lost connection to the scope service: {e}") from e
                     raise
@@ -191,8 +228,11 @@ class RemoteTransport:
 
     # ---- scope-service extras --------------------------------------------------------
     @contextmanager
-    def hold(self) -> Iterator[None]:
-        """Keep the scope for a multi-step job. Re-entrant: only the outermost level talks to the service."""
+    def hold(self, wait_s: float | None = None) -> Iterator[None]:
+        """Keep the instrument for a multi-step job. Re-entrant: only the outermost level talks to the service.
+
+        `wait_s`: not granted within it raises `ScopeBusy` with the holder; None: the `wait_s` given to
+        `connect`."""
         with self._state:
             outermost = self._depth == 0 and self._reserved == 0 and not self._acquiring
             if outermost:
@@ -210,8 +250,9 @@ class RemoteTransport:
                     self._depth += 1
         if outermost:
             # The acquire may queue for a long time; it must not keep the client from being closed.
+            request = {"op": "acquire"} if wait_s is None else {"op": "acquire", "wait_s": wait_s}
             try:
-                self._request({"op": "acquire"}, waits=True)
+                self._request(request, waits=True)
             except BaseException:
                 with self._state:
                     self._acquiring = False
@@ -262,10 +303,13 @@ class RemoteTransport:
     def override(self) -> dict | None:
         """Pre-empt the holder permanently (FreeScope only) and take the scope; call `release()` when done.
 
-        Returns the revoked holder's public dict, or None if nobody held (then nothing is held)."""
+        Returns the revoked holder's public dict, or None if nobody was revoked. Nothing is held then, unless
+        we had to wait while the service closed a meter's port and were then granted the instrument;
+        `release()` lets go in either case."""
         with self._lock:
-            revoked = self._request({"op": "override"})[0]["revoked"]
-            if revoked is not None:
+            reply = self._request({"op": "override"})[0]
+            revoked = reply["revoked"]
+            if revoked is not None or reply.get("granted"):
                 self._override_held = True  # the service counted one explicit acquire for us
         return revoked
 
@@ -273,10 +317,16 @@ class RemoteTransport:
         """Ask the service to stop (refused with a DsoError while other clients are connected, unless `force`)."""
         self._request({"op": "shutdown", "force": bool(force)})
 
+    def reload_instruments(self) -> dict:
+        """Have the service read the instrument registry again: `{"added", "removed", "replaced"}`. It needs
+        a protocol-2 connection."""
+        reply = self._request({"op": "reload_instruments"})[0]
+        return {key: reply[key] for key in ("added", "removed", "replaced")}
+
     def release(self) -> None:
         """Let go of the scope taken by `override()`.
 
-        A no-op unless an `override()` revoked someone and left this client holding (it never ends a `hold()`)."""
+        A no-op unless an `override()` left this client holding (it never ends a `hold()`)."""
         with self._lock:
             if not self._override_held:
                 return
@@ -309,8 +359,11 @@ class RemoteTransport:
             sock = socket.create_connection(("127.0.0.1", self._ep.port), timeout=5)
         except OSError as e:
             raise DsoError(f"lost connection to the scope service: {e}") from e
+        header = {"op": "subscribe", "token": self._ep.token, "client_id": client_id}
+        if self.protocol >= 2:
+            header["protocol"] = self.protocol      # a meter's events only reach protocol-2 subscriptions
         try:
-            send_msg(sock, {"op": "subscribe", "token": self._ep.token, "client_id": client_id})
+            send_msg(sock, header)
             reply, _ = recv_msg(sock)
             raise_for(reply)
             sock.settimeout(None)

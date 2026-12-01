@@ -10,15 +10,19 @@ import hashlib
 import json
 import logging
 import os
+import socket
+import sys
 import tempfile
-from collections.abc import Iterable
+import threading
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 
-from ...errors import FlukeRejected, ProtocolError
+from ...errors import DsoError, FlukeRejected, ProtocolError
 from ...waveform import Capture, Trace
 from .codec import (SampleBlock, SetupNode, TraceAdmin, decode_admin, decode_epson, decode_samples,
                     explain_error, parse_reading, parse_setup, png_bytes, sample_mask, setup_text,
@@ -40,6 +44,7 @@ _INPUTS = {"A": 1, "B": 2}              # input -> capture channel
 _NORMAL_TRACE = {"A": 11, "B": 21}      # QW numbers: the present trace
 _MINMAX_TRACE = {"A": 10, "B": 20}      # its min/max record; the TrendPlot record while TrendPlot is on
 
+_MODEL_ID = "fluke123"                  # the registry's model id, which a service link carries
 _SETUP_REGISTERS = range(1, 11)
 _SETUP_SUFFIX = ".fluke-setup.json"
 _SETUP_FORMAT = 1
@@ -114,12 +119,67 @@ class Fluke123:
     MODEL = "Fluke 123"
 
     def __init__(self, link: FlukeLink):
-        fields = [field.strip() for field in link.identity.split(";")]
-        if fields[0].upper() != self.MODEL.upper():
-            raise ProtocolError(f"The meter identifies as {link.identity!r}, not as a {self.MODEL}")
         self._link = link
-        self.identity: str = link.identity
-        self.firmware: str = fields[1] if len(fields) > 1 else ""
+        # A link through the FreeScope service says which model it is: the service only opens a port whose
+        # ID passed. Reading the identity there would queue for the meter, so it waits until it is wanted.
+        if getattr(link, "model", None) != _MODEL_ID:
+            if self.identity.split(";")[0].strip().upper() != self.MODEL.upper():
+                raise ProtocolError(f"The meter identifies as {self.identity!r}, not as a {self.MODEL}")
+
+    @cached_property
+    def identity(self) -> str:
+        return self._link.identity
+
+    @cached_property
+    def firmware(self) -> str:
+        fields = self.identity.split(";")
+        return fields[1].strip() if len(fields) > 1 else ""
+
+    @classmethod
+    def connect(cls, instrument: str = "fluke123", *, direct: bool = False, port: str | None = None,
+                fake: bool = False, fake_mode: str = "scope", name: str | None = None, kind: str = "client",
+                share: bool = False, wait_s: float | None = None,
+                on_wait: Callable[[dict | None], None] | None = None,
+                expect_port: str | None = None, cancel: threading.Event | None = None,
+                on_socket: Callable[[socket.socket], None] | None = None) -> Fluke123:
+        """The configured meter `instrument`, through the FreeScope service (started on demand), which lets
+        several programs take turns. With `fake` a simulated meter of this program's own. With `direct` the
+        serial port `port` is opened here, which is refused while the service has it open.
+
+        `name`, `kind`, `share`, `wait_s` and `on_wait` are as for `Scope.open`: a `client` that does not
+        `share` holds the meter until it is closed (and queues for it here); the others take it for one
+        command, or for a `hold()`. `expect_port`: the serial port the caller believes the meter is on (it read
+        the registry, or was told a port); the service refuses the connection if it has the meter on another.
+        `cancel` and `on_socket` are as for `RemoteTransport.connect`."""
+        if fake:
+            return cls.open(None, fake=True, fake_mode=fake_mode)
+        from ...service import launch
+        from ...service.protocol import check_cancel
+        from .remote import ServiceFlukeLink, refuse_port_held_by_service
+        if direct:
+            if port:
+                refuse_port_held_by_service(port, cancel=cancel, on_socket=on_socket)
+            check_cancel(cancel)
+            return cls.open(port, fake=False, fake_mode=fake_mode)
+        watched = {} if cancel is None and on_socket is None else {"cancel": cancel, "on_socket": on_socket}
+        for attempt in range(2):
+            check_cancel(cancel)
+            ep = launch.ensure_service(**watched)
+            try:
+                link = ServiceFlukeLink.connect(
+                    ep, instrument, name=name or Path(sys.argv[0]).stem or "python", kind=kind, share=share,
+                    wait_s=wait_s, on_wait=on_wait, expect_port=expect_port, cancel=cancel, on_socket=on_socket)
+            except DsoError as e:
+                # the service may have idle-stopped between finding it and the hello: find/start it once more
+                if attempt == 0 and str(e).startswith("lost connection to the scope service"):
+                    continue
+                raise
+            try:
+                return cls(link)
+            except BaseException:
+                link.close()                # never keep the meter locked for a link nobody gets
+                raise
+        raise AssertionError("unreachable")
 
     @classmethod
     def open(cls, port: str | None, *, fake: bool = False, fake_mode: str = "scope") -> Fluke123:
@@ -166,6 +226,13 @@ class Fluke123:
     def close(self) -> None:
         self._link.close()
 
+    def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
+        """Keep the meter for a job of several commands, so that no other program's command comes between
+        them. Through the service, a meter that is not granted within `wait_s` (None: the `wait_s` given to
+        `connect`) raises `ScopeBusy`. On a direct link there is nothing to take."""
+        hold = getattr(self._link, "hold", None)
+        return contextlib.nullcontext() if hold is None else hold(wait_s)
+
     def __enter__(self) -> Fluke123:
         return self
 
@@ -198,19 +265,20 @@ class Fluke123:
     def readings(self, names: Iterable[str] | None = None) -> dict[str, float | None]:
         """The named readings; by default each input's main and sub reading, and the TrendPlot
         statistics while TrendPlot is on. A reading the meter does not have is None."""
-        if names is None:
-            wanted = tuple(READING_FIELDS) if self.trend_active() else _MAIN_AND_SUB
-        else:
-            wanted = tuple(names)
-            self._check_reading_names(wanted)
+        if names is not None:
+            names = tuple(names)
+            self._check_reading_names(names)
         values: dict[str, float | None] = {}
-        for name in wanted:
-            try:
-                values[name] = self.reading(name)
-            except FlukeRejected as e:
-                if e.ack != _NOT_AVAILABLE:
-                    raise
-                values[name] = None
+        with self.hold():
+            if names is None:
+                names = tuple(READING_FIELDS) if self.trend_active() else _MAIN_AND_SUB
+            for name in names:
+                try:
+                    values[name] = self.reading(name)
+                except FlukeRejected as e:
+                    if e.ack != _NOT_AVAILABLE:
+                        raise
+                    values[name] = None
         return values
 
     def trend_active(self) -> bool:
@@ -243,25 +311,26 @@ class Fluke123:
         """
         if channels not in ("A", "B", "AB"):
             raise ValueError(f'channels must be "A", "B" or "AB", not {channels!r}')
-        triggered = self.status().triggered
         traces: dict[int, Trace] = {}
-        settings = {"Instrument": self.MODEL, "Fluke identity": self.identity}
-        for letter in channels:
-            admin, block = self._waveform((_MINMAX_TRACE if minmax else _NORMAL_TRACE)[letter])
-            if admin.is_trend:
-                raise ProtocolError("TrendPlot is on: use trend() to download the TrendPlot record, "
-                                    "or capture without min/max for the present trace")
-            if block.minmax != minmax:
-                raise ProtocolError(f"Fluke Channel {letter} came back {'with' if block.minmax else 'without'} "
-                                    "min/max pairs, which was not asked for")
-            channel = _INPUTS[letter]
-            traces[channel] = self._trace(letter, admin, block)
-            settings[f"Channel {channel} label"] = letter
-            settings[f":CHANnel{channel}:COUPling"] = "DC" if admin.dc else "AC"
-            # one of each per capture: the first input's
-            settings.setdefault("Fluke first sample (s from trigger)", f"{admin.x_zero:g}")
-            settings.setdefault("Fluke waveform clock",
-                                f"{admin.stamp:%Y%m%d %H%M%S}" if admin.stamp else "unreadable")
+        with self.hold():                       # the status and both traces, with nothing in between
+            triggered = self.status().triggered
+            settings = {"Instrument": self.MODEL, "Fluke identity": self.identity}
+            for letter in channels:
+                admin, block = self._waveform((_MINMAX_TRACE if minmax else _NORMAL_TRACE)[letter])
+                if admin.is_trend:
+                    raise ProtocolError("TrendPlot is on: use trend() to download the TrendPlot record, "
+                                        "or capture without min/max for the present trace")
+                if block.minmax != minmax:
+                    raise ProtocolError(f"Fluke Channel {letter} came back {'with' if block.minmax else 'without'} "
+                                        "min/max pairs, which was not asked for")
+                channel = _INPUTS[letter]
+                traces[channel] = self._trace(letter, admin, block)
+                settings[f"Channel {channel} label"] = letter
+                settings[f":CHANnel{channel}:COUPling"] = "DC" if admin.dc else "AC"
+                # one of each per capture: the first input's
+                settings.setdefault("Fluke first sample (s from trigger)", f"{admin.x_zero:g}")
+                settings.setdefault("Fluke waveform clock",
+                                    f"{admin.stamp:%Y%m%d %H%M%S}" if admin.stamp else "unreadable")
         if len({(len(trace.volts), trace.srate, trace.trigger_index) for trace in traces.values()}) > 1:
             raise ProtocolError("Fluke inputs A and B came back with different timebases (was the meter's "
                                 "setup changed during the transfer?). Try again.")
@@ -421,10 +490,10 @@ class Fluke123:
         self._do("AS")
 
     def default_setup(self) -> None:
-        self._do_and_resync("DS")
+        self._link.settle_command("DS")
 
     def reset(self) -> None:
-        self._do_and_resync("RI")
+        self._link.settle_command("RI")
 
     def arm(self) -> None:
         """Arm the trigger for a single shot."""
@@ -465,9 +534,10 @@ class Fluke123:
         """The meter's clock, as naive local time. Date and time are separate commands, so the date
         is read again after the time; if midnight passed in between, the time is read again and
         paired with the new date."""
-        date, clock, after = self._line("RD"), self._line("RT"), self._line("RD")
-        if after != date:
-            date, clock = after, self._line("RT")
+        with self.hold():
+            date, clock, after = self._line("RD"), self._line("RT"), self._line("RD")
+            if after != date:
+                date, clock = after, self._line("RT")
         try:
             year, month, day = (int(part) for part in date.split(","))
             hour, minute, second = (int(part) for part in clock.split(","))
@@ -478,23 +548,18 @@ class Fluke123:
     def sync_clock(self, now: datetime | None = None) -> datetime:
         """Set the meter's clock to `now` (default: this computer's local time, to the second) and
         return what it showed before."""
-        previous = self.clock()
-        if now is None:
-            now = datetime.now()            # taken after the reads above, which take a while
-        self._do(f"WD {now.year},{now.month},{now.day}")
-        self._do(f"WT {now.hour},{now.minute},{now.second}")
+        with self.hold():
+            previous = self.clock()
+            if now is None:
+                now = datetime.now()        # taken after the reads above, which take a while
+            self._do(f"WD {now.year},{now.month},{now.day}")
+            self._do(f"WT {now.hour},{now.minute},{now.second}")
         return previous
 
     # ---- transactions -----------------------------------------------------------------------------
 
     def _do(self, command: str) -> None:
         self._link.exchange(command, Reply.ACK)
-
-    def _do_and_resync(self, command: str) -> None:
-        """DS and RI. The link holds the meter's 2 s of quiet after the command, and if it is interrupted it
-        waits that out, stops the meter and finds its speed again before it lets the exception go."""
-        self._do(command)
-        self._link.resync()                 # the meter may be back at its power-on speed
 
     def _line(self, command: str, *, retry_rejected: bool = True) -> str:
         # Every query here only reads, and a real 123 now and then refuses one (ack 1) that it then

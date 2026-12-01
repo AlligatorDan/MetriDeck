@@ -1,7 +1,6 @@
 """Starting the service on demand, the freescope-service command, and Scope.open routing."""
 from __future__ import annotations
 
-import io
 import json
 import logging
 import os
@@ -14,9 +13,13 @@ import pytest
 from freescope import Scope
 from freescope.errors import DsoError, ScopeBusy
 from freescope.fake import FakeTransport
+from freescope.instruments.fluke import Fluke123
+from freescope.instruments.registry import add_instrument, remove_instrument
 from freescope.service import app, launch
 from freescope.service.endpoint import Endpoint, write_endpoint
 from freescope.transport import VisaTransport
+
+from .conftest import call, raw_client, wait_until
 
 
 def _dead_pid() -> int:
@@ -240,3 +243,81 @@ def test_headless_service_stops_on_ctrl_c(tmp_path, monkeypatch):
     finally:
         finished.set()
         t.join(5)
+
+
+# ---- instruments --------------------------------------------------------------------------------------
+
+NOTHING = {"ok": True, "added": [], "removed": [], "replaced": []}
+
+
+def _reload(ep) -> dict:
+    s = raw_client(ep, name="reload", share=True, protocol=2)
+    try:
+        return call(s, {"op": "reload_instruments"})[0]
+    finally:
+        call(s, {"op": "bye"})
+        s.close()
+
+
+def _meters(ep) -> dict:
+    status = launch.fetch_status(ep, protocol=2)
+    return {ident: entry.get("port") for ident, entry in status["instruments"].items()}
+
+
+def test_fake_service_serves_exactly_hantek_and_fluke123(spawn_env, monkeypatch):
+    registry = spawn_env / "instruments.json"
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(registry))
+    add_instrument("fluke123", "COM250", id="bench")
+    add_instrument("fluke123", "COM251")                       # the id the simulated meter has, elsewhere
+    ep = launch.ensure_service()
+    expected = {"hantek": None, "fluke123": "FAKE"}
+    assert _meters(ep) == expected and list(_meters(ep)) == ["hantek", "fluke123"]
+    meter = Fluke123.connect("fluke123", share=True, name="t")
+    try:
+        assert meter.identity.startswith("FLUKE 123") and meter.status().on     # the simulated meter answers
+        add_instrument("fluke123", "COM252", id="third")
+        remove_instrument("fluke123")
+        assert _reload(ep) == NOTHING
+        assert _meters(ep) == expected
+        assert launch.fetch_status(ep, protocol=2)["instruments"]["fluke123"]["retiring"] is False
+        assert meter.status().on
+    finally:
+        meter.close()
+
+
+def test_status_command_prints_every_instrument(spawn_env, capsys):
+    launch.ensure_service()
+    assert app.main(["--status"]) == 0
+    status = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert status["protocol"] == 2 and list(status["instruments"]) == ["hantek", "fluke123"]
+    assert {"usb", "resource", "holder", "waiting", "clients"} <= set(status)
+
+
+def test_real_service_takes_its_instruments_from_the_registry(tmp_path, monkeypatch):
+    """Without --fake. No port is opened and no USB: nothing uses an instrument here."""
+    import threading
+
+    def no_usb(*a, **k):
+        raise AssertionError("this test must not open USB")
+
+    monkeypatch.setattr(VisaTransport, "open", no_usb)
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    add_instrument("fluke123", "COM250", id="bench")
+    result = []
+    thread = threading.Thread(
+        target=lambda: result.append(app.main(["--no-tray", "--idle-minutes", "1"])), daemon=True)
+    thread.start()
+    try:
+        wait_until(lambda: launch.find_service(tmp_path) is not None, timeout=10)
+        ep = launch.find_service(tmp_path)
+        assert _meters(ep) == {"hantek": None, "bench": "COM250"}
+        add_instrument("fluke123", "COM251")
+        remove_instrument("bench")
+        assert _reload(ep) == {**NOTHING, "added": ["fluke123"], "removed": ["bench"]}
+        assert _meters(ep) == {"hantek": None, "fluke123": "COM251"}    # never opened: done by the reply
+    finally:
+        if launch.find_service(tmp_path) is not None:
+            app.main(["--stop", "--force"])
+        thread.join(10)
+    assert result == [0]

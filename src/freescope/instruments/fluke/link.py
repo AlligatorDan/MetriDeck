@@ -4,11 +4,12 @@ ends with the meter back at 1200 baud.
 """
 from __future__ import annotations
 
+import contextlib
 import enum
 import logging
 import time
 from collections.abc import Callable
-from typing import Any, NoReturn, Protocol
+from typing import Any, Literal, NoReturn, Protocol
 
 from ...errors import DsoError, FlukeRejected, ProtocolError, ScopeTimeout
 from .codec import ACK_TEXT, explain_error, parse_setup, split_waveform
@@ -30,6 +31,9 @@ _READ_BASE_S = 3.0             # per read, plus the time its bytes take on the w
 _SCREEN_FIRST_BYTE_S = 15.0    # the meter takes a while to start a screen dump
 _PAUSE_S = 0.2                 # after a line reply or a baud switch the meter needs a moment
 _QUIET_S = 1.5                 # no byte for this long: an abandoned transfer has ended (QP pauses ~1 s)
+_ABORT_LIMIT_S = _SCREEN_DEADLINE_S         # an abort drains for at most this long: a whole screen
+_SPEEDS_SEARCHED = 3           # open, resync and the recovery of 1200 baud each look for the meter at up to 3
+_IDS_PER_SPEED = 2             # ... and a recovery asks a silent one twice at each
 _STATUS_PAUSE_S = 0.3         # before asking ST why a command was rejected
 _SETTLE_S = 2.0                # after a setup block, DS and RI: the meter must not hear anything meanwhile
 _SETTLING_COMMANDS = ("DS", "RI")
@@ -60,6 +64,53 @@ class Reply(enum.Enum):
     SCREEN = "screen"    # QP: `<digits>,` and Epson graphics up to the footer
 
 
+def session_allowance_s() -> float:
+    """What finding the meter and agreeing on a speed with it may take once: an open with its identification, a
+    resync, or the restore of 1200 baud when a link is closed.
+
+    One whole drain of what an earlier transfer or session left running (_ABORT_LIMIT_S, 60 s); at each of 3
+    speeds 2 unanswered `ID`s, each its probe deadline and the quiet that ends the abort after it
+    (3 x 2 x (3 + 1.5) = 27 s); one `PC` (3 + 0.2 s); and the proof of the new speed, 4 tries that each wait
+    for the acknowledge and the reply and then abort (4 x (2 + 3 + 1.5) = 26 s, and 2.1 s of pauses between
+    them): 118.3 s.
+
+    It is not the time on a line that never falls quiet, where every one of those aborts would drain for its
+    whole 60 s: a session is allowed one such drain."""
+    unanswered_id = _PROBE_S + _QUIET_S
+    proof = (1 + len(_RETRY_PAUSES_S)) * (_CONFIRM_S + _PROBE_S + _QUIET_S) + sum(_RETRY_PAUSES_S)
+    return _ABORT_LIMIT_S + _SPEEDS_SEARCHED * _IDS_PER_SPEED * unanswered_id + _PROBE_S + _PAUSE_S + proof
+
+
+def worst_case_s(reply: Reply, timeout_s: float | None = None, *, attempts: int | None = None,
+                 sessions: int = 1) -> float:
+    """How long one operation on a meter may take while the link is still recovering by its own bounded paths:
+    what a caller's watchdog must outlast.
+
+        attempts x (the reply deadline + the longest drain of the abort that may end that try)
+        + the pauses between the tries
+        + after a refusal, the `ST` that asks why: its pause, its deadline and its abort
+        + the settle time after an action
+        + sessions x `session_allowance_s()`: the open before the operation, and each resync or restore of
+          1200 baud (the close of a link that lost the meter's speed included)
+
+    The reply deadline is `timeout_s`, else the link's own for `reply`: 60 s for a screen, 10 s otherwise.
+    `attempts`: how many tries, each with its deadline and drain (None: as `exchange` makes them, the first and
+    a resend after each of 3 refusals or silences).
+
+    For an exchange: 4 x (10 + 60) + 2.1 + (0.3 + 10 + 60) + 2 + 118.3 = 472.7 s; a screen, 672.7 s."""
+    if timeout_s is None:
+        timeout_s = _SCREEN_DEADLINE_S if reply is Reply.SCREEN else _REPLY_DEADLINE_S
+    if attempts is None:
+        attempts = 1 + len(_RETRY_PAUSES_S)
+    refusal = _STATUS_PAUSE_S + _REPLY_DEADLINE_S + _ABORT_LIMIT_S
+    return (attempts * (timeout_s + _ABORT_LIMIT_S) + sum(_RETRY_PAUSES_S) + refusal + _SETTLE_S
+            + sessions * session_allowance_s())
+
+
+class _Refused(ProtocolError):
+    """`identify_only`: something answered `ID` with a refusal."""
+
+
 class FlukeLink(Protocol):
     """Everything the meter model needs from a connection to a meter."""
 
@@ -73,6 +124,8 @@ class FlukeLink(Protocol):
     def power_off(self) -> None: ...
 
     def resync(self) -> None: ...
+
+    def settle_command(self, command: Literal["RI", "DS"]) -> None: ...
 
     def close(self) -> None: ...
 
@@ -109,6 +162,7 @@ class SerialLink:
         self.port = port
         self.identity = ""
         self.firmware = ""
+        self.unrestored: str | None = None          # why `close()` could not confirm the meter at 1200 baud
         self._transfer_baud = transfer_baud
         self._open_port = open_port or _open_serial
         self._port: Any = None
@@ -123,6 +177,10 @@ class SerialLink:
         self._reply_started = False
         self._settle_end: float | None = None       # when the meter may be spoken to again after an action
 
+    def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
+        """Nothing to take: a direct link has no broker, and the port is this program's alone."""
+        return contextlib.nullcontext()
+
     # ---- session ----------------------------------------------------------------------------------
 
     def open(self, *, identify: bool = True) -> None:
@@ -131,6 +189,7 @@ class SerialLink:
         self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=_READ_BASE_S, write_timeout=1)
         self._confirmed_baud = self._requested_baud = None
         self._uncertain = self._recovery_failed = False
+        self.unrestored = None
         try:
             time.sleep(_PAUSE_S)
             if identify:
@@ -138,6 +197,46 @@ class SerialLink:
         except BaseException:
             self.close()
             raise
+
+    def identify_only(self, timeout_s: float) -> str | None:
+        """For a scan: the ID of whatever is on the port, or None if nothing answers. Open at 1200 baud, ESC,
+        drain, `ID`; if that goes unanswered, the same at 19200 baud. The port is closed again whatever happens.
+
+        Nothing that could change a meter is sent: no `PC`, so the meter stays at the speed it was at, and no
+        `ST` after a refusal, which would clear its error word. `timeout_s` bounds, at each speed, both the
+        wait for the line to fall quiet before `ID` and the wait for the reply. A device that goes on refusing
+        `ID` is an error."""
+        self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=timeout_s, write_timeout=1)
+        try:
+            time.sleep(_PAUSE_S)
+            for baud in (DEFAULT_BAUD, TRANSFER_BAUD):
+                try:
+                    return self._ask_id(baud, timeout_s)
+                except _Refused:
+                    raise                       # it answered, so this is its speed
+                except (ProtocolError, ScopeTimeout) as e:
+                    log.debug("%s: no ID at %d baud: %s", self.port, baud, e)
+            return None
+        finally:
+            try:
+                self._port.close()
+            except OSError as e:
+                log.warning("closing %s failed: %s", self.port, e)
+
+    def _ask_id(self, baud: int, timeout_s: float) -> str:
+        """`ID` at `baud` for `identify_only`, asked again if refused as a busy meter refuses a good query."""
+        self._port.baudrate = baud
+        ack = 0
+        for pause in (0.0, *_RETRY_PAUSES_S):
+            time.sleep(pause)
+            self._abort(_PAUSE_S, limit_s=timeout_s)        # ESC and XON, then drop what is left over
+            deadline = time.monotonic() + timeout_s
+            ack = self._send(b"ID\r", deadline)
+            if ack == 0:
+                return self._read_line(deadline).decode("ascii", "replace")
+            if ack not in _RETRIED_ACKS:
+                break
+        raise _Refused(f"the device on {self.port} refused ID (acknowledge {ack})")
 
     def identify(self) -> None:
         """Find the meter (at 1200 baud, or left at the transfer speed), read its identity, go to the
@@ -170,8 +269,15 @@ class SerialLink:
                                "baud, which is where a meter that is off listens).") from e
         time.sleep(_SETTLE_S)
 
+    @property
+    def lost(self) -> bool:
+        """A baud recovery failed: the meter's speed is not known, so host and meter may not agree and only a
+        new session (close, then open) can be trusted."""
+        return self._uncertain
+
     def close(self) -> None:
-        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged.
+        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged, and
+        `unrestored` says why.
 
         Ctrl-C does not cut this short: the restore starts again from wherever it was interrupted (the
         link's state says how far the meter got), the port is closed, and then the first Ctrl-C is raised.
@@ -182,14 +288,13 @@ class SerialLink:
         try:
             for _ in range(_HELD_INTERRUPTS + 1):
                 try:
-                    self._restore_default_baud()
+                    self.unrestored = self._restore_for_close()
                 except KeyboardInterrupt as e:
                     held = held or e
                     continue
-                except Exception:
-                    log.warning("Fluke 123 on %s: could not restore 1200 baud", self.port, exc_info=True)
                 break
             else:
+                self.unrestored = "interrupted too often"
                 log.warning("Fluke 123 on %s: interrupted too often to restore 1200 baud", self.port)
         finally:
             for _ in range(_HELD_INTERRUPTS + 1):
@@ -211,6 +316,29 @@ class SerialLink:
         elif self._confirmed_baud not in (None, DEFAULT_BAUD):
             self._set_baud(DEFAULT_BAUD)            # recovers if the PC is cut off or goes unanswered
 
+    def _restore_for_close(self) -> str | None:
+        """`close()`'s restore: None once the meter is known to be at 1200 baud (or was never moved from it),
+        else why that is not known. A meter that still answers gets one more try, after ESC: it may only have
+        refused a good `PC 1200`."""
+        why, error = self._try_restore()
+        if why is not None and not self._recovery_failed:       # (that flag: it does not answer at all)
+            self._abort(_PAUSE_S)
+            why, error = self._try_restore()
+        if why is not None:
+            log.warning("Fluke 123 on %s: could not restore 1200 baud: %s", self.port, why, exc_info=error)
+        return why
+
+    def _try_restore(self) -> tuple[str | None, Exception | None]:
+        """One restore, judged by what the meter's replies have proved, not by whether anything was raised."""
+        failure: Exception | None = None
+        try:
+            self._restore_default_baud()
+        except Exception as e:  # noqa: BLE001 - the port is closed whatever went wrong
+            failure = e
+        if not self._uncertain and self._confirmed_baud in (None, DEFAULT_BAUD):
+            return None, None
+        return ("no reply proved the meter is at 1200 baud" if failure is None else str(failure)), failure
+
     def resync(self) -> None:
         """Find the speed the meter is at (after a reset or default setup), then go to the transfer baud."""
         if self._uncertain:
@@ -223,9 +351,16 @@ class SerialLink:
             except (DsoError, OSError) as e:
                 failure = e
         else:
+            self._uncertain = True              # the host's speed has been changed and nothing proved it
             raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at any baud rate: {failure}") from failure
         if self._confirmed_baud != self._transfer_baud:
             self._set_baud(self._transfer_baud)
+
+    def settle_command(self, command: Literal["RI", "DS"]) -> None:
+        """DS or RI and the resync after it, as one call (the meter may be back at its power-on speed). The
+        exchange holds the 2 s of quiet after the command, and recovers by itself if it is interrupted."""
+        self.exchange(command, Reply.ACK)
+        self.resync()
 
     # ---- transactions -----------------------------------------------------------------------------
 
@@ -397,7 +532,7 @@ class SerialLink:
         return self._read_ack(deadline)
 
     def _abort(self, quiet_s: float = _QUIET_S, *, reply: Reply | None = None, started: bool = True,
-               acked: bool = True) -> None:
+               acked: bool = True, limit_s: float | None = None) -> None:
         """Send ESC, then drop everything until the line is quiet. A real 123 ignores ESC during a waveform
         or screen transfer and sends it to the end (about 1 s for QW 11 at 19200 baud, up to 20 s for QP, which
         pauses up to about 1 s between bands), and does not hear commands until it has.
@@ -405,7 +540,8 @@ class SerialLink:
         `reply` is the kind of reply in progress and `started` whether any byte after its acknowledge has
         arrived (`acked`: whether the acknowledge has been read). A QP can be silent for up to 15 s before its
         first payload byte, so quiet before that byte is not the end of the transfer: wait for it first.
-        Everything is under one deadline. Never hides the original error.
+        Everything is under one deadline (`limit_s`, or else long enough for a whole screen). Never hides the
+        original error.
 
         Ctrl-C does not cut the drain short, as in `close()`: the first one is held, the drain goes on under
         its original deadline (at most `_HELD_INTERRUPTS` more are absorbed), and then it is raised."""
@@ -434,7 +570,7 @@ class SerialLink:
 
         try:
             hold(self._port.write, _ESC + _XON)     # ESC first: it also ends the wait for a PS block
-            deadline = time.monotonic() + _SCREEN_DEADLINE_S
+            deadline = time.monotonic() + (_ABORT_LIMIT_S if limit_s is None else limit_s)
             if reply is Reply.SCREEN and not started:
                 self._await_screen_start(deadline, acked, read_for)
             while (left := deadline - time.monotonic()) > 0:

@@ -11,6 +11,12 @@ from freescope.service.endpoint import Endpoint
 from freescope.service.protocol import recv_msg, send_msg
 
 
+@pytest.fixture(autouse=True)
+def own_registry(tmp_path, monkeypatch):
+    """A reload takes the registry's lock: no test may reach the user's registry folder."""
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+
+
 @pytest.fixture
 def make_service(tmp_path, monkeypatch):
     """Start ScopeServices (`make_service(factory, **kw)`); every one is stopped at teardown."""
