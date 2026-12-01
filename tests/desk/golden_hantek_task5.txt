@@ -1,0 +1,117 @@
+# A Hantek capture's text exactly as FreeScope wrote it at 8ac9316, before Task 5 (units, A/B
+# labels and envelopes). test_hantek_text_unchanged compares today's output with this: regenerate
+# with tools/hantek_text_golden.py only if the owner agrees the wording may change.
+
+[plot]
+left=CH1 (V) · 2 V/div · DC
+right=CH2 (V) · 500 mV/div
+bottom=Time, 0 = trigger
+title=bench · 4 k points · 1 MSa/s
+curves=CH1, CH2
+readout=Δt = 799.8 µs (1/Δt = 1.25 kHz)   A = -399.9 µs, B = 399.9 µs   CH1 ΔV = 5 V (A 0 V, B 5 V)   CH2 ΔV = 1.176 V (A -587.8 mV, B 587.8 mV)
+
+[trace-csv]
+first3=74696d
+bytes=45313
+time_s,volts
+-0.002,5
+-0.001999,5
+
+[report-summary]
+bench run
+Report created 2026-11-18 14:32
+run
+Acquisition
+Fresh acquisition
+Panel readings for reference. Settings at acquisition may differ.
+Capture details
+Name
+run
+Notes
+first
+Captured
+2026-11-18 09:30:15
+Points
+4 k
+Channels
+CH1, CH2
+Sample rate
+1 MSa/s
+Record length
+4 ms
+CH1 waveform scale
+1 V/div
+CH2 waveform scale
+1 V/div
+Key numbers per channel
+Channel
+Frequency (Hz)
+Peak-to-peak (V)
+Minimum (V)
+Maximum (V)
+Duty cycle (%)
+Rise time (µs)
+CH1
+1000
+5
+0
+5
+50
+1
+CH2
+1000
+2
+-1
+1
+50
+296
+Scope setup
+CH1
+CH2
+Displayed
+–
+–
+Scale
+2 V/div
+500 mV/div
+Offset
+–
+–
+Coupling
+DC
+–
+Probe
+–
+–
+Timebase
+500 µs/div
+Trigger source
+CH1
+Trigger level
+2.5 V
+Trigger slope
+rising
+Trigger mode
+edge
+Trigger sweep
+auto
+Data files
+2026-11-18_093015_run_ch1.csv
+2026-11-18_093015_run_ch2.csv
+2026-11-18_093015_run.npz
+
+[chart-data-labels]
+2026-11-18_093015_run CH1 Time (ms, 0 = trigger)
+2026-11-18_093015_run CH1 Volts (V)
+2026-11-18_093015_run CH2 Time (ms, 0 = trigger)
+2026-11-18_093015_run CH2 Volts (V)
+
+[chart-axes]
+xl/charts/chart1.xml
+CH1 waveform
+Time (ms, 0 = trigger)
+Volts (V)
+xl/charts/chart2.xml
+CH2 waveform
+Time (ms, 0 = trigger)
+Volts (V)

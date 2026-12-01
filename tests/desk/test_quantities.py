@@ -105,3 +105,45 @@ def test_parse_typed_takes_lowercase_volts_and_hertz_but_not_seconds():
     assert q.parse_typed("500 mv", "V") == pytest.approx(0.5)
     with pytest.raises(ValueError):
         q.parse_typed("1 mS", "s")          # 'S' is not stripped: never read as seconds
+
+
+# ---- G9: units that carry no SI prefix, and G11: the axis names ------------------------------------
+
+def test_units_that_take_no_si_prefix_are_shown_plain():
+    assert q.eng(0.0123, "°C") == "0.0123 °C" and q.eng(-6.0, "dBV") == "-6 dBV"
+    assert q.fmt(-6.0, "dBV") == "-6.0 dBV"                          # the dB wording, as in a report
+    assert q.eng(1.5e-3, "dBm50") == "0.0015 dBm50" and q.eng(0.5, "%") == "0.5 %"
+    assert q.eng(12.3, "°") == "12.3 °" and q.eng(0.25, "°F") == "0.25 °F"
+    assert q.fmt(0.0123, "°C") == "0.0123 °C" and q.fmt(2.5, "%") == "2.5 %"
+    assert q.scaled(0.0123, "°C") == (0.0123, "°C")          # no 'm°C' in a spreadsheet cell either
+    for u in ("A", "V", "Hz", "s", "Ω", "Vrms"):             # everything else keeps the SI prefixes
+        assert q.eng(0.0123, u) == f"12.3 m{u}"
+
+
+def test_parse_typed_refuses_a_prefix_on_those_units():
+    assert q.parse_typed("12.3 °C", "°C") == pytest.approx(12.3)
+    assert q.parse_typed("-6.0 dBV", "dBV") == pytest.approx(-6.0)
+    assert q.parse_typed("45", "%") == pytest.approx(45)
+    with pytest.raises(ValueError):
+        q.parse_typed("12.3 m°C", "°C")
+    with pytest.raises(ValueError):
+        q.parse_typed("6 mdBV", "dBV")
+
+
+def test_unit_names_for_chart_axes():
+    assert q.unit_name("V") == "Volts" and q.axis_title("V") == "Volts (V)"     # today's title
+    for u, name in (("A", "Amps"), ("Ω", "Ohms"), ("F", "Farads"), ("s", "Seconds"), ("Hz", "Hertz"),
+                    ("°", "Degrees"), ("°C", "Degrees Celsius"), ("°F", "Degrees Fahrenheit"),
+                    ("%", "Percent")):
+        assert q.unit_name(u) == name and q.axis_title(u) == f"{name} ({u})"
+    assert q.unit_name("dBV") == "dBV" and q.unit_name("dBA") == "dBA"          # a dB unit: its own name
+    assert q.unit_name("Wb") == "Wb" and q.axis_title("Wb") == "Wb (Wb)"        # unknown: the unit itself
+
+
+def test_result_units_follow_the_trace_they_came_from():
+    assert q.unit("measurements", {}, "vpp", trace_unit="A") == "A"
+    assert q.unit("stats", {"kind": "histogram"}, "max", trace_unit="°C") == "°C"
+    assert q.unit("measurements", {}, "freq", trace_unit="A") == "Hz"           # not a trace unit
+    assert q.unit("stats", {"kind": "periods"}, "mean") == "s"                  # default: today's answers
+    assert q.fmt_result("measurements", {}, "vpp", 2.0, None, trace_unit="A") == "2 A"
+    assert q.fmt_result("stats", {"kind": "histogram"}, "max", 0.0123, None, trace_unit="°C") == "0.0123 °C"

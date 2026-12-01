@@ -35,6 +35,33 @@ _MEASUREMENT_UNITS = {"freq": "Hz", "period": "s", "vpp": "V", "vmin": "V", "vma
                       "rms": "V", "duty": "%", "rise_time": "s"}
 _STAT_UNITS = {"periods": "s", "widths": "s", "duty": "%", "histogram": "V"}
 
+# The names a chart axis uses for a trace's unit (G11). Anything not listed, and every dB unit, is its own
+# name: 'dBV (dBV)' rather than an invented word, and an unknown unit is shown as the instrument said it.
+UNIT_NAMES = {"V": "Volts", "A": "Amps", "Ω": "Ohms", "F": "Farads", "s": "Seconds", "Hz": "Hertz",
+              "°": "Degrees", "°C": "Degrees Celsius", "°F": "Degrees Fahrenheit", "%": "Percent"}
+
+# G9: these take no SI prefix - 'm°C' and 'mdBV' are not a thing, in either direction.
+NO_PREFIX_UNITS = frozenset({"°", "°C", "°F", "%", "dBm50", "dBm600", "dBV", "dBA"})
+_PLAIN = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def unit_name(unit: str) -> str:
+    """What an axis is called for values in `unit`: 'A' -> 'Amps', 'dBV' -> 'dBV'."""
+    return UNIT_NAMES.get(unit, unit)
+
+
+def axis_title(unit: str) -> str:
+    """A chart axis title for `unit`: 'Volts (V)' (as today), 'Amps (A)', 'Degrees Celsius (°C)'."""
+    return f"{unit_name(unit)} ({unit})"
+
+
+def short_channel_label(ch: int, settings: dict | None, *, unit: str = "V") -> str:
+    """A channel's name: 'A' for a Fluke input (its capture says so), 'CH1' for everything else.
+
+    `unit` is not part of the name - it keeps this and `plot.channel_label`'s signatures alike (G10), so
+    both can be called with the trace's unit wherever a Trace is what is being labelled."""
+    return str((settings or {}).get(f"Channel {ch} label") or "").strip() or f"CH{ch}"
+
 
 def label(key: str) -> str:
     m = _PEAK.match(key)
@@ -46,17 +73,22 @@ def label(key: str) -> str:
     return LABELS.get(key, key.replace("_", " ").capitalize())
 
 
-def unit(tool: str, params: dict | None, key: str) -> str:
-    """The unit of `key` in a result of `tool` run with `params` ('' for counts)."""
+def unit(tool: str, params: dict | None, key: str, trace_unit: str = "V") -> str:
+    """The unit of `key` in a result of `tool` run with `params` ('' for counts).
+
+    `trace_unit` is the unit of the trace the result came from: a measurements run on an amperes trace
+    reports its peak-to-peak in amperes. It only replaces the keys that are in the trace's own unit."""
     p = params or {}
     if key in ("count", "bins"):
         return ""
     if tool == "measurements":
-        return _MEASUREMENT_UNITS.get(key, "")
+        u = _MEASUREMENT_UNITS.get(key, "")
+        return trace_unit if u == "V" else u
     if tool == "stats":
         if key == "freq":
             return "Hz"
-        return _STAT_UNITS.get(p.get("kind"), "")
+        u = _STAT_UNITS.get(p.get("kind"), "")
+        return trace_unit if u == "V" else u
     if tool == "events":
         return "s" if key == "first_time_s" else ""
     if tool == "spectrum":
@@ -70,7 +102,11 @@ def unit(tool: str, params: dict | None, key: str) -> str:
 
 
 def eng(value: float, u: str = "", digits: int = 4) -> str:
-    """format_eng with µ instead of the ASCII u for micro (e.g. '497.4 µs')."""
+    """format_eng with µ instead of the ASCII u for micro (e.g. '497.4 µs').
+
+    A unit that carries no SI prefix (G9: '°C', '%', the dB units) is printed as it is: '0.0123 °C'."""
+    if u in NO_PREFIX_UNITS:
+        return f"{value:.{digits}g} {u}"
     text = format_eng(value, u, digits)
     num, _, rest = text.partition(" ")
     if rest.startswith("u") and rest[1:] == u:
@@ -116,21 +152,29 @@ def digits_for(tool: str, key: str, summary: dict | None) -> int:
 
 
 def parse_typed(text: str, unit: str = "") -> float:
-    """A typed number, as the app prints it or shorter: '100 µs', '100us', '100u', '1e-4' (unit `s`)."""
+    """A typed number, as the app prints it or shorter: '100 µs', '100us', '100u', '1e-4' (unit `s`).
+
+    A unit that carries no SI prefix (G9) takes no prefix here either: '12.3 °C' is a number, '12.3 m°C'
+    is not."""
     t = text.strip().replace(" ", "").replace("µ", "u")
     tail = t[-len(unit):] if unit else ""
     if unit and len(t) > len(unit) and (tail == unit or unit in ("V", "Hz") and tail.lower() == unit.lower()):
         t = t[: -len(unit)]                         # 'v' and 'hz' too; never 's' for 'S' ('ms' is not 'Ms')
+    if unit in NO_PREFIX_UNITS:
+        if not _PLAIN.fullmatch(t):
+            raise ValueError(f"{text!r}: {unit} takes no SI prefix (write a number, not m{unit})")
+        return float(t)
     return parse_eng(t)
 
 
-def fmt_result(tool: str, params: dict | None, key: str, value, summary: dict | None = None) -> str:
-    return fmt(value, unit(tool, params, key), digits_for(tool, key, summary))
+def fmt_result(tool: str, params: dict | None, key: str, value, summary: dict | None = None,
+               trace_unit: str = "V") -> str:
+    return fmt(value, unit(tool, params, key, trace_unit), digits_for(tool, key, summary))
 
 
 def scaled(value: float, u: str, digits: int = 4) -> tuple[float, str]:
     """A number for a spreadsheet cell, in the unit it is shown in: (497.4, 'µs'), (49.75, '%')."""
-    if not u or u == "%" or u.startswith("dB") or value == 0 or not math.isfinite(value):
+    if not u or u in NO_PREFIX_UNITS or u.startswith("dB") or value == 0 or not math.isfinite(value):
         return float(f"{value:.{max(digits, 6)}g}") if math.isfinite(value) else value, u
     scale, prefix = eng_scale(value, digits)
     return float(f"{value / scale:.{digits}g}"), ("µ" if prefix == "u" else prefix) + u
@@ -207,21 +251,26 @@ def spectrum_rows(summary: dict, u: str) -> list[tuple[str, str, str, str]]:
     return rows
 
 
-def describe(tool: str, params: dict | None, channel) -> str:
-    """'Statistics – periods, CH1' (the title of a stored analysis)."""
+def describe(tool: str, params: dict | None, channel, label: str | None = None) -> str:
+    """'Statistics – periods, CH1' (the title of a stored analysis).
+
+    `label` is the channel's name as the capture gives it: 'Statistics – periods, A' for a Fluke input."""
     p = params or {}
     kind = p.get("kind")
     head = TOOL_LABELS.get(tool, tool) + (f" – {KIND_LABELS.get(kind, kind)}" if kind else "")
-    return f"{head}, CH{channel}"
+    return f"{head}, {label if label is not None else f'CH{channel}'}"
 
 
-def describe_params(params: dict | None) -> str:
-    """'wider than 100 µs, level 2.5 V' (kind left out: it is in the title)."""
+def describe_params(params: dict | None, trace_unit: str = "V") -> str:
+    """'wider than 100 µs, level 2.5 V' (kind left out: it is in the title).
+
+    `trace_unit` is the unit of the trace it was run on: 'below 0.2 A' for an amperes input."""
     parts = []
     for k, v in (params or {}).items():
         if k == "kind":
             continue
         name, u = PARAM_LABELS.get(k, (k.replace("_", " "), ""))
+        u = trace_unit if u == "V" else u
         parts.append(f"{name} {fmt(v, u) if isinstance(v, (int, float)) and not isinstance(v, bool) else v}")
     return ", ".join(parts)
 

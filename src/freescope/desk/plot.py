@@ -3,8 +3,10 @@
 Like the scope's screen, each channel is drawn on 8 vertical divisions of its own V/div around its own
 offset (CH1 against the left axis, CH2 against the right one), so one grid serves both channels and each
 trace sits where the scope draws it. "Fit signals" scales each channel to its own signal instead. The axis
-labels carry the channel colour and its V/div and coupling. A title says what is shown (a Live frame or a
-saved capture) and a horizontal dashed line marks the edge-trigger level on its channel.
+labels carry the channel colour and its V/div and coupling, and say what the trace measures and how the
+capture names it ("A (A)" for a Fluke input in amperes). A title says what is shown (a Live frame or a
+saved capture) and a horizontal dashed line marks the edge-trigger level on its channel. A min/max
+trace (a Fluke envelope) draws its band as well as the midpoint line, and Fit scales to the band.
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QV
 from ..waveform import Capture, Trace
 from . import colours
 from .colours import trace_colours
-from .quantities import eng, points
+from .quantities import eng, points, short_channel_label
 
 CH_COLOURS = trace_colours(True)                       # on the dark plot background
 CH_COLOURS_LIGHT = trace_colours(False)                # darker: readable on white
@@ -55,6 +57,21 @@ def _time_span(tr: Trace) -> tuple[float, float]:
     """The first and the last time of the record, relative to the trigger (no array is built)."""
     n = len(tr.volts)
     return (-tr.trigger_index / tr.srate, (n - 1 - tr.trigger_index) / tr.srate)
+
+
+def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A min/max trace's band for the screen: at most `MAX_PAIRS` low and high points, and their times.
+
+    Each block keeps its own lowest low and highest high, so no peak is lost and the screen is never
+    handed the whole record (the same rule as `_display_data`)."""
+    lo, hi = (np.asarray(a) for a in tr.envelope)
+    n = len(lo)
+    if n <= MAX_PAIRS:
+        return (np.arange(n) - tr.trigger_index) / tr.srate, lo, hi
+    k = -(-n // MAX_PAIRS)                            # the block size (ceil)
+    m = n // k
+    t = (np.arange(m) * k + k // 2 - tr.trigger_index) / tr.srate
+    return t, lo[: m * k].reshape(m, k).min(axis=1), hi[: m * k].reshape(m, k).max(axis=1)
 
 
 def trace_colours(dark: bool) -> dict[int, str]:
@@ -97,10 +114,12 @@ def _setting(settings: dict, key: str):
         return None
 
 
-def channel_label(ch: int, settings: dict | None) -> str:
-    """'CH1 (V) · 2 V/div · DC' (just 'CH1 (V)' when the settings are unknown)."""
+def channel_label(ch: int, settings: dict | None, *, unit: str = "V") -> str:
+    """'CH1 (V) · 2 V/div · DC' (just 'CH1 (V)' when the settings are unknown).
+
+    A capture that names its inputs, and a trace that is not in volts, say so: 'A (A) · DC'."""
     s = settings or {}
-    parts = [f"CH{ch} (V)"]
+    parts = [f"{short_channel_label(ch, s, unit=unit)} ({unit})"]
     vdiv = _setting(s, f":CHANnel{ch}:SCALe")
     if vdiv is not None:
         parts.append(f"{eng(vdiv, 'V')}/div")
@@ -152,6 +171,7 @@ class WaveformView(QWidget):
         item.vb.sigResized.connect(self._sync_views)
         self._views = {1: item.vb, 2: self.vb2}
         self.curves: dict[int, pg.PlotDataItem] = {}
+        self.bands: dict[int, pg.PlotCurveItem] = {}      # min/max traces: the filled band behind the line
         self.colours = CH_COLOURS
         self._dark = True
         self._bg, self._fg = _THEMES[True]
@@ -258,11 +278,14 @@ class WaveformView(QWidget):
         for ch, side in _AXIS.items():
             ax = self.plot.getAxis(side)
             shown = ch in self._traces
+            unit = self._traces[ch].unit if shown else "V"
             ax.setStyle(showValues=shown)
-            ax.setLabel(channel_label(ch, self._settings) if shown else "",
+            ax.setLabel(channel_label(ch, self._settings, unit=unit) if shown else "",
                         color=self.colours.get(ch, self._fg) if shown else self._fg)
             ax.setPen(pg.mkPen(self._fg))                          # the grid follows the axis pen: keep it neutral
             ax.setTextPen(pg.mkPen(self.colours.get(ch, self._fg) if shown else self._fg))
+            if ch in self.curves:                                  # the trace's name follows the capture too
+                self.curves[ch].opts["name"] = short_channel_label(ch, self._settings, unit=unit)
         # one horizontal grid: CH1's, or CH2's when it is alone (both sit on the same divisions)
         grid_ch = 1 if 1 in self._traces or 2 not in self._traces else 2
         self.plot.getAxis("left").setGrid(int(0.25 * 255) if grid_ch == 1 else False)
@@ -314,6 +337,12 @@ class WaveformView(QWidget):
             if channel is not None and ch != channel:
                 colour = _blend(colour.name(), self._bg, self._dim())  # an opaque pen: overlapping strokes don't add up
             curve.setPen(pg.mkPen(colour, width=1))
+        for ch, band in self.bands.items():
+            fill = QColor(self.colours.get(ch, "#888888"))
+            if channel is not None and ch != channel:
+                fill = _blend(fill.name(), self._bg, self._dim())
+            fill.setAlpha(70)                     # a pale band: the line and the other channel stay readable
+            band.setBrush(pg.mkBrush(fill))
         self._colour_level()
 
     def _dim(self) -> float:
@@ -351,6 +380,8 @@ class WaveformView(QWidget):
     def clear(self) -> None:
         for ch in list(self.curves):
             self._views.get(ch, self._views[1]).removeItem(self.curves.pop(ch))
+        for ch in list(self.bands):
+            self._views.get(ch, self._views[1]).removeItem(self.bands.pop(ch))
         self._traces = {}
         self._envelope = {}
         self._limit_time(None)
@@ -363,20 +394,41 @@ class WaveformView(QWidget):
         for ch in [c for c in self.curves if c not in cap.traces]:
             curve = self.curves.pop(ch)
             self._views.get(ch, self._views[1]).removeItem(curve)
+        for ch in [c for c in self.bands if c not in cap.traces]:
+            band = self.bands.pop(ch)
+            self._views.get(ch, self._views[1]).removeItem(band)
         new = set(cap.traces) != set(self._traces)
         self._traces = dict(cap.traces)
         self._envelope = {}
         for ch, tr in cap.traces.items():
+            view = self._views.get(ch, self._views[1])
             curve = self.curves.get(ch)
             if curve is None:
                 curve = pg.PlotDataItem(pen=pg.mkPen(self.colours.get(ch, "#888888"), width=1), name=f"CH{ch}")
                 curve.setDownsampling(auto=True, method="peak")
                 curve.setClipToView(True)
-                self._views.get(ch, self._views[1]).addItem(curve)
+                view.addItem(curve)
                 self.curves[ch] = curve
             t, v = _display_data(tr)          # decimated: the raw record is never copied here
-            self._envelope[ch] = (float(v.min()), float(v.max()))
             curve.setData(t, v, skipFiniteCheck=True)
+            if tr.envelope is None:
+                self._envelope[ch] = (float(v.min()), float(v.max()))
+                if ch in self.bands:
+                    view.removeItem(self.bands.pop(ch))
+            else:
+                # a min/max record: `volts` is the midpoint, so the line is the midpoint and the band around
+                # it is what the instrument really saw; Fit and the axes follow the band, not the midpoint
+                lo, hi = (np.asarray(a) for a in tr.envelope)
+                self._envelope[ch] = (float(lo.min()), float(hi.max()))
+                band = self.bands.get(ch)
+                if band is None:
+                    band = pg.PlotCurveItem(pen=pg.mkPen(width=0), fillLevel="enclosed")
+                    band.setZValue(-1)                  # the band behind the line, never over it
+                    view.addItem(band)
+                    self.bands[ch] = band
+                bt, blo, bhi = _band_data(tr)
+                band.setData(np.concatenate([bt, bt[::-1]]), np.concatenate([bhi, blo[::-1]]),
+                             skipFiniteCheck=True)
         self.set_emphasis(self._emphasis)
         self._scale_vertical()
         if cap.traces:
@@ -476,6 +528,8 @@ class WaveformView(QWidget):
         text += f"   A = {eng(t1, 's')}, B = {eng(t2, 's')}"
         for ch, tr in sorted(self._traces.items()):
             a, b = self._value_at(tr, t1), self._value_at(tr, t2)
-            text += f"   CH{ch} ΔV = {eng(b - a, 'V')} (A {eng(a, 'V')}, B {eng(b, 'V')})"
+            u = tr.unit                                # 'CH1 ΔV' for a scope trace, 'B ΔA' for an amperes one
+            name = short_channel_label(ch, self._settings, unit=u)
+            text += f"   {name} Δ{u} = {eng(b - a, u)} (A {eng(a, u)}, B {eng(b, u)})"
         self.readout.setText(text)
         self.readout.setToolTip("Drag the A and B cursors on the plot")

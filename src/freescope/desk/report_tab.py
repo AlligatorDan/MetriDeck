@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineE
 from .config import DeskConfig
 from .library import Library, group_mark, safe_name
 from .listing import CaptureLister
-from .quantities import points
+from .quantities import points, short_channel_label
 from .report import SECTIONS, export_report, selection
 
 
@@ -148,7 +148,7 @@ class ReportTab(QWidget):
             n = sum(isinstance(e, dict) for e in rec.analyses)
             group = getattr(rec, "group", None)
             item = QListWidgetItem(f"{rec.created_label}  {rec.name}  ({points(rec.points)} points, "
-                                   f"{', '.join(f'CH{c}' for c in rec.channels)}, "
+                                   f"{', '.join(short_channel_label(c, rec.settings) for c in rec.channels)}, "
                                    f"{n} {'analysis' if n == 1 else 'analyses'})"
                                    + (f"  ({group_mark(group)})" if group else ""))
             item.setData(Qt.UserRole, rec)

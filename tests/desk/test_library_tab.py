@@ -339,3 +339,23 @@ def test_channels_column_has_swatches(rig):
     rig.tab.apply_theme(False)
     assert _slots(t.item(row["both"], col).icon())[0].name() == "#b8860b"
     assert t.item(bad_row, col).icon().isNull()
+
+
+def test_pickers_show_a_b(rig):
+    """The Library's channels column and the Report tab name the inputs the capture names them: A and B."""
+    from freescope.waveform import Trace
+    cap = make_capture()
+    for ch in (1, 2):
+        cap.traces[ch] = Trace(ch, cap.traces[ch].volts, 1e6, 0.0, 0.0, sample_resolution=0.001, unit="A")
+    rig.win.library.save_capture(cap, name="meter",
+                                 settings={"Instrument": "Fluke 123", "Channel 1 label": "A",
+                                           "Channel 2 label": "B"})
+    rig.save("scope")                                   # a scope capture beside it
+    t = rig.tab.captures_table
+    row = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    assert t.item(row["meter"], lt.CHANNELS_COL).text() == "A, B"
+    assert t.item(row["scope"], lt.CHANNELS_COL).text() == "CH1, CH2"        # unchanged for the Hantek
+    report_tab = rig.win.report_tab
+    texts = {report_tab.capture_list.item(i).data(Qt.UserRole).name: report_tab.capture_list.item(i).text()
+             for i in range(report_tab.capture_list.count())}
+    assert "A, B" in texts["meter"] and "CH1, CH2" in texts["scope"]

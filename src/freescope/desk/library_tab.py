@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFi
 from .config import DeskConfig
 from .library import CaptureRecord, Library, group_mark
 from .listing import CaptureLister
-from .quantities import eng, points
+from .quantities import eng, points, short_channel_label
 from .swatch import channels_icon
 
 CAPTURE_HEADERS = ("Time", "Name", "Points", "Channels", "Panel timebase", "Analyses", "Group", "Notes")
@@ -273,7 +273,8 @@ class LibraryTab(QWidget):
                 cells = ((rec.created_label, _group_key(rec)),
                          (rec.name, rec.name.lower()),
                          ("" if rec.error else points(rec.points), rec.points),
-                         (", ".join(f"CH{c}" for c in rec.channels), len(rec.channels)),
+                         (", ".join(short_channel_label(c, rec.settings) for c in rec.channels),
+                          len(rec.channels)),
                          (eng(tb, "s") + "/div" if tb else "", tb or 0.0),
                          ("" if rec.error else str(n), n),
                          (group_mark(group), _group_key(rec)),

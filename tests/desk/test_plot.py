@@ -1,7 +1,9 @@
 """WaveformView: responsiveness, cursors, zoom (Qt offscreen)."""
 import os
 import time
+from datetime import datetime
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -9,6 +11,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from freescope.desk.plot import WaveformView  # noqa: E402
+from freescope.waveform import Capture, Trace  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 
@@ -231,3 +234,133 @@ def test_clear_restores_pyqtgraphs_own_unlimited_range(qtbot):
     limits = v.plot.getPlotItem().vb.state["limits"]
     assert limits["xLimits"] == [-NO_LIMIT, NO_LIMIT]          # None breaks pyqtgraph once an axis is in log mode
     assert limits["xRange"] == [None, None]
+
+
+# ---- units, A/B labels and min/max envelopes ---------------------------------------------------------
+
+FLUKE_SETTINGS = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                  ":CHANnel1:COUPling": "DC"}
+GOLDEN = "golden_hantek_task5.txt"                 # the Hantek text as of 8ac9316 (see tools/…)
+GOLDEN_NOW = datetime(2026, 11, 18, 14, 32)
+GOLDEN_SETTINGS = {":CHANnel1:SCALe": "2", ":CHANnel1:COUPling": "DC", ":CHANnel2:SCALe": "0.5",
+                   ":TIMebase:SCALe": "0.0005", ":TRIGger:EDGe:SOURce": "CHANnel1",
+                   ":TRIGger:EDGe:LEVel": "2.5", ":TRIGger:EDGe:SLOPe": "RISe", ":TRIGger:MODE": "EDGE",
+                   ":TRIGger:SWEep": "AUTO", ":DDS:FREQ": "1000", ":DDS:TYPE": "SQUare",
+                   ":DDS:SWITch": "1"}
+
+
+def _meter_capture(unit="A", envelope=None, channels=(1,), points=2000):
+    """A Fluke-like capture: the meter's unit on the trace, an envelope band when given."""
+    t = np.arange(points) / 1e6
+    lo = np.where(np.sin(2 * np.pi * 1e3 * t) >= 0, 2.0, 0.0)
+    if envelope is not None:
+        lo = np.full(points, -envelope)
+    hi = lo if envelope is None else np.full(points, envelope)
+    mid = (lo + hi) / 2 if envelope is not None else lo
+    traces = {ch: Trace(ch, mid, 1e6, 0.0, 0.0, sample_resolution=0.001, unit=unit,
+                        envelope=None if envelope is None else (lo, hi)) for ch in channels}
+    return Capture(traces, True, datetime(2026, 11, 18, 9, 30, 15))
+
+
+def _golden_sections():
+    import pathlib
+    text = (pathlib.Path(__file__).parent / GOLDEN).read_text("utf-8")
+    out = {}
+    for block in text.split("\n\n"):
+        head, _, body = block.partition("\n")
+        if head.startswith("[") and head.endswith("]"):
+            out[head[1:-1]] = body.removesuffix("\n")
+    return out
+
+
+def test_plot_axis_label_and_unit(qtbot):
+    from freescope.desk.plot import channel_label, short_channel_label
+    assert channel_label(1, None) == "CH1 (V)"                      # today's text, for every existing call
+    assert channel_label(1, {":CHANnel1:SCALe": "2"}) == "CH1 (V) · 2 V/div"
+    assert short_channel_label(1, None) == "CH1" and short_channel_label(1, {}) == "CH1"
+    assert short_channel_label(1, FLUKE_SETTINGS) == "A"
+    assert channel_label(1, FLUKE_SETTINGS, unit="A") == "A (A) · DC"
+    assert channel_label(2, FLUKE_SETTINGS, unit="Ω") == "B (Ω)"
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_info("meter", FLUKE_SETTINGS)
+    v.show_capture(_meter_capture())
+    assert v.plot.getAxis("left").labelText == "A (A) · DC"
+    assert v.plot.getAxis("right").labelText == ""                  # no input B in this capture
+    assert v.curves[1].name() == "A"                                # the legend name follows the capture too
+
+
+def test_plot_envelope_band_and_fit_to_bounds(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(_meter_capture(envelope=5.0))                    # ±5 V band around a 0 V midpoint
+    assert 1 in v.bands and 1 in v.curves
+    _x, band = v.bands[1].getData()
+    assert band.min() == -5.0 and band.max() == 5.0                 # the band is drawn
+    _x, line = v.curves[1].getData()
+    assert np.all(line == 0.0)                                      # and the line is the midpoint
+    v.fit()
+    lo, hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert lo <= -5.0 and hi >= 5.0                                 # Fit sees the band, not the midpoint
+
+
+def test_cursor_values_use_unit(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_info("meter", FLUKE_SETTINGS)
+    v.show_capture(_meter_capture())
+    v.set_cursors(0.0001, 0.0007)
+    text = v.readout.text()
+    assert "A ΔA = -2 A (A 2 A, B 0 A)" in text                     # named A, and amperes, not volts
+    assert "ΔV" not in text and " V)" not in text
+    v2 = WaveformView()
+    qtbot.addWidget(v2)
+    v2.show_capture(make_capture())                                 # a scope capture keeps 'CH1 ΔV'
+    v2.set_cursors(0.0001, 0.0007)
+    assert "CH1 ΔV" in v2.readout.text() and "ΔA" not in v2.readout.text()
+
+
+def test_hantek_text_unchanged(qtbot, tmp_path):
+    """A1: a scope capture's plot titles, per-channel CSV file and report text are exactly what they were
+    before the unit work. tests/desk/golden_hantek_task5.txt was generated at 8ac9316 by
+    tools/hantek_text_golden.py, so this compares against the old output, not against the new code."""
+    openpyxl = pytest.importorskip("openpyxl")
+    import re
+    import zipfile
+    from freescope.desk import report
+    from freescope.desk.library import Library
+    from freescope.desk.plot import capture_title
+
+    golden = _golden_sections()
+    cap = make_capture()
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_info(capture_title("bench", cap), GOLDEN_SETTINGS)
+    v.show_capture(cap)
+    shown = {"left": v.plot.getAxis("left").labelText, "right": v.plot.getAxis("right").labelText,
+             "bottom": v.plot.getAxis("bottom").labelText, "title": v.title(),
+             "curves": ", ".join(c.name() for c in v.curves.values()), "readout": v.readout.text()}
+    assert shown == dict(line.partition("=")[::2] for line in golden["plot"].splitlines())
+
+    lib = Library(tmp_path / "caps")
+    rec = lib.save_capture(cap, name="run", notes="first", settings=GOLDEN_SETTINGS)
+    csv = tmp_path / "ch1.csv"
+    report.write_trace_csv(csv, rec.load_capture().channel(1))
+    raw = csv.read_bytes()
+    lines = golden["trace-csv"].splitlines()
+    assert raw[:3].hex() == lines[0].partition("=")[2]      # no byte-order mark: plain ASCII as today
+    assert len(raw) == int(lines[1].partition("=")[2])      # byte for byte the same file
+    assert raw.decode("ascii").splitlines()[:3] == lines[2:]
+
+    folder = report.export_report([rec], name="bench run", sections=report.selection({}),
+                                  reports_dir=tmp_path / "rep", now=GOLDEN_NOW)
+    xlsx = next(folder.glob("*.xlsx"))
+    wb = openpyxl.load_workbook(xlsx)
+    cells = "\n".join(str(c.value) for row in wb["Summary"].iter_rows() for c in row if c.value is not None)
+    assert cells == golden["report-summary"]
+    labels = "\n".join(str(c.value) for c in wb["Chart data"][1] if c.value is not None)
+    assert labels == golden["chart-data-labels"]
+    with zipfile.ZipFile(xlsx) as z:
+        charts = [(name, re.findall(r"<a:t>(.*?)</a:t>", z.read(name).decode("utf-8")))
+                  for name in sorted(z.namelist()) if name.startswith("xl/charts/chart") and name.endswith(".xml")]
+    assert "\n".join("\n".join([n, *t]) for n, t in charts) == golden["chart-axes"]

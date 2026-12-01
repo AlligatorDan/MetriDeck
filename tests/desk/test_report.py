@@ -329,3 +329,95 @@ def test_key_numbers_and_headings_in_channel_colours(tmp_path):
     assert heading.font.b and _hex(heading.font.color.rgb) == "00628C"
     plain = col_a["Measurements, CHNone"]                # (describe() has no wording for a missing channel)
     assert plain.font.b and (plain.font.color is None or plain.font.color.type == "theme")      # default colour
+
+
+# ---- units, A/B labels, envelopes ----------------------------------------------------------------
+
+METER_SETTINGS = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                  "Serial port": "COM6"}
+
+
+def _meter_capture(unit="A", envelope=False, channels=(1, 2), points=4000):
+    """A Fluke-like capture: the meter's unit and, with `envelope`, min/max pairs around a midpoint."""
+    t = np.arange(points) / 1e6
+    lo = np.where(np.sin(2 * np.pi * 1e3 * t) >= 0, 1.5, -0.5)
+    hi = lo + 1.0
+    traces = {}
+    for ch in channels:
+        traces[ch] = Trace(ch, (lo + hi) / 2 if envelope else lo.copy(), 1e6, 0.0, 0.0,
+                           sample_resolution=0.001, unit=unit, envelope=(lo, hi) if envelope else None)
+    return Capture(traces, True, datetime(2026, 11, 18, 9, 30, 15))
+
+
+def _chart_axis_texts(xlsx):
+    import re
+    import zipfile
+    out = []
+    with zipfile.ZipFile(xlsx) as z:
+        for name in sorted(n for n in z.namelist() if n.startswith("xl/charts/chart") and n.endswith(".xml")):
+            out += re.findall(r"<a:t>(.*?)</a:t>", z.read(name).decode("utf-8"))
+    return out
+
+
+def test_report_labels_units_csv_header(tmp_path):
+    lib, rec = _record(tmp_path, _meter_capture(envelope=True), settings=METER_SETTINGS)
+    out = report.export_report([rec], name="bench", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    for ch in (1, 2):
+        csv = next(p for p in out.iterdir() if p.name.endswith(f"_ch{ch}.csv"))
+        raw = csv.read_bytes()
+        assert raw.startswith(b"time_s,value_A\n"), raw[:24]         # the meter's unit, not 'volts'
+        assert len(csv.read_bytes().splitlines()) == 4001            # every sample, plus the header
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    for text in ("A", "B", "A, B", "Peak-to-peak (A)", "Minimum (A)", "Maximum (A)", "Frequency (Hz)"):
+        assert text in txt, text
+    assert "CH1" not in txt and "volts" not in txt.lower()
+    assert "computed on the envelope midpoint" in txt                # min/max: what the numbers are
+    wb.close()
+    _, vrec = _record(tmp_path / "scope", make_capture(), settings={})
+    out2 = report.export_report([vrec], name="scope", sections=report.selection({}),
+                                reports_dir=tmp_path / "rep2", now=NOW)
+    csv = next(p for p in out2.iterdir() if p.name.endswith("_ch1.csv"))
+    assert csv.read_bytes().startswith(b"time_s,volts\n")             # A1: a scope capture keeps its header
+    wb2, txt2 = _text(next(out2.glob("*.xlsx")))
+    assert "Peak-to-peak (V)" in txt2 and "CH1, CH2" in txt2
+    wb2.close()
+
+
+def test_csv_header_with_a_non_ascii_unit_is_utf8(tmp_path):
+    p = tmp_path / "ohm.csv"
+    report.write_trace_csv(p, Trace(1, np.array([1.0, 2.5]), 1e6, 0.0, 0.0, unit="Ω"))
+    raw = p.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")                            # Excel needs the mark to read UTF-8
+    assert raw[3:].split(b"\n", 1)[0] == b"time_s,value_\xce\xa9"     # 'Ω' as UTF-8
+    assert raw.decode("utf-8-sig").splitlines()[0] == "time_s,value_Ω"
+    body = raw.decode("utf-8-sig").splitlines()[1:]
+    assert [ln.split(",")[1] for ln in body] == ["1", "2.5"]     # the values, with time relative to the trigger
+
+
+def test_report_mixed_units_label_each_row(tmp_path):
+    cap = Capture({1: Trace(1, np.array([0.0, 5.0] * 20), 1e6, 1.0, 0.0, unit="V"),
+                   2: Trace(2, np.array([0.0, 2.0] * 20), 1e6, 0.0, 0.0, sample_resolution=0.01, unit="A")},
+                  True, datetime(2026, 11, 18, 9, 30, 15))
+    lib, rec = _record(tmp_path, cap, settings=METER_SETTINGS)
+    out = report.export_report([rec], name="mix", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    _, txt = _text(next(out.glob("*.xlsx")))
+    assert "A (V)" in txt and "B (A)" in txt                 # no unit in the header when the rows differ
+
+
+def test_report_chart_axes_use_unit(tmp_path):
+    lib, rec = _record(tmp_path, _meter_capture(), settings=METER_SETTINGS)
+    cap = rec.load_capture()
+    lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(1), "stats", {"kind": "histogram"})))
+    out = report.export_report([rec], name="a", sections=report.selection({"histogram_chart": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    texts = _chart_axis_texts(next(out.glob("*.xlsx")))
+    assert "Amps (A)" in texts and "A waveform" in texts and "A histogram" in texts
+    assert "Volts (V)" not in texts and "CH1 waveform" not in texts
+    _, vrec = _record(tmp_path / "scope", make_capture(), settings={})
+    out2 = report.export_report([vrec], name="a", sections=report.selection({}), reports_dir=tmp_path / "rep2",
+                                now=NOW)
+    assert _chart_axis_texts(next(out2.glob("*.xlsx"))) == [
+        "CH1 waveform", "Time (ms, 0 = trigger)", "Volts (V)",
+        "CH2 waveform", "Time (ms, 0 = trigger)", "Volts (V)"]           # A1: today's titles, in order
