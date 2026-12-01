@@ -599,15 +599,17 @@ def test_capture_sequence_not_interleaved(rig, meters, monkeypatch):
 # ---- deadlines ------------------------------------------------------------------------------------
 
 def test_default_screen_survives_long_transfer(rig, meters, monkeypatch):
-    monkeypatch.setattr(client_module, "_MIN_SOCKET_TIMEOUT_S", 1.0)    # the socket timeout is then 3 s
+    # The plan's 15 s screen against a 3 s socket timeout, scaled down (controller ruling, Task 3 review):
+    # a 1.5 s screen against a 0.3 s socket timeout proves the same thing, five times over.
+    monkeypatch.setattr(client_module, "_MIN_SOCKET_TIMEOUT_S", 0.1)    # the socket timeout is then 0.3 s
     meter = meters(share=False)                         # a lifetime client: its plain requests have a deadline
-    meter._link.transport.timeout_ms = 1000
+    meter._link.transport.timeout_ms = 100
     meter.status()
     chunks = 247                                        # the 7903 bytes of the screen, 32 at a time
-    rig.port.pace_s = 15.0 / chunks
-    started = time.monotonic()
+    rig.port.pace_s = 1.5 / chunks
+    started = time.perf_counter()
     screen = meter.screenshot()
-    assert time.monotonic() - started >= 14.5
+    assert time.perf_counter() - started >= 1.4
     assert screen.shape == (240, 240) and screen.any()
 
 
