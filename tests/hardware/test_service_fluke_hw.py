@@ -2,11 +2,12 @@
 skipped unless FREESCOPE_FLUKE_PORT names the meter's port, and like every hardware test it is deselected by
 default.
 
-Bench wiring (assumed): the DSO2D15's generator output is split to BOTH the DSO2D15's CH1 input and the Fluke
-123's input A. This differs from the other Hantek hardware tests, which have CH1 on the 1 kHz reference. The
-meter's optical cable is on FREESCOPE_FLUKE_PORT, as in docs/hardware-notes.md (Fluke 123 section). The test
-configures CH1 for a 1x probe, and the software setting cannot move a probe's own switch: connect CH1 with a
-direct BNC cable, or with a probe switched to 1x (a probe left at 10x shows a tenth of the signal). On the meter:
+Bench wiring (assumed): the standard bench of the other Hantek hardware tests, with CH1 on the scope's
+1 kHz reference and CH2 on its built-in generator output, plus the generator output also to the Fluke 123's
+input A (input B may stay on the 1 kHz reference; it is not read). The meter's optical cable is on
+FREESCOPE_FLUKE_PORT, as in docs/hardware-notes.md (Fluke 123 section). CH2's probe setting is left as it is:
+a probe setting that does not match the cable only scales the trace, and only its frequency is checked.
+On the meter:
 scope mode, A on, manual ranging, A about 200-500 mV/div, timebase 0.5 ms/div (any setting from 0.1 to
 5 ms/div works), not on HOLD. Close FreeScope and any other program using either instrument.
 
@@ -54,7 +55,7 @@ def _until_shown(read, what: str):
         if why is None:
             return value
         assert time.monotonic() <= deadline, (
-            f"{what} ({why}). Check the wiring (generator to Hantek CH1 and to Fluke A) and that the meter is in "
+            f"{what} ({why}). Check the wiring (generator to Hantek CH2 and to Fluke A) and that the meter is in "
             "manual ranging, A about 200-500 mV/div, not on HOLD.")
         time.sleep(1.0)
 
@@ -91,7 +92,7 @@ def _meter_peak(meter, freq: float) -> float:
 
 
 def test_hw_two_instruments_at_once(request, instrument):
-    """The Hantek's generator drives its own CH1 and the Fluke's input A (see the file docstring for the wiring
+    """The Hantek's generator drives its own CH2 and the Fluke's input A (see the file docstring for the wiring
     this assumes). This run holds the Hantek and, on a second connection, the meter; the service must show both
     holders at once, and the meter is captured while the Hantek captures too. The strongest FFT peak of each
     must be at the generator's frequency.
@@ -133,9 +134,9 @@ def test_hw_two_instruments_at_once(request, instrument):
             pytest.skip(f"the meter's trace is {span * 1e3:g} ms long: set its timebase between 0.1 and "
                         "5 ms/div (0.5 ms/div is best), manual ranging, and rerun")
         timebase = next(t for t in _HANTEK_TIMEBASES if 16 * t >= 10 / freq)     # at least 10 periods
-        scope.ch1.set(enabled=True, probe=1, scale=0.05, offset=0, coupling="DC")
+        scope.ch2.set(enabled=True, scale=0.1, offset=0, coupling="DC")
         scope.timebase.scale = timebase
-        scope.trigger.edge(source=1, level=0.0, slope="rise")
+        scope.trigger.edge(source=2, level=0.0, slope="rise")
         scope.trigger.sweep = "auto"
         scope.running = True                    # after the sweep: AUTO alone does not restart a stopped scope
         scope.gen.set("sine", freq, _AMPLITUDE)
@@ -148,11 +149,11 @@ def test_hw_two_instruments_at_once(request, instrument):
 
         assert hantek.fresh, ("the Hantek's capture is not a fresh acquisition (is the scope still stopped?), so "
                               "it says nothing about the generator's present signal")
-        hantek_peak = _peak(hantek.channel(1))
+        hantek_peak = _peak(hantek.channel(2))
         assert hantek_peak == pytest.approx(freq, rel=_TOLERANCE), \
-            "Hantek CH1 does not show the generator: is the generator output wired to CH1 too?"
+            "Hantek CH2 does not show the generator: is the generator output wired to CH2?"
         reporter = request.config.pluginmanager.get_plugin("terminalreporter")
         if reporter is not None:
             reporter.ensure_newline()
-            reporter.write_line(f"generator {freq:g} Hz; FFT peak: Hantek CH1 {hantek_peak:.1f} Hz, "
+            reporter.write_line(f"generator {freq:g} Hz; FFT peak: Hantek CH2 {hantek_peak:.1f} Hz, "
                                 f"Fluke A {fluke_peak:.1f} Hz (meter trace {span * 1e3:g} ms)")
