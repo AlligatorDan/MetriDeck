@@ -10,7 +10,7 @@ from datetime import datetime
 
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, Qt, QUrl, Signal
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
                            QPixmap)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QDialog, QDialogButtonBox,
@@ -37,6 +37,7 @@ from .status import StatusView
 # the worker reconnects (auto-starting the service, or making it reopen USB) on the next action
 _RECOVERABLE = (st.SERVICE_DOWN, st.SCOPE_DOWN)
 CLOSE_DURING_CAPTURE = "A capture is in progress — close anyway? It will be discarded."
+CLOSE_RETRY_MS = 1000                 # a meter thread that will not stop: the window asks it again this often
 MESSAGE_MS = 15000
 HISTORY = 200                           # messages kept for View > Messages
 TABS = ("Capture", "Analyse", "Report", "Library")
@@ -178,6 +179,12 @@ class MainWindow(QMainWindow):
         self._service_status: dict | None = None      # the service's own status, every instrument
         self._capturing = False
         self._cancelling = False
+        self._close_asked = False               # the close question, and the scope shutdown, happen once
+        self._close_waiting = False             # a meter thread has not stopped: the window waits for it
+        self._close_timer = QTimer(self)        # ... and asks it again on this timer
+        self._close_timer.setInterval(CLOSE_RETRY_MS)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.timeout.connect(self._retry_close)
         self._diagnostic_error = "none"
         self.messages: list[tuple[datetime, str]] = []
         self._scope_state: tuple[bool, str | None] = (True, None)
@@ -349,11 +356,16 @@ class MainWindow(QMainWindow):
             self._act(cap, "&Capture", lambda: ct.capture_button.isEnabled() and ct.capture_button.click(), "Space",
                       "Take one capture (Hantek page only)"),
             self._act(cap, "&Live on/off", lambda: ct.live_button.isEnabled() and ct.live_button.toggle(), "L",
-                      "Show the signal continuously (Hantek page only)")]
+                      "Show the signal continuously (Hantek page only)"),
+            # a settings read takes about 25 s of the scope's time, so it is the scope's too: a key press
+            # must not start one while a meter or the bench view is showing
+            self._act(cap, "&Read settings", lambda: ct.read_button.isEnabled() and ct.read_button.click(),
+                      "Ctrl+Shift+R", "Read the scope's settings (Hantek page only)")]
+        # Cancel is not one of them: a scope capture that is running stays cancellable whatever is showing,
+        # and cancelling asks nothing new of the scope.
         self._act(cap, "C&ancel the capture",
                   lambda: ct.cancel_button.isVisible() and ct.cancel_button.isEnabled() and ct.cancel_button.click(),
                   "Esc")
-        self._act(cap, "&Read settings", lambda: ct.read_button.isEnabled() and ct.read_button.click(), "Ctrl+Shift+R")
         an = bar.addMenu("&Analyse")
         self._act(an, "&Run analysis", self._run_analysis, "Ctrl+R")
         view = bar.addMenu("&View")
@@ -600,7 +612,7 @@ class MainWindow(QMainWindow):
         view = st.instrument_view(slot, self._me_pid)
         # a panel that failed its own request says why: the slot may still look fine, and its words are better
         return view if panel.last_failure is None else StatusView(
-            view.color, panel.last_failure, view.holder, view.can_use_scope, view.reason, None)
+            "red", panel.last_failure, view.holder, view.can_use_scope, view.reason, None)
 
     def _paint_status_bar(self) -> None:
         """The status bar speaks of the instrument being shown. Ask/Override need one target, so they are not
@@ -728,19 +740,32 @@ class MainWindow(QMainWindow):
                 pass
 
     def closeEvent(self, event) -> None:
-        if self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress():
-            Btn = QMessageBox.StandardButton
-            if QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE, Btn.Yes | Btn.No,
-                                    Btn.No) != Btn.Yes:
-                event.ignore()
-                return
-        try:
-            self.config.window["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
-            self.config.save()
-        except OSError:
-            pass
-        self.worker.shutdown()                  # first: no capture can arrive after the saves are drained
-        self.instruments_page.stop_workers()    # the same for every meter: their panels drain afterwards
+        if not self._close_asked:
+            if self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress():
+                Btn = QMessageBox.StandardButton
+                if QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE, Btn.Yes | Btn.No,
+                                        Btn.No) != Btn.Yes:
+                    event.ignore()
+                    return
+            try:
+                self.config.window["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+                self.config.save()
+            except OSError:
+                pass
+            self.worker.shutdown()              # first: no capture can arrive after the saves are drained
+            self._close_asked = True            # asked once: a retry is not a new request to close
+        if not self.instruments_page.stop_workers():
+            # A meter thread is still talking to its meter. Its saves must not be drained while a capture
+            # can still land in them, so nothing is drained yet: the window hides itself, stays open, and
+            # asks that meter again a second later until every thread has stopped.
+            self.hide()
+            event.ignore()
+            self._close_timer.start()
+            if not self._close_waiting:
+                self._close_waiting = True
+                self.show_message("A meter is still answering. FreeScope closes as soon as it is finished.")
+            return
+        self._close_timer.stop()
         QCoreApplication.sendPostedEvents()     # a capture already on its way is delivered (and saved)
         self._drain(self.capture_tab)
         self._drain(self.instruments_page)
@@ -750,6 +775,11 @@ class MainWindow(QMainWindow):
         self.lister.shutdown()
         QCoreApplication.sendPostedEvents()
         super().closeEvent(event)
+
+    def _retry_close(self) -> None:
+        """The timer's turn, while a meter thread has not stopped: close again. `closeEvent` asks every
+        meter that has not stopped yet, and drains and closes only once all of them have."""
+        self.close()
 
     @staticmethod
     def _drain(tab) -> None:

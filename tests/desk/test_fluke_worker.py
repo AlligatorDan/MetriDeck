@@ -263,6 +263,21 @@ def test_worker_connects_for_its_own_meter(qtbot, workers):
     assert callable(seen["on_socket"]) and callable(seen["on_wait"])
     assert rec.args("identity")[0][0].startswith("FLUKE 123")
     assert rec.args("settings") and rec.args("readings")
+    (clock,) = rec.args("clock")[0]                   # a refresh reads the clock the panel shows, too
+    assert isinstance(clock, datetime)
+    assert rec.args("failed") == []
+
+
+def test_worker_refresh_reads_the_meter_clock(qtbot, workers):
+    """A refresh reads the clock too: it is what the panel's clock label and its "Sync meter clock" bar
+    show, so without it a meter that answers perfectly still says "not read yet"."""
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    assert meter.calls == ["settings", "readings", "clock"]      # identity is answered by the hello, not asked
+    assert rec.args("clock") == [(datetime(2026, 11, 18, 9, 30, 0),)]
     assert rec.args("failed") == []
 
 

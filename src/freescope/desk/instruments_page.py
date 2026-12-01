@@ -160,8 +160,11 @@ class InstrumentsPage(QWidget):
         self.panels: dict[str, QWidget] = {HANTEK.id: capture_tab}
         self._configs: dict[str, InstrumentConfig] = {}
         self._selected = HANTEK.id
-        self._stopped: set[int] = set()              # meter workers already shut down, so we do not ask twice
-        self._closing: list[QWidget] = []            # panels whose meter thread has not stopped yet
+        self._stopped: set[object] = set()             # meter workers already shut down, so we do not ask twice
+        self._closing: list[QWidget] = []              # panels whose meter thread has not stopped yet
+        self._dark = True                              # the theme the window is using, for a panel built later
+        self._service: dict | None = None              # the last status the window passed in, and who we are
+        self._me_pid = 0
 
         self.instrument_list = InstrumentList()
         self.instrument_list.setMinimumWidth(LIST_WIDTH)
@@ -246,6 +249,10 @@ class InstrumentsPage(QWidget):
         panel = FlukePanel(config, self.library, self._make_worker(config.id))
         panel.capture_saved.connect(self.capture_saved)
         panel.message.connect(self.message)
+        # A panel built after the window painted itself starts where the others are: the theme in use, and
+        # what the service already said about its meter (else it sits there saying nothing is wrong).
+        panel.apply_theme(self._dark)
+        panel.set_status(((self._service or {}).get("instruments") or {}).get(config.id), self._me_pid)
         self.panels[config.id] = panel
         self.stack.addWidget(panel)
 
@@ -262,19 +269,21 @@ class InstrumentsPage(QWidget):
 
     def _stop_worker(self, panel) -> bool:
         """Stop one meter's thread. Its own `shutdown` cuts any call it is waiting on short, so this returns
-        quickly even mid-transfer; a worker is only ever stopped once."""
+        quickly even mid-transfer; a worker is only ever stopped once, and what says so is the worker itself
+        (`id()` would let a worker made after a reload inherit one that is already stopped)."""
         worker = panel.worker
-        if id(worker) in self._stopped:
+        if worker in self._stopped:
             return True
         for _ in range(WORKER_TRIES):
             if worker.shutdown(WORKER_WAIT_S):
-                self._stopped.add(id(worker))
+                self._stopped.add(worker)
                 return True
-        self.message.emit(f"{panel.instrument_id}: its meter is still answering; FreeScope closed anyway")
+        self.message.emit(f"{panel.instrument_id}: its meter is still answering; FreeScope is waiting for it")
         return False
 
     # ---- status, theme and closing -----------------------------------------------------------------
     def set_status(self, status: dict | None, me_pid: int) -> None:
+        self._service, self._me_pid = status, me_pid
         self.instrument_list.set_status(status, me_pid)
         instruments = (status or {}).get("instruments") or {}
         for ident, panel in self.panels.items():
@@ -282,16 +291,21 @@ class InstrumentsPage(QWidget):
                 panel.set_status(instruments.get(ident), me_pid)
 
     def apply_theme(self, dark: bool) -> None:
+        self._dark = dark
         self.instrument_list.apply_theme(dark)
         for ident, panel in self.panels.items():
             if ident != HANTEK.id:
                 panel.apply_theme(dark)
 
     def stop_workers(self) -> bool:
-        """Stop every meter thread. The window does this before it drains the saves, so a capture cannot
-        arrive after that. False: one of them is still talking to its meter."""
-        return all(self._stop_worker(panel) for ident, panel in sorted(self.panels.items())
-                   if ident != HANTEK.id)
+        """Stop every meter thread: the panels that are showing, and the ones a reload parked until their
+        thread stopped. Every one of them is asked whatever happened to the others - a worker that will not
+        stop must not hide the rest from the window, or their threads outlive it. False: one of them is
+        still talking to its meter, and the window asks again later without having drained any saves."""
+        panels = [panel for ident, panel in sorted(self.panels.items()) if ident != HANTEK.id]
+        panels += self._closing
+        results = [self._stop_worker(panel) for panel in panels]
+        return all(results)
 
     def shutdown(self) -> None:
         """Close the page: every meter's thread is stopped first, so no capture can arrive after the saves

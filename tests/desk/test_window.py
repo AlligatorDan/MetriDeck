@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E4
 
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.instruments_page import BENCH  # noqa: E402
+from freescope.desk.instruments_page import BENCH, WORKER_TRIES  # noqa: E402
 from freescope.desk.status import StatusView  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
 from freescope.desk.worker import ScopeWorker  # noqa: E402
@@ -182,6 +182,10 @@ def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
     assert win.desk_status.text() == "Free" and win.desk_status.color() == "green"
     worker.service_status.emit(status(held))
     assert win.desk_status.text() == "In use by notebook (PID 99)" and win.desk_status.color() == "amber"
+    win.instruments_page.panels[FLUKE.id].worker.failed.emit("the meter refused that")
+    worker.service_status.emit(status(free))              # the slot looks fine again; the panel's words win
+    assert win.desk_status.text() == "the meter refused that"
+    assert win.desk_status.color() == "red"               # the panel shows it in red, so the bar does too
     win.instruments_page.select(BENCH)
     assert "Hantek DSO2D15" in win.desk_status.text() and "Fluke 123" in win.desk_status.text()
     assert not win.desk_status.ask_button.isVisible() and not win.desk_status.override_button.isVisible()
@@ -245,6 +249,8 @@ def test_hantek_actions_only_on_the_hantek_page(made):
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
     actions = win._hantek_actions
+    assert any("Read settings" in a.text() for a in actions), \
+        "Ctrl+Shift+R would start a 25 s scope read while a meter is showing"
     assert all(a.isEnabled() for a in actions)
     for select in (FLUKE.id, BENCH):                    # another instrument: no scope keys, no scope menu
         win.instruments_page.select(select)
@@ -286,6 +292,33 @@ def test_close_shuts_every_meter_down_and_drains_its_saves(made, monkeypatch):
     assert {"capture_tab", "analyse_tab", "report_tab", "library_tab", "fluke panel"} <= set(order[1:])
 
 
+def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qtbot):
+    """A meter thread that has not stopped: the window hides itself instead of closing, retries every
+    second, and only then drains the saves - so no capture can arrive after the draining started."""
+    win, *_ = made
+    add_meters(win, FLUKE)
+    meter_worker = win.instruments_page.panels[FLUKE.id].worker
+    asks: list[float] = []
+
+    def shutdown(timeout_s: float = 10.0) -> bool:
+        asks.append(timeout_s)
+        return len(asks) > WORKER_TRIES            # its thread lets go only after the first pass
+
+    meter_worker.shutdown = shutdown
+    drained: list[str] = []
+    monkeypatch.setattr(win.capture_tab, "shutdown", lambda: drained.append("capture_tab"))
+    monkeypatch.setattr(win.instruments_page, "shutdown", lambda: drained.append("instruments_page"))
+    win.show()
+    win.close()
+    assert len(asks) == WORKER_TRIES
+    assert not win.isVisible()                     # hidden, and still open: it waits for its meter
+    assert drained == [], "it drained the saves while a meter thread was still working"
+    qtbot.wait(1500)                               # the retry interval is a second
+    assert drained == ["capture_tab", "instruments_page"], "it never finished closing"
+    assert not win._close_timer.isActive()
+    assert len(asks) > WORKER_TRIES                # and it asked its meter again in the meantime
+
+
 def test_close_during_a_fluke_transfer_finishes_promptly(qtbot, tmp_path, monkeypatch, rig):
     """A real FlukeWorker mid-transfer while the window closes: the window is gone within seconds, the
     capture that was already saved stays saved once, and no thread outlives the window."""
@@ -302,6 +335,7 @@ def test_close_during_a_fluke_transfer_finishes_promptly(qtbot, tmp_path, monkey
     panel.capture_ab_button.click()                      # a first capture, which the meter answers
     until(qtbot, lambda: win.library.list_captures(), timeout=20000)
     assert len(win.library.list_captures()) == 1
+    until(qtbot, lambda: panel.capture_ab_button.isEnabled(), timeout=5000)   # the save landed and freed it
 
     rig.port.arm("QW 11")                                # the next transfer stops in front of the meter
     panel.capture_ab_button.click()

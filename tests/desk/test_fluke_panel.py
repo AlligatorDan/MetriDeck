@@ -85,8 +85,9 @@ class StubFlukeWorker(QObject):
         self.settings.emit(dict(self.settings_values))
         if self.readings_error is not None:
             self.failed.emit(str(self.readings_error))
-        else:
-            self.readings.emit(dict(self.readings_values))
+            return
+        self.readings.emit(dict(self.readings_values))
+        self.clock.emit(self.clock_value)           # a refresh reads the meter's clock too
 
     @Slot()
     def read_setup(self) -> None:
@@ -245,12 +246,16 @@ def test_raw_setup_shows_the_nodes_and_their_hex(qtbot, library):
 def test_clock_is_shown_and_sync_offered_only_when_the_meter_is_off(qtbot, library):
     panel, worker = build(qtbot, library)
     assert panel.clock_sync_bar.isHidden()
-    worker.clock.emit(datetime.now() - timedelta(minutes=5))
+    assert panel.clock_label.text() == "Meter clock: not read yet"
+    worker.clock_value = datetime.now() - timedelta(minutes=5)     # the meter says it is five minutes off
+    panel.refresh_button.click()                                   # a refresh is what reads its clock
+    assert f"{worker.clock_value:%Y-%m-%d %H:%M:%S}" in panel.clock_label.text()
     assert not panel.clock_sync_bar.isHidden()
     panel.sync_clock_button.click()
     assert "sync_clock" in worker.calls
     assert panel.clock_sync_bar.isHidden()                  # the meter answers that it agrees now
-    worker.clock.emit(datetime.now() + timedelta(seconds=10))
+    worker.clock_value = datetime.now() + timedelta(seconds=10)    # still close: no bar after the next refresh
+    panel.refresh_button.click()
     assert panel.clock_sync_bar.isHidden()
 
 
@@ -307,11 +312,14 @@ def test_destructive_actions_ask_first(qtbot, library, monkeypatch):
     asked: list[str] = []
     Btn = QMessageBox.StandardButton
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or Btn.No)
-    for words in ("default setup", "reset", "clear memories", "power off"):
-        menu_action(panel, words).trigger()
-    assert worker.calls == []
-    assert len(asked) == 4
-    assert any("saved setups" in text for text in asked)   # Clear memories says what it wipes
+    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
+    for words in (("default setup",), ("reset",), ("clear memories",), ("power off",), ("load", "setup")):
+        menu_action(panel, *words).trigger()
+    assert worker.calls == []                                 # nothing reached the meter, file picked or not
+    assert len(asked) == 5
+    assert any("saved setups" in text for text in asked)      # Clear memories says what it wipes
+    assert any("replaced" in text for text in asked)          # Load setup says it programs the meter
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: Btn.Yes)
     menu_action(panel, "reset").trigger()
     assert worker.calls == ["run_action reset", "refresh"]      # and the panel reads the meter again
@@ -340,6 +348,7 @@ def test_store_setup_asks_for_a_register_and_leaves_the_panel_as_it_is(qtbot, li
 
 def test_setup_and_screenshot_files_go_to_and_from_the_meter(qtbot, library, monkeypatch):
     panel, worker = build(qtbot, library)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getSaveFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.png"), "")))
     monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getOpenFileName",
@@ -357,6 +366,7 @@ def test_power_on_cannot_be_reached_and_says_why(qtbot, library):
     action = menu_action(panel, "power on")
     assert not action.isEnabled()
     assert "power button" in action.toolTip()
+    assert panel.meter_menu.toolTipsVisible()              # so the reason shows on hover (ruling G2)
 
 
 def test_keypad_locks_and_unlocks(qtbot, library):
@@ -423,6 +433,7 @@ def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
     panel.refresh_button.click()
     until(qtbot, lambda: panel.identity_label.text().startswith("FLUKE"), timeout=10000)
     until(qtbot, lambda: panel.reading_values()["A.main"] not in (None, "", "-"))
+    until(qtbot, lambda: "not read yet" not in panel.clock_label.text(), timeout=10000)   # its clock too
     after = rig.meter_status()
     assert after["state"] in ("open", "closed") and after["error"] is None, after
     assert rig.port.opens >= 1 and rig.port2.opens == 0     # only its own meter was ever opened

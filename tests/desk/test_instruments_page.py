@@ -13,7 +13,9 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import Signal  # noqa: E402
 from PySide6.QtWidgets import QWidget  # noqa: E402
 
-from freescope.desk.instruments_page import ADD_LABEL, BENCH, BENCH_LABEL, InstrumentsPage  # noqa: E402
+from freescope.desk import colours  # noqa: E402
+from freescope.desk.instruments_page import (ADD_LABEL, BENCH, BENCH_LABEL, WORKER_TRIES,  # noqa: E402
+                                             InstrumentsPage)
 from freescope.desk.library import Library  # noqa: E402
 from freescope.desk.plot import WaveformView  # noqa: E402
 from freescope.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
@@ -23,6 +25,27 @@ from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 FLUKE = InstrumentConfig("fluke123", "fluke123", "COM6")
 OTHER = InstrumentConfig("fluke123-2", "fluke123", "COM7")
 ME = os.getpid()
+
+
+class StubThread:
+    """A worker's thread, for a worker whose thread has not stopped yet."""
+
+    def isFinished(self) -> bool:
+        return False
+
+
+class StubbornWorker(StubFlukeWorker):
+    """Its meter thread will not stop while `stuck`: what a 20 s screen transfer does to a worker."""
+
+    def __init__(self, instrument_id: str = "fluke123") -> None:
+        super().__init__(instrument_id)
+        self.stuck = True
+        self.shutdown_asks = 0
+
+    def shutdown(self, timeout_s: float = 10.0) -> bool:
+        self.calls.append("shutdown")
+        self.shutdown_asks += 1
+        return not self.stuck
 
 
 class StubCaptureTab(QWidget):
@@ -251,3 +274,61 @@ def test_close_stops_every_worker_and_drains_every_page(make_page):
     assert [w.calls.count("shutdown") for w in workers] == [1, 1]
     page.widget.shutdown()                        # then every page's saves, the capture tab's too
     assert page.capture_tab.calls == ["shutdown"]
+
+
+def test_one_worker_that_will_not_stop_does_not_hide_the_others(make_page):
+    """Every meter is asked to stop. One that is mid-transfer must not stop the window asking the rest:
+    their threads would outlive it, and their saves would be drained while a capture could still arrive."""
+    page = make_page(FLUKE, OTHER)
+    stuck = StubbornWorker(FLUKE.id)              # the first panel in the list, so a short cut would hide OTHER
+    page.panel(FLUKE.id).worker = stuck
+    assert page.widget.stop_workers() is False
+    assert stuck.shutdown_asks == WORKER_TRIES
+    assert page.worker(OTHER.id).calls.count("shutdown") == 1, "the other meter was never asked to stop"
+    assert page.widget.stop_workers() is False
+    assert page.worker(OTHER.id).calls.count("shutdown") == 1     # stopped once, not twice
+
+
+def test_a_panel_parked_by_a_reload_still_has_its_worker_stopped(make_page, registry):
+    """A reload keeps a panel whose meter thread has not stopped (`_closing`). That worker is still the
+    window's to stop, or its thread and its meter outlive the window."""
+    page = make_page(FLUKE, OTHER)
+    stuck = StubbornWorker(OTHER.id)
+    stuck.qthread = StubThread()                  # its thread is still running when the panel is closed
+    page.panel(OTHER.id).worker = stuck
+    registry(FLUKE)                               # OTHER is gone: its panel is parked, not thrown away
+    page.widget.reload()
+    assert len(page.widget._closing) == 1
+    assert stuck.shutdown_asks == WORKER_TRIES    # the reload tried, and could not finish
+    assert page.widget.stop_workers() is False    # so it is asked again with the others
+    assert stuck.shutdown_asks == 2 * WORKER_TRIES
+
+
+def test_what_is_remembered_is_the_worker_not_its_address(make_page, registry):
+    """A stopped worker is remembered as the object it is. `id()` would do too little: a reload frees one
+    worker, and the next one can take over its address and be left running."""
+    page = make_page(FLUKE)
+    first = page.panel(FLUKE.id).worker
+    assert page.widget.stop_workers() is True
+    assert first in page.widget._stopped          # the worker itself, not `id(worker)`
+    registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))    # same id, new port: a new worker
+    page.widget.reload()
+    second = page.panel(FLUKE.id).worker
+    assert second is not first
+    assert page.widget.stop_workers() is True
+    assert second.calls.count("shutdown") == 1    # the new worker was stopped on its own account
+
+
+def test_a_meter_that_appears_later_gets_the_theme_and_the_status(make_page, registry):
+    """A panel built after the window painted itself starts where the others are: the current theme, and
+    what the service already said about its meter."""
+    page = make_page()
+    page.widget.apply_theme(False)
+    page.widget.set_status({"instruments": {FLUKE.id: _slot(FLUKE.id, "COM6", state="error",
+                                                            error="could not open COM6: no meter")}}, ME)
+    registry(FLUKE)
+    page.widget.reload()
+    panel = page.panel(FLUKE.id)
+    assert "could not open COM6" in panel.status_label.text()
+    assert not panel.capture_ab_button.isEnabled() and panel.refresh_button.isEnabled()
+    assert panel.status_label.styleSheet() == colours.style("red", False)   # light, like the rest

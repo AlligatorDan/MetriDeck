@@ -128,6 +128,7 @@ class FlukePanel(QWidget):
         self.arm_button = self._action_button("Arm", "arm")
         self.force_trigger_button = self._action_button("Force trigger", "force_trigger")
         self.meter_menu = QMenu("Meter", self)
+        self.meter_menu.setToolTipsVisible(True)      # so a disabled action says why, on hover (ruling G2)
         self._build_meter_menu()
         self.meter_button = QPushButton("Meter")
         self.meter_button.setMenu(self.meter_menu)
@@ -349,9 +350,15 @@ class FlukePanel(QWidget):
     def _load_setup_from_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Program a saved setup into the meter", str(self.library.dir),
                                               "FreeScope setup (*.fluke-setup.json)")
-        if path:
-            self._ask_load_setup.emit(path)
-            self._ask_refresh.emit()
+        if not path:
+            return
+        # Choosing the file is not agreeing to lose what the meter is set to now: this writes its whole setup,
+        # so it asks like the other destructive actions do.
+        if not self._confirm("Program a saved setup into the meter",
+                             "Write this setup into the meter? The settings it has now are replaced."):
+            return
+        self._ask_load_setup.emit(path)
+        self._ask_refresh.emit()
 
     def _screenshot_to_file(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save the meter's screen",

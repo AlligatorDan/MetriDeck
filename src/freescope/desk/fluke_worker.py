@@ -257,12 +257,15 @@ class FlukeWorker(QObject):
     # ---- what the panel asks for -------------------------------------------------------
     @Slot()
     def refresh(self) -> None:
-        """Read what the panel shows: what meter this is, its settings and its numbers."""
+        """Read what the panel shows: what meter this is, its settings, its numbers and its own clock. The
+        clock belongs here too: without it the panel's clock label stays "not read yet" on a meter that is
+        answering perfectly, and its "Sync meter clock" bar never appears."""
         def act() -> None:
             meter = self._ensure()
             self._emit(self.identity, meter.identity)
             self._emit(self.settings, meter.settings())
             self._emit(self.readings, meter.readings())
+            self._emit(self.clock, meter.clock())
         self._run(act, name="refresh")
 
     @Slot()
