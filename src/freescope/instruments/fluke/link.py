@@ -112,6 +112,11 @@ class SerialLink:
         self._requested_baud: int | None = None     # the speed the last PC asked for
         self._uncertain = False                     # a PC is on its way: the meter may be at either speed
         self._recovery_failed = False               # the meter did not answer at any speed _recover tried
+        # How far the reply of the transaction in progress has got, for _abort: of what kind, whether its
+        # acknowledge has been read, and whether any byte after the acknowledge has arrived.
+        self._reply_kind: Reply | None = None
+        self._reply_acked = False
+        self._reply_started = False
 
     # ---- session ----------------------------------------------------------------------------------
 
@@ -248,12 +253,13 @@ class SerialLink:
             timeout_s = _SCREEN_DEADLINE_S if reply is Reply.SCREEN else _REPLY_DEADLINE_S
         if retry_unanswered is None:
             retry_unanswered = retry_rejected
+        self._reply_kind, self._reply_acked, self._reply_started = reply, False, False
         try:
             deadline = time.monotonic() + timeout_s
             ack = self._send_or_none(wire, deadline, retry_unanswered)
             for pause in _RETRY_PAUSES_S if retry_rejected else ():
                 if ack is None:
-                    self._abort(_PAUSE_S)       # ESC clears the half command the meter is holding
+                    self._abort()               # ESC clears the half command the meter is holding
                 elif ack not in _RETRIED_ACKS:
                     break
                 time.sleep(pause)
@@ -262,6 +268,7 @@ class SerialLink:
                 ack = self._send_or_none(wire, deadline, retry_unanswered)
             if ack is None:
                 raise self._silent()
+            self._reply_acked = True
             if ack:
                 self._reject(name, ack)
             if reply is Reply.ACK:
@@ -271,8 +278,12 @@ class SerialLink:
             return readers[reply](deadline)
         except FlukeRejected:
             raise                               # a complete exchange: nothing is left running
-        except BaseException:
-            self._abort()
+        except BaseException as e:
+            # Silence after the command means no reply is coming; anything else (Ctrl-C, a bad reply, the
+            # deadline) may have left one running, and a screen may not have sent its first byte yet.
+            silent = isinstance(e, ScopeTimeout) and not self._reply_acked
+            self._abort(reply=None if silent else self._reply_kind, started=self._reply_started,
+                        acked=self._reply_acked)
             raise
 
     def _send_or_none(self, wire: bytes, deadline: float, unanswered_is_none: bool) -> int | None:
@@ -295,20 +306,43 @@ class SerialLink:
             self._port.flush()
         return self._read_ack(deadline)
 
-    def _abort(self, quiet_s: float = _QUIET_S) -> None:
+    def _abort(self, quiet_s: float = _QUIET_S, *, reply: Reply | None = None, started: bool = True,
+               acked: bool = True) -> None:
         """Send ESC, then drop everything until the line is quiet. A real 123 ignores ESC during a waveform
         or screen transfer and sends it to the end (about 1 s for QW 11 at 19200 baud, up to 20 s for QP, which
-        pauses up to about 1 s between bands), and does not hear commands until it has. Never hides the
-        original error."""
+        pauses up to about 1 s between bands), and does not hear commands until it has.
+
+        `reply` is the kind of reply in progress and `started` whether any byte after its acknowledge has
+        arrived (`acked`: whether the acknowledge has been read). A QP can be silent for up to 15 s before its
+        first payload byte, so quiet before that byte is not the end of the transfer: wait for it first.
+        Everything is under one deadline. Never hides the original error."""
         try:
             self._port.write(_ESC + _XON)       # ESC first: it also ends the wait for a PS block
             deadline = time.monotonic() + _SCREEN_DEADLINE_S
-            self._port.timeout = quiet_s        # each read returns what arrived in that time
-            while self._port.read(4096) and time.monotonic() < deadline:
-                pass
+            if reply is Reply.SCREEN and not started:
+                self._await_screen_start(deadline, acked)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._port.timeout = min(quiet_s, left)     # each read returns what arrived in that time
+                if not self._port.read(4096):
+                    break
             self._port.reset_input_buffer()
         except Exception as e:
             log.warning("Fluke 123 on %s: abort failed: %s", self.port, e)
+
+    def _await_screen_start(self, deadline: float, acked: bool) -> None:
+        """Read until the first payload byte of a screen reply, for at most `_SCREEN_FIRST_BYTE_S`. If the
+        acknowledge has not been read, its two bytes come first."""
+        window = min(deadline, time.monotonic() + _SCREEN_FIRST_BYTE_S)
+        wanted = 1 if acked else 3
+        while wanted > 0 and (left := window - time.monotonic()) > 0:
+            self._port.timeout = left
+            got = self._port.read(1)
+            if not got:
+                return                          # the window is over: nothing is coming
+            wanted -= len(got)
 
     def _reject(self, name: str, ack: int) -> NoReturn:
         word = None
@@ -338,6 +372,7 @@ class SerialLink:
     def _read(self, size: int, deadline: float, limit_s: float | None = None) -> bytes:
         self._wait(deadline, limit_s or self._wire_s(size))
         data = self._port.read(size)
+        self._reply_started = self._reply_started or bool(data)
         if len(data) != size:
             raise self._silent()
         return data
@@ -358,6 +393,7 @@ class SerialLink:
     def _read_line(self, deadline: float) -> bytes:
         self._wait(deadline, self._wire_s(256))
         line = self._port.read_until(b"\r", size=512)
+        self._reply_started = self._reply_started or bool(line)
         if not line:
             raise self._silent()
         if not line.endswith(b"\r"):

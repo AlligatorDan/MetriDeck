@@ -12,7 +12,7 @@ import pytest
 
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke.codec import split_waveform
-from freescope.instruments.fluke.link import _CHAR_GAP_S, Reply, SerialLink
+from freescope.instruments.fluke.link import _CHAR_GAP_S, _PAUSE_S, _QUIET_S, Reply, SerialLink
 from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
 
 from .wire import sent, sent_lines
@@ -341,6 +341,49 @@ def test_ctrl_c_mid_transfer_aborts_and_restores():
     assert port.escapes == before + 1 and not port.busy
     link.close()
     assert port.meter_baud == 1200
+
+
+@pytest.mark.parametrize("delay_s", [2.0, 14.0])
+def test_abort_waits_for_a_screen_reply_that_has_not_started_to_arrive(delay_s):
+    """A real QP can take seconds to send its first payload byte. An abort that took 1.5 s of silence for the
+    end of the transfer left the meter busy (and deaf) at 19200 when the port was closed."""
+    port = FakeFluke123Port(interrupt_after="QP 0,0", first_byte_delay_s=delay_s)
+    link = opened(port)
+    with pytest.raises(KeyboardInterrupt):                  # right after the acknowledge
+        link.exchange("QP 0,0", Reply.SCREEN)
+    assert not port.busy and port.in_waiting == 0           # the whole screen was waited for and dropped
+    link.close()
+    assert port.meter_baud == 1200 and not port.busy
+
+
+def test_abort_does_not_wait_for_a_first_byte_after_a_reply_that_is_not_a_screen():
+    port = FakeFluke123Port(interrupt_after="QS", first_byte_delay_s=14.0)
+    link = opened(port)
+    with pytest.raises(KeyboardInterrupt):
+        link.exchange("QS", Reply.SETUP)
+    assert not port.busy and port.in_waiting == 0
+
+
+def test_abort_of_a_screen_that_was_never_answered_is_bounded(clock):
+    port = FakeFluke123Port()
+    link = opened(port)
+    port.lose_cr_of_next = "QP 0,0"                         # never heard, so nothing will ever arrive
+    start = clock.now
+    with pytest.raises(ScopeTimeout):
+        link.exchange("QP 0,0", Reply.SCREEN, timeout_s=5)
+    assert clock.now - start < 10                           # not another 15 s for a first byte that cannot come
+    assert link.exchange("IS", Reply.LINE)
+
+
+def test_the_abort_after_an_unanswered_query_waits_for_the_line_to_be_quiet():
+    """Not just the short pause: a meter that did hear the query may still be sending its reply."""
+    link = fake_link()
+    port = link._port
+    timeouts, read = [], port.read
+    port.read = lambda size=1: (timeouts.append(port.timeout), read(size))[1]
+    port.lose_cr_of_next = "QM 11"
+    assert link.exchange("QM 11", Reply.LINE, retry_rejected=True)
+    assert _QUIET_S in timeouts and _PAUSE_S not in timeouts[:timeouts.index(_QUIET_S)]
 
 
 def test_close_recovers_a_meter_still_mid_transfer():

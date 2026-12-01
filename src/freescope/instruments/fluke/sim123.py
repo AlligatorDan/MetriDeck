@@ -48,7 +48,7 @@ class FakeFluke123Port:
 
     def __init__(self, *, meter_baud: int = 1200, mode: str = "scope", pace_s: float = 0.0,
                  reset_resets_baud: bool = False, drop_ack_after_baud_change: bool = False,
-                 interrupt_after: str | None = None):
+                 interrupt_after: str | None = None, first_byte_delay_s: float = 0.0):
         # the serial port, as the host sets it
         self.port = "FAKE"
         self.baudrate = 1200
@@ -85,6 +85,7 @@ class FakeFluke123Port:
         self.lose_cr_of_next: str | list[str] | None = None     # these commands lose their CR, once each
         self.reset_resets_baud = reset_resets_baud  # the manual says both
         self.pace_s = pace_s
+        self.first_byte_delay_s = first_byte_delay_s    # QP: its acknowledge comes at once, its first payload byte later
         self.xon_xoff_reaches_host = False          # the driver passes the meter's XOFF/XON on
         self.block_flow_control: list[bool] = []    # host's xonxoff while each PS block arrived
 
@@ -96,6 +97,7 @@ class FakeFluke123Port:
         self._unpaced = 0                           # leading output bytes that arrive at once (the ack)
         self._paced = 0                             # binary bytes delivered so far
         self._sending_binary = False
+        self._payload_at: float | None = None       # the time the held-back payload of a QP starts to arrive
         self._cut_short = False
         self._block: bytearray | None = None        # collecting the block that follows PS
         self._reads_before_interrupt: int | None = None
@@ -107,6 +109,8 @@ class FakeFluke123Port:
 
     @property
     def in_waiting(self) -> int:
+        if self._payload_at is not None and time.monotonic() < self._payload_at:
+            return 0 if self.held else min(self._unpaced, len(self._output))     # only the acknowledge so far
         return 0 if self.held else len(self._output)
 
     def flush(self) -> None:
@@ -234,6 +238,15 @@ class FakeFluke123Port:
         out = bytearray()
         waited = 0.0
         while len(out) < size and self._output:
+            if self._payload_at is not None and not self._unpaced:
+                wait = self._payload_at - time.monotonic()
+                if wait > 0 and self.timeout is not None and waited + wait > self.timeout:
+                    time.sleep(max(0.0, self.timeout - waited))     # the read times out before the payload starts
+                    break
+                if wait > 0:
+                    time.sleep(wait)
+                    waited += wait
+                self._payload_at = None
             if self._unpaced:
                 count = min(size - len(out), self._unpaced)
                 self._unpaced -= count
@@ -262,6 +275,7 @@ class FakeFluke123Port:
         if self._sending_binary and not self._cut_short and self._output:
             return
         self.busy = self._sending_binary = self._cut_short = False
+        self._payload_at = None
         self._block = None
         self._reads_before_interrupt = None
         self._input.clear()
@@ -304,6 +318,8 @@ class FakeFluke123Port:
         if name in _BINARY:
             self._sending_binary = self.busy = True
             self._paced = 0
+            if name == "QP" and self.first_byte_delay_s:
+                self._payload_at = time.monotonic() + self.first_byte_delay_s
             if self.truncate_next_reply:
                 self.truncate_next_reply = False
                 self._cut_short = True
