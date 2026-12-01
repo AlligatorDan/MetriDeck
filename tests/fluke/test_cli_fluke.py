@@ -345,6 +345,62 @@ def test_fluke_capture_publishing_replaces_earlier_files_and_leaves_no_leftovers
     assert Capture.load(tmp_path / "a.npz").points == 1000 and rows(tmp_path / "a.csv")[0][0] == "A time_s"
 
 
+def test_publishing_never_uses_a_name_that_another_output_may_have(monkeypatch, tmp_path):
+    """Staging and backup files are reserved siblings, not predictable names such as capture.<pid>.old.npz:
+    with that output also being written, the rollback restored the first original and lost the second."""
+    first, second = tmp_path / "capture.npz", tmp_path / f"capture.{os.getpid()}.old.npz"
+    for path in (first, second):
+        path.write_text(f"earlier {path.name}\n", encoding="utf-8")
+    fail_publishing(monkeypatch, second.name)
+    result = run("capture", "--npz", str(first), "--csv", str(second))
+    assert result.exit_code == 2 and "Permission denied" in result.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([first.name, second.name])
+    for path in (first, second):
+        assert path.read_text(encoding="utf-8") == f"earlier {path.name}\n"
+
+
+def test_publishing_succeeds_with_the_other_output_named_like_the_old_backup(tmp_path):
+    first, second = tmp_path / "capture.npz", tmp_path / f"capture.{os.getpid()}.old.npz"
+    for path in (first, second):
+        path.write_text("earlier\n", encoding="utf-8")
+    result = run("capture", "--npz", str(first), "--csv", str(second))
+    assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([first.name, second.name])
+    assert Capture.load(first).points == 1000 and rows(second)[0][0] == "A time_s"
+
+
+def test_fluke_capture_refuses_a_destination_that_is_a_folder_before_opening_the_meter(ports, tmp_path):
+    (tmp_path / "shot.npz").mkdir()
+    result = run("capture", "--npz", str(tmp_path / "shot"))
+    assert result.exit_code == 2
+    assert "directory" in result.stderr and "Traceback" not in result.output
+    assert ports == []                          # refused before the meter heard anything
+    assert [p.name for p in tmp_path.iterdir()] == ["shot.npz"] and (tmp_path / "shot.npz").is_dir()
+
+
+def test_fluke_capture_refuses_a_csv_destination_that_is_a_folder(ports, tmp_path):
+    (tmp_path / "shot.csv").mkdir()
+    result = run("capture", "--csv", str(tmp_path / "shot.csv"))
+    assert result.exit_code == 2 and ports == []
+
+
+def test_publishing_rechecks_that_a_destination_is_not_a_folder_before_moving_anything_aside(tmp_path):
+    """A folder that appeared after the first check is neither renamed nor replaced, and the earlier files
+    of the same command are put back."""
+    earlier, folder = tmp_path / "a.npz", tmp_path / "b.npz"
+    earlier.write_text("earlier\n", encoding="utf-8")
+    folder.mkdir()
+    (folder / "keep.txt").write_text("keep\n", encoding="utf-8")
+    first, second = tmp_path / "first.tmp", tmp_path / "second.tmp"
+    first.write_text("new a\n", encoding="utf-8")
+    second.write_text("new b\n", encoding="utf-8")
+    with pytest.raises(OSError, match="directory"):
+        cli_fluke._publish([(first, earlier), (second, folder)])
+    assert earlier.read_text(encoding="utf-8") == "earlier\n"
+    assert (folder / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.npz", "b.npz", "first.tmp", "second.tmp"]
+
+
 def test_a_failed_cleanup_does_not_hide_the_original_error(tmp_path, monkeypatch):
     def stuck(self, *args, **kwargs):
         raise PermissionError("the file is in use")

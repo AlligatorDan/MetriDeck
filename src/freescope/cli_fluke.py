@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import errno
 import functools
 import logging
 import os
 import sys
+import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -62,17 +64,37 @@ def _same_file(first: str, second: str) -> bool:
         return False                                            # one of them does not exist yet
 
 
+def _reserve(path: Path, tag: str) -> Path:
+    """A new, empty file next to `path` that nobody else can be using: a unique name that keeps the suffix
+    last (numpy adds .npz to any other name), made by the system so it cannot alias another output."""
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.stem}.", suffix=f".{tag}{path.suffix}")
+    os.close(descriptor)
+    return Path(name)
+
+
+def _not_a_folder(path: Path) -> None:
+    if path.is_dir():
+        raise IsADirectoryError(errno.EISDIR, "that is a directory, not a file", str(path))
+
+
 def _publish(parts: list[tuple[Path, Path]]) -> None:
     """Move each finished temporary file onto its destination. An earlier file is set aside first, and if any
     step fails every destination goes back to what it was, so the command leaves either all of its files or
     none of them. The original error is the one raised, whatever the cleanup does."""
     done: list[tuple[Path, Path | None]] = []                   # destination, its earlier file set aside
+    for _, path in parts:
+        _not_a_folder(path)                                     # before anything is moved
     try:
         for temporary, path in parts:
             aside = None
+            _not_a_folder(path)                                 # and again, right before it is set aside
             if path.exists():
-                aside = path.with_name(f"{path.stem}.{os.getpid()}.old{path.suffix}")
-                os.replace(path, aside)
+                aside = _reserve(path, "old")
+                try:
+                    os.replace(path, aside)
+                except BaseException:
+                    aside.unlink(missing_ok=True)
+                    raise
             done.append((path, aside))
             os.replace(temporary, path)
     except BaseException:
@@ -98,8 +120,8 @@ def _output_files() -> Iterator[Callable[[str], Path]]:
     parts: list[tuple[Path, Path]] = []
 
     def part(destination: str) -> Path:
-        path = Path(destination)                # the suffix stays last: numpy adds .npz to any other name
-        temporary = path.with_name(f"{path.stem}.{os.getpid()}.part{path.suffix}")
+        path = Path(destination)
+        temporary = _reserve(path, "part")
         parts.append((temporary, path))
         return temporary
 
@@ -245,6 +267,9 @@ def _check_capture_outputs(arguments: dict) -> None:
     npz, csv_path = arguments.get("npz_path"), arguments.get("csv_path")
     if npz and csv_path and _same_file(_npz_name(npz), csv_path):
         raise ValueError(f"--npz and --csv name the same file ({_npz_name(npz)}); nothing was sent to the meter")
+    for path in (_npz_name(npz) if npz else None, csv_path):
+        if path and Path(path).is_dir():
+            raise ValueError(f"{path} is a directory, not a file; nothing was sent to the meter")
 
 
 @fluke.command()
