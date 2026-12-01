@@ -316,9 +316,14 @@ class Fluke123:
         try:
             raw = self._link.exchange(command, Reply.SETUP, retry_rejected=True)
         except FlukeRejected as e:
-            # On the bench every empty register answered acknowledge 2 with an empty error word.
+            # On the bench every empty register answered acknowledge 2 with error word 0. Any other word is a
+            # different refusal and keeps the meter's own explanation.
             if register is not None and e.ack == _NOT_AVAILABLE:
-                raise FlukeRejected(command, e.ack, e.error_word, f"setup register {register} is empty") from e
+                if e.error_word == 0:
+                    raise FlukeRejected(command, e.ack, 0, f"setup register {register} is empty") from e
+                if e.error_word is None:
+                    raise FlukeRejected(command, e.ack, None, f"setup register {register} may be empty (the "
+                                        "meter's error word could not be read to say why it refused)") from e
             raise
         nodes = parse_setup(raw)
         return SetupBlock(raw, nodes, setup_text(nodes))

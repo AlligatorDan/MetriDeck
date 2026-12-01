@@ -339,3 +339,29 @@ def test_an_empty_register_says_so(meter):
     with pytest.raises(FlukeRejected, match="setup register 4 is empty") as e:
         meter.setup(4)
     assert (e.value.command, e.value.ack) == ("QS 4", 2) and "TrendPlot" not in str(e.value)
+
+
+def test_a_register_refusal_with_another_error_word_is_not_called_empty(meter):
+    port = port_of(meter)
+    port.reject_next, port._error_word = [2], 8             # acknowledge 2, error word 8: the wrong state
+    with pytest.raises(FlukeRejected) as e:
+        meter.setup(4)
+    assert "empty" not in str(e.value) and (e.value.ack, e.value.error_word) == (2, 8)
+    assert "not valid in the meter's present state" in str(e.value)
+
+
+def test_a_register_refusal_with_an_unreadable_error_word_may_be_empty(meter):
+    port = port_of(meter)
+    port.reject_next, port.replies["ST"] = [2], b"junk\r"   # the error word cannot be read
+    with pytest.raises(FlukeRejected, match="may be empty") as e:
+        meter.setup(4)
+    assert (e.value.ack, e.value.error_word) == (2, None)
+
+
+@pytest.mark.parametrize("ack", [1, 3])
+def test_a_register_refusal_with_another_acknowledge_is_not_called_empty(meter, ack):
+    port = port_of(meter)
+    port.reject_next = [ack] * 4                            # a busy meter refuses every try
+    with pytest.raises(FlukeRejected) as e:
+        meter.setup(4)
+    assert "empty" not in str(e.value) and e.value.ack == ack
