@@ -281,11 +281,30 @@ def test_hw_trend_download(meter, tell):
 
 # ---- tests that change the meter, in the order they must run ----------------------------------------
 
+def _put_owner_setup_back(meter: Fluke123, saved: Path, owner_text: str, tell) -> None:
+    """After a round trip that did not finish cleanly. Every PS changes the meter's nodes 17 and 27, so the
+    block is sent again only if the meter does not already hold the owner's setup: its text is read first
+    (a load whose outcome is unknown may have worked). A meter that cannot be read gets the load."""
+    try:
+        if meter.setup().text == owner_text:
+            return
+    except Exception:                       # noqa: BLE001 - cannot tell: load it
+        pass
+    try:
+        meter.load_setup(saved)
+    except BaseException:
+        tell("THE METER'S SETUP MAY NOT BE RESTORED. Once it answers again run: "
+             f'freescope-cli fluke --port {PORT} setup load "{saved}"')
+        raise
+
+
 def test_hw_setup_save_restore_roundtrip(meter, artifacts, tell):
     """Scope mode, owner present. Save the setup, go to the default setup, load the saved one back.
 
     Changes the meter: sends DS (default setup) and PS (the saved block, byte for byte) to the real meter.
-    The owner's setup is saved to a file first and sent back in `finally`, whatever happens in between.
+    The owner's setup is saved to a file first. If anything goes wrong before the load was verified, it is
+    sent back (once, and only if the meter does not already show it); otherwise it is not sent a second time,
+    because each PS changes nodes 17 and 27.
     Change something from the defaults first (for example the A range), or the test skips.
     """
     _need_scope_mode(meter)
@@ -293,6 +312,7 @@ def test_hw_setup_save_restore_roundtrip(meter, artifacts, tell):
     owner = json.loads(saved.read_text(encoding="utf-8"))
     owner_raw = bytes.fromhex(owner["raw_hex"])
     tell(f"the owner's setup is saved in {saved}: {owner['text']}")
+    verified = False
     try:
         meter.default_setup()
         default = meter.setup()
@@ -307,13 +327,10 @@ def test_hw_setup_save_restore_roundtrip(meter, artifacts, tell):
         varying = {17, 27}
         assert ({n.id: n.data for n in restored.nodes if n.id not in varying}
                 == {n.id: n.data for n in parse_setup(owner_raw) if n.id not in varying})
+        verified = True
     finally:
-        try:
-            meter.load_setup(saved)
-        except BaseException:
-            tell("THE METER'S SETUP MAY NOT BE RESTORED. Once it answers again run: "
-                 f'freescope-cli fluke --port {PORT} setup load "{saved}"')
-            raise
+        if not verified:
+            _put_owner_setup_back(meter, saved, owner["text"], tell)
 
 
 def test_hw_reset_baud(meter, monkeypatch, artifacts, tell):
