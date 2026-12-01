@@ -2,9 +2,16 @@
 
 Nothing clicked here is done on the GUI thread. The instrument list can wait a minute for its lock (a scan
 holds it), a scan tries every port on the computer, and telling the running service is a socket round trip -
-so the scan and each change run on a thread of this dialog's own pool and come back as a signal. The page
+so the scan and each change run on a thread that is not the GUI thread and come back as a signal. The page
 rereads the instrument list when a change lands, which is also what stops a removed meter's thread and drains
 its saves.
+
+They run on the process's global thread pool rather than one the dialog owns, because `QThreadPool` waits for
+its tasks when it is destroyed: a pool inside the dialog would freeze the GUI for that minute-long lock wait
+the moment the person closed the dialog, or the window, while a job was still waiting. The dialog keeps one
+job at a time itself, and a job that outlives its dialog is held (with the signals object it reports through)
+until it has reported, so what it found lands on the dialog if the dialog is still there and is dropped if it
+is not.
 
 A change is always saved first and the service is told afterwards, through a connection that owns nothing:
 `find_service` never starts a service, and the hello is a sharing protocol-2 client that names no instrument
@@ -41,6 +48,14 @@ SCAN_TIP = ("Ask every COM port that is neither configured nor one the FreeScope
             "itself. Nothing is changed, and the ports the service has are never opened.")
 DEMO_SCAN_TIP = "The demo has its own simulated meters, so there is nothing here to scan for."
 
+# A job outlives the dialog that started it when the person closes the dialog, or the window, while it is
+# waiting for the instrument list's lock. Both kinds of task report through a `QObject` of their own and are
+# owned by Python (`setAutoDelete(False)`), so each one is kept here until it has reported: nothing may
+# collect a task, or the object it reports through, under the thread that is running it. Its dialog is kept
+# with it, so the result reaches that dialog when it is still there; when its C++ side has gone, Qt drops the
+# queued call and the change the job already saved stands.
+_IN_FLIGHT: set[QRunnable] = set()
+
 
 def tell_service() -> str:
     """Have a running service read the instrument list again, and say what the person has to do next.
@@ -75,6 +90,7 @@ class AddInstrumentDialog(QDialog):
 
     message = Signal(str)                   # a refusal or a scan that could not run: nothing changed
     change_finished = Signal(str)           # the list changed; the sentence about the running service
+    job_finished = Signal()                 # a job landed: a dialog that is closed may be deleted now
 
     def __init__(self, *, scan: Callable[..., list[Found]] = registry.scan,
                  list_ports: Callable[[], list[str]] | None = None,
@@ -89,8 +105,8 @@ class AddInstrumentDialog(QDialog):
         self._busy = False                      # one job at a time: a scan holds the list's lock
         self._change: _ChangeTask | None = None
         self._scan_task: _ScanTask | None = None
-        self._pool = QThreadPool(self)
-        self._pool.setMaxThreadCount(1)
+        # and deliberately no pool of its own: `QThreadPool` waits for its tasks when it is destroyed, and
+        # that wait (a job can hold the list's lock for a minute) would be the GUI freezing. See the top.
 
         self.model_combo = QComboBox()
         for model in MODELS.values():
@@ -168,6 +184,10 @@ class AddInstrumentDialog(QDialog):
             if row_ident == ident:
                 self.configured_list.setCurrentRow(row)
                 return
+
+    def busy(self) -> bool:
+        """A job is running: no second one may start, and this dialog may not be deleted while it runs."""
+        return self._busy
 
     def _paint_buttons(self) -> None:
         ident = self._current_configured()
@@ -295,11 +315,14 @@ class AddInstrumentDialog(QDialog):
     def _start(self, task: QRunnable) -> None:
         self._busy = True
         self._paint_buttons()
-        self._pool.start(task)
+        _IN_FLIGHT.add(task)                        # the job may outlive this dialog: see `_IN_FLIGHT`
+        task.reports.done.connect(lambda *_: _IN_FLIGHT.discard(task))
+        QThreadPool.globalInstance().start(task)
 
     def _finish(self) -> None:
         self._busy = False
         self._paint_buttons()
+        self.job_finished.emit()                    # a dialog the person closed while this ran can go now
 
     @Slot(str, str)
     def _on_change_done(self, note: str, error: str) -> None:
@@ -329,6 +352,7 @@ class _ChangeTask(QRunnable):
         super().__init__()
         self.change = change
         self.reports = self.Reports()
+        self.setAutoDelete(False)               # Python keeps it (the dialog, and `_IN_FLIGHT`) until it reports
 
     def run(self) -> None:
         try:
@@ -349,6 +373,7 @@ class _ScanTask(QRunnable):
         super().__init__()
         self.scan = scan
         self.reports = self.Reports()
+        self.setAutoDelete(False)               # Python keeps it (the dialog, and `_IN_FLIGHT`) until it reports
 
     def run(self) -> None:
         try:

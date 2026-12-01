@@ -19,6 +19,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
+from PySide6.QtCore import QThreadPool  # noqa: E402
+from shiboken6 import isValid  # noqa: E402
+
 from freescope.desk.add_instrument import AddInstrumentDialog  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
@@ -98,6 +101,7 @@ class Page:
 
     def __init__(self, widget: InstrumentsPage, workers: list[object]) -> None:
         self.widget, self.workers = widget, workers
+        widget.add_requested.connect(widget.open_add_dialog)        # as `MainWindow` connects it
 
     @property
     def panels(self) -> dict[str, object]:
@@ -158,6 +162,63 @@ def press_add(dialog: AddInstrumentDialog, port: str, model: str = "fluke123") -
     dialog.add_button.click()
 
 
+class Gate:
+    """Stops one of the dialog's background jobs where a real one would wait, until the test lets it go."""
+
+    def __init__(self, hold_s: float = 3.0) -> None:
+        self.entered = threading.Event()        # the job is stopped here
+        self.leave = threading.Event()          # the test lets it go with this
+        self.finished = threading.Event()       # and the job has run past the gate
+        self.hold_s = hold_s                    # a gate nobody releases must still let the job end
+
+    def wait_here(self) -> None:                # called on the job's own thread
+        self.entered.set()
+        self.leave.wait(self.hold_s)
+
+    def release(self) -> None:
+        self.leave.set()
+
+
+@pytest.fixture
+def gates():
+    """`gate = gates()` for each job a test stops. Every gate is released and the job's pool waited for
+    before the test ends: no dialog job may outlive the test that started it."""
+    made: list[Gate] = []
+
+    def new() -> Gate:
+        gate = Gate()
+        made.append(gate)
+        return gate
+
+    try:
+        yield new
+    finally:
+        for gate in made:
+            gate.release()
+        QThreadPool.globalInstance().waitForDone(30_000)
+
+
+@pytest.fixture
+def gated_add(monkeypatch, gates):
+    """Holds `registry.add_instrument` on the job's thread until the returned gate is released - the wait an
+    Add makes for the instrument list's lock, which a scan elsewhere can hold for up to a minute."""
+    real = registry.add_instrument
+
+    def install() -> Gate:
+        gate = gates()
+
+        def add(model, port, *, id=None, path=None):       # noqa: A002 - the registry's own signature
+            gate.wait_here()
+            config = real(model, port, id=id, path=path)
+            gate.finished.set()
+            return config
+
+        monkeypatch.setattr(registry, "add_instrument", add)
+        return gate
+
+    return install
+
+
 # ---- opening it, from the list and from the window ---------------------------------------------------
 
 def test_the_add_row_opens_one_dialog_and_closing_it_allows_another(make_page):
@@ -211,6 +272,111 @@ def test_scan_disabled_in_demo(qtbot):
     dialog = build_dialog(qtbot, demo=True, list_ports=lambda: ["COM6"])
     assert not dialog.scan_button.isEnabled()
     assert "demo" in dialog.scan_button.toolTip().lower()
+
+
+# ---- closing it while a job is still running ---------------------------------------------------------
+
+def test_closing_the_dialog_while_its_job_runs_does_not_wait_for_it(qtbot, make_page, gated_add):
+    """An Add waits up to a minute for the instrument list's lock, and a person closing the dialog is not
+    asking to wait for that: it returns at once, and the dialog that still has a job is not forgotten."""
+    page = make_page(FLUKE)
+    dialog = page.open_add_dialog()
+    gate = gated_add()
+    press_add(dialog, "COM8")
+    assert gate.entered.wait(10), "the add never reached the instrument list"
+
+    started = time.monotonic()
+    dialog.close()
+    took = time.monotonic() - started
+    assert took < 1.0, f"closing the dialog waited {took:.1f} s for its job"
+    assert page.widget.add_dialog is dialog, "the dialog still working was dropped"
+    assert not dialog.isVisible()
+
+
+def test_the_add_row_while_a_job_runs_brings_that_same_dialog_back(qtbot, make_page, gated_add):
+    """The job is still going, so the Add row must show the dialog that owns it: a second dialog would
+    start a second job on the same instrument list, its buttons enabled while the first is unsaved."""
+    page = make_page(FLUKE)
+    dialog = page.open_add_dialog()
+    gate = gated_add()
+    press_add(dialog, "COM8")
+    assert gate.entered.wait(10), "the add never reached the instrument list"
+    dialog.close()
+
+    listing = page.widget.instrument_list
+    listing.setCurrentRow(listing.ids().index(None))            # "+ Add instrument…" again
+    assert page.widget.add_dialog is dialog, "the Add row opened a second dialog over the running job"
+    assert dialog.isVisible()
+    assert not dialog.add_button.isEnabled()                    # it cannot start a second job either
+
+
+def test_the_closed_dialog_is_deleted_once_its_job_lands(qtbot, make_page, gated_add):
+    """Kept while its job runs (the job reports back into it), and gone once that job has landed: nothing
+    else holds it, and the Add row makes a working dialog again."""
+    page = make_page(FLUKE)
+    dialog = page.open_add_dialog()
+    gate = gated_add()
+    press_add(dialog, "COM8")
+    assert gate.entered.wait(10), "the add never reached the instrument list"
+    dialog.close()
+
+    gate.release()
+    qtbot.waitUntil(lambda: not isValid(dialog), timeout=10000)
+    assert page.widget.add_dialog is None
+    assert page.open_add_dialog() is not dialog
+    # the change the job was making is kept: it was saved before its dialog went away
+    assert registry.load_instruments() == [HANTEK, FLUKE, InstrumentConfig("fluke123-2", "fluke123", "COM8")]
+
+
+def test_closing_the_window_while_the_dialog_job_runs_does_not_wait_for_it(qtbot, tmp_path, registry_file,
+                                                                          gated_add):
+    """Closing FreeScope must not wait on a dialog job either, and the job that lands afterwards may not
+    touch what has gone: its change stays saved, its dialog goes, and nothing is raised."""
+    registry_file(FLUKE)
+    win = MainWindow(DeskConfig(path=tmp_path / "cfg.json"), StubWorker(), make_fluke_worker=StubFlukeWorker)
+    qtbot.addWidget(win)
+    win.show()
+    page = win.instruments_page
+    page.open_add_dialog()
+    dialog = page.add_dialog
+    gate = gated_add()
+    press_add(dialog, "COM8")
+    assert gate.entered.wait(10), "the add never reached the instrument list"
+
+    started = time.monotonic()
+    win.close()
+    took = time.monotonic() - started
+    assert took < 1.0, f"closing the window waited {took:.1f} s for the dialog's job"
+    assert page.add_dialog is dialog, "the dialog still working was dropped"
+    assert not dialog.isVisible()
+
+    gate.release()
+    qtbot.waitUntil(lambda: not isValid(dialog), timeout=10000)
+    assert page.add_dialog is None
+    assert registry.load_instruments() == [HANTEK, FLUKE, InstrumentConfig("fluke123-2", "fluke123", "COM8")]
+
+
+def test_destroying_the_dialog_does_not_wait_for_its_job(qtbot, registry_file, gated_add):
+    """A `QThreadPool`'s destructor waits for its tasks, so the dialog's jobs may not live in a pool the
+    dialog owns: a dialog deleted while its Add waits for the list's lock would freeze the GUI for that wait."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+
+    registry_file(FLUKE)
+    dialog = AddInstrumentDialog(list_ports=lambda: [])       # not qtbot.addWidget: this one is deleted here
+    dialog.show()
+    gate = gated_add()
+    press_add(dialog, "COM8")
+    assert gate.entered.wait(10), "the add never reached the instrument list"
+
+    started = time.monotonic()
+    dialog.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    took = time.monotonic() - started
+    assert took < 1.0, f"destroying the dialog waited {took:.1f} s for its job"
+
+    gate.release()
+    qtbot.waitUntil(lambda: gate.finished.is_set(), timeout=10000)   # no job outlives this test
 
 
 # ---- adding ------------------------------------------------------------------------------------------
@@ -528,3 +694,23 @@ def test_the_demo_service_really_reloads_its_instruments(qtbot, tmp_path, monkey
         assert live["instruments"]["fluke123-2"]["port"] == "COM6"    # its simulated meter, a new slot
         assert registry.load_instruments()[-1] == InstrumentConfig("fluke123-2", "fluke123", "COM6")
         assert launch.find_service() is not None
+
+
+def test_the_demo_service_reads_the_list_it_started_with(tmp_path, monkeypatch):
+    """The demo reloads the list `configure` wrote it, not wherever `FREESCOPE_INSTRUMENTS` points when the
+    reload happens: that environment belongs to whoever set it last (another program, or a later test)."""
+    from freescope.desk import demo
+
+    monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
+    with demo.session():
+        monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "somewhere_else.json"))
+        endpoint = launch.find_service()
+        assert endpoint is not None
+        connection = RemoteTransport.connect(endpoint, kind="client", share=True, protocol=2, name="FreeScope")
+        try:
+            connection.reload_instruments()
+        finally:
+            connection.close()
+        live = launch.fetch_status(endpoint, protocol=2)
+        assert live["instruments"][demo.SIMULATED_METER.id]["port"] == demo.SIMULATED_METER.port
+

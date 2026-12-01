@@ -232,20 +232,32 @@ class InstrumentsPage(QWidget):
     def open_add_dialog(self) -> None:
         """The "+ Add instrument…" row. One dialog at a time: it changes the instrument list itself (off the
         GUI thread) and tells us when it has, which is where a new meter gets its panel and a removed one
-        loses it - its meter thread stopped and its saves drained before the page goes."""
+        loses it - its meter thread stopped and its saves drained before the page goes.
+
+        A dialog closed while one of its jobs is still running keeps that job (the job reports back into it,
+        and the wait for the instrument list's lock can be a minute), so the row shows that dialog again
+        rather than opening a second one whose buttons would invite a second change."""
         if self.add_dialog is not None:
+            self.add_dialog.show()
             self.add_dialog.raise_()
             self.add_dialog.activateWindow()
             return
         dialog = AddInstrumentDialog(demo=self.demo, parent=self)
         dialog.message.connect(self.message)
         dialog.change_finished.connect(self._on_instruments_changed)
-        dialog.finished.connect(self._closed_add_dialog)
+        dialog.finished.connect(self._retire_add_dialog)
+        dialog.job_finished.connect(self._retire_add_dialog)
         self.add_dialog = dialog
         dialog.show()
 
-    def _closed_add_dialog(self) -> None:
+    def _retire_add_dialog(self) -> None:
+        """The dialog closed, or one of its jobs landed. It can only go once it is both closed and idle:
+        while a job runs it is that job's way back to the GUI, and the Add row has to find it again."""
+        dialog = self.add_dialog
+        if dialog is None or dialog.isVisible() or dialog.busy():
+            return
         self.add_dialog = None
+        dialog.deleteLater()
 
     def _on_instruments_changed(self, note: str) -> None:
         if note:
@@ -342,7 +354,9 @@ class InstrumentsPage(QWidget):
     def shutdown(self) -> None:
         """Close the page: every meter's thread is stopped first, so no capture can arrive after the saves
         are drained, then every page is left to finish the saves it started. Its Add dialog goes with them:
-        it is a window of its own, and left open it would be the last window of the program."""
+        it is a window of its own, and left open it would be the last window of the program. Closing it does
+        not wait for a job it is still running; a job that is still running keeps that hidden dialog alive
+        until it has reported, and then it goes (see `_retire_add_dialog`)."""
         if self.add_dialog is not None:
             self.add_dialog.close()
         self.stop_workers()

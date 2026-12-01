@@ -60,6 +60,7 @@ def session():
     saved = {key: os.environ.get(key) for key in ENV_KEYS}
     with TemporaryDirectory(prefix="freescope-demo-") as temp:
         endpoint_dir = Path(temp)
+        root = demo_root()            # the demo's own folder, settled here: see `load_registry` below
         fake = FakeTransport()
 
         def open_fake(resource, timeout):
@@ -68,13 +69,15 @@ def session():
 
         # `load_registry` is what a reload reads: without it the demo's service keeps the meters it started
         # with, and Add instrument in the demo would only work after a restart. `open_fluke_link` answers every
-        # meter with a simulated one, so a meter added in the demo is a meter the demo can actually use.
+        # meter with a simulated one, so a meter added in the demo is a meter the demo can actually use. The
+        # path is the one `configure` writes this list to, read here once: a reload happens later, by which
+        # time `FREESCOPE_INSTRUMENTS` may belong to something else entirely.
         service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None,
                                instruments=[HANTEK_ENTRY, SIMULATED_METER],
                                open_fluke_link=lambda config: fake_link(),
-                               load_registry=lambda: load_instruments(registry_path(), strict=True))
+                               load_registry=lambda: load_instruments(root / "instruments.json", strict=True))
         try:
-            cfg = configure(demo_root(), endpoint_dir=endpoint_dir)
+            cfg = configure(root, endpoint_dir=endpoint_dir)
             service.start()
             yield cfg
         finally:
