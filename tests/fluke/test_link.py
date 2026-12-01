@@ -145,6 +145,94 @@ def test_ctrl_c_during_the_restore_in_close_still_leaves_1200():
     assert port.meter_baud == 1200 and not port.is_open
 
 
+class CtrlC:
+    """Counts every port operation and sleep from `arm()` on, and raises KeyboardInterrupt at the operations
+    numbered in `at` (before the operation runs, or after it ran: the bytes were sent or taken)."""
+
+    def __init__(self, port, monkeypatch, clock, *, after=False):
+        self.at, self.count, self.after, self.raised = [], 0, after, 0
+        for name in ("write", "read", "read_until", "reset_input_buffer", "flush"):
+            monkeypatch.setattr(port, name, self._wrap(getattr(port, name)))
+        monkeypatch.setattr(time, "sleep", self._wrap(clock.sleep))
+
+    def _wrap(self, operation):
+        def run(*args, **kwargs):
+            number, self.count = self.count, self.count + 1
+            hit = number in self.at
+            if hit and not self.after:
+                self.raised += 1
+                raise KeyboardInterrupt
+            result = operation(*args, **kwargs)
+            if hit:
+                self.raised += 1
+                raise KeyboardInterrupt
+            return result
+        return run
+
+
+def operations_in_close(monkeypatch, clock):
+    link = fake_link()
+    count = CtrlC(link._port, monkeypatch, clock)
+    link.close()
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    return count.count
+
+
+@pytest.mark.parametrize("after", [False, True], ids=["before the operation", "after the operation"])
+def test_ctrl_c_anywhere_in_close_still_leaves_1200_and_is_raised_afterwards(monkeypatch, clock, after):
+    """Close restores 1200 baud whatever interrupts it: at the PC write, the acknowledge read, the confirming
+    IS and every pause between, and a second Ctrl-C at any later point (inside the recovery that the first
+    one started). The Ctrl-C is held until the meter is back and the port is closed."""
+    total = operations_in_close(monkeypatch, clock)
+    assert total > 30                                       # the sweep is not trivial
+    for step in range(total):
+        for later in (None, 1, 2, 3, 5, 8, 13, 21, 34, 55):
+            link = fake_link()
+            port = link._port
+            ctrl_c = CtrlC(port, monkeypatch, clock, after=after)
+            ctrl_c.at = [step] if later is None else [step, step + later]
+            with pytest.raises(KeyboardInterrupt):
+                link.close()
+            assert ctrl_c.raised >= 1
+            assert port.meter_baud == 1200 and not port.is_open, f"interrupted at operation {step} and {later}"
+            monkeypatch.setattr(time, "sleep", clock.sleep)
+
+
+@pytest.mark.parametrize("method", ["_set_baud", "_switch_baud"])
+def test_ctrl_c_just_before_the_baud_switch_in_close_still_leaves_1200(monkeypatch, method):
+    link = fake_link()
+    port = link._port
+    original = getattr(link, method)
+
+    def interrupted_once(*args):
+        monkeypatch.setattr(link, method, original)
+        raise KeyboardInterrupt                             # before anything is sent, and before the state changes
+
+    monkeypatch.setattr(link, method, interrupted_once)
+    with pytest.raises(KeyboardInterrupt):
+        link.close()
+    assert port.meter_baud == 1200 and not port.is_open
+
+
+def test_close_recovers_when_the_cr_of_pc_1200_and_of_the_first_recovery_id_are_lost():
+    link = fake_link()
+    port = link._port
+    port.lose_cr_of_next = ["PC 1200", "ID"]                # the meter waits for the rest of each until ESC
+    escapes = port.escapes
+    link.close()
+    assert port.meter_baud == 1200 and not port.is_open
+    assert port.escapes >= escapes + 2                      # ESC after each unanswered command
+    assert port.log[-3:] == ["ID", "PC 1200", "IS"]         # the second ID was heard; then 1200 was proven
+
+
+def test_close_does_not_ask_the_meter_for_1200_again_once_a_reply_proves_it_is_there():
+    link = fake_link()
+    port = link._port
+    port.drop_ack_after_baud_change = True                  # PC 1200 was heard but its acknowledge is lost
+    link.close()
+    assert port.log.count("PC 1200") == 1 and port.meter_baud == 1200
+
+
 def test_close_logs_instead_of_raising_when_the_meter_is_gone(caplog):
     link = fake_link()
     port = link._port

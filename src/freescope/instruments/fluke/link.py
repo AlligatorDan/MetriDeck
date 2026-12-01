@@ -36,6 +36,7 @@ _SETTLE_S = 2.0                # after a setup block
 _RETRIED_ACKS = (1, 3, 4)      # a 123 that is busy re-acquiring refuses a good query, sometimes twice
 _RETRY_PAUSES_S = (0.3, 0.6, 1.2)
 _CONFIRM_S = 2.0               # for an acknowledge that is asked for again if it does not come
+_HELD_INTERRUPTS = 5           # Ctrl-C presses close() absorbs while it restores 1200 baud
 # A command goes out one byte at a time with a gap between the bytes. Bench, 2026-11-30: at 19200 baud
 # the meter misheard 7 to 10 % of commands sent whole (acknowledge 1, or no answer until ESC); sent one
 # byte at a time about 15 ms apart there were none in 600, and at 1200 baud none in 401. The sleep is asked
@@ -110,13 +111,14 @@ class SerialLink:
         self._confirmed_baud: int | None = None     # the last speed a reply proved
         self._requested_baud: int | None = None     # the speed the last PC asked for
         self._uncertain = False                     # a PC is on its way: the meter may be at either speed
+        self._recovery_failed = False               # the meter did not answer at any speed _recover tried
 
     # ---- session ----------------------------------------------------------------------------------
 
     def open(self) -> None:
         self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=_READ_BASE_S, write_timeout=1)
         self._confirmed_baud = self._requested_baud = None
-        self._uncertain = False
+        self._uncertain = self._recovery_failed = False
         try:
             time.sleep(_PAUSE_S)
             identity = self._find()
@@ -132,21 +134,45 @@ class SerialLink:
             raise
 
     def close(self) -> None:
-        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged."""
+        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged.
+
+        Ctrl-C does not cut this short: the restore starts again from wherever it was interrupted (the
+        link's state says how far the meter got), the port is closed, and then the first Ctrl-C is raised.
+        Every wait in it is bounded, and so is the number of interrupts it will absorb."""
         if self._port is None or not self._port.is_open:
             return
+        held: KeyboardInterrupt | None = None
         try:
-            if self._uncertain:
-                self._recover()
-            elif self._confirmed_baud not in (None, DEFAULT_BAUD):
-                self._set_baud(DEFAULT_BAUD)            # recovers if the PC is cut off or goes unanswered
-        except Exception:
-            log.warning("Fluke 123 on %s: could not restore 1200 baud", self.port, exc_info=True)
+            for _ in range(_HELD_INTERRUPTS + 1):
+                try:
+                    self._restore_default_baud()
+                except KeyboardInterrupt as e:
+                    held = held or e
+                    continue
+                except Exception:
+                    log.warning("Fluke 123 on %s: could not restore 1200 baud", self.port, exc_info=True)
+                break
+            else:
+                log.warning("Fluke 123 on %s: interrupted too often to restore 1200 baud", self.port)
         finally:
-            try:
-                self._port.close()
-            except OSError as e:
-                log.warning("Fluke 123: closing %s failed: %s", self.port, e)
+            for _ in range(_HELD_INTERRUPTS + 1):
+                try:
+                    self._port.close()
+                except KeyboardInterrupt as e:
+                    held = held or e
+                    continue
+                except OSError as e:
+                    log.warning("Fluke 123: closing %s failed: %s", self.port, e)
+                break
+        if held is not None:
+            raise held
+
+    def _restore_default_baud(self) -> None:
+        if self._uncertain:
+            if not self._recovery_failed:           # one bounded recovery per failure
+                self._recover()
+        elif self._confirmed_baud not in (None, DEFAULT_BAUD):
+            self._set_baud(DEFAULT_BAUD)            # recovers if the PC is cut off or goes unanswered
 
     def resync(self) -> None:
         """Find the speed the meter is at (after a reset or default setup), then go to the transfer baud."""
@@ -481,16 +507,20 @@ class SerialLink:
             raise
 
     def _recover(self) -> None:
-        """The meter's speed is unknown: find it, and bring it back to 1200 baud."""
+        """The meter's speed is unknown: find it, and bring it back to 1200 baud. An ID that goes unanswered
+        is asked once more, after ESC (the meter now and then misses a command), before the next speed."""
         speeds = (self._confirmed_baud, self._requested_baud, DEFAULT_BAUD)
         for baud in dict.fromkeys(speed for speed in speeds if speed):
-            try:
-                self._identify(baud)
-            except (DsoError, OSError):
-                continue
-            try:
-                self._switch_baud(DEFAULT_BAUD)
-            except (DsoError, OSError) as e:
-                log.warning("Fluke 123 on %s: could not confirm the meter at 1200 baud: %s", self.port, e)
-            return
+            for _ in range(2):
+                try:
+                    self._identify(baud)
+                except (DsoError, OSError):
+                    continue
+                if baud != DEFAULT_BAUD:            # a reply at 1200 proves it is there: nothing more to send
+                    try:
+                        self._switch_baud(DEFAULT_BAUD)
+                    except (DsoError, OSError) as e:
+                        log.warning("Fluke 123 on %s: could not confirm the meter at 1200 baud: %s", self.port, e)
+                return
         log.warning("Fluke 123 on %s: the meter does not answer; it may not be at 1200 baud", self.port)
+        self._recovery_failed = True
