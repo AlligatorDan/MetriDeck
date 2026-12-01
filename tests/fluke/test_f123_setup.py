@@ -13,6 +13,7 @@ import pytest
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke import Fluke123
 from freescope.instruments.fluke.codec import parse_setup
+from freescope.instruments.fluke.setup_map_123 import decode_settings
 
 SIM = files("freescope.instruments.fluke") / "sim_data/123"
 SCOPE = (SIM / "qs_scope.bin").read_bytes()
@@ -128,9 +129,26 @@ def test_save_setup_writes_the_whole_file(meter, tmp_path):
     assert path == tmp_path / "bench.fluke-setup.json"
     data = contents(path)
     assert before <= datetime.fromisoformat(data.pop("saved")) <= datetime.now()
+    assert data.pop("settings") == decode_settings(SCOPE)
     assert data == {"format": 1, "model": "Fluke 123", "firmware": "V02.04", "text": meter.setup().text,
                     "raw_hex": SCOPE.hex(), "sha256": hashlib.sha256(SCOPE).hexdigest()}
     assert "T:500µs".encode("utf-8") in path.read_bytes()
+
+
+def test_saved_setup_includes_decoded_settings(meter, tmp_path):
+    path = meter.save_setup(tmp_path / "bench")
+    data = contents(path)
+    assert data["settings"] == decode_settings(bytes.fromhex(data["raw_hex"])) == meter.settings()
+    assert data["settings"]["Timebase"] == "500 µs/div"
+    assert data["format"] == 1
+
+
+def test_a_saved_setup_without_settings_still_loads(meter, wire, saved):
+    data = contents(saved)
+    del data["settings"]
+    saved.write_text(json.dumps(data), encoding="utf-8")
+    meter.load_setup(saved)
+    assert "PS" in port_of(meter).log
 
 
 @pytest.mark.parametrize("name, expected", [

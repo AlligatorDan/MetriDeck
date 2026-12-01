@@ -1,0 +1,120 @@
+"""Decode the Fluke 123's setup nodes into readable settings.
+
+Only what the bench session established is decoded (docs/hardware-notes.md, F5b). A code that was never
+seen on the bench is shown as "unknown (0x..)", the hex of its bytes, and never guessed. A node that is
+not in the block leaves its keys out. The trigger level stays a raw count because its zero and scale
+are unknown.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from .codec import parse_setup
+
+_PROBE = {0x01: ("1:1", 1), 0x03: ("10:1", 10)}
+_RANGE_MANTISSA = {0x04: Decimal("0.5"), 0x08: Decimal(1), 0x10: Decimal(2)}
+_VOLTS = 0x01                                   # node 12, byte 1 (0x03 is ohms)
+
+
+def _unknown(data: bytes) -> str:
+    return f"unknown (0x{data.hex()})"
+
+
+def _eng(value: Decimal, units: list[tuple[str, str]]) -> str:
+    """`value` with the largest unit it reaches, e.g. 0.0005 -> "500 mV"; `units` run from the
+    largest, as (unit, size) pairs. Decimal keeps 0.5 x 10 exactly 5."""
+    for unit, size in units:
+        if value >= Decimal(size) or (unit, size) == units[-1]:
+            return f"{format((value / Decimal(size)).normalize(), 'f')} {unit}"
+    raise AssertionError("unreachable")        # pragma: no cover
+
+
+_VOLT_UNITS = [("V", "1"), ("mV", "0.001"), ("µV", "0.000001")]
+_TIME_UNITS = [("s", "1"), ("ms", "0.001"), ("µs", "0.000001"), ("ns", "0.000000001")]
+
+
+def _signed(byte: int) -> int:
+    return byte - 256 if byte > 127 else byte
+
+
+def _scaled(data: bytes) -> Decimal | None:
+    """byte 1 x 10^(byte 2 as a signed int8), or None when the node is too short."""
+    return Decimal(data[1]).scaleb(_signed(data[2])) if len(data) >= 3 else None
+
+
+def _channel(nodes: dict[int, bytes], node: int) -> tuple[str, str] | None:
+    """A channel's on/off and coupling (node 10 for A, 20 for B)."""
+    data = nodes.get(node)
+    if data is None:
+        return None
+    if not data:
+        return _unknown(data), _unknown(data)
+    return "on" if data[0] & 0x80 else "off", "AC" if data[0] & 0x40 else "DC"
+
+
+def _probe(nodes: dict[int, bytes], node: int) -> tuple[str, int | None] | None:
+    data = nodes.get(node)
+    if data is None:
+        return None
+    code = _PROBE.get(data[0]) if len(data) == 1 else None
+    return code if code else (_unknown(data), None)
+
+
+def _range(nodes: dict[int, bytes], node: int, factor: int | None) -> str | None:
+    data = nodes.get(node)
+    if data is None:
+        return None
+    mantissa = _RANGE_MANTISSA.get(data[1]) if len(data) == 3 else None
+    if mantissa is None or factor is None:
+        return _unknown(data)
+    volts = mantissa * Decimal(factor) * Decimal(1).scaleb(_signed(data[2]))
+    return _eng(volts, _VOLT_UNITS) + "/div"
+
+
+def decode_settings(raw: bytes) -> dict[str, str]:
+    """The settings in a whole `QS` reply (`Fluke123.setup().raw`), in a fixed order."""
+    nodes = {node.id: node.data for node in parse_setup(raw)}
+    settings: dict[str, str] = {}
+
+    data = nodes.get(31)
+    if data is not None:
+        settings["TrendPlot"] = ("on" if data[0] & 0x20 else "off") if data else _unknown(data)
+
+    channels = {"A": _channel(nodes, 10), "B": _channel(nodes, 20)}
+    for name, channel in channels.items():
+        if channel:
+            settings[name] = channel[0]
+    for name, channel in channels.items():
+        if channel:
+            settings[f"{name} coupling"] = channel[1]
+    # B's probe (node 21) is read by symmetry with A's (node 11): it only ever held 0x01 on the bench.
+    probes = {"A": _probe(nodes, 11), "B": _probe(nodes, 21)}
+    for name, probe in probes.items():
+        if probe:
+            settings[f"{name} probe"] = probe[0]
+
+    # Ranges are volts per division only in volts mode (node 12, byte 1); in ohms they are not volts.
+    function = nodes.get(12)
+    if function is not None and len(function) > 1 and function[1] == _VOLTS:
+        for name, node in (("A", 14), ("B", 24)):
+            probe = probes[name]
+            if probe is not None and (text := _range(nodes, node, probe[1])) is not None:
+                settings[f"{name} range"] = text
+
+    data = nodes.get(111)
+    if data is not None:
+        screen = _scaled(data)                  # the 10-division screen, in seconds
+        settings["Timebase"] = _unknown(data) if screen is None else _eng(screen / 10, _TIME_UNITS) + "/div"
+
+    data = nodes.get(102)
+    if data is not None:
+        settings["Trigger source"] = {b"\x00": "A", b"\x01": "B"}.get(data, _unknown(data))
+
+    data = nodes.get(101)
+    if data is not None:
+        settings["Trigger slope"] = ("rising" if data[1] & 0x80 else "falling") if len(data) > 1 else _unknown(data)
+
+    data = nodes.get(103)
+    if data is not None:
+        settings["Trigger level (raw)"] = str(int.from_bytes(data, "big")) if data else _unknown(data)
+    return settings

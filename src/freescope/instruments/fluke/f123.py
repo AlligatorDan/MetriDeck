@@ -23,6 +23,7 @@ from .codec import (SampleBlock, SetupNode, TraceAdmin, decode_admin, decode_eps
                     explain_error, parse_reading, parse_setup, png_bytes, sample_mask, setup_text,
                     split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
+from .setup_map_123 import decode_settings
 
 log = logging.getLogger(__name__)
 
@@ -295,6 +296,11 @@ class Fluke123:
         nodes = parse_setup(raw)
         return SetupBlock(raw, nodes, setup_text(nodes))
 
+    def settings(self) -> dict[str, str]:
+        """The present settings that the bench session decoded (setup_map_123); a code never seen
+        on the bench shows as "unknown (0x..)"."""
+        return decode_settings(self.setup().raw)
+
     def save_setup(self, path: str | Path) -> Path:
         """Save the present setup to a file, adding ".fluke-setup.json" to a name without it, and
         return the file's path. Nothing is written unless the whole setup arrived."""
@@ -304,7 +310,8 @@ class Fluke123:
         block = self.setup()
         saved = {"format": _SETUP_FORMAT, "model": self.MODEL, "firmware": self.firmware,
                  "saved": datetime.now().isoformat(timespec="seconds"), "text": block.text,
-                 "raw_hex": block.raw.hex(), "sha256": hashlib.sha256(block.raw).hexdigest()}
+                 "settings": decode_settings(block.raw), "raw_hex": block.raw.hex(),
+                 "sha256": hashlib.sha256(block.raw).hexdigest()}
         path.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
         return path
 
