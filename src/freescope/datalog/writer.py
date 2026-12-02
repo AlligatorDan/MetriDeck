@@ -73,7 +73,8 @@ def reserve_stem(folder: str | Path, started: datetime, name: str) -> tuple[str,
         n += 1
 
 
-def _event_line(kind: str, event: dict) -> str:
+def event_line(kind: str, event: dict) -> str:
+    """One journal line: `{"kind": ..., ...}`, the shape every log's journal uses."""
     return json.dumps({"kind": kind, **event}, ensure_ascii=False, default=str) + "\n"
 
 
@@ -234,7 +235,7 @@ class CsvLogWriter:
                 for file, label in ((self._journal, "the journal"), (self._csv, "the CSV")):
                     offsets.append((file, file.tell(), label))
                 for kind, event in state.staged:
-                    _write_line(self._journal, _event_line(kind, event))
+                    _write_line(self._journal, event_line(kind, event))
                 self._journal.flush()
                 _write_line(self._csv, _row_line(time, elapsed_s, self.definition.readings, values))
                 self._csv.flush()
@@ -267,7 +268,7 @@ class CsvLogWriter:
             try:
                 next_state = _advance(state, ((kind, event),), rows_delta=0, staged=state.staged)
                 offset = self._journal.tell()
-                _write_line(self._journal, _event_line(kind, event))
+                _write_line(self._journal, event_line(kind, event))
                 self._journal.flush()
             except OSError as e:
                 raise LogWriteError(f"writing to the journal {self.journal_path}: {e}") from e

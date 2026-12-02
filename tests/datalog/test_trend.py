@@ -21,8 +21,10 @@ import pytest
 from click.testing import CliRunner
 
 from freescope.cli import main
+from freescope.cli_fluke import _write_trend_csv
+from freescope.datalog import trend as trend_module
 from freescope.datalog.trend import save_trend_log
-from freescope.instruments.fluke import sim123
+from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke.f123 import TrendRecord
 
 START = datetime(2026, 11, 29, 9, 0, 0)          # the meter clock of the first sample
@@ -70,11 +72,18 @@ class FakeMeter:
     @contextlib.contextmanager
     def hold(self, wait_s: float | None = None):
         with self._lock:
+            self.commands.append(("hold", self._depth))      # one acquisition: this line may appear once
             self._depth += 1
             try:
                 yield
             finally:
                 self._depth -= 1
+
+    def pc_now(self) -> datetime:
+        """This computer's clock, as the caller reads it: recorded where it ran, because the times of the
+        whole log hang off the one read made just after the meter's own clock."""
+        self.commands.append(("pc clock", self._depth))
+        return self.meter_now
 
     @contextlib.contextmanager
     def _taken(self, name: str):
@@ -179,7 +188,9 @@ def test_trend_log_rows_and_empty_nan(tmp_path):
     path = save(meter, tmp_path, "A", notices=told)
 
     assert path.name == "2026-11-29_090000_TrendPlot.csv"
-    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name, path.with_suffix(".json").name]
+    journal = path.with_suffix(".events.jsonl")
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name, journal.name,
+                                                          path.with_suffix(".json").name]
     rows = table(path)
     assert rows[0] == ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]"]
     assert [row[1] for row in rows[1:]] == ["0.0", "1.0", "2.0"]
@@ -195,11 +206,13 @@ def test_trend_log_rows_and_empty_nan(tmp_path):
     meta = sidecar(path)
     assert meta["format"] == 1 and meta["kind"] == "trendplot"
     assert meta["name"] == "TrendPlot" and meta["rows"] == 3
+    assert meta["journal"] == journal.name
+    assert journal.read_text(encoding="utf-8") == ""        # nothing to say: the clocks agree
     assert meta["channels"]["A"]["step_s"] == 1.0
     assert meta["channels"]["A"]["unit"] == "V"
     assert meta["channels"]["A"]["meter_start"] == "2026-11-29T09:00:00"
     assert meta["instruments"]["fluke123"]["identity"] == FakeMeter.identity
-    assert [name for name, _ in meter.commands] == ["trend A", "readings", "clock"]
+    assert [name for name, _ in meter.commands] == ["hold", "trend A", "readings", "clock"]
     assert told == []                             # the meter clock is this computer's own
 
 
@@ -219,7 +232,7 @@ def test_channels_on_different_grids(tmp_path):
     assert [row[4] for row in rows[1:]] == ["10.0", "", "20.0", "", "30.0"]
     meta = sidecar(path)["channels"]
     assert (meta["A"]["step_s"], meta["B"]["step_s"]) == (0.5, 1.0)
-    assert [name for name, _ in meter.commands] == ["trend A", "trend B", "readings", "clock"]
+    assert [name for name, _ in meter.commands] == ["hold", "trend A", "trend B", "readings", "clock"]
 
 
 def test_missing_start_relative_only(tmp_path):
@@ -254,6 +267,28 @@ def test_relative_channel_kept_apart_from_an_absolute_one(tmp_path):
     assert [row[4] for row in rows[3:]] == ["10.0", "20.0", "30.0"]
     meta = sidecar(path)["channels"]
     assert meta["B"]["times"] == "relative" and "times" not in meta["A"]
+
+
+def test_two_relative_channels_never_share_a_row(tmp_path):
+    """Neither record has a clock reference, so nothing says their 0.5 s marks are the same instant: each
+    channel's rows are its own, and they are never merged."""
+    a = record("A", step_s=1.0, meter_start=None, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    b = record("B", step_s=1.0, meter_start=None, minimum=[10.0, 20.0, 30.0],
+               maximum=[11.0, 21.0, 31.0])
+    meter = FakeMeter({"A": a, "B": b}, stats(), START)
+
+    path = save(meter, tmp_path, "AB")
+
+    rows = table(path)
+    assert [row[0] for row in rows[1:]] == [""] * 5                  # nothing on the meter's clock at all
+    assert [row[1] for row in rows[1:]] == ["0.0", "1.0", "0.0", "1.0", "2.0"]
+    assert [row[2:4] for row in rows[1:]] == [["1.0", "2.0"], ["2.0", "3.0"],
+                                              ["", ""], ["", ""], ["", ""]]
+    assert [row[4:] for row in rows[1:]] == [["", ""], ["", ""],
+                                             ["10.0", "11.0"], ["20.0", "21.0"], ["30.0", "31.0"]]
+    meta = sidecar(path)["channels"]
+    assert meta["A"]["times"] == meta["B"]["times"] == "relative"
+    assert sidecar(path)["rows"] == 5
 
 
 # ---- the meter clock ---------------------------------------------------------------------------------------
@@ -291,6 +326,24 @@ def test_keeps_meter_time_when_unsynced(tmp_path):
     assert told == ["the meter clock is off by 20 min 34 s; times are the meter's"]
 
 
+def test_the_journal_keeps_the_clock_notice(tmp_path):
+    """The log's journal is the complete history on disk: the clock warning is one `notice` line there, in
+    the same shape as the runner's events, and a download with nothing to say leaves an empty journal."""
+    a = record("A", step_s=1.0, minimum=[1.0], maximum=[2.0])
+
+    off = FakeMeter({"A": a}, stats(), START + timedelta(minutes=20, seconds=34))
+    path = save(off, tmp_path, "A", pc_now=START)
+    lines = [json.loads(line) for line in
+             path.with_suffix(".events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert lines == [{"kind": "notice", "instrument": "fluke123",
+                      "reason": "the meter clock is off by 20 min 34 s; times are the meter's"}]
+    assert sidecar(path)["journal"] == path.with_suffix(".events.jsonl").name
+
+    same = FakeMeter({"A": a}, stats(), START)
+    path = save(same, tmp_path, "A", pc_now=START)
+    assert path.with_suffix(".events.jsonl").read_text(encoding="utf-8") == ""
+
+
 def test_pc_time_sign(tmp_path):
     """The meter is 20 s ahead, so a meter time becomes 20 s earlier on this computer's clock."""
     a = record("A", step_s=1.0, minimum=[1.0], maximum=[2.0])
@@ -311,6 +364,66 @@ def test_meter_start_is_the_meter_s_own_time(tmp_path):
 
     assert meta["channels"]["A"]["meter_start"] == START.isoformat()
     assert meta["channels"]["A"]["step_s"] == 0.5
+
+
+# ---- a download that does not finish --------------------------------------------------------------------------
+
+def test_interrupted_row_write_leaves_no_log(tmp_path, monkeypatch):
+    """Ctrl-C part-way through the CSV: the log this call started is taken back, and the interrupt is what
+    comes out."""
+    a = record("A", step_s=1.0, minimum=[1.0, 2.0, 3.0], maximum=[2.0, 3.0, 4.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    written: list[str] = []
+    real = trend_module._write_line
+
+    def interrupted(file, line: str) -> None:
+        written.append(line)
+        if len(written) == 3:                    # the header and one row got through; this one is cut short
+            raise KeyboardInterrupt
+        real(file, line)
+
+    monkeypatch.setattr(trend_module, "_write_line", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        save(meter, tmp_path, "A")
+
+    assert len(written) == 3                     # it really did stop part-way
+    assert list(tmp_path.iterdir()) == []        # no half log left in the log folder
+
+
+def test_failed_sidecar_leaves_no_log(tmp_path, monkeypatch):
+    """A sidecar that cannot be written: the CSV and journal written before it are taken back too."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+
+    def refuse(path, obj):
+        raise OSError(28, "the disk is full")
+
+    monkeypatch.setattr(trend_module, "write_json_atomic", refuse)
+
+    with pytest.raises(OSError, match="the disk is full"):
+        save(meter, tmp_path, "A")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_cleanup_that_cannot_remove_keeps_the_original_error(tmp_path, monkeypatch):
+    """Taking the files back can itself fail: the error that started it is still the one reported."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+
+    def refuse(path, obj):
+        raise OSError(28, "the disk is full")
+
+    def cannot_unlink(self, missing_ok=False, follow_symlinks=True):
+        raise OSError(13, "another program has the file")
+
+    monkeypatch.setattr(trend_module, "write_json_atomic", refuse)
+    monkeypatch.setattr(Path, "unlink", cannot_unlink)
+
+    with pytest.raises(OSError) as raised:
+        save(meter, tmp_path, "A")
+    assert "the disk is full" in str(raised.value)
+    assert "another program" not in str(raised.value)
 
 
 # ---- the statistics -----------------------------------------------------------------------------------------
@@ -363,13 +476,13 @@ def test_a_statistic_the_meter_does_not_show(tmp_path):
 # ---- one hold for the whole sequence ---------------------------------------------------------------------------
 
 def test_single_hold_for_sequence(tmp_path):
-    """The download is one hold: another client of the same meter cannot get a command between its parts,
-    and every part ran inside the hold."""
+    """The download is one hold - records, statistics, the meter's clock and the PC clock read that puts them
+    in time - and another client of the same meter cannot get a command between its parts."""
     a = record("A", minimum=[1.0], maximum=[2.0])
     b = record("B", minimum=[3.0], maximum=[4.0])
     meter = FakeMeter({"A": a, "B": b}, stats(), START, pause_before="readings")
 
-    download = Bg(lambda: save_trend_log(meter, "AB", tmp_path))
+    download = Bg(lambda: save_trend_log(meter, "AB", tmp_path, pc_now=meter.pc_now))
     assert meter.paused.wait(10), "the download never reached its middle"
     other = Bg(meter.other_client_command)
     wait_until(lambda: "other client" in meter.attempts)
@@ -379,9 +492,13 @@ def test_single_hold_for_sequence(tmp_path):
     path = download.get()
     other.get()
 
-    names = [name for name, _ in meter.commands]
-    assert names == ["trend A", "trend B", "readings", "clock", "other client"]
-    assert all(depth >= 1 for _, depth in meter.commands[:4]), meter.commands
+    # the whole acquisition, with the hold depth each part ran at: the PC clock that the log's times are
+    # moved by is read inside the hold, straight after the meter's own clock, and the other client's command
+    # is nowhere in it
+    assert meter.commands[:7] == [("pc clock", 0), ("hold", 0), ("trend A", 1), ("trend B", 1),
+                                  ("readings", 1), ("clock", 1), ("pc clock", 1)]
+    assert [name for name, _ in meter.commands].count("hold") == 1     # one outer acquisition
+    assert "other client" in [name for name, _ in meter.commands[7:]]
     assert table(path)[0] == ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]",
                               "fluke123.B.min [V]", "fluke123.B.max [V]"]
 
@@ -424,15 +541,18 @@ def assert_closed(ports) -> None:
 
 
 def test_cli_trend_download_log_ab(monkeypatch, tmp_path, ports):
-    """`trend download --log AB --out DIR` makes one log: a wide CSV and its sidecar, in the log folder."""
+    """`trend download --log AB --out DIR` makes one log: a wide CSV, its sidecar and its journal, in the
+    log folder."""
     monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
     logs = tmp_path / "logs"
 
     data = run_json("trend", "download", "--log", "AB", "--out", str(logs))
     assert data["log"].endswith(".csv")
     path = Path(data["log"])
+    journal = path.with_suffix(".events.jsonl")
     assert path.parent == logs
-    assert sorted(p.name for p in logs.iterdir()) == [path.name, path.with_suffix(".json").name]
+    assert sorted(p.name for p in logs.iterdir()) == [path.name, journal.name,
+                                                      path.with_suffix(".json").name]
 
     rows = table(path)
     assert rows[0] == ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]",
@@ -444,13 +564,16 @@ def test_cli_trend_download_log_ab(monkeypatch, tmp_path, ports):
 
     meta = sidecar(path)
     assert meta["kind"] == "trendplot" and meta["format"] == 1
+    assert meta["journal"] == journal.name
     assert meta["channels"]["A"]["step_s"] == 0.5 and meta["channels"]["B"]["unit"] == "V"
     assert meta["time_source"] in ("pc", "meter")
     assert meta["stats"]["B"]["max"]["value"] == pytest.approx(4.947)
 
     # the simulated meter's clock is 1995: far from this computer's, so the times stay the meter's and
-    # the command says so
+    # the command says so, in its output and in the log's own journal
     assert meta["time_source"] == "meter"
+    notice = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    assert len(notice) == 1 and notice[0]["kind"] == "notice" and "times are the meter's" in notice[0]["reason"]
     text = run_cli("trend", "download", "--log", "A", "--out", str(logs), json_output=False)
     assert text.exit_code == 0, text.output
     assert "the meter clock is off by" in text.stdout and "times are the meter's" in text.stdout
@@ -458,14 +581,17 @@ def test_cli_trend_download_log_ab(monkeypatch, tmp_path, ports):
 
 
 def test_cli_trend_log_refuses_before_the_meter(monkeypatch, tmp_path, ports):
-    """The new options are checked before the meter is opened: a wrong combination sends nothing."""
+    """The new options are checked before the meter is opened: a wrong combination sends nothing and
+    writes nothing, and one command makes one export."""
     monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
     logs = tmp_path / "logs"
 
     for args, why in [(["trend", "download"], "nothing to download"),
                       (["trend", "download", "--out", str(logs)], "--out is where --log writes"),
                       (["trend", "download", "--log", "AB", "--csv", str(tmp_path / "t.csv")],
-                       "--csv writes one input"),
+                       "two ways to export"),
+                      (["trend", "download", "A", "--log", "A", "--csv", str(tmp_path / "t.csv")],
+                       "two ways to export"),
                       (["trend", "download", "A", "--log", "AB"], "not the channel given")]:
         result = run_cli(*args)
         assert result.exit_code == 2, result.output
@@ -475,7 +601,7 @@ def test_cli_trend_log_refuses_before_the_meter(monkeypatch, tmp_path, ports):
 
 
 def test_cli_trend_csv_single_channel_unchanged(monkeypatch, tmp_path, ports):
-    """Plan 1's `trend download A --csv` is untouched: the plain per-channel CSV, and no log."""
+    """Plan 1's `trend download A --csv` is untouched: the plain per-channel CSV, byte for byte, and no log."""
     monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
     out = tmp_path / "trend.csv"
 
@@ -487,3 +613,16 @@ def test_cli_trend_csv_single_channel_unchanged(monkeypatch, tmp_path, ports):
     assert len(rows) == 241 and data["pairs"] == 240 and data["nan"] == 58
     assert [float(row[0]) for row in rows[1:4]] == [0.0, 0.5, 1.0]
     assert_closed(ports)
+
+    # the bytes Plan 1 writes for this same simulated record: its `csv` module line endings, its %.9g times
+    # and %.6g values, and the pairs it never filled left empty. Pinned as a literal first, so a change to
+    # the quoting or the numbers shows up in the test rather than in a parser ...
+    assert out.read_bytes().startswith(b"time_s,min [V],max [V]\r\n0,-0.013,-0.012\r\n0.5,-0.012,-0.012\r\n"
+                                       b"1,-0.013,-0.012\r\n")
+    assert out.read_bytes().endswith(b"118.5,,\r\n119,,\r\n119.5,,\r\n")
+
+    # ... and then compared with what Plan 1's own writer makes of the same record
+    plan1 = tmp_path / "plan1.csv"
+    with Fluke123.open(None, fake=True, fake_mode="trend") as model:
+        _write_trend_csv(model.trend("A"), plan1)
+    assert out.read_bytes() == plan1.read_bytes()

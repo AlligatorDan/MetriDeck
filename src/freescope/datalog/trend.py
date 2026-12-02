@@ -1,4 +1,4 @@
-"""A TrendPlot recording saved as a log: one CSV, one sidecar, and the meter clock said honestly.
+"""A TrendPlot recording saved as a log: a wide CSV, a sidecar, a journal, and the meter clock said honestly.
 
 The meter keeps its own TrendPlot per input, and each input has its own step and its own first-pair time, so
 a download of A and B is two grids. The CSV has one row per distinct sample time across them; a channel with
@@ -11,24 +11,26 @@ redo the arithmetic. A record whose stamp the meter could not read has no clock 
 after the timed ones, timed from their own first sample with the time column left empty, and the sidecar marks
 that channel `"times": "relative"`.
 
-One `meter.hold()` covers the whole download - both records, the statistics and the clock - so no other
-program's command comes between them. The clock is read **last**, and this computer's clock right after it, so
-the clock reference is never older than any statistic: a TrendPlot that ran across midnight, or a download that
-did, is put in time the way it happened, with each statistic's raw seconds since midnight kept beside the date
-the meter's clock gave.
+One `meter.hold()` covers the whole download - both records, the statistics, the meter's clock and this
+computer's clock read right after it - so no other program's command comes between them. The clock is read
+**last**, so the clock reference is never older than any statistic: a TrendPlot that ran across midnight, or a
+download that did, is put in time the way it happened, with each statistic's raw seconds since midnight kept
+beside the date the meter's clock gave.
 
 The rows are the trend's own (min and max per input, each with its unit), not a log definition's readings, so
-this writes its own CSV; what it shares with the rest of logging is how a log is named (`reserve_stem`) and the
-atomic sidecar write (ruling L1)."""
+this writes its own CSV; what it shares with the rest of logging is how a log is named (`reserve_stem`), the
+atomic sidecar write, the journal line shape (`event_line`) and the three files every log has (ruling L8):
+a trend log's journal holds what the download had to say, today only that its times are the meter's."""
 from __future__ import annotations
 
+import contextlib
 import math
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
 from ..instruments.fluke.f123 import Fluke123, TrendRecord
-from .writer import LogWriteError, reserve_stem, write_json_atomic
+from .writer import LogWriteError, event_line, reserve_stem, write_json_atomic
 
 _INSTRUMENT = "fluke123"                  # the id the log's columns are named by, as in a logged run
 _SYNC_TOLERANCE_S = 60.0                  # further off than this and the meter's times are kept as they are
@@ -43,7 +45,8 @@ def _naive(when: datetime) -> datetime:
 
 def _iso(when: datetime) -> str:
     """An instant as the CSV writes it: ISO 8601 carrying this machine's UTC offset."""
-    return (when if when.tzinfo is not None else when.astimezone()).isoformat(timespec="milliseconds")
+    return when.astimezone().isoformat(timespec="milliseconds") if when.tzinfo is None \
+        else when.isoformat(timespec="milliseconds")
 
 
 def _cell(value: float | None) -> str:
@@ -81,7 +84,11 @@ def _stat_names(channels: tuple[str, ...]) -> list[str]:
 
 def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], datetime]):
     """The records, the statistics and the clock, under one hold, in the order that keeps the clock reference
-    from being older than anything it puts in time: records, statistics, the meter's clock, this computer's."""
+    from being older than anything it puts in time: records, statistics, the meter's clock, this computer's.
+
+    `pc_now` runs inside the hold, straight after the meter's clock: the pair that decides whether the whole
+    log's times can be moved is read with the meter already held, so nothing the meter did in between can
+    make the two clocks look further (or nearer) apart than they were."""
     with meter.hold():
         records: dict[str, TrendRecord] = {channel: meter.trend(channel) for channel in channels}
         statistics = meter.readings(_stat_names(channels))
@@ -90,27 +97,42 @@ def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], d
     return records, statistics, meter_now, pc_at_clock
 
 
+def _row_groups(records: dict[str, TrendRecord], channels: tuple[str, ...]) -> list[tuple[bool, list[str]]]:
+    """The grids the rows are built on, in the order they are written, each as `(dated, channels)`.
+
+    The channels that have a clock reference share one grid, because their samples can be placed on one
+    timeline. A channel with no clock reference cannot be placed on it, nor on another channel's: two records
+    whose first-pair times the meter would not say are not known to have been sampled at the same instants,
+    so each gets its own group, timed from its own first pair."""
+    timed = [channel for channel in channels if records[channel].meter_start is not None]
+    groups: list[tuple[bool, list[str]]] = [(True, timed)] if timed else []
+    return groups + [(False, [channel]) for channel in channels if records[channel].meter_start is None]
+
+
 def _row_lines(records: dict[str, TrendRecord], channels: tuple[str, ...], shift: timedelta,
                synced: bool) -> list[str]:
     """One line per distinct sample time, oldest first.
 
-    The channels that have a clock reference share one grid: a channel's sample is its own first pair plus
-    `pair x step`, and two channels share a row when their samples land on the same instant. A channel with no
-    clock reference cannot be placed on that grid at all, so its samples come after the timed ones, timed from
-    their own first pair with the time column left empty."""
-    timed = [c for c in channels if records[c].meter_start is not None]
-    origin = min(records[c].meter_start for c in timed) if timed else None
+    Within a group (`_row_groups`) a channel's sample is its own first pair plus `pair x step`, and two
+    channels share a row when their samples land on the same instant. Only the first group has a time: the
+    rows of a channel with no clock reference leave the time column empty and count `elapsed_s` from their own
+    first sample."""
+    groups = _row_groups(records, channels)
+    timed = [channel for channel in channels if records[channel].meter_start is not None]
+    origin = min(records[channel].meter_start for channel in timed) if timed else None
+
     rows: dict[tuple[int, int], list] = {}
-    for group, group_channels in ((0, timed), (1, [c for c in channels if c not in timed])):
+    for group, (dated, group_channels) in enumerate(groups):
         for channel in group_channels:
             record = records[channel]
             for pair, (low, high) in enumerate(zip(record.minimum, record.maximum)):
                 offset = timedelta(seconds=pair * record.step_s)
-                meter_when = record.meter_start + offset if group == 0 else None
-                elapsed = (offset + (record.meter_start - origin)).total_seconds() if group == 0 \
-                    else offset.total_seconds()
-                row = rows.setdefault((group, round(elapsed * 1e6)),
-                                      [elapsed, meter_when, {}])
+                if dated:
+                    meter_when = record.meter_start + offset
+                    elapsed = (offset + (record.meter_start - origin)).total_seconds()
+                else:
+                    meter_when, elapsed = None, offset.total_seconds()
+                row = rows.setdefault((group, round(elapsed * 1e6)), [elapsed, meter_when, {}])
                 row[2][channel] = (low, high)
 
     lines = []
@@ -160,15 +182,29 @@ def _write_line(file, text: str) -> None:
         left = left[written:]
 
 
+def _take_back(created: list[Path]) -> None:
+    """A download that did not finish leaves no log behind, and takes back only what this call made:
+    `reserve_stem` granted this stem because none of the three files existed, so any of them that is there
+    now is ours. A file that will not go is not worth a second error: the one that stopped the download is
+    the one worth reporting."""
+    for path in reversed(created):                   # the sidecar and journal before the CSV they are named with
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
 def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = "TrendPlot",
                    pc_now: Callable[[], datetime] = datetime.now,
                    on_notice: Callable[[str], None] | None = None) -> Path:
     """Download the TrendPlot of `"A"`, `"B"` or `"AB"` and save it as a log in `folder`; returns the CSV's
-    path, with the sidecar beside it under the same stem.
+    path, with the sidecar and the journal beside it under the same stem.
 
     `pc_now` is this computer's clock, read straight after the meter's so the two can be compared. `on_notice`
     is called with what the caller should tell the person using it: today only that the meter's clock is too
-    far from this computer's for its times to be moved onto ours."""
+    far from this computer's for its times to be moved onto ours. The same words go in the log's journal, which
+    is how a log written by a program with nobody watching keeps its history (ruling L8).
+
+    Writing the three files is one boundary: a failure or a Ctrl-C part-way through takes back what this call
+    created and re-raises, so a half log is never left in the log folder for the Library to list."""
     wanted = _channels(channels)
     started = _naive(pc_now())
     records, statistics, meter_now, pc_at_clock = _download(meter, wanted, pc_now)
@@ -176,6 +212,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     meter_minus_pc_s = (meter_now - pc_at_clock).total_seconds()
     synced = abs(meter_minus_pc_s) <= _SYNC_TOLERANCE_S
     shift = timedelta(seconds=meter_minus_pc_s)
+    notice = None if synced else f"the meter clock is off by {_duration(meter_minus_pc_s)}; times are the meter's"
 
     header = ["time", "elapsed_s"]
     for channel in wanted:
@@ -184,41 +221,53 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     lines = _row_lines(records, wanted, shift, synced)
 
     folder = Path(folder)
-    stem, csv_file = reserve_stem(folder, started, name)
+    stem, csv_file = reserve_stem(folder, started, name)      # this call created the CSV, and holds it open
     csv_path = folder / f"{stem}.csv"
+    created = [csv_path]
+    journal_path = folder / f"{stem}.events.jsonl"
+    sidecar_path = folder / f"{stem}.json"
     try:
-        with csv_file:
+        journal_file = open(journal_path, "xb", buffering=0)  # every log has a journal, empty when it has nothing to say
+        created.append(journal_path)
+        try:
+            if notice is not None:
+                _write_line(journal_file, event_line("notice", {"instrument": _INSTRUMENT, "reason": notice}))
+            journal_file.flush()
             _write_line(csv_file, ",".join(header) + "\n")
             for line in lines:
                 _write_line(csv_file, line)
             csv_file.flush()
-    except OSError as e:
-        csv_path.unlink(missing_ok=True)             # this call made it: a half log is nobody's log
-        raise LogWriteError(f"writing the TrendPlot log {stem} in {folder}: {e}") from e
+        finally:
+            for file in (journal_file, csv_file):             # closed whatever the failure left open
+                with contextlib.suppress(OSError):
+                    file.close()
+        meta = {"format": 1, "kind": "trendplot", "name": name,
+                "started": started.isoformat(), "stopped": _naive(pc_now()).isoformat(),
+                "stop_reason": "downloaded", "rows": len(lines),
+                "instruments": {_INSTRUMENT: {"model": _INSTRUMENT,
+                                              "identity": str(getattr(meter, "identity", "")),
+                                              "settings_at_start": {}}},
+                "channels": {channel: {"unit": records[channel].unit, "step_s": records[channel].step_s,
+                                       "pairs": len(records[channel].minimum),
+                                       "meter_start": None if records[channel].meter_start is None
+                                       else records[channel].meter_start.isoformat(),
+                                       "meter_stamp": None if records[channel].meter_stamp is None
+                                       else records[channel].meter_stamp.isoformat(),
+                                       **({} if records[channel].meter_start is not None else {"times": "relative"})}
+                             for channel in wanted},
+                "time_source": "pc" if synced else "meter",
+                "meter_minus_pc_s": meter_minus_pc_s,
+                "meter_clock": meter_now.isoformat(),
+                "stats": _stat_block(statistics, records, meter_now, shift, synced),
+                "journal": journal_path.name}
+        write_json_atomic(sidecar_path, meta)
+        created.append(sidecar_path)
+    except BaseException as e:
+        _take_back(created)
+        if isinstance(e, OSError):
+            raise LogWriteError(f"writing the TrendPlot log {stem} in {folder}: {e}") from e
+        raise
 
-    meta = {"format": 1, "kind": "trendplot", "name": name,
-            "started": started.isoformat(), "stopped": _naive(pc_now()).isoformat(),
-            "stop_reason": "downloaded", "rows": len(lines),
-            "instruments": {_INSTRUMENT: {"model": _INSTRUMENT,
-                                          "identity": str(getattr(meter, "identity", "")),
-                                          "settings_at_start": {}}},
-            "channels": {channel: {"unit": records[channel].unit, "step_s": records[channel].step_s,
-                                   "pairs": len(records[channel].minimum),
-                                   "meter_start": None if records[channel].meter_start is None
-                                   else records[channel].meter_start.isoformat(),
-                                   "meter_stamp": None if records[channel].meter_stamp is None
-                                   else records[channel].meter_stamp.isoformat(),
-                                   **({} if records[channel].meter_start is not None else {"times": "relative"})}
-                         for channel in wanted},
-            "time_source": "pc" if synced else "meter",
-            "meter_minus_pc_s": meter_minus_pc_s,
-            "meter_clock": meter_now.isoformat(),
-            "stats": _stat_block(statistics, records, meter_now, shift, synced)}
-    try:
-        write_json_atomic(folder / f"{stem}.json", meta)
-    except OSError as e:
-        raise LogWriteError(f"writing the TrendPlot sidecar {stem}.json: {e}") from e
-
-    if not synced and on_notice is not None:
-        on_notice(f"the meter clock is off by {_duration(meter_minus_pc_s)}; times are the meter's")
+    if notice is not None and on_notice is not None:
+        on_notice(notice)
     return csv_path
