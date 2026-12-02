@@ -7,7 +7,12 @@ both files at once. The sidecar only ever describes committed rows and is rewrit
 Both streams are opened binary and unbuffered (`"xb"`, `buffering=0`) and every write checks that
 the whole line went: nothing is ever held in a buffer, so after a failed or short write the two
 `truncate` calls of the rollback really do put the files back - and a rollback that cannot is
-reported, with the writer closed to further writes."""
+reported, with the writer closed to further writes.
+
+What the instruments say never comes from here: the writer reads only their `model` and `units()` (both
+answered from the model's own tables, with no instrument traffic), and takes everything else - identity,
+settings - through `set_identity` and `set_snapshot`, from a caller that asked under the instrument's own
+hold. Its once-a-second sidecar throttle follows the `clock` it is given, which is the runner's own."""
 from __future__ import annotations
 
 import json
@@ -17,7 +22,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from ..desk.library import safe_name
 from .definition import LogDefinition, ReadingRef
@@ -139,10 +144,14 @@ class CsvLogWriter:
     and the CSV row as one boundary; `note` writes an event that belongs to no row."""
 
     def __init__(self, folder: str | Path, definition: LogDefinition,
-                 sources: Mapping[str, Any], *, started: datetime):
+                 sources: Mapping[str, Any], *, started: datetime, clock: Callable[[], float] | None = None):
+        """`sources` is only read for `model` and `units()`, both answered without touching the
+        instrument; everything else arrives through `set_identity` and `set_snapshot`. `clock` is the
+        sidecar throttle's, and a runner gives it its own (ruling L6)."""
         self.definition = definition
         self.sources = dict(sources)
         self.started = started
+        self.clock = clock if clock is not None else time.monotonic
         folder = Path(folder)
         self._stem: str | None = None
         self._csv = None
@@ -156,7 +165,6 @@ class CsvLogWriter:
         self._stopped: str | None = None
         self._stop_reason: str | None = None
         self._last_sidecar_s: float | None = None
-        self._identities: dict[str, str] = {}
         self._state = _State(instruments={instrument: {"model": getattr(source, "model", ""),
                                                        "identity": "", "settings_at_start": {}}
                                           for instrument, source in self.sources.items()})
@@ -286,27 +294,25 @@ class CsvLogWriter:
         entry["settings_at_start"] = dict(snapshot)
         self._state = replace(self._state, instruments=instruments)
 
-    # ---- the sidecar ---------------------------------------------------------------------------------------
+    def set_identity(self, instrument: str, identity: str) -> None:
+        """The identity words of one instrument, as the runner read them under that instrument's hold.
 
-    def _identity(self, instrument: str) -> str:
-        """The source's identity words, asked at most once and never fatally: a meter that will not
-        answer just leaves the field empty until a later rewrite."""
-        if instrument not in self._identities:
-            source = self.sources.get(instrument)
-            if source is not None:
-                try:
-                    self._identities[instrument] = str(source.identity())
-                except Exception:                # noqa: BLE001 - the sidecar must not fail for this
-                    return ""
-        return self._identities.get(instrument, "")
+        The writer never asks a source for this: `*IDN?` or `ID` outside the caller's hold would queue for
+        the instrument from wherever the sidecar happened to be written (ruling L5). Until someone says,
+        the sidecar's field is empty."""
+        instruments = {key: dict(entry) for key, entry in self._state.instruments.items()}
+        entry = instruments.setdefault(instrument, {"model": "", "identity": "",
+                                                    "settings_at_start": {}})
+        entry["identity"] = str(identity or "")
+        self._state = replace(self._state, instruments=instruments)
+
+    # ---- the sidecar ---------------------------------------------------------------------------------------
 
     def _sidecar_dict(self) -> dict:
         state = self._state
-        instruments = {}
-        for instrument, entry in state.instruments.items():
-            instruments[instrument] = {"model": entry["model"],
-                                       "identity": entry["identity"] or self._identity(instrument),
-                                       "settings_at_start": dict(entry["settings_at_start"])}
+        instruments = {instrument: {"model": entry["model"], "identity": entry["identity"],
+                                    "settings_at_start": dict(entry["settings_at_start"])}
+                       for instrument, entry in state.instruments.items()}
         return {"format": 1, "name": self.definition.name, "definition": self.definition.to_json(),
                 "instruments": instruments, "started": self.started.isoformat(),
                 "stopped": self._stopped, "stop_reason": self._stop_reason, "rows": state.rows,
@@ -316,9 +322,10 @@ class CsvLogWriter:
                 "journal": f"{self._stem}.events.jsonl"}
 
     def write_sidecar(self, *, force: bool = False) -> None:
-        """Rewrite the sidecar from the published state (at most once a second, unless forced)."""
+        """Rewrite the sidecar from the published state (at most once a second of `self.clock`, unless
+        forced - which only a caller writing its own log out of a run does)."""
         self._usable()
-        now = time.monotonic()
+        now = self.clock()
         if not force and self._last_sidecar_s is not None \
                 and now - self._last_sidecar_s < _SIDECAR_MIN_INTERVAL_S:
             return

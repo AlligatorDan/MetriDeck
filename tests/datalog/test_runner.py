@@ -1,0 +1,806 @@
+"""`LogRunner`: the per-row loop - the cadence, one bounded hold per instrument, notes, a clean end.
+
+Scripted fake sources drive almost all of it: their holds can be refused or gated, their reads can burn
+the run's clock, fail, or come back empty. The clock handed to the runner is a real monotonic one, so
+the wait between rows is a real wait, but `row_work_s` says how long a row is made to take - which is
+what decides whether the next one starts on time, late, or a whole interval after the row that ran long.
+`test_held_instrument_does_not_stall_others` is the one that goes through a real broker: the in-process
+fake service of the service tests, with a second client holding one of its slots."""
+from __future__ import annotations
+
+import contextlib
+import json
+import threading
+import time
+import tracemalloc
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from freescope.datalog import CsvLogWriter, LogDefinition, LogWriteError, ReadingRef
+from freescope.datalog import writer as writer_module
+from freescope.datalog.runner import LogRunner
+from freescope.errors import ScopeBusy
+from freescope.instruments.fluke import Fluke123
+from freescope.service import launch
+from freescope.service.client import RemoteTransport
+
+from service import test_slots                            # the in-process fake service bench
+from service.conftest import make_service, wait_until     # noqa: F401 - fixtures `rig` needs
+
+rig, no_link_pauses = test_slots.rig, test_slots.no_link_pauses
+
+STARTED = datetime(2026, 11, 29, 9, 0, 0, tzinfo=timezone.utc)
+INTERVAL = 0.2
+TOL = 0.05                      # how far a real wake-up may lag the schedule it was asked for
+
+REF_HZ = ReadingRef("hantek", "ch1.freq")
+REF_VPP = ReadingRef("hantek", "ch1.vpp")
+REF_MAIN = ReadingRef("fluke123", "A.main")
+
+
+def make_definition(readings=(REF_HZ, REF_MAIN), interval_s: float = INTERVAL, **kw) -> LogDefinition:
+    return LogDefinition(name="Run", readings=tuple(readings), interval_s=interval_s, **kw)
+
+
+class RunClock:
+    """The run's time as the test controls it: a real monotonic clock (so the wait between rows really
+    waits), plus `row_work_s` of simulated work that each row's read burns. A row that takes longer than
+    the interval is what makes the next one late; the wake-up's own few milliseconds are the jitter."""
+
+    def __init__(self) -> None:
+        self.base = time.monotonic()
+        self.extra = 0.0
+        self.row_work_s = 0.0
+
+    def now(self) -> float:
+        return (time.monotonic() - self.base) + self.extra
+
+    def pc(self) -> datetime:
+        """The same time as a PC clock, for the CSV's `time` column."""
+        return STARTED + timedelta(seconds=self.now())
+
+
+class FakeSource:
+    """A scripted `Source`: gated and refusible holds, snapshots that change, reads that burn the run's
+    clock, fail, or come back empty, and a capture that records whether it was taken under a hold."""
+
+    def __init__(self, id: str, readings: list[str], *, model: str = "dso2d15",  # noqa: A002
+                 units: dict[str, str] | None = None, identity: str = "who",
+                 snapshot: dict[str, str] | None = None, clock: RunClock | None = None,
+                 burns: bool = False):
+        self.id, self.model = id, model
+        self.readings = list(readings)
+        self.clock, self.burns = clock, burns
+        self._units = units or {}
+        self._identity = identity
+        self._snapshot = dict(snapshot if snapshot is not None else {"CH1 scale": "10"})
+        # scripted behaviour, by call number (call 0 of each kind is the startup one, except `read`)
+        self.snapshots_at: dict[int, dict[str, str]] = {}    # what that snapshot() returns
+        self.long_reads: dict[int, float] = {}               # that read takes this many seconds
+        self.empty: dict[int, dict[str, str]] = {}           # that read: {reading: why it is missing}
+        self.faults: dict[int, BaseException] = {}           # that read raises this
+        self.identity_fails: set[int] = set()
+        self.snapshot_fails: set[int] = set()
+        self.capture_fails: set[int] = set()
+        self.values: dict[str, float | None] = {name: 1.0 for name in readings}
+        # holds
+        self.held_by: str | None = None                      # refuses every hold as held by that name
+        self.gate: threading.Event | None = None             # the first hold waits until it is set
+        self.entered = threading.Event()                     # set when a gated hold has been entered
+        self.holds = 0
+        self.max_holds = 0
+        self.hold_waits: list[float | None] = []
+        # what was asked, and under how many holds were open when it was
+        self.calls: dict[str, list] = {name: [] for name in
+                                      ("identity", "units", "snapshot", "read", "capture")}
+        self.asked: dict[str, int] = {name: 0 for name in self.calls}
+        self.identity_holds: list[int] = []
+        self.snapshot_holds: list[int] = []
+        self.capture_holds: list[int] = []
+        self.record = True          # off for the 100 000-row test: recording 100 000 calls is the test's
+        self._gate_used = False
+
+    def _next_call(self, kind: str) -> int:
+        index = self.asked[kind]
+        self.asked[kind] += 1
+        if self.record:
+            self.calls[kind].append(None)
+        return index
+
+    def _under_hold(self, where: list[int]) -> None:
+        if self.record:
+            where.append(self.holds)
+
+    def identity(self) -> str:
+        call = self._next_call("identity")
+        self._under_hold(self.identity_holds)
+        if call in self.identity_fails:
+            raise RuntimeError("*IDN? answered nothing")
+        return self._identity
+
+    def units(self, readings: list[str]) -> dict[str, str | None]:
+        self._next_call("units")
+        return {name: self._units.get(name) for name in readings}
+
+    def snapshot(self) -> dict[str, str]:
+        call = self._next_call("snapshot")
+        self._under_hold(self.snapshot_holds)
+        if call in self.snapshot_fails:
+            raise RuntimeError("no QS block from the meter")
+        if call in self.snapshots_at:
+            self._snapshot = dict(self.snapshots_at[call])
+        return dict(self._snapshot)
+
+    def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
+        call = self._next_call("read")
+        if self.clock is not None and self.burns:
+            seconds = self.long_reads.get(call, self.clock.row_work_s)
+            if seconds:
+                self.clock.extra += seconds
+        if call in self.faults:
+            raise self.faults[call]
+        missing = self.empty.get(call, {})
+        out: dict[str, tuple[float | None, str | None]] = {}
+        for name in readings:
+            if name in missing:
+                out[name] = (None, missing[name])
+            elif self.values.get(name) is None:
+                out[name] = (None, "no reading")
+            else:
+                out[name] = (self.values[name], None)
+        return out
+
+    def capture(self) -> tuple[object, dict[str, str]]:
+        call = self._next_call("capture")
+        self.capture_holds.append(self.holds)
+        if call in self.capture_fails:
+            raise RuntimeError("no trace came back")
+        return (f"capture-{self.id}-{call}", dict(self._snapshot))
+
+    @contextlib.contextmanager
+    def hold(self, wait_s: float | None):
+        if self.record:
+            self.hold_waits.append(wait_s)
+        if self.held_by is not None:
+            raise ScopeBusy(f"scope busy: held by {self.held_by} (PID 7)",
+                            holder={"name": self.held_by, "pid": 7})
+        if self.gate is not None and not self._gate_used:
+            self._gate_used = True
+            self.entered.set()
+            assert self.gate.wait(20), "the test never let the hold go"
+        self.holds += 1
+        self.max_holds = max(self.max_holds, self.holds)
+        try:
+            yield
+        finally:
+            self.holds -= 1
+
+
+def make_sources(clock: RunClock | None = None) -> dict:
+    """The two instruments of these tests. Only the Hantek burns the run's clock, so one row's work is
+    exactly what the test set it to."""
+    hantek = FakeSource("hantek", ["ch1.freq", "ch1.vpp"], model="dso2d15",
+                        units={"ch1.freq": "Hz", "ch1.vpp": "V"},
+                        identity="Hantek DSO2D15 CN000123 (firmware 2.3.1)",
+                        snapshot={"CH1 scale": "10", "trigger level": "1.5"}, clock=clock, burns=True)
+    fluke = FakeSource("fluke123", ["A.main"], model="fluke123", units={},
+                       identity="Fluke 123, sn 1234567", snapshot={"AC range": "100 V"}, clock=clock)
+    return {"hantek": hantek, "fluke123": fluke}
+
+
+def make_log(tmp_path, definition: LogDefinition, sources: dict, *, clock: RunClock | None = None,
+             started: datetime = STARTED, **runner_kw) -> tuple[CsvLogWriter, LogRunner]:
+    """One log's writer and runner, both on the run's own clock (ruling L6)."""
+    if clock is None:
+        writer = CsvLogWriter(tmp_path, definition, sources, started=started)
+        runner = LogRunner(definition, sources, writer, **runner_kw)
+    else:
+        writer = CsvLogWriter(tmp_path, definition, sources, started=started, clock=clock.now)
+        runner = LogRunner(definition, sources, writer, clock=clock.now, **runner_kw)
+    return writer, runner
+
+
+def csv_rows(writer) -> list[dict[str, str]]:
+    """The CSV as rows of cells, keyed by column name (the header's ` [unit]` left off)."""
+    lines = writer.csv_path.read_text(encoding="utf-8").splitlines()
+    header = [cell.split(" [")[0] for cell in lines[0].split(",")]
+    return [dict(zip(header, line.split(","))) for line in lines[1:]]
+
+
+def journal_events(writer) -> list[dict]:
+    text = writer.journal_path.read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def sidecar(writer) -> dict:
+    return json.loads(writer.sidecar_path.read_text(encoding="utf-8"))
+
+
+def starts_of(writer) -> list[float]:
+    return [float(row["elapsed_s"]) for row in csv_rows(writer)]
+
+
+def make_run(tmp_path, clock: RunClock, definition: LogDefinition, **runner_kw):
+    sources = make_sources(clock)
+    return make_log(tmp_path, definition, sources, clock=clock, **runner_kw)
+
+
+# ---- when a run ends ---------------------------------------------------------------------------------------
+
+def test_stops_after_max_rows(tmp_path):
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    writer, runner = make_run(tmp_path, clock, make_definition(max_rows=4))
+    assert runner.run() == "rows"
+    assert len(csv_rows(writer)) == 4
+    meta = sidecar(writer)
+    assert meta["rows"] == 4 and meta["stop_reason"] == "rows"
+
+
+def test_stops_after_duration_never_starts_late_row(tmp_path):
+    """A row is never started after the deadline, so a duration cut always lands between rows."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(duration_s=1.0)         # due at 0, 0.2 … 1.0: the last one never starts
+    writer, runner = make_run(tmp_path, clock, definition)
+    assert runner.run() == "duration"
+    starts = starts_of(writer)
+    assert len(starts) == 5
+    assert all(start <= 1.0 for start in starts)
+    assert all(abs(start - index * INTERVAL) < 0.05 for index, start in enumerate(starts))
+    assert sidecar(writer)["stop_reason"] == "duration"
+
+
+@pytest.mark.parametrize("max_rows, duration_s, expected", [
+    (2, 10.0, "rows"),                                  # the row count runs out first
+    (50, 0.5, "duration"),                              # the deadline passes after three rows
+])
+def test_both_limits_first_wins(tmp_path, max_rows, duration_s, expected):
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=max_rows, duration_s=duration_s)
+    _, runner = make_run(tmp_path, clock, definition)
+    assert runner.run() == expected
+
+
+def test_stop_from_another_thread_is_immediate(tmp_path):
+    """The wait between rows is the stop event's own: Stop does not wait for the next row to be due."""
+    definition = make_definition(interval_s=60.0)       # a minute between rows
+    sources = make_sources()
+    writer = CsvLogWriter(tmp_path, definition, sources, started=STARTED)
+    runner = LogRunner(definition, sources, writer)
+    timer = threading.Timer(0.1, runner.stop)
+    timer.start()
+    started = time.monotonic()
+    try:
+        assert runner.run() == "stopped"
+    finally:
+        timer.cancel()
+    took = time.monotonic() - started
+    assert took < 0.5, f"Stop took {took:.2f} s"
+    assert sidecar(writer)["stop_reason"] == "stopped"
+    assert len(csv_rows(writer)) == 1
+
+
+# ---- the cadence -------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("read_call, row_work", [
+    (0, 1.9 * INTERVAL),       # the first row's work outlasts the next row's due time
+    (2, 3.0 * INTERVAL),       # one read takes three intervals (a Hantek measure really acquiring)
+])
+def test_overrun_reschedules_without_burst(tmp_path, read_call, row_work):
+    """A row that ran long never pulls the next one after it: one delay note, and the next row starts a
+    whole interval after that row started, so the cadence picks up from there."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=5)
+    sources = make_sources(clock)
+    sources["hantek"].long_reads = {read_call: row_work}
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    assert runner.run() == "rows"
+
+    starts = starts_of(writer)
+    assert len(starts) == 5
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    for gap in gaps:
+        assert gap >= INTERVAL / 2 - TOL, f"two rows started {gap:.3f} s apart"
+    odd = [gap for gap in gaps if abs(gap - INTERVAL) > TOL]
+    assert len(odd) == 1 and abs(odd[0] - row_work) < TOL
+
+    delays = [e for e in journal_events(writer) if e["kind"] == "delay"]
+    assert len(delays) == 1
+    assert delays[0]["row"] == read_call + 1
+    assert abs(delays[0]["late_s"] - (row_work - INTERVAL)) < TOL
+
+
+def test_small_jitter_keeps_cadence(tmp_path):
+    """A row that wakes a few milliseconds late never resets the schedule, so 100 rows never drift."""
+    interval_s = 1.0
+    clock = RunClock()
+    clock.row_work_s = 0.95 * interval_s                # each row wakes ~5 % late on the next one
+    definition = make_definition(interval_s=interval_s, max_rows=100)
+    writer, runner = make_run(tmp_path, clock, definition)
+    assert runner.run() == "rows"
+
+    starts = starts_of(writer)
+    assert len(starts) == 100
+    drift = [start - index * interval_s for index, start in enumerate(starts)]
+    assert all(abs(d) < 0.1 * interval_s for d in drift)   # bounded by the jitter, never accumulating
+    assert not [e for e in journal_events(writer) if e["kind"] == "delay"]
+
+
+def test_the_row_wait_is_bounded(tmp_path):
+    """Every hold is asked for at most `min(0.5, interval_s / 4)`: one instrument's turn never waits long."""
+    clock = RunClock()
+    clock.row_work_s = 0.01
+    for interval_s, expected in ((0.2, 0.05), (4.0, 0.5)):
+        definition = make_definition(interval_s=interval_s, max_rows=1)
+        sources = make_sources(clock)
+        _, runner = make_log(tmp_path / f"wait-{interval_s}", definition, sources, clock=clock)
+        assert runner.run() == "rows"
+        for source in sources.values():
+            assert set(source.hold_waits) == {expected}     # startup and the row, both bounded
+
+
+# ---- one instrument held by someone else -------------------------------------------------------------------
+
+@pytest.fixture
+def never_the_real_service(tmp_path, monkeypatch):
+    """No test here may find the owner's own service, or start one."""
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+
+    def popen(*args, **kwargs):
+        raise AssertionError("a test tried to start a real scope service")
+
+    monkeypatch.setattr(launch.subprocess, "Popen", popen)
+
+
+@pytest.mark.parametrize("held", ["hantek", "fluke123"])
+def test_held_instrument_does_not_stall_others(tmp_path, rig, held, never_the_real_service):
+    """Through a real broker: a second client holds one slot, and the log keeps the other instrument's
+    cadence, leaves the held one's cells empty with "held by …", and never blocks at startup."""
+    from freescope.datalog.sources import FlukeSource, HantekSource
+    from freescope.scope import Scope
+
+    if held == "hantek":
+        holder = rig.scope("pytest", share=False)
+    else:
+        holder = rig.fluke("pytest", share=False)
+
+    scope_transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    meter = Fluke123.connect("fluke123", name="log", share=True)
+    sources = {"hantek": HantekSource(Scope(scope_transport)), "fluke123": FlukeSource(meter, "fluke123")}
+    definition = make_definition(max_rows=3)
+    writer = CsvLogWriter(tmp_path, definition, sources, started=datetime.now().astimezone())
+    runner = LogRunner(definition, sources, writer)
+
+    started = time.monotonic()
+    try:
+        assert runner.run() == "rows"
+    finally:
+        holder.close()
+        scope_transport.close()
+        meter.close()
+    took = time.monotonic() - started
+
+    rows = csv_rows(writer)
+    assert len(rows) == 3
+    held_column, free_column = (("hantek.ch1.freq", "fluke123.A.main") if held == "hantek"
+                                else ("fluke123.A.main", "hantek.ch1.freq"))
+    assert all(row[held_column] == "" for row in rows)         # the held instrument: empty cells
+    assert all(row[free_column] != "" for row in rows)         # the other one still reads
+    starts = [datetime.fromisoformat(row["time"]) for row in rows]
+    assert (starts[-1] - starts[0]).total_seconds() >= 2 * INTERVAL - 0.1
+
+    errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+    assert [(e["row"], e["reading"]) for e in errors if e["row"] is not None] == [
+        (0, held_column), (1, held_column), (2, held_column)]
+    assert [e["instrument"] for e in errors if e["row"] is None] == [held]   # startup said so once too
+    for error in errors:
+        assert "held by" in error["reason"] and "pytest" in error["reason"]
+
+    # startup never queued for the held instrument: it asked for at most its row wait
+    assert took < 1.0 + 2 * INTERVAL, f"the whole run took {took:.2f} s"
+    wait_until(lambda: rig.status()["waiting"] == [] and rig.meter_status()["waiting"] == [])
+
+
+# ---- what a row says when it is not all there ---------------------------------------------------------------
+
+def test_none_values_noted(tmp_path):
+    """A reading that comes back without a value leaves an empty cell and one error event."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition((REF_HZ, REF_VPP, REF_MAIN), max_rows=3)
+    sources = make_sources(clock)
+    sources["fluke123"].empty[2] = {"A.main": "no reading (meter shows none)"}
+    sources["hantek"].values["ch1.vpp"] = None
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    assert runner.run() == "rows"
+
+    rows = csv_rows(writer)
+    assert rows[1]["fluke123.A.main"] != "" and rows[2]["fluke123.A.main"] == ""
+    assert all(row["hantek.ch1.vpp"] == "" for row in rows)
+    assert [(e["row"], e["reading"], e["reason"]) for e in journal_events(writer)] == [
+        (0, "hantek.ch1.vpp", "no reading"),
+        (1, "hantek.ch1.vpp", "no reading"),
+        (2, "hantek.ch1.vpp", "no reading"),
+        (2, "fluke123.A.main", "no reading (meter shows none)"),
+    ]
+    assert sidecar(writer)["counts"]["errors"] == 4
+
+
+def test_read_fault_empties_only_that_instrument(tmp_path):
+    """An instrument that answers nothing: its cells are empty with the reason, and the other one's row
+    is still written."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=2)
+    sources = make_sources(clock)
+    sources["hantek"].faults[1] = RuntimeError("USB I/O error: unplugged")
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    assert runner.run() == "rows"
+
+    rows = csv_rows(writer)
+    assert rows[0]["hantek.ch1.freq"] != ""
+    assert rows[1]["hantek.ch1.freq"] == "" and rows[1]["fluke123.A.main"] != ""
+    assert [(e["row"], e["reading"], e["reason"]) for e in journal_events(writer)] == [
+        (1, "hantek.ch1.freq", "USB I/O error: unplugged"),
+    ]
+
+
+def test_settings_change_recorded_with_diff(tmp_path):
+    """Someone moves a control between rows: the change is noted with only the keys that differ."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=3)
+    sources = make_sources(clock)
+    sources["hantek"].snapshots_at[2] = {"CH1 scale": "2", "trigger level": "1.5"}
+    sources["fluke123"].snapshots_at[3] = {"AC range": "10 V"}
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    assert runner.run() == "rows"
+
+    changes = [e for e in journal_events(writer) if e["kind"] == "settings_change"]
+    assert [(c["row"], c["instrument"], c["before"], c["after"]) for c in changes] == [
+        (1, "hantek", {"CH1 scale": "10"}, {"CH1 scale": "2"}),
+        (2, "fluke123", {"AC range": "100 V"}, {"AC range": "10 V"}),
+    ]
+    meta = sidecar(writer)
+    assert meta["counts"]["settings_changes"] == 2
+    assert meta["instruments"]["hantek"]["settings_at_start"] == {"CH1 scale": "10",
+                                                                  "trigger level": "1.5"}
+
+
+def test_identity_and_snapshot_come_from_the_startup_hold(tmp_path):
+    """Ruling L5: the runner reads `identity()` inside the startup hold and hands it to the writer, which
+    never asks a source for it."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=2)
+    sources = make_sources(clock)
+    sources["hantek"].identity_fails.add(1)             # a later ask would fail; nothing asks again
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    assert runner.run() == "rows"
+
+    assert sources["hantek"].identity_holds == [1]     # asked once, under the startup hold
+    meta = sidecar(writer)
+    assert meta["instruments"]["hantek"]["identity"] == "Hantek DSO2D15 CN000123 (firmware 2.3.1)"
+    assert meta["instruments"]["hantek"]["settings_at_start"] == {"CH1 scale": "10",
+                                                                  "trigger level": "1.5"}
+
+
+def test_an_instrument_not_ready_at_startup_is_described_on_its_first_good_row(tmp_path):
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=3)
+    sources = make_sources(clock)
+    fluke = sources["fluke123"]
+    fluke.gate = threading.Event()                     # the first hold asked for waits for the test
+    fluke.snapshot_fails.add(0)                        # and at startup its settings did not answer
+
+    def release():
+        assert fluke.entered.wait(5), "the runner never asked for the first hold"
+        fluke.gate.set()
+
+    threading.Thread(target=release, daemon=True).start()
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    assert runner.run() == "rows"
+
+    assert fluke.snapshot_holds == [1, 1, 1, 1]        # startup (which failed), then one per row
+    assert fluke.identity_holds == [1, 1]              # startup, then the row that described it
+    startup = [e for e in journal_events(writer) if e["row"] is None]
+    assert [(e["instrument"], e["reason"]) for e in startup] == [("fluke123", "no QS block from the meter")]
+    assert sidecar(writer)["instruments"]["fluke123"]["settings_at_start"] == {"AC range": "100 V"}
+
+
+def test_an_unreachable_instrument_leaves_the_sidecar_blank(tmp_path):
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=2)
+    sources = make_sources(clock)
+    sources["fluke123"].held_by = "pytest"
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    assert runner.run() == "rows"
+
+    fluke = sources["fluke123"]
+    assert fluke.snapshot_holds == [] and fluke.identity_holds == []
+    assert all(row["fluke123.A.main"] == "" for row in csv_rows(writer))
+    events = journal_events(writer)
+    assert [(e["instrument"], e["reason"]) for e in events if e["row"] is None] == [
+        ("fluke123", "held by pytest (PID 7)"),
+    ]
+    assert [(e["row"], e["reading"], e["reason"]) for e in events if e["row"] is not None] == [
+        (0, "fluke123.A.main", "held by pytest (PID 7)"),
+        (1, "fluke123.A.main", "held by pytest (PID 7)"),
+    ]
+    meta = sidecar(writer)
+    assert meta["instruments"]["fluke123"]["settings_at_start"] == {}
+    assert meta["instruments"]["fluke123"]["identity"] == ""
+
+
+# ---- waveforms ---------------------------------------------------------------------------------------------
+
+def test_waveform_saved_after_hold_released(tmp_path):
+    """`capture()` is inside the instrument's hold; saving the file is outside every hold."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=4, waveform_every=2)
+    sources = make_sources(clock)
+    saved = []
+
+    def save(capture, settings, instrument, row):
+        saved.append({"capture": capture, "settings": settings, "instrument": instrument, "row": row,
+                      "holds": [source.holds for source in sources.values()]})
+        return tmp_path / f"{instrument}-{row}.npz"
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock, save_capture=save)
+    assert runner.run() == "rows"
+
+    assert [s["instrument"] for s in saved] == ["hantek", "hantek"]
+    assert [s["row"] for s in saved] == [1, 3]                 # every 2nd committed row
+    assert [s["capture"] for s in saved] == ["capture-hantek-0", "capture-hantek-1"]
+    assert [s["settings"] for s in saved] == [{"CH1 scale": "10", "trigger level": "1.5"}] * 2
+    assert all(all(counts == 0 for counts in s["holds"]) for s in saved)
+    assert sources["hantek"].capture_holds == [1, 1]           # capture() itself is under the hold
+    assert [(w["row"], w["instrument"], w["npz"])
+            for w in journal_events(writer) if w["kind"] == "waveform"] == [
+        (1, "hantek", "hantek-1.npz"), (3, "hantek", "hantek-3.npz")]
+    assert sidecar(writer)["counts"]["waveforms"] == 2
+
+
+def test_waveform_failure_is_a_note_not_a_stop(tmp_path):
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=2, waveform_every=1)
+    sources = make_sources(clock)
+    sources["hantek"].capture_fails.add(0)
+    saved: list = []
+
+    def save(*args):
+        saved.append(args)
+        return tmp_path / "x.npz"
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock, save_capture=save)
+    assert runner.run() == "rows"
+    assert len(saved) == 1                                    # the second row's capture worked
+    assert [(e["row"], e["instrument"], e["reason"]) for e in journal_events(writer)
+            if e["kind"] == "error"] == [(0, "hantek", "no trace came back")]
+    assert sidecar(writer)["counts"]["waveforms"] == 1
+
+
+def test_without_a_save_callback_nothing_is_captured(tmp_path):
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=3, waveform_every=1)
+    sources = make_sources(clock)
+    _, runner = make_log(tmp_path, definition, sources, clock=clock)
+    assert runner.run() == "rows"
+    assert sources["hantek"].calls["capture"] == []
+
+
+# ---- ending badly ------------------------------------------------------------------------------------------
+
+def test_keyboard_interrupt_closes_writer(tmp_path):
+    """Ctrl-C in the middle of a row: the files end at the last committed row, with the reason."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=10)
+    sources = make_sources(clock)
+    sources["hantek"].faults[2] = KeyboardInterrupt
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run()
+
+    assert len(csv_rows(writer)) == 2                         # rows 0 and 1; the third is gone
+    assert writer.journal_path.read_text(encoding="utf-8") == ""
+    meta = sidecar(writer)
+    assert meta["rows"] == 2
+    assert meta["stop_reason"] == "interrupted" and meta["stopped"] is not None
+
+
+def test_write_error_stops_cleanly(tmp_path, monkeypatch):
+    """A failed write ends the run: the reason says so, and the log ends at the last committed row."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=10)
+    sources = make_sources(clock)
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    real_commit = writer.commit_row
+    calls = iter(range(100))
+
+    def flaky(*args, **kwargs):
+        if next(calls) == 1:
+            raise LogWriteError("writing row 2 to the log: [Errno 28] No space left on device")
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(writer, "commit_row", flaky)
+    reason = runner.run()
+    assert reason == "write error: writing row 2 to the log: [Errno 28] No space left on device"
+    assert len(csv_rows(writer)) == 1
+    meta = sidecar(writer)
+    assert meta["rows"] == 1 and meta["stop_reason"] == reason
+
+
+def test_a_writer_that_refuses_writes_ends_the_run(tmp_path, monkeypatch):
+    """A writer whose rollback failed refuses everything else: that is a write error like any other."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=10)
+    sources = make_sources(clock)
+    sources["fluke123"].empty[0] = {"A.main": "no reading"}     # something to stage on the first row
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    refusal = LogWriteError("the log could not be rolled back; it is not written to again")
+
+    def refuse(*args):
+        raise refusal
+
+    monkeypatch.setattr(writer, "stage", refuse)
+    assert runner.run() == f"write error: {refusal}"
+    assert sidecar(writer)["stop_reason"] == f"write error: {refusal}"
+
+
+def test_row_events_are_published_only_with_the_row(tmp_path, monkeypatch):
+    """`on_row` and `on_notice` hear a row's events after it is committed; a row that fails says nothing."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=3)
+    sources = make_sources(clock)
+    sources["fluke123"].empty[1] = {"A.main": "no reading"}
+    seen_rows: list = []
+    seen_notices: list = []
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock,
+                              on_row=seen_rows.append,
+                              on_notice=lambda kind, event: seen_notices.append((kind, event)))
+    real_commit = writer.commit_row
+    calls = iter(range(100))
+
+    def flaky(*args, **kwargs):
+        if next(calls) == 2:
+            raise LogWriteError("row 3 did not fit")
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(writer, "commit_row", flaky)
+    assert runner.run() == "write error: row 3 did not fit"
+
+    assert [row["row"] for row in seen_rows] == [0, 1]
+    assert seen_rows[0]["values"][REF_MAIN] == 1.0 and seen_rows[0]["values"][REF_HZ] == 1.0
+    assert seen_rows[1]["values"][REF_MAIN] is None
+    assert seen_notices == [("error", {"row": 1, "reading": "fluke123.A.main", "reason": "no reading"})]
+
+
+# ---- a long degraded run -----------------------------------------------------------------------------------
+
+def test_long_degraded_run_bounded(tmp_path, monkeypatch):
+    """100 000 rows, every one late and every one with a fault: memory stays flat, the sidecar is
+    rewritten at most once a second of the run's clock, and the journal keeps every event.
+
+    A degraded log of 100 000 rows spans 30 000 seconds of run time, so the throttle alone asks for some
+    30 000 rewrites. The atomic rewrite itself is the writer's, tested in test_writer.py, so only every
+    500th one reaches the disk here and the rest are counted: what is measured is the runner's rate."""
+    rows, interval_s = 100_000, 0.2
+    clock = RunClock()
+    clock.row_work_s = 1.55 * interval_s     # every row outlasts the next one's due time: no real waits
+    definition = make_definition((REF_HZ,), interval_s=interval_s, max_rows=rows)
+    hantek = FakeSource("hantek", ["ch1.freq"], clock=clock, burns=True, units={"ch1.freq": "Hz"})
+    hantek.empty = {call: {"ch1.freq": "no valid measurement"} for call in range(rows)}
+    hantek.record = False                    # 100 000 recorded calls is the test's memory, not the runner's
+    writer = CsvLogWriter(tmp_path, definition, {"hantek": hantek}, started=STARTED, clock=clock.now)
+
+    asked: list[float] = []                  # when the run asked for a throttled rewrite, and its time
+    on_disk = 0
+    in_throttled_call = [False]
+    real_write = writer_module.write_json_atomic
+
+    def counting(path, obj):
+        nonlocal on_disk
+        if in_throttled_call[0]:
+            asked.append(clock.now())
+            on_disk += 1
+            if on_disk % 500:
+                return
+        real_write(path, obj)
+
+    monkeypatch.setattr(writer_module, "write_json_atomic", counting)
+    forced: list[bool] = []
+    real_sidecar = writer.write_sidecar
+
+    def watching(*, force: bool = False):
+        forced.append(force)
+        in_throttled_call[0] = True
+        try:
+            return real_sidecar(force=force)
+        finally:
+            in_throttled_call[0] = False
+
+    monkeypatch.setattr(writer, "write_sidecar", watching)
+
+    tracemalloc.start()
+    before = tracemalloc.take_snapshot()
+    try:
+        runner = LogRunner(definition, {"hantek": hantek}, writer, clock=clock.now)
+        assert runner.run() == "rows"
+        growth = max(tracemalloc.take_snapshot().compare_to(before, "lineno"),
+                     key=lambda stat: stat.size_diff)
+    finally:
+        tracemalloc.stop()
+
+    assert growth.size_diff < 5 * 1024 * 1024, f"peak growth {growth.size_diff / 1e6:.1f} MB at {growth}"
+
+    delays = rows - 1                        # row 0 starts at once, so only the rows after it can be late
+    journal = writer.journal_path.read_text(encoding="utf-8")
+    assert journal.count("\n") == rows + delays          # the complete history, one line per event
+    first, last = journal.splitlines()[0], journal.splitlines()[-1]
+    assert json.loads(first) == {"kind": "error", "row": 0, "reading": "hantek.ch1.freq",
+                                 "reason": "no valid measurement"}
+    assert json.loads(last) == {"kind": "error", "row": rows - 1, "reading": "hantek.ch1.freq",
+                                "reason": "no valid measurement"}
+
+    meta = json.loads(writer.sidecar_path.read_text(encoding="utf-8"))
+    assert meta["rows"] == rows and meta["stop_reason"] == "rows"
+    assert meta["counts"] == {"errors": rows, "settings_changes": 0, "delays": delays, "waveforms": 0}
+    assert all(len(meta["recent"][kind]) == 200 for kind in ("error", "delay"))
+
+    # the runner never forces the throttle, and it asks for at most one rewrite per second of the run
+    assert forced and not any(forced)
+    assert rows / 5 < len(asked) <= clock.now() + 1     # the sidecar keeps up, one rewrite a second
+    assert all(b - a >= 1.0 for a, b in zip(asked, asked[1:]))
+    assert writer.csv_path.read_text(encoding="utf-8").count("\n") == rows + 1
+
+
+# ---- the writer's throttle follows the run's clock (ruling L6) ----------------------------------------------
+
+def test_the_sidecar_throttle_follows_the_runners_clock(tmp_path, monkeypatch):
+    """The writer is given no clock of its own; the runner's has to be enough. Its throttle must follow
+    that clock rather than the wall clock, or a run whose schedule runs ahead would get one sidecar."""
+    rows, interval_s = 40, 0.2
+    clock = RunClock()
+    clock.row_work_s = 2.0 * interval_s
+    definition = make_definition((REF_HZ,), interval_s=interval_s, max_rows=rows)
+    hantek = FakeSource("hantek", ["ch1.freq"], clock=clock, burns=True, units={"ch1.freq": "Hz"})
+    writer = CsvLogWriter(tmp_path, definition, {"hantek": hantek}, started=STARTED)   # no clock given
+    written: list[tuple[float, bool]] = []
+    in_sidecar_call = [False]
+    real_write = writer_module.write_json_atomic
+
+    def counting(path, obj):
+        written.append((clock.now(), in_sidecar_call[0]))
+        real_write(path, obj)
+
+    monkeypatch.setattr(writer_module, "write_json_atomic", counting)
+    real_sidecar = writer.write_sidecar
+
+    def watching(*args, **kwargs):
+        in_sidecar_call[0] = True
+        try:
+            return real_sidecar(*args, **kwargs)
+        finally:
+            in_sidecar_call[0] = False
+
+    monkeypatch.setattr(writer, "write_sidecar", watching)
+    runner = LogRunner(definition, {"hantek": hantek}, writer, clock=clock.now)
+    assert runner.run() == "rows"
+
+    throttled = [when for when, by_sidecar in written if by_sidecar]
+    assert len(throttled) >= 3, f"only {len(throttled)} throttled rewrites in " \
+                                f"{rows * 2 * interval_s:.0f} seconds of run time"
+    assert all(b - a >= 1.0 for a, b in zip(throttled, throttled[1:]))

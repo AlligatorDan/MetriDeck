@@ -247,8 +247,10 @@ def test_rows_visible_while_open(tmp_path):
         assert meta["definition"]["readings"] == ["hantek:ch1.freq", "fluke123:A.main",
                                                   "fluke123:A.max_time"]
         assert set(meta["instruments"]) == {"hantek", "fluke123"}
-        fluke = meta["instruments"]["fluke123"]
-        assert fluke["model"] == "fluke123" and fluke["identity"] == "fluke123 identity"
+        assert meta["instruments"]["fluke123"]["identity"] == ""     # nothing is asked of a source
+        w.set_identity("fluke123", "Fluke 123, sn 1234567")
+        fluke = sidecar(w)["instruments"]["fluke123"]
+        assert fluke["model"] == "fluke123" and fluke["identity"] == "Fluke 123, sn 1234567"
         w.set_snapshot("hantek", {"CH1 scale": "10"})
         assert sidecar(w)["instruments"]["hantek"]["settings_at_start"] == {"CH1 scale": "10"}
         assert w.note("waveform", {"row": 1, "instrument": "hantek", "npz": "x.npz"}) is None
@@ -495,6 +497,52 @@ def test_note_keeps_staged_row_events(tmp_path):
         assert meta["counts"] == {"errors": 1, "settings_changes": 0, "delays": 0, "waveforms": 1}
         assert meta["recent"]["error"] == [row_event]
         assert meta["recent"]["waveform"] == [{"row": 0, "instrument": "hantek", "npz": "x.npz"}]
+    finally:
+        w.close("stopped")
+
+
+# ---- what the runner gives the writer (rulings L5 and L6) ---------------------------------------------------
+
+def test_the_writer_never_asks_a_source_anything(tmp_path):
+    """Ruling L5: `set_identity` is how the sidecar learns an instrument's identity words. The writer
+    never calls a source itself - that would be a request outside the caller's hold."""
+    sources = make_sources()
+
+    def refuse():
+        raise AssertionError("the writer asked a source for its identity")
+
+    for source in sources.values():
+        source.identity = refuse
+    w = CsvLogWriter(tmp_path, make_definition(), sources, started=STARTED)
+    try:
+        w.commit_row(ROW1_TIME, 5.0, ROW1)
+        assert sidecar(w)["instruments"]["fluke123"]["identity"] == ""    # blank until someone says
+        w.set_identity("hantek", "Hantek DSO2D15 CN000123 (firmware 2.3.1)")
+        meta = sidecar(w)
+        assert meta["instruments"]["hantek"]["identity"] == "Hantek DSO2D15 CN000123 (firmware 2.3.1)"
+        assert meta["instruments"]["fluke123"]["identity"] == ""
+    finally:
+        w.close("stopped")
+
+
+def test_the_sidecar_throttle_follows_the_clock_it_is_given(tmp_path):
+    """Ruling L6: the once-a-second rule is in the clock the writer was given, not the wall clock, so a
+    caller with its own clock (a test, or a run that outpaces the wall clock) sees the rule it expects."""
+    now = [0.0]
+    w = CsvLogWriter(tmp_path, make_definition(), make_sources(), started=STARTED, clock=lambda: now[0])
+    def described() -> int:
+        return json.loads(w.sidecar_path.read_text(encoding="utf-8"))["rows"]
+    try:
+        w.commit_row(ROW1_TIME, 5.0, ROW1)
+        w.write_sidecar()                                  # at 0.0 s: written
+        assert described() == 1
+        w.commit_row(ROW2_TIME, 10.0, ROW2)
+        now[0] = 0.5
+        w.write_sidecar()                                  # half a second on: too soon
+        assert described() == 1
+        now[0] = 1.0
+        w.write_sidecar()                                  # a second on: written
+        assert described() == 2
     finally:
         w.close("stopped")
 
