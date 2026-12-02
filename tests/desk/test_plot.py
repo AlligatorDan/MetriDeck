@@ -527,3 +527,160 @@ def test_cursor_readout_trailing_zeros_single_channel_fluke_headers_and_zero_dt(
     # Dropping back to 1 channel removes the B column
     v.show_capture(cap)
     assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "A (V)"]
+
+
+def test_cursor_readout_missing_out_of_span_nan_empty_and_single_ch2(qtbot):
+    from PySide6.QtWidgets import QApplication
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+
+    # Two channels with different spans: CH1 [-5 µs, +4 µs], CH2 [-1 µs, +1 µs]
+    tr1 = Trace(1, np.arange(10, dtype=float), 1e6, 2.0, 0.0, trigger_offset=5)
+    tr2 = Trace(2, np.array([1.0, 2.0, 3.0]), 1e6, 2.0, 0.0, trigger_offset=1)
+    cap = Capture({1: tr1, 2: tr2}, True)
+    v.show_capture(cap)
+
+    # In span for both: [-1 µs, +1 µs]
+    v.set_cursors(-1e-6, 1e-6)
+    QApplication.processEvents()
+    geom_in = [(c.x(), c.width()) for c in v.readout_value_cells()]
+    assert v._value_at(tr2, -1e-6) == pytest.approx(1.0)
+    assert v._value_at(tr2, 1e-6) == pytest.approx(3.0)
+
+    # Cursor A outside CH2 on the left (-4 µs): CH2 A is '–' and CH2 Δ is '–'
+    assert v._value_at(tr2, -4e-6) is None
+    v.set_cursors(-4e-6, 0.0)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2:] == ["1.000 V", "–"]
+    assert lines[2].split("\t")[2:] == ["5.000 V", "2.000 V"]
+    assert lines[3].split("\t")[2:] == ["4.000 V", "–"]
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == geom_in
+
+    # Cursor B outside CH2 on the right (+4 µs): CH2 B is '–' and CH2 Δ is '–'
+    assert v._value_at(tr2, 4e-6) is None
+    v.set_cursors(0.0, 4e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2:] == ["5.000 V", "2.000 V"]
+    assert lines[2].split("\t")[2:] == ["9.000 V", "–"]
+    assert lines[3].split("\t")[2:] == ["4.000 V", "–"]
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == geom_in
+
+    # NaN and inf samples (e.g. Fluke TrendPlot gaps / envelopes): shown as '–' and delta is '–'
+    tr_gap = Trace(1, np.array([1.0, np.nan, 3.0, np.inf]), 1e6, 2.0, 0.0, trigger_offset=0,
+                   envelope=(np.array([0.5, np.nan, 2.5, np.inf]), np.array([1.5, np.nan, 3.5, np.inf])))
+    v.show_capture(Capture({1: tr_gap}, True))
+    assert v._value_at(tr_gap, 1e-6) is None
+    assert v._value_at(tr_gap, 3e-6) is None
+    v.set_cursors(1e-6, 2e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2] == "–"
+    assert lines[2].split("\t")[2] == "3.000 V"
+    assert lines[3].split("\t")[2] == "–"
+
+    v.set_cursors(0.0, 3e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2] == "1.000 V"
+    assert lines[2].split("\t")[2] == "–"
+    assert lines[3].split("\t")[2] == "–"
+
+    # Empty trace: _value_at returns None, show_capture raises no exception
+    empty_tr = Trace(1, np.array([], dtype=float), 1e6, 2.0, 0.0, trigger_offset=0)
+    assert v._value_at(empty_tr, 0.0) is None
+    v.show_capture(Capture({1: empty_tr}, True))
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2] == "–"
+    assert lines[2].split("\t")[2] == "–"
+    assert lines[3].split("\t")[2] == "–"
+
+    # Single-channel CH2-only capture: only CH2 column is present
+    ch2_only = Capture({2: Trace(2, np.array([0.0, 2.5, 5.0]), 1e6, 2.0, 0.0, trigger_offset=1)}, True)
+    v.set_info("scope", {})
+    v.show_capture(ch2_only)
+    v.set_cursors(-1e-6, 1e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[0].split("\t") == ["", "Time", "CH2 (V)"]
+    assert "CH1" not in v.readout_text()
+
+
+@pytest.mark.parametrize("value,unit,expected", [
+    (9.9994e-13, "s", "9.999e-13 s"),
+    (9.9996e-13, "s", "1.000 ps"),
+    (-1.234e-13, "s", "-1.234e-13 s"),
+    (1e-15, "s", "1.000e-15 s"),
+    (1e15, "Hz", "1.000e+15 Hz"),
+    (-1e15, "Hz", "-1.000e+15 Hz"),
+    (9.9996e11, "Hz", "1.000e+12 Hz"),
+    (9.9994e11, "Hz", "999.9 GHz"),
+    (1e-6, "°C", "1.000e-06 °C"),
+    (-1e-6, "°C", "-1.000e-06 °C"),
+    (0.0001234, "%", "1.234e-04 %"),
+    (-0.0001234, "%", "-1.234e-04 %"),
+    (1e-15, "°C", "1.000e-15 °C"),
+    (12345.0, "°C", "1.234e+04 °C"),
+    (0.001, "°C", "0.001000 °C"),
+    (-0.001, "°C", "-0.001000 °C"),
+    (-100.0, "dBV", "-100.0 dBV"),
+    (0.0, "V", "0.000 V"),
+    (0.0, "°C", "0.000 °C"),
+    (-12.5e-3, "V", "-12.50 mV"),
+    (4.51, "V", "4.510 V"),
+    (1e-120, "s", "1.000e-120 s"),
+])
+def test_fmt_cursor_fits_column_width_and_keeps_trailing_zeros(qtbot, value, unit, expected):
+    from PySide6.QtGui import QFontMetrics
+    from PySide6.QtWidgets import QWidget
+    from freescope.desk.plot import _column_width, _fmt_cursor, _tabular_font
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    hdr_font = host.font()
+    val_font = _tabular_font(hdr_font)
+    fm_val = QFontMetrics(val_font)
+
+    text = _fmt_cursor(value, unit)
+    assert text == expected
+    col_w = _column_width((unit,), f"CH1 ({unit})" if unit else "CH1", val_font, hdr_font)
+    assert fm_val.horizontalAdvance(text) <= col_w
+    assert fm_val.horizontalAdvance("–") <= col_w
+
+
+def test_readout_grid_stable_for_extreme_scientific_values(qtbot):
+    from PySide6.QtWidgets import QApplication
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    tr = Trace(1, np.array([25.0, 25.0 + 1e-15, 25.001]), 1e6, 1.0, 0.0, trigger_offset=0, unit="°C")
+    v.show_capture(Capture({1: tr}, True))
+    v.set_cursors(0.0, 2e-6)
+    QApplication.processEvents()
+    geom_before = [(c.x(), c.width()) for c in v.readout_value_cells()]
+    h_before = v.readout.height()
+
+    # Very small dt -> 1/dt = 1e15 Hz, and b - a ~ 1e-15 °C (scientific notation)
+    v.set_cursors(0.0, 1e-15)
+    QApplication.processEvents()
+    assert "1.000e+15 Hz" in v.readout_text()
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == geom_before
+    assert v.readout.height() == h_before
+
+
+def test_cursor_readout_empty_unit_omits_empty_parens(qtbot):
+    from freescope.desk.plot import channel_label
+    assert channel_label(1, None, unit="") == "CH1"
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap = Capture({1: Trace(1, np.array([1.0, 2.0, 3.0]), 1e6, 1.0, 0.0, unit="")}, True)
+    v.show_capture(cap)
+    v.set_cursors(-1e-6, 0.0)
+    assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "CH1"]
+    assert "CH1 ()" not in v.readout_text()
+    assert v.plot.getAxis("left").labelText == "CH1"

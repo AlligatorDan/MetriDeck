@@ -62,7 +62,7 @@ def main() -> None:
         ("bottom", view.plot.getAxis("bottom").labelText),
         ("title", view.title()),
         ("curves", ", ".join(c.name() for c in view.curves.values())),
-        ("readout", view.readout.text())))
+        ("readout", " | ".join(view.readout_text().splitlines()))))
 
     lib = Library(work / "caps")
     rec = lib.save_capture(cap, name="run", notes="first", settings=SETTINGS)

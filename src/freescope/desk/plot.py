@@ -83,8 +83,8 @@ def trace_colours(dark: bool) -> dict[int, str]:
 
 def _capture_span(traces: dict[int, Trace]) -> tuple[float, float]:
     """The time the record covers, over every channel."""
-    spans = [_time_span(tr) for tr in traces.values()]
-    return min(a for a, _ in spans), max(b for _, b in spans)
+    spans = [_time_span(tr) for tr in traces.values() if len(tr.volts)]
+    return (min(a for a, _ in spans), max(b for _, b in spans)) if spans else (0.0, 0.0)
 
 
 def toggle_style(dark: bool, side: str) -> str:
@@ -120,22 +120,24 @@ def _tabular_font(base: QFont) -> QFont:
     return QFontDatabase.systemFont(QFontDatabase.FixedFont)
 
 
-def _fmt_cursor(value: float, unit: str = "", digits: int = 4) -> str:
+def _fmt_cursor(value: float | None, unit: str = "", digits: int = 4) -> str:
     """Format `value` with `digits` significant digits, keeping trailing zeros (e.g. '4.510 V', '0.000 V')."""
-    if not math.isfinite(value):
-        return f"{value:g} {unit}".rstrip()
+    if value is None or not math.isfinite(value):
+        return "–"
     if value == 0:
         return f"{0.0:.{digits - 1}f} {unit}".rstrip()
     if unit in NO_PREFIX_UNITS:
+        if abs(value) < 1e-3 or abs(value) >= 1e4:
+            return f"{value:.{digits - 1}e} {unit}".rstrip()
         mag = abs(float(f"{value:.{digits}g}"))
         decimals = max(0, digits - 1 - math.floor(math.log10(mag))) if mag else digits - 1
         return f"{value:.{decimals}f} {unit}".rstrip()
-    if abs(value) < 1e-12 * 0.9999:
-        return f"{value:.{digits}g} {unit}".rstrip()
     scale, prefix = eng_scale(value, digits)
     p = "µ" if prefix == "u" else prefix
     scaled = value / scale
     mag = abs(float(f"{scaled:.{digits}g}"))
+    if (scale == 1.0 and abs(value) < 1e-12) or (prefix == "G" and mag >= 1000):
+        return f"{value:.{digits - 1}e} {unit}".rstrip()
     decimals = max(0, digits - 1 - math.floor(math.log10(mag))) if mag else digits - 1
     return f"{scaled:.{decimals}f} {p}{unit}".rstrip()
 
@@ -146,15 +148,21 @@ def _column_width(units: tuple[str, ...], header_text: str, value_font: QFont, h
     fm_hdr = QFontMetrics(header_font)
     widths = [fm_hdr.horizontalAdvance(header_text), fm_val.horizontalAdvance("–")]
     for u in units:
+        sci = (f"-8.888e-88 {u}", f"-8.888e+88 {u}", f"-8.888e-888 {u}", f"-8.888e+888 {u}")
         if u in NO_PREFIX_UNITS:
-            samples = (f"-888.8 {u}", f"-88.88 {u}", f"-8.888 {u}", f"-8888 {u}")
+            samples = (f"-888.8 {u}", f"-88.88 {u}", f"-8.888 {u}", f"-8888 {u}",
+                       f"-88888 {u}", f"-0.008888 {u}", *sci)
         else:
-            samples = tuple(f"{pat} {p}{u}".rstrip()
+            samples = tuple(f"{pat} {p}{u}"
                             for p in _SI_PREFIXES
-                            for pat in ("-888.8", "-88.88", "-8.888"))
+                            for pat in ("-888.8", "-88.88", "-8.888")) + sci
         for s in samples:
-            widths.append(fm_val.horizontalAdvance(s))
+            widths.append(fm_val.horizontalAdvance(s.rstrip()))
     return max(widths) + 4
+
+
+def _channel_header(name: str, unit: str) -> str:
+    return f"{name} ({unit})" if unit else name
 
 
 def _setting(settings: dict, key: str):
@@ -169,7 +177,7 @@ def channel_label(ch: int, settings: dict | None, *, unit: str = "V") -> str:
 
     A capture that names its inputs, and a trace that is not in volts, say so: 'A (A) · DC'."""
     s = settings or {}
-    parts = [f"{short_channel_label(ch, s, unit=unit)} ({unit})"]
+    parts = [_channel_header(short_channel_label(ch, s, unit=unit), unit)]
     vdiv = _setting(s, f":CHANnel{ch}:SCALe")
     if vdiv is not None:
         parts.append(f"{eng(vdiv, 'V')}/div")
@@ -494,14 +502,18 @@ class WaveformView(QWidget):
             t, v = _display_data(tr)          # decimated: the raw record is never copied here
             curve.setData(t, v, skipFiniteCheck=True)
             if tr.envelope is None:
-                self._envelope[ch] = (float(v.min()), float(v.max()))
+                finite = v[np.isfinite(v)]
+                if len(finite):
+                    self._envelope[ch] = (float(finite.min()), float(finite.max()))
                 if ch in self.bands:
                     view.removeItem(self.bands.pop(ch))
             else:
                 # a min/max record: `volts` is the midpoint, so the line is the midpoint and the band around
                 # it is what the instrument really saw; Fit and the axes follow the band, not the midpoint
                 lo, hi = (np.asarray(a) for a in tr.envelope)
-                self._envelope[ch] = (float(lo.min()), float(hi.max()))
+                finite_lo, finite_hi = lo[np.isfinite(lo)], hi[np.isfinite(hi)]
+                if len(finite_lo) and len(finite_hi):
+                    self._envelope[ch] = (float(finite_lo.min()), float(finite_hi.max()))
                 band = self.bands.get(ch)
                 if band is None:
                     band = pg.PlotCurveItem(pen=pg.mkPen(width=0), fillLevel="enclosed")
@@ -516,13 +528,14 @@ class WaveformView(QWidget):
         if cap.traces:
             t0, t1 = _capture_span(cap.traces)
             self._limit_time(None)                      # the last capture's limits must not clip this one
-            self.plot.setXRange(t0, t1, padding=0)
-            span = t1 - t0
-            if new or all(c.value() == 0.0 for c in self.cursors) or not all(
-                    t0 <= c.value() <= t1 for c in self.cursors):
-                for c, f in zip(self.cursors, (-0.1, 0.1)):
-                    c.setValue(f * span)
-            self._limit_time((t0, t1))
+            if t1 > t0:
+                self.plot.setXRange(t0, t1, padding=0)
+                span = t1 - t0
+                if new or all(c.value() == 0.0 for c in self.cursors) or not all(
+                        t0 <= c.value() <= t1 for c in self.cursors):
+                    for c, f in zip(self.cursors, (-0.1, 0.1)):
+                        c.setValue(f * span)
+                self._limit_time((t0, t1))
         else:
             self._limit_time(None)
         self._label_axes()
@@ -540,9 +553,13 @@ class WaveformView(QWidget):
                 continue
             if rng is None:                             # fitted, or the scale is unknown
                 ax.setTicks(None)
-                v = tr.volts
-                if len(v):
-                    lo, hi = self._envelope.get(ch) or (float(np.min(v)), float(np.max(v)))
+                env = self._envelope.get(ch)
+                if env is None and len(tr.volts):
+                    finite = tr.volts[np.isfinite(tr.volts)]
+                    if len(finite):
+                        env = (float(finite.min()), float(finite.max()))
+                if env is not None:
+                    lo, hi = env
                     pad = max((hi - lo) * 0.08, 1e-3)
                     vb.setYRange(lo - pad, hi + pad, padding=0)
                 continue
@@ -595,9 +612,14 @@ class WaveformView(QWidget):
         self.cursors[1].setValue(t2)
         self._update_readout()
 
-    def _value_at(self, tr: Trace, t: float) -> float:
+    def _value_at(self, tr: Trace, t: float) -> float | None:
+        if len(tr.volts) == 0 or not math.isfinite(t) or tr.srate <= 0:
+            return None
         i = int(round(t * tr.srate)) + tr.trigger_index
-        return float(tr.volts[min(max(i, 0), len(tr.volts) - 1)])
+        if i < 0 or i >= len(tr.volts):
+            return None
+        val = float(tr.volts[i])
+        return val if math.isfinite(val) else None
 
     def _make_readout_label(self, text: str, align: Qt.AlignmentFlag, *,
                             font: QFont | None = None, min_width: int = 0) -> QLabel:
@@ -634,7 +656,7 @@ class WaveformView(QWidget):
         self._readout_cols = cols
         hdr_font = self.readout.font()
         time_w = _column_width(("s", "Hz"), "Time", self._readout_value_font, hdr_font)
-        col_widths = [time_w] + [_column_width((u,), f"{name} ({u})", self._readout_value_font, hdr_font)
+        col_widths = [time_w] + [_column_width((u,), _channel_header(name, u), self._readout_value_font, hdr_font)
                                  for _ch, name, u in cols]
         total_cols = 2 + len(cols)
         rows: list[list[QLabel | None]] = [[None] * total_cols for _ in range(5)]
@@ -645,7 +667,7 @@ class WaveformView(QWidget):
         rows[0][1] = time_hdr
         for idx, (ch, name, u) in enumerate(cols):
             col = 2 + idx
-            hdr = self._make_readout_label(f"{name} ({u})", Qt.AlignRight | Qt.AlignVCenter,
+            hdr = self._make_readout_label(_channel_header(name, u), Qt.AlignRight | Qt.AlignVCenter,
                                            min_width=col_widths[1 + idx])
             self._readout_grid.addWidget(hdr, 0, col)
             self._readout_headers[ch] = hdr
@@ -704,4 +726,4 @@ class WaveformView(QWidget):
             col = 2 + idx
             self._readout_cells[(1, col)].setText(_fmt_cursor(a, u))
             self._readout_cells[(2, col)].setText(_fmt_cursor(b, u))
-            self._readout_cells[(3, col)].setText(_fmt_cursor(b - a, u))
+            self._readout_cells[(3, col)].setText(_fmt_cursor(b - a, u) if a is not None and b is not None else "–")

@@ -37,6 +37,7 @@ def test_context_manager_closes():
 def test_open_not_found(monkeypatch):
     def nothing(cls, resource=None, timeout_ms=3000):
         raise ScopeNotFound("no Hantek DSO2000 scope found on USB")
+    monkeypatch.setattr("freescope.service.launch.find_service", lambda: None)
     monkeypatch.setattr(VisaTransport, "open", classmethod(nothing))
     with pytest.raises(ScopeNotFound):
         Scope.open(direct=True)
