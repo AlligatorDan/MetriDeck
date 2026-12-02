@@ -20,6 +20,41 @@ READ_TRIES, READ_DELAY = 5, 0.1
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 # a capture being written: it ends in .npz (numpy insists), but it is never a capture of its own
 TMP_PREFIX = ".capture-tmp-"
+# one Capture all (a Capture across every instrument): its folder, and what an id of one may look like
+GROUPS_DIR = "groups"
+_GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
+
+
+def _normalize_manifest(data: object) -> dict | None:
+    """Normalise optional manifest fields when read; ignore malformed warnings without dropping valid fields."""
+    if not isinstance(data, dict):
+        return None
+    out = dict(data)
+    if "started" in out and out["started"] is not None:
+        out["started"] = str(out["started"])
+    for key in ("captured", "skipped"):
+        if key in out:
+            val = out[key]
+            out[key] = {str(k): str(v) for k, v in val.items()} if isinstance(val, dict) else {}
+    if "warnings" in out:
+        val = out["warnings"]
+        if isinstance(val, dict):
+            out["warnings"] = {str(k): str(v) for k, v in val.items()}
+        else:
+            out.pop("warnings", None)
+    if "instruments" in out:
+        inst = out["instruments"]
+        out["instruments"] = [str(x) for x in inst] if isinstance(inst, list) else []
+    return out
+
+
+def group_mark(group: dict | None) -> str:
+    """A capture's Capture all in a few words: the instant the run started ("" if it belongs to no run).
+    The full outcome of the run is its manifest, not this."""
+    if group is None:
+        return ""
+    started = str(group.get("started") or "")
+    return f"Capture all {started[11:16]}" if len(started) >= 16 else "Capture all"
 # Windows device names: "CON", "con.txt", "COM1.npz" ... open the device, never a file
 RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"}
                            | {f"{p}{d}" for p in ("COM", "LPT") for d in "123456789¹²³"})
@@ -47,6 +82,8 @@ class CaptureRecord:
     client: str
     analyses: list[dict] = field(default_factory=list)
     error: str | None = None
+    group: dict | None = None    # the Capture all this is part of: {"id", "started", "instruments"}
+    warning: str | None = None
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -81,6 +118,8 @@ def _same_run(a: dict, b: dict) -> bool:
 def _write_sidecar(rec: CaptureRecord) -> None:
     data = {"name": rec.name, "notes": rec.notes, "created": rec.created.isoformat(), "points": rec.points,
             "channels": rec.channels, "settings": rec.settings, "client": rec.client, "analyses": rec.analyses}
+    if rec.group is not None:
+        data["group"] = rec.group
     atomic_write_text(rec.sidecar, json.dumps(data, indent=2))
 
 
@@ -102,7 +141,8 @@ def _parse_sidecar(npz: Path, raw: bytes) -> CaptureRecord:
         npz, str(d.get("name") or npz.stem), str(d.get("notes", "")), datetime.fromisoformat(d["created"]),
         int(d["points"]), [int(c) for c in d["channels"]],
         {str(k): str(v) for k, v in dict(d.get("settings", {})).items()}, str(d.get("client", "")),
-        list(d.get("analyses", [])))
+        list(d.get("analyses", [])),
+        group=dict(d["group"]) if isinstance(d.get("group"), dict) else None)
 
 
 def _file_version(npz: Path) -> tuple[int, int, int, int]:
@@ -182,10 +222,15 @@ class Library:
         self._bare: dict[Path, tuple] = {}      # npz without sidecar -> (file version, record)
 
     def save_capture(self, cap: Capture, *, name: str, notes: str = "", settings: dict[str, str],
-                     client: str = "FreeScope") -> CaptureRecord:
-        self.dir.mkdir(parents=True, exist_ok=True)
+                     client: str = "FreeScope", group: dict | None = None,
+                     captures_dir: Path | None = None) -> CaptureRecord:
+        """Writes the record, with `group` if it is one instrument's part of a Capture all: the id of the
+        bench run, when it started and which instruments were in it. The run's outcome is written separately,
+        once, by `write_group_manifest`: this record is never rewritten to say what happened to the others."""
+        target_dir = self.dir if captures_dir is None else Path(captures_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{cap.timestamp:%Y-%m-%d_%H%M%S}_{safe_name(name)}"
-        npz, n = self.dir / f"{stem}.npz", 1
+        npz, n = target_dir / f"{stem}.npz", 1
         while True:                         # reserve the name atomically: concurrent saves never overwrite
             if not npz.with_suffix(".json").exists():
                 try:
@@ -194,7 +239,7 @@ class Library:
                 except FileExistsError:
                     pass
             n += 1
-            npz = self.dir / f"{stem}_{n}.npz"
+            npz = target_dir / f"{stem}_{n}.npz"
         with self._lock:
             self._saving.add(npz)
         published = False
@@ -203,8 +248,20 @@ class Library:
                 _write_capture(cap, npz)       # the data first: a failed sidecar leaves a listable capture
                 published = True
                 rec = CaptureRecord(npz, name, notes, cap.timestamp, cap.points, sorted(cap.traces),
-                                    dict(settings), client, [], _file_version=_file_version(npz))
-                _write_sidecar(rec)
+                                    dict(settings), client, [],
+                                    group=dict(group) if group is not None else None,
+                                    _file_version=_file_version(npz))
+                try:
+                    _write_sidecar(rec)
+                except Exception as e:
+                    if group is not None:
+                        # Keep the published NPZ recoverable and return a warning for the group manifest
+                        # rather than leaving a bare NPZ that the manifest claims was skipped.
+                        return replace(
+                            rec, group=None,
+                            warning=f"metadata sidecar was not saved ({e}); group and settings metadata were not written",
+                        )
+                    raise
                 return rec
         except BaseException:
             if not published:
@@ -216,6 +273,59 @@ class Library:
         finally:
             with self._lock:
                 self._saving.discard(npz)
+
+    def group_dir(self, captures_dir: Path | None = None) -> Path:
+        """Where a Capture all's manifest lives: a folder of its own, so a manifest is never listed as a
+        capture and a capture's folder never has to be scanned for one."""
+        return (self.dir if captures_dir is None else Path(captures_dir)) / GROUPS_DIR
+
+    def write_group_manifest(self, manifest: dict, *, captures_dir: Path | None = None) -> Path:
+        """One file per Capture all, written whole, and only when every instrument in it has been answered.
+
+        Written atomically (a temp file beside it, then os.replace), so a reader never sees half a manifest.
+        It is the only place the outcome of a run is kept: the records themselves are written once, each with
+        the group it belongs to, and are never rewritten to say who was skipped. Rewriting a manifest (the
+        same group id again) changes nothing else, so a rerun cannot disturb the captures."""
+        path = self._manifest_path(str(manifest.get("id") or ""), captures_dir=captures_dir)
+        if path is None:
+            raise ValueError(f"{manifest.get('id')!r} is not a Capture all id")
+        atomic_write_text(path, json.dumps(manifest, indent=2))
+        return path
+
+    def group_manifest(self, group_id: str | None) -> dict | None:
+        """The outcome of a Capture all, as written and normalised; None if there is no manifest for it (or
+        it is half written or not a JSON object)."""
+        path = self._manifest_path(str(group_id or ""))
+        if path is None:
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return _normalize_manifest(data)
+
+    def list_group_manifests(self) -> dict[str, dict]:
+        """Every readable Capture all manifest in the library, keyed by group id."""
+        gdir = self.group_dir()
+        if not gdir.is_dir():
+            return {}
+        manifests: dict[str, dict] = {}
+        try:
+            paths = sorted(gdir.glob("*.json"))
+        except OSError:
+            return {}
+        for path in paths:
+            gid = path.stem
+            manifest = self.group_manifest(gid)
+            if manifest is not None:
+                manifests[gid] = manifest
+        return manifests
+
+    def _manifest_path(self, group_id: str, captures_dir: Path | None = None) -> Path | None:
+        """A manifest path only for an id that can be one: never a path out of the groups folder."""
+        if not _GROUP_ID.match(group_id):
+            return None
+        return self.group_dir(captures_dir) / f"{group_id}.json"
 
     def list_captures(self) -> list[CaptureRecord]:
         """Every capture, newest first. A capture still being saved is left out: one this library writes,

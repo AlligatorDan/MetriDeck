@@ -105,3 +105,102 @@ def test_parse_typed_takes_lowercase_volts_and_hertz_but_not_seconds():
     assert q.parse_typed("500 mv", "V") == pytest.approx(0.5)
     with pytest.raises(ValueError):
         q.parse_typed("1 mS", "s")          # 'S' is not stripped: never read as seconds
+
+
+# ---- G9: units that carry no SI prefix, and G11: the axis names ------------------------------------
+
+def test_units_that_take_no_si_prefix_are_shown_plain():
+    assert q.eng(0.0123, "°C") == "0.0123 °C" and q.eng(-6.0, "dBV") == "-6 dBV"
+    assert q.fmt(-6.0, "dBV") == "-6.0 dBV"                          # the dB wording, as in a report
+    assert q.eng(1.5e-3, "dBm50") == "0.0015 dBm50" and q.eng(0.5, "%") == "0.5 %"
+    assert q.eng(12.3, "°") == "12.3 °" and q.eng(0.25, "°F") == "0.25 °F"
+    assert q.fmt(0.0123, "°C") == "0.0123 °C" and q.fmt(2.5, "%") == "2.5 %"
+    assert q.scaled(0.0123, "°C") == (0.0123, "°C")          # no 'm°C' in a spreadsheet cell either
+    for u in ("A", "V", "Hz", "s", "Ω", "Vrms"):             # everything else keeps the SI prefixes
+        assert q.eng(0.0123, u) == f"12.3 m{u}"
+
+
+def test_parse_typed_refuses_a_prefix_on_those_units():
+    assert q.parse_typed("12.3 °C", "°C") == pytest.approx(12.3)
+    assert q.parse_typed("-6.0 dBV", "dBV") == pytest.approx(-6.0)
+    assert q.parse_typed("45", "%") == pytest.approx(45)
+    with pytest.raises(ValueError):
+        q.parse_typed("12.3 m°C", "°C")
+    with pytest.raises(ValueError):
+        q.parse_typed("6 mdBV", "dBV")
+
+
+def test_unit_names_for_chart_axes():
+    assert q.unit_name("V") == "Volts" and q.axis_title("V") == "Volts (V)"     # today's title
+    for u, name in (("A", "Amps"), ("Ω", "Ohms"), ("F", "Farads"), ("s", "Seconds"), ("Hz", "Hertz"),
+                    ("°", "Degrees"), ("°C", "Degrees Celsius"), ("°F", "Degrees Fahrenheit"),
+                    ("%", "Percent")):
+        assert q.unit_name(u) == name and q.axis_title(u) == f"{name} ({u})"
+    assert q.unit_name("dBV") == "dBV" and q.unit_name("dBA") == "dBA"          # a dB unit: its own name
+    assert q.unit_name("Wb") == "Wb" and q.axis_title("Wb") == "Wb (Wb)"        # unknown: the unit itself
+
+
+def test_result_units_follow_the_trace_they_came_from():
+    assert q.unit("measurements", {}, "vpp", trace_unit="A") == "A"
+    assert q.unit("stats", {"kind": "histogram"}, "max", trace_unit="°C") == "°C"
+    assert q.unit("measurements", {}, "freq", trace_unit="A") == "Hz"           # not a trace unit
+    assert q.unit("stats", {"kind": "periods"}, "mean") == "s"                  # default: today's answers
+    assert q.fmt_result("measurements", {}, "vpp", 2.0, None, trace_unit="A") == "2 A"
+    assert q.fmt_result("stats", {"kind": "histogram"}, "max", 0.0123, None, trace_unit="°C") == "0.0123 °C"
+
+
+def test_readable_fluke_settings_formats_record_keys_and_values():
+    raw = {
+        "Instrument": "Fluke 123",
+        "Fluke identity": "FLUKE 123;V02.04;2009-01-12;English,French",
+        "Channel 1 label": "A",
+        "Channel 2 label": "B",
+        ":CHANnel1:COUPling": "DC",
+        ":CHANnel2:COUPling": "AC",
+        ":CHANnel1:SCALe": "0.5",
+        ":CHANnel2:SCALe": "2",
+        ":CHANnel1:POSition": "-3",
+        ":CHANnel2:POSition": "1",
+        "Fluke first sample (s from trigger)": "-2e-05",
+        "Fluke waveform clock": "20261201 193920",
+        "A range": "500 mV/div",
+        "A position": "-3.00 div",
+        "Timebase": "500 µs/div",
+        "Serial port": "COM6",
+    }
+    shown = dict(q.readable_fluke_settings(raw))
+    assert shown["Meter"] == "Fluke 123 · firmware V02.04 (2009-01-12)"
+    assert shown["A coupling"] == "DC"
+    assert shown["B coupling"] == "AC"
+    assert shown["A range"] == "500 mV/div"
+    assert shown["B range"] == "2 V/div"
+    assert shown["A position"] == "-3.00 div"
+    assert shown["B position"] == "+1.00 div"
+    assert shown["First sample"] == "-20 µs from trigger"
+    assert shown["Meter clock"] == "2026-12-01 19:39:20"
+    assert shown["Timebase"] == "500 µs/div"
+    assert shown["Serial port"] == "COM6"
+    for omitted in ("Channel 1 label", "Channel 2 label", ":CHANnel1:COUPling",
+                    ":CHANnel1:SCALe", ":CHANnel1:POSition", ":CHANnel2:POSition",
+                    "Fluke identity", "Fluke first sample (s from trigger)",
+                    "Fluke waveform clock"):
+        assert omitted not in shown
+    # no duplicate A range or A position
+    names = [k for k, _v in q.readable_fluke_settings(raw)]
+    assert names.count("A range") == 1
+    assert names.count("A position") == 1
+
+
+def test_readable_fluke_settings_an_empty_identity_keeps_the_instrument():
+    shown = dict(q.readable_fluke_settings({"Instrument": "Fluke 123", "Fluke identity": "  "}))
+    assert shown.get("Instrument") == "Fluke 123"
+    assert "Meter" not in shown
+
+
+def test_short_channel_label_fluke_fallback_without_both_channel_labels():
+    b_only = {"Instrument": "Fluke 123", "Channel 2 label": "B"}
+    assert q.short_channel_label(1, b_only) == "A"
+    assert q.short_channel_label(2, b_only) == "B"
+    assert q.short_channel_label(1, {"Channel 2 label": "B"}) == "A"
+    assert q.short_channel_label(2, {"Channel 1 label": "A"}) == "B"
+    assert q.short_channel_label(1, {"Instrument": "Hantek DSO2D15"}) == "CH1"

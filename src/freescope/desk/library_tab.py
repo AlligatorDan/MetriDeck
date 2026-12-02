@@ -13,13 +13,14 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFi
                                QVBoxLayout, QWidget)
 
 from .config import DeskConfig
-from .library import CaptureRecord, Library
+from .library import CaptureRecord, Library, group_mark
 from .listing import CaptureLister
-from .quantities import eng, points
+from .quantities import eng, points, short_channel_label
 from .swatch import channels_icon
 
-CAPTURE_HEADERS = ("Time", "Name", "Points", "Channels", "Panel timebase", "Analyses", "Notes")
-NAME_COL, NOTES_COL = 1, 6
+CAPTURE_HEADERS = ("Time", "Name", "Points", "Channels", "Panel timebase", "Analyses", "Group", "Notes")
+NAME_COL, NOTES_COL = 1, 7
+GROUP_COL = CAPTURE_HEADERS.index("Group")
 CHANNELS_COL = CAPTURE_HEADERS.index("Channels")
 SORT_ROLE = Qt.UserRole + 1
 NAME_MAX = 420                              # px: the Name column fits its longest name up to this width
@@ -75,6 +76,21 @@ class _Item(QTableWidgetItem):
         if a is not None and b is not None:
             return a < b
         return super().__lt__(other)
+
+
+def _group_key(rec: CaptureRecord) -> tuple:
+    """The default order for a row: a Capture all's members keep each other, at the instant the run started,
+    and inside a group they stay in the order of their own captures. Every row gets the same shape of key,
+    or the table cannot compare a grouped row with an ordinary one."""
+    own = rec.created_epoch_seconds
+    group = getattr(rec, "group", None)
+    if group is None:
+        return (own, "", own)
+    try:
+        started = datetime.fromisoformat(str(group.get("started"))).timestamp()
+    except (TypeError, ValueError, OSError, OverflowError):
+        started = own
+    return (started, str(group.get("id") or ""), own)
 
 
 class FoldersDialog(QDialog):
@@ -223,6 +239,32 @@ class LibraryTab(QWidget):
             if rec is not None and not rec.error:
                 it.setIcon(channels_icon(rec.channels, dark))
 
+    def _group_note(self, rec: CaptureRecord) -> str:
+        """The tooltip of a Capture all's row: what became of the whole run. Its manifest came with the
+        listing (`CaptureLister.group_notes`), so filling a row reads no file."""
+        group = getattr(rec, "group", None)
+        if group is None:
+            return ""
+        manifest = self.lister.group_notes.get(str(group.get("id")))
+        if manifest is None:
+            return f"Capture all {group.get('started', '')} - its outcome was not written"
+        captured_map = manifest.get("captured")
+        skipped_map = manifest.get("skipped")
+        warnings_map = manifest.get("warnings")
+        captured = ", ".join(str(k) for k in captured_map) if isinstance(captured_map, dict) else ""
+        skipped = ("; ".join(f"{ident}: {why}" for ident, why in skipped_map.items())
+                   if isinstance(skipped_map, dict) else "")
+        warnings = ("; ".join(f"{ident}: {why}" for ident, why in warnings_map.items())
+                    if isinstance(warnings_map, dict) else "")
+        note = f"Capture all {manifest.get('started', '')}"
+        if captured:
+            note += f" - captured {captured}"
+        if skipped:
+            note += f" - skipped {skipped}"
+        if warnings:
+            note += f" - warnings {warnings}"
+        return note
+
     def _fill_captures(self, recs: list) -> None:
         keep = self._selected()
         self._filling = True
@@ -233,12 +275,17 @@ class LibraryTab(QWidget):
             for r, rec in enumerate(recs):
                 n = sum(isinstance(e, dict) for e in rec.analyses)
                 tb = _timebase(rec.settings)
-                cells = ((rec.created_label, rec.created_epoch_seconds),
+                group = getattr(rec, "group", None)
+                # Time sorts by the group key too: that is what keeps a Capture all's members side by side in
+                # the default (newest first) order, with each row still showing its own capture time.
+                cells = ((rec.created_label, _group_key(rec)),
                          (rec.name, rec.name.lower()),
                          ("" if rec.error else points(rec.points), rec.points),
-                         (", ".join(f"CH{c}" for c in rec.channels), len(rec.channels)),
+                         (", ".join(short_channel_label(c, rec.settings) for c in rec.channels),
+                          len(rec.channels)),
                          (eng(tb, "s") + "/div" if tb else "", tb or 0.0),
                          ("" if rec.error else str(n), n),
+                         (group_mark(group), _group_key(rec)),
                          (rec.notes, rec.notes.lower()))
                 for c, (text, key) in enumerate(cells):
                     it = _Item(text)
@@ -252,6 +299,9 @@ class LibraryTab(QWidget):
                         it.setToolTip(rec.error)
                     elif c in (NAME_COL, NOTES_COL) and text:
                         it.setToolTip(text)                 # the whole text, even when the column is narrow
+                    elif c == GROUP_COL and group is not None:
+                        it.setForeground(GREY)
+                        it.setToolTip(self._group_note(rec))
                     if c == CHANNELS_COL and not rec.error:
                         it.setIcon(channels_icon(rec.channels, self._dark))
                     it.setData(Qt.UserRole, rec)

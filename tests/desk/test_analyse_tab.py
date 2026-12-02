@@ -27,8 +27,8 @@ class Rig:
         self.win.worker.status_changed.emit(GREEN)
         self.tab, self.qtbot = self.win.analyse_tab, qtbot
 
-    def save(self, cap=None, name="cap"):
-        return self.win.library.save_capture(cap or make_capture(), name=name, settings={})
+    def save(self, cap=None, name="cap", settings=None):
+        return self.win.library.save_capture(cap or make_capture(), name=name, settings=settings or {})
 
     def select(self, rec):
         """Refresh the picker and pick `rec`; wait for its load to finish."""
@@ -417,3 +417,196 @@ def test_selection_clears_events_during_run(rig):
         assert not rig.tab._events and rig.tab.table.rowCount() == 0
     finally:
         rig.tab._tasks.remove(task)
+
+
+# ---- units, A/B labels and envelopes ---------------------------------------------------------------
+
+METER_SETTINGS = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B"}
+
+
+def _bench_capture():
+    """The bench: input A in volts, input B in amperes (vdiv 0 and a sample resolution, as a Fluke trace)."""
+    cap = make_capture()
+    for ch in (1, 2):
+        unit = "V" if ch == 1 else "A"
+        cap.traces[ch] = Trace(ch, cap.traces[ch].volts, 1e6, 0.0, 0.0, sample_resolution=0.001, unit=unit)
+    return cap
+
+
+def _envelope_capture():
+    n = 2000
+    lo, hi = np.full(n, -1.0), np.full(n, 1.0)
+    return Capture({1: Trace(1, (lo + hi) / 2, 1e6, 0.0, 0.0, sample_resolution=0.001, unit="A",
+                             envelope=(lo, hi))}, True, datetime(2026, 11, 18, 10, 0, 0))
+
+
+def test_analyse_mixed_units(rig):
+    """A in volts, B in amperes: the picker, the fields and the results follow the channel's own unit."""
+    rec = rig.save(_bench_capture(), name="bench", settings=METER_SETTINGS)
+    rig.select(rec)
+    tab, combo = rig.tab, rig.tab.channel_combo
+    assert [combo.itemText(i) for i in range(combo.count())] == ["A", "B"]
+    assert tab.view.plot.getAxis("left").labelText.startswith("A (V)")
+    assert tab.view.plot.getAxis("right").labelText.startswith("B (A)")
+
+    tab.select_tool("events")
+    tab.kind_combo.setCurrentIndex(tab.kind_combo.findData("outside"))
+    assert tab.fields["outside"]["lo"].placeholderText().startswith("V")
+    assert "V" not in tab.field_caps[("outside", "lo")].text()        # today's label for a volts channel
+    combo.setCurrentIndex(combo.findData(2))
+    assert tab.fields["outside"]["lo"].placeholderText().startswith("A")
+    assert tab.field_caps[("outside", "lo")].text() == "Below (A) *"
+    tab.fields["outside"]["lo"].setText("0.2")
+    tab.fields["outside"]["hi"].setText("900m")
+    p = tab._params("events")
+    assert p["kind"] == "outside" and p["lo"] == pytest.approx(0.2) and p["hi"] == pytest.approx(0.9)
+
+    tab.select_tool("measurements")
+    rig.run()
+    rows = {tab.table.item(r, 0).text(): tab.table.item(r, 1).text() for r in range(tab.table.rowCount())}
+    assert rows["Peak-to-peak"] == "2 A" and rows["Maximum"] == "1 A"
+    combo.setCurrentIndex(combo.findData(1))                          # back to the volts input
+    rig.run()
+    rows = {tab.table.item(r, 0).text(): tab.table.item(r, 1).text() for r in range(tab.table.rowCount())}
+    assert rows["Peak-to-peak"] == "5 V" and rows["Maximum"] == "5 V"
+
+    tab.select_tool("stats")
+    tab.stat_kind_combo.setCurrentText("histogram")
+    combo.setCurrentIndex(combo.findData(2))
+    rig.run()
+    assert tab.aux_plot.getAxis("bottom").labelText == "Amps (A)"
+    combo.setCurrentIndex(combo.findData(1))
+    rig.run()
+    assert tab.aux_plot.getAxis("bottom").labelText == "Voltage (V)"   # A1: the scope keeps today's axis
+
+
+def test_analyse_disables_dbv_for_amp_trace(rig):
+    from freescope.desk.analyse_tab import TAB_TOOLS
+    rec = rig.save(_bench_capture(), name="bench", settings=METER_SETTINGS)
+    rig.select(rec)
+    bar = rig.tab.tool_tabs.tabBar()
+    spectrum = TAB_TOOLS.index("spectrum")
+    assert bar.isTabEnabled(spectrum) and bar.tabToolTip(spectrum) == ""
+    rig.tab.channel_combo.setCurrentIndex(rig.tab.channel_combo.findData(2))          # B: amperes
+    assert not bar.isTabEnabled(spectrum)
+    assert "volt" in bar.tabToolTip(spectrum).lower() and "A" in bar.tabToolTip(spectrum)
+    rig.tab.select_tool("spectrum")                        # a keyboard/programmatic switch is refused too
+    rig.tab.run_button.click()
+    assert not rig.tab.message_label.isHidden()
+    assert "volt" in rig.tab.message_label.text().lower()
+    assert rig.tab.last_result is None
+    rig.tab.channel_combo.setCurrentIndex(rig.tab.channel_combo.findData(1))
+    assert bar.isTabEnabled(spectrum)
+
+
+def test_analyse_notes_envelope_midpoint(rig):
+    rec = rig.save(_envelope_capture(), name="env", settings=METER_SETTINGS)
+    rig.select(rec)
+    assert not rig.tab.envelope_note.isHidden()
+    assert "computed on the envelope midpoint" in rig.tab.envelope_note.text()
+    plain = rig.save(make_capture(), name="plain")
+    rig.select(plain)
+    assert rig.tab.envelope_note.isHidden()
+
+
+def test_analyse_level_parsed_in_trace_unit(rig):
+    rec = rig.save(_bench_capture(), name="bench", settings=METER_SETTINGS)
+    rig.select(rec)
+    tab = rig.tab
+    tab.channel_combo.setCurrentIndex(tab.channel_combo.findData(2))          # B: amperes
+    tab.select_tool("stats")
+    tab.stat_kind_combo.setCurrentText("periods")
+    tab.level_edit.setText("2 A")
+    assert tab._params("stats") == {"kind": "periods", "level": pytest.approx(2.0)}
+    tab.level_edit.setText("500m")
+    assert tab._params("stats")["level"] == pytest.approx(0.5)
+    tab.level_edit.setText("2 V")                       # volts on an amperes channel: refused
+    with pytest.raises(ValueError):
+        tab._params("stats")
+    tab.run_button.click()
+    assert "2V" in tab.message_label.text() and tab.last_result is None
+    tab.channel_combo.setCurrentIndex(tab.channel_combo.findData(1))          # A: volts again
+    tab.level_edit.setText("2 V")
+    assert tab._params("stats") == {"kind": "periods", "level": pytest.approx(2.0)}
+
+
+def test_analyse_saved_fluke_record_uses_scope_view_scale(rig):
+    t = np.arange(500) / 1e6
+    cap = Capture({
+        1: Trace(1, 0.2 + 0.1 * np.sin(2 * np.pi * 1e3 * t), 1e6, 0.0, -0.3,
+                 sample_resolution=1e-3, unit="V"),
+    }, True)
+    settings = {**METER_SETTINGS, ":CHANnel1:SCALe": "0.5", ":CHANnel1:COUPling": "DC"}
+    rec = rig.save(cap, name="Fluke 123 A", settings=settings)
+    rig.select(rec)
+    lo, hi = rig.tab.view.plot.getPlotItem().vb.viewRange()[1]
+    assert -2.2 <= lo <= -1.95 and 1.95 <= hi <= 2.2
+    assert rig.tab.view.plot.getAxis("left").labelText.startswith("A (V)")
+
+
+def test_analyse_saved_fluke_record_uses_scope_view_position(rig):
+    t = np.arange(500) / 1e6
+    cap = Capture({
+        1: Trace(1, 0.2 + 0.1 * np.sin(2 * np.pi * 1e3 * t), 1e6, 0.0, 0.0,
+                 sample_resolution=1e-3, unit="V"),
+        2: Trace(2, 0.5 + 0.2 * np.cos(2 * np.pi * 1e3 * t), 1e6, 0.0, 0.0,
+                 sample_resolution=1e-3, unit="V"),
+    }, True)
+    settings = {
+        **METER_SETTINGS,
+        ":CHANnel1:SCALe": "0.2", ":CHANnel1:POSition": "-3", ":CHANnel1:COUPling": "DC",
+        ":CHANnel2:SCALe": "2", ":CHANnel2:POSition": "1", ":CHANnel2:COUPling": "DC",
+    }
+    rec = rig.save(cap, name="Fluke 123 A+B pos", settings=settings)
+    rig.select(rec)
+    left_lo, left_hi = rig.tab.view.plot.getPlotItem().vb.viewRange()[1]
+    right_lo, right_hi = rig.tab.view.vb2.viewRange()[1]
+    assert -0.25 <= left_lo <= -0.19 and 1.39 <= left_hi <= 1.45
+    assert -10.4 <= right_lo <= -9.9 and 5.9 <= right_hi <= 6.4
+
+
+def test_stored_analysis_with_non_numeric_channel_does_not_crash(rig):
+    import json
+
+    rec = rig.save()
+    rec = rig.win.library.add_analysis(rec, {"tool": "measurements", "channel": 1, "params": {}})
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [
+        {"tool": "measurements", "channel": "x", "params": {}},
+        {"tool": "events", "channel": [], "params": {"kind": "pulses", "width_gt": 1e-4}},
+        {"tool": "measurements", "channel": True, "params": {}},
+    ] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), "utf-8")
+
+    rig.select(rig.win.library.list_captures()[0])
+    assert rig.tab.stored_list.count() == 4
+    items = [rig.tab.stored_list.item(i).text() for i in range(rig.tab.stored_list.count())]
+    assert any("CH1" in text for text in items)
+
+
+def test_stored_analysis_with_a_numeric_string_channel_gets_the_channel_label(rig):
+    """N9: a saved `"channel": "1"` (a form the old analysis runner accepted with `int()`) must normalize
+    to 1, so it gets the capture's channel label and the channel's units exactly like the int form.
+    Booleans, lists and non-numeric strings stay unlabelled fallbacks."""
+    import json
+
+    cap = make_capture()
+    cap.traces[1] = Trace(1, cap.traces[1].volts, 1e6, 1.0, 0.0, unit="A")
+    rec = rig.save(cap=cap, name="labelled", settings={"Channel 1 label": "Loop"})
+    rec = rig.win.library.add_analysis(rec, {"tool": "stats", "channel": 1, "params": {"kind": "periods", "level": 0.5}})
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [
+        {"tool": "stats", "channel": "1", "params": {"kind": "periods", "level": 0.5}},
+        {"tool": "measurements", "channel": "x", "params": {}},
+        {"tool": "measurements", "channel": True, "params": {}},
+        {"tool": "measurements", "channel": [], "params": {}},
+    ] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), encoding="utf-8")
+
+    rig.select(rig.win.library.list_captures()[0])
+    items = [rig.tab.stored_list.item(i).text() for i in range(rig.tab.stored_list.count())]
+    # the int and the numeric string both carry the capture's label and the ampere unit
+    assert sum(1 for text in items if text == "Statistics – periods, Loop (level 500 mA)") == 2, items
+    assert any("CHx" in text for text in items)
+    assert any("CHTrue" in text for text in items)
+    assert any("CH[]" in text for text in items)

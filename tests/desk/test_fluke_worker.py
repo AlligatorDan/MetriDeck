@@ -1,0 +1,1023 @@
+"""FlukeWorker: one Fluke panel's meter, on its own QThread.
+
+The service is the in-process one of the service tests: `rig` serves a real `fluke123` slot behind a simulated
+meter on a "COM port", with real locks and real transactions, and a gate stands in front of a reply where a
+test needs one. Nothing here opens a serial port or a service process, and every wait is bounded."""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import threading
+import time
+from datetime import datetime
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
+
+from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
+from freescope.desk.worker import ScopeWorker  # noqa: E402
+from freescope.errors import DsoError, FlukeRejected  # noqa: E402
+from freescope.fake import FakeTransport  # noqa: E402
+from freescope.instruments.fluke import Fluke123  # noqa: E402
+from freescope.instruments.registry import HANTEK, instruments_path  # noqa: E402
+from freescope.service.endpoint import read_endpoint, service_dir  # noqa: E402
+from freescope.waveform import Capture  # noqa: E402
+
+from service import test_slots  # noqa: E402
+from service.conftest import wait_until  # noqa: E402
+from service.test_fluke_client import StubService  # noqa: E402
+
+rig, no_link_pauses = test_slots.rig, test_slots.no_link_pauses       # its bench; autouse: no link pauses
+remote = test_slots.remote
+FLUKE, FLUKE2 = test_slots.FLUKE, test_slots.FLUKE2
+
+METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig` has its slots
+SIGNALS = ("busy", "failed", "identity", "settings", "setup_block", "readings", "clock", "captured",
+           "capture_skipped", "capture_failed", "screenshot_saved", "setup_saved", "done", "released")
+
+
+@pytest.fixture(autouse=True)
+def _own_service_dir(tmp_path, monkeypatch):
+    """Never the owner's running service: the endpoint file of these tests lives in this test's folder."""
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+
+
+@pytest.fixture(autouse=True)
+def _registry_is_the_bench(_own_service_dir, tmp_path, monkeypatch):
+    """The instrument list a worker reads for the port of its meter: the same meters as the test service's."""
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    instruments_path().write_text(json.dumps(
+        {"format": 1, "instruments": [{"id": ident, "model": "fluke123", "port": port}
+                                      for ident, port in METERS.items()]}), encoding="utf-8")
+
+
+class Driver(QObject):
+    """Queued calls into the worker thread, the way the panel makes them."""
+
+    refresh = Signal()
+    read_setup = Signal()
+    capture = Signal(str, bool, object, object)
+    run_action = Signal(str)
+    store_setup = Signal(int)
+    recall_setup = Signal(int)
+    save_setup = Signal(str)
+    load_setup = Signal(str)
+    save_screenshot = Signal(str)
+    sync_clock = Signal()
+    ask_release = Signal()
+    override = Signal()
+    poll_readings = Signal(float)
+    stop_polling = Signal()
+    set_keypad = Signal(bool)
+
+    def __init__(self, w: FlukeWorker):
+        super().__init__()
+        for name in ("refresh", "read_setup", "run_action", "store_setup", "recall_setup", "save_setup",
+                     "load_setup", "save_screenshot", "sync_clock", "ask_release", "override",
+                     "poll_readings", "stop_polling", "set_keypad"):
+            getattr(self, name).connect(getattr(w, name))
+        self.capture.connect(w.capture)
+
+
+class Recorder(QObject):
+    """Everything the worker emits, in order, as (signal, arguments)."""
+
+    def __init__(self, w: FlukeWorker):
+        super().__init__()
+        self.events: list[tuple[str, tuple]] = []
+        for name in SIGNALS:
+            getattr(w, name).connect(getattr(self, f"_on_{name}"))
+
+    def args(self, name: str) -> list[tuple]:
+        return [arguments for signal, arguments in self.events if signal == name]
+
+    def fired(self, name: str) -> bool:
+        return any(signal == name for signal, _ in self.events)
+
+    @Slot(bool)
+    def _on_busy(self, v): self.events.append(("busy", (v,)))
+    @Slot(str)
+    def _on_failed(self, v): self.events.append(("failed", (v,)))
+    @Slot(str)
+    def _on_identity(self, v): self.events.append(("identity", (v,)))
+    @Slot(dict)
+    def _on_settings(self, v): self.events.append(("settings", (v,)))
+    @Slot(object)
+    def _on_setup_block(self, v): self.events.append(("setup_block", (v,)))
+    @Slot(dict)
+    def _on_readings(self, v): self.events.append(("readings", (v,)))
+    @Slot(object)
+    def _on_clock(self, v): self.events.append(("clock", (v,)))
+    @Slot(object, dict, object)
+    def _on_captured(self, a, b, c): self.events.append(("captured", (a, b, c)))
+    @Slot(object, str)
+    def _on_capture_skipped(self, a, b): self.events.append(("capture_skipped", (a, b)))
+    @Slot(object, str)
+    def _on_capture_failed(self, a, b): self.events.append(("capture_failed", (a, b)))
+    @Slot(str)
+    def _on_screenshot_saved(self, v): self.events.append(("screenshot_saved", (v,)))
+    @Slot(str)
+    def _on_setup_saved(self, v): self.events.append(("setup_saved", (v,)))
+    @Slot(str)
+    def _on_done(self, v): self.events.append(("done", (v,)))
+    @Slot()
+    def _on_released(self): self.events.append(("released", ()))
+
+
+class StubMeter:
+    """A meter that only records what was asked of it. `refuse_once` empties into the next capture."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+        self.refuse_once: list[Exception] = []
+
+    identity = property(lambda self: "FLUKE 123;V02.04")
+
+    def hold(self, wait_s: float | None = None):
+        """A meter of its own: there is nobody to take turns with."""
+        self.calls.append(f"hold {wait_s}")
+        return contextlib.nullcontext()
+
+    def settings(self) -> dict:
+        self.calls.append("settings")
+        return {"Input": "A DC coupled"}
+
+    def readings(self) -> dict:
+        self.calls.append("readings")
+        return {"A.main": 1.0, "A.sub": None}
+
+    def setup(self):
+        self.calls.append("setup")
+        return "SETUP-BLOCK"
+
+    def capture(self, channels: str = "A", *, minmax: bool = False):
+        self.calls.append(f"capture {channels} minmax={minmax}")
+        if self.refuse_once:
+            raise self.refuse_once.pop(0)
+        return Capture({}, True, None), {"Instrument": "Fluke 123"}
+
+    def auto_set(self) -> None:
+        self.calls.append("auto_set")
+
+    def arm(self) -> None:
+        self.calls.append("arm")
+
+    def store_setup(self, register: int) -> None:
+        self.calls.append(f"store_setup {register}")
+
+    def recall_setup(self, register: int) -> None:
+        self.calls.append(f"recall_setup {register}")
+
+    def save_setup(self, path):
+        self.calls.append(f"save_setup {path}")
+        return f"{path}.fluke-setup.json"
+
+    def load_setup(self, path) -> None:
+        self.calls.append(f"load_setup {path}")
+
+    def save_screenshot(self, path):
+        self.calls.append(f"save_screenshot {path}")
+        return f"{path}.png"
+
+    def sync_clock(self):
+        self.calls.append("sync_clock")
+        return datetime(2026, 11, 1, 12, 0, 0)
+
+    def clock(self):
+        self.calls.append("clock")
+        return datetime(2026, 11, 18, 9, 30, 0)
+
+    def keypad(self, locked: bool) -> None:
+        self.calls.append(f"keypad {locked}")
+
+    def power_off(self) -> None:
+        self.calls.append("power_off")
+
+    def abort(self) -> None:
+        self.calls.append("abort")
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+
+class GatedCaptureMeter(StubMeter):
+    """Its capture waits for the test, so it answers only after `shutdown()` has already begun - which is
+    what a 20 s screen transfer or a deep capture does when the window closes."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_capture = threading.Event()
+        self.gate = threading.Event()
+
+    def capture(self, channels: str = "A", *, minmax: bool = False):
+        self.in_capture.set()
+        self.gate.wait(10)
+        return super().capture(channels, minmax=minmax)
+
+
+class CutReleaseMeter(StubMeter):
+    """`override()`/`release()` like a service link, and its `release()` waits for the meter the way a real
+    one waits for the service. Only `abort()` - what `shutdown()` calls - cuts that wait short."""
+
+    def __init__(self):
+        super().__init__()
+        self.releasing = threading.Event()
+        self._cut = threading.Event()
+
+    def override(self) -> None:
+        self.calls.append("override")
+
+    def release(self) -> None:
+        self.calls.append("release")
+        self.releasing.set()
+        assert self._cut.wait(10), "nothing ever cut the connection"
+        raise ConnectionError("the connection was cut while the meter was being released")
+
+    def abort(self) -> None:
+        self.calls.append("abort")
+        self._cut.set()
+
+
+@pytest.fixture
+def workers():
+    """`workers(instrument_id, **kw)` starts a FlukeWorker; every one is shut down and joined at teardown."""
+    started = []
+
+    def make(instrument_id: str = "fluke123", **kw) -> FlukeWorker:
+        worker = FlukeWorker(instrument_id, **kw).start()
+        started.append(worker)
+        return worker
+
+    yield make
+    for worker in started:
+        worker.shutdown(5.0)
+    leaked = [worker for worker in started if not worker.qthread.isFinished()]
+    assert not leaked, f"{len(leaked)} FlukeWorker thread(s) still running after the test"
+
+
+def until(qtbot, pred, timeout: int = 5000) -> None:
+    """qtbot.waitUntil for predicates that return any truthy value."""
+    qtbot.waitUntil(lambda: bool(pred()), timeout=timeout)
+
+
+# ---- what it connects to ----------------------------------------------------------------------
+
+def test_worker_connects_for_its_own_meter(qtbot, workers):
+    """`kind="gui"`, `share=True`, `name="FreeScope"`, and the port the registry has for that instrument
+    (G1), so a GUI command can never reach another meter. A cancelled connect is one the worker is closing."""
+    seen = {}
+
+    def connect(instrument, **kw):
+        seen.update(kw, instrument=instrument)
+        return Fluke123.open(None, fake=True)
+
+    worker = workers("fluke123", connect=connect)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
+    assert seen["instrument"] == "fluke123" and seen["expect_port"] == "COM6"
+    assert (seen["kind"], seen["share"], seen["name"]) == ("gui", True, "FreeScope")
+    assert seen["cancel"].is_set() is False
+    assert callable(seen["on_socket"]) and callable(seen["on_wait"])
+    assert rec.args("identity")[0][0].startswith("FLUKE 123")
+    assert rec.args("settings") and rec.args("readings")
+    (clock,) = rec.args("clock")[0]                   # a refresh reads the clock the panel shows, too
+    assert isinstance(clock, datetime)
+    assert rec.args("failed") == []
+
+
+def test_worker_refresh_reads_the_meter_clock(qtbot, workers):
+    """A refresh reads the clock too: it is what the panel's clock label and its "Sync meter clock" bar
+    show, so without it a meter that answers perfectly still says "not read yet"."""
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    assert meter.calls == ["settings", "readings", "clock"]      # identity is answered by the hello, not asked
+    assert rec.args("clock") == [(datetime(2026, 11, 18, 9, 30, 0),)]
+    assert rec.args("failed") == []
+
+
+def test_worker_never_asks_for_another_meter(qtbot, rig, workers):
+    """The second meter of the service stays untouched while the first one's worker works."""
+    worker = workers("fluke123-2")
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
+    assert rig.port.opens == 0 and rig.port.log == []          # fluke123 on COM6 never spoke
+    assert rig.port2.opens == 1 and rig.port2.log[0] == "ID"   # fluke123-2 on COM7 did
+
+
+# ---- captures ---------------------------------------------------------------------------------
+
+def test_worker_capture_emits_captured(qtbot, workers):
+    meter = Fluke123.open(None, fake=True)
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    tag = object()
+    with qtbot.waitSignal(worker.captured, timeout=10000) as blocker:
+        drv.capture.emit("AB", False, tag, None)
+    capture, settings, got_tag = blocker.args
+    assert got_tag is tag
+    assert sorted(capture.traces) == [1, 2]
+    assert settings["Channel 1 label"] == "A" and settings["Channel 2 label"] == "B"
+    assert rec.args("capture_skipped") == [] and rec.args("failed") == []
+    until(qtbot, lambda: len(rec.args("busy")) == 2)          # the job is over, the panel may act again
+    assert rec.args("busy") == [(True,), (False,)]
+    assert rec.fired("done")
+
+
+def test_worker_hold_wait_skips_without_running(qtbot, rig, workers):
+    """The meter is held by another program: after `hold_wait_s` the request is skipped, and the holder
+    letting go later must not start it after all."""
+    holder = rig.fluke("A", share=False)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+    tag = object()
+    started = time.monotonic()
+    drv.capture.emit("A", False, tag, 0.5)
+    until(qtbot, lambda: rec.args("capture_skipped"), timeout=8000)
+    taken = time.monotonic() - started
+    assert 0.4 < taken < 3.0
+    (got_tag, reason), = rec.args("capture_skipped")
+    assert got_tag is tag and "A" in reason
+    assert rec.args("captured") == [] and rec.args("failed") == []
+    holder.close()
+    qtbot.wait(800)                                    # longer than the wait it gave up after
+    assert rec.args("captured") == []
+    assert rec.args("capture_skipped") == [(tag, reason)]
+
+
+def test_cold_worker_hold_wait_bounded(qtbot, rig, workers):
+    """The same with a worker that has never connected: connecting reads nothing from the meter, so the
+    whole request is over in about `hold_wait_s` and the meter was never opened."""
+    holder = rig.fluke("A", share=False)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+    started = time.monotonic()
+    drv.capture.emit("A", False, object(), 0.5)
+    until(qtbot, lambda: rec.args("capture_skipped"), timeout=8000)
+    assert time.monotonic() - started < 2.5
+    assert rig.port.opens == 0 and rig.port.log == []
+    assert rec.args("captured") == [] and rec.args("failed") == []
+    holder.close()
+
+
+# ---- failures, restarts and the actions the panel offers ---------------------------------------
+
+def test_worker_failure_does_not_stop_thread(qtbot, workers):
+    meter = StubMeter()
+    meter.refuse_once = [FlukeRejected("QW 11", 2, 0, "execution error")]
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("A", False, object(), None)
+    until(qtbot, lambda: rec.args("failed"), timeout=5000)
+    assert "QW 11" in rec.args("failed")[0][0]
+    assert worker.qthread.isRunning()
+    assert rec.args("busy")[-1] == (False,)
+    drv.capture.emit("A", False, object(), None)
+    until(qtbot, lambda: rec.args("captured"), timeout=5000)
+    assert len(rec.args("failed")) == 1
+    assert meter.calls[-1] == "capture A minmax=False"
+
+
+def test_worker_refusal_carries_the_capture_tag(qtbot, workers):
+    """A capture the meter refuses is answered to *that* request: a Capture all cannot wait on a bare
+    `failed`, which could be anything else the meter was doing. The panel still hears about it normally."""
+    meter = StubMeter()
+    meter.refuse_once = [FlukeRejected("QW 11", 2, 0, "execution error")]
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    tag = ("fluke123", "0f2c1a5b")
+    drv.capture.emit("AB", False, tag, 5.0)
+    until(qtbot, lambda: rec.args("capture_failed"), timeout=5000)
+    (got_tag, why), = rec.args("capture_failed")
+    assert got_tag is tag and "QW 11" in why
+    assert rec.args("captured") == [] and rec.args("capture_skipped") == []
+    assert rec.args("failed"), "the meter's refusal is still reported the way the panel shows it"
+    assert worker.qthread.isRunning()
+
+
+def test_worker_answers_a_capture_its_meter_cannot_be_reached_for(qtbot, workers):
+    """Connecting is part of the capture, and a connection failure that repeats an outage already reported is
+    not said twice: the tagged request still has to be answered, or whoever asked it waits forever."""
+    def gone(*_args, **_kwargs):
+        raise DsoError("lost connection to the scope service")
+
+    worker = workers("fluke123", connect=gone)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("failed"), timeout=5000)       # the outage, reported once
+    tag = ("fluke123", "0f2c1a5b")
+    drv.capture.emit("AB", False, tag, 5.0)
+    until(qtbot, lambda: rec.args("capture_failed"), timeout=5000)
+    (got_tag, why), = rec.args("capture_failed")
+    assert got_tag is tag and "scope service" in why
+    assert rec.args("captured") == [] and rec.args("capture_skipped") == []
+    assert len(rec.args("failed")) == 1, "the same outage was reported to the panel twice"
+    assert worker.qthread.isRunning()
+
+
+def test_worker_reconnects_after_service_restart(qtbot, rig, make_service, workers):
+    """A service that comes back under the same endpoint: the next call connects again, by itself."""
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
+    rig.service.stop()
+    # both services live in this process, so the old one removes its endpoint file a moment later: wait for
+    # that, or the new service's file is the one it removes
+    wait_until(lambda: read_endpoint(service_dir()) is None, timeout=10)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("failed"), timeout=10000)
+    (why,), = rec.args("failed")
+    assert "service" in why                 # the service went away: nothing we asked was wrong
+    make_service(lambda resource, ms: FakeTransport(), instruments=[HANTEK, FLUKE, FLUKE2],
+                 open_fluke_link=rig.bench.open)
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("done")) == 2, timeout=15000)   # the whole refresh, not only its first read
+    assert worker.qthread.isRunning() and len(rec.args("failed")) == 1
+    assert len(rec.args("settings")) == 2 and len(rec.args("readings")) == 2   # the meter was read again
+
+
+def test_worker_runs_the_panel_actions(qtbot, workers, tmp_path):
+    """Each slot runs on the worker thread and answers with its own signal."""
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.read_setup.emit()
+    drv.run_action.emit("auto_set")
+    drv.run_action.emit("arm")
+    drv.store_setup.emit(3)
+    drv.recall_setup.emit(4)
+    drv.save_setup.emit(str(tmp_path / "bench"))
+    drv.load_setup.emit(str(tmp_path / "bench.fluke-setup.json"))
+    drv.save_screenshot.emit(str(tmp_path / "screen"))
+    drv.sync_clock.emit()
+    until(qtbot, lambda: len(rec.args("done")) >= 9, timeout=10000)
+    assert rec.args("setup_block") == [("SETUP-BLOCK",)]
+    assert rec.args("setup_saved") == [(str(tmp_path / "bench") + ".fluke-setup.json",)]
+    assert rec.args("screenshot_saved") == [(str(tmp_path / "screen") + ".png",)]
+    assert rec.args("clock") == [(datetime(2026, 11, 18, 9, 30, 0),)]
+    assert meter.calls == ["setup", "auto_set", "arm", "store_setup 3", "recall_setup 4",
+                           f"save_setup {tmp_path / 'bench'}", f"load_setup {tmp_path / 'bench.fluke-setup.json'}",
+                           f"save_screenshot {tmp_path / 'screen'}", "sync_clock", "clock"]
+    assert rec.args("failed") == []
+
+    drv.run_action.emit("close")                       # not an action the panel may ask for
+    until(qtbot, lambda: len(rec.args("failed")) == 1, timeout=5000)
+    assert "close" in rec.args("failed")[0][0]
+    assert meter.calls[-1] == "clock"
+
+
+def test_poll_readings_repeats_until_stopped(qtbot, workers):
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.poll_readings.emit(0.05)
+    until(qtbot, lambda: len(rec.args("readings")) >= 3, timeout=5000)
+    drv.stop_polling.emit()
+    # `stop_polling` is only queued: a job after it means the worker has handled it and delivered everything
+    # before it, so the count taken below cannot still grow out of a poll that was already on its way
+    drv.read_setup.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    n = len(rec.args("readings"))
+    qtbot.wait(400)
+    assert len(rec.args("readings")) == n
+    assert rec.args("failed") == []
+    assert rec.args("busy") == [(True,), (False,)]            # only that job spoke: polling never says "busy"
+
+
+# ---- closing it --------------------------------------------------------------------------------
+
+def test_shutdown_aborts_blocked_call(qtbot, rig, workers, tmp_path):
+    """Closing the window must not wait for a 20 s screen transfer: the call is cut short from the GUI
+    thread, and the service finishes the transaction by itself."""
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+    rig.port.arm("QP 0,0")
+    drv.save_screenshot.emit(str(tmp_path / "screen"))
+    assert rig.port.entered.wait(10), "the transfer never reached the meter"
+    assert test_slots.holder_name(rig.meter_status()) == "FreeScope"
+    started = time.monotonic()
+    assert worker.shutdown() is True
+    assert time.monotonic() - started < 5.0
+    assert worker.qthread.isFinished()
+    assert rec.args("failed") == []                    # a worker being closed says nothing
+    rig.port.gate.set()                                # the service finishes the transfer it was in
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=10)
+    wait_until(lambda: rig.status()["clients"] == [], timeout=10)
+
+
+@pytest.mark.parametrize("stalled_connection", [1, 2, 3], ids=["discovery", "probe", "hello"])
+def test_shutdown_during_connect(qtbot, workers, tmp_path, stalled_connection):
+    """A connect that has not finished is cancellable too, at each of its three stages, and is not retried."""
+    service = StubService(tmp_path, protocol2=True, stall_at=stalled_connection)
+    try:
+        worker = workers()
+        drv = Driver(worker)
+        drv.refresh.emit()
+        assert service.stalled.wait(5), "the service never stalled that connection"
+        started = time.monotonic()
+        assert worker.shutdown() is True
+        assert time.monotonic() - started < 5.0
+        assert worker.qthread.isFinished()
+        time.sleep(0.3)
+        assert len(service.requests) == stalled_connection      # nothing re-connected after the shutdown
+    finally:
+        service.close()
+
+
+def test_shutdown_is_repeatable_and_needs_no_connection(qtbot, workers):
+    """An idle worker stops at once; a second call says so again (the window retries until True)."""
+    worker = workers(connect=lambda *a, **kw: StubMeter())
+    assert worker.shutdown(2.0) is True
+    assert worker.shutdown(2.0) is True
+
+
+def test_shutdown_drops_results_after_it_began(qtbot, workers):
+    """Results emitted after `shutdown()` began are dropped deliberately. The meter answers a call that was
+    already running - nothing here cuts a stub - but the panel is closing and must hear nothing of it."""
+    meter = GatedCaptureMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("A", False, object(), None)
+    until(qtbot, lambda: meter.in_capture.is_set(), timeout=10000)
+    threading.Timer(0.3, meter.gate.set).start()        # the meter answers while the window is closing
+    assert worker.shutdown(5.0) is True
+    assert worker.qthread.isFinished()
+    qtbot.wait(400)                                    # a late result would have reached the panel by now
+    assert rec.args("captured") == [] and rec.args("done") == []
+    assert rec.args("settings") == [] and rec.args("failed") == []
+
+
+def test_shutdown_cuts_a_release_that_is_not_a_job(qtbot, workers, monkeypatch):
+    """`_release_override()` runs off the override timer, not from `_run`: `shutdown()` has to cut the
+    connection it is waiting for whatever it finds, or the GUI thread waits out its whole timeout."""
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.3)
+    meter = CutReleaseMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    drv = Driver(worker)
+    drv.override.emit()
+    assert meter.releasing.wait(10), "the override timer never released the meter"
+    started = time.monotonic()
+    assert worker.shutdown(5.0) is True
+    assert time.monotonic() - started < 4.0
+    assert "abort" in meter.calls and "release" in meter.calls
+
+
+# ---- ask and override ----------------------------------------------------------------------------
+
+def test_cold_worker_override_and_release(qtbot, rig, workers, monkeypatch):
+    """Override works on a worker that has never connected, without waiting for the holder, and lets go of
+    its own accord once `OVERRIDE_KEEP_S` has passed."""
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.4)
+    rig.fluke("A", share=False)                           # another program holds the meter (`rig` lets go)
+    worker = workers()                                # cold: nothing has been asked of it yet
+    rec, drv = Recorder(worker), Driver(worker)
+    started = time.monotonic()
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    assert time.monotonic() - started < 2.0            # it never queued behind A
+    assert rig.port.opens == 0                         # and it asked the meter nothing
+    until(qtbot, lambda: rec.args("released"), timeout=5000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+    assert rec.args("failed") == []
+
+
+def test_override_released_after_the_next_action(qtbot, rig, workers, monkeypatch):
+    """A granted override is held until the next action is over, then released."""
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)
+    rig.fluke("A", share=False)                           # another program holds the meter (`rig` lets go)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    qtbot.wait(300)
+    assert rec.args("released") == []                  # still held: its keep time has not passed
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("released"), timeout=10000)
+    assert len(rec.args("identity")) == 1              # the action itself ran while we held the meter
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+
+
+def test_ask_release_reaches_the_holder(qtbot, rig, workers, monkeypatch):
+    """Ask works on a cold worker too: it needs no meter access, and the panel is told about it."""
+    holder = remote(rig, monkeypatch, instrument="fluke123", name="A", share=True)
+    asked: list[str] = []
+    holder.on_release_request(lambda who: asked.append(who["name"]))
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+    try:
+        with holder.hold():
+            drv.ask_release.emit()
+            wait_until(lambda: bool(asked), timeout=5)
+            until(qtbot, lambda: rec.args("done"), timeout=5000)
+        assert asked == ["FreeScope"]
+        assert rec.args("failed") == []
+        assert rec.args("done")[0][0]
+    finally:
+        holder.close()
+
+
+def test_no_meter_io_while_the_gui_waits(qtbot, rig, workers):
+    """The slots only queue: the calling (GUI) thread is back before the meter has answered anything."""
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+    rig.port.arm("ID")                                 # the first command of the first op stops at the meter
+    started = time.monotonic()
+    drv.refresh.emit()
+    assert time.monotonic() - started < 0.2                    # the GUI thread never entered the meter
+    assert rig.port.entered.wait(10), "the meter was not reached off the GUI thread"
+    rig.port.gate.set()
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
+
+
+# ---- what the panel asks for besides the readings ----------------------------------------------------
+
+def test_worker_locks_and_unlocks_the_keypad(qtbot, workers):
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_keypad.emit(True)
+    until(qtbot, lambda: rec.args("done"), timeout=5000)
+    assert meter.calls[-1] == "keypad True"
+    drv.set_keypad.emit(False)
+    until(qtbot, lambda: len(rec.args("done")) == 2, timeout=5000)
+    assert meter.calls[-1] == "keypad False"
+    assert rec.args("failed") == []
+
+
+def test_worker_switches_the_meter_off(qtbot, workers):
+    """`power_off` is an action the panel offers; Power on is not (a meter that is off cannot be reached)."""
+    assert "power_off" in FlukeWorker.ACTIONS
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.run_action.emit("power_off")
+    until(qtbot, lambda: rec.args("done"), timeout=5000)
+    assert rec.args("done") == [("power_off",)]
+    assert meter.calls == ["power_off"]
+    assert rec.args("failed") == []
+
+
+def test_worker_explains_a_waveform_the_meter_refuses(qtbot, workers):
+    """What the old Fluke tab told the user, told now through the worker: the meter's own words plus what
+    to change on it, never just an acknowledge number."""
+    meter = StubMeter()
+    meter.refuse_once = [FlukeRejected("QW 11", 2, 8, "not valid in the meter's present state")]
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("A", False, object(), None)
+    until(qtbot, lambda: rec.args("failed"), timeout=5000)
+    (why,), = rec.args("failed")
+    assert "not valid in the meter's present state" in why
+    assert "Roll mode" in why
+
+
+def test_worker_capture_emits_decoded_settings_not_record_keys(qtbot, workers):
+    meter = Fluke123.open(None, fake=True)
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("AB", False, object(), None)
+    until(qtbot, lambda: rec.args("settings"), timeout=10000)
+    (panel_settings,), = rec.args("settings")
+    assert panel_settings["A range"] == "500 mV/div"
+    assert panel_settings["Timebase"] == "500 µs/div"
+    for forbidden in (":CHANnel1:COUPling", ":CHANnel1:SCALe", "Channel 1 label",
+                      "Fluke identity", "Fluke first sample (s from trigger)",
+                      "Fluke waveform clock", "Instrument"):
+        assert forbidden not in panel_settings
+
+
+@pytest.mark.parametrize("command, letter", [
+    ("QW 10", "A"), ("QW 11", "A"), ("QW 20", "B"), ("QW 21", "B"),
+])
+def test_worker_explains_refused_waveform_naming_the_asked_input(qtbot, workers, command, letter):
+    meter = StubMeter()
+    meter.refuse_once = [FlukeRejected(command, 2, 0, "execution error")]
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("B" if letter == "B" else "A", False, object(), None)
+    until(qtbot, lambda: rec.args("failed"), timeout=5000)
+    (why,), = rec.args("failed")
+    assert why.startswith(f"The meter refused to send input {letter}'s waveform.")
+    assert "Roll mode" in why
+    assert "execution error" in why and command in why
+
+
+# ---- F1: immutable config/port binding across cold connect and reconnect ----------------------------
+
+def _write_registry(entries: list[tuple[str, str]]) -> None:
+    instruments_path().write_text(json.dumps(
+        {"format": 1, "instruments": [{"id": ident, "model": "fluke123", "port": port}
+                                      for ident, port in entries]}), encoding="utf-8")
+
+
+def test_worker_cold_refuses_external_same_id_port_replacement(qtbot, make_service, workers):
+    """External COM6->COM8 replacement before a cold worker connects: Clear memories and Power off must be
+    refused and never reach COM8."""
+    from freescope.instruments.registry import InstrumentConfig
+
+    com8 = InstrumentConfig("fluke123", "fluke123", "COM8")
+    ports = {("fluke123", "COM6"): test_slots.MeterPort(), ("fluke123", "COM8"): test_slots.MeterPort()}
+
+    def open_link(cfg):
+        port = ports[(cfg.id, cfg.port)]
+        def open_port(*a, **kw):
+            port.is_open = True
+            port.opens += 1
+            port.baudrate = 1200
+            return port
+        link = test_slots.SerialLink(cfg.port, open_port=open_port)
+        link.open()
+        return link
+
+    _write_registry([("fluke123", "COM6")])
+    worker = workers(InstrumentConfig("fluke123", "fluke123", "COM6"))
+    rec, drv = Recorder(worker), Driver(worker)
+
+    _write_registry([("fluke123", "COM8")])
+    make_service(lambda resource, ms: FakeTransport(), instruments=[HANTEK, com8],
+                 open_fluke_link=open_link)
+    drv.run_action.emit("clear_memory")
+    until(qtbot, lambda: len(rec.args("failed")) >= 1, timeout=5000)
+    drv.run_action.emit("power_off")
+    until(qtbot, lambda: len(rec.args("failed")) >= 2, timeout=5000)
+
+    assert "COM8" in rec.args("failed")[0][0] and "COM6" in rec.args("failed")[0][0]
+    assert ports[("fluke123", "COM8")].opens == 0
+    assert ports[("fluke123", "COM8")].log == []
+    assert rec.args("done") == []
+
+
+def test_worker_reconnect_refuses_external_same_id_port_replacement(qtbot, make_service, workers):
+    """External COM6->COM8 replacement after a worker connected and lost its service: reconnect must still
+    require COM6 and never reach COM8."""
+    from freescope.instruments.registry import InstrumentConfig
+
+    com6 = InstrumentConfig("fluke123", "fluke123", "COM6")
+    com8 = InstrumentConfig("fluke123", "fluke123", "COM8")
+    ports = {("fluke123", "COM6"): test_slots.MeterPort(), ("fluke123", "COM8"): test_slots.MeterPort()}
+
+    def open_link(cfg):
+        port = ports[(cfg.id, cfg.port)]
+        def open_port(*a, **kw):
+            port.is_open = True
+            port.opens += 1
+            port.baudrate = 1200
+            return port
+        link = test_slots.SerialLink(cfg.port, open_port=open_port)
+        link.open()
+        return link
+
+    _write_registry([("fluke123", "COM6")])
+    svc1, _ = make_service(lambda resource, ms: FakeTransport(), instruments=[HANTEK, com6],
+                           open_fluke_link=open_link)
+    worker = workers("fluke123")
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("done")) == 1, timeout=10000)
+    assert ports[("fluke123", "COM6")].opens == 1
+
+    svc1.stop()
+    wait_until(lambda: read_endpoint(service_dir()) is None, timeout=10)
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("failed")) == 1, timeout=5000)
+
+    _write_registry([("fluke123", "COM8")])
+    make_service(lambda resource, ms: FakeTransport(), instruments=[HANTEK, com8],
+                 open_fluke_link=open_link)
+
+    drv.run_action.emit("clear_memory")
+    until(qtbot, lambda: len(rec.args("failed")) >= 2, timeout=5000)
+    drv.run_action.emit("power_off")
+    until(qtbot, lambda: len(rec.args("failed")) >= 3, timeout=5000)
+
+    assert "COM8" in rec.args("failed")[1][0] and "COM6" in rec.args("failed")[1][0]
+    assert "COM8" in rec.args("failed")[2][0] and "COM6" in rec.args("failed")[2][0]
+    assert ports[("fluke123", "COM8")].opens == 0
+    assert ports[("fluke123", "COM8")].log == []
+
+
+# ---- F2: bounded acquisition wait and independent holder-management requests ----------------------
+
+def test_ordinary_io_acquisition_is_bounded_when_held(qtbot, rig, workers, monkeypatch):
+    """Refresh while another client holds the meter fails after the acquisition bound with a clear message."""
+    monkeypatch.setattr(FlukeWorker, "ACQUIRE_WAIT_S", 0.3, raising=False)
+    holder = rig.fluke("A", share=False)
+    try:
+        worker = workers()
+        rec, drv = Recorder(worker), Driver(worker)
+        started = time.monotonic()
+        drv.refresh.emit()
+        until(qtbot, lambda: rec.args("failed"), timeout=2500)
+        assert time.monotonic() - started < 2.0
+        (why,), = rec.args("failed")
+        assert "A" in why and "still has the meter" in why
+        assert rig.port.opens == 0
+    finally:
+        holder.close()
+
+
+def test_ask_and_override_complete_promptly_right_after_refresh_while_held(qtbot, rig, workers, monkeypatch):
+    """While another client holds the meter and Refresh is already queued waiting, Ask to release and
+    Override still complete promptly without waiting behind Refresh."""
+    monkeypatch.setattr(FlukeWorker, "ACQUIRE_WAIT_S", 10.0, raising=False)
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)
+    holder = remote(rig, monkeypatch, instrument="fluke123", name="A", share=True)
+    asked: list[str] = []
+    holder.on_release_request(lambda who: asked.append(who["name"]))
+    try:
+        with holder.hold():
+            worker = workers()
+            rec, drv = Recorder(worker), Driver(worker)
+            drv.refresh.emit()
+            wait_until(lambda: any(w["name"] == "FreeScope" for w in rig.meter_status()["waiting"]), timeout=5)
+
+            t0 = time.monotonic()
+            drv.ask_release.emit()
+            wait_until(lambda: asked == ["FreeScope"], timeout=2.0)
+            assert time.monotonic() - t0 < 1.5
+
+            t1 = time.monotonic()
+            drv.override.emit()
+            until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=2000)
+            assert time.monotonic() - t1 < 1.5
+    finally:
+        holder.close()
+
+
+# ---- N1: the override releases the connection the service actually granted -------------------------
+
+def test_override_releases_the_granted_connection_after_ask_during_an_action(qtbot, rig, workers, monkeypatch):
+    """N1: Override grants the hold to the control connection; the action adopts it. An Ask during that
+    action makes a fresh control connection, and the release at the action's end must still land on the
+    connection that was granted - not the new one. Afterwards the slot is free and the idle close brings
+    the simulated meter back to 1200 baud."""
+    from freescope.service import slots
+
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)   # only the finished action can release
+    monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
+    rig.fluke("A", share=False)                                 # another program holds the meter
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+
+    drv.override.emit()                                         # the hold is granted to the ctrl connection
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
+
+    rig.port.arm("ID")                                          # the action adopts that connection...
+    drv.refresh.emit()
+    assert rig.port.entered.wait(10), "refresh never reached the simulated meter"
+
+    drv.ask_release.emit()                                      # ...and Ask replaces the ctrl connection
+    until(qtbot, lambda: worker._ctrl_meter is not None, timeout=5000)
+
+    rig.port.gate.set()                                         # the action ends: its release must land
+    until(qtbot, lambda: rec.args("released"), timeout=10000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+    wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
+    assert rec.args("failed") == []
+
+
+def test_ask_and_second_override_during_an_action_do_not_lose_the_release(qtbot, rig, workers, monkeypatch):
+    """N1: Ask and a second Override arrive while an action runs on the adopted (granted) connection.
+    The granted release must not be redirected or lost; afterwards the slot is free and the fake meter's
+    idle close runs, restoring 1200 baud."""
+    from freescope.service import slots
+
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)   # only the finished action can release
+    monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
+    rig.fluke("A", share=False)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
+
+    rig.port.arm("ID")                                          # the action adopts the granted link...
+    drv.refresh.emit()
+    assert rig.port.entered.wait(10), "refresh never reached the simulated meter"
+
+    drv.ask_release.emit()                                      # a fresh control connection appears
+    until(qtbot, lambda: worker._ctrl_meter is not None, timeout=5000)
+    drv.override.emit()                                         # and the second Override arrives mid-action
+
+    rig.port.gate.set()
+    until(qtbot, lambda: rec.args("released"), timeout=10000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+    wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
+
+
+def test_second_override_after_action_with_prior_ask_releases_and_restores_1200(qtbot, rig, workers, monkeypatch):
+    """N1: Ask during an action on the adopted connection, then after the action frees the slot, another
+    holder takes it and a second Override runs on the Ask-created control socket. Both holds are released
+    and idle close restores 1200 baud."""
+    from freescope.service import slots
+
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.5)
+    monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
+    rig.fluke("A", share=False)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
+
+    rig.port.arm("ID")
+    drv.refresh.emit()
+    assert rig.port.entered.wait(10), "refresh never reached the simulated meter"
+
+    drv.ask_release.emit()
+    until(qtbot, lambda: worker._ctrl_meter is not None, timeout=5000)
+    rig.port.gate.set()
+    until(qtbot, lambda: rec.args("released"), timeout=5000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+
+    rig.fluke("B", share=False)
+    wait_until(lambda: test_slots.holder_name(rig.meter_status()) == "B", timeout=5)
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: len(rec.args("released")) >= 2, timeout=5000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+    wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
+    assert rec.args("failed") == []
+
+
+def test_second_override_timer_not_stopped_by_stale_release_stop(qtbot, rig, workers, monkeypatch):
+    """P1: Ask creates a second control connection, a second Override is queued while control's event
+    queue is gated, and the I/O action releases the first grant (queuing its timer stop after the second
+    Override). When control unblocks, it grants the second Override and starts its timer, then delivers the
+    first grant's stale stop. With no following action, the second grant must still time out and release,
+    freeing the slot and letting idle close return the simulated meter to 1200 baud."""
+    from freescope.service import slots
+
+    class CtrlGate(QObject):
+        trigger = Signal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.gate = threading.Event()
+
+        @Slot()
+        def block(self) -> None:
+            self.entered.set()
+            self.gate.wait(10)
+
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.4)
+    monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
+    rig.fluke("A", share=False)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+
+    # 1. First Override granted on initial control connection; action adopts it and blocks on meter.
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
+
+    rig.port.arm("ID")
+    drv.refresh.emit()
+    assert rig.port.entered.wait(10), "refresh never reached the simulated meter"
+
+    # 2. Ask creates a second control connection; wait until Ask finishes on control.
+    drv.ask_release.emit()
+    until(qtbot, lambda: worker._ctrl_meter is not None and len(rec.args("done")) >= 2, timeout=5000)
+
+    # 3. Gate control's event queue so Override 2 queues ahead of grant 1's stale timer stop.
+    ctrl_gate = CtrlGate()
+    ctrl_gate.moveToThread(worker._ctrl_thread)
+    ctrl_gate.trigger.connect(ctrl_gate.block)
+    try:
+        ctrl_gate.trigger.emit()
+        assert ctrl_gate.entered.wait(5), "control thread did not enter the gate"
+
+        drv.override.emit()                                     # queued ahead of stale stop
+        rig.port.gate.set()                                     # I/O action releases grant 1
+        until(qtbot, lambda: len(rec.args("released")) == 1, timeout=5000)
+        wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+
+        rig.fluke("B", share=False)                             # another client takes the freed slot
+        wait_until(lambda: test_slots.holder_name(rig.meter_status()) == "B", timeout=5)
+
+        ctrl_gate.gate.set()                                    # control runs Override 2, then stale stop 1
+        until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+
+        # No following action: Override 2's timer must still fire after OVERRIDE_KEEP_S.
+        until(qtbot, lambda: len(rec.args("released")) >= 2, timeout=5000)
+        wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+        wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
+        assert rec.args("failed") == []
+    finally:
+        ctrl_gate.gate.set()
+        rig.port.gate.set()

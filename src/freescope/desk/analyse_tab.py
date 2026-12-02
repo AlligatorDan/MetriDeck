@@ -112,6 +112,10 @@ class AnalyseTab(QWidget):
         self.hint_label = QLabel(NO_CAPTURES)
         self.hint_label.setWordWrap(True)
         self.hint_label.hide()
+        self.envelope_note = QLabel("This record holds min/max pairs, so the numbers here are computed on "
+                                    "the envelope midpoint; the plot shows the band around it.")
+        self.envelope_note.setWordWrap(True)
+        self.envelope_note.hide()
         self.stored_list = QListWidget()
         self.stored_list.setToolTip("Analyses stored with this capture. Reports re-run each of them.")
         self.remove_button = QPushButton("Remove from capture")
@@ -141,6 +145,7 @@ class AnalyseTab(QWidget):
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.addWidget(self.hint_label)
+        ll.addWidget(self.envelope_note)
         ll.addLayout(form)
         ll.addWidget(self.tool_tabs)
         ll.addWidget(self.run_button)
@@ -194,6 +199,7 @@ class AnalyseTab(QWidget):
         form.addRow("Polarity", self.polarity_combo)
         lay.addLayout(form)
         self.kind_stack = QStackedWidget()
+        self.field_caps: dict[tuple[str, str], QLabel] = {}     # the field captions, to follow the trace's unit
         for kind in analyses.EVENT_KINDS:
             w, f = QWidget(), QFormLayout()
             w.setLayout(f)
@@ -201,8 +207,10 @@ class AnalyseTab(QWidget):
             for name, label, unit, required in EVENT_FIELDS[kind]:
                 e = QLineEdit()
                 e.setPlaceholderText((unit or "number") + ("" if required else " (optional)"))
-                f.addRow(label + (" *" if required else ""), e)
+                cap = QLabel(label + (" *" if required else ""))
+                f.addRow(cap, e)
                 self.fields[kind][name] = e
+                self.field_caps[(kind, name)] = cap
             self.kind_stack.addWidget(w)
         lay.addWidget(self.kind_stack)
         self.kind_combo.currentIndexChanged.connect(self._on_kind)
@@ -235,7 +243,8 @@ class AnalyseTab(QWidget):
         self.level_edit, self.bins_edit = QLineEdit(), QLineEdit()
         self.level_edit.setPlaceholderText("V (optional)")
         self.bins_edit.setPlaceholderText("count (optional)")
-        form.addRow("Level", self.level_edit)
+        self.level_cap = QLabel("Level")
+        form.addRow(self.level_cap, self.level_edit)
         form.addRow("Bins", self.bins_edit)
         self.stat_kind_combo.currentIndexChanged.connect(self._on_stat_kind)
         self._on_stat_kind()
@@ -280,7 +289,7 @@ class AnalyseTab(QWidget):
                 text = self.fields[kind][name].text().strip()
                 if text:
                     try:
-                        p[name] = qty.parse_typed(text, field_unit)
+                        p[name] = qty.parse_typed(text, self._field_unit(field_unit))
                     except ValueError as e:
                         raise ValueError(f"{label}: {e}") from e
                 elif required:
@@ -293,7 +302,7 @@ class AnalyseTab(QWidget):
                 p["polarity"] = self.stat_polarity_combo.currentText()
             try:
                 if kind != "histogram" and self.level_edit.text().strip():
-                    p["level"] = qty.parse_typed(self.level_edit.text(), "V")
+                    p["level"] = qty.parse_typed(self.level_edit.text(), self._unit())
                 if kind == "histogram" and self.bins_edit.text().strip():
                     p["bins"] = int(self.bins_edit.text().strip())
             except ValueError as e:
@@ -303,6 +312,42 @@ class AnalyseTab(QWidget):
             return {"window": self.window_combo.currentText(), "unit": self.unit_combo.currentText(),
                     "peaks": self.peaks_spin.value(), "harmonics": self.harmonics_spin.value()}
         return {}
+
+    # ---- the unit of the channel being analysed -----------------------------------------------------
+    def _unit(self, ch=None) -> str:
+        """What this channel is measured in: 'V' on the scope, 'A' or '°C' on a meter."""
+        if ch is None:
+            ch = self.channel_combo.currentData()
+        if self._cap is None or not isinstance(ch, int) or isinstance(ch, bool) or ch not in self._cap.traces:
+            return "V"
+        return self._cap.traces[ch].unit
+
+    def _field_unit(self, field_unit: str) -> str:
+        """A field's unit: the ones written for volts mean whatever the channel is measured in."""
+        return self._unit() if field_unit == "V" else field_unit
+
+    def _apply_units(self) -> None:
+        """Put the channel's unit on the fields, and grey out the tools that only work on volts."""
+        u = self._unit()
+        for kind, specs in EVENT_FIELDS.items():
+            for name, label, field_unit, required in specs:
+                shown = u if field_unit == "V" else field_unit
+                self.field_caps[(kind, name)].setText(label + (f" ({u})" if shown != "V" and field_unit == "V"
+                                                               else "") + (" *" if required else ""))
+                self.fields[kind][name].setPlaceholderText((shown or "number")
+                                                           + ("" if required else " (optional)"))
+        self.level_cap.setText("Level" if u == "V" else f"Level ({u})")
+        self.level_edit.setPlaceholderText("V (optional)" if u == "V" else f"{u} (optional)")
+        self._update_spectrum_tab()
+
+    def _update_spectrum_tab(self) -> None:
+        """A spectrum is dBV, Vrms or V: no use for a channel that is not in volts."""
+        u = self._unit()
+        index = TAB_TOOLS.index("spectrum")
+        bar = self.tool_tabs.tabBar()
+        bar.setTabEnabled(index, u == "V")
+        bar.setTabToolTip(index, "" if u == "V" else "A spectrum (dBV, Vrms or V) is only for voltage traces "
+                                                     f"(this input is in {u})")
 
     # ---- picker --------------------------------------------------------------------------------
     def refresh(self) -> None:
@@ -348,16 +393,23 @@ class AnalyseTab(QWidget):
         self.view.clear()
         self.view.set_info()
         self.channel_combo.clear()
+        self.envelope_note.hide()
         self._clear_results()
         if rec is not None:
             for ch in rec.channels:
-                self.channel_combo.addItem(channel_icon(ch, self._dark), f"CH{ch}", ch)
+                name = qty.short_channel_label(ch, rec.settings)
+                self.channel_combo.addItem(channel_icon(ch, self._dark), name, ch)
+                if name != f"CH{ch}":
+                    self.channel_combo.setItemData(self.channel_combo.count() - 1,
+                                                   f"Channel {ch} of this capture", Qt.ToolTipRole)
             self._start("load", rec.load_capture)
+        self._apply_units()
         self._fill_stored()
         self._update_run()
 
     def _on_channel(self, _i: int) -> None:
         self.view.set_emphasis(self.channel_combo.currentData())
+        self._apply_units()
         if self._cap is not None:
             self.view.reset_view()                  # a zoom on the other channel's event no longer applies
         self._on_tool()
@@ -389,15 +441,23 @@ class AnalyseTab(QWidget):
     # ---- analyses stored with the capture --------------------------------------------------------
     def _fill_stored(self) -> None:
         self.stored_list.clear()
+        settings = self._rec.settings if self._rec is not None else None
         for e in (self._rec.analyses if self._rec is not None else []):
             if not isinstance(e, dict):
                 continue
-            item = QListWidgetItem(qty.describe(e.get("tool"), e.get("params"), e.get("channel")))
-            detail = qty.describe_params(e.get("params"))
+            raw_ch = e.get("channel")
+            ch = qty.normalize_channel(raw_ch)
+            is_int_ch = ch is not None
+            label = qty.short_channel_label(ch, settings) if is_int_ch else None
+            tool = e.get("tool")
+            tool_name = tool if isinstance(tool, str) else str(tool or "unknown")
+            params = e.get("params") if isinstance(e.get("params"), dict) else None
+            item = QListWidgetItem(qty.describe(tool_name, params, ch if is_int_ch else raw_ch, label=label))
+            detail = qty.describe_params(params, self._unit(ch) if is_int_ch else "V")
             if detail:
                 item.setText(f"{item.text()} ({detail})")
             item.setData(Qt.UserRole, e)
-            item.setIcon(channel_icon(e.get("channel"), self._dark))
+            item.setIcon(channel_icon(ch if is_int_ch else None, self._dark))
             self.stored_list.addItem(item)
         self.remove_button.setEnabled(False)
 
@@ -440,6 +500,9 @@ class AnalyseTab(QWidget):
                 self.view.set_capture_info(rec.name if rec else None, value, rec.settings if rec else None)
                 self.view.set_emphasis(self.channel_combo.currentData())
                 self.view.show_capture(value)
+                self.envelope_note.setVisible(any(t.envelope is not None for t in value.traces.values()))
+                self._apply_units()
+                self._fill_stored()
                 self._on_tool()
         self._update_run()
 
@@ -452,14 +515,18 @@ class AnalyseTab(QWidget):
         if self._cap is None or self._tasks:
             return
         tool = TAB_TOOLS[self.tool_tabs.currentIndex()]
+        ch = self.channel_combo.currentData()
+        if ch is None:
+            self._show_error("This capture has no channels")
+            return
+        if tool == "spectrum" and self._unit(ch) != "V":
+            self._show_error(f"A spectrum (dBV, Vrms or V) is only for voltage traces "
+                             f"(this input is in {self._unit(ch)}).")
+            return
         try:
             params = self._params(tool)
         except ValueError as e:
             self._show_error(str(e))
-            return
-        ch = self.channel_combo.currentData()
-        if ch is None:
-            self._show_error("This capture has no channels")
             return
         self._clear_results()
         trace = self._cap.channel(int(ch))
@@ -546,11 +613,12 @@ class AnalyseTab(QWidget):
 
     def _show_result(self, res) -> None:
         self._aux_channel = res.channel
+        unit = self._unit(res.channel)
         if res.events is not None:
             self._events = res.events
             width_name, value_name = _EVENT_COLUMNS.get(res.params.get("kind"), ("Width", "Value"))
             self._fill(["#", "Time", width_name, value_name],
-                       [(str(i), qty.eng(e.time, "s"), qty.eng(e.width, "s"), qty.eng(e.value, "V"))
+                       [(str(i), qty.eng(e.time, "s"), qty.eng(e.width, "s"), qty.eng(e.value, unit))
                         for i, e in enumerate(res.events, 1)])
             return
         colour = self._colours.get(res.channel, "#888888")
@@ -565,13 +633,14 @@ class AnalyseTab(QWidget):
                 self._limit_aux_x((math.log10(sp.freq[1]), math.log10(sp.freq[-1])))
             self.aux_plot.show()
             return
-        self._fill(["Quantity", "Value"], [(qty.label(k), qty.fmt_result(res.tool, res.params, k, v, res.summary))
-                                            for k, v in res.summary.items()])
+        self._fill(["Quantity", "Value"],
+                   [(qty.label(k), qty.fmt_result(res.tool, res.params, k, v, res.summary, trace_unit=unit))
+                    for k, v in res.summary.items()])
         if res.histogram is not None:
             edges, counts = res.histogram
             self.aux_plot.setLogMode(x=False, y=False)
             self._limit_aux_x(None)
-            self.aux_plot.setLabel("bottom", "Voltage (V)")
+            self.aux_plot.setLabel("bottom", "Voltage (V)" if unit == "V" else qty.axis_title(unit))
             self.aux_plot.setLabel("left", "Samples")
             self.aux_plot.addItem(pg.BarGraphItem(x=(edges[:-1] + edges[1:]) / 2, height=counts,
                                                   width=float(np.min(np.diff(edges))) * 0.9, brush=colour))

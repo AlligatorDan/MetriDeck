@@ -2,7 +2,7 @@
 import calendar
 import time
 
-from freescope.desk.status import StatusView, view
+from freescope.desk.status import StatusView, instrument_view, view
 
 ME = 999
 SINCE = calendar.timegm((2026, 11, 18, 14, 32, 5, 0, 0, 0))     # 14:32 UTC
@@ -12,8 +12,17 @@ def _status(holder=None, clients=(), usb="open"):
     return {"usb": usb, "resource": "USB0::fake", "holder": holder, "waiting": [], "clients": list(clients)}
 
 
-def _client(name, pid, kind="client", share=False, cid=1):
-    return {"id": cid, "name": name, "pid": pid, "kind": kind, "share": share}
+def _slot_public(state="closed", error=None, identity=None, holder=None, since=None, retiring=False):
+    """One entry of a protocol-2 status's `instruments` dict: the meter's slot, as the service publishes it."""
+    return {"id": "fluke123", "model": "fluke123", "port": "COM6", "state": state, "error": error,
+            "identity": identity, "holder": holder, "since": since, "waiting": [], "retiring": retiring}
+
+
+def _client(name, pid, kind="client", share=False, cid=1, instrument=None):
+    client = {"id": cid, "name": name, "pid": pid, "kind": kind, "share": share}
+    if instrument is not None:                      # a protocol-2 status says which instrument it is on
+        client["instrument"] = instrument
+    return client
 
 
 def test_status_texts(monkeypatch):
@@ -62,3 +71,54 @@ def test_gui_holders_do_not_block_scope_use(monkeypatch):
 def test_own_share_client_does_not_lock_settings():
     st = _status(clients=[_client("FreeScope", ME, "gui", share=True)])
     assert view(st, ME).settings_locked_by is None
+
+
+# ---- a protocol-2 status: every instrument ---------------------------------------------------
+
+def test_view_ignores_fluke_share_clients():
+    """A meter's share client does not lock the scope's settings; a client of the Hantek (or of no named
+    instrument, as a protocol-1 connection has) still does."""
+    fluke_only = _status(clients=[_client("FreeScope", ME, "gui", share=True, cid=1, instrument="hantek"),
+                                  _client("fluke-tool", 77, share=True, cid=2, instrument="fluke123")])
+    shown = view(fluke_only, ME)
+    assert shown.settings_locked_by is None
+    assert (shown.color, shown.can_use_scope) == ("green", True)
+
+    hantek = _status(clients=[_client("notebook", 77, share=True, cid=2, instrument="hantek")])
+    assert view(hantek, ME).settings_locked_by == "notebook (PID 77)"
+    old = _status(clients=[_client("script", 78, share=True, cid=3)])
+    assert view(old, ME).settings_locked_by == "script (PID 78)"
+
+
+def test_instrument_view_states(monkeypatch):
+    """One `instruments` entry of a protocol-2 status, for the instrument list and the meter panels."""
+    monkeypatch.setattr(time, "localtime", time.gmtime)            # "since" is shown in local time
+
+    gone = instrument_view(None, ME)                              # no service, older service, not loaded yet
+    assert (gone.color, gone.text) == ("red", "Not available")
+    assert gone.can_use_scope is False and gone.reason == gone.text
+
+    retiring = instrument_view(_slot_public(state="open", retiring=True), ME)
+    assert (retiring.color, retiring.text) == ("amber", "Being removed")
+    assert retiring.can_use_scope is False and retiring.reason == retiring.text
+
+    broken = instrument_view(_slot_public(state="error", error="Access is denied for COM6"), ME)
+    assert (broken.color, broken.text) == ("red", "Access is denied for COM6")
+    # every operation opens the port again: the panel keeps Refresh/Retry live
+    assert broken.can_use_scope is True and broken.reason is None
+
+    held = _slot_public(state="open", identity="FLUKE 123;V02.04",
+                        holder=_client("pytest", 4120, instrument="fluke123"), since=SINCE)
+    taken = instrument_view(held, ME)
+    assert taken.color == "amber"
+    assert taken.text == "In use by pytest (PID 4120) since 14:32"
+    assert taken.holder == held["holder"]
+    assert taken.can_use_scope is False and taken.reason == "waiting for pytest"
+
+    other_gui = instrument_view(_slot_public(holder=_client("FreeScope", 5, "gui"), since=SINCE), ME)
+    assert other_gui.color == "amber" and other_gui.can_use_scope is True and other_gui.reason is None
+
+    for state in ("closed", "open"):                              # idle-closed, and open with nobody holding
+        free = instrument_view(_slot_public(state=state), ME)
+        assert (free.color, free.text) == ("green", "Free")
+        assert free.can_use_scope is True and free.reason is None and free.holder is None

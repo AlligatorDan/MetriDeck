@@ -10,13 +10,15 @@ from datetime import datetime
 
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, Qt, QUrl, Signal
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
                            QPixmap)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QDialog, QDialogButtonBox,
                                QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
                                QPushButton, QScrollArea, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
+from ..instruments.models import MODELS
+from ..instruments.registry import HANTEK
 from ..qt_gc import collect_garbage_on_gui_thread  # noqa: F401 - re-exported (moved to freescope.qt_gc)
 from ..service.theme import apply_dark, apply_light
 from . import colours
@@ -24,7 +26,7 @@ from . import status as st
 from .analyse_tab import AnalyseTab
 from .capture_tab import CaptureTab
 from .config import DeskConfig
-from .fluke_tab import FlukeTab
+from .instruments_page import BENCH, InstrumentsPage
 from .library import CaptureRecord, Library
 from .library_tab import LibraryTab
 from .listing import CaptureLister
@@ -35,9 +37,12 @@ from .status import StatusView
 # the worker reconnects (auto-starting the service, or making it reopen USB) on the next action
 _RECOVERABLE = (st.SERVICE_DOWN, st.SCOPE_DOWN)
 CLOSE_DURING_CAPTURE = "A capture is in progress — close anyway? It will be discarded."
+CLOSE_RETRY_MS = 1000                 # a meter thread that will not stop: the window asks it again this often
 MESSAGE_MS = 15000
 HISTORY = 200                           # messages kept for View > Messages
-TABS = ("Capture", "Analyse", "Report", "Library", "Fluke 123")
+TABS = ("Capture", "Analyse", "Report", "Library")
+# the bench status shows the worst of its instruments: one instrument in trouble is worth looking at
+WORSE = {"green": 0, "amber": 1, "red": 2}
 
 
 def help_html() -> str:
@@ -92,6 +97,15 @@ class DeskStatusBar(QWidget):
         self._colour = "red"
         self._dark = True
         self.set_state("red", "")
+        self._sync_min_height()
+
+    def _sync_min_height(self) -> None:
+        self.setMinimumHeight(max(b.sizeHint().height() for b in (self.ask_button, self.override_button)))
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._sync_min_height()
 
     def set_state(self, colour: str, text: str, buttons: bool = False) -> None:
         self._colour = colour
@@ -113,6 +127,7 @@ class DeskStatusBar(QWidget):
         tint = colours.blend(colours.trace(c, dark), colours.WINDOW[dark], colours.APP_TINT)
         self.setStyleSheet(f"DeskStatusBar {{ background-color: {tint}; }}")
         self.override_button.setStyleSheet(f"QPushButton {{ color: {colours.text('red', dark)}; font-weight: 600; }}")
+        self._sync_min_height()
 
     def set_text(self, text: str) -> None:
         self._text.setText(text)
@@ -152,7 +167,7 @@ class MainWindow(QMainWindow):
     _override = Signal()
     _read_settings = Signal()
 
-    def __init__(self, config: DeskConfig, worker=None) -> None:
+    def __init__(self, config: DeskConfig, worker=None, make_fluke_worker=None) -> None:
         super().__init__()
         self.config = config
         self.setWindowTitle(f"FreeScope {app_version()}")
@@ -160,13 +175,26 @@ class MainWindow(QMainWindow):
         if worker is None:
             from .worker import ScopeWorker
             worker = ScopeWorker().start()
+        if make_fluke_worker is None:
+            from .fluke_worker import FlukeWorker
+
+            def make_fluke_worker(instrument):
+                return FlukeWorker(instrument).start()
+        self._make_fluke_worker = make_fluke_worker
         self.worker = worker
         self._me_pid = getattr(worker, "me_pid", os.getpid())
         self._scope_controls: list[tuple[QWidget, str]] = []
         self._settings_controls: list[tuple[QWidget, str]] = []
         self._view: StatusView | None = None
+        self._service_status: dict | None = None      # the service's own status, every instrument
         self._capturing = False
         self._cancelling = False
+        self._close_asked = False               # the close question, and the scope shutdown, happen once
+        self._close_waiting = False             # a meter thread has not stopped: the window waits for it
+        self._close_timer = QTimer(self)        # ... and asks it again on this timer
+        self._close_timer.setInterval(CLOSE_RETRY_MS)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.timeout.connect(self._retry_close)
         self._diagnostic_error = "none"
         self.messages: list[tuple[datetime, str]] = []
         self._scope_state: tuple[bool, str | None] = (True, None)
@@ -182,8 +210,11 @@ class MainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self)   # single-key shortcuts vs type-ahead, see eventFilter
         self.capture_tab = CaptureTab(worker, self.library, self.register_scope_control,
                                       self.register_settings_control)
+        # The Capture tab is the instrument list on the left and the page of the instrument it shows: the
+        # Hantek's page is today's CaptureTab, unchanged, and every meter in the instrument list gets its own.
+        self.instruments_page = InstrumentsPage(self.capture_tab, self.library, self._make_fluke_worker)
         self.tabs.removeTab(0)
-        self.tabs.insertTab(0, self.capture_tab, TABS[0])
+        self.tabs.insertTab(0, self.instruments_page, TABS[0])
         self.analyse_tab = AnalyseTab(self.library, lambda: self.current_record, self.lister)
         self.tabs.removeTab(1)
         self.tabs.insertTab(1, self.analyse_tab, TABS[1])
@@ -193,10 +224,7 @@ class MainWindow(QMainWindow):
         self.library_tab = LibraryTab(self.library, config, self.lister)
         self.tabs.removeTab(3)
         self.tabs.insertTab(3, self.library_tab, TABS[3])
-        self.fluke_tab = FlukeTab(self.library)
-        self.tabs.removeTab(4)
-        self.tabs.insertTab(4, self.fluke_tab, TABS[4])
-        for page in (self.capture_tab, self.analyse_tab, self.report_tab, self.library_tab, self.fluke_tab):
+        for page in (self.capture_tab, self.analyse_tab, self.report_tab, self.library_tab):
             _fit_page(page)
         self.analyse_tab.record_updated.connect(self._on_record_updated)
         self.analyse_tab.record_updated.connect(lambda _r: self.report_tab.refresh())    # analysis counts
@@ -210,12 +238,16 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(0)            # replacing the placeholders left the last-inserted tab current
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.analyse_tab.message.connect(self.show_message)
-        for source in (self.capture_tab, self.fluke_tab):
-            source.capture_saved.connect(self._on_capture_saved)
-            source.capture_saved.connect(self.library_tab.on_capture_saved)
-            source.capture_saved.connect(self.analyse_tab.on_capture_saved)
-            source.capture_saved.connect(self.report_tab.on_capture_saved)
-        self.fluke_tab.message.connect(self.show_message)
+        self.instruments_page.capture_saved.connect(self._on_capture_saved)
+        self.instruments_page.capture_saved.connect(self.library_tab.on_capture_saved)
+        self.instruments_page.capture_saved.connect(self.analyse_tab.on_capture_saved)
+        self.instruments_page.capture_saved.connect(self.report_tab.on_capture_saved)
+        self.instruments_page.group_finished.connect(lambda _manifest: self.lister.refresh())
+        self.instruments_page.message.connect(self.show_message)
+        self.instruments_page.selected.connect(lambda _ident: self._on_instrument_changed())
+        # The "+ Add instrument…" row: the dialog writes the instrument list and tells a running service
+        # about it, and the page follows what it changed - a new meter gets a panel, a removed one loses it.
+        self.instruments_page.add_requested.connect(self.instruments_page.open_add_dialog)
         self.capture_tab.message.connect(self.show_message)
         self.capture_tab.cancelling.connect(self._on_cancelling)
         self.capture_tab.controls_changed.connect(self._apply_controls)
@@ -239,6 +271,9 @@ class MainWindow(QMainWindow):
         self._ask_release.connect(worker.ask_release)       # queued onto the worker thread
         self._override.connect(worker.override)
         worker.status_changed.connect(self._on_status)
+        if hasattr(worker, "service_status"):         # protocol 2: the list's dots and the meter panels
+            worker.service_status.connect(self._on_service_status)
+            self._on_service_status(getattr(worker, "last_service_status", None))   # the status it already has
         worker.progress.connect(self._on_progress)
         worker.capture_finished.connect(self._on_capture_end)
         worker.failed.connect(self._on_failed)
@@ -324,16 +359,22 @@ class MainWindow(QMainWindow):
         self._act(file, "&Quit", self.close, "Ctrl+Q")
         cap = bar.addMenu("&Capture")
         ct = self.capture_tab
-        # Capture and Live work from the Capture tab only: a key press on another tab never takes the scope
-        self._capture_tab_actions = [
+        # Capture and Live work from the Hantek's page only: a key press never takes the scope for another
+        # instrument, and not while a meter or the bench view is showing
+        self._hantek_actions = [
             self._act(cap, "&Capture", lambda: ct.capture_button.isEnabled() and ct.capture_button.click(), "Space",
-                      "Take one capture (from the Capture tab)"),
+                      "Take one capture (Hantek page only)"),
             self._act(cap, "&Live on/off", lambda: ct.live_button.isEnabled() and ct.live_button.toggle(), "L",
-                      "Show the signal continuously (from the Capture tab)")]
+                      "Show the signal continuously (Hantek page only)"),
+            # a settings read takes about 25 s of the scope's time, so it is the scope's too: a key press
+            # must not start one while a meter or the bench view is showing
+            self._act(cap, "&Read settings", lambda: ct.read_button.isEnabled() and ct.read_button.click(),
+                      "Ctrl+Shift+R", "Read the scope's settings (Hantek page only)")]
+        # Cancel is not one of them: a scope capture that is running stays cancellable whatever is showing,
+        # and cancelling asks nothing new of the scope.
         self._act(cap, "C&ancel the capture",
                   lambda: ct.cancel_button.isVisible() and ct.cancel_button.isEnabled() and ct.cancel_button.click(),
                   "Esc")
-        self._act(cap, "&Read settings", lambda: ct.read_button.isEnabled() and ct.read_button.click(), "Ctrl+Shift+R")
         an = bar.addMenu("&Analyse")
         self._act(an, "&Run analysis", self._run_analysis, "Ctrl+R")
         view = bar.addMenu("&View")
@@ -379,9 +420,16 @@ class MainWindow(QMainWindow):
             f"Activity: {phase}\nLast error category: {self._diagnostic_error}")
         self.show_message("Diagnostics copied to clipboard.")
 
+    def _update_hantek_actions(self) -> None:
+        """Space and L are the scope's: they work only while the Hantek's page is what is showing."""
+        for a in getattr(self, "_hantek_actions", ()):
+            a.setEnabled(self._hantek_visible())
+
     def _plot(self):
         page = self.tabs.currentWidget()
-        if page in (self.analyse_tab, self.fluke_tab):
+        if page is self.instruments_page:
+            return self.instruments_page.visible_plot()
+        if page is self.analyse_tab:
             return page.view
         return self.capture_tab.view
 
@@ -466,8 +514,9 @@ class MainWindow(QMainWindow):
         """The app palette and every tab's own colours (at startup and on a switch)."""
         dark = theme != "light"
         (apply_dark if dark else apply_light)(QApplication.instance())
-        for w in (self.capture_tab, self.analyse_tab, self.library_tab, self.fluke_tab, self.desk_status):
+        for w in (self.capture_tab, self.analyse_tab, self.library_tab, self.desk_status):
             w.apply_theme(dark)
+        self.instruments_page.apply_theme(dark)
 
     def set_theme(self, theme: str) -> None:
         self._apply_theme(theme)
@@ -517,11 +566,10 @@ class MainWindow(QMainWindow):
     # ---- worker events --------------------------------------------------------------------
     def _on_status(self, v: StatusView) -> None:
         self._view = v
-        mine = st.is_me(v.holder, self._me_pid)
         if self._capturing:
             self.desk_status.set_state(v.color, self.desk_status.text(), buttons=False)
         else:
-            self.desk_status.set_state(v.color, v.text, buttons=v.color == "amber" and not mine)
+            self._paint_status_bar()
         enabled = v.can_use_scope or v.reason in _RECOVERABLE
         self.scope_controls_enabled(enabled, None if enabled else v.reason)
         self.capture_tab.set_connection(v.reason)
@@ -530,6 +578,72 @@ class MainWindow(QMainWindow):
             # another program held the scope, or its own changes) or the "Read settings" button.
             self._settings_asked = True
             self._start_read()
+
+    def _on_service_status(self, status: dict | None) -> None:
+        """The service's own status, which names every instrument (None: no service, or one too old to say).
+        The instrument list's dots and the meter panels come from this, not from the Hantek's `StatusView`."""
+        self._service_status = status
+        self.instruments_page.set_status(status, self._me_pid)
+        if not self._capturing:
+            self._paint_status_bar()
+
+    # ---- the instrument being shown ---------------------------------------------------------
+    def _hantek_visible(self) -> bool:
+        """The scope's own page is what the person is looking at: its keys, its menu and its status."""
+        return (self.tabs.currentWidget() is self.instruments_page
+                and self.instruments_page.current() == HANTEK.id)
+
+    def _meter_panel(self):
+        """The meter panel being shown, or None (the Hantek's page, or the bench view)."""
+        ident = self.instruments_page.current()
+        return None if ident in (HANTEK.id, BENCH) else self.instruments_page.panels.get(ident)
+
+    def _shown_status(self) -> StatusView:
+        """What the status bar shows: the selected instrument's state, or every instrument's at the bench."""
+        ident = self.instruments_page.current()
+        if ident == BENCH:
+            instruments = (self._service_status or {}).get("instruments") or {}
+            shown = [(MODELS[HANTEK.model].display_name, self._view or st.view(self._service_status, self._me_pid))]
+            for panel_ident, panel in sorted(self.instruments_page.panels.items()):
+                if panel_ident != HANTEK.id:
+                    label = self.instruments_page.display_name(panel_ident)
+                    shown.append((label, st.instrument_view(instruments.get(panel_ident), self._me_pid)))
+            colour = "green"
+            for _label, v in shown:                     # the worst of them: one problem is a problem
+                if WORSE[v.color] > WORSE[colour]:
+                    colour = v.color
+            return StatusView(colour, " · ".join(f"{label}: {v.text}" for label, v in shown),
+                              None, False, None, None)
+        if ident == HANTEK.id:
+            return self._view or st.view(self._service_status, self._me_pid)
+        panel = self.instruments_page.panels[ident]
+        view = self._meter_view(ident)
+        # a panel that failed its own request says why: the slot may still look fine, and its words are better
+        return view if panel.last_failure is None else StatusView(
+            "red", panel.last_failure, view.holder, view.can_use_scope, view.reason, None)
+
+    def _meter_view(self, ident: str) -> StatusView:
+        slot = ((self._service_status or {}).get("instruments") or {}).get(ident)
+        return st.instrument_view(slot, self._me_pid)
+
+    def _paint_status_bar(self) -> None:
+        """The status bar speaks of the instrument being shown. Ask/Override need one target, so they are not
+        offered while the bench view (which shows every instrument) is up. They follow whether someone else
+        holds the instrument, not the colour: a meter panel's own failure shows red, and that failure is
+        often the very refusal Ask/Override exist for."""
+        v = self._shown_status()
+        mine = st.is_me(v.holder, self._me_pid)
+        ident = self.instruments_page.current()
+        one = ident != BENCH
+        held = v.color == "amber"
+        if one and ident != HANTEK.id and ident in self.instruments_page.panels:
+            held = self._meter_view(ident).color == "amber"
+        self.desk_status.set_state(v.color, v.text, buttons=one and held and not mine)
+
+    def _on_instrument_changed(self) -> None:
+        if not self._capturing:
+            self._paint_status_bar()
+        self._update_hantek_actions()
 
     def _start_read(self) -> None:
         """A settings read starts: the panel says so (and can recover from a failed read), then the
@@ -542,8 +656,7 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, _i: int) -> None:
         w = self.tabs.currentWidget()
-        for a in getattr(self, "_capture_tab_actions", ()):
-            a.setEnabled(w is self.capture_tab)
+        self._update_hantek_actions()
         if w is self.report_tab or w is self.library_tab:
             w.activated()
 
@@ -606,23 +719,34 @@ class MainWindow(QMainWindow):
             self._diagnostic_error = category
 
     def _on_release_asked(self, delivered: bool) -> None:
-        holder = (self._view.holder if self._view else None) or {}
+        holder = self._shown_status().holder or {}
         name = holder.get("name", "the holder")
-        msg = (f"Asked {name} to release the scope" if delivered else
-               f"{name} doesn't respond to release requests — use Override to take the scope")
+        what = "scope" if self.instruments_page.current() == HANTEK.id else "meter"
+        msg = (f"Asked {name} to release the {what}" if delivered else
+               f"{name} doesn't respond to release requests — use Override to take the {what}")
         self.show_message(msg)
 
     def _on_ask_release(self) -> None:
-        self._ask_release.emit()
+        panel = self._meter_panel()
+        if panel is not None:
+            panel.ask_release()                       # queued onto this meter's worker
+        else:
+            self._ask_release.emit()
 
     def _on_override(self) -> None:
-        holder = (self._view.holder if self._view else None) or {}
-        text = (f"Stop {holder.get('name', '?')} (PID {holder.get('pid', '?')}) and take the scope? "
+        panel = self._meter_panel()
+        view = self._shown_status()
+        holder = view.holder or {}
+        what = "meter" if panel is not None else "scope"
+        text = (f"Stop {holder.get('name', '?')} (PID {holder.get('pid', '?')}) and take the {what}? "
                 "Its run will be marked interrupted.")
         Btn = QMessageBox.StandardButton
         answer = QMessageBox.question(self, "Override", text, Btn.Yes | Btn.No, Btn.No)
         if answer == QMessageBox.StandardButton.Yes:
-            self._override.emit()
+            if panel is not None:
+                panel.override()                      # queued onto this meter's worker
+            else:
+                self._override.emit()
 
     # ---- geometry / close -----------------------------------------------------------------
     def _restore_geometry(self) -> None:
@@ -634,37 +758,78 @@ class MainWindow(QMainWindow):
                 pass
 
     def closeEvent(self, event) -> None:
-        if self.capture_tab.capture_in_progress():
-            Btn = QMessageBox.StandardButton
-            if QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE, Btn.Yes | Btn.No,
-                                    Btn.No) != Btn.Yes:
-                event.ignore()
-                return
-        try:
-            self.config.window["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
-            self.config.save()
-        except OSError:
-            pass
-        self.worker.shutdown()                  # first: no capture can arrive after the saves are drained
+        if not self._close_asked:
+            if self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress():
+                Btn = QMessageBox.StandardButton
+                if QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE, Btn.Yes | Btn.No,
+                                        Btn.No) != Btn.Yes:
+                    event.ignore()
+                    return
+            try:
+                self.config.window["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+                self.config.save()
+            except OSError:
+                pass
+            self.worker.shutdown()              # first: no capture can arrive after the saves are drained
+            self._close_asked = True            # asked once: a retry is not a new request to close
+        if not self.instruments_page.stop_workers():
+            # A meter thread is still talking to its meter. Its saves must not be drained while a capture
+            # can still land in them, so nothing is drained yet: the window hides itself, stays open, and
+            # asks that meter again a second later until every thread has stopped.
+            self.hide()
+            event.ignore()
+            self._close_timer.start()
+            if not self._close_waiting:
+                self._close_waiting = True
+                self.show_message("A meter is still answering. FreeScope closes as soon as it is finished.")
+            return
+        self._close_timer.stop()
         QCoreApplication.sendPostedEvents()     # a capture already on its way is delivered (and saved)
-        self._drain(self.capture_tab)
-        self._drain(self.fluke_tab)
-        self._drain(self.analyse_tab)
-        self._drain(self.report_tab)
-        self._drain(self.library_tab)
+        # the Hantek's page is one of the instrument page's panels: that page drains its saves, so the window
+        # must not wait for them a second time itself (a slow save would block a close attempt twice over)
+        draining = [self._drain(tab) for tab in (self.instruments_page,
+                                                 self.analyse_tab, self.report_tab, self.library_tab)]
+        if False in draining:
+            # A capture is still being written. Its record and the note for the Capture all it was part of
+            # are only known when that finishes, and the result has nowhere to come back to in a closed
+            # window: hide, and close again once it has landed, exactly as a stubborn meter is waited for.
+            self.hide()
+            event.ignore()
+            self._close_timer.start()
+            if not self._close_waiting:
+                self._close_waiting = True
+                self.show_message("FreeScope is saving a capture. It closes as soon as that is finished.")
+            return
         self.lister.shutdown()
         QCoreApplication.sendPostedEvents()
         super().closeEvent(event)
+        if self._close_waiting:
+            # Qt ends the program when the last *visible* window closes; this one hid itself while it
+            # waited for a meter, so that never happens on its own and the program would linger unseen
+            self._quit_if_last_window()
+
+    def _quit_if_last_window(self) -> None:
+        app = QApplication.instance()
+        if app is not None and app.quitOnLastWindowClosed() and not any(
+                w.isVisible() for w in app.topLevelWidgets()):
+            app.quit()
+
+    def _retry_close(self) -> None:
+        """The timer's turn, while a meter thread has not stopped: close again. `closeEvent` asks every
+        meter that has not stopped yet, and drains and closes only once all of them have."""
+        self.close()
 
     @staticmethod
-    def _drain(tab) -> None:
+    def _drain(tab) -> bool:
         """Let a tab's background work finish AND deliver its result.
 
         `waitForDone` blocks the event loop, so the queued slot that shows the result (a failed export
         raises its message box there) would never run: the window would close and the user would never
-        learn that the export failed."""
-        tab.shutdown()
+        learn that the export failed. False: the tab says a job is still on its way, so the window must
+        stay alive (hidden) until it reports."""
+        draining = tab.shutdown() is not False
         QCoreApplication.sendPostedEvents()
+        return draining
 
 
 def main(argv=None) -> int:

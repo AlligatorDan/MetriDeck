@@ -3,21 +3,28 @@
 Like the scope's screen, each channel is drawn on 8 vertical divisions of its own V/div around its own
 offset (CH1 against the left axis, CH2 against the right one), so one grid serves both channels and each
 trace sits where the scope draws it. "Fit signals" scales each channel to its own signal instead. The axis
-labels carry the channel colour and its V/div and coupling. A title says what is shown (a Live frame or a
-saved capture) and a horizontal dashed line marks the edge-trigger level on its channel.
+labels carry the channel colour and its V/div and coupling, and say what the trace measures and how the
+capture names it ("A (A)" for a Fluke input in amperes). A title says what is shown (a Live frame or a
+saved capture) and a horizontal dashed line marks the edge-trigger level on its channel. A min/max
+trace (a Fluke envelope) draws its band as well as the midpoint line, and Fit scales to the band.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLayoutItem,
+                               QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+from pyqtgraph.graphicsItems.PlotDataItem import PlotDataset
 
+from ..units import eng_scale
 from ..waveform import Capture, Trace
 from . import colours
 from .colours import trace_colours
-from .quantities import eng, points
+from .quantities import NO_PREFIX_UNITS, eng, is_fluke_settings, points, short_channel_label
 
 CH_COLOURS = trace_colours(True)                       # on the dark plot background
 CH_COLOURS_LIGHT = trace_colours(False)                # darker: readable on white
@@ -27,27 +34,95 @@ DIVS = 4                                               # divisions above and bel
 EMPTY_TEXT = "No capture yet. Press Capture (Space) or Live (L)."
 MAX_PAIRS = 20_000                                     # (min, max) pairs per channel on the screen
 NO_LIMIT = 1e307                                       # pyqtgraph's own "no limit" (None breaks log axes)
+_CHUNK_SAMPLES = 250_000                               # ~2 MiB per float64 chunk during decimation
+
+
+def _chunk_extrema_indices(blocks: np.ndarray, base_offset: int) -> np.ndarray:
+    """Per-row extrema indices for a chunk of `(r, k)` blocks, keeping NaN separators in mixed blocks."""
+    r, k = blocks.shape
+    lo_i = blocks.argmin(axis=1)
+    hi_i = blocks.argmax(axis=1)
+    bad = np.isnan(blocks[np.arange(r), lo_i])
+    if not bad.any():
+        first = np.minimum(lo_i, hi_i)
+        second = np.maximum(lo_i, hi_i)
+        base = base_offset + np.arange(r, dtype=np.int64) * k
+        out = np.empty(2 * r, dtype=np.int64)
+        out[0::2] = base + first
+        out[1::2] = base + second
+        return out
+
+    keep = np.zeros((r, 5), dtype=bool)
+    pos = np.zeros((r, 5), dtype=np.int64)
+    finite_rows = ~bad
+    if finite_rows.any():
+        keep[finite_rows, 1] = True
+        pos[finite_rows, 1] = np.minimum(lo_i[finite_rows], hi_i[finite_rows])
+        keep[finite_rows, 3] = True
+        pos[finite_rows, 3] = np.maximum(lo_i[finite_rows], hi_i[finite_rows])
+
+    bad_blocks = blocks[bad]
+    nan_mask = np.isnan(bad_blocks)
+    all_nan = nan_mask.all(axis=1)
+    bad_idx = np.flatnonzero(bad)
+    if all_nan.any():
+        keep[bad_idx[all_nan], 0] = True
+    mixed = ~all_nan
+    if mixed.any():
+        m_blocks = bad_blocks[mixed]
+        m_nan = nan_mask[mixed]
+        m_lo = np.nanargmin(m_blocks, axis=1)
+        m_hi = np.nanargmax(m_blocks, axis=1)
+        first = np.minimum(m_lo, m_hi)
+        second = np.maximum(m_lo, m_hi)
+        cols = np.arange(k, dtype=np.int64)[None, :]
+        m_before = m_nan & (cols < first[:, None])
+        m_between = m_nan & (cols > first[:, None]) & (cols < second[:, None])
+        m_after = m_nan & (cols > second[:, None])
+        mix_idx = bad_idx[mixed]
+        keep[mix_idx, 0] = m_before.any(axis=1)
+        pos[mix_idx, 0] = m_before.argmax(axis=1)
+        keep[mix_idx, 1] = True
+        pos[mix_idx, 1] = first
+        keep[mix_idx, 2] = m_between.any(axis=1)
+        pos[mix_idx, 2] = m_between.argmax(axis=1)
+        keep[mix_idx, 3] = True
+        pos[mix_idx, 3] = second
+        keep[mix_idx, 4] = m_after.any(axis=1)
+        pos[mix_idx, 4] = m_after.argmax(axis=1)
+
+    row_bases = (base_offset + np.arange(r, dtype=np.int64) * k)[:, None]
+    return (row_bases + pos)[keep]
+
+
+def _select_extrema_indices(volts: np.ndarray, k: int) -> np.ndarray:
+    """Indices of per-block (min, max) pairs in time order, including NaN separators and final partial block."""
+    n = len(volts)
+    m = n // k
+    rem = n - m * k
+    chunk_rows = max(1, _CHUNK_SAMPLES // max(k, 1))
+    parts: list[np.ndarray] = []
+    for start_row in range(0, m, chunk_rows):
+        end_row = min(m, start_row + chunk_rows)
+        chunk = volts[start_row * k : end_row * k].reshape(end_row - start_row, k)
+        parts.append(_chunk_extrema_indices(chunk, start_row * k))
+    if rem:
+        parts.append(_chunk_extrema_indices(volts[m * k :][None, :], m * k))
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
 def _display_data(tr: Trace) -> tuple[np.ndarray, np.ndarray]:
-    """The trace for the screen: at most `MAX_PAIRS` (min, max) pairs, in time order within each block,
-    and the time vector for those samples only.
+    """The trace for the screen: at most `MAX_PAIRS` (min, max) pairs (plus NaN separators in mixed
+    blocks), in time order within each block, and the time vector for those samples only.
 
     The raw record is never copied: `Trace.time_from_trigger` builds a new array on every access, and at
     the 8 M depth that is 64 MB per channel (twice per capture) on the GUI thread. The pairs keep the
-    true min/max envelope of the whole record, so no peak is lost."""
+    true min/max envelope of the whole record (including any final partial block), and NaN-aware
+    min/max ensures a NaN never hides finite extrema in its block while gaps stay broken."""
     n = len(tr.volts)
     if n <= 2 * MAX_PAIRS:
         return (np.arange(n) - tr.trigger_index) / tr.srate, tr.volts
-    k = -(-n // MAX_PAIRS)                       # the block size (ceil)
-    m = n // k
-    blocks = tr.volts[: m * k].reshape(m, k)     # a view: the record itself is not copied
-    lo_i, hi_i = blocks.argmin(axis=1), blocks.argmax(axis=1)
-    first = np.minimum(lo_i, hi_i)
-    second = np.maximum(lo_i, hi_i)
-    base = np.arange(m) * k
-    idx = np.empty(2 * m, dtype=np.int64)
-    idx[0::2], idx[1::2] = base + first, base + second
+    idx = _select_extrema_indices(tr.volts, -(-n // MAX_PAIRS))
     return (idx - tr.trigger_index) / tr.srate, tr.volts[idx]
 
 
@@ -57,14 +132,232 @@ def _time_span(tr: Trace) -> tuple[float, float]:
     return (-tr.trigger_index / tr.srate, (n - 1 - tr.trigger_index) / tr.srate)
 
 
+def _chunk_band_data(lo_b: np.ndarray, hi_b: np.ndarray, base_offset: int,
+                     trigger_index: float, srate: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-row `(t, lo, hi)` for a chunk of `(r, k)` envelope blocks, keeping NaN separators in mixed blocks."""
+    r, k = lo_b.shape
+    lo_nan = np.isnan(lo_b)
+    hi_nan = np.isnan(hi_b)
+    any_nan = lo_nan | hi_nan
+    row_has_nan = any_nan.any(axis=1)
+    if not row_has_nan.any():
+        t = (base_offset + np.arange(r, dtype=np.float64) * k + k // 2 - trigger_index) / srate
+        return t, lo_b.min(axis=1), hi_b.max(axis=1)
+
+    keep = np.zeros((r, 3), dtype=bool)
+    t_grid = np.empty((r, 3), dtype=np.float64)
+    lo_grid = np.full((r, 3), np.nan, dtype=np.float64)
+    hi_grid = np.full((r, 3), np.nan, dtype=np.float64)
+
+    finite_rows = ~row_has_nan
+    if finite_rows.any():
+        keep[finite_rows, 1] = True
+        t_grid[finite_rows, 1] = base_offset + np.flatnonzero(finite_rows) * k + k // 2
+        lo_grid[finite_rows, 1] = lo_b[finite_rows].min(axis=1)
+        hi_grid[finite_rows, 1] = hi_b[finite_rows].max(axis=1)
+
+    all_nan = lo_nan.all(axis=1) | hi_nan.all(axis=1)
+    all_nan_rows = row_has_nan & all_nan
+    if all_nan_rows.any():
+        keep[all_nan_rows, 1] = True
+        t_grid[all_nan_rows, 1] = base_offset + np.flatnonzero(all_nan_rows) * k + k // 2
+
+    mixed_rows = row_has_nan & ~all_nan
+    if mixed_rows.any():
+        mix_idx = np.flatnonzero(mixed_rows)
+        m_lo = lo_b[mixed_rows]
+        m_hi = hi_b[mixed_rows]
+        m_nan = any_nan[mixed_rows]
+        fin_mask = ~m_nan
+        # A block where lo and hi are never finite at the same sample still keeps its finite extrema,
+        # separated by NaN so the band breaks.
+        has_joint = fin_mask.any(axis=1)
+        first_fin = np.where(has_joint, fin_mask.argmax(axis=1), 0)
+        last_fin = np.where(has_joint, k - 1 - fin_mask[:, ::-1].argmax(axis=1), k - 1)
+        fin_mid = (first_fin + last_fin) * 0.5
+        cols = np.arange(k, dtype=np.int64)[None, :]
+        has_before = m_nan & (cols < first_fin[:, None])
+        has_after = m_nan & (cols > first_fin[:, None])
+        row_starts = base_offset + mix_idx * k
+
+        before_any = has_before.any(axis=1)
+        keep[mix_idx, 0] = before_any
+        t_grid[mix_idx, 0] = row_starts + has_before.argmax(axis=1)
+
+        keep[mix_idx, 1] = True
+        t_grid[mix_idx, 1] = row_starts + fin_mid
+        lo_grid[mix_idx, 1] = np.nanmin(m_lo, axis=1)
+        hi_grid[mix_idx, 1] = np.nanmax(m_hi, axis=1)
+
+        after_any = has_after.any(axis=1)
+        keep[mix_idx, 2] = after_any
+        t_grid[mix_idx, 2] = row_starts + np.maximum(fin_mid + 0.5, k - 0.5)
+
+    return ((t_grid[keep] - trigger_index) / srate, lo_grid[keep], hi_grid[keep])
+
+
+def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A min/max trace's band for the screen: at most `MAX_PAIRS` low and high points (plus NaN separators
+    for mixed blocks), and their times.
+
+    Processed in bounded chunks so sparse NaNs never duplicate a deep record on the GUI thread."""
+    lo, hi = (np.asarray(a) for a in tr.envelope)
+    n = len(lo)
+    if n <= MAX_PAIRS:
+        return (np.arange(n) - tr.trigger_index) / tr.srate, lo, hi
+    k = -(-n // MAX_PAIRS)                            # the block size (ceil)
+    m = n // k
+    rem = n - m * k
+    chunk_rows = max(1, _CHUNK_SAMPLES // max(k, 1))
+    ts: list[np.ndarray] = []
+    los: list[np.ndarray] = []
+    his: list[np.ndarray] = []
+    for start_row in range(0, m, chunk_rows):
+        end_row = min(m, start_row + chunk_rows)
+        rows = end_row - start_row
+        ct, clo, chi = _chunk_band_data(
+            lo[start_row * k : end_row * k].reshape(rows, k),
+            hi[start_row * k : end_row * k].reshape(rows, k),
+            start_row * k, tr.trigger_index, tr.srate,
+        )
+        ts.append(ct)
+        los.append(clo)
+        his.append(chi)
+    if rem:
+        ct, clo, chi = _chunk_band_data(
+            lo[m * k :][None, :], hi[m * k :][None, :], m * k, tr.trigger_index, tr.srate,
+        )
+        ts.append(ct)
+        los.append(clo)
+        his.append(chi)
+    if len(ts) == 1:
+        return ts[0], los[0], his[0]
+    return np.concatenate(ts), np.concatenate(los), np.concatenate(his)
+
+
+def _band_polygon(bt: np.ndarray, blo: np.ndarray, bhi: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Close each finite span of `(bt, blo, bhi)` into its own polygon separated by NaNs."""
+    ok = np.isfinite(bt) & np.isfinite(blo) & np.isfinite(bhi)
+    if ok.all():
+        return np.concatenate([bt, bt[::-1]]), np.concatenate([bhi, blo[::-1]]), True
+    if not ok.any():
+        return bt, np.full_like(blo, np.nan), False
+    padded = np.concatenate(([False], ok, [False]))
+    diffs = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    xs: list[np.ndarray] = []
+    ys: list[np.ndarray] = []
+    nan_pt = np.array([np.nan], dtype=float)
+    if starts[0] > 0:
+        xs.append(nan_pt)
+        ys.append(nan_pt)
+    for idx, (s, e) in enumerate(zip(starts, ends)):
+        if idx > 0:
+            xs.append(nan_pt)
+            ys.append(nan_pt)
+        tx = bt[s:e]
+        xs.append(np.concatenate([tx, tx[::-1]]))
+        ys.append(np.concatenate([bhi[s:e], blo[s:e][::-1]]))
+    if ends[-1] < len(ok) and len(starts) == 1 and starts[0] == 0:
+        xs.append(nan_pt)
+        ys.append(nan_pt)
+    return np.concatenate(xs), np.concatenate(ys), False
+
+
 def trace_colours(dark: bool) -> dict[int, str]:
     return CH_COLOURS if dark else CH_COLOURS_LIGHT
 
 
+DIFF_COLOURS = {True: "#e070d8", False: "#8a2585"}       # distinct from CH1, CH2 and cursors (>= 3:1 contrast)
+
+
+def diff_colour(dark: bool) -> str:
+    return DIFF_COLOURS[bool(dark)]
+
+
+_DIFF_COL = "diff"
+
+
+def _compute_diff_trace(tr1: Trace, tr2: Trace, *, flipped: bool = False) -> Trace:
+    """Compute CH1 - CH2 (or CH2 - CH1 when `flipped`) on `tr1`'s time grid.
+
+    Samples outside the common time span, or with NaN in either input, become NaN.
+    Min/max records use their midpoint (`volts`) and carry no envelope band.
+    """
+    n1, n2 = len(tr1.volts), len(tr2.volts)
+    if n1 == 0:
+        volts = np.array([], dtype=float)
+    elif n2 == 0 or tr1.srate <= 0 or tr2.srate <= 0:
+        volts = np.full(n1, np.nan, dtype=float)
+    elif tr1.srate == tr2.srate and tr1.trigger_index == tr2.trigger_index and n1 == n2:
+        v1 = tr1.volts.astype(float, copy=False)
+        v2 = tr2.volts.astype(float, copy=False)
+        volts = (v2 - v1) if flipped else (v1 - v2)
+    else:
+        t1 = (np.arange(n1) - tr1.trigger_index) / tr1.srate
+        t2 = (np.arange(n2) - tr2.trigger_index) / tr2.srate
+        v1 = tr1.volts.astype(float, copy=False)
+        v2 = np.interp(t1, t2, tr2.volts.astype(float, copy=False), left=np.nan, right=np.nan)
+        volts = (v2 - v1) if flipped else (v1 - v2)
+    return Trace(
+        channel=0,
+        volts=volts,
+        srate=tr1.srate,
+        vdiv=tr1.vdiv,
+        offset=tr1.offset,
+        trigger_offset=tr1.trigger_offset,
+        sample_resolution=tr1.sample_resolution,
+        unit=tr1.unit,
+    )
+
+
+def _check_button_style(dark: bool, accent: str, text_colour: str) -> str:
+    """Compact checkable button: coloured border and text when checked, muted when unchecked."""
+    on_fill = colours.TOGGLE_OFF[dark][0]
+    off_fill = colours.WINDOW[dark]
+    border = colours.TOGGLE_OFF[dark][2]
+    hover = colours.TOGGLE_HOVER[dark]
+    muted_txt = colours.muted(dark)
+    return (f"QPushButton {{ background-color: {off_fill}; color: {muted_txt}; border: 1px solid {border}; "
+            f"padding: 4px 6px; border-radius: 3px; }}"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+            f"QPushButton:checked {{ background-color: {on_fill}; color: {text_colour}; "
+            f"border: 1px solid {accent}; font-weight: 600; }}"
+            f"QPushButton:focus {{ border: 1px solid {colours.CAPTURE_FILL}; }}"
+            f"QPushButton:disabled, QPushButton:checked:disabled {{ background-color: {off_fill}; "
+            f"color: {muted_txt}; border-color: {border}; font-weight: normal; }}")
+
+
+def _diff_toggle_style(dark: bool, side: str) -> str:
+    """One half ('left' = difference toggle, 'right' = Flip) of the joined Math control."""
+    dc = diff_colour(dark)
+    on_fill = colours.TOGGLE_OFF[dark][0]
+    off_fill, off_text, border = colours.WINDOW[dark], colours.TOGGLE_OFF[dark][1], colours.TOGGLE_OFF[dark][2]
+    hover = colours.TOGGLE_HOVER[dark]
+    muted_txt = colours.muted(dark)
+    if side == "left":
+        corners = "border-top-left-radius: 3px; border-bottom-left-radius: 3px; border-right: none;"
+        base_color = muted_txt
+        extra = (f"QPushButton:checked {{ background-color: {on_fill}; color: {dc}; "
+                 f"border: 1px solid {dc}; border-right: none; font-weight: 600; }}")
+    else:
+        corners = "border-top-right-radius: 3px; border-bottom-right-radius: 3px;"
+        base_color = off_text
+        extra = f"QPushButton:pressed {{ background-color: {on_fill}; }}"
+    return (f"QPushButton {{ background-color: {off_fill}; color: {base_color}; border: 1px solid {dc}; "
+            f"padding: 4px 6px; {corners} }}"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+            f"{extra}"
+            f"QPushButton:focus {{ border: 1px solid {colours.CAPTURE_FILL}; }}"
+            f"QPushButton:disabled, QPushButton:checked:disabled {{ background-color: {off_fill}; "
+            f"color: {muted_txt}; border-color: {border}; font-weight: normal; }}")
+
+
 def _capture_span(traces: dict[int, Trace]) -> tuple[float, float]:
     """The time the record covers, over every channel."""
-    spans = [_time_span(tr) for tr in traces.values()]
-    return min(a for a, _ in spans), max(b for _, b in spans)
+    spans = [_time_span(tr) for tr in traces.values() if len(tr.volts)]
+    return (min(a for a, _ in spans), max(b for _, b in spans)) if spans else (0.0, 0.0)
 
 
 def toggle_style(dark: bool, side: str) -> str:
@@ -84,10 +377,173 @@ def toggle_style(dark: bool, side: str) -> str:
             f"QPushButton:checked:disabled {{ background-color: {border}; border-color: {border}; }}")
 
 
+def _fit_checked_width(btn: QPushButton, chrome: int, *texts: str) -> None:
+    """Give a button whose `:checked` rule uses font-weight 600 a minimum width from bold metrics."""
+    base = btn.font()
+    max_w = 0
+    for weight in (QFont.Weight.DemiBold, QFont.Weight.Bold):
+        bf = QFont(base)
+        bf.setWeight(weight)
+        fm = QFontMetrics(bf)
+        for t in (texts or (btn.text(),)):
+            max_w = max(max_w, fm.horizontalAdvance(t))
+    btn.setMinimumWidth(max_w + chrome)
+
+
+class _BottomBarLayout(QLayout):
+    """Single-row bottom bar that wraps its right-hand toggle onto a second row if the view is narrow."""
+
+    def __init__(self, spacing: int = 4) -> None:
+        super().__init__()
+        self._items: list[QLayoutItem] = []
+        self._spacing = spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addGroup(self, layout: QLayout) -> None:
+        self.addChildLayout(layout)
+        self.addItem(layout)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientations:
+        return Qt.Orientations()
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, apply=True)
+
+    def _visible_items(self) -> list[QLayoutItem]:
+        return [it for it in self._items if not it.isEmpty()]
+
+    def sizeHint(self) -> QSize:
+        vis = self._visible_items()
+        if not vis:
+            return QSize(0, 0)
+        w = sum(it.sizeHint().width() for it in vis) + self._spacing * max(len(vis) - 1, 0)
+        h = max(it.sizeHint().height() for it in vis)
+        return QSize(w, h)
+
+    def minimumSize(self) -> QSize:
+        vis = self._visible_items()
+        if not vis:
+            return QSize(0, 0)
+        w = max(it.minimumSize().width() for it in vis)
+        h = max(it.minimumSize().height() for it in vis)
+        return QSize(w, h)
+
+    def _do_layout(self, rect: QRect, *, apply: bool) -> int:
+        vis = self._visible_items()
+        if not vis:
+            return 0
+        # Flow items into rows; align the trailing item (the view-mode toggle) flush right on its row.
+        rows: list[list[tuple[QLayoutItem, QSize]]] = []
+        row: list[tuple[QLayoutItem, QSize]] = []
+        row_w = 0
+        for it in vis:
+            sz = it.sizeHint().expandedTo(it.minimumSize())
+            needed = sz.width() if not row else row_w + self._spacing + sz.width()
+            if row and rect.width() > 0 and needed > rect.width():
+                rows.append(row)
+                row = [(it, sz)]
+                row_w = sz.width()
+            else:
+                row.append((it, sz))
+                row_w = needed
+        if row:
+            rows.append(row)
+
+        y = rect.y()
+        for r_idx, r in enumerate(rows):
+            row_h = max(sz.height() for _, sz in r)
+            if apply:
+                x = rect.x()
+                is_last_row = r_idx == len(rows) - 1
+                for i, (it, sz) in enumerate(r):
+                    if is_last_row and i == len(r) - 1 and it is vis[-1]:
+                        tx = max(x, rect.x() + rect.width() - sz.width())
+                        it.setGeometry(QRect(QPoint(tx, y + (row_h - sz.height()) // 2), sz))
+                    else:
+                        it.setGeometry(QRect(QPoint(x, y + (row_h - sz.height()) // 2), sz))
+                        x += sz.width() + self._spacing
+            y += row_h + (self._spacing if r_idx < len(rows) - 1 else 0)
+        return y - rect.y()
+
+
 _THEMES = {True: ("#1e1e1e", "#c8c8c8"), False: ("#ffffff", "#202020")}
 _AXIS = {1: "left", 2: "right"}
 # A and B differ in lightness (told apart without colour vision), and both stand out from the background
 CURSOR_COLOURS = {True: ("#f0f0f0", "#9a9a9a"), False: ("#202020", "#808080")}
+_SI_PREFIXES = ("p", "n", "µ", "m", "", "k", "M", "G")
+
+
+def _tabular_font(base: QFont) -> QFont:
+    """Value-cell font with equal-width digits: OpenType tabular figures, or fixed font as fallback."""
+    font = QFont(base)
+    if hasattr(font, "setFeature") and hasattr(QFont, "Tag"):
+        font.setFeature(QFont.Tag("tnum"), 1)
+        return font
+    return QFontDatabase.systemFont(QFontDatabase.FixedFont)
+
+
+def _fmt_cursor(value: float | None, unit: str = "", digits: int = 4) -> str:
+    """Format `value` with `digits` significant digits, keeping trailing zeros (e.g. '4.510 V', '0.000 V')."""
+    if value is None or not math.isfinite(value):
+        return "–"
+    if value == 0:
+        return f"{0.0:.{digits - 1}f} {unit}".rstrip()
+    if unit in NO_PREFIX_UNITS:
+        if abs(value) < 1e-3 or abs(value) >= 1e4:
+            return f"{value:.{digits - 1}e} {unit}".rstrip()
+        mag = abs(float(f"{value:.{digits}g}"))
+        decimals = max(0, digits - 1 - math.floor(math.log10(mag))) if mag else digits - 1
+        return f"{value:.{decimals}f} {unit}".rstrip()
+    scale, prefix = eng_scale(value, digits)
+    p = "µ" if prefix == "u" else prefix
+    scaled = value / scale
+    mag = abs(float(f"{scaled:.{digits}g}"))
+    if (scale == 1.0 and abs(value) < 1e-12) or (prefix == "G" and mag >= 1000):
+        return f"{value:.{digits - 1}e} {unit}".rstrip()
+    decimals = max(0, digits - 1 - math.floor(math.log10(mag))) if mag else digits - 1
+    return f"{scaled:.{decimals}f} {p}{unit}".rstrip()
+
+
+def _column_width(units: tuple[str, ...], header_text: str, value_font: QFont, header_font: QFont) -> int:
+    """Fixed minimum width for one readout column: wide enough for its header and the widest value."""
+    fm_val = QFontMetrics(value_font)
+    fm_hdr = QFontMetrics(header_font)
+    widths = [fm_hdr.horizontalAdvance(header_text), fm_val.horizontalAdvance("–")]
+    for u in units:
+        sci = (f"-8.888e-88 {u}", f"-8.888e+88 {u}", f"-8.888e-888 {u}", f"-8.888e+888 {u}")
+        if u in NO_PREFIX_UNITS:
+            samples = (f"-888.8 {u}", f"-88.88 {u}", f"-8.888 {u}", f"-8888 {u}",
+                       f"-88888 {u}", f"-0.008888 {u}", *sci)
+        else:
+            samples = tuple(f"{pat} {p}{u}"
+                            for p in _SI_PREFIXES
+                            for pat in ("-888.8", "-88.88", "-8.888")) + sci
+        for s in samples:
+            widths.append(fm_val.horizontalAdvance(s.rstrip()))
+    return max(widths) + 4
+
+
+def _channel_header(name: str, unit: str) -> str:
+    return f"{name} ({unit})" if unit else name
 
 
 def _setting(settings: dict, key: str):
@@ -97,10 +553,12 @@ def _setting(settings: dict, key: str):
         return None
 
 
-def channel_label(ch: int, settings: dict | None) -> str:
-    """'CH1 (V) · 2 V/div · DC' (just 'CH1 (V)' when the settings are unknown)."""
+def channel_label(ch: int, settings: dict | None, *, unit: str = "V") -> str:
+    """'CH1 (V) · 2 V/div · DC' (just 'CH1 (V)' when the settings are unknown).
+
+    A capture that names its inputs, and a trace that is not in volts, say so: 'A (A) · DC'."""
     s = settings or {}
-    parts = [f"CH{ch} (V)"]
+    parts = [_channel_header(short_channel_label(ch, s, unit=unit), unit)]
     vdiv = _setting(s, f":CHANnel{ch}:SCALe")
     if vdiv is not None:
         parts.append(f"{eng(vdiv, 'V')}/div")
@@ -110,24 +568,41 @@ def channel_label(ch: int, settings: dict | None) -> str:
     return " · ".join(parts)
 
 
-def capture_title(name: str | None, cap: Capture) -> str:
+def _local_timestamp(cap: Capture) -> str:
+    ts = cap.timestamp.astimezone() if cap.timestamp.tzinfo is not None else cap.timestamp
+    return f"{ts:%Y-%m-%d %H:%M:%S}"
+
+
+def capture_title(name: str | None, cap: Capture, settings: dict | None = None) -> str:
     """'Cal square 400K · 400 k points · 50 MSa/s' (a saved capture) or 'Live (not saved)' style titles."""
     first = next(iter(cap.traces.values()), None)
     bits = [name] if name else []
     bits.append(f"{points(cap.points)} points")
     if first is not None:
         bits.append(f"{eng(first.srate, 'Sa/s')}")
-    if cap.fresh is not True:
+    if is_fluke_settings(settings):
+        bits.append(_local_timestamp(cap))
+    elif cap.fresh is not True:
         bits.append(cap.freshness_label)
     return " · ".join(bits)
 
 
-def division_range(tr: Trace) -> tuple[float, float] | None:
-    """The voltages at the bottom and top of the scope's screen for this trace (None: scale unknown)."""
-    if not tr.vdiv or tr.vdiv <= 0:
-        return None
-    centre = -tr.offset                                 # volts = counts * vdiv / 25 - offset
-    return centre - DIVS * tr.vdiv, centre + DIVS * tr.vdiv
+def division_range(tr: Trace, settings: dict | None = None) -> tuple[float, float] | None:
+    """The voltages at the bottom and top of the instrument's screen for this trace (None: scale unknown)."""
+    if tr.vdiv and tr.vdiv > 0:
+        centre = -tr.offset                                 # volts = counts * vdiv / 25 - offset
+        return centre - DIVS * tr.vdiv, centre + DIVS * tr.vdiv
+    s = settings or {}
+    scale = _setting(s, f":CHANnel{tr.channel}:SCALe")
+    if scale is not None and scale > 0 and tr.unit == "V":
+        pos = _setting(s, f":CHANnel{tr.channel}:POSition") or 0.0
+        if not math.isfinite(pos):
+            pos = 0.0
+        # The Fluke 123 places zero markers on whole screen pixels (20 px/div = 0.05 div).
+        pos = round(pos * 20) / 20
+        # Fluke 123: 0 V sits `pos` divisions above centre (8 divisions total).
+        return (-DIVS - pos) * scale, (DIVS - pos) * scale
+    return None
 
 
 def _blend(colour: str, bg: str, strength: float) -> QColor:
@@ -135,10 +610,53 @@ def _blend(colour: str, bg: str, strength: float) -> QColor:
     return QColor.fromRgbF(*(strength * x + (1 - strength) * y for x, y in zip(c.getRgbF()[:3], b.getRgbF()[:3])))
 
 
+class _PeakPlotDataItem(pg.PlotDataItem):
+    """PlotDataItem whose peak auto-downsampler keeps NaN-adjacent extrema and the final partial block."""
+
+    def _getDisplayDataset(self):
+        if self.opts["downsampleMethod"] != "peak" or not self.opts["autoDownsample"]:
+            return super()._getDisplayDataset()
+        prev = self._datasetDisplay
+        self.opts["autoDownsample"] = False
+        try:
+            res = super()._getDisplayDataset()
+        finally:
+            self.opts["autoDownsample"] = True
+        if res is None or res is prev:
+            return res
+        x, y = res.x, res.y
+        view = self.getViewBox()
+        vr = view.viewRect() if view is not None else None
+        if vr is not None and len(x) > 2:
+            dx = float(x[-1] - x[0]) / (len(x) - 1)
+            width = view.width()
+            if dx > 0 and width > 0:
+                ds_float = max(1.0, abs(vr.width() / dx / (width * self.opts["autoDownsampleFactor"])))
+                ds = int(ds_float) if math.isfinite(ds_float) else 1
+                if ds > 1 and len(y) > ds:
+                    idx = _select_extrema_indices(y, ds)
+                    res = PlotDataset(x[idx], y[idx], res.xAllFinite, res.yAllFinite, res.connect)
+                    self._datasetDisplay = res
+        return res
+
+
+class _CompactPlotWidget(pg.PlotWidget):
+    """PlotWidget for bench lanes: smaller minimum height and sizeHint so two lanes fit at 1280x800."""
+
+    def sizeHint(self) -> QSize:
+        return QSize(480, 175)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(200, 130)
+
+
 class WaveformView(QWidget):
-    def __init__(self) -> None:
+    def __init__(self, *, compact: bool = False) -> None:
         super().__init__()
-        self.plot = pg.PlotWidget()
+        self._compact = bool(compact)
+        self.plot = _CompactPlotWidget() if self._compact else pg.PlotWidget()
+        if self._compact:
+            self.plot.setMinimumHeight(130)
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.setLabel("bottom", "Time, 0 = trigger", units="s")
         item = self.plot.getPlotItem()
@@ -152,6 +670,7 @@ class WaveformView(QWidget):
         item.vb.sigResized.connect(self._sync_views)
         self._views = {1: item.vb, 2: self.vb2}
         self.curves: dict[int, pg.PlotDataItem] = {}
+        self.bands: dict[int, pg.PlotCurveItem] = {}      # min/max traces: the filled band behind the line
         self.colours = CH_COLOURS
         self._dark = True
         self._bg, self._fg = _THEMES[True]
@@ -159,6 +678,12 @@ class WaveformView(QWidget):
         self._envelope: dict[int, tuple[float, float]] = {}    # the whole record's min and max per channel
         self._settings: dict = {}
         self._emphasis: int | None = None
+        self._hidden_channels: set[int] = set()
+        self.channel_buttons: dict[int, QPushButton] = {}
+        self._diff_on = False
+        self._diff_flipped = False
+        self._diff_trace: Trace | None = None
+        self.diff_curve: pg.PlotDataItem | None = None
         self.fitted = False                             # False: the scope's divisions; True: fitted to signals
         self.trigger_marker = pg.InfiniteLine(pos=0, angle=90, movable=False,
                                               pen=pg.mkPen("#888888", style=Qt.DashLine))
@@ -175,9 +700,49 @@ class WaveformView(QWidget):
         self.empty_label = QLabel(EMPTY_TEXT, self.plot)
         self.empty_label.setAlignment(Qt.AlignCenter)
         self.empty_label.setWordWrap(True)
-        self.readout = QLabel("")
-        self.readout.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.readout.setWordWrap(True)
+        self.readout = QWidget()
+        self.readout.setToolTip("Drag the A and B cursors on the plot")
+        self._readout_grid = QGridLayout(self.readout)
+        self._readout_grid.setContentsMargins(0, 0, 0, 0)
+        self._readout_grid.setHorizontalSpacing(14)
+        self._readout_grid.setVerticalSpacing(2)
+        self._readout_value_font = _tabular_font(self.readout.font())
+        self._readout_cols: tuple[tuple[int | str, str, str], ...] = ()
+        self._readout_headers: dict[int | str, QLabel] = {}
+        self._readout_cells: dict[tuple[int, int], QLabel] = {}
+        self._readout_rows: list[list[QLabel | None]] = []
+        self._readout_scroll = QScrollArea()
+        self._readout_scroll.setFrameShape(QFrame.NoFrame)
+        self._readout_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._readout_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._readout_scroll.setWidgetResizable(True)
+        self._readout_scroll.setMinimumWidth(200)
+        self._readout_scroll.setWidget(self.readout)
+        self._readout_scroll.horizontalScrollBar().rangeChanged.connect(self._sync_readout_height)
+        self._readout_scroll.hide()
+        self._compact_readout = QLabel()
+        self._compact_readout.setWordWrap(False)
+        self._compact_readout.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._compact_readout.setFont(self._readout_value_font)
+        self._compact_readout.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._compact_readout.hide()
+        self._show_label = QLabel("Show:")
+        self._show_label.hide()
+        self._channel_buttons_layout = QHBoxLayout()
+        self._channel_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self._channel_buttons_layout.setSpacing(4)
+        self._math_sep = QFrame()
+        self._math_sep.setFrameShape(QFrame.NoFrame)
+        self._math_sep.setFixedWidth(9)
+        self._math_sep.hide()
+        self._math_label = QLabel("Math:")
+        self.diff_button = QPushButton("CH1 \u2212 CH2")
+        self.diff_button.setCheckable(True)
+        self.diff_button.setChecked(False)
+        self.diff_button.toggled.connect(self._on_diff_toggled)
+        self.flip_button = QPushButton("Flip")
+        self.flip_button.clicked.connect(self._on_flip_clicked)
+        self.flip_button.installEventFilter(self)
         # one two-way toggle: the filled side is the vertical scaling in use (clicking it again shows the
         # whole capture once more)
         self.reset_button = QPushButton("Scope view")
@@ -194,15 +759,36 @@ class WaveformView(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.plot, 1)
-        bottom = QHBoxLayout()
-        bottom.addWidget(self.readout, 1)
+        lay.addWidget(self._readout_scroll)
+        lay.addWidget(self._compact_readout)
+        show_group = QHBoxLayout()
+        show_group.setContentsMargins(0, 0, 0, 0)
+        show_group.setSpacing(4)
+        show_group.addWidget(self._show_label)
+        show_group.addLayout(self._channel_buttons_layout)
+        show_group.addWidget(self._math_sep)
+        math_group = QHBoxLayout()
+        math_group.setContentsMargins(0, 0, 0, 0)
+        math_group.setSpacing(4)
+        math_group.addWidget(self._math_label)
+        math_toggle = QHBoxLayout()
+        math_toggle.setSpacing(0)
+        math_toggle.addWidget(self.diff_button)
+        math_toggle.addWidget(self.flip_button)
+        math_group.addLayout(math_toggle)
         toggle = QHBoxLayout()
+        toggle.setContentsMargins(0, 0, 0, 0)
         toggle.setSpacing(0)
         toggle.addWidget(self.reset_button)
         toggle.addWidget(self.fit_button)
-        bottom.addLayout(toggle)
+        bottom = _BottomBarLayout(spacing=4)
+        bottom.addGroup(show_group)
+        bottom.addGroup(math_group)
+        bottom.addGroup(toggle)
         lay.addLayout(bottom)
         self.apply_theme(True)
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
         self._label_axes()
         self._show_empty()
 
@@ -214,6 +800,21 @@ class WaveformView(QWidget):
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
         self.empty_label.setGeometry(0, 0, self.plot.width(), self.plot.height())
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._sync_readout_height()
+            if hasattr(self, "flip_button"):
+                self._update_flip_text()
+            if hasattr(self, "reset_button"):
+                self._sync_button_widths()
+
+    def eventFilter(self, obj, event: QEvent) -> bool:
+        if obj is getattr(self, "flip_button", None) and event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._update_flip_text()
+            self._sync_button_widths()
+        return super().eventFilter(obj, event)
 
     def set_empty_text(self, text: str) -> None:
         self.empty_label.setText(text)
@@ -230,7 +831,7 @@ class WaveformView(QWidget):
         self.fit_button.setEnabled(not empty)
         self.reset_button.setEnabled(not empty)
         if empty:
-            self.readout.setText("")
+            self._clear_readout()
 
     # ---- appearance ---------------------------------------------------------------------------
     def apply_theme(self, dark: bool) -> None:
@@ -250,21 +851,209 @@ class WaveformView(QWidget):
         self.colours = trace_colours(dark)
         self.reset_button.setStyleSheet(toggle_style(self._dark, "left"))
         self.fit_button.setStyleSheet(toggle_style(self._dark, "right"))
+        self._show_label.setStyleSheet(f"color: {self._fg};")
+        self._math_label.setStyleSheet(f"color: {self._fg};")
+        self._math_sep.setStyleSheet(
+            f"QFrame {{ border: none; border-left: 1px solid {colours.TOGGLE_OFF[self._dark][2]}; "
+            f"margin: 2px 4px; }}"
+        )
+        self._style_channel_buttons()
+        self._style_diff_buttons()
+        self._sync_button_widths()
+        self._style_diff_curve()
         self.set_emphasis(self._emphasis)
         self._label_axes()
         self._place_level_marker()
+        self._style_readout_headers()
+        self._compact_readout.setStyleSheet(f"color: {self._fg};")
+
+    def _style_channel_buttons(self) -> None:
+        for ch, btn in self.channel_buttons.items():
+            accent = self.colours.get(ch, self._fg)
+            text_col = colours.text(ch, self._dark) if ch in (1, 2) else self._fg
+            btn.setStyleSheet(_check_button_style(self._dark, accent, text_col))
+
+    def _style_diff_buttons(self) -> None:
+        self.diff_button.setStyleSheet(_diff_toggle_style(self._dark, "left"))
+        self.flip_button.setStyleSheet(_diff_toggle_style(self._dark, "right"))
+
+    def _sync_button_widths(self) -> None:
+        _fit_checked_width(self.reset_button, 26)
+        _fit_checked_width(self.fit_button, 28)
+        _fit_checked_width(self.diff_button, 16, self._diff_label(False), self._diff_label(True))
+        for btn in self.channel_buttons.values():
+            _fit_checked_width(btn, 16)
+
+    def _style_diff_curve(self) -> None:
+        if self.diff_curve is not None:
+            self.diff_curve.setPen(pg.mkPen(diff_colour(self._dark), width=1, style=Qt.DashLine))
+
+    def _diff_available(self) -> bool:
+        return 1 in self._traces and 2 in self._traces and self._traces[1].unit == self._traces[2].unit
+
+    def _diff_active(self) -> bool:
+        return self._diff_on and self._diff_available()
+
+    def _diff_label(self, flipped: bool | None = None) -> str:
+        f = self._diff_flipped if flipped is None else flipped
+        u1 = self._traces[1].unit if 1 in self._traces else "V"
+        u2 = self._traces[2].unit if 2 in self._traces else "V"
+        n1 = short_channel_label(1, self._settings, unit=u1)
+        n2 = short_channel_label(2, self._settings, unit=u2)
+        return f"{n2} \u2212 {n1}" if f else f"{n1} \u2212 {n2}"
+
+    def channel_visible(self, ch: int) -> bool:
+        return ch not in self._hidden_channels
+
+    def set_channel_visible(self, ch: int, visible: bool) -> None:
+        visible = bool(visible)
+        changed = (ch not in self._hidden_channels) != visible
+        if visible:
+            self._hidden_channels.discard(ch)
+        else:
+            self._hidden_channels.add(ch)
+        btn = self.channel_buttons.get(ch)
+        if btn is not None and btn.isChecked() != visible:
+            btn.blockSignals(True)
+            btn.setChecked(visible)
+            btn.blockSignals(False)
+        if changed or ch in self._traces:
+            self._apply_visibility()
+            self._label_axes()
+            self._place_level_marker()
+            if self._traces:
+                self._scale_vertical(channels=(ch,))
+            self._update_readout()
+
+    def _on_channel_toggled(self, ch: int, checked: bool) -> None:
+        self.set_channel_visible(ch, checked)
+
+    def _on_diff_toggled(self, checked: bool) -> None:
+        self._diff_on = bool(checked)
+        self._update_diff_trace()
+        self._label_axes()
+        if self._traces:
+            self._scale_vertical(channels=(1,))
+        self._update_readout()
+
+    def _on_flip_clicked(self) -> None:
+        self._diff_flipped = not self._diff_flipped
+        self._sync_diff_buttons()
+        if self._diff_active():
+            self._update_diff_trace()
+            self._label_axes()
+            if self._traces:
+                self._scale_vertical(channels=(1,))
+            self._update_readout()
+
+    def _sync_channel_buttons(self) -> None:
+        channels = sorted(self._traces)
+        if list(self.channel_buttons) != channels:
+            for ch in list(self.channel_buttons):
+                btn = self.channel_buttons.pop(ch)
+                self._channel_buttons_layout.removeWidget(btn)
+                btn.hide()
+                btn.setParent(None)
+                btn.deleteLater()
+            for ch in channels:
+                btn = QPushButton()
+                btn.setCheckable(True)
+                btn.toggled.connect(lambda checked, c=ch: self._on_channel_toggled(c, checked))
+                self._channel_buttons_layout.addWidget(btn)
+                self.channel_buttons[ch] = btn
+        for ch, btn in self.channel_buttons.items():
+            name = short_channel_label(ch, self._settings, unit=self._traces[ch].unit)
+            btn.setText(name)
+            btn.setToolTip(f"Show or hide {name}")
+            btn.blockSignals(True)
+            btn.setChecked(self.channel_visible(ch))
+            btn.blockSignals(False)
+        self._show_label.setVisible(bool(channels))
+        self._math_sep.setVisible(bool(channels))
+        self._style_channel_buttons()
+        self._sync_button_widths()
+
+    def _flip_text(self) -> str:
+        candidate = "\u21c5 Flip"
+        fm = QFontMetrics(self.flip_button.font())
+        return candidate if all(fm.inFontUcs4(ord(ch)) for ch in candidate) else "Flip"
+
+    def _update_flip_text(self) -> None:
+        text = self._flip_text()
+        if self.flip_button.text() != text:
+            self.flip_button.setText(text)
+
+    def _sync_diff_buttons(self) -> None:
+        avail = self._diff_available()
+        cur = self._diff_label()
+        nxt = self._diff_label(not self._diff_flipped)
+        self.diff_button.blockSignals(True)
+        self.diff_button.setChecked(self._diff_on)
+        self.diff_button.blockSignals(False)
+        self.diff_button.setText(cur)
+        self._update_flip_text()
+        self.diff_button.setEnabled(avail)
+        self.flip_button.setEnabled(avail)
+        if avail:
+            self.diff_button.setToolTip(f"Show or hide {cur}")
+            self.flip_button.setToolTip(f"Swap the order: {nxt}")
+        else:
+            tip = "Needs both channels in the same unit"
+            self.diff_button.setToolTip(tip)
+            self.flip_button.setToolTip(tip)
+        self._sync_button_widths()
+
+    def _apply_visibility(self) -> None:
+        for ch, curve in self.curves.items():
+            curve.setVisible(self.channel_visible(ch))
+        for ch, band in self.bands.items():
+            band.setVisible(self.channel_visible(ch))
+
+    def _update_diff_trace(self) -> None:
+        if self._diff_active():
+            self._diff_trace = _compute_diff_trace(self._traces[1], self._traces[2], flipped=self._diff_flipped)
+            if self.diff_curve is None:
+                self.diff_curve = _PeakPlotDataItem(connect="finite")
+                self.diff_curve.setDownsampling(auto=True, method="peak")
+                self.diff_curve.setClipToView(True)
+                self._views[1].addItem(self.diff_curve)
+            self._style_diff_curve()
+            t, v = _display_data(self._diff_trace)
+            self.diff_curve.setData(t, v)
+            self.diff_curve.opts["name"] = self._diff_label()
+            self.diff_curve.setVisible(True)
+        else:
+            self._diff_trace = None
+            if self.diff_curve is not None:
+                self.diff_curve.setVisible(False)
 
     def _label_axes(self) -> None:
+        diff_shown = self._diff_active()
+        ch1_shown = 1 in self._traces and self.channel_visible(1)
+        ch2_shown = 2 in self._traces and self.channel_visible(2)
         for ch, side in _AXIS.items():
             ax = self.plot.getAxis(side)
-            shown = ch in self._traces
+            shown = ch in self._traces and self.channel_visible(ch)
+            if ch == 1 and not shown and diff_shown and self._diff_trace is not None:
+                dc = diff_colour(self._dark)
+                ax.setStyle(showValues=True)
+                ax.setLabel(_channel_header(self._diff_label(), self._diff_trace.unit), color=dc)
+                ax.setPen(pg.mkPen(self._fg))
+                ax.setTextPen(pg.mkPen(dc))
+                continue
+            unit = self._traces[ch].unit if ch in self._traces else "V"
             ax.setStyle(showValues=shown)
-            ax.setLabel(channel_label(ch, self._settings) if shown else "",
+            ax.setLabel(channel_label(ch, self._settings, unit=unit) if shown else "",
                         color=self.colours.get(ch, self._fg) if shown else self._fg)
             ax.setPen(pg.mkPen(self._fg))                          # the grid follows the axis pen: keep it neutral
             ax.setTextPen(pg.mkPen(self.colours.get(ch, self._fg) if shown else self._fg))
-        # one horizontal grid: CH1's, or CH2's when it is alone (both sit on the same divisions)
-        grid_ch = 1 if 1 in self._traces or 2 not in self._traces else 2
+            if ch in self.curves:                                  # the trace's name follows the capture too
+                self.curves[ch].opts["name"] = short_channel_label(ch, self._settings, unit=unit)
+        if self.diff_curve is not None:
+            self.diff_curve.opts["name"] = self._diff_label()
+        # one horizontal grid: left axis when CH1 or diff is shown (or nothing is), else CH2
+        left_active = ch1_shown or diff_shown
+        grid_ch = 1 if left_active or not ch2_shown else 2
         self.plot.getAxis("left").setGrid(int(0.25 * 255) if grid_ch == 1 else False)
         self.plot.getAxis("right").setGrid(int(0.25 * 255) if grid_ch == 2 else False)
 
@@ -276,14 +1065,28 @@ class WaveformView(QWidget):
         self.set_title(title)
         self.plot.getPlotItem().titleLabel.setToolTip("")
         self._settings = dict(settings or {})
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
         self._label_axes()
         self._place_level_marker()
+        if self._traces:
+            self._scale_vertical()
+            self._update_readout()
 
     def set_capture_info(self, name: str | None, cap: Capture, panel_settings: dict | None = None,
                          *, live: bool = False) -> None:
-        title = capture_title(name, cap)
+        fluke = is_fluke_settings(panel_settings)
+        title = capture_title(name, cap, panel_settings)
         if live:
             title = "Live (not saved) · " + title
+        if fluke:
+            settings = dict(panel_settings or {})
+            for ch, trace in cap.traces.items():
+                if trace.vdiv > 0:
+                    settings[f":CHANnel{ch}:SCALe"] = trace.vdiv
+            self.set_info(title, settings)
+            self.plot.getPlotItem().titleLabel.setToolTip(f"Meter capture taken {_local_timestamp(cap)}.")
+            return
         reference = panel_settings if cap.fresh is True else None
         settings = dict(reference or {})
         for ch, trace in cap.traces.items():
@@ -314,6 +1117,12 @@ class WaveformView(QWidget):
             if channel is not None and ch != channel:
                 colour = _blend(colour.name(), self._bg, self._dim())  # an opaque pen: overlapping strokes don't add up
             curve.setPen(pg.mkPen(colour, width=1))
+        for ch, band in self.bands.items():
+            fill = QColor(self.colours.get(ch, "#888888"))
+            if channel is not None and ch != channel:
+                fill = _blend(fill.name(), self._bg, self._dim())
+            fill.setAlpha(70)                     # a pale band: the line and the other channel stay readable
+            band.setBrush(pg.mkBrush(fill))
         self._colour_level()
 
     def _dim(self) -> float:
@@ -337,8 +1146,9 @@ class WaveformView(QWidget):
             self._level_view.removeItem(self.level_marker)
             self._level_view = None
         self._level_ch = None
-        if level is None or ch is None or ch not in self.curves or not mode.startswith("EDGE"):
-            self.level_marker.hide()                    # another trigger mode: the edge level is not in use
+        if (level is None or ch is None or ch not in self.curves or not self.channel_visible(ch)
+                or not mode.startswith("EDGE")):
+            self.level_marker.hide()                    # another trigger mode (or hidden channel)
             return
         self._level_view = self._views[ch]
         self._level_view.addItem(self.level_marker, ignoreBounds=True)
@@ -351,8 +1161,16 @@ class WaveformView(QWidget):
     def clear(self) -> None:
         for ch in list(self.curves):
             self._views.get(ch, self._views[1]).removeItem(self.curves.pop(ch))
+        for ch in list(self.bands):
+            self._views.get(ch, self._views[1]).removeItem(self.bands.pop(ch))
         self._traces = {}
         self._envelope = {}
+        self._diff_trace = None
+        if self.diff_curve is not None:
+            self.diff_curve.setData([], [])
+            self.diff_curve.setVisible(False)
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
         self._limit_time(None)
         self.plot.setTitle(None)
         self._label_axes()
@@ -363,32 +1181,62 @@ class WaveformView(QWidget):
         for ch in [c for c in self.curves if c not in cap.traces]:
             curve = self.curves.pop(ch)
             self._views.get(ch, self._views[1]).removeItem(curve)
+        for ch in [c for c in self.bands if c not in cap.traces]:
+            band = self.bands.pop(ch)
+            self._views.get(ch, self._views[1]).removeItem(band)
         new = set(cap.traces) != set(self._traces)
         self._traces = dict(cap.traces)
         self._envelope = {}
         for ch, tr in cap.traces.items():
+            view = self._views.get(ch, self._views[1])
             curve = self.curves.get(ch)
             if curve is None:
-                curve = pg.PlotDataItem(pen=pg.mkPen(self.colours.get(ch, "#888888"), width=1), name=f"CH{ch}")
+                curve = _PeakPlotDataItem(pen=pg.mkPen(self.colours.get(ch, "#888888"), width=1), name=f"CH{ch}",
+                                          connect="finite")
                 curve.setDownsampling(auto=True, method="peak")
                 curve.setClipToView(True)
-                self._views.get(ch, self._views[1]).addItem(curve)
+                view.addItem(curve)
                 self.curves[ch] = curve
             t, v = _display_data(tr)          # decimated: the raw record is never copied here
-            self._envelope[ch] = (float(v.min()), float(v.max()))
-            curve.setData(t, v, skipFiniteCheck=True)
+            curve.setData(t, v, skipFiniteCheck=bool(np.isfinite(v).all()))
+            if tr.envelope is None:
+                finite = v[np.isfinite(v)]
+                if len(finite):
+                    self._envelope[ch] = (float(finite.min()), float(finite.max()))
+                if ch in self.bands:
+                    view.removeItem(self.bands.pop(ch))
+            else:
+                # a min/max record: `volts` is the midpoint, so the line is the midpoint and the band around
+                # it is what the instrument really saw; Fit and the axes follow the band, not the midpoint
+                bt, blo, bhi = _band_data(tr)
+                finite_lo, finite_hi = blo[np.isfinite(blo)], bhi[np.isfinite(bhi)]
+                if len(finite_lo) and len(finite_hi):
+                    self._envelope[ch] = (float(finite_lo.min()), float(finite_hi.max()))
+                band = self.bands.get(ch)
+                if band is None:
+                    band = pg.PlotCurveItem(pen=pg.mkPen(width=0), fillLevel="enclosed", connect="finite")
+                    band.setZValue(-1)                  # the band behind the line, never over it
+                    view.addItem(band)
+                    self.bands[ch] = band
+                bx, by, band_finite = _band_polygon(bt, blo, bhi)
+                band.setData(bx, by, skipFiniteCheck=band_finite)
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
+        self._update_diff_trace()
+        self._apply_visibility()
         self.set_emphasis(self._emphasis)
         self._scale_vertical()
         if cap.traces:
             t0, t1 = _capture_span(cap.traces)
             self._limit_time(None)                      # the last capture's limits must not clip this one
-            self.plot.setXRange(t0, t1, padding=0)
-            span = t1 - t0
-            if new or all(c.value() == 0.0 for c in self.cursors) or not all(
-                    t0 <= c.value() <= t1 for c in self.cursors):
-                for c, f in zip(self.cursors, (-0.1, 0.1)):
-                    c.setValue(f * span)
-            self._limit_time((t0, t1))
+            if t1 > t0:
+                self.plot.setXRange(t0, t1, padding=0)
+                span = t1 - t0
+                if new or all(c.value() == 0.0 for c in self.cursors) or not all(
+                        t0 <= c.value() <= t1 for c in self.cursors):
+                    for c, f in zip(self.cursors, (-0.1, 0.1)):
+                        c.setValue(f * span)
+                self._limit_time((t0, t1))
         else:
             self._limit_time(None)
         self._label_axes()
@@ -396,25 +1244,49 @@ class WaveformView(QWidget):
         self._show_empty()
         self._update_readout()
 
-    def _scale_vertical(self) -> None:
+    def _fit_envelope(self, ch: int, tr: Trace | None) -> tuple[float, float] | None:
+        env = self._envelope.get(ch)
+        if env is None and tr is not None and len(tr.volts):
+            finite = tr.volts[np.isfinite(tr.volts)]
+            if len(finite):
+                return float(finite.min()), float(finite.max())
+        return env
+
+    def _scale_vertical(self, channels: tuple[int, ...] = (1, 2)) -> None:
         """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions."""
-        for ch, side in _AXIS.items():
+        diff_shown = self._diff_active()
+        for ch in channels:
+            side = _AXIS.get(ch)
+            if side is None:
+                continue
             ax, vb, tr = self.plot.getAxis(side), self._views[ch], self._traces.get(ch)
-            rng = division_range(tr) if tr is not None and not self.fitted else None
-            if tr is None:
+            ch_shown = tr is not None and self.channel_visible(ch)
+            left_with_diff = (ch == 1 and diff_shown)
+            if not ch_shown and not left_with_diff:
                 ax.setTicks(None)
                 continue
+            rng = division_range(tr, self._settings) if tr is not None and not self.fitted else None
             if rng is None:                             # fitted, or the scale is unknown
                 ax.setTicks(None)
-                v = tr.volts
-                if len(v):
-                    lo, hi = self._envelope.get(ch) or (float(np.min(v)), float(np.max(v)))
+                envs: list[tuple[float, float]] = []
+                if ch_shown:
+                    env = self._fit_envelope(ch, tr)
+                    if env is not None:
+                        envs.append(env)
+                if left_with_diff and self._diff_trace is not None and len(self._diff_trace.volts):
+                    finite_d = self._diff_trace.volts[np.isfinite(self._diff_trace.volts)]
+                    if len(finite_d):
+                        envs.append((float(finite_d.min()), float(finite_d.max())))
+                if envs:
+                    lo = min(a for a, _ in envs)
+                    hi = max(b for _, b in envs)
                     pad = max((hi - lo) * 0.08, 1e-3)
                     vb.setYRange(lo - pad, hi + pad, padding=0)
                 continue
             lo, hi = rng
+            vdiv = (hi - lo) / (2 * DIVS)
             vb.setYRange(lo, hi, padding=0.02)
-            ticks = [(lo + k * tr.vdiv, f"{lo + k * tr.vdiv:.4g}") for k in range(2 * DIVS + 1)]
+            ticks = [(lo + k * vdiv, f"{lo + k * vdiv:.4g}") for k in range(2 * DIVS + 1)]
             ax.setTicks([ticks, []])
 
     def _limit_time(self, span: tuple[float, float] | None) -> None:
@@ -460,22 +1332,168 @@ class WaveformView(QWidget):
         self.cursors[1].setValue(t2)
         self._update_readout()
 
-    def _value_at(self, tr: Trace, t: float) -> float:
+    def _value_at(self, tr: Trace, t: float) -> float | None:
+        if len(tr.volts) == 0 or not math.isfinite(t) or tr.srate <= 0:
+            return None
         i = int(round(t * tr.srate)) + tr.trigger_index
-        return float(tr.volts[min(max(i, 0), len(tr.volts) - 1)])
+        if i < 0 or i >= len(tr.volts):
+            return None
+        val = float(tr.volts[i])
+        return val if math.isfinite(val) else None
+
+    def _make_readout_label(self, text: str, align: Qt.AlignmentFlag, *,
+                            font: QFont | None = None, min_width: int = 0) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setWordWrap(False)
+        lbl.setAlignment(align)
+        lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        if font is not None:
+            lbl.setFont(font)
+        if min_width:
+            lbl.setMinimumWidth(min_width)
+        return lbl
+
+    def _clear_readout(self) -> None:
+        while self._readout_grid.count():
+            item = self._readout_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        for c in range(self._readout_grid.columnCount()):
+            self._readout_grid.setColumnStretch(c, 0)
+        self._readout_cols = ()
+        self._readout_headers = {}
+        self._readout_cells = {}
+        self._readout_rows = []
+        self.readout.hide()
+        self._readout_scroll.hide()
+        self._compact_readout.clear()
+        self._compact_readout.setToolTip("")
+        self._compact_readout.hide()
+
+    def _sync_readout_height(self, *_a) -> None:
+        if not self._readout_rows:
+            return
+        h = self.readout.sizeHint().height()
+        hbar = self._readout_scroll.horizontalScrollBar()
+        if hbar.maximum() > 0:
+            h += hbar.sizeHint().height()
+        self._readout_scroll.setFixedHeight(h)
+
+    def _style_readout_headers(self) -> None:
+        for ch, lbl in self._readout_headers.items():
+            colour = diff_colour(self._dark) if ch == _DIFF_COL else self.colours.get(ch, self._fg)
+            lbl.setStyleSheet(f"color: {colour};")
+
+    def _readout_col_width(self, ch: int | str, name: str, u: str, hdr_font: QFont) -> int:
+        if ch == _DIFF_COL:
+            return max(
+                _column_width((u,), _channel_header(self._diff_label(False), u), self._readout_value_font, hdr_font),
+                _column_width((u,), _channel_header(self._diff_label(True), u), self._readout_value_font, hdr_font),
+            )
+        return _column_width((u,), _channel_header(name, u), self._readout_value_font, hdr_font)
+
+    def _rebuild_readout(self, cols: tuple[tuple[int | str, str, str], ...]) -> None:
+        self._clear_readout()
+        self._readout_cols = cols
+        hdr_font = self.readout.font()
+        time_w = _column_width(("s", "Hz"), "Time", self._readout_value_font, hdr_font)
+        col_widths = [time_w] + [self._readout_col_width(ch, name, u, hdr_font) for ch, name, u in cols]
+        total_cols = 2 + len(cols)
+        rows: list[list[QLabel | None]] = [[None] * total_cols for _ in range(5)]
+
+        # Header row: Time + one per shown channel (and diff if active)
+        time_hdr = self._make_readout_label("Time", Qt.AlignRight | Qt.AlignVCenter, min_width=time_w)
+        self._readout_grid.addWidget(time_hdr, 0, 1)
+        rows[0][1] = time_hdr
+        for idx, (ch, name, u) in enumerate(cols):
+            col = 2 + idx
+            hdr = self._make_readout_label(_channel_header(name, u), Qt.AlignRight | Qt.AlignVCenter,
+                                           min_width=col_widths[1 + idx])
+            self._readout_grid.addWidget(hdr, 0, col)
+            self._readout_headers[ch] = hdr
+            rows[0][col] = hdr
+
+        # Row labels + value cells
+        for r, title in enumerate(("Cursor A", "Cursor B", "Δ (B − A)", "1/Δt"), start=1):
+            rlbl = self._make_readout_label(title, Qt.AlignLeft | Qt.AlignVCenter)
+            self._readout_grid.addWidget(rlbl, r, 0)
+            rows[r][0] = rlbl
+            max_col = 2 if r == 4 else total_cols
+            for c in range(1, max_col):
+                cell = self._make_readout_label("", Qt.AlignRight | Qt.AlignVCenter,
+                                                font=self._readout_value_font, min_width=col_widths[c - 1])
+                self._readout_grid.addWidget(cell, r, c)
+                self._readout_cells[(r, c)] = cell
+                rows[r][c] = cell
+
+        self._readout_grid.setColumnStretch(total_cols, 1)
+        self._readout_rows = rows
+        self._style_readout_headers()
+        if self._compact:
+            self.readout.hide()
+            self._readout_scroll.hide()
+            self._compact_readout.show()
+        else:
+            self.readout.show()
+            self._readout_scroll.show()
+            self._sync_readout_height()
+
+    def readout_text(self) -> str:
+        """Plain-text table of the cursor readout, one tab-separated line per row ('' when empty)."""
+        if not self._readout_rows:
+            return ""
+        lines = []
+        for row in self._readout_rows:
+            cells = ["" if w is None else w.text() for w in row]
+            while cells and cells[-1] == "":
+                cells.pop()
+            lines.append("\t".join(cells))
+        return "\n".join(lines)
+
+    def readout_value_cells(self) -> list[QLabel]:
+        """The value QLabel cells in row-major order."""
+        return [self._readout_cells[k] for k in sorted(self._readout_cells)]
 
     def _update_readout(self, *_a) -> None:
         if not self._traces:
-            self.readout.setText("")
+            self._clear_readout()
             return
+        col_list: list[tuple[int | str, str, str]] = [
+            (ch, short_channel_label(ch, self._settings, unit=tr.unit), tr.unit)
+            for ch, tr in sorted(self._traces.items())
+            if self.channel_visible(ch)
+        ]
+        if self._diff_active() and self._diff_trace is not None:
+            col_list.append((_DIFF_COL, self._diff_label(), self._diff_trace.unit))
+        cols = tuple(col_list)
+        if cols != self._readout_cols:
+            self._rebuild_readout(cols)
         t1, t2 = (c.value() for c in self.cursors)
         dt = t2 - t1
-        text = f"Δt = {eng(dt, 's')}"
-        if dt:
-            text += f" (1/Δt = {eng(abs(1 / dt), 'Hz')})"
-        text += f"   A = {eng(t1, 's')}, B = {eng(t2, 's')}"
-        for ch, tr in sorted(self._traces.items()):
+        self._readout_cells[(1, 1)].setText(_fmt_cursor(t1, "s"))
+        self._readout_cells[(2, 1)].setText(_fmt_cursor(t2, "s"))
+        self._readout_cells[(3, 1)].setText(_fmt_cursor(dt, "s"))
+        self._readout_cells[(4, 1)].setText(_fmt_cursor(abs(1 / dt), "Hz") if dt else "–")
+        for idx, (ch, _name, u) in enumerate(cols):
+            tr = self._diff_trace if ch == _DIFF_COL else self._traces[ch]
+            assert tr is not None
             a, b = self._value_at(tr, t1), self._value_at(tr, t2)
-            text += f"   CH{ch} ΔV = {eng(b - a, 'V')} (A {eng(a, 'V')}, B {eng(b, 'V')})"
-        self.readout.setText(text)
-        self.readout.setToolTip("Drag the A and B cursors on the plot")
+            col = 2 + idx
+            self._readout_cells[(1, col)].setText(_fmt_cursor(a, u))
+            self._readout_cells[(2, col)].setText(_fmt_cursor(b, u))
+            self._readout_cells[(3, col)].setText(_fmt_cursor(b - a, u) if a is not None and b is not None else "–")
+        if self._compact:
+            a_vals = ", ".join(f"{name} {self._readout_cells[(1, 2 + idx)].text()}" for idx, (_c, name, _u) in enumerate(cols))
+            b_vals = ", ".join(f"{name} {self._readout_cells[(2, 2 + idx)].text()}" for idx, (_c, name, _u) in enumerate(cols))
+            t1_s = self._readout_cells[(1, 1)].text()
+            t2_s = self._readout_cells[(2, 1)].text()
+            dt_s = self._readout_cells[(3, 1)].text()
+            freq_s = self._readout_cells[(4, 1)].text()
+            a_part = f"A {t1_s} ({a_vals})" if a_vals else f"A {t1_s}"
+            b_part = f"B {t2_s} ({b_vals})" if b_vals else f"B {t2_s}"
+            dt_part = f"Δt {dt_s}" + (f" ({freq_s})" if freq_s != "–" else "")
+            self._compact_readout.setText(f"{a_part}   {b_part}   {dt_part}")
+            self._compact_readout.setToolTip(self.readout_text())

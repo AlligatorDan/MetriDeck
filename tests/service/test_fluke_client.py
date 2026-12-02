@@ -471,7 +471,7 @@ def outermost_holds(events):
 
 
 @pytest.mark.parametrize("job, first, count", [
-    (lambda m: m.capture("AB"), ["IS", "QW 11", "QW 21"], 3),
+    (lambda m: m.capture("AB"), ["IS", "QW 11", "QW 21", "QS"], 4),
     (lambda m: m.readings(["A.main", "B.main"]), ["QM 11", "QM 21"], 2),
     (lambda m: m.readings(), ["QM 13", "QM 11"], 5),                    # TrendPlot test, then the readings
     (lambda m: m.clock(), ["RD", "RT", "RD"], 3),
@@ -610,7 +610,7 @@ def test_capture_sequence_not_interleaved(rig, meters, monkeypatch):
         gate.set()
     capture.get()
     assert readings.get()["A.main"] is not None
-    assert rig.port.log[mark:] == ["IS", "QW 11", "QM 11"]
+    assert rig.port.log[mark:] == ["IS", "QW 11", "QS", "QM 11"]
 
 
 # ---- deadlines ------------------------------------------------------------------------------------

@@ -38,8 +38,11 @@ def rig(qtbot, tmp_path):
 
 
 def test_capture_tab_installed(rig):
-    assert rig.win.tabs.widget(0) is rig.tab
+    """The Capture tab is the instrument list and the Hantek's page inside it."""
+    assert rig.win.tabs.widget(0) is rig.win.instruments_page
     assert rig.win.tabs.tabText(0) == "Capture"
+    assert rig.win.instruments_page.panels["hantek"] is rig.tab
+    assert rig.win.instruments_page.current() == "hantek"
 
 
 def test_capture_saved_before_shown(rig, qtbot):

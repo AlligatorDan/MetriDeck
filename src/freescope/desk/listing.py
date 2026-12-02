@@ -12,7 +12,46 @@ log = logging.getLogger("freescope.desk")
 
 
 class _Done(QObject):
-    done = Signal(object, object)                       # records | None, task
+    done = Signal(object, object, object)                   # records | None, group notes, task
+
+
+def _group_notes(library: Library, records: list) -> dict:
+    """The outcome of every Capture all these records belong to: group id -> its manifest, or None when it
+    was never written (or cannot be read). Bare NPZ rows whose sidecar failed are matched to manifests by
+    captured filename so warnings survive a restart. Read here, with the records: a manifest is a file, and
+    the GUI thread must not be reading files while it fills a table."""
+    notes: dict[str, dict | None] = {}
+    has_bare = False
+    for rec in records:
+        group = getattr(rec, "group", None)
+        if group is None:
+            has_bare = True
+            continue
+        ident = str(group.get("id"))
+        if ident not in notes:
+            notes[ident] = library.group_manifest(ident)
+    if has_bare:
+        by_filename: dict[str, dict] = {}
+        for gid, manifest in library.list_group_manifests().items():
+            notes.setdefault(gid, manifest)
+            captured = manifest.get("captured")
+            if not isinstance(captured, dict):
+                continue
+            group_info = {
+                "id": str(manifest.get("id") or gid),
+                "started": str(manifest.get("started") or ""),
+                "instruments": list(manifest.get("instruments") or []),
+            }
+            for filename in captured.values():
+                if isinstance(filename, str) and filename:
+                    by_filename[filename] = group_info
+        if by_filename:
+            for rec in records:
+                if getattr(rec, "group", None) is None:
+                    matched = by_filename.get(rec.npz.name)
+                    if matched is not None:
+                        rec.group = dict(matched)
+    return notes
 
 
 class _ListTask(QRunnable):
@@ -22,19 +61,21 @@ class _ListTask(QRunnable):
         self.signals = _Done()
 
     def run(self) -> None:
-        records = None
+        records = notes = None
         try:
             records = self.library.list_captures()
+            notes = _group_notes(self.library, records)
         except Exception:  # noqa: BLE001 - an unreadable folder lists as empty
             log.exception("listing the captures failed")
-        self.signals.done.emit(records, self)
+        self.signals.done.emit(records, notes, self)
 
 
 class CaptureLister(QObject):
     """Lists the library on a background thread (a bare npz is loaded in full; OneDrive folders can be slow).
 
     `refresh()` never blocks. Refreshes asked for while a listing runs are coalesced into one more listing
-    after it (its result, possibly stale, is dropped). Every tab that shows captures connects to `listed`."""
+    after it (its result, possibly stale, is dropped). Every tab that shows captures connects to `listed`;
+    `group_notes` comes with the same listing, so showing a Capture all's outcome reads nothing either."""
 
     listed = Signal(list)                               # list[CaptureRecord], newest first
 
@@ -42,6 +83,7 @@ class CaptureLister(QObject):
         super().__init__(parent)
         self.library = library
         self.records: list | None = None                # the latest listing (None before the first)
+        self.group_notes: dict[str, dict | None] = {}    # group id -> that run's outcome, from the listing
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
         self._task: _ListTask | None = None             # kept alive until it reports
@@ -59,7 +101,7 @@ class CaptureLister(QObject):
     def busy(self) -> bool:
         return self._task is not None
 
-    def _on_done(self, records, task) -> None:
+    def _on_done(self, records, notes, task) -> None:
         if task is not self._task:
             return
         self._task = None
@@ -67,6 +109,7 @@ class CaptureLister(QObject):
             self.refresh()
             return
         self.records = list(records or [])
+        self.group_notes = dict(notes or {})
         self.listed.emit(self.records)
 
     def wait(self, timeout_ms: int = 30_000) -> bool:

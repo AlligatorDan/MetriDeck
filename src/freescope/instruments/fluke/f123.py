@@ -28,7 +28,7 @@ from .codec import (SampleBlock, SetupNode, TraceAdmin, decode_admin, decode_eps
                     explain_error, parse_reading, parse_setup, png_bytes, sample_mask, setup_text,
                     split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
-from .setup_map_123 import decode_settings
+from .setup_map_123 import decode_positions, decode_scales, decode_settings
 
 log = logging.getLogger(__name__)
 
@@ -233,6 +233,31 @@ class Fluke123:
         hold = getattr(self._link, "hold", None)
         return contextlib.nullcontext() if hold is None else hold(wait_s)
 
+    def ask_release(self) -> bool:
+        """Ask the meter's current holder to let go (True when it listens for release requests). Through the
+        service only: a meter reached directly has no one to ask."""
+        ask = getattr(self._link, "ask_release", None)
+        return False if ask is None else ask()
+
+    def override(self) -> dict | None:
+        """Take the meter from its holder (FreeScope only), without waiting for it; `release()` lets go again.
+        Nothing is sent to the meter. Returns the revoked holder, or None when nobody was revoked."""
+        over = getattr(self._link, "override", None)
+        return None if over is None else over()
+
+    def release(self) -> None:
+        """Let go of the meter taken by `override()` (a no-op otherwise)."""
+        release = getattr(self._link, "release", None)
+        if release is not None:
+            release()
+
+    def abort(self) -> None:
+        """Cut the connection from another thread while a request is outstanding: nothing is waited for, and
+        the service finishes the transaction it is in by itself."""
+        abort = getattr(self._link, "abort", None)
+        if abort is not None:
+            abort()
+
     def __enter__(self) -> Fluke123:
         return self
 
@@ -331,9 +356,18 @@ class Fluke123:
                 settings.setdefault("Fluke first sample (s from trigger)", f"{admin.x_zero:g}")
                 settings.setdefault("Fluke waveform clock",
                                     f"{admin.stamp:%Y%m%d %H%M%S}" if admin.stamp else "unreadable")
+            raw_setup = self.setup().raw
         if len({(len(trace.volts), trace.srate, trace.trigger_index) for trace in traces.values()}) > 1:
             raise ProtocolError("Fluke inputs A and B came back with different timebases (was the meter's "
                                 "setup changed during the transfer?). Try again.")
+        scales = decode_scales(raw_setup)
+        positions = decode_positions(raw_setup)
+        for channel, trace in traces.items():
+            if trace.unit == "V" and channel in scales:
+                settings[f":CHANnel{channel}:SCALe"] = f"{scales[channel]:g}"
+            if channel in positions:
+                settings[f":CHANnel{channel}:POSition"] = f"{positions[channel]:g}"
+        settings.update(decode_settings(raw_setup))
         return Capture(traces, triggered, fresh=None), settings
 
     def trend(self, channel: str) -> TrendRecord:

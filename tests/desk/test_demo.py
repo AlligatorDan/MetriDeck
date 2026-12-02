@@ -4,6 +4,7 @@ import numpy as np
 
 from freescope.desk import demo
 from freescope.desk.library import Library
+from freescope.instruments.registry import load_instruments
 
 
 def test_demo_isolation_and_sample(tmp_path, monkeypatch):
@@ -23,3 +24,46 @@ def test_demo_isolation_and_sample(tmp_path, monkeypatch):
     trace = first.load_capture().ch1
     assert np.count_nonzero(trace.volts) == 10
     assert trace.volts.max() == 2
+
+
+def test_demo_has_its_own_instrument_list(tmp_path, monkeypatch):
+    """The demo never reads or writes the owner's meters: its registry lives in its own folder and already
+    holds the simulated meter its service serves."""
+    monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "owner" / "instruments.json"))
+    (tmp_path / "owner").mkdir()
+    (tmp_path / "owner" / "instruments.json").write_text("{}", encoding="utf-8")
+    with demo.session():
+        assert load_instruments() == [demo.HANTEK_ENTRY, demo.SIMULATED_METER]
+        assert Path(demo.registry_path()) == tmp_path / "demo" / "instruments.json"
+    assert load_instruments() == [demo.HANTEK_ENTRY]
+    assert (tmp_path / "owner" / "instruments.json").read_text(encoding="utf-8") == "{}"
+
+
+def test_demo_captures_the_simulated_meter(tmp_path, monkeypatch, qtbot):
+    """`freescope --demo` can be walked through with a meter: select it, capture it, it lands in the Library."""
+    from freescope.desk.window import MainWindow
+
+    monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
+    with demo.session() as cfg:
+        win = MainWindow(cfg)
+        qtbot.addWidget(win)
+        try:
+            win.show()
+            qtbot.waitUntil(lambda: win.desk_status.color() == "green", timeout=10000)
+            meter_id = demo.SIMULATED_METER.id
+            assert meter_id in win.instruments_page.panels
+            win.instruments_page.select(meter_id)
+            assert meter_id in win.desk_status.text() or win.desk_status.text() == "Free"
+            panel = win.instruments_page.panels[meter_id]
+            panel.capture_ab_button.click()
+            # the file can be written before the panel hears its save finished: closing in between asks
+            # "close during a capture?", which the test's dialog guard reports as a failure
+            qtbot.waitUntil(lambda: bool(win.library.list_captures()) and not panel.capture_in_progress(),
+                            timeout=30000)
+            records = win.library.list_captures()
+            assert len(records) == 1
+            assert records[0].client == "Fluke 123"
+            assert records[0].settings["Channel 1 label"] == "A"
+        finally:
+            win.close()

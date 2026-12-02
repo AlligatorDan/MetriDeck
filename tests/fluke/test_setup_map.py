@@ -13,6 +13,7 @@ MAP = Path(__file__).parent / "setup_map"
 
 OWNER = {"TrendPlot": "off", "A": "on", "B": "on", "A coupling": "DC", "B coupling": "DC",
          "A probe": "1:1", "B probe": "1:1", "A range": "500 mV/div", "B range": "2 V/div",
+         "A position": "-0.05 div", "B position": "-1.37 div",
          "Timebase": "500 µs/div", "Trigger source": "B", "Trigger slope": "rising",
          "Trigger level (raw)": "104"}
 
@@ -26,6 +27,7 @@ def without(settings, *keys):
 
 
 A_2V_B_5V = {"A range": "2 V/div", "B range": "5 V/div"}
+POS_13_15 = {"A position": "0.00 div", "B position": "-0.99 div"}
 EXPECTED = {
     "00_trend_on_baseline.bin": owner(TrendPlot="on"),
     "01_trend_off.bin": owner(),
@@ -44,15 +46,19 @@ EXPECTED = {
     "12_trigger_level_up1div.bin": owner(**A_2V_B_5V, Timebase="1 ms/div", **{
         "Trigger source": "A", "Trigger slope": "falling", "Trigger level (raw)": "762"}),
     # ohms mode: B off, the ranges are not volts, the timebase and the trigger changed
-    "13_meter_ohms.bin": without(owner(B="off", Timebase="20 µs/div", **{
+    "13_meter_ohms.bin": without(owner(B="off", Timebase="20 µs/div", **POS_13_15, **{
         "Trigger source": "A", "Trigger level (raw)": "72"}), "A range", "B range"),
-    "14_back_to_scope_vdc.bin": owner(B="off", Timebase="1 ms/div", **{
+    "14_back_to_scope_vdc.bin": owner(B="off", Timebase="1 ms/div", **POS_13_15, **{
         "A range": "200 mV/div", "B range": "5 V/div", "Trigger source": "A",
         "Trigger level (raw)": "72"}),
-    "15_a_probe_10to1.bin": owner(B="off", Timebase="1 ms/div", **{
+    "15_a_probe_10to1.bin": owner(B="off", Timebase="1 ms/div", **POS_13_15, **{
         "A probe": "10:1", "A range": "2 V/div", "B range": "5 V/div", "Trigger source": "A",
         "Trigger level (raw)": "72"}),
     "16_restored_owner.bin": owner(),
+    "17_positions_a-3_b-3.bin": owner(Timebase="20 µs/div", **{
+        "A range": "200 mV/div", "B range": "2 V/div",
+        "A position": "-3.00 div", "B position": "-2.99 div",
+        "Trigger source": "A", "Trigger level (raw)": "64872"}),
 }
 
 
@@ -68,7 +74,7 @@ def test_recorded_block_decodes_to_the_expected_settings(name):
 def test_settings_come_in_the_documented_order():
     assert list(decode_settings((MAP / "01_trend_off.bin").read_bytes())) == [
         "TrendPlot", "A", "B", "A coupling", "B coupling", "A probe", "B probe", "A range", "B range",
-        "Timebase", "Trigger source", "Trigger slope", "Trigger level (raw)"]
+        "A position", "B position", "Timebase", "Trigger source", "Trigger slope", "Trigger level (raw)"]
 
 
 # ---- codes the bench never showed, and nodes that are not there -----------------------------------------
@@ -156,3 +162,70 @@ def test_settings_on_the_model_decode_the_present_setup():
     with Fluke123.open(None, fake=True) as meter:
         assert meter.settings() == decode_settings(meter.setup().raw)
         assert meter.settings()["Timebase"] == "500 µs/div"
+
+
+def test_decode_scales_returns_numeric_volts_per_div_with_probe_applied():
+    from freescope.instruments.fluke.setup_map_123 import decode_scales
+
+    assert decode_scales((MAP / "01_trend_off.bin").read_bytes()) == {1: 0.5, 2: 2.0}
+    assert decode_scales((MAP / "15_a_probe_10to1.bin").read_bytes()) == {1: 2.0, 2: 5.0}
+    assert decode_scales((MAP / "13_meter_ohms.bin").read_bytes()) == {}
+    assert decode_scales(rebuild(BASE, drop=(12,))) == {}
+    assert decode_scales(rebuild(BASE, {14: b"\x00\x20\x00"})) == {2: 2.0}
+    assert decode_scales(rebuild(BASE, {11: b"\x02"})) == {2: 2.0}
+
+
+def test_decode_positions_for_17_block_and_ohms_mode():
+    from freescope.instruments.fluke.setup_map_123 import POSITION_COUNTS_PER_DIV, decode_positions
+
+    assert POSITION_COUNTS_PER_DIV == 252
+    raw17 = (MAP / "17_positions_a-3_b-3.bin").read_bytes()
+    pos17 = decode_positions(raw17)
+    assert pos17[1] == pytest.approx(-3.0)
+    assert pos17[2] == pytest.approx(-754 / 252)
+    settings17 = decode_settings(raw17)
+    assert settings17["A position"] == "-3.00 div"
+    assert settings17["B position"] == "-2.99 div"
+
+    ohms_raw = (MAP / "13_meter_ohms.bin").read_bytes()
+    assert decode_positions(ohms_raw) == {1: 0.0, 2: pytest.approx(-250 / 252)}
+    ohms_settings = decode_settings(ohms_raw)
+    assert ohms_settings["A position"] == "0.00 div"
+    assert ohms_settings["B position"] == "-0.99 div"
+
+
+@pytest.mark.parametrize("node_id, channel, key, hex_bytes, expected_divs, expected_text", [
+    (13, 1, "A position", "0000", 0.0, "0.00 div"),
+    (13, 1, "A position", "00fc", 1.0, "+1.00 div"),
+    (13, 1, "A position", "01f8", 2.0, "+2.00 div"),
+    (13, 1, "A position", "ff04", -1.0, "-1.00 div"),
+    (13, 1, "A position", "fd0c", -3.0, "-3.00 div"),
+    (23, 2, "B position", "0002", 2 / 252, "+0.01 div"),
+    (23, 2, "B position", "00fe", 254 / 252, "+1.01 div"),
+    (23, 2, "B position", "01fa", 506 / 252, "+2.01 div"),
+    (23, 2, "B position", "ff06", -250 / 252, "-0.99 div"),
+    (23, 2, "B position", "fd0e", -754 / 252, "-2.99 div"),
+])
+def test_decode_positions_derives_bench_table_from_hex(node_id, channel, key, hex_bytes, expected_divs,
+                                                       expected_text):
+    from freescope.instruments.fluke.setup_map_123 import decode_positions
+
+    raw = rebuild(BASE, {node_id: bytes.fromhex(hex_bytes)})
+    assert decode_positions(raw)[channel] == pytest.approx(expected_divs)
+    assert decode_settings(raw)[key] == expected_text
+
+
+def test_decode_positions_skips_missing_or_wrong_length_nodes():
+    from freescope.instruments.fluke.setup_map_123 import decode_positions
+
+    missing = rebuild(BASE, drop=(13,))
+    assert 1 not in decode_positions(missing) and 2 in decode_positions(missing)
+    assert "A position" not in decode_settings(missing)
+
+    short = rebuild(BASE, {13: b"\x00"})
+    assert 1 not in decode_positions(short) and 2 in decode_positions(short)
+    assert decode_settings(short)["A position"] == "unknown (0x00)"
+
+    long = rebuild(BASE, {23: b"\x00\x00\x00"})
+    assert 2 not in decode_positions(long) and 1 in decode_positions(long)
+    assert decode_settings(long)["B position"] == "unknown (0x000000)"

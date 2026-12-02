@@ -14,9 +14,12 @@ from freescope.desk import library as lib_mod  # noqa: E402
 from freescope.desk import library_tab as lt  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
+from freescope.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402
+
+FLUKE = InstrumentConfig("fluke123", "fluke123", "COM6")
 
 
 class Rig:
@@ -213,6 +216,155 @@ def test_sort_filter_double_click_and_add_to_report(rig):
     assert rig.win.tabs.currentWidget() is rig.win.analyse_tab
     assert rig.win.analyse_tab._rec.name == "alpha 2"
 
+
+# ---- a Capture all group in the list ------------------------------------------------------------
+
+GROUP = {"id": "ab12cd34ef56ab78cd90ab12cd34ef56", "started": "2026-11-18T09:30:00",
+         "instruments": ["hantek", "fluke123"]}
+
+
+def _at(cap, seconds: int):
+    from dataclasses import replace
+    from datetime import datetime
+
+    return replace(cap, timestamp=datetime(2026, 11, 18, 9, 30, seconds))
+
+
+def _save_grouped(rig, name: str, seconds: int, group: dict):
+    return rig.win.library.save_capture(_at(make_capture(), seconds), name=name, settings={}, group=group)
+
+
+def test_a_captures_group_is_shown_together_with_its_outcome(rig):
+    """The default order keeps a group's members side by side even when another capture is timestamped
+    between them; each row still shows its own capture time, and the tooltip says who was skipped."""
+    library = rig.win.library
+    _save_grouped(rig, "scope member", 5, GROUP)
+    library.save_capture(_at(make_capture(), 10), name="in between", settings={})
+    second = _save_grouped(rig, "meter member", 20, GROUP)
+    library.write_group_manifest(dict(
+        GROUP, finished="2026-11-18T09:30:25", captured={HANTEK.id: "x.npz"},
+        skipped={FLUKE.id: "meter busy: held by pytest (PID 4120)"}))
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    t = rig.tab.captures_table
+    assert lt.CAPTURE_HEADERS[lt.GROUP_COL] == "Group"
+    shown = [t.item(r, 1).text() for r in range(t.rowCount())]
+    assert shown == ["in between", "meter member", "scope member"]       # the members sit together
+    rows = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    assert t.item(rows["meter member"], 0).text() == "2026-11-18 09:30:20"   # its own time, not the group's
+    assert t.item(rows["scope member"], 0).text() == "2026-11-18 09:30:05"
+    assert t.item(rows["in between"], lt.GROUP_COL).text() == ""
+    for name in ("meter member", "scope member"):
+        group_cell = t.item(rows[name], lt.GROUP_COL)
+        assert group_cell.text()                                  # something marks it as part of a group
+        assert "held by pytest" in group_cell.toolTip()
+    assert t.item(rows["meter member"], 0).data(Qt.UserRole).group["id"] == GROUP["id"]
+    assert second.group == GROUP
+    assert t.item(rows["in between"], lt.GROUP_COL).toolTip() == ""
+
+def test_a_group_s_outcome_is_read_off_the_gui_thread(rig, monkeypatch):
+    """A Capture all's outcome is a file, and there is one per group: reading them belongs with listing the
+    captures, off the GUI thread. Filling the table reads nothing, and the tooltip still says what happened."""
+    import threading
+
+    library = rig.win.library
+    _save_grouped(rig, "scope member", 5, GROUP)
+    library.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:25",
+                                      captured={HANTEK.id: "x.npz"}, skipped={FLUKE.id: "meter busy"}))
+    on_gui_thread: list[bool] = []
+    real = library.group_manifest
+
+    def read(group_id):
+        on_gui_thread.append(threading.current_thread() is threading.main_thread())
+        return real(group_id)
+    monkeypatch.setattr(library, "group_manifest", read)
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    assert on_gui_thread, "the group's manifest was never read at all"
+    assert not any(on_gui_thread), "a group manifest was read while the GUI thread filled the table"
+    t = rig.tab.captures_table
+    rows = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    assert "captured hantek" in t.item(rows["scope member"], lt.GROUP_COL).toolTip()
+
+
+def test_a_group_with_no_readable_outcome_says_so(rig):
+    """A run whose manifest was never written, and one whose manifest cannot be read: both rows say the
+    outcome is missing, and neither shows another run's or an empty note."""
+    library = rig.win.library
+    _save_grouped(rig, "no note", 5, GROUP)
+    other = dict(GROUP, id="cd34ef56ab12cd34ef56ab12cd34ef56", started="2026-11-18T09:31:00")
+    _save_grouped(rig, "broken note", 20, other)
+    broken = library.group_dir() / f"{other['id']}.json"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("{ not json at all", encoding="utf-8")
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    rows = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    for name in ("no note", "broken note"):
+        tip = t.item(rows[name], lt.GROUP_COL).toolTip()
+        assert "its outcome was not written" in tip, f"{name}: {tip!r}"
+
+
+# ---- N6: manifest fields are normalised when read -------------------------------------------------------
+
+@pytest.mark.parametrize("bad", [["sidecar failed", "again"], "sidecar failed"])
+def test_a_manifest_with_a_malformed_warnings_field_still_fills_the_table(rig, bad):
+    """N6: an older manifest has no `warnings`; a hand-edited one can hold a list or a string. Filling
+    the table must not break on it, and the valid captured and skipped details are still shown."""
+    library = rig.win.library
+    _save_grouped(rig, "scope member", 5, GROUP)
+    library.write_group_manifest(dict(
+        GROUP, finished="2026-11-18T09:30:25",
+        captured={HANTEK.id: "x.npz"},
+        skipped={FLUKE.id: "meter busy"},
+        warnings=bad))
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    assert t.rowCount() == 1
+    tip = t.item(0, lt.GROUP_COL).toolTip()
+    assert "captured hantek" in tip and "meter busy" in tip
+
+
+# ---- N7: warnings still reach bare rows when every sidecar write failed --------------------------------
+
+def test_warnings_survive_a_restart_when_every_sidecar_write_failed(rig, monkeypatch):
+    """N7: both sidecar writes failed, so both NPZs are bare and no row carries a group id. The manifest
+    still records both captures and their warnings: a fresh listing must match the bare rows to it by
+    captured filename, and the rows' tooltips must show the warnings."""
+    library = rig.win.library
+
+    def broken_sidecar(rec):
+        raise OSError("disk refused the sidecar")
+    monkeypatch.setattr(lib_mod, "_write_sidecar", broken_sidecar)
+
+    first = library.save_capture(_at(make_capture(), 5), name="first member", settings={}, group=GROUP)
+    second = library.save_capture(_at(make_capture(), 20), name="second member", settings={}, group=GROUP)
+    monkeypatch.undo()
+    assert first.group is None and second.group is None       # published bare, with a warning each
+
+    library.write_group_manifest(dict(
+        GROUP, finished="2026-11-18T09:30:25",
+        captured={HANTEK.id: first.npz.name, FLUKE.id: second.npz.name},
+        skipped={},
+        warnings={HANTEK.id: "metadata sidecar was not saved",
+                  FLUKE.id: "metadata sidecar was not saved"}))
+
+    rig.tab.refresh()                                        # a fresh listing, as after a restart
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    assert t.rowCount() == 2
+    rows = {t.item(r, 1).data(Qt.UserRole).npz.name: r for r in range(t.rowCount())}
+    for name in (first.npz.name, second.npz.name):
+        tip = t.item(rows[name], lt.GROUP_COL).toolTip()
+        assert "metadata sidecar was not saved" in tip, f"{name}: {tip!r}"
+
+
 # ---- colour ------------------------------------------------------------------------------------
 
 def _slots(icon):
@@ -244,3 +396,23 @@ def test_channels_column_has_swatches(rig):
     rig.tab.apply_theme(False)
     assert _slots(t.item(row["both"], col).icon())[0].name() == "#b8860b"
     assert t.item(bad_row, col).icon().isNull()
+
+
+def test_pickers_show_a_b(rig):
+    """The Library's channels column and the Report tab name the inputs the capture names them: A and B."""
+    from freescope.waveform import Trace
+    cap = make_capture()
+    for ch in (1, 2):
+        cap.traces[ch] = Trace(ch, cap.traces[ch].volts, 1e6, 0.0, 0.0, sample_resolution=0.001, unit="A")
+    rig.win.library.save_capture(cap, name="meter",
+                                 settings={"Instrument": "Fluke 123", "Channel 1 label": "A",
+                                           "Channel 2 label": "B"})
+    rig.save("scope")                                   # a scope capture beside it
+    t = rig.tab.captures_table
+    row = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    assert t.item(row["meter"], lt.CHANNELS_COL).text() == "A, B"
+    assert t.item(row["scope"], lt.CHANNELS_COL).text() == "CH1, CH2"        # unchanged for the Hantek
+    report_tab = rig.win.report_tab
+    texts = {report_tab.capture_list.item(i).data(Qt.UserRole).name: report_tab.capture_list.item(i).text()
+             for i in range(report_tab.capture_list.count())}
+    assert "A, B" in texts["meter"] and "CH1, CH2" in texts["scope"]

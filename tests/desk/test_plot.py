@@ -1,7 +1,9 @@
 """WaveformView: responsiveness, cursors, zoom (Qt offscreen)."""
 import os
 import time
+from datetime import datetime
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -9,6 +11,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from freescope.desk.plot import WaveformView  # noqa: E402
+from freescope.waveform import Capture, Trace  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 
@@ -32,10 +35,16 @@ def test_cursor_readout(qtbot):
     qtbot.addWidget(v)
     v.show_capture(make_capture())          # 1 MSa/s, CH1 square at 1 kHz, 0..5 V
     v.set_cursors(0.0, 0.0005)
-    assert "Δt = 500 µs" in v.readout.text()
-    assert "ΔV" in v.readout.text()
+    text = v.readout_text()
+    assert "Time" in text and "CH1 (V)" in text and "CH2 (V)" in text
+    assert "500.0 µs" in text and "2.000 kHz" in text
+    assert v.readout.toolTip() == "Drag the A and B cursors on the plot"
     v.set_cursors(-0.00025, 0.0)
-    assert v.readout.text().startswith("Δt = 250 µs")
+    text = v.readout_text()
+    assert "250.0 µs" in text and "4.000 kHz" in text
+    v.clear()
+    assert v.readout_text() == ""
+    assert not v.readout.isVisible()
 
 
 def test_zoom_to(qtbot):
@@ -72,7 +81,7 @@ def test_each_channel_has_its_own_axis_title_and_trigger_level(qtbot):
     assert "500 mV/div" in v.plot.getAxis("right").labelText
     assert v.level_marker.isVisible() and v.level_marker.value() == 2.5
     assert "bench" in v.plot.getPlotItem().titleLabel.text and "points" in v.plot.getPlotItem().titleLabel.text
-    assert "CH1 ΔV" in v.readout.text() and "CH2 ΔV" in v.readout.text()
+    assert "CH1 (V)" in v.readout_text() and "CH2 (V)" in v.readout_text()
     v.set_emphasis(2)
     assert v.curves[1].opts["pen"].color().name() != v.colours[1] and v.curves[2].opts["pen"].color().name() == v.colours[2]
 
@@ -231,3 +240,1284 @@ def test_clear_restores_pyqtgraphs_own_unlimited_range(qtbot):
     limits = v.plot.getPlotItem().vb.state["limits"]
     assert limits["xLimits"] == [-NO_LIMIT, NO_LIMIT]          # None breaks pyqtgraph once an axis is in log mode
     assert limits["xRange"] == [None, None]
+
+
+# ---- units, A/B labels and min/max envelopes ---------------------------------------------------------
+
+FLUKE_SETTINGS = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                  ":CHANnel1:COUPling": "DC"}
+GOLDEN = "golden_hantek_task5.txt"                 # the Hantek text as of 8ac9316 (see tools/…)
+GOLDEN_NOW = datetime(2026, 11, 18, 14, 32)
+GOLDEN_SETTINGS = {":CHANnel1:SCALe": "2", ":CHANnel1:COUPling": "DC", ":CHANnel2:SCALe": "0.5",
+                   ":TIMebase:SCALe": "0.0005", ":TRIGger:EDGe:SOURce": "CHANnel1",
+                   ":TRIGger:EDGe:LEVel": "2.5", ":TRIGger:EDGe:SLOPe": "RISe", ":TRIGger:MODE": "EDGE",
+                   ":TRIGger:SWEep": "AUTO", ":DDS:FREQ": "1000", ":DDS:TYPE": "SQUare",
+                   ":DDS:SWITch": "1"}
+
+
+def _meter_capture(unit="A", envelope=None, channels=(1,), points=2000):
+    """A Fluke-like capture: the meter's unit on the trace, an envelope band when given."""
+    t = np.arange(points) / 1e6
+    lo = np.where(np.sin(2 * np.pi * 1e3 * t) >= 0, 2.0, 0.0)
+    if envelope is not None:
+        lo = np.full(points, -envelope)
+    hi = lo if envelope is None else np.full(points, envelope)
+    mid = (lo + hi) / 2 if envelope is not None else lo
+    traces = {ch: Trace(ch, mid, 1e6, 0.0, 0.0, sample_resolution=0.001, unit=unit,
+                        envelope=None if envelope is None else (lo, hi)) for ch in channels}
+    return Capture(traces, True, datetime(2026, 11, 18, 9, 30, 15))
+
+
+def _golden_sections():
+    import pathlib
+    text = (pathlib.Path(__file__).parent / GOLDEN).read_text("utf-8")
+    out = {}
+    for block in text.split("\n\n"):
+        head, _, body = block.partition("\n")
+        if head.startswith("[") and head.endswith("]"):
+            out[head[1:-1]] = body.removesuffix("\n")
+    return out
+
+
+def test_plot_axis_label_and_unit(qtbot):
+    from freescope.desk.plot import channel_label, short_channel_label
+    assert channel_label(1, None) == "CH1 (V)"                      # today's text, for every existing call
+    assert channel_label(1, {":CHANnel1:SCALe": "2"}) == "CH1 (V) · 2 V/div"
+    assert short_channel_label(1, None) == "CH1" and short_channel_label(1, {}) == "CH1"
+    assert short_channel_label(1, FLUKE_SETTINGS) == "A"
+    assert channel_label(1, FLUKE_SETTINGS, unit="A") == "A (A) · DC"
+    assert channel_label(2, FLUKE_SETTINGS, unit="Ω") == "B (Ω)"
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_info("meter", FLUKE_SETTINGS)
+    v.show_capture(_meter_capture())
+    assert v.plot.getAxis("left").labelText == "A (A) · DC"
+    assert v.plot.getAxis("right").labelText == ""                  # no input B in this capture
+    assert v.curves[1].name() == "A"                                # the legend name follows the capture too
+
+
+def test_plot_envelope_band_and_fit_to_bounds(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(_meter_capture(envelope=5.0))                    # ±5 V band around a 0 V midpoint
+    assert 1 in v.bands and 1 in v.curves
+    _x, band = v.bands[1].getData()
+    assert band.min() == -5.0 and band.max() == 5.0                 # the band is drawn
+    _x, line = v.curves[1].getData()
+    assert np.all(line == 0.0)                                      # and the line is the midpoint
+    v.fit()
+    lo, hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert lo <= -5.0 and hi >= 5.0                                 # Fit sees the band, not the midpoint
+
+
+def test_cursor_values_use_unit(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_info("meter", FLUKE_SETTINGS)
+    v.show_capture(_meter_capture())
+    v.set_cursors(0.0001, 0.0007)
+    text = v.readout_text()
+    assert "A (A)" in text                                         # named A, and amperes, not volts
+    assert "2.000 A" in text and "0.000 A" in text and "-2.000 A" in text
+    assert "(V)" not in text and " V" not in text
+    v2 = WaveformView()
+    qtbot.addWidget(v2)
+    v2.show_capture(make_capture())                                 # a scope capture keeps 'CH1 (V)'
+    v2.set_cursors(0.0001, 0.0007)
+    assert "CH1 (V)" in v2.readout_text() and "A (A)" not in v2.readout_text()
+
+
+def test_hantek_text_unchanged(qtbot, tmp_path):
+    """A1: a scope capture's plot titles, per-channel CSV file and report text are exactly what they were
+    before the unit work. tests/desk/golden_hantek_task5.txt was generated at 8ac9316 by
+    tools/hantek_text_golden.py, so this compares against the old output, not against the new code."""
+    openpyxl = pytest.importorskip("openpyxl")
+    import re
+    import zipfile
+    from freescope.desk import report
+    from freescope.desk.library import Library
+    from freescope.desk.plot import capture_title
+
+    golden = _golden_sections()
+    cap = make_capture()
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_info(capture_title("bench", cap), GOLDEN_SETTINGS)
+    v.show_capture(cap)
+    shown = {"left": v.plot.getAxis("left").labelText, "right": v.plot.getAxis("right").labelText,
+             "bottom": v.plot.getAxis("bottom").labelText, "title": v.title(),
+             "curves": ", ".join(c.name() for c in v.curves.values())}
+    golden_plot = {k: val for k, val in (line.partition("=")[::2] for line in golden["plot"].splitlines())
+                   if k != "readout"}
+    assert shown == golden_plot
+    readout = v.readout_text()
+    assert "CH1 (V)" in readout and "CH2 (V)" in readout
+    assert "799.8 µs" in readout and "1.250 kHz" in readout and "5.000 V" in readout
+
+    lib = Library(tmp_path / "caps")
+    rec = lib.save_capture(cap, name="run", notes="first", settings=GOLDEN_SETTINGS)
+    csv = tmp_path / "ch1.csv"
+    report.write_trace_csv(csv, rec.load_capture().channel(1))
+    raw = csv.read_bytes()
+    lines = golden["trace-csv"].splitlines()
+    assert raw[:3].hex() == lines[0].partition("=")[2]      # no byte-order mark: plain ASCII as today
+    assert len(raw) == int(lines[1].partition("=")[2])      # byte for byte the same file
+    assert raw.decode("ascii").splitlines()[:3] == lines[2:]
+
+    folder = report.export_report([rec], name="bench run", sections=report.selection({}),
+                                  reports_dir=tmp_path / "rep", now=GOLDEN_NOW)
+    xlsx = next(folder.glob("*.xlsx"))
+    wb = openpyxl.load_workbook(xlsx)
+    cells = "\n".join(str(c.value) for row in wb["Summary"].iter_rows() for c in row if c.value is not None)
+    assert cells == golden["report-summary"]
+    labels = "\n".join(str(c.value) for c in wb["Chart data"][1] if c.value is not None)
+    assert labels == golden["chart-data-labels"]
+    with zipfile.ZipFile(xlsx) as z:
+        charts = [(name, re.findall(r"<a:t>(.*?)</a:t>", z.read(name).decode("utf-8")))
+                  for name in sorted(z.namelist()) if name.startswith("xl/charts/chart") and name.endswith(".xml")]
+    assert "\n".join("\n".join([n, *t]) for n, t in charts) == golden["chart-axes"]
+
+
+def test_fluke_scope_view_uses_recorded_scale_centered_on_zero(qtbot):
+    t = np.arange(500) / 1e6
+    v1 = 0.2 + 0.1 * np.sin(2 * np.pi * 1e3 * t)
+    v2 = 0.5 + 0.2 * np.cos(2 * np.pi * 1e3 * t)
+    cap = Capture({
+        1: Trace(1, v1, 1e6, 0.0, -0.3, sample_resolution=1e-3, unit="V"),
+        2: Trace(2, v2, 1e6, 0.0, -0.7, sample_resolution=1e-3, unit="V"),
+    }, True, datetime(2026, 12, 1, 19, 39, 20), fresh=None)
+    settings = {
+        "Instrument": "Fluke 123",
+        "Channel 1 label": "A",
+        "Channel 2 label": "B",
+        ":CHANnel1:SCALe": "0.5",
+        ":CHANnel2:SCALe": "2.0",
+    }
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_capture_info("Fluke 123 A+B", cap, settings)
+    v.show_capture(cap)
+    left_lo, left_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    right_lo, right_hi = v.vb2.viewRange()[1]
+    assert -2.2 <= left_lo <= -1.95 and 1.95 <= left_hi <= 2.2
+    assert -8.5 <= right_lo <= -7.9 and 7.9 <= right_hi <= 8.5
+
+    v.fit()
+    fit_left_lo, fit_left_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    fit_right_lo, fit_right_hi = v.vb2.viewRange()[1]
+    assert fit_left_lo > -1.0 and fit_left_hi < 1.0
+    assert fit_right_lo > -1.0 and fit_right_hi < 1.0
+    assert (fit_left_lo, fit_left_hi) != (left_lo, left_hi)
+
+    v.reset_view()
+    assert v.plot.getPlotItem().vb.viewRange()[1] == pytest.approx([left_lo, left_hi])
+
+
+def test_fluke_title_shows_capture_time_and_keeps_channel_labels_when_fresh_is_none(qtbot):
+    from freescope.desk.plot import capture_title
+    from freescope.desk.quantities import is_fluke_settings
+
+    ts = datetime(2026, 12, 1, 19, 39, 20)
+    cap = Capture({
+        1: Trace(1, np.array([0.0, 2.0, 0.0, 2.0]), 5_000_000, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
+        2: Trace(2, np.array([0.0, 1.0, 0.0, 1.0]), 5_000_000, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
+    }, True, ts, fresh=None)
+    settings = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                ":CHANnel1:SCALe": "0.5", ":CHANnel1:COUPling": "DC"}
+    assert is_fluke_settings(settings) is True
+    assert is_fluke_settings({":CHANnel1:SCALe": "2"}) is False
+    assert is_fluke_settings(None) is False
+
+    title = capture_title("Fluke 123 A+B", cap, settings)
+    assert "2026-12-01 19:39:20" in title
+    assert "Freshness unknown" not in title
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_capture_info("Fluke 123 A+B", cap, settings)
+    v.show_capture(cap)
+    assert "2026-12-01 19:39:20" in v.title()
+    assert "Freshness unknown" not in v.title()
+    assert "Panel reference" not in v.title()
+    tip = v.plot.getPlotItem().titleLabel.toolTip()
+    assert "Freshness unknown" not in tip and "no acquisition freshness metadata" not in tip
+    assert v.plot.getAxis("left").labelText.startswith("A (V)")
+    v.set_cursors(0.0, 2e-7)
+    assert "A (V)" in v.readout_text() and "B (V)" in v.readout_text()
+
+    # Legacy Hantek capture with fresh=None keeps "Freshness unknown"
+    hantek_legacy = make_capture()
+    hantek_legacy.fresh = None
+    assert "Freshness unknown" in capture_title("old", hantek_legacy)
+
+
+# ---- C1: aligned cursor readout grid ------------------------------------------------------------------
+
+def test_cursor_readout_grid_cells_do_not_shift_when_dragging(qtbot):
+    from PySide6.QtWidgets import QApplication
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    # 10 samples at 1 MHz (-5 µs .. 4 µs): 1.000 V at -2 µs, -10.00 V at 1 µs, 4.510 V at 2 µs
+    volts = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, 4.51, -0.0125, 0.0])
+    cap = Capture({1: Trace(1, volts, 1e6, 2.0, 0.0)}, True)
+    v.show_capture(cap)
+    v.set_cursors(-2e-6, 2e-6)
+    QApplication.processEvents()
+    before_geom = [(cell.x(), cell.width()) for cell in v.readout_value_cells()]
+    before_h = v.readout.height()
+    assert before_geom
+    assert "1.000 V" in v.readout_text()
+    assert "4.510 V" in v.readout_text()
+
+    # Drag Cursor A to -10.00 V and Cursor B to -12.50 mV
+    v.cursors[0].setValue(1e-6)
+    v.cursors[1].setValue(3e-6)
+    QApplication.processEvents()
+    after_geom = [(cell.x(), cell.width()) for cell in v.readout_value_cells()]
+    assert after_geom == before_geom
+    assert v.readout.height() == before_h
+    assert "-10.00 V" in v.readout_text()
+    assert "-12.50 mV" in v.readout_text()
+
+
+def test_cursor_readout_trailing_zeros_single_channel_fluke_headers_and_zero_dt(qtbot):
+    from PySide6.QtWidgets import QApplication
+    # Scope single-channel capture: one channel column CH1 (V), trailing zeros, Δt = 0 -> '–'
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    volts = np.array([0.0, 4.51, -0.0125, 1.0])
+    cap = Capture({1: Trace(1, volts, 1e6, 1.0, 0.0)}, True)
+    v.show_capture(cap)
+    v.set_cursors(-2e-6, -1e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[0].split("\t") == ["", "Time", "CH1 (V)"]
+    assert "0.000 V" in lines[1]
+    assert "4.510 V" in lines[2]
+    assert "CH2" not in v.readout_text()
+    geom_nonzero = [(c.x(), c.width()) for c in v.readout_value_cells()]
+
+    # Δt = 0 shows '–' for 1/Δt and keeps identical cell geometry
+    v.set_cursors(0.0, 0.0)
+    QApplication.processEvents()
+    lines_zero = v.readout_text().splitlines()
+    assert lines_zero[4].split("\t") == ["1/Δt", "–"]
+    assert "-12.50 mV" in lines_zero[1]
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == geom_nonzero
+
+    # Fluke 2-channel capture with V and A units shows 'A (V)' and 'B (A)'
+    cap_fluke = Capture({
+        1: Trace(1, np.array([0.0, 4.51, 1.0, 0.0]), 1e6, 0.0, 0.0, unit="V"),
+        2: Trace(2, np.array([0.0, 0.5, -0.0125, 0.0]), 1e6, 0.0, 0.0, unit="A"),
+    }, True)
+    v.set_info("meter", FLUKE_SETTINGS)
+    v.show_capture(cap_fluke)
+    v.set_cursors(-1e-6, 0.0)
+    headers = v.readout_text().splitlines()[0].split("\t")
+    assert headers == ["", "Time", "A (V)", "B (A)"]
+    assert v.colours[1] in v._readout_headers[1].styleSheet()
+    assert v.colours[2] in v._readout_headers[2].styleSheet()
+    v.apply_theme(False)
+    assert v.colours[1] in v._readout_headers[1].styleSheet()
+
+    # Dropping back to 1 channel removes the B column
+    v.show_capture(cap)
+    assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "A (V)"]
+
+
+def test_cursor_readout_missing_out_of_span_nan_empty_and_single_ch2(qtbot):
+    from PySide6.QtWidgets import QApplication
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+
+    # Two channels with different spans: CH1 [-5 µs, +4 µs], CH2 [-1 µs, +1 µs]
+    tr1 = Trace(1, np.arange(10, dtype=float), 1e6, 2.0, 0.0, trigger_offset=5)
+    tr2 = Trace(2, np.array([1.0, 2.0, 3.0]), 1e6, 2.0, 0.0, trigger_offset=1)
+    cap = Capture({1: tr1, 2: tr2}, True)
+    v.show_capture(cap)
+
+    # In span for both: [-1 µs, +1 µs]
+    v.set_cursors(-1e-6, 1e-6)
+    QApplication.processEvents()
+    geom_in = [(c.x(), c.width()) for c in v.readout_value_cells()]
+    assert v._value_at(tr2, -1e-6) == pytest.approx(1.0)
+    assert v._value_at(tr2, 1e-6) == pytest.approx(3.0)
+
+    # Cursor A outside CH2 on the left (-4 µs): CH2 A is '–' and CH2 Δ is '–'
+    assert v._value_at(tr2, -4e-6) is None
+    v.set_cursors(-4e-6, 0.0)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2:] == ["1.000 V", "–"]
+    assert lines[2].split("\t")[2:] == ["5.000 V", "2.000 V"]
+    assert lines[3].split("\t")[2:] == ["4.000 V", "–"]
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == geom_in
+
+    # Cursor B outside CH2 on the right (+4 µs): CH2 B is '–' and CH2 Δ is '–'
+    assert v._value_at(tr2, 4e-6) is None
+    v.set_cursors(0.0, 4e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2:] == ["5.000 V", "2.000 V"]
+    assert lines[2].split("\t")[2:] == ["9.000 V", "–"]
+    assert lines[3].split("\t")[2:] == ["4.000 V", "–"]
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == geom_in
+
+    # NaN and inf samples (e.g. Fluke TrendPlot gaps / envelopes): shown as '–' and delta is '–'
+    tr_gap = Trace(1, np.array([1.0, np.nan, 3.0, np.inf]), 1e6, 2.0, 0.0, trigger_offset=0,
+                   envelope=(np.array([0.5, np.nan, 2.5, np.inf]), np.array([1.5, np.nan, 3.5, np.inf])))
+    v.show_capture(Capture({1: tr_gap}, True))
+    assert v._value_at(tr_gap, 1e-6) is None
+    assert v._value_at(tr_gap, 3e-6) is None
+    v.set_cursors(1e-6, 2e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2] == "–"
+    assert lines[2].split("\t")[2] == "3.000 V"
+    assert lines[3].split("\t")[2] == "–"
+
+    v.set_cursors(0.0, 3e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2] == "1.000 V"
+    assert lines[2].split("\t")[2] == "–"
+    assert lines[3].split("\t")[2] == "–"
+
+    # Empty trace: _value_at returns None, show_capture raises no exception
+    empty_tr = Trace(1, np.array([], dtype=float), 1e6, 2.0, 0.0, trigger_offset=0)
+    assert v._value_at(empty_tr, 0.0) is None
+    v.show_capture(Capture({1: empty_tr}, True))
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[2] == "–"
+    assert lines[2].split("\t")[2] == "–"
+    assert lines[3].split("\t")[2] == "–"
+
+    # Single-channel CH2-only capture: only CH2 column is present
+    ch2_only = Capture({2: Trace(2, np.array([0.0, 2.5, 5.0]), 1e6, 2.0, 0.0, trigger_offset=1)}, True)
+    v.set_info("scope", {})
+    v.show_capture(ch2_only)
+    v.set_cursors(-1e-6, 1e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[0].split("\t") == ["", "Time", "CH2 (V)"]
+    assert "CH1" not in v.readout_text()
+
+
+@pytest.mark.parametrize("value,unit,expected", [
+    (9.9994e-13, "s", "9.999e-13 s"),
+    (9.9996e-13, "s", "1.000 ps"),
+    (-1.234e-13, "s", "-1.234e-13 s"),
+    (1e-15, "s", "1.000e-15 s"),
+    (1e15, "Hz", "1.000e+15 Hz"),
+    (-1e15, "Hz", "-1.000e+15 Hz"),
+    (9.9996e11, "Hz", "1.000e+12 Hz"),
+    (9.9994e11, "Hz", "999.9 GHz"),
+    (1e-6, "°C", "1.000e-06 °C"),
+    (-1e-6, "°C", "-1.000e-06 °C"),
+    (0.0001234, "%", "1.234e-04 %"),
+    (-0.0001234, "%", "-1.234e-04 %"),
+    (1e-15, "°C", "1.000e-15 °C"),
+    (12345.0, "°C", "1.234e+04 °C"),
+    (0.001, "°C", "0.001000 °C"),
+    (-0.001, "°C", "-0.001000 °C"),
+    (-100.0, "dBV", "-100.0 dBV"),
+    (0.0, "V", "0.000 V"),
+    (0.0, "°C", "0.000 °C"),
+    (-12.5e-3, "V", "-12.50 mV"),
+    (4.51, "V", "4.510 V"),
+    (1e-120, "s", "1.000e-120 s"),
+])
+def test_fmt_cursor_fits_column_width_and_keeps_trailing_zeros(qtbot, value, unit, expected):
+    from PySide6.QtGui import QFontMetrics
+    from PySide6.QtWidgets import QWidget
+    from freescope.desk.plot import _column_width, _fmt_cursor, _tabular_font
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    hdr_font = host.font()
+    val_font = _tabular_font(hdr_font)
+    fm_val = QFontMetrics(val_font)
+
+    text = _fmt_cursor(value, unit)
+    assert text == expected
+    col_w = _column_width((unit,), f"CH1 ({unit})" if unit else "CH1", val_font, hdr_font)
+    assert fm_val.horizontalAdvance(text) <= col_w
+    assert fm_val.horizontalAdvance("–") <= col_w
+
+
+def test_readout_grid_stable_for_extreme_scientific_values(qtbot):
+    from PySide6.QtWidgets import QApplication
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    tr = Trace(1, np.array([25.0, 25.0 + 1e-15, 25.001]), 1e6, 1.0, 0.0, trigger_offset=0, unit="°C")
+    v.show_capture(Capture({1: tr}, True))
+    v.set_cursors(0.0, 2e-6)
+    QApplication.processEvents()
+    geom_before = [(c.x(), c.width()) for c in v.readout_value_cells()]
+    h_before = v.readout.height()
+
+    # Very small dt -> 1/dt = 1e15 Hz, and b - a ~ 1e-15 °C (scientific notation)
+    v.set_cursors(0.0, 1e-15)
+    QApplication.processEvents()
+    assert "1.000e+15 Hz" in v.readout_text()
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == geom_before
+    assert v.readout.height() == h_before
+
+
+def test_cursor_readout_empty_unit_omits_empty_parens(qtbot):
+    from freescope.desk.plot import channel_label
+    assert channel_label(1, None, unit="") == "CH1"
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap = Capture({1: Trace(1, np.array([1.0, 2.0, 3.0]), 1e6, 1.0, 0.0, unit="")}, True)
+    v.show_capture(cap)
+    v.set_cursors(-1e-6, 0.0)
+    assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "CH1"]
+    assert "CH1 ()" not in v.readout_text()
+    assert v.plot.getAxis("left").labelText == "CH1"
+
+
+# ---- D1: channel show/hide ----------------------------------------------------------------------------
+
+def test_channel_show_hide_preserves_ranges_and_restores(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap = _meter_capture(unit="V", envelope=5.0, channels=(1, 2), points=2000)
+    settings = {":CHANnel1:SCALe": "2", ":CHANnel2:SCALe": "1",
+                ":TRIGger:EDGe:SOURce": "CHANnel2", ":TRIGger:EDGe:LEVel": "1.0"}
+    v.set_info("scope", settings)
+    v.show_capture(cap)
+    v.zoom_to(-0.0005, 0.0005)
+    v.set_cursors(-0.0002, 0.0002)
+
+    assert set(v.channel_buttons) == {1, 2}
+    assert v.channel_buttons[1].isCheckable() and v.channel_buttons[1].isChecked()
+    assert v.channel_buttons[2].isCheckable() and v.channel_buttons[2].isChecked()
+    assert v.channel_buttons[1].text() == "CH1"
+    assert v.channel_buttons[2].text() == "CH2"
+    assert v.channel_buttons[2].toolTip() == "Show or hide CH2"
+    assert v.channel_visible(1) and v.channel_visible(2)
+    assert v.level_marker.isVisible() and v.level_marker.value() == pytest.approx(1.0)
+
+    x_before = v.plot.getPlotItem().vb.viewRange()[0]
+    y1_before = v.plot.getPlotItem().vb.viewRange()[1]
+    c_before = [c.value() for c in v.cursors]
+
+    # Hide CH2 via button click
+    v.channel_buttons[2].click()
+    assert not v.channel_visible(2)
+    assert not v.channel_buttons[2].isChecked()
+    assert not v.curves[2].isVisible()
+    assert not v.bands[2].isVisible()
+    assert not v.level_marker.isVisible()
+    assert v.curves[1].isVisible() and v.bands[1].isVisible()
+    assert "CH2 (V)" not in v.readout_text()
+    assert "CH1 (V)" in v.readout_text()
+    assert v.plot.getAxis("right").labelText == ""
+    assert v.plot.getAxis("right").style["showValues"] is False
+    assert v.plot.getPlotItem().vb.viewRange()[0] == pytest.approx(x_before)
+    assert v.plot.getPlotItem().vb.viewRange()[1] == pytest.approx(y1_before)
+    assert [c.value() for c in v.cursors] == pytest.approx(c_before)
+
+    # Show CH2 again via public API
+    v.set_channel_visible(2, True)
+    assert v.channel_visible(2)
+    assert v.channel_buttons[2].isChecked()
+    assert v.curves[2].isVisible() and v.bands[2].isVisible()
+    assert v.level_marker.isVisible()
+    assert "CH2 (V)" in v.readout_text()
+    assert "CH2 (V)" in v.plot.getAxis("right").labelText
+    assert v.plot.getAxis("right").style["showValues"] is True
+    assert not v.fitted
+    assert v.plot.getPlotItem().vb.viewRange()[0] == pytest.approx(x_before)
+
+
+def test_channel_visibility_survives_new_capture_and_absent_channels(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+    v.set_channel_visible(2, False)
+    assert not v.channel_visible(2)
+
+    # New capture with same channels: CH2 remains hidden
+    v.show_capture(make_capture(points=1000))
+    assert set(v.channel_buttons) == {1, 2}
+    assert not v.channel_visible(2)
+    assert not v.channel_buttons[2].isChecked()
+    assert not v.curves[2].isVisible()
+    assert "CH2 (V)" not in v.readout_text()
+
+    # One-channel capture: only CH1 has a button
+    v.show_capture(Capture({1: Trace(1, np.zeros(100), 1e6, 1.0, 0.0)}, True))
+    assert list(v.channel_buttons) == [1]
+
+    # Two-channel capture returns: CH2 remembers it was hidden
+    v.show_capture(make_capture())
+    assert set(v.channel_buttons) == {1, 2}
+    assert not v.channel_visible(2)
+    assert not v.channel_buttons[2].isChecked()
+    assert not v.curves[2].isVisible()
+
+
+def test_fluke_channel_buttons_hide_all_emphasis_and_theme(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap = _meter_capture(unit="V", channels=(1, 2))
+    v.set_info("meter", FLUKE_SETTINGS)
+    v.show_capture(cap)
+    assert v.channel_buttons[1].text() == "A"
+    assert v.channel_buttons[2].text() == "B"
+    assert v.channel_buttons[1].toolTip() == "Show or hide A"
+    assert v.channel_buttons[2].toolTip() == "Show or hide B"
+    assert v.colours[1] in v.channel_buttons[1].styleSheet()
+
+    # Theme switch updates button colour
+    v.apply_theme(False)
+    assert v.colours[1] in v.channel_buttons[1].styleSheet()
+
+    # Hide all channels: only Time column remains, empty_label stays hidden, set_emphasis doesn't unhide
+    v.set_channel_visible(1, False)
+    v.set_channel_visible(2, False)
+    assert not v.empty_label.isVisible()
+    headers = v.readout_text().splitlines()[0].split("\t")
+    assert headers == ["", "Time"]
+    v.set_emphasis(1)
+    assert not v.curves[1].isVisible()
+    assert not v.curves[2].isVisible()
+
+
+# ---- D2: CH1/CH2 difference trace ---------------------------------------------------------------------
+
+def test_diff_trace_values_flip_and_fluke_labels(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    t1 = Trace(1, np.array([1.0, 3.0, 5.0, 2.0]), 1e6, 2.0, 0.0, trigger_offset=1)
+    t2 = Trace(2, np.array([0.5, 1.0, 2.0, 4.0]), 1e6, 2.0, 0.0, trigger_offset=1)
+    v.show_capture(Capture({1: t1, 2: t2}, True))
+
+    assert v.diff_button.isCheckable() and not v.diff_button.isChecked()
+    assert v.diff_button.isEnabled() and v.flip_button.isEnabled()
+    assert v.diff_button.text() == "CH1 − CH2"
+    assert v.flip_button.text() == "Flip"
+    assert v.flip_button.toolTip() == "Swap the order: CH2 − CH1"
+    assert "CH1 − CH2 (V)" not in v.readout_text()
+
+    # Turn on difference
+    v.diff_button.click()
+    assert v.diff_button.isChecked()
+    assert v.diff_curve is not None and v.diff_curve.isVisible()
+    v.set_cursors(0.0, 1e-6)  # sample 1: 3.0 - 1.0 = 2.0; sample 2: 5.0 - 2.0 = 3.0; delta = 1.0
+    lines = v.readout_text().splitlines()
+    assert lines[0].split("\t") == ["", "Time", "CH1 (V)", "CH2 (V)", "CH1 − CH2 (V)"]
+    assert lines[1].split("\t")[-1] == "2.000 V"
+    assert lines[2].split("\t")[-1] == "3.000 V"
+    assert lines[3].split("\t")[-1] == "1.000 V"
+
+    # Flip polarity
+    v.flip_button.click()
+    assert v.diff_button.text() == "CH2 − CH1"
+    assert v.flip_button.toolTip() == "Swap the order: CH1 − CH2"
+    lines = v.readout_text().splitlines()
+    assert lines[0].split("\t")[-1] == "CH2 − CH1 (V)"
+    assert lines[1].split("\t")[-1] == "-2.000 V"
+    assert lines[2].split("\t")[-1] == "-3.000 V"
+    assert lines[3].split("\t")[-1] == "-1.000 V"
+
+    # Fluke A/B labels
+    v.flip_button.click()  # back to A - B
+    v.set_info("meter", FLUKE_SETTINGS)
+    assert v.diff_button.text() == "A − B"
+    assert v.flip_button.toolTip() == "Swap the order: B − A"
+    assert v.readout_text().splitlines()[0].split("\t")[-1] == "A − B (V)"
+
+
+def test_diff_colour_contrast_and_distinct(qtbot):
+    from PySide6.QtCore import Qt
+    from freescope.desk import colours
+    from freescope.desk.plot import _DIFF_COL, _THEMES, CURSOR_COLOURS, diff_colour, trace_colours
+
+    for dark in (True, False):
+        bg = _THEMES[dark][0]
+        dc = diff_colour(dark)
+        assert dc not in trace_colours(dark).values()
+        assert dc not in CURSOR_COLOURS[dark]
+        assert colours.contrast(dc, bg) >= 3.0
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+    v.diff_button.click()
+    pen = v.diff_curve.opts["pen"]
+    assert pen.color().name() == diff_colour(True)
+    assert pen.style() == Qt.DashLine or pen.widthF() < 1.0
+    assert diff_colour(True) in v._readout_headers[_DIFF_COL].styleSheet()
+    v.apply_theme(False)
+    assert v.diff_curve.opts["pen"].color().name() == diff_colour(False)
+    assert diff_colour(False) in v._readout_headers[_DIFF_COL].styleSheet()
+
+
+def test_diff_disabled_for_mismatched_units_or_single_channel(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.diff_button.setChecked(True)  # even if previously toggled on
+
+    # Mismatched units (V and A)
+    cap_mismatch = Capture({
+        1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0, unit="V"),
+        2: Trace(2, np.array([0.5, 1.0]), 1e6, 1.0, 0.0, unit="A"),
+    }, True)
+    v.show_capture(cap_mismatch)
+    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
+    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
+    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
+    assert v.diff_curve is None or not v.diff_curve.isVisible()
+    assert "−" not in v.readout_text().splitlines()[0]
+
+    # Single-channel capture
+    v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0, unit="V")}, True))
+    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
+    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
+    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
+    assert v.diff_curve is None or not v.diff_curve.isVisible()
+
+
+def test_diff_different_srate_interpolation_and_nan(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    # CH1 at 2 MSa/s: [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0] us
+    # CH2 at 1 MSa/s: [0.0, 1.0] us with values [1.0, 3.0] -> at 0.5 us interp is 2.0
+    tr1 = Trace(1, np.array([0.0, 1.0, 5.0, 6.0, 7.0, 8.0, 9.0]), 2e6, 2.0, 0.0, trigger_offset=2)
+    tr2 = Trace(2, np.array([1.0, 3.0]), 1e6, 2.0, 0.0, trigger_offset=0)
+    v.show_capture(Capture({1: tr1, 2: tr2}, True))
+    v.diff_button.click()
+    v.set_cursors(0.5e-6, 1.5e-6)  # 0.5 us is in common span (6.0 - 2.0 = 4.0 V); 1.5 us is outside tr2 -> '–'
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "4.000 V"
+    assert lines[2].split("\t")[-1] == "–"
+    assert lines[3].split("\t")[-1] == "–"
+
+    # NaN in either input gives NaN -> '–', and min/max envelopes use midpoints with no diff band
+    lo1, hi1 = np.array([1.0, 2.0, 3.0]), np.array([3.0, 4.0, 5.0])
+    lo2, hi2 = np.array([0.0, np.nan, 1.0]), np.array([2.0, np.nan, 3.0])
+    env_cap = Capture({
+        1: Trace(1, (lo1 + hi1) / 2, 1e6, 2.0, 0.0, trigger_offset=0, envelope=(lo1, hi1)),
+        2: Trace(2, (lo2 + hi2) / 2, 1e6, 2.0, 0.0, trigger_offset=0, envelope=(lo2, hi2)),
+    }, True)
+    v.show_capture(env_cap)
+    assert set(v.bands) == {1, 2}
+    v.set_cursors(0.0, 1e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "1.000 V"  # (1+3)/2 - (0+2)/2 = 2.0 - 1.0
+    assert lines[2].split("\t")[-1] == "–"        # NaN in CH2 -> '–'
+    assert lines[3].split("\t")[-1] == "–"
+
+
+def test_diff_persists_across_captures_and_when_channels_hidden(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap1 = Capture({
+        1: Trace(1, np.array([2.0, 4.0, 2.0]), 1e6, 1.0, 0.0, trigger_offset=1),
+        2: Trace(2, np.array([1.0, 1.0, 1.0]), 1e6, 1.0, 0.0, trigger_offset=1),
+    }, True)
+    v.show_capture(cap1)
+    v.diff_button.click()
+    v.flip_button.click()
+
+    # Survives a new capture (even after an intermediate 1-ch capture)
+    v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0)}, True))
+    assert not v.diff_button.isEnabled()
+    cap2 = Capture({
+        1: Trace(1, np.array([0.0, 5.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1),
+        2: Trace(2, np.array([0.0, 1.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1),
+    }, True)
+    v.show_capture(cap2)
+    assert v.diff_button.isEnabled() and v.diff_button.isChecked()
+    assert v.diff_button.text() == "CH2 − CH1"
+    assert v.diff_curve.isVisible()
+    v.set_cursors(0.0, 1e-6)
+    assert v.readout_text().splitlines()[1].split("\t")[-1] == "-4.000 V"
+
+    # Hiding CH1 and CH2 keeps diff visible and in readout; Scope view keeps CH1's divisions, Fit fits to diff
+    v.set_channel_visible(1, False)
+    v.set_channel_visible(2, False)
+    assert v.diff_curve.isVisible()
+    assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "CH2 − CH1 (V)"]
+    y_scope = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y_scope[0] <= -8.0 and y_scope[1] >= 8.0  # CH1's 8 divisions (2 V/div -> -8..8 V)
+    v.fit()
+    y_fit = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y_fit[0] < -4.0 and y_fit[1] > 0.0 and y_fit[1] < 2.0
+
+
+def test_diff_readout_geometry_stable_across_polarity_flip(qtbot):
+    from PySide6.QtGui import QFontMetrics
+    from PySide6.QtWidgets import QApplication
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    v.show_capture(make_capture())
+    v.diff_button.click()
+    v.set_cursors(-1e-6, 1e-6)
+    QApplication.processEvents()
+    before_geom = [(c.x(), c.width()) for c in v.readout_value_cells()]
+    v.flip_button.click()
+    QApplication.processEvents()
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == before_geom
+
+    # Bottom bar ordering and flip button fit
+    assert v.channel_buttons[1].x() < v.channel_buttons[2].x() < v.diff_button.x()
+    assert v.diff_button.x() < v.flip_button.x() < v.reset_button.x() < v.fit_button.x()
+    fm = QFontMetrics(v.flip_button.font())
+    assert v.flip_button.width() >= fm.horizontalAdvance(v.flip_button.text())
+
+
+def test_diff_fit_covers_ch1_and_diff(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    # CH1 in [0, 2] V, CH2 = 10 V -> diff = [-10, -8] V; Fit must cover [-10, 2] V
+    tr1 = Trace(1, np.array([0.0, 2.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1)
+    tr2 = Trace(2, np.array([10.0, 10.0, 10.0]), 1e6, 5.0, 0.0, trigger_offset=1)
+    v.show_capture(Capture({1: tr1, 2: tr2}, True))
+    v.diff_button.click()
+    v.fit()
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y0 <= -10.0 and y1 >= 2.0
+
+
+# ---- Z3 & R2/R3: Fluke zero-marker positions and review fixes -----------------------------------------
+
+def test_fluke_scope_view_follows_zero_markers_and_diff_uses_ch1_divisions(qtbot):
+    from freescope.desk.plot import division_range
+
+    tr1 = Trace(1, np.array([0.1, 0.6, 1.1, 0.6]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
+    tr2 = Trace(2, np.array([-2.0, 0.0, 2.0, 0.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
+    cap = Capture({1: tr1, 2: tr2}, True)
+
+    # Without position: centred on 0 V
+    s_no_pos = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                ":CHANnel1:SCALe": "0.2", ":CHANnel2:SCALe": "2.0"}
+    assert division_range(tr1, s_no_pos) == pytest.approx((-0.8, 0.8))
+
+    # A at -3 div (200 mV/div) -> (-0.2, 1.4); B at +1 div (2 V/div) -> (-10, 6)
+    s_pos = {**s_no_pos, ":CHANnel1:POSition": "-3", ":CHANnel2:POSition": "1"}
+    assert division_range(tr1, s_pos) == pytest.approx((-0.2, 1.4))
+    assert division_range(tr2, s_pos) == pytest.approx((-10.0, 6.0))
+
+    # Hantek branch (tr.vdiv > 0) ignores :POSition
+    hantek_tr = Trace(1, np.array([0.0, 1.0]), 1e6, 0.5, -0.25)
+    assert division_range(hantek_tr, {":CHANnel1:POSition": "-3"}) == pytest.approx((-1.75, 2.25))
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_capture_info("Fluke 123 A+B", cap, s_pos)
+    v.show_capture(cap)
+    left_lo, left_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    right_lo, right_hi = v.vb2.viewRange()[1]
+    assert -0.25 <= left_lo <= -0.19 and 1.39 <= left_hi <= 1.45
+    assert -10.4 <= right_lo <= -9.9 and 5.9 <= right_hi <= 6.4
+
+    # Difference trace in Scope view uses CH1's shifted divisions (even with A hidden)
+    v.diff_button.click()
+    v.set_channel_visible(1, False)
+    diff_lo, diff_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert diff_lo == pytest.approx(left_lo) and diff_hi == pytest.approx(left_hi)
+
+    # Fit signals is unaffected by zero-marker positions
+    v.set_channel_visible(1, True)
+    v.diff_button.click()
+    v.fit()
+    fit_lo, fit_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert fit_lo > 0.0 and fit_hi < 1.3
+
+
+def test_unknown_channel_visibility_and_diff_curve_name_after_set_info(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+
+    # R2: unknown channel numbers are skipped without KeyError
+    v.set_channel_visible(3, False)
+    v.set_channel_visible(3, True)
+
+    # R3: diff_curve.opts["name"] updates when set_info() changes channel labels
+    v.diff_button.click()
+    assert v.diff_curve.opts["name"] == "CH1 − CH2"
+    v.set_info("meter", FLUKE_SETTINGS)
+    assert v.diff_curve.opts["name"] == "A − B"
+    v.flip_button.click()
+    assert v.diff_curve.opts["name"] == "B − A"
+
+
+# ---- Fix 5 (S1–S4 & checked toggle width) -------------------------------------------------------------
+
+def test_readout_grid_stays_compact_on_left_at_wide_width(qtbot):
+    from PySide6.QtWidgets import QApplication
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(1300, 700)
+    v.show()
+    v.show_capture(make_capture())
+    v.set_cursors(-1e-6, 1e-6)
+    QApplication.processEvents()
+
+    min_w_two_ch = v.minimumSizeHint().width()
+    spacing = v._readout_grid.horizontalSpacing()
+    cells = [w for w in v._readout_rows[1][1:] if w is not None]
+    assert len(cells) == 3  # Time, CH1, CH2
+    for prev, curr in zip(cells, cells[1:]):
+        gap = (curr.x() + curr.width()) - (prev.x() + prev.width())
+        assert abs(gap - (curr.minimumWidth() + spacing)) <= 1
+    assert cells[-1].x() + cells[-1].width() < 0.6 * v.width()
+    three_col_right = cells[-1].x() + cells[-1].width()
+
+    # Toggling diff on and off keeps the compact left-aligned grid and does not inflate minimum width
+    v.diff_button.click()
+    QApplication.processEvents()
+    assert v.minimumSizeHint().width() <= min_w_two_ch + 20
+    diff_cells = [w for w in v._readout_rows[1][1:] if w is not None]
+    assert len(diff_cells) == 4
+    for prev, curr in zip(diff_cells, diff_cells[1:]):
+        gap = (curr.x() + curr.width()) - (prev.x() + prev.width())
+        assert abs(gap - (curr.minimumWidth() + spacing)) <= 1
+    assert abs((diff_cells[-1].x() + diff_cells[-1].width()) - (three_col_right + diff_cells[-1].minimumWidth() + spacing)) <= 1
+    assert v._readout_scroll.horizontalScrollBar().maximum() == 0
+
+    # At minimum width with a wider readout (diff on), horizontal scrollbar appears without squeezing columns
+    v.resize(v.minimumSizeHint().width(), 500)
+    QApplication.processEvents()
+    assert v._readout_scroll.horizontalScrollBar().maximum() > 0
+    for c in diff_cells:
+        assert c.width() >= c.minimumWidth()
+
+    v.resize(1300, 700)
+    v.diff_button.click()
+    QApplication.processEvents()
+    cells_after = [w for w in v._readout_rows[1][1:] if w is not None]
+    assert len(cells_after) == 3
+    assert cells_after[-1].x() + cells_after[-1].width() < 0.6 * v.width()
+
+
+def test_fluke_division_range_snaps_to_screen_pixel_and_clean_ticks(qtbot):
+    from freescope.desk.plot import division_range
+    from freescope.desk.quantities import readable_fluke_settings
+
+    tr_a = Trace(1, np.array([0.0, 1.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
+    tr_b = Trace(2, np.array([-2.0, 2.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
+    cap = Capture({2: tr_b}, True)
+
+    # B at -250 counts (-250/252 = -0.99206... div) at 2 V/div snaps to -1.0 div -> (-6, 10)
+    b_pos = -250 / 252
+    s_b = {
+        "Instrument": "Fluke 123",
+        "Channel 2 label": "B",
+        ":CHANnel2:SCALe": "2.0",
+        ":CHANnel2:POSition": repr(b_pos),
+    }
+    assert division_range(tr_b, s_b) == pytest.approx((-6.0, 10.0))
+
+    # Stored :POSition and readable "B position" remain unsnapped
+    assert dict(readable_fluke_settings(s_b))["B position"] == "-0.99 div"
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_capture_info("Fluke 123 B", cap, s_b)
+    v.show_capture(cap)
+    right_ticks = v.plot.getAxis("right")._tickLevels[0]
+    assert [lbl for _val, lbl in right_ticks] == ["-6", "-4", "-2", "0", "2", "4", "6", "8", "10"]
+
+    # A at +0.35 div at 1 V/div -> (-4.35, 3.65)
+    s_a = {"Instrument": "Fluke 123", "Channel 1 label": "A", ":CHANnel1:SCALe": "1.0", ":CHANnel1:POSition": "0.35"}
+    assert division_range(tr_a, s_a) == pytest.approx((-4.35, 3.65))
+
+
+def test_b_only_fluke_record_names_diff_button_a_minus_b(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap_b = _meter_capture(unit="V", channels=(2,))
+    s_b_only = {"Instrument": "Fluke 123", "Channel 2 label": "B", ":CHANnel2:SCALe": "2.0"}
+    v.set_capture_info("Fluke 123 B", cap_b, s_b_only)
+    v.show_capture(cap_b)
+    assert not v.diff_button.isEnabled()
+    assert v.diff_button.text() == "A − B"
+
+    # Even without "Instrument", a single Fluke channel label identifies Fluke settings
+    v.set_info("meter", {"Channel 2 label": "B"})
+    assert not v.diff_button.isEnabled()
+    assert v.diff_button.text() == "A − B"
+
+
+def test_bottom_bar_glyphs_and_checked_button_widths(qtbot):
+    import os
+    from pathlib import Path
+    from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics
+    from PySide6.QtWidgets import QApplication
+
+    added_ids: list[int] = []
+    fonts_dir = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
+    for face in ("segoeui.ttf", "segoeuib.ttf"):
+        p = fonts_dir / face
+        if p.is_file():
+            fid = QFontDatabase.addApplicationFont(str(p))
+            if fid >= 0:
+                added_ids.append(fid)
+    try:
+        v = WaveformView()
+        qtbot.addWidget(v)
+        if added_ids:
+            v.setFont(QFont("Segoe UI", 9))
+        v.resize(1300, 700)
+        v.show_capture(make_capture())
+        v.diff_button.click()
+        v.show()
+        QApplication.processEvents()
+
+        # S4: every character of flip_button has a real glyph in the button's font
+        assert v.flip_button.text() == "Flip"
+        fm_flip = QFontMetrics(v.flip_button.font())
+        assert all(fm_flip.inFontUcs4(ord(ch)) for ch in v.flip_button.text())
+
+        # Also: checked buttons with font-weight: 600 must fit their bold text inside padding + border
+        def assert_bold_fits(btn, chrome: int) -> None:
+            for weight in (QFont.Weight.DemiBold, QFont.Weight.Bold):
+                bf = QFont(btn.font())
+                bf.setWeight(weight)
+                w = QFontMetrics(bf).horizontalAdvance(btn.text())
+                assert btn.width() - chrome >= w, (
+                    f"{btn.text()!r}: width {btn.width()} - chrome {chrome} < bold width {w}"
+                )
+
+        assert_bold_fits(v.reset_button, 25)
+        v.fit()
+        QApplication.processEvents()
+        assert_bold_fits(v.fit_button, 26)
+        assert_bold_fits(v.diff_button, 14)
+        assert_bold_fits(v.channel_buttons[1], 14)
+        assert_bold_fits(v.channel_buttons[2], 14)
+    finally:
+        for fid in added_ids:
+            QFontDatabase.removeApplicationFont(fid)
+
+
+# ---- Fix 6: Math group (joined diff + Flip control) ----------------------------------------------------
+
+def test_math_group_joined_control_geometry_and_width_stability(qtbot):
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    v.show_capture(make_capture())
+    QApplication.processEvents()
+
+    math_labels = [lbl for lbl in v.findChildren(QLabel) if lbl.text() == "Math:"]
+    assert len(math_labels) == 1
+    math_label = math_labels[0]
+    assert math_label.isVisible()
+    assert math_label.styleSheet() == v._show_label.styleSheet()
+    assert v.channel_buttons[2].x() < math_label.x() < v.diff_button.x()
+
+    # The two halves are adjacent with no spacing between them
+    assert abs(v.flip_button.geometry().left() - (v.diff_button.geometry().right() + 1)) <= 1
+    assert not v.flip_button.isCheckable()
+
+    # Total width stays identical across polarity flip and diff on/off
+    total_w = v.diff_button.width() + v.flip_button.width()
+    v.flip_button.click()  # flip while diff is off
+    QApplication.processEvents()
+    assert v.diff_button.text() == "CH2 − CH1"
+    assert v.diff_button.width() + v.flip_button.width() == total_w
+    assert abs(v.flip_button.geometry().left() - (v.diff_button.geometry().right() + 1)) <= 1
+
+    v.diff_button.click()  # turn diff on
+    QApplication.processEvents()
+    assert v.diff_button.width() + v.flip_button.width() == total_w
+
+    v.flip_button.click()  # flip while diff is on
+    QApplication.processEvents()
+    assert v.diff_button.text() == "CH1 − CH2"
+    assert v.diff_button.width() + v.flip_button.width() == total_w
+
+    v.diff_button.click()  # turn diff off
+    QApplication.processEvents()
+    assert v.diff_button.width() + v.flip_button.width() == total_w
+
+
+def test_math_group_disabled_together_and_styled_as_one_control(qtbot):
+    from freescope.desk.plot import diff_colour
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0)}, True))
+    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
+    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
+    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
+
+    for dark in (True, False):
+        v.apply_theme(dark)
+        dc = diff_colour(dark)
+        diff_ss = v.diff_button.styleSheet()
+        flip_ss = v.flip_button.styleSheet()
+        assert "border-top-left-radius" in diff_ss and "border-bottom-left-radius" in diff_ss
+        assert "border-top-right-radius" not in diff_ss and "border-right: none" in diff_ss
+        assert "border-top-right-radius" in flip_ss and "border-bottom-right-radius" in flip_ss
+        assert "border-top-left-radius" not in flip_ss
+        assert dc in diff_ss and dc in flip_ss
+
+
+def test_flip_button_uses_glyph_only_when_font_supports_it(qtbot):
+    import os
+    from pathlib import Path
+    from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics
+    from PySide6.QtWidgets import QApplication
+
+    fonts_dir = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
+    added: list[int] = []
+    sym_family = None
+    for face in ("seguisym.ttf", "arial.ttf"):
+        p = fonts_dir / face
+        if p.is_file():
+            fid = QFontDatabase.addApplicationFont(str(p))
+            if fid >= 0:
+                added.append(fid)
+                fams = QFontDatabase.applicationFontFamilies(fid)
+                if fams and QFontMetrics(QFont(fams[0], 9)).inFontUcs4(0x21C5):
+                    sym_family = fams[0]
+                    break
+    ui_family = None
+    p_ui = fonts_dir / "segoeui.ttf"
+    if p_ui.is_file():
+        fid = QFontDatabase.addApplicationFont(str(p_ui))
+        if fid >= 0:
+            added.append(fid)
+            fams = QFontDatabase.applicationFontFamilies(fid)
+            if fams and not QFontMetrics(QFont(fams[0], 9)).inFontUcs4(0x21C5):
+                ui_family = fams[0]
+
+    try:
+        v = WaveformView()
+        qtbot.addWidget(v)
+        v.show_capture(make_capture())
+        if sym_family is not None:
+            v.flip_button.setFont(QFont(sym_family, 9))
+            QApplication.processEvents()
+            assert v.flip_button.text() == "\u21c5 Flip"
+            fm = QFontMetrics(v.flip_button.font())
+            assert all(fm.inFontUcs4(ord(ch)) for ch in v.flip_button.text())
+        if ui_family is not None:
+            v.flip_button.setFont(QFont(ui_family, 9))
+            QApplication.processEvents()
+            assert v.flip_button.text() == "Flip"
+    finally:
+        for fid in added:
+            QFontDatabase.removeApplicationFont(fid)
+
+
+# ---- F8: decimation keeps final partial block and NaN-aware extrema -------------------------------
+
+def test_band_decimation_includes_final_partial_block_and_nan_blocks(qtbot):
+    from freescope.desk.plot import MAX_PAIRS
+
+    n = MAX_PAIRS + 1                               # 20,001: final sample sits in a 1-sample partial block
+    lo = np.zeros(n)
+    hi = np.zeros(n)
+    mid = np.zeros(n)
+    lo[0], hi[0] = np.nan, np.nan                   # block 0 has a NaN and finite extrema
+    lo[1], hi[1] = -12.0, 35.0
+    lo[2:4], hi[2:4] = np.nan, np.nan               # block 1 is all-NaN: must remain a gap
+    lo[-1], hi[-1] = 42.0, 42.0                     # only 42 V peak is the final sample
+
+    cap = Capture({1: Trace(1, mid, 1e6, 0.0, 0.0, unit="V", envelope=(lo, hi))}, True)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(cap)
+
+    _bx, by = v.bands[1].getData()
+    assert np.isnan(by).any()
+    finite_by = by[np.isfinite(by)]
+    assert finite_by.max() == 42.0
+    assert finite_by.min() == -12.0
+    assert 35.0 in finite_by
+
+    v.fit()
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y0 <= -12.0 and y1 >= 42.0
+
+
+def test_diff_decimation_includes_final_partial_block_and_nan_extrema(qtbot):
+    from freescope.desk.plot import MAX_PAIRS
+
+    n = 2 * MAX_PAIRS + 1                           # 40,001: k=3, m=13,333, rem=2
+    v1 = np.zeros(n)
+    v2 = np.zeros(n)
+    v2[0] = np.nan                                  # block 0: NaN at 0, +77 V at 1
+    v1[1] = 77.0
+    v1[30:80] = np.nan                              # multi-block all-NaN gap: stays NaN in rendered curve
+    v1[-1] = 99.0                                   # final partial block: 99 V at the end
+
+    tr1 = Trace(1, v1, 1e6, 1.0, 0.0, unit="V")
+    tr2 = Trace(2, v2, 1e6, 1.0, 0.0, unit="V")
+    cap = Capture({1: tr1, 2: tr2}, True)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(cap)
+    v.diff_button.click()
+    v.fit()
+
+    _dx, dy = v.diff_curve.getData()
+    assert np.isnan(dy).any()
+    finite_dy = dy[np.isfinite(dy)]
+    assert finite_dy.max() == 99.0
+    assert 77.0 in finite_dy
+
+    _y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y1 >= 99.0
+
+    # Undecimated cursor values at sample 0 (NaN), sample 1 (77 V), and last sample (99 V)
+    t0 = -tr1.trigger_index / tr1.srate
+    t1 = (1 - tr1.trigger_index) / tr1.srate
+    t_last = (n - 1 - tr1.trigger_index) / tr1.srate
+    v.set_cursors(t0, t1)
+    assert "–" in v.readout_text() and "77.00 V" in v.readout_text()
+    v.set_cursors(t1, t_last)
+    assert "99.00 V" in v.readout_text()
+
+    # Single-channel curve decimation also keeps both 77 V and 99 V in curve.getData() and Fit
+    v_single = WaveformView()
+    qtbot.addWidget(v_single)
+    v_single.show_capture(Capture({1: Trace(1, v1.copy(), 1e6, 1.0, 0.0)}, True))
+    v_single.fit()
+    _cx, cy = v_single.curves[1].getData()
+    assert np.isnan(cy).any()
+    assert np.nanmax(cy) == 99.0 and 77.0 in cy[np.isfinite(cy)]
+    assert v_single.plot.getPlotItem().vb.viewRange()[1][1] >= 99.0
+
+
+# ---- N4: NaN gaps survive both downsampling passes ----------------------------------------------------
+
+def _shown_view(qtbot, cap):
+    """A WaveformView shown at a real size, so pyqtgraph's pixel pass actually downsamples the display."""
+    from PySide6.QtWidgets import QApplication
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(700, 500)
+    v.show()
+    qtbot.waitExposed(v)
+    v.show_capture(cap)
+    QApplication.processEvents()
+    return v
+
+
+def test_gaps_survive_the_pixel_downsample_on_a_shown_trace(qtbot):
+    """N4: a 40,001-sample difference trace. A 3-sample gap sits exactly in one k=3 block: the first
+    pass keeps it as two NaNs, but the custom pixel pass (ds~7) saw only mixed blocks and bridged it,
+    leaving zero NaNs in what is rendered. The rendered data must still break at the gap, and the
+    extrema and Fit must stay right (the F8 checks)."""
+    from PySide6.QtWidgets import QApplication
+
+    from freescope.desk.plot import MAX_PAIRS
+
+    n = 2 * MAX_PAIRS + 1                            # 40,001: k=3
+    v1 = np.zeros(n)
+    v2 = np.zeros(n)
+    v1[5_001:5_004] = np.nan                         # exactly block 1667: two NaNs after pass 1
+    v1[10] = 77.0
+    v1[-1] = 99.0
+    cap = Capture({1: Trace(1, v1, 1e6, 1.0, 0.0, unit="V"),
+                   2: Trace(2, v2, 1e6, 1.0, 0.0, unit="V")}, True)
+    v = _shown_view(qtbot, cap)
+    v.diff_button.click()
+    v.fit()
+    QApplication.processEvents()
+
+    _dx, dy = v.diff_curve.getData()                 # what is actually rendered, after both passes
+    assert np.isnan(dy).any(), "the pixel pass bridged the NaN gap"
+    finite = dy[np.isfinite(dy)]
+    assert finite.max() == 99.0 and 77.0 in finite
+    assert v.plot.getPlotItem().vb.viewRange()[1][1] >= 99.0
+
+    _cx, cy = v.curves[1].getData()
+    assert np.isnan(cy).any(), "the pixel pass bridged the gap on the channel curve too"
+
+
+def test_band_never_bridges_a_gap_and_keeps_its_extrema(qtbot):
+    """N4: a min/max band with a 2,000-sample gap. The filled band used one continuous path
+    (connect='all'); it must be drawn as separate finite spans, with the extrema still in it."""
+    from PySide6.QtWidgets import QApplication
+
+    from freescope.desk.plot import MAX_PAIRS
+
+    n = MAX_PAIRS + 1
+    lo = np.zeros(n)
+    hi = np.zeros(n)
+    mid = np.zeros(n)
+    lo[2_000:4_000] = np.nan
+    hi[2_000:4_000] = np.nan
+    lo[100], hi[100] = -12.0, 35.0
+    lo[-1], hi[-1] = 42.0, 42.0
+    cap = Capture({1: Trace(1, mid, 1e6, 0.0, 0.0, unit="V", envelope=(lo, hi))}, True)
+    v = _shown_view(qtbot, cap)
+    v.fit()
+    QApplication.processEvents()
+
+    _bx, by = v.bands[1].getData()
+    assert np.isnan(by).any(), "the band data bridges the gap"
+    finite = by[np.isfinite(by)]
+    assert finite.min() == -12.0 and finite.max() == 42.0 and 35.0 in finite
+
+    path = v.bands[1].getPath()                      # the painter path: one subpath per finite span
+    moves = sum(1 for i in range(path.elementCount()) if path.elementAt(i).isMoveTo())
+    assert moves >= 2, "the filled band is one continuous path across the gap"
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y0 <= -12.0 and y1 >= 42.0
+
+
+# ---- N5: decimating a deep record with sparse NaNs stays in bounded memory -----------------------------
+
+def _peak_mb_and_time(fn):
+    """Wall time of `fn` and `tracemalloc` peak temporary allocations (MiB)."""
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        t0 = time.perf_counter()
+        fn()
+        elapsed = time.perf_counter() - t0
+        _, tm_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return elapsed, tm_peak / 2**20
+
+
+def test_deep_record_decimation_bounded_time_and_memory(qtbot):
+    """N5: 8,000,000 float64 points with a NaN every 113 samples. The NaN fallback used to copy nearly
+    the whole record several times over on the GUI thread (~191 MiB / ~123 MiB measured at review).
+    Each pass must keep its temporary allocations under 64 MiB."""
+    from freescope.desk.plot import _band_data, _display_data
+
+    n = 8_000_000
+    volts = np.zeros(n)
+    volts[::113] = np.nan
+    lo = np.where(np.arange(n) % 2, volts, -volts)
+    hi = np.where(np.arange(n) % 2, -volts, volts)
+    tr = Trace(1, volts, 1e6, 1.0, 0.0, unit="V")
+    tr_env = Trace(1, volts, 1e6, 1.0, 0.0, unit="V", envelope=(lo, hi))
+
+    t_disp, tm_disp = _peak_mb_and_time(lambda: _display_data(tr))
+    t_band, tm_band = _peak_mb_and_time(lambda: _band_data(tr_env))
+    assert tm_disp < 64.0, f"_display_data tracemalloc peaked at {tm_disp:.1f} MiB"
+    assert tm_band < 64.0, f"_band_data tracemalloc peaked at {tm_band:.1f} MiB"
+    assert t_disp < 20.0, f"_display_data took {t_disp:.2f} s"
+    assert t_band < 20.0, f"_band_data took {t_band:.2f} s"

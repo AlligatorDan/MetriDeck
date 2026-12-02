@@ -329,3 +329,223 @@ def test_key_numbers_and_headings_in_channel_colours(tmp_path):
     assert heading.font.b and _hex(heading.font.color.rgb) == "00628C"
     plain = col_a["Measurements, CHNone"]                # (describe() has no wording for a missing channel)
     assert plain.font.b and (plain.font.color is None or plain.font.color.type == "theme")      # default colour
+
+
+# ---- units, A/B labels, envelopes ----------------------------------------------------------------
+
+METER_SETTINGS = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                  "Serial port": "COM6"}
+
+
+def _meter_capture(unit="A", envelope=False, channels=(1, 2), points=4000):
+    """A Fluke-like capture: the meter's unit and, with `envelope`, min/max pairs around a midpoint."""
+    t = np.arange(points) / 1e6
+    lo = np.where(np.sin(2 * np.pi * 1e3 * t) >= 0, 1.5, -0.5)
+    hi = lo + 1.0
+    traces = {}
+    for ch in channels:
+        traces[ch] = Trace(ch, (lo + hi) / 2 if envelope else lo.copy(), 1e6, 0.0, 0.0,
+                           sample_resolution=0.001, unit=unit, envelope=(lo, hi) if envelope else None)
+    return Capture(traces, True, datetime(2026, 11, 18, 9, 30, 15))
+
+
+def _chart_axis_texts(xlsx):
+    import re
+    import zipfile
+    out = []
+    with zipfile.ZipFile(xlsx) as z:
+        for name in sorted(n for n in z.namelist() if n.startswith("xl/charts/chart") and n.endswith(".xml")):
+            out += re.findall(r"<a:t>(.*?)</a:t>", z.read(name).decode("utf-8"))
+    return out
+
+
+def test_report_labels_units_csv_header(tmp_path):
+    lib, rec = _record(tmp_path, _meter_capture(envelope=True), settings=METER_SETTINGS)
+    out = report.export_report([rec], name="bench", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    for ch in (1, 2):
+        csv = next(p for p in out.iterdir() if p.name.endswith(f"_ch{ch}.csv"))
+        raw = csv.read_bytes()
+        assert raw.startswith(b"time_s,value_A\n"), raw[:24]         # the meter's unit, not 'volts'
+        assert len(csv.read_bytes().splitlines()) == 4001            # every sample, plus the header
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    for text in ("A", "B", "A, B", "Peak-to-peak (A)", "Minimum (A)", "Maximum (A)", "Frequency (Hz)"):
+        assert text in txt, text
+    assert "CH1" not in txt and "volts" not in txt.lower()
+    assert "computed on the envelope midpoint" in txt                # min/max: what the numbers are
+    wb.close()
+    _, vrec = _record(tmp_path / "scope", make_capture(), settings={})
+    out2 = report.export_report([vrec], name="scope", sections=report.selection({}),
+                                reports_dir=tmp_path / "rep2", now=NOW)
+    csv = next(p for p in out2.iterdir() if p.name.endswith("_ch1.csv"))
+    assert csv.read_bytes().startswith(b"time_s,volts\n")             # A1: a scope capture keeps its header
+    wb2, txt2 = _text(next(out2.glob("*.xlsx")))
+    assert "Peak-to-peak (V)" in txt2 and "CH1, CH2" in txt2
+    wb2.close()
+
+
+def test_csv_header_with_a_non_ascii_unit_is_utf8(tmp_path):
+    p = tmp_path / "ohm.csv"
+    report.write_trace_csv(p, Trace(1, np.array([1.0, 2.5]), 1e6, 0.0, 0.0, unit="Ω"))
+    raw = p.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")                            # Excel needs the mark to read UTF-8
+    assert raw[3:].split(b"\n", 1)[0] == b"time_s,value_\xce\xa9"     # 'Ω' as UTF-8
+    assert raw.decode("utf-8-sig").splitlines()[0] == "time_s,value_Ω"
+    body = raw.decode("utf-8-sig").splitlines()[1:]
+    assert [ln.split(",")[1] for ln in body] == ["1", "2.5"]     # the values, with time relative to the trigger
+
+
+def test_report_mixed_units_label_each_row(tmp_path):
+    cap = Capture({1: Trace(1, np.array([0.0, 5.0] * 20), 1e6, 1.0, 0.0, unit="V"),
+                   2: Trace(2, np.array([0.0, 2.0] * 20), 1e6, 0.0, 0.0, sample_resolution=0.01, unit="A")},
+                  True, datetime(2026, 11, 18, 9, 30, 15))
+    lib, rec = _record(tmp_path, cap, settings=METER_SETTINGS)
+    out = report.export_report([rec], name="mix", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    _, txt = _text(next(out.glob("*.xlsx")))
+    assert "A (V)" in txt and "B (A)" in txt                 # no unit in the header when the rows differ
+
+
+def test_report_chart_axes_use_unit(tmp_path):
+    lib, rec = _record(tmp_path, _meter_capture(), settings=METER_SETTINGS)
+    cap = rec.load_capture()
+    lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(1), "stats", {"kind": "histogram"})))
+    out = report.export_report([rec], name="a", sections=report.selection({"histogram_chart": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    texts = _chart_axis_texts(next(out.glob("*.xlsx")))
+    assert "Amps (A)" in texts and "A waveform" in texts and "A histogram" in texts
+    assert "Volts (V)" not in texts and "CH1 waveform" not in texts
+    _, vrec = _record(tmp_path / "scope", make_capture(), settings={})
+    out2 = report.export_report([vrec], name="a", sections=report.selection({}), reports_dir=tmp_path / "rep2",
+                                now=NOW)
+    assert _chart_axis_texts(next(out2.glob("*.xlsx"))) == [
+        "CH1 waveform", "Time (ms, 0 = trigger)", "Volts (V)",
+        "CH2 waveform", "Time (ms, 0 = trigger)", "Volts (V)"]           # A1: today's titles, in order
+
+
+def test_report_fluke_setup_table_uses_readable_names_and_values(tmp_path):
+    settings = {
+        **METER_SETTINGS,
+        "Fluke identity": "FLUKE 123;V02.04;2009-01-12;English,French",
+        ":CHANnel1:COUPling": "DC",
+        ":CHANnel2:COUPling": "AC",
+        ":CHANnel1:SCALe": "0.5",
+        ":CHANnel2:SCALe": "2",
+        ":CHANnel1:POSition": "-3",
+        ":CHANnel2:POSition": "1",
+        "Fluke first sample (s from trigger)": "-2e-05",
+        "Fluke waveform clock": "20261201 193920",
+        "A range": "500 mV/div",
+        "B range": "2 V/div",
+        "A position": "-3.00 div",
+        "B position": "+1.00 div",
+        "Timebase": "500 µs/div",
+    }
+    _, rec = _record(tmp_path, _meter_capture(unit="V"), settings=settings)
+    out = report.export_report([rec], name="fluke", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        for wanted in ("Fluke 123 · firmware V02.04 (2009-01-12)", "A coupling", "B coupling",
+                       "First sample", "-20 µs from trigger", "Meter clock", "2026-12-01 19:39:20",
+                       "500 mV/div", "2 V/div", "A position", "-3.00 div", "B position", "+1.00 div",
+                       "500 µs/div"):
+            assert wanted in txt, wanted
+        for raw_key in (":CHANnel1:COUPling", ":CHANnel1:SCALe", ":CHANnel1:POSition",
+                        ":CHANnel2:POSition", "Channel 1 label",
+                        "Fluke identity", "Fluke first sample", "Fluke waveform clock"):
+            assert raw_key not in txt, raw_key
+    finally:
+        wb.close()
+
+
+def test_report_fluke_acquisition_never_says_freshness_unknown(tmp_path):
+    cap = _meter_capture(unit="V")
+    cap.fresh = None
+    _, rec = _record(tmp_path, cap, settings=METER_SETTINGS)
+    out = report.export_report([rec], name="fluke_fresh", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert "Freshness unknown" not in txt
+        assert "Meter capture" in txt
+        assert "Panel readings for reference" not in txt     # read in the same hold as the traces
+    finally:
+        wb.close()
+
+
+def test_report_missing_channel_on_b_only_fluke_capture_uses_input_name(tmp_path):
+    cap = _meter_capture(unit="V", channels=(2,))
+    b_only_settings = {"Instrument": "Fluke 123", "Channel 2 label": "B", "Serial port": "COM6"}
+    lib, rec = _record(tmp_path, cap, settings=b_only_settings)
+    lib.add_analysis(rec, {"tool": "measurements", "channel": 1, "params": {}, "summary": {"vpp": 1.0}})
+    out = report.export_report([rec], name="b_only", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert "Measurements, A" in txt
+        assert "A is not in this capture" in txt
+        assert "CH1" not in txt
+    finally:
+        wb.close()
+
+
+def test_invalid_channel_in_saved_analysis_is_reported_and_export_continues(tmp_path):
+    import json
+
+    lib, rec = _record(tmp_path)
+    rec = lib.add_analysis(rec, analyses.entry(analyses.run(rec.load_capture().channel(1), "measurements", {})))
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [
+        {"tool": "measurements", "channel": [], "params": {}},
+        {"tool": "events", "channel": "x", "params": {"kind": "pulses"}},
+        {"tool": "measurements", "channel": True, "params": {}},
+    ] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), "utf-8")
+    rec = lib.list_captures()[0]
+
+    out = report.export_report([rec], name="bad_ch", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert txt.count("Could not run:") >= 3
+        assert "Measurements, CH[]" in txt
+        assert "Find events – pulses, CHx" in txt
+        assert "Frequency" in txt
+    finally:
+        wb.close()
+
+
+def test_numeric_string_channel_in_saved_analysis_runs_like_the_int(tmp_path):
+    """N9: `"channel": "1"` was the form the old runner accepted with `int()`; the export must run it
+    as channel 1 with its label and units, not write `Could not run: ValueError: invalid channel '1'`.
+    Booleans, lists and non-numeric strings keep being rejected."""
+    import json
+
+    cap = make_capture()
+    cap.traces[1] = Trace(1, cap.traces[1].volts, 1e6, 1.0, 0.0, unit="A")
+    lib, rec = _record(tmp_path, cap=cap, settings={"Channel 1 label": "A"})
+    rec = lib.add_analysis(rec, analyses.entry(analyses.run(rec.load_capture().channel(1), "measurements", {})))
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [
+        {"tool": "measurements", "channel": "1", "params": {}},
+        {"tool": "measurements", "channel": "x", "params": {}},
+        {"tool": "measurements", "channel": True, "params": {}},
+        {"tool": "measurements", "channel": [], "params": {}},
+    ] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), "utf-8")
+    rec = lib.list_captures()[0]
+
+    out = report.export_report([rec], name="str_ch", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert "invalid channel '1'" not in txt
+        assert txt.count("Measurements, A") >= 2            # the int entry and the "1" entry both ran with label
+        assert txt.count("Frequency") >= 2                  # both measurement result tables
+        assert txt.count("RMS") >= 2 and "\nA\n" in txt     # trace unit A preserved
+        assert "Could not run: ValueError: invalid channel 'x'" in txt
+        assert "Could not run: ValueError: invalid channel True" in txt
+        assert "Could not run: ValueError: invalid channel []" in txt
+    finally:
+        wb.close()

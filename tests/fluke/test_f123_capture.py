@@ -3,6 +3,7 @@ Time is simulated, as in test_link.py: `time.sleep` only advances a clock."""
 import time
 from datetime import datetime, timedelta
 from importlib.resources import files
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -105,7 +106,7 @@ def test_capture_a_matches_recorded_scaling(meter):
     assert settings[":CHANnel1:COUPling"] == "DC"
     assert settings["Fluke waveform clock"] == admin.stamp.strftime("%Y%m%d %H%M%S")
     assert all(isinstance(value, str) for value in settings.values())
-    assert port_of(meter).log[-2:] == ["IS", "QW 11"]
+    assert port_of(meter).log[-3:] == ["IS", "QW 11", "QS"]
 
 
 def test_synthetic_scaling_and_trigger(meter, tmp_path):
@@ -165,14 +166,14 @@ def test_capture_ab_stores_b_as_channel_2(meter):
     assert settings["Channel 1 label"] == "A" and settings["Channel 2 label"] == "B"
     assert settings[":CHANnel1:COUPling"] == settings[":CHANnel2:COUPling"] == "DC"
     assert settings["Fluke waveform clock"] == fixture("qw11_scope.bin")[0].stamp.strftime("%Y%m%d %H%M%S")
-    assert port_of(meter).log[-3:] == ["IS", "QW 11", "QW 21"]
+    assert port_of(meter).log[-4:] == ["IS", "QW 11", "QW 21", "QS"]
 
 
 def test_capture_b_alone(meter):
     capture, settings = meter.capture("B")
     assert capture.traces.keys() == {2}
     assert settings["Channel 2 label"] == "B" and "Channel 1 label" not in settings
-    assert port_of(meter).log[-1] == "QW 21"
+    assert port_of(meter).log[-3:] == ["IS", "QW 21", "QS"]
 
 
 @pytest.mark.parametrize("second", [{"x_res": (4, -6)}, {"x_zero": (-6, -6)}])
@@ -400,3 +401,47 @@ def test_capture_refuses_a_reply_of_the_other_kind(meter, minmax, command, reply
     port_of(meter).replies[command] = sim_data(reply)
     with pytest.raises(ProtocolError, match="min/max"):
         meter.capture("A", minmax=minmax)
+
+
+def test_capture_reads_setup_for_scales_and_decoded_settings(meter):
+    capture, settings = meter.capture("AB")
+    assert port_of(meter).log[-4:] == ["IS", "QW 11", "QW 21", "QS"]
+    assert float(settings[":CHANnel1:SCALe"]) == pytest.approx(0.5)
+    assert float(settings[":CHANnel2:SCALe"]) == pytest.approx(2.0)
+    assert settings["A range"] == "500 mV/div"
+    assert settings["B range"] == "2 V/div"
+    assert settings["Timebase"] == "500 µs/div"
+    assert float(settings[":CHANnel1:POSition"]) == pytest.approx(0.0)
+    assert float(settings[":CHANnel2:POSition"]) == pytest.approx(-250 / 252)
+    assert settings["A position"] == "0.00 div"
+    assert settings["B position"] == "-0.99 div"
+    assert capture.ch1.vdiv == 0.0 and capture.ch2.vdiv == 0.0
+
+
+def test_capture_stores_positions_from_same_qs_without_extra_round_trip(meter):
+    raw17 = (Path(__file__).resolve().parent / "setup_map" / "17_positions_a-3_b-3.bin").read_bytes()
+    port_of(meter).setup = raw17
+    port_of(meter).log.clear()
+    _, settings = meter.capture("AB")
+    assert port_of(meter).log == ["IS", "QW 11", "QW 21", "QS"]
+    assert float(settings[":CHANnel1:SCALe"]) == pytest.approx(0.2)
+    assert float(settings[":CHANnel2:SCALe"]) == pytest.approx(2.0)
+    assert float(settings[":CHANnel1:POSition"]) == pytest.approx(-3.0)
+    assert float(settings[":CHANnel2:POSition"]) == pytest.approx(-754 / 252, abs=1e-5)
+    assert settings["A position"] == "-3.00 div"
+    assert settings["B position"] == "-2.99 div"
+
+    _, settings_a = meter.capture("A")
+    assert ":CHANnel1:POSition" in settings_a and ":CHANnel2:POSition" not in settings_a
+
+
+def test_capture_leaves_scale_out_when_trace_not_volts_or_setup_not_volts(meter):
+    port_of(meter).replies["QW 11"] = qw_reply([1, 2, 3], y_unit=2)
+    _, settings_amps = meter.capture("A")
+    assert ":CHANnel1:SCALe" not in settings_amps
+
+    ohms_setup = Path(__file__).resolve().parent / "setup_map" / "13_meter_ohms.bin"
+    port_of(meter).setup = ohms_setup.read_bytes()
+    port_of(meter).replies["QW 11"] = qw_reply([1, 2, 3], y_unit=1)
+    _, settings_ohms = meter.capture("A")
+    assert ":CHANnel1:SCALe" not in settings_ohms

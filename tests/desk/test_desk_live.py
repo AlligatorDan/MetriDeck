@@ -108,7 +108,7 @@ def test_capture_ends_even_when_the_outage_is_not_reported_again(qtbot, win, mon
     service.stop()
     qtbot.waitUntil(lambda: w.desk_status.color() == "red", timeout=5000)
     monkeypatch.setattr(launch, "ensure_service", no_service)
-    monkeypatch.setattr(worker_mod, "fetch_status", lambda ep, timeout_s=1.0: None)
+    monkeypatch.setattr(worker_mod, "fetch_status", lambda ep, timeout_s=1.0, **kw: None)
     for _ in range(2):
         qtbot.waitUntil(lambda: tab.capture_button.isEnabled(), timeout=5000)
         tab.capture_button.click()

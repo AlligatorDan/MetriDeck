@@ -448,3 +448,67 @@ def test_a_capture_being_written_is_never_listed(tmp_path):
     lib = Library(tmp_path)
     (tmp_path / f"{library.TMP_PREFIX}abc123.npz").write_bytes(b"half written")
     assert lib.list_captures() == []
+
+
+# ---- a Capture all group: one sidecar entry, one separate manifest -------------------------------
+
+GROUP = {"id": "0f2c1a5b7d3e4f60a1b2c3d4e5f60718", "started": "2026-11-18T09:30:00",
+         "instruments": ["hantek", "fluke123"]}
+
+
+def test_a_group_is_written_once_with_its_record(tmp_path):
+    """The sidecar gets its group at the one and only save of the record; nothing else writes it."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="bench 1", settings={"a": "b"}, group=GROUP)
+    assert rec.group == GROUP
+    assert json.loads(rec.sidecar.read_text(encoding="utf-8"))["group"] == GROUP
+    assert lib.list_captures()[0].group == GROUP              # read back from the sidecar, not from memory
+    assert lib.group_manifest(GROUP["id"]) is None            # the bench has not finished, so there is none
+    plain = lib.save_capture(make_capture(), name="alone", settings={})
+    assert plain.group is None                                # every older capture stays as it was
+    assert "group" not in json.loads(plain.sidecar.read_text(encoding="utf-8"))
+
+
+def test_an_edited_grouped_record_keeps_its_group(tmp_path):
+    """The bench never rewrites a record to say what happened to the group: the group survives an edit."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="bench 1", settings={}, group=GROUP)
+    renamed, noted = lib.rename(rec, "renamed"), lib.set_notes(rec, "a note")
+    assert renamed.group == GROUP and noted.group == GROUP
+    assert json.loads(rec.sidecar.read_text(encoding="utf-8"))["group"] == GROUP
+
+
+def test_the_group_manifest_is_one_file_written_atomically(tmp_path):
+    """One manifest per group, beside the captures: the outcome of every instrument, records untouched."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="bench 1", settings={}, group=GROUP)
+    manifest = dict(GROUP, finished="2026-11-18T09:30:20", captured={"hantek": rec.npz.name},
+                    skipped={"fluke123": "meter busy: held by pytest"})
+    path = lib.write_group_manifest(manifest)
+    assert path == tmp_path / "groups" / f"{GROUP['id']}.json" and path.exists()
+    assert json.loads(path.read_text(encoding="utf-8")) == manifest
+    assert lib.group_manifest(GROUP["id"]) == manifest
+    before = (rec.npz.read_bytes(), rec.sidecar.read_bytes())
+    lib.write_group_manifest(dict(manifest, captured={}))     # rewriting the manifest changes nothing else
+    assert (rec.npz.read_bytes(), rec.sidecar.read_bytes()) == before
+    assert lib.group_manifest(GROUP["id"])["captured"] == {}
+    assert not list((tmp_path / "groups").glob("*.tmp"))      # temp + os.replace: no leftovers
+    assert lib.list_captures() == [rec]                       # the manifest folder is not a capture folder
+    for wanted in ("not-a-group", "../outside", "", None):
+        assert lib.group_manifest(wanted) is None             # never reads outside the groups folder
+
+
+def test_grouped_save_sidecar_failure_keeps_npz_and_warns(tmp_path, monkeypatch):
+    """F7: When NPZ publication succeeds and sidecar write fails for a grouped capture, the NPZ stays
+    recoverable and the returned record carries a clear warning so the manifest can record it."""
+    lib = Library(tmp_path)
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(library, "_write_sidecar", boom)
+    rec = lib.save_capture(make_capture(), name="bench 1", settings={"A": "on"}, group=GROUP)
+    assert rec.npz.exists()
+    assert rec.warning and "sidecar" in rec.warning.lower()
+    recs = lib.list_captures()
+    assert len(recs) == 1 and recs[0].npz == rec.npz and recs[0].error is None

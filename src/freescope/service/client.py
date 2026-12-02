@@ -113,6 +113,18 @@ class RemoteTransport:
         except OSError:
             pass
 
+    def abort(self) -> None:
+        """Cut the connection from another thread while a request is outstanding: no `bye`, nothing is waited
+        for. The service sees the closed socket and finishes the abandoned operation by itself, and the
+        request in flight fails with "lost connection to the scope service"."""
+        with self._state:
+            self._closing = True                # no new request may start
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)   # wakes the reader that waits for the reply
+        except OSError:
+            pass
+        self._drop_socket()
+
     def _socket_timeout(self) -> float:
         return max(_MIN_SOCKET_TIMEOUT_S, 3 * self._timeout_ms / 1000)
 

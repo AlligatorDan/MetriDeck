@@ -508,14 +508,15 @@ DC staircase on A from −1.4 to −2.5 V in 12 steps; 500 mV/div, DC, zero at t
 - **The meter sometimes mishears a command.** Over 15 back-to-back sessions (open, `IS`, `QM` ×4, twice, `QS`, close) about one query per session got acknowledge 1 (its ack came about 0.1 s late instead of 0.02 s), and in 4 of 15 one query got no acknowledge at all: three times the first command after `PC 19200`, once in mid-session after a `QM`. The meter then waits for the rest of the command until ESC. 160 raw `PC` switches and 200 raw `IS` queries in a row, and 48 raw open/switch/close cycles, had no such error, so it seems to come with the meter being busy after `QM` and `QS` rather than with the switch itself. FreeScope therefore proves each new speed with an `IS` (ESC and again on failure), and resends a read-only query, after ESC, when its acknowledge has not come within 2 s, as it already did after acknowledge 1. With that, 35 sessions and 175 queries had no failure (12 recoveries). It is not the owner's external switch-mode supply: the same 35-session run (open, `IS`, `QM` ×4, twice, `QS`, close) on battery alone had 43 acknowledges 1 and 8 unanswered commands in 744 (6.9 %), and with the supply connected 67 and 8 in 770 (9.7 %); no failures either way. Actions are not resent; `ST` is not either, since a refused `ST` replaces the error word it was asked for.
 - **Pacing the bytes stops the mishearing.** Sending each command one byte at a time, about 15 ms apart (a 10 ms sleep lasts about 15 ms on Windows with Python 3.10), gave 0 errors in 600 commands at 19200 baud, against 7 to 10 % of commands misheard when they were sent whole; at 1200 baud it gave 0 in 401. FreeScope now sends every command that way (a `PS` block and ESC are written whole), which costs about 0.1 s for a six-byte command. The retry after acknowledge 1 and after silence stays as a safeguard.
 
-## F5b. Setup nodes (mapped on 2026-11-30)
+## F5b. Setup nodes (mapped on 2026-11-30 and 2026-12-02)
 
-The owner changed one setting at a time on the meter while FreeScope read `QS` before and after; the 17 blocks are in `tests/fluke/setup_map/` (`00_trend_on_baseline.bin` … `16_restored_owner.bin`, named for the change). Node numbers are the ids in the `QS` reply; bytes are counted from the start of the node's data.
+The owner changed one setting at a time on the meter while FreeScope read `QS` before and after; the 18 blocks are in `tests/fluke/setup_map/` (`00_trend_on_baseline.bin` … `16_restored_owner.bin`, plus `17_positions_a-3_b-3.bin` mapped on 2026-12-02 with both zero markers moved via the meter's MOVE menu). Node numbers are the ids in the `QS` reply; bytes are counted from the start of the node's data.
 
 | Node | What changed it | Reading |
 |---|---|---|
 | 10 / 20 | A / B on and off, A coupling | bit 0x80: channel on; bit 0x40: AC coupled (else DC). Seen 0x80, 0xC0, 0x00. Both places on the meter that set A's coupling (the menu's AC/DC and the A meter options' "AC only" / "AC+DC") change this one bit. |
 | 11 | A probe 1:1 → 10:1 | 0x01 = 1:1, 0x03 = 10:1. Node 21 (B) held 0x01 throughout. |
+| 13 / 23 | A / B zero-marker position (MOVE menu) | 2-byte big-endian signed 16-bit count; `252` counts = 1 vertical division, positive above screen centre, independent of V/div range (changing A from 100 mV/div to 200 mV/div left node 13 unchanged). B sat 2 counts (0.008 div, 0.16 px) above A's grid, so FreeScope uses `count / 252` for both. Since waveform samples are absolute volts (`y_zero = 0`), 0 V sits at `position` divisions above centre and the 8-division screen runs from `(−4 − position) × V/div` to `(4 − position) × V/div`. `QP` screenshots confirm the direction (+1 div put A 20 px above centre; −3 div put both 60 px below). |
 | 14 / 24 | A / B range | byte 1: 0x04, 0x08 or 0x10 = 0.5, 1 or 2; byte 2: a signed power of ten. Volts per division = that × 10^byte 2, before the probe factor (the screen showed 2 V/div for 200 mV × 10:1). Seen: 500 mV, 1 V, 2 V, 5 V, 200 mV. |
 | 31 | TrendPlot on → off | byte 0 bit 0x20 set while TrendPlot ran (20 01 00 → 00 01 00). Node 110 also went 00 03 → 00 00. |
 | 101 | trigger slope | byte 1 bit 0x80: rising (0xA8 rising, 0x28 falling). |
@@ -525,7 +526,22 @@ The owner changed one setting at a time on the meter while FreeScope read `QS` b
 | 12 | measurement functions | byte 1 was 0x01 for volts and 0x03 for ohms; bytes 3–5 changed with B on and off. Not decoded beyond that. |
 | 130 | — | the closing node: the annotation text FreeScope already shows. |
 
-Not identified, listed as follow-ups: nodes 13 and 23 (changed by the trip through ohms mode; perhaps trace positions), 17 and 27 (rewritten by every `PS`), 110 (with TrendPlot), 115 (00 → 01 after ohms mode and stayed), B's probe (node 21 presumably, never changed), and every value of a known node that was not seen. Switching to ohms mode also turned B off, changed the timebase and reset the trigger slope and level; choosing V DC again went back to scope mode.
+Zero-marker mapping (2026-12-02):
+
+| Marker | Count | Hex | Divisions |
+|---|---|---|---|
+| A centre | 0 | `0000` | 0 |
+| A +1 | 252 | `00fc` | +1 |
+| A +2 | 504 | `01f8` | +2 |
+| A −1 | −252 | `ff04` | −1 |
+| A −3 | −756 | `fd0c` | −3 |
+| B "centre" | 2 | `0002` | ≈ 0 |
+| B +1 | 254 | `00fe` | ≈ +1 |
+| B +2 | 506 | `01fa` | ≈ +2 |
+| B −1 | −250 | `ff06` | ≈ −1 |
+| B −3 | −754 | `fd0e` | ≈ −3 |
+
+Not identified, listed as follow-ups: nodes 17 and 27 (rewritten by every `PS`), 110 (with TrendPlot), 115 (00 → 01 after ohms mode and stayed), B's probe (node 21 presumably, never changed), and every value of a known node that was not seen. Switching to ohms mode also turned B off, changed the timebase and reset the trigger slope and level; choosing V DC again went back to scope mode.
 
 ## F6. Not yet verified on the real meter
 
@@ -542,5 +558,10 @@ How the service shares meters (usage: [README, Several instruments](../README.md
 - The service has one slot for each meter in the instrument list, with its own lock, waiting queue, serial port and link, apart from the Hantek's. A slow transfer, such as the 20 s screenshot, holds up neither the Hantek nor another meter.
 - Connecting sends nothing to a meter. The slot opens the port for the first command and, 30 s after nobody holds or waits for the meter, closes it, which sets the meter back to 1200 baud (F1). It also closes it after `GD` (sending nothing more), when the meter is removed from the list and its holder has let go, and when the service stops, after the transaction in progress.
 - Each exchange that must not be split is one service operation: a command with its reply, a `PS` block, `RI` or `DS` with their settle and resync, and `GD`. A program that dies part-way therefore leaves no transfer half-done: the service finishes it, and an override waits for it.
-- `--direct` is refused for a port the service has open. The desktop app's Fluke 123 tab still opens the port itself.
-- So far the slots have run only against the simulator. `tests/hardware/test_service_fluke_hw.py` uses both instruments at once and has not been run on the bench yet. It assumes the Hantek's generator output is split to both the Hantek's CH1 and the meter's input A, with the meter's cable on `FREESCOPE_FLUKE_PORT`; add its result here.
+- `--direct` is refused for a port the service has open. The old direct-connect Fluke 123 tab is gone: each configured meter now has a service-backed panel under the Capture tab (alongside the Hantek page and the **All instruments** bench view) plus the **+ Add instrument…** dialog, so all GUI meter reads, captures, setup operations, and **Ask to release** / **Override** share the meter through the scope service just like the CLI and `pytest`. (**Power on** / `SO` stays disabled in the meter menu because a meter that is off cannot be reached through the service.)
+- **Verified on the bench:**
+  - `tests/hardware/test_service_fluke_hw.py` (`test_hw_two_instruments_at_once`) **passed** on 2026-12-01 (31 s, PSU connected): with the Hantek's generator driving Hantek CH2 and Fluke input A at 1.3 kHz, the service held both instruments concurrently (`Hantek CH2` peak 1301.5 Hz, `Fluke A` peak 1302.2 Hz, 5 ms trace) and idle-closed the meter slot after 30 s back to 1200 baud.
+  - `tests/hardware/test_desk_fluke_hw.py`: on the initial bench run (`4f1a4d4`), both `test_hw_capture_all_one_record_per_instrument` and `test_hw_fluke_panel_capture_ab` **passed** (36.72 s; `A` 1301.9 Hz vs 1300 Hz generator, `B` 1000.0 Hz). On the re-run after the `QS`-in-hold capture change (`13f6663`), `test_hw_capture_all_one_record_per_instrument` **passed** (capturing `Hantek DSO2D15` and `Fluke 123` together in one group), while `test_hw_fluke_panel_capture_ab` was **skipped** by its `_need_timebase` bench guard because the meter had been left on a faster timebase (2 ms trace at 500 kSa/s) during the walk-through rather than 0.5 ms/div.
+- **Not yet run on hardware:**
+  - Re-running `test_hw_fluke_panel_capture_ab` at 0.5 ms/div against the final Plan 3 changes (including zero-marker position scaling, `QS`-in-hold input selection, and wave A/B fixes).
+  - The remaining service and multi-instrument behaviours have no separate hardware tests and have run only against the simulator and in-process fake service: two physical meters held concurrently, service-mediated **Ask to release** / **Override** / preemption on a real meter, `PS` / `RI` / `DS` / `GD` executed through a service slot, live `instruments scan` and hot-reload (`instruments add` / `remove`) against a running service, and TrendPlot captures through the service or GUI (`test_hw_trend_download` uses `--direct` / `Fluke123.open`).

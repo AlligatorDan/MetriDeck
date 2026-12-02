@@ -1,0 +1,829 @@
+"""FlukePanel: one configured Fluke 123, on the left of the Capture tab.
+
+The panel owns its meter: everything it shows comes from its own `FlukeWorker`, and everything it asks is
+sent through a signal, so the GUI thread never waits for a meter whose screen takes 20 s to transfer. It is
+also the only thing that saves its captures, which is how the Library, Analyse and Report tabs hear about
+them - exactly as `CaptureTab` does for the scope.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+                               QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from ..instruments.models import MODELS
+from ..instruments.registry import InstrumentConfig
+from . import colours
+from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an instrument it does not hold
+from .library import Library
+from .plot import WaveformView
+from .quantities import format_fluke_identity
+from .status import StatusView, instrument_view
+
+CLIENT = "Fluke 123"
+READINGS = (("Main", "main"), ("Sub", "sub"), ("Maximum", "max"), ("Average", "avg"), ("Minimum", "min"))
+TIMED = {"max": "max_time", "avg": "avg_time", "min": "min_time"}
+CHANNELS = {"A": "A", "B": "B", "A+B": "AB"}
+REFRESH_AFTER = ("auto_set", "default_setup", "recall_setup", "load_setup", "reset")
+CLOCK_OFF_S = 60                    # more than this off the PC's clock: offer to sync the meter
+SAVE_WAIT_MS = 60_000               # a save is compressing a record: as long as CaptureTab waits
+POWER_ON_TIP = ("A meter that is off cannot be reached through the FreeScope service: switch it on with "
+                "its power button")
+NO_METER = "not read yet"
+
+
+def _number(value: float | None) -> str:
+    return "-" if value is None else f"{value:g}"
+
+
+def _reading(value: float | None, at: float | None) -> str:
+    """A reading, with the time the meter took it when it keeps one (TrendPlot max, avg and min)."""
+    if value is None:
+        return "-"
+    return _number(value) if at is None else f"{_number(value)} (at {_number(at)} s)"
+
+
+def _clock_off(then: datetime) -> str:
+    """How far the meter's clock is from this PC, in words a person can act on."""
+    seconds = abs((datetime.now() - then).total_seconds())
+    if seconds < CLOCK_OFF_S:
+        return ""
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} minutes"
+    return f"{seconds / 3600:.1f} hours"
+
+
+def _dated_filename(instrument_id: str, suffix: str, now: datetime | None = None) -> str:
+    ts = datetime.now() if now is None else now
+    return f"{instrument_id}{suffix}-{ts:%Y-%m-%d_%H-%M-%S}"
+
+
+def proposed_screenshot_name(instrument_id: str, now: datetime | None = None) -> str:
+    """Proposed PNG filename for a meter screenshot at `now` (default: PC local time)."""
+    return f"{_dated_filename(instrument_id, '-screen', now)}.png"
+
+
+def proposed_setup_name(instrument_id: str, now: datetime | None = None) -> str:
+    """Proposed setup filename for a meter setup at `now` (default: PC local time)."""
+    return f"{_dated_filename(instrument_id, '', now)}.fluke-setup.json"
+
+
+def _capture_label(capture, settings: dict, fallback: str) -> str:
+    """Channel label ("A", "B", or "A+B") matching the traces actually captured."""
+    chs = sorted(getattr(capture, "traces", {}) or {})
+    if chs == [1]:
+        return str(settings.get("Channel 1 label") or "A")
+    if chs == [2]:
+        return str(settings.get("Channel 2 label") or "B")
+    if chs == [1, 2]:
+        a = str(settings.get("Channel 1 label") or "A")
+        b = str(settings.get("Channel 2 label") or "B")
+        return f"{a}+{b}"
+    return fallback if fallback in CHANNELS else "A+B"
+
+
+class FlukePanel(QWidget):
+    """One meter: its settings, its numbers, its captures and the meter's own actions."""
+
+    capture_saved = Signal(object)          # CaptureRecord
+    message = Signal(str)
+    settings_changed = Signal()             # the panel re-read what its meter is set to: a lane re-reads it
+    bench_capture_done = Signal(object, object, object)   # Capture all: tag, CaptureRecord | None, reason
+    saves_finished = Signal()               # no save tasks remain in flight on this panel
+
+    _ask_refresh = Signal()
+    _ask_read_setup = Signal()
+    _ask_capture = Signal(str, bool, object, object)
+    _ask_action = Signal(str)
+    _ask_store_setup = Signal(int)
+    _ask_recall_setup = Signal(int)
+    _ask_save_setup = Signal(str)
+    _ask_load_setup = Signal(str)
+    _ask_screenshot = Signal(str)
+    _ask_sync_clock = Signal()
+    _ask_keypad = Signal(bool)
+    _to_ask_release = Signal()
+    _to_override = Signal()
+
+    def __init__(self, config: InstrumentConfig, library: Library, worker, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.config = config
+        self.library = library
+        self.worker = worker
+        self.instrument_id = config.id
+        self.display = MODELS[config.model].display_name
+        self.messages: list[str] = []
+        self._dark = True
+        self._settings: dict[str, str] = {}
+        self._readings: dict[str, float | None] = {}
+        self._clock: datetime | None = None
+        self._status: StatusView | None = None
+        self._reason: str | None = None
+        self._failure: str | None = None
+        self._busy = False
+        self._saving: set = set()
+        self._pending: dict[object, tuple[str, dict | None]] = {}
+        self._bench_tag: object = None      # Capture all: the request that has not been answered yet
+        self._bench_saving: object = None   # its save task, while that record is being written
+        self._last_capture = None           # the capture this panel took last, for the bench lane to show
+        self._last_capture_name: str | None = None
+        self._last_capture_settings: dict | None = None
+        self._request = 0
+        self._keypad_locked = False
+        self._raw_dialog = None
+        self._save_pool = QThreadPool(self)         # one thread: saves finish in capture order
+        self._save_pool.setMaxThreadCount(1)
+
+        # ---- what the meter says ------------------------------------------------------------------
+        self.identity_label = QLabel(f"{self.display} on {config.port}: {NO_METER}")
+        self.identity_label.setTextFormat(Qt.PlainText)
+        self.identity_label.setWordWrap(True)
+        self.identity_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_label = QLabel()
+        self.status_label.setTextFormat(Qt.PlainText)
+        self.status_label.setWordWrap(True)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.settings_table = self._table(0, ("Setting", "Value"))
+        self.readings_table = self._table(len(READINGS), ("Reading", "A", "B"))
+        self.readings_table.verticalHeader().setVisible(False)
+        self.readings_table.setWordWrap(False)
+        for row, (label, _key) in enumerate(READINGS):
+            self.readings_table.setItem(row, 0, QTableWidgetItem(label))
+        self._fit_readings_height()
+        self.clock_label = QLabel()
+        self.clock_label.setTextFormat(Qt.PlainText)
+        self.clock_label.setWordWrap(True)
+        self.clock_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+        # ---- what the panel asks for ---------------------------------------------------------------
+        self.refresh_button = QPushButton("Refresh")
+        self.refresh_button.clicked.connect(self.refresh)
+        self.raw_setup_button = QPushButton("Raw setup…")
+        self.raw_setup_button.clicked.connect(self.read_setup)
+        self.capture_a_button = self._capture_button("A")
+        self.capture_b_button = self._capture_button("B")
+        self.capture_ab_button = self._capture_button("A+B")
+        self.minmax_check = QCheckBox("Min/Max (deep)")
+        self.minmax_check.setToolTip("Ask for the min/max record as well, the meter's deepest capture")
+        self.auto_set_button = self._action_button("Auto set", "auto_set")
+        self.arm_button = self._action_button("Arm", "arm")
+        self.force_trigger_button = self._action_button("Force trigger", "force_trigger")
+        self.screenshot_button = QPushButton("Screenshot…")
+        self.screenshot_button.clicked.connect(self._screenshot_to_file)
+        self.clock_button = QPushButton("Sync clock")
+        self.clock_button.clicked.connect(self.sync_clock)
+        self.keypad_button = QPushButton("Lock keypad")
+        self.keypad_button.clicked.connect(lambda _=False: self.set_keypad(not self._keypad_locked))
+        self.save_setup_button = QPushButton("Save setup…")
+        self.save_setup_button.clicked.connect(self._save_setup_to_file)
+        self.load_setup_button = QPushButton("Load setup…")
+        self.load_setup_button.clicked.connect(self._load_setup_from_file)
+        self.meter_menu = QMenu("Meter", self)
+        self.meter_menu.setToolTipsVisible(True)      # so a disabled action says why, on hover (ruling G2)
+        self._build_meter_menu()
+        self.meter_button = QPushButton("Meter")
+        self.meter_button.setMenu(self.meter_menu)
+
+        self.clock_sync_bar = QWidget(self)
+        bar = QHBoxLayout(self.clock_sync_bar)
+        bar.setContentsMargins(0, 0, 0, 0)
+        self.sync_clock_button = QPushButton("Sync meter clock")
+        self.sync_clock_button.clicked.connect(self.sync_clock)
+        bar.addWidget(self.sync_clock_button)
+        bar.addStretch(1)
+        self.clock_sync_bar.hide()
+
+        # ---- the layout ---------------------------------------------------------------------------
+        controls = QVBoxLayout()
+        controls.addWidget(self.identity_label)
+        controls.addWidget(self.status_label)
+        row = QHBoxLayout()
+        row.addWidget(self.refresh_button)
+        row.addWidget(self.raw_setup_button)
+        row.addStretch(1)
+        controls.addLayout(row)
+        controls.addWidget(QLabel("Settings"))
+        controls.addWidget(self.settings_table, 1)
+        controls.addWidget(QLabel("Readings"))
+        controls.addWidget(self.readings_table)
+        controls.addWidget(self.clock_label)
+        controls.addWidget(self.clock_sync_bar)
+        capture = QGridLayout()
+        capture.addWidget(self.capture_a_button, 0, 0)
+        capture.addWidget(self.capture_b_button, 0, 1)
+        capture.addWidget(self.capture_ab_button, 0, 2)
+        capture.addWidget(self.minmax_check, 1, 0, 1, 3)
+        controls.addLayout(capture)
+        actions = QGridLayout()
+        actions.addWidget(self.auto_set_button, 0, 0)
+        actions.addWidget(self.arm_button, 0, 1)
+        actions.addWidget(self.force_trigger_button, 0, 2)
+        actions.addWidget(self.screenshot_button, 1, 0)
+        actions.addWidget(self.clock_button, 1, 1)
+        actions.addWidget(self.keypad_button, 1, 2)
+        actions.addWidget(self.save_setup_button, 2, 0)
+        actions.addWidget(self.load_setup_button, 2, 1)
+        actions.addWidget(self.meter_button, 2, 2)
+        controls.addLayout(actions)
+        box = QWidget()
+        box.setLayout(controls)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(box)
+        self.scroll = scroll
+
+        self.view = WaveformView()
+        self.view.set_empty_text(f"{self.display} on {config.port}: capture A, B or A+B.")
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(scroll)
+        split.addWidget(self.view)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 3)
+        controls_w = max(box.sizeHint().width() + scroll.verticalScrollBar().sizeHint().width() + 8, 320)
+        split.setSizes([controls_w, max(900 - controls_w, 500)])
+        self.splitter = split
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(split)
+
+        # ---- the worker's results, and our requests to it ------------------------------------------
+        for signal, slot in (
+                ("busy", self._on_busy), ("failed", self._on_failed), ("identity", self._on_identity),
+                ("settings", self._on_settings), ("readings", self._on_readings),
+                ("setup_block", self._on_setup_block), ("clock", self._on_clock),
+                ("captured", self._on_captured), ("capture_skipped", self._on_capture_skipped),
+                ("screenshot_saved", self._tell), ("setup_saved", self._tell), ("released", self._on_released)):
+            getattr(self.worker, signal).connect(slot)
+        if hasattr(self.worker, "capture_failed"):      # which capture a refusal is the answer to
+            self.worker.capture_failed.connect(self._on_capture_failed)
+        if hasattr(self.worker, "done"):
+            self.worker.done.connect(self._on_worker_done)
+        # a worker with `capture_failed` answers a Capture all request itself, by its tag: a bare `failed`
+        # is then something else the meter was doing, and never that request's answer
+        self._tagged_failures = hasattr(self.worker, "capture_failed")
+        self._ask_refresh.connect(self.worker.refresh)
+        self._ask_read_setup.connect(self.worker.read_setup)
+        self._ask_capture.connect(self.worker.capture)
+        self._ask_action.connect(self.worker.run_action)
+        self._ask_store_setup.connect(self.worker.store_setup)
+        self._ask_recall_setup.connect(self.worker.recall_setup)
+        self._ask_save_setup.connect(self.worker.save_setup)
+        self._ask_load_setup.connect(self.worker.load_setup)
+        self._ask_screenshot.connect(self.worker.save_screenshot)
+        self._ask_sync_clock.connect(self.worker.sync_clock)
+        self._ask_keypad.connect(self.worker.set_keypad)
+        self._to_ask_release.connect(self.worker.ask_release)
+        self._to_override.connect(self.worker.override)
+        self._paint_status()
+        self._paint_clock()
+        self._paint_controls()
+
+    # ---- building the panel ----------------------------------------------------------------------
+    def _table(self, rows: int, headers: tuple[str, ...]) -> QTableWidget:
+        table = QTableWidget(rows, len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.verticalHeader().setVisible(False)
+        hdr = table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        for col in range(1, len(headers)):
+            hdr.setSectionResizeMode(col, QHeaderView.Stretch)
+        hdr.setStretchLastSection(True)
+        return table
+
+    def _fit_readings_height(self) -> None:
+        """Show the header and all 5 reading rows without a vertical scrollbar."""
+        self.readings_table.resizeRowsToContents()
+        hdr_h = self.readings_table.horizontalHeader().sizeHint().height()
+        rows_h = sum(self.readings_table.rowHeight(r) for r in range(self.readings_table.rowCount()))
+        self.readings_table.setFixedHeight(hdr_h + rows_h + 2 * self.readings_table.frameWidth())
+
+    def _capture_button(self, label: str) -> QPushButton:
+        button = QPushButton(f"Capture {label}")
+        button.clicked.connect(lambda _=False, text=label: self.capture(text))
+        return button
+
+    def _action_button(self, label: str, action: str) -> QPushButton:
+        button = QPushButton(label)
+        button.clicked.connect(lambda _=False, name=action: self.run_action(name))
+        return button
+
+    def _build_meter_menu(self) -> None:
+        self._menu_action("Default setup…", lambda: self.run_action("default_setup", confirm=(
+            "Default setup", "Set the meter back to its own default setup? The settings it has now are lost.")))
+        for title, pick in (("Store setup", self.store_setup), ("Recall setup", self.recall_setup)):
+            submenu = QMenu(title, self.meter_menu)         # parented: the menu owns it, not this function
+            self.meter_menu.addMenu(submenu)
+            for register in range(1, 11):
+                submenu.addAction(QAction(str(register), submenu, triggered=lambda _=False, n=register, p=pick: p(n)))
+        self._menu_action("Power off…", lambda: self.run_action("power_off", confirm=(
+            "Power off", "Switch the meter off? FreeScope cannot wake it: bring it back with its own "
+            "power button.")))
+        power_on = QAction("Power on", self)
+        power_on.setEnabled(False)
+        power_on.setToolTip(POWER_ON_TIP)
+        power_on.setStatusTip(POWER_ON_TIP)
+        self.meter_menu.addAction(power_on)
+        self._menu_action("Reset…", lambda: self.run_action("reset", confirm=(
+            "Reset the meter", "Reset the meter? It stops what it is doing and starts again.")))
+        self._menu_action("Clear memories…", lambda: self.run_action("clear_memory", confirm=(
+            "Clear memories", "Clear the meter's memories? This wipes its 10 saved setups, the waveforms "
+            "it has captured and its saved screens.")))
+
+    def _menu_action(self, text: str, fn) -> QAction:
+        action = QAction(text, self)
+        action.triggered.connect(lambda _=False: fn())
+        self.meter_menu.addAction(action)
+        return action
+
+    # ---- the values the panel shows ---------------------------------------------------------------
+    def setting_values(self) -> dict[str, str]:
+        return {self.settings_table.item(row, 0).text(): self.settings_table.item(row, 1).text()
+                for row in range(self.settings_table.rowCount())}
+
+    def reading_values(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for row, (_label, key) in enumerate(READINGS):
+            for column, channel in enumerate(("A", "B"), start=1):
+                item = self.readings_table.item(row, column)
+                out[f"{channel}.{key}"] = "" if item is None else item.text()
+        return out
+
+    def raw_setup_text(self) -> str:
+        return "" if self._raw_dialog is None else self._raw_dialog.text()
+
+    @property
+    def last_failure(self) -> str | None:
+        """What the meter last said went wrong (None: nothing since the last good answer)."""
+        return self._failure
+
+    # ---- asking the meter --------------------------------------------------------------------------
+    def refresh(self) -> None:
+        """Read the meter again. Always allowed: it is how a meter panel retries after anything went wrong."""
+        self._ask_refresh.emit()
+
+    def read_setup(self) -> None:
+        self._ask_read_setup.emit()
+
+    def _input_on(self, letter: str) -> bool | None:
+        val = self._settings.get(letter, "").strip().lower()
+        if val == "on":
+            return True
+        if val == "off":
+            return False
+        return None
+
+    def _input_off_reason(self, label: str) -> str | None:
+        a_off = self._input_on("A") is False
+        b_off = self._input_on("B") is False
+        if label == "A" and a_off:
+            if b_off:
+                return "Both inputs A and B are off on the meter. Switch A or B on at the meter, then press Refresh."
+            return "Input A is off on the meter. Switch A on at the meter (or capture B only), then press Refresh."
+        if label == "B" and b_off:
+            if a_off:
+                return "Both inputs A and B are off on the meter. Switch A or B on at the meter, then press Refresh."
+            return "Input B is off on the meter. Switch B on at the meter (or capture A only), then press Refresh."
+        if label == "A+B" and (a_off or b_off):
+            if a_off and b_off:
+                return "Both inputs A and B are off on the meter. Switch A or B on at the meter, then press Refresh."
+            if b_off:
+                return "Input B is off on the meter. Switch B on at the meter (or capture A only), then press Refresh."
+            return "Input A is off on the meter. Switch A on at the meter (or capture B only), then press Refresh."
+        return None
+
+    def capture(self, label: str = "A+B") -> None:
+        off_why = self._input_off_reason(label)
+        if off_why is not None:
+            self._failure = off_why
+            self._tell(off_why)
+            self._paint_status()
+            self._paint_controls()
+            return
+        self._request += 1
+        tag = self._request
+        self._pending[tag] = (label, None, None)
+        self._ask_capture.emit(CHANNELS[label], self.minmax_check.isChecked(), tag, None)
+        self._paint_controls()
+
+    def request_bench_capture(self, tag: object, group: dict | None = None, captures_dir=None) -> None:
+        """Capture all: this meter's own capture of the inputs that are on at capture time (read from QS
+        inside the worker's bench hold), saved as part of `group`. It waits `BENCH_WAIT_S` for the meter and
+        is skipped, not started later, if the meter is not free by then.
+
+        It asks and returns at once. The answer the bench waits for is `bench_capture_done`, exactly once per
+        request - captured, refused, busy, cancelled, or never started because this panel is being closed."""
+        if tag in self._pending or self._bench_tag is not None or self._bench_saving is not None:
+            self.bench_capture_done.emit(tag, None, "this meter is already capturing")
+            return
+        self._bench_tag = tag
+        self._pending[tag] = ("A+B", group, captures_dir)
+        self._ask_capture.emit("", False, tag, BENCH_WAIT_S)
+        self._paint_controls()
+
+    def bench_saving(self) -> object:
+        """The tag whose record this panel is still writing; None while it is capturing instead."""
+        return self._bench_tag if self._bench_saving is not None else None
+
+    def bench_capture_abandoned(self, tag: object) -> None:
+        """The Capture all has answered this request itself - the run is closing and will write that this
+        meter was skipped. So stop owing it, and drop the group it was to be saved under: a capture that
+        turns up afterwards is an ordinary one, never a Library record of a run that skipped this meter."""
+        if tag is not None and tag == self._bench_tag and self._bench_saving is None:
+            self._bench_tag = None
+            self._pending.pop(tag, None)
+            self._paint_controls()
+
+    def _end_bench(self, record, reason: str | None) -> None:
+        """The one answer the outstanding Capture all request gets, from capture, save, failure or closing."""
+        tag = self._bench_tag
+        self._bench_tag, self._bench_saving = None, None
+        if tag is not None and record is None:
+            # answered with no record: the run will say this meter was skipped, so a capture that turns up
+            # afterwards must not be saved into it (the scope's tab drops its group the same way)
+            self._pending.pop(tag, None)
+            self._paint_controls()
+        if tag is not None:
+            out_reason = getattr(record, "warning", None) if record is not None else (reason or "cancelled")
+            self.bench_capture_done.emit(tag, record, out_reason)
+
+    @property
+    def last_capture(self):
+        """The capture this panel took last, still in memory for the bench lane to show."""
+        return self._last_capture
+
+    @property
+    def last_capture_name(self) -> str | None:
+        return self._last_capture_name
+
+    @property
+    def last_capture_settings(self) -> dict | None:
+        return self._last_capture_settings
+
+    def bench_summary(self) -> str:
+        """The few settings a bench lane shows for this meter, in the words its own panel uses."""
+        values = list(self.setting_values().items())
+        if not values:
+            return ""
+        return "  ".join(f"{name} {value}" for name, value in values[:4])
+
+    def run_action(self, name: str, confirm: tuple[str, str] | None = None) -> None:
+        """One of the meter's actions. The ones that destroy something or change its setup are asked about
+        first, and every one of them is followed by a read: what it shows is what the meter is doing now."""
+        if confirm is not None and not self._confirm(*confirm):
+            return
+        self._ask_action.emit(name)
+        if name in REFRESH_AFTER:
+            self._ask_refresh.emit()
+
+    def store_setup(self, register: int) -> None:
+        self._ask_store_setup.emit(int(register))
+
+    def recall_setup(self, register: int) -> None:
+        self._ask_recall_setup.emit(int(register))
+        self._ask_refresh.emit()                    # the meter is a different setup now
+
+    def sync_clock(self) -> None:
+        self._ask_sync_clock.emit()
+
+    def set_keypad(self, locked: bool) -> None:
+        self._keypad_locked = bool(locked)
+        self.keypad_button.setText("Unlock keypad" if self._keypad_locked else "Lock keypad")
+        self._ask_keypad.emit(self._keypad_locked)
+
+    def ask_release(self) -> None:
+        self._to_ask_release.emit()
+
+    def override(self) -> None:
+        self._to_override.emit()
+
+    def _save_setup_to_file(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save the meter's setup",
+                                              str(self.library.dir / proposed_setup_name(self.config.id)),
+                                              "FreeScope setup (*.fluke-setup.json)")
+        if path:
+            self._ask_save_setup.emit(path)
+
+    def _load_setup_from_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Program a saved setup into the meter", str(self.library.dir),
+                                              "FreeScope setup (*.fluke-setup.json)")
+        if not path:
+            return
+        # Choosing the file is not agreeing to lose what the meter is set to now: this writes its whole setup,
+        # so it asks like the other destructive actions do.
+        if not self._confirm("Program a saved setup into the meter",
+                             "Write this setup into the meter? The settings it has now are replaced."):
+            return
+        self._ask_load_setup.emit(path)
+        self._ask_refresh.emit()
+
+    def _screenshot_to_file(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save the meter's screen",
+                                              str(self.library.dir / proposed_screenshot_name(self.config.id)),
+                                              "PNG image (*.png)")
+        if path:
+            self._ask_screenshot.emit(path)
+
+    def _confirm(self, title: str, text: str) -> bool:
+        return QMessageBox.question(self, title, text, QMessageBox.StandardButton.Yes
+                                    | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) \
+            == QMessageBox.StandardButton.Yes
+
+    # ---- what comes back ---------------------------------------------------------------------------
+    @Slot(bool)
+    def _on_busy(self, on: bool) -> None:
+        self._busy = bool(on)
+        self._paint_controls()
+
+    @Slot(str)
+    def _on_failed(self, why: str) -> None:
+        """One request went wrong. The thread is still running and the panel stays open: the text is the
+        meter's own words, never a traceback.
+
+        With a worker that reports a failed capture by its tag - every real one - a bare `failed` is not that
+        capture's answer: it is something else the meter was doing, a read that went wrong on the way. So it
+        drops the requests that have no answer of their own, and leaves the Capture all's request, and its
+        pending capture, exactly as they were: `capture_failed`, `capture_skipped` or the capture itself
+        answers that one."""
+        self._failure = why
+        outstanding = list(self._pending)
+        for tag in outstanding:
+            if not (self._tagged_failures and tag == self._bench_tag):
+                self._pending.pop(tag, None)
+        self._tell(why)
+        self._paint_status()
+        self._paint_controls()
+        if (not self._tagged_failures and any(tag == self._bench_tag for tag in outstanding)
+                and self._bench_saving is None):
+            self._end_bench(None, why)      # a Capture all is waiting on this request, whatever said no
+
+    @Slot(str)
+    def _on_identity(self, identity: str) -> None:
+        self._failure = None
+        self.identity_label.setText(format_fluke_identity(identity))
+        self.identity_label.setToolTip(identity)
+        self._paint_status()
+
+    @Slot(dict)
+    def _on_settings(self, settings: dict) -> None:
+        self._settings = {str(key): str(value) for key, value in settings.items()}
+        self.settings_table.clearContents()
+        self.settings_table.setRowCount(len(self._settings))
+        for row, (name, value) in enumerate(self._settings.items()):
+            self.settings_table.setItem(row, 0, QTableWidgetItem(name))
+            self.settings_table.setItem(row, 1, QTableWidgetItem(value))
+        self._paint_controls()
+        self.settings_changed.emit()          # whatever shows these settings, the bench lane among them
+
+    @Slot(dict)
+    def _on_readings(self, readings: dict) -> None:
+        self._readings = {str(key): value for key, value in readings.items()}
+        for row, (_label, key) in enumerate(READINGS):
+            for column, channel in enumerate(("A", "B"), start=1):
+                name = f"{channel}.{key}"
+                text = _reading(self._readings.get(name), self._readings.get(f"{channel}.{TIMED.get(key, '')}"))
+                item = self.readings_table.item(row, column) or QTableWidgetItem()
+                item.setText(text)
+                self.readings_table.setItem(row, column, item)
+        self._fit_readings_height()
+
+    @Slot(object)
+    def _on_setup_block(self, block) -> None:
+        """The setup as the meter sent it: the node ids and their bytes, so a node the decoder does not know
+        can still be read (and checked against the bench notes)."""
+        lines = [f"{self.display} setup, {len(getattr(block, 'raw', b''))} bytes"]
+        text = getattr(block, "text", "")
+        if text:
+            lines.append(f"the meter's own words: {text}")
+        for node in getattr(block, "nodes", ()):
+            lines.append(f"node {node.id}: 0x{node.data.hex()}  ({len(node.data)} bytes)")
+        dialog = _RawSetup(self, "\n".join(lines))
+        self._raw_dialog = dialog
+        dialog.show()
+
+    @Slot(object)
+    def _on_clock(self, when: datetime) -> None:
+        self._clock = when
+        self._paint_clock()
+
+    @Slot(object, dict, object)
+    def _on_captured(self, capture, settings: dict, tag: object) -> None:
+        label, group, captures_dir = self._pending.pop(tag, ("A+B", None, None))
+        label = _capture_label(capture, settings, label)
+        self._last_capture = capture
+        saved = dict(settings, **({"Serial port": self.config.port} if self.config.port else {}))
+        self._last_capture_name = f"{self.display} {label}"
+        self._last_capture_settings = saved
+        kwargs = dict(name=f"{self.display} {label}", notes="", settings=saved, client=CLIENT)
+        if group is not None:
+            kwargs["group"] = group       # one record, written once, already knowing the run it belongs to
+        if captures_dir is not None:
+            kwargs["captures_dir"] = captures_dir
+        task = self._save(capture, kwargs)
+        if tag == self._bench_tag:
+            self._bench_saving = task     # the run waits for that record, not just for the capture
+
+    @Slot(object, str)
+    def _on_capture_skipped(self, tag: object, why: str) -> None:
+        self._pending.pop(tag, None)
+        self._tell(f"Not captured: {why}")
+        self._paint_status()
+        self._paint_controls()
+        if tag == self._bench_tag and self._bench_saving is None:
+            self._end_bench(None, why)
+
+    @Slot(object, str)
+    def _on_capture_failed(self, tag: object, why: str) -> None:
+        """The meter refused this capture. Its tag is what makes it this request's answer: a bare `failed`
+        could be anything the meter was doing."""
+        self._pending.pop(tag, None)
+        if tag == self._bench_tag and self._bench_saving is None:
+            self._end_bench(None, why)
+
+    @Slot(str)
+    def _tell(self, text: str) -> None:
+        self.messages.append(text)
+        del self.messages[:-50]
+        self.message.emit(text)
+
+    @Slot()
+    def _on_released(self) -> None:
+        self._tell(f"{self.display}: its meter was let go again")
+
+    @Slot(str)
+    def _on_worker_done(self, name: str) -> None:
+        if name == "override":
+            self._failure = None
+            self._paint_status()
+
+    # ---- saving, exactly as CaptureTab does ---------------------------------------------------------
+    class _SaveDone(QObject):
+        done = Signal(object, object, object, object)      # Capture, CaptureRecord | None, error, task
+
+    class _SaveTask(QRunnable):
+        """`Library.save_capture` off the GUI thread: compressing a deep record takes seconds."""
+
+        def __init__(self, panel: "FlukePanel", capture, kwargs: dict) -> None:
+            super().__init__()
+            self.panel, self.capture, self.kwargs = panel, capture, kwargs
+            self.signals = FlukePanel._SaveDone()
+
+        def run(self) -> None:
+            record = error = None
+            try:
+                record = self.panel.library.save_capture(self.capture, **self.kwargs)
+            except Exception as e:  # noqa: BLE001 - the panel reports it and keeps going
+                error = str(e)
+            self.signals.done.emit(self.capture, record, error, self)
+
+    def _save(self, capture, kwargs: dict):
+        task = FlukePanel._SaveTask(self, capture, kwargs)
+        self._saving.add(task)
+        task.signals.done.connect(self._on_saved)
+        self._save_pool.start(task)
+        self._paint_controls()
+        return task
+
+    @Slot(object, object, object, object)
+    def _on_saved(self, capture, record, error, task) -> None:
+        self._saving.discard(task)
+        if error is not None:
+            self._failure = f"Could not save the capture: {error}"
+            self._tell(self._failure)
+        else:
+            self._failure = None
+            if getattr(record, "warning", None):
+                self._tell(f"Saved {record.npz.name}, but {record.warning}")
+            self._last_capture_name = record.name
+            self._last_capture_settings = record.settings
+            self.view.set_capture_info(record.name, capture, record.settings)
+            self.view.show_capture(capture)
+            self.capture_saved.emit(record)
+        self._paint_status()
+        self._paint_controls()
+        if task is self._bench_saving:
+            self._end_bench(record, error)        # the Capture all hears about this meter now, exactly once
+        if not self._saving:
+            self.saves_finished.emit()
+
+    # ---- status, and what the panel may do --------------------------------------------------------
+    def set_status(self, public: dict | None, me_pid: int) -> None:
+        """This meter's slot in the service's status (None: the service does not report it). A slot in
+        `error`, one being removed or one another program is working with disables everything but Refresh,
+        which is how the panel retries."""
+        self._status = instrument_view(public, me_pid) if public is not None else None
+        self._reason = None
+        if public is not None:
+            if public.get("state") == "error":
+                self._reason = public.get("error") or "not connected"
+            elif public.get("retiring"):
+                self._reason = "this instrument is being removed"
+            elif not self._status.can_use_scope:
+                self._reason = self._status.reason or self._status.text
+        self._paint_status()
+        self._paint_controls()
+
+    def status_view(self) -> StatusView | None:
+        return self._status
+
+    def capture_in_progress(self) -> bool:
+        return bool(self._pending) or bool(self._saving)
+
+    def saves_pending(self) -> bool:
+        return bool(self._saving)
+
+    def _blocked(self) -> bool:
+        return self._reason is not None
+
+    def _paint_status(self) -> None:
+        shown = self._failure or (self._status.text if self._status is not None else "")
+        self.status_label.setText(shown)
+        colour = "red" if self._failure else (self._status.color if self._status is not None else "green")
+        self.status_label.setStyleSheet(colours.style(colour, self._dark))
+
+    def _paintable(self) -> list[tuple[QWidget, str]]:
+        """Every control that asks the meter for something, with the tip it has when all is well."""
+        return [
+            (self.capture_a_button, "Capture the meter's input A as a Library record"),
+            (self.capture_b_button, "Capture the meter's input B as a Library record"),
+            (self.capture_ab_button, "Capture both inputs: A is stored as channel 1, B as channel 2"),
+            (self.minmax_check, "Ask for the min/max record too: the meter's deepest capture"),
+            (self.auto_set_button, "Let the meter choose its range, coupling and trigger"),
+            (self.arm_button, "Arm one single-shot capture"),
+            (self.force_trigger_button, "Trigger now, whether the signal is ready or not"),
+            (self.screenshot_button, "Save a PNG of the meter's screen"),
+            (self.clock_button, "Set the meter's clock to this PC's time"),
+            (self.sync_clock_button, "Set the meter's clock to this PC's time"),
+            (self.keypad_button, "Lock or unlock the meter's front-panel buttons"),
+            (self.save_setup_button, "Save the meter's setup to a file"),
+            (self.load_setup_button, "Program a saved setup file into the meter"),
+            (self.raw_setup_button, "See the setup exactly as the meter sent it"),
+            (self.meter_button, "Default setup, the meter's 10 setup registers, power off and resets"),
+        ]
+
+    def _paint_controls(self) -> None:
+        """One request at a time per meter, and nothing but Refresh while its slot says it cannot be used."""
+        free = not self._busy and not self._pending and not self._blocked()
+        for widget, tip in self._paintable():
+            widget.setEnabled(free)
+            widget.setToolTip(self._reason or tip)
+        if free:
+            for button, label in ((self.capture_a_button, "A"), (self.capture_b_button, "B"),
+                                  (self.capture_ab_button, "A+B")):
+                off_why = self._input_off_reason(label)
+                if off_why is not None:
+                    button.setEnabled(False)
+                    button.setToolTip(off_why)
+        self.refresh_button.setEnabled(True)
+        self.refresh_button.setToolTip("Read the meter again (this is how a meter panel retries)")
+
+    def _paint_clock(self) -> None:
+        if self._clock is None:
+            self.clock_label.setText("Meter clock: not read yet")
+            self.clock_sync_bar.hide()
+            return
+        off = _clock_off(self._clock)
+        self.clock_label.setText(f"Meter clock: {self._clock:%Y-%m-%d %H:%M:%S}"
+                                 + (f" ({off} off this PC)" if off else ""))
+        self.clock_sync_bar.setVisible(bool(off))
+
+    # ---- theme and closing -------------------------------------------------------------------------
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = dark
+        self.view.apply_theme(dark)
+        self._paint_status()
+
+    def shutdown(self) -> bool:
+        """Let the saves this panel started finish (the window calls this when it closes, after it has
+        stopped the worker, so no capture can arrive afterwards). False: a save is still on its way, and the
+        panel must stay alive until it reports - the record belongs in the library, and in the note for the
+        Capture all it was part of."""
+        done = self._save_pool.waitForDone(SAVE_WAIT_MS)
+        if self._bench_tag is not None and self._bench_saving is None:
+            self._end_bench(None, "cancelled")   # nothing will answer this request now the meter is closed
+        return done
+
+
+class _RawSetup(QDialog):
+    """The setup block as the meter sent it: node ids and their bytes. Not modal - the panel and the meter
+    stay usable behind it - because reading a setup costs the meter nothing."""
+
+    def __init__(self, parent: QWidget, text: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Fluke 123 setup, as the meter sent it")
+        self.resize(520, 400)
+        layout = QVBoxLayout(self)
+        self.box = QPlainTextEdit()
+        self.box.setReadOnly(True)
+        self.box.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.box.setPlainText(text)
+        layout.addWidget(self.box)
+
+    def text(self) -> str:
+        return self.box.toPlainText()

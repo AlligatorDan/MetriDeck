@@ -10,9 +10,9 @@ from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineE
                                QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from .config import DeskConfig
-from .library import Library, safe_name
+from .library import Library, group_mark, safe_name
 from .listing import CaptureLister
-from .quantities import points
+from .quantities import points, short_channel_label
 from .report import SECTIONS, export_report, selection
 
 
@@ -58,10 +58,14 @@ class ReportTab(QWidget):
 
         self.capture_list = QListWidget()
         self.capture_list.itemChanged.connect(self._update_buttons)
+        self.capture_list.currentItemChanged.connect(self._update_buttons)
         self.all_button = QPushButton("Select all")
         self.none_button = QPushButton("Select none")
+        self.group_button = QPushButton("Add whole group")
+        self.group_button.setToolTip("Tick this capture and every other one taken in the same Capture all")
         self.all_button.clicked.connect(lambda: self._tick_all(True))
         self.none_button.clicked.connect(lambda: self._tick_all(False))
+        self.group_button.clicked.connect(self._add_whole_group)
         self.summary_label = QLabel()
         self.summary_label.setWordWrap(True)
         self._name_auto = True                          # the name follows the ticked captures until edited
@@ -106,6 +110,7 @@ class ReportTab(QWidget):
         sel = QHBoxLayout()
         sel.addWidget(self.all_button)
         sel.addWidget(self.none_button)
+        sel.addWidget(self.group_button)
         sel.addStretch(1)
         left.addLayout(sel)
         left.addWidget(self.summary_label)
@@ -141,9 +146,11 @@ class ReportTab(QWidget):
         self.capture_list.clear()
         for rec in recs:
             n = sum(isinstance(e, dict) for e in rec.analyses)
+            group = getattr(rec, "group", None)
             item = QListWidgetItem(f"{rec.created_label}  {rec.name}  ({points(rec.points)} points, "
-                                   f"{', '.join(f'CH{c}' for c in rec.channels)}, "
-                                   f"{n} {'analysis' if n == 1 else 'analyses'})")
+                                   f"{', '.join(short_channel_label(c, rec.settings) for c in rec.channels)}, "
+                                   f"{n} {'analysis' if n == 1 else 'analyses'})"
+                                   + (f"  ({group_mark(group)})" if group else ""))
             item.setData(Qt.UserRole, rec)
             if rec.error:
                 item.setFlags(Qt.NoItemFlags)
@@ -176,6 +183,32 @@ class ReportTab(QWidget):
         items = (self.capture_list.item(i) for i in range(self.capture_list.count()))
         return [it.data(Qt.UserRole) for it in items if it.checkState() == Qt.Checked]
 
+    def add_group(self, record) -> None:
+        """Tick this capture and every other one taken in the same Capture all: one instrument's record is
+        not the run the user was looking at. A capture of its own is its whole group, so it is simply ticked."""
+        group = getattr(record, "group", None)
+        ident = None if group is None else str(group.get("id"))
+        self.capture_list.blockSignals(True)
+        try:
+            for row in range(self.capture_list.count()):
+                it = self.capture_list.item(row)
+                if not (it.flags() & Qt.ItemIsUserCheckable):
+                    continue
+                rec = it.data(Qt.UserRole)
+                rec_group = getattr(rec, "group", None)
+                same = rec.npz == record.npz if ident is None else (
+                    rec_group is not None and str(rec_group.get("id")) == ident)
+                if same:
+                    it.setCheckState(Qt.Checked)
+        finally:
+            self.capture_list.blockSignals(False)
+        self._update_buttons()
+
+    def _add_whole_group(self) -> None:
+        item = self.capture_list.currentItem()
+        if item is not None:
+            self.add_group(item.data(Qt.UserRole))
+
     # ---- sections / buttons --------------------------------------------------------------------
     def _save_sections(self, *_a) -> None:
         self.config.report_sections = {k: b.isChecked() for k, b in self.section_boxes.items()}
@@ -188,6 +221,10 @@ class ReportTab(QWidget):
         checked = self._checked()
         ok = not self._tasks and bool(checked) and bool(self.name_edit.text().strip())
         self.export_button.setEnabled(ok)
+        current = self.capture_list.currentItem()
+        record = None if current is None else current.data(Qt.UserRole)
+        self.group_button.setEnabled(record is not None and record.error is None
+                                     and getattr(record, "group", None) is not None)
         self._summarise(checked)
         if self._name_auto and checked:                 # the newest ticked capture's name
             newest = max(checked, key=lambda r: r.created_epoch_seconds)

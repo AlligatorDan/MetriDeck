@@ -1,0 +1,770 @@
+"""FlukePanel: one configured Fluke 123 inside the Capture tab.
+
+Most tests drive a stub worker with `FlukeWorker`'s signals and slots, driven the same way the real panel
+drives it: through signals, never by calling a slot across threads. The last tests use a real `FlukeWorker`
+against the in-process service of the service tests, whose simulated meter sits behind a "COM port". Nothing
+here opens a serial port or a service process, and every wait is bounded."""
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timedelta
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
+from PySide6.QtWidgets import QMessageBox  # noqa: E402
+
+from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
+from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
+from freescope.desk.library import Library  # noqa: E402
+from freescope.errors import DsoError, FlukeRejected  # noqa: E402
+from freescope.instruments.fluke import SetupBlock  # noqa: E402
+from freescope.instruments.fluke.f123 import SetupNode  # noqa: E402
+from freescope.instruments.registry import InstrumentConfig  # noqa: E402
+
+from service import test_slots  # noqa: E402
+from .conftest import make_capture  # noqa: E402
+
+rig, no_link_pauses = test_slots.rig, test_slots.no_link_pauses
+FLUKE = InstrumentConfig("fluke123", "fluke123", "COM6")
+SETUP_NODES = [(10, b"\x01\x03"), (12, b"\x01\x01"), (111, b"\x00\x0f")]
+BLOCK = SetupBlock(b"".join(bytes([node]) + data for node, data in SETUP_NODES),
+                   [SetupNode(node, data, last) for (node, data), last in zip(SETUP_NODES, (False, False, True))],
+                   "SCOPE  1MS/DIV")
+ME = os.getpid()
+
+
+def slot(**kw) -> dict:
+    """One instrument slot, as a protocol-2 service status publishes it."""
+    public = dict.fromkeys(test_slots.SLOT_KEYS)
+    public.update({"id": FLUKE.id, "model": FLUKE.model, "port": FLUKE.port, "state": "closed"})
+    public.update(kw)
+    return public
+
+
+class StubFlukeWorker(QObject):
+    """The worker the panel talks to: `FlukeWorker`'s signals and slots, answering at once."""
+
+    busy = Signal(bool)
+    failed = Signal(str)
+    identity = Signal(str)
+    settings = Signal(dict)
+    setup_block = Signal(object)
+    readings = Signal(dict)
+    clock = Signal(object)
+    captured = Signal(object, dict, object)
+    capture_skipped = Signal(object, str)
+    capture_failed = Signal(object, str)
+    screenshot_saved = Signal(str)
+    setup_saved = Signal(str)
+    done = Signal(str)
+    released = Signal()
+
+    def __init__(self, instrument: InstrumentConfig | str = "fluke123") -> None:
+        super().__init__()
+        if isinstance(instrument, InstrumentConfig):
+            self.config = instrument
+            self.instrument_id = instrument.id
+        else:
+            self.instrument_id = instrument
+            self.config = InstrumentConfig(instrument, "fluke123", None)
+        self.calls: list[str] = []
+        self.identity_text = "FLUKE ELECTRONIC INTERNATIONAL;FLUKE 123;0001;V02.04"
+        self.settings_values = {"Input": "A DC coupled", "Timebase": "1 ms/div"}
+        self.readings_values = {"A.main": 1.5, "A.sub": 0.25, "B.main": None, "B.sub": None}
+        self.clock_value = datetime(2026, 11, 18, 9, 30, 0)
+        self.block = BLOCK
+        self.capture_settings = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B"}
+        self.capture_error: Exception | None = None
+        self.readings_error: Exception | None = None
+        self.answer_captures = True
+
+    @Slot()
+    def refresh(self) -> None:
+        self.calls.append("refresh")
+        self.identity.emit(self.identity_text)
+        self.settings.emit(dict(self.settings_values))
+        if self.readings_error is not None:
+            self.failed.emit(str(self.readings_error))
+            return
+        self.readings.emit(dict(self.readings_values))
+        self.clock.emit(self.clock_value)           # a refresh reads the meter's clock too
+
+    @Slot()
+    def read_setup(self) -> None:
+        self.calls.append("read_setup")
+        self.setup_block.emit(self.block)
+
+    @Slot(str, bool, object, object)
+    def capture(self, channels: str, minmax: bool, tag: object = None, hold_wait_s: object = None) -> None:
+        self.calls.append(f"capture {channels} minmax={minmax} hold={hold_wait_s}")
+        if self.capture_error is not None:
+            self.failed.emit(str(self.capture_error))
+            return
+        if not self.answer_captures:
+            return                                       # a 20 s transfer: the panel stays busy
+        self.captured.emit(make_capture(channels=(1, 2)), dict(self.capture_settings), tag)
+
+    @Slot(str)
+    def run_action(self, name: str) -> None:
+        self.calls.append(f"run_action {name}")
+
+    @Slot(int)
+    def store_setup(self, register: int) -> None:
+        self.calls.append(f"store_setup {register}")
+
+    @Slot(int)
+    def recall_setup(self, register: int) -> None:
+        self.calls.append(f"recall_setup {register}")
+
+    @Slot(str)
+    def save_setup(self, path: str) -> None:
+        self.calls.append(f"save_setup {path}")
+
+    @Slot(str)
+    def load_setup(self, path: str) -> None:
+        self.calls.append(f"load_setup {path}")
+
+    @Slot(str)
+    def save_screenshot(self, path: str) -> None:
+        self.calls.append(f"save_screenshot {path}")
+
+    @Slot()
+    def sync_clock(self) -> None:
+        self.calls.append("sync_clock")
+        self.clock.emit(datetime.now())
+
+    @Slot(bool)
+    def set_keypad(self, locked: bool) -> None:
+        self.calls.append(f"set_keypad {locked}")
+
+    @Slot(float)
+    def poll_readings(self, interval_s: float) -> None:
+        self.calls.append(f"poll_readings {interval_s}")
+
+    @Slot()
+    def stop_polling(self) -> None:
+        self.calls.append("stop_polling")
+
+    @Slot()
+    def ask_release(self) -> None:
+        self.calls.append("ask_release")
+
+    @Slot()
+    def override(self) -> None:
+        self.calls.append("override")
+
+    def shutdown(self, timeout_s: float = 10.0) -> bool:
+        self.calls.append("shutdown")
+        return True
+
+
+@pytest.fixture
+def library(tmp_path) -> Library:
+    return Library(tmp_path / "library")
+
+
+def build(qtbot, library: Library, worker: StubFlukeWorker | None = None,
+          config: InstrumentConfig = FLUKE) -> tuple[FlukePanel, StubFlukeWorker]:
+    worker = StubFlukeWorker(config.id) if worker is None else worker
+    panel = FlukePanel(config, library, worker)
+    qtbot.addWidget(panel)
+    return panel, worker
+
+
+def menu_action(panel: FlukePanel, *words: str):
+    """A "Meter" menu action whose text holds every word, submenus included."""
+    def walk(actions):
+        for action in actions:
+            text = action.text().replace("&", "")
+            if all(word.lower() in text.lower() for word in words):
+                return action
+            found = walk(action.menu().actions()) if action.menu() is not None else None
+            if found is not None:
+                return found
+        return None
+    found = walk(panel.meter_menu.actions())
+    assert found is not None, f"no Meter menu action for {words}"
+    return found
+
+
+def until(qtbot, pred, timeout: int = 10000) -> None:
+    qtbot.waitUntil(lambda: bool(pred()), timeout=timeout)
+
+
+# ---- what the panel shows -------------------------------------------------------------------------
+
+def test_refresh_shows_the_meter_its_settings_and_its_numbers(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel.refresh_button.click()
+    assert worker.calls == ["refresh"]
+    assert "FLUKE 123" in panel.identity_label.text()
+    assert panel.setting_values()["Timebase"] == "1 ms/div"
+    assert panel.reading_values()["A.main"] == "1.5"
+    assert panel.reading_values()["B.main"] == "-"          # a reading the meter does not have
+
+
+def test_error_status_leaves_only_refresh(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel.set_status(slot(state="error", error="could not open COM6: no meter"), ME)
+    assert panel.refresh_button.isEnabled()
+    for button in (panel.capture_a_button, panel.capture_ab_button, panel.auto_set_button):
+        assert not button.isEnabled()
+        assert "no meter" in button.toolTip()
+    assert "no meter" in panel.status_label.text()
+    panel.refresh_button.click()                            # Refresh is how a meter panel retries
+    assert worker.calls == ["refresh"]
+
+
+def test_rejected_reading_is_shown_in_the_panel_never_a_traceback(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.readings_error = FlukeRejected("QM 11", 2, 8, "not valid in the meter's present state")
+    panel.refresh_button.click()
+    shown = panel.status_label.text()
+    assert "not valid in the meter's present state" in shown
+    assert "Traceback" not in shown and ".py" not in shown
+    assert any("not valid in the meter's present state" in m for m in panel.messages)
+
+
+def test_a_refused_waveform_query_saves_nothing(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.capture_error = FlukeRejected("QW 11", 2, 8, "not valid in the meter's present state")
+    panel.capture_a_button.click()
+    assert "not valid in the meter's present state" in panel.status_label.text()
+    assert library.list_captures() == []
+    assert panel.capture_a_button.isEnabled()               # the panel is ready for the next try
+
+
+def test_raw_setup_shows_the_nodes_and_their_hex(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel.raw_setup_button.click()
+    assert worker.calls == ["read_setup"]
+    text = panel.raw_setup_text()
+    assert "10" in text and "0x0103" in text
+    assert "111" in text and "0x000f" in text
+
+
+def test_clock_is_shown_and_sync_offered_only_when_the_meter_is_off(qtbot, library):
+    panel, worker = build(qtbot, library)
+    assert panel.clock_sync_bar.isHidden()
+    assert panel.clock_label.text() == "Meter clock: not read yet"
+    worker.clock_value = datetime.now() - timedelta(minutes=5)     # the meter says it is five minutes off
+    panel.refresh_button.click()                                   # a refresh is what reads its clock
+    assert f"{worker.clock_value:%Y-%m-%d %H:%M:%S}" in panel.clock_label.text()
+    assert not panel.clock_sync_bar.isHidden()
+    panel.sync_clock_button.click()
+    assert "sync_clock" in worker.calls
+    assert panel.clock_sync_bar.isHidden()                  # the meter answers that it agrees now
+    worker.clock_value = datetime.now() + timedelta(seconds=10)    # still close: no bar after the next refresh
+    panel.refresh_button.click()
+    assert panel.clock_sync_bar.isHidden()
+
+
+# ---- captures ---------------------------------------------------------------------------------------
+
+def test_capture_saves_one_fluke_record_with_channel_labels(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel.capture_ab_button.click()
+    assert worker.calls[-1] == "capture AB minmax=False hold=None"
+    until(qtbot, lambda: library.list_captures())
+    records = library.list_captures()
+    assert len(records) == 1
+    assert records[0].client == "Fluke 123"
+    assert records[0].channels == [1, 2]
+    assert records[0].settings["Channel 1 label"] == "A"
+    assert records[0].settings["Serial port"] == "COM6"
+    assert "Fluke" in panel.view.title()
+
+
+def test_minmax_and_the_two_inputs_are_the_meter_options(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel.minmax_check.setChecked(True)
+    panel.capture_a_button.click()
+    panel.capture_b_button.click()
+    assert worker.calls[-2:] == ["capture A minmax=True hold=None", "capture B minmax=True hold=None"]
+
+
+def test_capture_saved_once_and_the_panel_can_capture_again(qtbot, library):
+    panel, _ = build(qtbot, library)
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    panel.capture_ab_button.click()
+    until(qtbot, lambda: len(saved) == 1)
+    until(qtbot, lambda: panel.capture_ab_button.isEnabled())
+    panel.capture_ab_button.click()
+    until(qtbot, lambda: len(saved) == 2)
+    assert len(library.list_captures()) == 2
+
+
+def test_the_panel_is_quiet_while_a_transfer_runs(qtbot, library):
+    worker = StubFlukeWorker()
+    worker.answer_captures = False                          # answers nothing: a 20 s screen transfer
+    panel, _ = build(qtbot, library, worker)
+    panel.capture_ab_button.click()
+    assert not panel.capture_ab_button.isEnabled() and not panel.auto_set_button.isEnabled()
+    assert panel.capture_in_progress()
+    assert panel.refresh_button.isEnabled()
+
+
+# ---- the meter's own actions ------------------------------------------------------------------------
+
+def test_destructive_actions_ask_first(qtbot, library, monkeypatch):
+    panel, worker = build(qtbot, library)
+    asked: list[str] = []
+    Btn = QMessageBox.StandardButton
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or Btn.No)
+    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
+    for words in (("default setup",), ("reset",), ("clear memories",), ("power off",)):
+        menu_action(panel, *words).trigger()
+    panel.load_setup_button.click()
+    assert worker.calls == []                                 # nothing reached the meter, file picked or not
+    assert len(asked) == 5
+    assert any("saved setups" in text for text in asked)      # Clear memories says what it wipes
+    assert any("replaced" in text for text in asked)          # Load setup says it programs the meter
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: Btn.Yes)
+    menu_action(panel, "reset").trigger()
+    assert worker.calls == ["run_action reset", "refresh"]      # and the panel reads the meter again
+
+
+def test_refresh_follows_the_actions_that_change_the_meter(qtbot, library, monkeypatch):
+    panel, worker = build(qtbot, library)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    panel.auto_set_button.click()
+    menu_action(panel, "default", "setup").trigger()
+    menu_action(panel, "recall", "setup").menu().actions()[2].trigger()
+    menu_action(panel, "reset").trigger()
+    asked_actions = [call for call in worker.calls if call != "refresh"]
+    assert asked_actions == ["run_action auto_set", "run_action default_setup", "recall_setup 3",
+                             "run_action reset"]
+    assert worker.calls.count("refresh") == 4             # each one of those changes what the meter shows
+
+
+def test_store_setup_asks_for_a_register_and_leaves_the_panel_as_it_is(qtbot, library):
+    panel, worker = build(qtbot, library)
+    submenu = menu_action(panel, "store", "setup").menu()
+    assert [action.text() for action in submenu.actions()] == [str(n) for n in range(1, 11)]
+    submenu.actions()[4].trigger()
+    assert worker.calls == ["store_setup 5"]
+
+
+def test_setup_and_screenshot_files_go_to_and_from_the_meter(qtbot, library, monkeypatch):
+    panel, worker = build(qtbot, library)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getSaveFileName",
+                        staticmethod(lambda *a, **k: (str(library.dir / "meter.png"), "")))
+    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
+    panel.screenshot_button.click()
+    panel.save_setup_button.click()
+    panel.load_setup_button.click()
+    joined = " ".join(worker.calls)
+    assert "save_screenshot" in joined and "save_setup" in joined and "load_setup" in joined
+    assert worker.calls.count("refresh") == 1              # Load setup is the one that programs the meter
+
+
+def test_power_on_cannot_be_reached_and_says_why(qtbot, library):
+    panel, _ = build(qtbot, library)
+    action = menu_action(panel, "power on")
+    assert not action.isEnabled()
+    assert "power button" in action.toolTip()
+    assert panel.meter_menu.toolTipsVisible()              # so the reason shows on hover (ruling G2)
+
+
+def test_keypad_locks_and_unlocks(qtbot, library):
+    panel, worker = build(qtbot, library)
+    assert panel.keypad_button.text() == "Lock keypad"
+    panel.keypad_button.click()
+    assert worker.calls == ["set_keypad True"]
+    assert panel.keypad_button.text() == "Unlock keypad"
+    panel.keypad_button.click()
+    assert worker.calls[-1] == "set_keypad False"
+    assert panel.keypad_button.text() == "Lock keypad"
+
+
+def test_meter_menu_is_a_button_of_the_panel(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.meter_button.menu() is panel.meter_menu
+    assert "Meter" in panel.meter_button.text()
+    top_texts = [a.text().replace("&", "") for a in panel.meter_menu.actions()]
+    for expected in ("Default setup…", "Store setup", "Recall setup", "Power off…", "Power on",
+                     "Reset…", "Clear memories…"):
+        assert expected in top_texts
+    for moved in ("Screenshot…", "Sync clock", "Save setup to file…", "Load setup from file…", "Lock keypad"):
+        assert moved not in top_texts
+
+
+def test_ask_and_override_go_to_this_meter(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel.ask_release()
+    panel.override()
+    assert worker.calls == ["ask_release", "override"]
+
+
+# ---- the same panel with a real worker and the in-process service ------------------------------------
+
+@pytest.fixture
+def bench_registry(_temp_registry, tmp_path, monkeypatch):
+    """The instrument list a real `FlukeWorker` reads for its meter's port: the bench's two meters."""
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from freescope.instruments.registry import instruments_path
+
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"},
+        {"id": "fluke123-2", "model": "fluke123", "port": "COM7"}]}), encoding="utf-8")
+
+
+@pytest.fixture
+def real_panel(qtbot, bench_registry, rig, library):
+    """A `FlukePanel` whose worker really talks to the bench's simulated meter on "COM6"."""
+    worker = FlukeWorker("fluke123").start()
+    panel = FlukePanel(FLUKE, library, worker)
+    qtbot.addWidget(panel)
+    try:
+        yield panel, worker
+    finally:
+        assert worker.shutdown(5.0) is True
+
+
+def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
+    """Its slot's `open_link` fails, so the panel says so and only Refresh is left. With the port back the
+    slot still reports `error`: Refresh itself reopens it, the readings appear and it is free again."""
+    panel, _ = real_panel
+    rig.bench.failures = [DsoError("no meter on COM6")]
+    panel.refresh_button.click()
+    until(qtbot, lambda: panel.status_label.text())
+    assert "no meter on COM6" in panel.status_label.text()
+    slot_state = rig.meter_status()
+    assert slot_state["state"] == "error"
+    panel.set_status(slot_state, ME)
+    assert not panel.capture_ab_button.isEnabled() and panel.refresh_button.isEnabled()
+
+    rig.bench.failures = []                                # the meter is back; the slot has not noticed
+    assert rig.meter_status()["state"] == "error"
+    panel.refresh_button.click()
+    until(qtbot, lambda: "V02.04" in panel.identity_label.text(), timeout=10000)
+    until(qtbot, lambda: panel.reading_values()["A.main"] not in (None, "", "-"))
+    until(qtbot, lambda: "not read yet" not in panel.clock_label.text(), timeout=10000)   # its clock too
+    after = rig.meter_status()
+    assert after["state"] in ("open", "closed") and after["error"] is None, after
+    assert rig.port.opens >= 1 and rig.port2.opens == 0     # only its own meter was ever opened
+    panel.set_status(after, ME)
+    assert panel.capture_ab_button.isEnabled()
+
+
+def test_fluke_capture_through_the_service_enters_the_library_once(qtbot, real_panel, rig, library):
+    panel, _ = real_panel
+    panel.capture_ab_button.click()
+    until(qtbot, lambda: library.list_captures(), timeout=20000)
+    until(qtbot, lambda: panel.capture_ab_button.isEnabled(), timeout=5000)
+    records = library.list_captures()
+    assert len(records) == 1 and records[0].client == "Fluke 123"
+    assert rig.port.opens >= 1 and rig.port2.opens == 0   # only its own meter was opened
+    shown = panel.setting_values()
+    assert shown["A range"] == "500 mV/div" and shown["Timebase"] == "500 µs/div"
+    assert ":CHANnel1:COUPling" not in shown and "Fluke identity" not in shown
+    left_lo, left_hi = panel.view.plot.getPlotItem().vb.viewRange()[1]
+    right_lo, right_hi = panel.view.vb2.viewRange()[1]
+    assert -2.2 <= left_lo <= -1.95 and 1.95 <= left_hi <= 2.2
+    assert -6.5 <= right_lo <= -5.9 and 9.9 <= right_hi <= 10.4
+    assert "Freshness unknown" not in panel.view.title()
+
+
+def test_shutdown_drains_a_save_that_is_already_on_its_way(qtbot, library):
+    from PySide6.QtCore import QCoreApplication
+
+    panel, _ = build(qtbot, library)
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    panel.capture_ab_button.click()               # the stub answers at once; the save runs on its own thread
+    panel.shutdown()                              # the window is closing: the save still finishes
+    QCoreApplication.sendPostedEvents()           # as the window's drain does, so its result is delivered
+    assert len(library.list_captures()) == 1 and len(saved) == 1
+
+
+def test_a_transfer_that_never_finished_saves_nothing(qtbot, real_panel, rig, library):
+    """Stopping the worker cuts a 20 s transfer short; the panel then drains and finds nothing to save."""
+    panel, worker = real_panel
+    rig.port.arm("QW 11")
+    panel.capture_ab_button.click()
+    assert rig.port.entered.wait(10), "the meter was never reached"
+    try:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+        assert library.list_captures() == []
+    finally:
+        rig.port.gate.set()
+
+
+# ---- F1: layout, identity short form, and no horizontal scrollbar at 1280x800 -----------------------
+
+def test_identity_shows_short_form_and_keeps_full_text_in_tooltip(qtbot, library):
+    panel, worker = build(qtbot, library)
+    full = "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese"
+    worker.identity.emit(full)
+    assert panel.identity_label.text() == "Fluke 123 · firmware V02.04 (2009-01-12)"
+    assert panel.identity_label.toolTip() == full
+
+    worker.identity.emit("unparsed meter id")
+    assert panel.identity_label.text() == "unparsed meter id"
+    assert panel.identity_label.toolTip() == "unparsed meter id"
+
+
+def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, library, tmp_path, monkeypatch):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication, QHeaderView, QScrollArea
+    from freescope.desk.config import DeskConfig
+    from freescope.desk.window import MainWindow
+    from .test_window import StubWorker
+
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from freescope.instruments.registry import instruments_path
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps", reports_dir=tmp_path / "rep")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=lambda ident: StubFlukeWorker(ident))
+    qtbot.addWidget(win)
+    win.resize(1280, 800)
+    win.show()
+    win.instruments_page.select("fluke123")
+    panel = win.instruments_page.panels["fluke123"]
+    panel.worker.identity.emit(
+        "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese,Korean,Chinese")
+    panel.worker.settings.emit({
+        "TrendPlot": "off", "A": "on", "B": "on", "A coupling": "DC", "B coupling": "DC",
+        "A probe": "1:1", "B probe": "1:1", "A range": "500 mV/div", "B range": "2 V/div",
+        "Timebase": "500 µs/div", "Trigger source": "B", "Trigger slope": "rising",
+        "Trigger level (raw)": "104",
+    })
+    panel.worker.readings.emit({"A.main": 1.234, "A.sub": 50.0, "B.main": 2.345, "B.sub": 60.0})
+    QApplication.processEvents()
+
+    scroll = panel.findChild(QScrollArea)
+    assert scroll is not None
+    hbar = scroll.horizontalScrollBar()
+    assert not hbar.isVisible() or hbar.maximum() == 0
+    vp = scroll.viewport().rect()
+    for btn in (panel.capture_a_button, panel.capture_b_button, panel.capture_ab_button,
+                panel.minmax_check, panel.auto_set_button, panel.arm_button,
+                panel.force_trigger_button, panel.screenshot_button, panel.clock_button,
+                panel.keypad_button, panel.save_setup_button, panel.load_setup_button,
+                panel.meter_button):
+        top_left = btn.mapTo(scroll.viewport(), QPoint(0, 0))
+        bottom_right = btn.mapTo(scroll.viewport(), QPoint(btn.width() - 1, btn.height() - 1))
+        assert vp.contains(top_left) and vp.contains(bottom_right), f"{btn.text()} clipped: {top_left}..{bottom_right} vs {vp}"
+
+    # Unlock keypad text is wider: panel still fits without horizontal scrollbar or clipping
+    panel.keypad_button.click()
+    QApplication.processEvents()
+    assert not hbar.isVisible() or hbar.maximum() == 0
+    vp = scroll.viewport().rect()
+    top_left = panel.keypad_button.mapTo(scroll.viewport(), QPoint(0, 0))
+    bottom_right = panel.keypad_button.mapTo(scroll.viewport(), QPoint(panel.keypad_button.width() - 1,
+                                                                     panel.keypad_button.height() - 1))
+    assert vp.contains(top_left) and vp.contains(bottom_right)
+
+    # C3: Readings table shows header + all 5 rows without vertical scrollbar
+    vbar = panel.readings_table.verticalScrollBar()
+    assert not vbar.isVisible() or vbar.maximum() == 0
+    rvp = panel.readings_table.viewport().rect()
+    for r in range(panel.readings_table.rowCount()):
+        y = panel.readings_table.rowViewportPosition(r)
+        h = panel.readings_table.rowHeight(r)
+        assert y >= rvp.top() and y + h <= rvp.bottom() + 1
+
+    for table in (panel.settings_table, panel.readings_table):
+        hdr = table.horizontalHeader()
+        assert hdr.sectionResizeMode(0) == QHeaderView.ResizeToContents
+        assert hdr.stretchLastSection() or hdr.sectionResizeMode(table.columnCount() - 1) == QHeaderView.Stretch
+
+
+# ---- C2 & C4: dated filenames and button enable/disable rules -----------------------------------------
+
+def test_proposed_screenshot_and_setup_names_include_timestamp(qtbot, library, monkeypatch):
+    from freescope.desk.fluke_panel import proposed_screenshot_name, proposed_setup_name
+
+    fixed = datetime(2026, 12, 1, 21, 30, 5)
+    assert proposed_screenshot_name("fluke123", fixed) == "fluke123-screen-2026-12-01_21-30-05.png"
+    assert proposed_setup_name("fluke123", fixed) == "fluke123-2026-12-01_21-30-05.fluke-setup.json"
+
+    class _FixedDatetime:
+        @staticmethod
+        def now():
+            return fixed
+
+    monkeypatch.setattr("freescope.desk.fluke_panel.datetime", _FixedDatetime)
+    proposed: list[str] = []
+    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getSaveFileName",
+                        staticmethod(lambda _p, _t, path, *_a: (proposed.append(path) or "", "")))
+    panel, _ = build(qtbot, library)
+    panel.screenshot_button.click()
+    panel.save_setup_button.click()
+    assert proposed == [
+        str(library.dir / "fluke123-screen-2026-12-01_21-30-05.png"),
+        str(library.dir / "fluke123-2026-12-01_21-30-05.fluke-setup.json"),
+    ]
+
+
+def test_new_meter_buttons_disabled_when_busy_or_blocked(qtbot, library):
+    panel, worker = build(qtbot, library)
+    buttons = (panel.screenshot_button, panel.clock_button, panel.keypad_button,
+               panel.save_setup_button, panel.load_setup_button, panel.meter_button)
+    for btn in buttons:
+        assert btn.isEnabled()
+        assert btn.toolTip()
+
+    panel.clock_button.click()
+    assert "sync_clock" in worker.calls
+
+    worker.busy.emit(True)
+    for btn in buttons:
+        assert not btn.isEnabled()
+    worker.busy.emit(False)
+    for btn in buttons:
+        assert btn.isEnabled()
+
+    worker.answer_captures = False
+    panel.capture_ab_button.click()
+    for btn in buttons:
+        assert not btn.isEnabled()
+    panel._pending.clear()
+    panel._paint_controls()
+
+    panel.set_status(slot(state="error", error="no meter on COM6"), ME)
+    for btn in buttons:
+        assert not btn.isEnabled()
+        assert "no meter on COM6" in btn.toolTip()
+
+
+# ---- F4: off inputs disabled and refused at once -----------------------------------------------------
+
+def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, library):
+    panel, worker = build(qtbot, library)
+    # before settings are read (or when settings don't say A/B), capture buttons stay enabled
+    assert panel.capture_a_button.isEnabled() and panel.capture_b_button.isEnabled() and panel.capture_ab_button.isEnabled()
+
+    worker.settings.emit({"A": "on", "B": "off"})
+    assert panel.capture_a_button.isEnabled()
+    assert not panel.capture_b_button.isEnabled()
+    assert not panel.capture_ab_button.isEnabled()
+    assert "Input B is off" in panel.capture_b_button.toolTip()
+    assert "Input B is off" in panel.capture_ab_button.toolTip()
+
+    panel.capture("B")
+    assert worker.calls == []
+    assert "Input B is off" in panel.status_label.text()
+    panel.capture("A+B")
+    assert worker.calls == []
+    assert library.list_captures() == []
+
+    worker.settings.emit({"A": "off", "B": "on"})
+    assert not panel.capture_a_button.isEnabled()
+    assert panel.capture_b_button.isEnabled()
+    assert not panel.capture_ab_button.isEnabled()
+    assert "Input A is off" in panel.capture_a_button.toolTip()
+    panel.capture("A")
+    assert worker.calls == []
+    assert "Input A is off" in panel.status_label.text()
+
+    worker.settings.emit({"A": "off", "B": "off"})
+    assert not panel.capture_a_button.isEnabled()
+    assert not panel.capture_b_button.isEnabled()
+    assert not panel.capture_ab_button.isEnabled()
+    assert "A and B" in panel.capture_ab_button.toolTip()
+
+    worker.settings.emit({"A": "on", "B": "on"})
+    assert panel.capture_a_button.isEnabled() and panel.capture_b_button.isEnabled() and panel.capture_ab_button.isEnabled()
+
+
+# ---- R1 & Z4: two-channel capture + diff does not squeeze controls; status line does not jump -------
+
+def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtbot, library, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from freescope.desk.config import DeskConfig
+    from freescope.desk.window import MainWindow
+    from .test_window import StubWorker
+
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from freescope.instruments.registry import instruments_path
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps", reports_dir=tmp_path / "rep")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=lambda ident: StubFlukeWorker(ident))
+    qtbot.addWidget(win)
+    win.resize(1280, 800)
+    win.show()
+    win.instruments_page.select("fluke123")
+    panel = win.instruments_page.panels["fluke123"]
+    QApplication.processEvents()
+
+    empty_left_w = panel.splitter.sizes()[0]
+    hbar = panel.scroll.horizontalScrollBar()
+    assert hbar.maximum() == 0
+
+    # Show a two-channel A+B capture
+    panel.capture_ab_button.click()
+    until(qtbot, lambda: len(panel.view.curves) == 2)
+    QApplication.processEvents()
+    assert hbar.maximum() == 0
+    assert panel.splitter.sizes()[0] >= empty_left_w
+
+    # Turn difference on
+    panel.view.diff_button.click()
+    QApplication.processEvents()
+    assert panel.view.diff_curve is not None and panel.view.diff_curve.isVisible()
+    assert hbar.maximum() == 0
+    assert panel.splitter.sizes()[0] >= empty_left_w
+
+    # Cursor readout columns still keep identical geometry when dragging cursors
+    panel.view.set_cursors(-0.0002, 0.0002)
+    QApplication.processEvents()
+    geom_before = [(c.x(), c.width()) for c in panel.view.readout_value_cells()]
+    assert geom_before
+    panel.view.set_cursors(-0.0001, 0.0001)
+    QApplication.processEvents()
+    assert [(c.x(), c.width()) for c in panel.view.readout_value_cells()] == geom_before
+
+
+def test_fluke_panel_status_line_does_not_jump_between_free_and_in_use(qtbot, library, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from freescope.desk.config import DeskConfig
+    from freescope.desk.window import MainWindow
+    from .test_window import StubWorker
+
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from freescope.instruments.registry import instruments_path
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps", reports_dir=tmp_path / "rep")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=lambda ident: StubFlukeWorker(ident))
+    qtbot.addWidget(win)
+    win.resize(1280, 800)
+    win.show()
+    win.instruments_page.select("fluke123")
+    panel = win.instruments_page.panels["fluke123"]
+    free = slot(state="closed")
+    held = slot(state="open", holder={"name": "notebook", "pid": 99, "kind": "client"}, since=1_700_000_000.0)
+
+    panel.set_status(free, ME)
+    QApplication.processEvents()
+    free_h = panel.status_label.height()
+    free_table_y = panel.settings_table.y()
+
+    panel.set_status(held, ME)
+    QApplication.processEvents()
+    assert "In use by notebook" in panel.status_label.text() and "since" in panel.status_label.text()
+    assert panel.status_label.height() == free_h
+    assert panel.settings_table.y() == free_table_y
+
+    panel.set_status(free, ME)
+    QApplication.processEvents()
+    assert panel.status_label.height() == free_h
+    assert panel.settings_table.y() == free_table_y
