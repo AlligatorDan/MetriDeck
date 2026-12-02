@@ -426,6 +426,47 @@ def test_a_cleanup_that_cannot_remove_keeps_the_original_error(tmp_path, monkeyp
     assert "another program" not in str(raised.value)
 
 
+def test_a_journal_that_will_not_open_takes_the_reserved_csv_back(tmp_path, monkeypatch):
+    """The journal's exclusive create can fail after the CSV has been reserved and opened. On Windows a file
+    cannot be deleted while a handle to it is open, so every handle this call opened must be closed before the
+    files are taken back - otherwise the reserved CSV is stranded in the log folder."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    real_open = open
+
+    def refuse_journal(path, *args, **kwargs):
+        if str(path).endswith(".events.jsonl"):
+            raise OSError(13, "the journal would not open")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refuse_journal)
+
+    with pytest.raises(OSError, match="the journal would not open"):
+        save(meter, tmp_path, "A")
+
+    assert list(tmp_path.iterdir()) == []        # the CSV reserve_stem made is gone, not left open and half-named
+
+
+def test_interrupted_after_the_sidecar_is_published_leaves_no_log(tmp_path, monkeypatch):
+    """The sidecar appears in the folder in one `os.replace`, and a Ctrl-C can land right after it: the path
+    is registered for cleanup before it is written, so an interrupt between publishing and returning takes
+    the whole log back, sidecar included."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    published = trend_module.write_json_atomic
+
+    def interrupt_after_publishing(path, obj):
+        published(path, obj)                     # the sidecar is on disk: os.replace has happened
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(trend_module, "write_json_atomic", interrupt_after_publishing)
+
+    with pytest.raises(KeyboardInterrupt):
+        save(meter, tmp_path, "A")
+
+    assert list(tmp_path.iterdir()) == []        # no orphan sidecar, and no CSV or journal either
+
+
 # ---- the statistics -----------------------------------------------------------------------------------------
 
 def test_stats_across_midnight(tmp_path):

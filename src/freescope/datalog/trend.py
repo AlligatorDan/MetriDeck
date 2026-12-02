@@ -184,9 +184,11 @@ def _write_line(file, text: str) -> None:
 
 def _take_back(created: list[Path]) -> None:
     """A download that did not finish leaves no log behind, and takes back only what this call made:
-    `reserve_stem` granted this stem because none of the three files existed, so any of them that is there
-    now is ours. A file that will not go is not worth a second error: the one that stopped the download is
-    the one worth reporting."""
+    `reserve_stem` granted this stem because none of the three files existed, so any of them that the folder
+    holds afterwards is ours - a sidecar published a moment before an interrupt included. Every handle this
+    call opened is closed before this runs, because Windows will not delete a file it still has open. A file
+    that will not go is not worth a second error: the one that stopped the download is the one worth
+    reporting."""
     for path in reversed(created):                   # the sidecar and journal before the CSV they are named with
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
@@ -203,8 +205,9 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     far from this computer's for its times to be moved onto ours. The same words go in the log's journal, which
     is how a log written by a program with nobody watching keeps its history (ruling L8).
 
-    Writing the three files is one boundary: a failure or a Ctrl-C part-way through takes back what this call
-    created and re-raises, so a half log is never left in the log folder for the Library to list."""
+    Writing the three files is one boundary: a failure or a Ctrl-C part-way through closes every handle it
+    opened, takes back what this call created and re-raises, so a half log is never left in the log folder for
+    the Library to list."""
     wanted = _channels(channels)
     started = _naive(pc_now())
     records, statistics, meter_now, pc_at_clock = _download(meter, wanted, pc_now)
@@ -223,13 +226,16 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     folder = Path(folder)
     stem, csv_file = reserve_stem(folder, started, name)      # this call created the CSV, and holds it open
     csv_path = folder / f"{stem}.csv"
-    created = [csv_path]
     journal_path = folder / f"{stem}.events.jsonl"
     sidecar_path = folder / f"{stem}.json"
+    created = [csv_path]
     try:
-        journal_file = open(journal_path, "xb", buffering=0)  # every log has a journal, empty when it has nothing to say
-        created.append(journal_path)
-        try:
+        with contextlib.ExitStack() as handles:
+            # every handle this call opens is handed to the stack, so it is closed on the way out of the block,
+            # whatever the failure order: Windows will not delete a file a handle of ours is still open on
+            handles.enter_context(csv_file)
+            journal_file = handles.enter_context(open(journal_path, "xb", buffering=0))
+            created.append(journal_path)                      # a log's journal, empty when there is nothing to say
             if notice is not None:
                 _write_line(journal_file, event_line("notice", {"instrument": _INSTRUMENT, "reason": notice}))
             journal_file.flush()
@@ -237,10 +243,6 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
             for line in lines:
                 _write_line(csv_file, line)
             csv_file.flush()
-        finally:
-            for file in (journal_file, csv_file):             # closed whatever the failure left open
-                with contextlib.suppress(OSError):
-                    file.close()
         meta = {"format": 1, "kind": "trendplot", "name": name,
                 "started": started.isoformat(), "stopped": _naive(pc_now()).isoformat(),
                 "stop_reason": "downloaded", "rows": len(lines),
@@ -260,8 +262,12 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
                 "meter_clock": meter_now.isoformat(),
                 "stats": _stat_block(statistics, records, meter_now, shift, synced),
                 "journal": journal_path.name}
-        write_json_atomic(sidecar_path, meta)
+        # claimed before it is written: `reserve_stem` granted this stem because no sidecar was there, so a
+        # sidecar this folder holds afterwards is this call's, even when the interrupt lands after `os.replace`
+        # claimed before it is written: `reserve_stem` granted this stem because no sidecar was there, so a
+        # sidecar this folder holds afterwards is this call's, even when the interrupt lands after `os.replace`
         created.append(sidecar_path)
+        write_json_atomic(sidecar_path, meta)
     except BaseException as e:
         _take_back(created)
         if isinstance(e, OSError):
