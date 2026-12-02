@@ -269,16 +269,21 @@ def test_cli_log_does_not_block_other_clients(service, tmp_path, monkeypatch):
     """A log holds each instrument for one row and gives it back: while it is still running, another
     client connects and measures together inside one interval. Readiness comes from the runner's
     post-commit `on_row`: what the CSV happens to hold says nothing about the writer's commit point,
-    and a row that is visible can still be rolled back."""
+    and a row that is visible can still be rolled back. Because the run asks for 999 rows it can only
+    end when this test says so, and it says so whatever happens in between - a worker left alive behind a
+    failed assertion would keep a client on the fake service and outlive the fixtures that made it."""
     out = tmp_path / "logs"
     interval_s = 2.0
     results: list = []
     first_row = threading.Event()
+    cancel = threading.Event()      # asked for before the worker starts: a runner built late still stops
     runners: list = []
     real_runner = cli.LogRunner
 
     class SignallingRunner(real_runner):
-        """The runner with a bell on the callback that reports a row the writer has already committed."""
+        """The runner with a bell on the callback that reports a row the writer has already committed, and
+        an eye on `cancel`: the test can give up while the CLI is still opening its instruments, at which
+        point no runner exists to stop yet, so the one that arrives later has to stop itself."""
 
         def __init__(self, *args, on_row=None, **kwargs):
             def reported(row: dict) -> None:
@@ -288,11 +293,14 @@ def test_cli_log_does_not_block_other_clients(service, tmp_path, monkeypatch):
 
             super().__init__(*args, on_row=reported, **kwargs)
             runners.append(self)
+            if cancel.is_set():
+                self.stop()
 
     monkeypatch.setattr(cli, "LogRunner", SignallingRunner)
-    thread = threading.Thread(target=lambda: results.append(
-        run_log("--read", "hantek:ch1.freq", "--every", str(interval_s), "--rows", "999", "--out", str(out))))
-    thread.start()
+    worker = threading.Thread(name="cli-log-worker", target=lambda: results.append(
+        run_log("--read", "hantek:ch1.freq", "--every", str(interval_s), "--rows", "999", "--out", str(out))),
+        daemon=True)                # a backstop for the interpreter, never a substitute for joining below
+    worker.start()
     try:
         assert first_row.wait(15), "the log never committed a row"
         started = time.monotonic()
@@ -300,12 +308,19 @@ def test_cli_log_does_not_block_other_clients(service, tmp_path, monkeypatch):
         with Scope.open(kind="client", share=True, name="other", wait_s=10) as other:
             value = other.measure(1, "freq", invalid="none")["freq"]
         took = time.monotonic() - started                   # connecting and measuring, together
-        assert thread.is_alive(), "the log had ended before the measurement finished"
+        assert worker.is_alive(), "the log had ended before the measurement finished"
     finally:
+        # However this test ends, the 999-row run it started ends with it: cancel, stop what registered,
+        # join. `stop()` cannot cut into a call already in flight, so a worker still standing after the
+        # join loses the service under it, which is what its own client is waiting on.
+        cancel.set()
         for runner in runners:                              # the log runs until this test says otherwise
             runner.stop()
-        thread.join(30)
-        assert not thread.is_alive()
+        worker.join(30)
+        if worker.is_alive():
+            service.stop()                                  # idempotent: the fixture's teardown can repeat it
+            worker.join(30)
+        assert not worker.is_alive(), "the logging worker outlived the test"
 
     assert value == pytest.approx(1000, rel=0.01)
     assert took < interval_s, f"connecting and measuring took {took:.2f} s, a whole interval"
@@ -350,11 +365,13 @@ def test_cli_log_fake_needs_no_service(configured, tmp_path):
 def test_the_hardware_guard_is_in_place():
     """The `conftest.py` guard is live for this test too, so nothing here can reach the bench - not a
     red test, and not a re-added direct path. It checks the openers rather than calling them: were it to
-    call them and the guard had gone, it would be the thing that reached the hardware."""
+    call them and the guard had gone, it would be the thing that reached the hardware. `pyvisa` is a
+    dependency of the package; `serial` is the optional `fluke` extra, so that half waits for it."""
     import pyvisa
-    import serial
 
     assert getattr(pyvisa.ResourceManager, "refuses_hardware", "") == "pyvisa: a USB/VISA scan or open"
+
+    serial = pytest.importorskip("serial")
     assert getattr(serial.Serial, "refuses_hardware", "") == "pyserial: a COM port"
 
 

@@ -13,6 +13,8 @@ hands out `FakeTransport`, `service.test_slots.Bench` gives `SerialLink` its own
 `--fake` builds simulated transports of its own."""
 from __future__ import annotations
 
+import importlib
+
 import pytest
 
 
@@ -39,13 +41,14 @@ def no_real_instruments(monkeypatch):
         opener.refuses_hardware = what                      # so a test can see the guard is in place
         return opener
 
-    try:
-        import pyvisa                                     # `VisaTransport.open` and its USB scan
-        monkeypatch.setattr(pyvisa, "ResourceManager", refuse("pyvisa: a USB/VISA scan or open"))
-    except ImportError:
-        pass
-    try:
-        import serial                                      # `fluke.link._open_serial`, so any COM port
-        monkeypatch.setattr(serial, "Serial", refuse("pyserial: a COM port"))
-    except ImportError:
-        pass
+    # `pyvisa` is a dependency of the package itself; `serial` is the optional `fluke` extra, and where it
+    # is not installed the code that would have used it cannot reach a port either, so there is nothing to
+    # guard. Both openers are imported inside the functions that call them, so the module attribute it is.
+    for module_name, attribute, what in (
+            ("pyvisa", "ResourceManager", "pyvisa: a USB/VISA scan or open"),   # transport.VisaTransport
+            ("serial", "Serial", "pyserial: a COM port")):                       # fluke.link._open_serial
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        monkeypatch.setattr(module, attribute, refuse(what))
