@@ -159,9 +159,12 @@ def test_readable_fluke_settings_formats_record_keys_and_values():
         ":CHANnel2:COUPling": "AC",
         ":CHANnel1:SCALe": "0.5",
         ":CHANnel2:SCALe": "2",
+        ":CHANnel1:POSition": "-3",
+        ":CHANnel2:POSition": "1",
         "Fluke first sample (s from trigger)": "-2e-05",
         "Fluke waveform clock": "20261201 193920",
         "A range": "500 mV/div",
+        "A position": "-3.00 div",
         "Timebase": "500 µs/div",
         "Serial port": "COM6",
     }
@@ -171,17 +174,21 @@ def test_readable_fluke_settings_formats_record_keys_and_values():
     assert shown["B coupling"] == "AC"
     assert shown["A range"] == "500 mV/div"
     assert shown["B range"] == "2 V/div"
+    assert shown["A position"] == "-3.00 div"
+    assert shown["B position"] == "+1.00 div"
     assert shown["First sample"] == "-20 µs from trigger"
     assert shown["Meter clock"] == "2026-12-01 19:39:20"
     assert shown["Timebase"] == "500 µs/div"
     assert shown["Serial port"] == "COM6"
     for omitted in ("Channel 1 label", "Channel 2 label", ":CHANnel1:COUPling",
-                    ":CHANnel1:SCALe", "Fluke identity", "Fluke first sample (s from trigger)",
+                    ":CHANnel1:SCALe", ":CHANnel1:POSition", ":CHANnel2:POSition",
+                    "Fluke identity", "Fluke first sample (s from trigger)",
                     "Fluke waveform clock"):
         assert omitted not in shown
-    # no duplicate A range
+    # no duplicate A range or A position
     names = [k for k, _v in q.readable_fluke_settings(raw)]
     assert names.count("A range") == 1
+    assert names.count("A position") == 1
 
 
 def test_readable_fluke_settings_an_empty_identity_keeps_the_instrument():

@@ -14,9 +14,10 @@ import math
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics
-from PySide6.QtWidgets import QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+                               QScrollArea, QVBoxLayout, QWidget)
 
 from ..units import eng_scale
 from ..waveform import Capture, Trace
@@ -281,9 +282,14 @@ def division_range(tr: Trace, settings: dict | None = None) -> tuple[float, floa
     if tr.vdiv and tr.vdiv > 0:
         centre = -tr.offset                                 # volts = counts * vdiv / 25 - offset
         return centre - DIVS * tr.vdiv, centre + DIVS * tr.vdiv
-    scale = _setting(settings or {}, f":CHANnel{tr.channel}:SCALe")
+    s = settings or {}
+    scale = _setting(s, f":CHANnel{tr.channel}:SCALe")
     if scale is not None and scale > 0 and tr.unit == "V":
-        return -DIVS * scale, DIVS * scale                  # Fluke 123: 8 divisions centred on 0 V
+        pos = _setting(s, f":CHANnel{tr.channel}:POSition") or 0.0
+        if not math.isfinite(pos):
+            pos = 0.0
+        # Fluke 123: 0 V sits `pos` divisions above centre (8 divisions total).
+        return (-DIVS - pos) * scale, (DIVS - pos) * scale
     return None
 
 
@@ -350,6 +356,15 @@ class WaveformView(QWidget):
         self._readout_headers: dict[int | str, QLabel] = {}
         self._readout_cells: dict[tuple[int, int], QLabel] = {}
         self._readout_rows: list[list[QLabel | None]] = []
+        self._readout_scroll = QScrollArea()
+        self._readout_scroll.setFrameShape(QFrame.NoFrame)
+        self._readout_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._readout_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._readout_scroll.setWidgetResizable(True)
+        self._readout_scroll.setMinimumWidth(200)
+        self._readout_scroll.setWidget(self.readout)
+        self._readout_scroll.horizontalScrollBar().rangeChanged.connect(self._sync_readout_height)
+        self._readout_scroll.hide()
         self._show_label = QLabel("Show:")
         self._show_label.hide()
         self._channel_buttons_layout = QHBoxLayout()
@@ -377,7 +392,7 @@ class WaveformView(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.plot, 1)
-        lay.addWidget(self.readout)
+        lay.addWidget(self._readout_scroll)
         bottom = QHBoxLayout()
         bottom.setContentsMargins(0, 0, 0, 0)
         bottom.setSpacing(4)
@@ -407,6 +422,11 @@ class WaveformView(QWidget):
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
         self.empty_label.setGeometry(0, 0, self.plot.width(), self.plot.height())
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._sync_readout_height()
 
     def set_empty_text(self, text: str) -> None:
         self.empty_label.setText(text)
@@ -614,6 +634,8 @@ class WaveformView(QWidget):
             ax.setTextPen(pg.mkPen(self.colours.get(ch, self._fg) if shown else self._fg))
             if ch in self.curves:                                  # the trace's name follows the capture too
                 self.curves[ch].opts["name"] = short_channel_label(ch, self._settings, unit=unit)
+        if self.diff_curve is not None:
+            self.diff_curve.opts["name"] = self._diff_label()
         # one horizontal grid: left axis when CH1 or diff is shown (or nothing is), else CH2
         left_active = ch1_shown or diff_shown
         grid_ch = 1 if left_active or not ch2_shown else 2
@@ -819,7 +841,9 @@ class WaveformView(QWidget):
         """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions."""
         diff_shown = self._diff_active()
         for ch in channels:
-            side = _AXIS[ch]
+            side = _AXIS.get(ch)
+            if side is None:
+                continue
             ax, vb, tr = self.plot.getAxis(side), self._views[ch], self._traces.get(ch)
             ch_shown = tr is not None and self.channel_visible(ch)
             left_with_diff = (ch == 1 and diff_shown)
@@ -927,6 +951,16 @@ class WaveformView(QWidget):
         self._readout_cells = {}
         self._readout_rows = []
         self.readout.hide()
+        self._readout_scroll.hide()
+
+    def _sync_readout_height(self, *_a) -> None:
+        if not self._readout_rows:
+            return
+        h = self.readout.sizeHint().height()
+        hbar = self._readout_scroll.horizontalScrollBar()
+        if hbar.maximum() > 0:
+            h += hbar.sizeHint().height()
+        self._readout_scroll.setFixedHeight(h)
 
     def _style_readout_headers(self) -> None:
         for ch, lbl in self._readout_headers.items():
@@ -978,6 +1012,8 @@ class WaveformView(QWidget):
         self._readout_rows = rows
         self._style_readout_headers()
         self.readout.show()
+        self._readout_scroll.show()
+        self._sync_readout_height()
 
     def readout_text(self) -> str:
         """Plain-text table of the cursor readout, one tab-separated line per row ('' when empty)."""

@@ -14,6 +14,8 @@ from .codec import parse_setup
 _PROBE = {0x01: ("1:1", 1), 0x03: ("10:1", 10)}
 _RANGE_MANTISSA = {0x04: Decimal("0.5"), 0x08: Decimal(1), 0x10: Decimal(2)}
 _VOLTS = 0x01                                   # node 12, byte 1 (0x03 is ohms)
+# Bench-mapped 2026-12-02 (docs/hardware-notes.md, F5b): 252 signed big-endian counts per vertical division.
+POSITION_COUNTS_PER_DIV = 252
 
 
 def _unknown(data: bytes) -> str:
@@ -96,6 +98,30 @@ def decode_scales(raw: bytes) -> dict[int, float]:
     return scales
 
 
+def _position_divs(nodes: dict[int, bytes], node: int) -> float | None:
+    """Zero-marker position in divisions above screen centre (None when missing or not 2 bytes)."""
+    data = nodes.get(node)
+    if data is None or len(data) != 2:
+        return None
+    return int.from_bytes(data, "big", signed=True) / POSITION_COUNTS_PER_DIV
+
+
+def _format_position(divs: float) -> str:
+    rounded = round(divs, 2)
+    return "0.00 div" if rounded == 0 else f"{rounded:+.2f} div"
+
+
+def decode_positions(raw: bytes) -> dict[int, float]:
+    """Zero-marker vertical position in divisions above screen centre per channel (1 = A, 2 = B)."""
+    nodes = {node.id: node.data for node in parse_setup(raw)}
+    positions: dict[int, float] = {}
+    for channel, node in ((1, 13), (2, 23)):
+        pos = _position_divs(nodes, node)
+        if pos is not None:
+            positions[channel] = pos
+    return positions
+
+
 def decode_settings(raw: bytes) -> dict[str, str]:
     """The settings in a whole `QS` reply (`Fluke123.setup().raw`), in a fixed order."""
     nodes = {node.id: node.data for node in parse_setup(raw)}
@@ -125,6 +151,12 @@ def decode_settings(raw: bytes) -> dict[str, str]:
             probe = probes[name]
             if probe is not None and (text := _range(nodes, node, probe[1])) is not None:
                 settings[f"{name} range"] = text
+
+    for name, node in (("A", 13), ("B", 23)):
+        data = nodes.get(node)
+        if data is not None:
+            pos = _position_divs(nodes, node)
+            settings[f"{name} position"] = _unknown(data) if pos is None else _format_position(pos)
 
     data = nodes.get(111)
     if data is not None:

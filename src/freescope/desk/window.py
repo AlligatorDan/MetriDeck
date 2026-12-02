@@ -97,6 +97,15 @@ class DeskStatusBar(QWidget):
         self._colour = "red"
         self._dark = True
         self.set_state("red", "")
+        self._sync_min_height()
+
+    def _sync_min_height(self) -> None:
+        self.setMinimumHeight(max(b.sizeHint().height() for b in (self.ask_button, self.override_button)))
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._sync_min_height()
 
     def set_state(self, colour: str, text: str, buttons: bool = False) -> None:
         self._colour = colour
@@ -118,6 +127,7 @@ class DeskStatusBar(QWidget):
         tint = colours.blend(colours.trace(c, dark), colours.WINDOW[dark], colours.APP_TINT)
         self.setStyleSheet(f"DeskStatusBar {{ background-color: {tint}; }}")
         self.override_button.setStyleSheet(f"QPushButton {{ color: {colours.text('red', dark)}; font-weight: 600; }}")
+        self._sync_min_height()
 
     def set_text(self, text: str) -> None:
         self._text.setText(text)

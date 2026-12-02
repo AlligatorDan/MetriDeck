@@ -542,3 +542,24 @@ def test_analyse_saved_fluke_record_uses_scope_view_scale(rig):
     lo, hi = rig.tab.view.plot.getPlotItem().vb.viewRange()[1]
     assert -2.2 <= lo <= -1.95 and 1.95 <= hi <= 2.2
     assert rig.tab.view.plot.getAxis("left").labelText.startswith("A (V)")
+
+
+def test_analyse_saved_fluke_record_uses_scope_view_position(rig):
+    t = np.arange(500) / 1e6
+    cap = Capture({
+        1: Trace(1, 0.2 + 0.1 * np.sin(2 * np.pi * 1e3 * t), 1e6, 0.0, 0.0,
+                 sample_resolution=1e-3, unit="V"),
+        2: Trace(2, 0.5 + 0.2 * np.cos(2 * np.pi * 1e3 * t), 1e6, 0.0, 0.0,
+                 sample_resolution=1e-3, unit="V"),
+    }, True)
+    settings = {
+        **METER_SETTINGS,
+        ":CHANnel1:SCALe": "0.2", ":CHANnel1:POSition": "-3", ":CHANnel1:COUPling": "DC",
+        ":CHANnel2:SCALe": "2", ":CHANnel2:POSition": "1", ":CHANnel2:COUPling": "DC",
+    }
+    rec = rig.save(cap, name="Fluke 123 A+B pos", settings=settings)
+    rig.select(rec)
+    left_lo, left_hi = rig.tab.view.plot.getPlotItem().vb.viewRange()[1]
+    right_lo, right_hi = rig.tab.view.vb2.viewRange()[1]
+    assert -0.25 <= left_lo <= -0.19 and 1.39 <= left_hi <= 1.45
+    assert -10.4 <= right_lo <= -9.9 and 5.9 <= right_hi <= 6.4

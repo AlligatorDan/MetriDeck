@@ -128,6 +128,15 @@ def readable_fluke_settings(settings: dict | None) -> list[tuple[str, str]]:
                 out.setdefault(f"{label} range", f"{eng(float(val), 'V')}/div")
             except ValueError:
                 out.setdefault(f"{label} range", val)
+        elif key.startswith(":CHANnel") and key.endswith(":POSition"):
+            ch = key[len(":CHANnel"):].partition(":")[0]
+            label = short_channel_label(int(ch), s) if ch.isdigit() else f"CH{ch}"
+            try:
+                rounded = round(float(val), 2)
+            except ValueError:
+                out.setdefault(f"{label} position", val)
+            else:
+                out.setdefault(f"{label} position", "0.00 div" if rounded == 0 else f"{rounded:+.2f} div")
         else:
             out[key] = val
     return list(out.items())

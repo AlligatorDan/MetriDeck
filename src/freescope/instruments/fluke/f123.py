@@ -28,7 +28,7 @@ from .codec import (SampleBlock, SetupNode, TraceAdmin, decode_admin, decode_eps
                     explain_error, parse_reading, parse_setup, png_bytes, sample_mask, setup_text,
                     split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
-from .setup_map_123 import decode_scales, decode_settings
+from .setup_map_123 import decode_positions, decode_scales, decode_settings
 
 log = logging.getLogger(__name__)
 
@@ -361,9 +361,12 @@ class Fluke123:
             raise ProtocolError("Fluke inputs A and B came back with different timebases (was the meter's "
                                 "setup changed during the transfer?). Try again.")
         scales = decode_scales(raw_setup)
+        positions = decode_positions(raw_setup)
         for channel, trace in traces.items():
             if trace.unit == "V" and channel in scales:
                 settings[f":CHANnel{channel}:SCALe"] = f"{scales[channel]:g}"
+            if channel in positions:
+                settings[f":CHANnel{channel}:POSition"] = f"{positions[channel]:g}"
         settings.update(decode_settings(raw_setup))
         return Capture(traces, triggered, fresh=None), settings
 

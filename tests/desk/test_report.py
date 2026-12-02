@@ -431,10 +431,14 @@ def test_report_fluke_setup_table_uses_readable_names_and_values(tmp_path):
         ":CHANnel2:COUPling": "AC",
         ":CHANnel1:SCALe": "0.5",
         ":CHANnel2:SCALe": "2",
+        ":CHANnel1:POSition": "-3",
+        ":CHANnel2:POSition": "1",
         "Fluke first sample (s from trigger)": "-2e-05",
         "Fluke waveform clock": "20261201 193920",
         "A range": "500 mV/div",
         "B range": "2 V/div",
+        "A position": "-3.00 div",
+        "B position": "+1.00 div",
         "Timebase": "500 µs/div",
     }
     _, rec = _record(tmp_path, _meter_capture(unit="V"), settings=settings)
@@ -444,9 +448,11 @@ def test_report_fluke_setup_table_uses_readable_names_and_values(tmp_path):
     try:
         for wanted in ("Fluke 123 · firmware V02.04 (2009-01-12)", "A coupling", "B coupling",
                        "First sample", "-20 µs from trigger", "Meter clock", "2026-12-01 19:39:20",
-                       "500 mV/div", "2 V/div", "500 µs/div"):
+                       "500 mV/div", "2 V/div", "A position", "-3.00 div", "B position", "+1.00 div",
+                       "500 µs/div"):
             assert wanted in txt, wanted
-        for raw_key in (":CHANnel1:COUPling", ":CHANnel1:SCALe", "Channel 1 label",
+        for raw_key in (":CHANnel1:COUPling", ":CHANnel1:SCALe", ":CHANnel1:POSition",
+                        ":CHANnel2:POSition", "Channel 1 label",
                         "Fluke identity", "Fluke first sample", "Fluke waveform clock"):
             assert raw_key not in txt, raw_key
     finally:

@@ -466,7 +466,7 @@ def test_fluke_capture_through_the_service_enters_the_library_once(qtbot, real_p
     left_lo, left_hi = panel.view.plot.getPlotItem().vb.viewRange()[1]
     right_lo, right_hi = panel.view.vb2.viewRange()[1]
     assert -2.2 <= left_lo <= -1.95 and 1.95 <= left_hi <= 2.2
-    assert -8.5 <= right_lo <= -7.9 and 7.9 <= right_hi <= 8.5
+    assert -6.5 <= right_lo <= -5.9 and 9.9 <= right_hi <= 10.4
     assert "Freshness unknown" not in panel.view.title()
 
 
@@ -670,3 +670,91 @@ def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, libr
 
     worker.settings.emit({"A": "on", "B": "on"})
     assert panel.capture_a_button.isEnabled() and panel.capture_b_button.isEnabled() and panel.capture_ab_button.isEnabled()
+
+
+# ---- R1 & Z4: two-channel capture + diff does not squeeze controls; status line does not jump -------
+
+def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtbot, library, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from freescope.desk.config import DeskConfig
+    from freescope.desk.window import MainWindow
+    from .test_window import StubWorker
+
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from freescope.instruments.registry import instruments_path
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps", reports_dir=tmp_path / "rep")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=lambda ident: StubFlukeWorker(ident))
+    qtbot.addWidget(win)
+    win.resize(1280, 800)
+    win.show()
+    win.instruments_page.select("fluke123")
+    panel = win.instruments_page.panels["fluke123"]
+    QApplication.processEvents()
+
+    empty_left_w = panel.splitter.sizes()[0]
+    hbar = panel.scroll.horizontalScrollBar()
+    assert hbar.maximum() == 0
+
+    # Show a two-channel A+B capture
+    panel.capture_ab_button.click()
+    until(qtbot, lambda: len(panel.view.curves) == 2)
+    QApplication.processEvents()
+    assert hbar.maximum() == 0
+    assert panel.splitter.sizes()[0] >= empty_left_w
+
+    # Turn difference on
+    panel.view.diff_button.click()
+    QApplication.processEvents()
+    assert panel.view.diff_curve is not None and panel.view.diff_curve.isVisible()
+    assert hbar.maximum() == 0
+    assert panel.splitter.sizes()[0] >= empty_left_w
+
+    # Cursor readout columns still keep identical geometry when dragging cursors
+    panel.view.set_cursors(-0.0002, 0.0002)
+    QApplication.processEvents()
+    geom_before = [(c.x(), c.width()) for c in panel.view.readout_value_cells()]
+    assert geom_before
+    panel.view.set_cursors(-0.0001, 0.0001)
+    QApplication.processEvents()
+    assert [(c.x(), c.width()) for c in panel.view.readout_value_cells()] == geom_before
+
+
+def test_fluke_panel_status_line_does_not_jump_between_free_and_in_use(qtbot, library, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from freescope.desk.config import DeskConfig
+    from freescope.desk.window import MainWindow
+    from .test_window import StubWorker
+
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from freescope.instruments.registry import instruments_path
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps", reports_dir=tmp_path / "rep")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=lambda ident: StubFlukeWorker(ident))
+    qtbot.addWidget(win)
+    win.resize(1280, 800)
+    win.show()
+    win.instruments_page.select("fluke123")
+    panel = win.instruments_page.panels["fluke123"]
+    free = slot(state="closed")
+    held = slot(state="open", holder={"name": "notebook", "pid": 99, "kind": "client"}, since=1_700_000_000.0)
+
+    panel.set_status(free, ME)
+    QApplication.processEvents()
+    free_h = panel.status_label.height()
+    free_table_y = panel.settings_table.y()
+
+    panel.set_status(held, ME)
+    QApplication.processEvents()
+    assert "In use by notebook" in panel.status_label.text() and "since" in panel.status_label.text()
+    assert panel.status_label.height() == free_h
+    assert panel.settings_table.y() == free_table_y
+
+    panel.set_status(free, ME)
+    QApplication.processEvents()
+    assert panel.status_label.height() == free_h
+    assert panel.settings_table.y() == free_table_y

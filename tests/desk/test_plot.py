@@ -692,7 +692,8 @@ def test_channel_show_hide_preserves_ranges_and_restores(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
     cap = _meter_capture(unit="V", envelope=5.0, channels=(1, 2), points=2000)
-    settings = {":CHANnel1:SCALe": "2", ":CHANnel2:SCALe": "1"}
+    settings = {":CHANnel1:SCALe": "2", ":CHANnel2:SCALe": "1",
+                ":TRIGger:EDGe:SOURce": "CHANnel2", ":TRIGger:EDGe:LEVel": "1.0"}
     v.set_info("scope", settings)
     v.show_capture(cap)
     v.zoom_to(-0.0005, 0.0005)
@@ -705,6 +706,7 @@ def test_channel_show_hide_preserves_ranges_and_restores(qtbot):
     assert v.channel_buttons[2].text() == "CH2"
     assert v.channel_buttons[2].toolTip() == "Show or hide CH2"
     assert v.channel_visible(1) and v.channel_visible(2)
+    assert v.level_marker.isVisible() and v.level_marker.value() == pytest.approx(1.0)
 
     x_before = v.plot.getPlotItem().vb.viewRange()[0]
     y1_before = v.plot.getPlotItem().vb.viewRange()[1]
@@ -716,6 +718,7 @@ def test_channel_show_hide_preserves_ranges_and_restores(qtbot):
     assert not v.channel_buttons[2].isChecked()
     assert not v.curves[2].isVisible()
     assert not v.bands[2].isVisible()
+    assert not v.level_marker.isVisible()
     assert v.curves[1].isVisible() and v.bands[1].isVisible()
     assert "CH2 (V)" not in v.readout_text()
     assert "CH1 (V)" in v.readout_text()
@@ -730,6 +733,7 @@ def test_channel_show_hide_preserves_ranges_and_restores(qtbot):
     assert v.channel_visible(2)
     assert v.channel_buttons[2].isChecked()
     assert v.curves[2].isVisible() and v.bands[2].isVisible()
+    assert v.level_marker.isVisible()
     assert "CH2 (V)" in v.readout_text()
     assert "CH2 (V)" in v.plot.getAxis("right").labelText
     assert v.plot.getAxis("right").style["showValues"] is True
@@ -988,4 +992,68 @@ def test_diff_fit_covers_ch1_and_diff(qtbot):
     v.fit()
     y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
     assert y0 <= -10.0 and y1 >= 2.0
+
+
+# ---- Z3 & R2/R3: Fluke zero-marker positions and review fixes -----------------------------------------
+
+def test_fluke_scope_view_follows_zero_markers_and_diff_uses_ch1_divisions(qtbot):
+    from freescope.desk.plot import division_range
+
+    tr1 = Trace(1, np.array([0.1, 0.6, 1.1, 0.6]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
+    tr2 = Trace(2, np.array([-2.0, 0.0, 2.0, 0.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
+    cap = Capture({1: tr1, 2: tr2}, True)
+
+    # Without position: centred on 0 V
+    s_no_pos = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                ":CHANnel1:SCALe": "0.2", ":CHANnel2:SCALe": "2.0"}
+    assert division_range(tr1, s_no_pos) == pytest.approx((-0.8, 0.8))
+
+    # A at -3 div (200 mV/div) -> (-0.2, 1.4); B at +1 div (2 V/div) -> (-10, 6)
+    s_pos = {**s_no_pos, ":CHANnel1:POSition": "-3", ":CHANnel2:POSition": "1"}
+    assert division_range(tr1, s_pos) == pytest.approx((-0.2, 1.4))
+    assert division_range(tr2, s_pos) == pytest.approx((-10.0, 6.0))
+
+    # Hantek branch (tr.vdiv > 0) ignores :POSition
+    hantek_tr = Trace(1, np.array([0.0, 1.0]), 1e6, 0.5, -0.25)
+    assert division_range(hantek_tr, {":CHANnel1:POSition": "-3"}) == pytest.approx((-1.75, 2.25))
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_capture_info("Fluke 123 A+B", cap, s_pos)
+    v.show_capture(cap)
+    left_lo, left_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    right_lo, right_hi = v.vb2.viewRange()[1]
+    assert -0.25 <= left_lo <= -0.19 and 1.39 <= left_hi <= 1.45
+    assert -10.4 <= right_lo <= -9.9 and 5.9 <= right_hi <= 6.4
+
+    # Difference trace in Scope view uses CH1's shifted divisions (even with A hidden)
+    v.diff_button.click()
+    v.set_channel_visible(1, False)
+    diff_lo, diff_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert diff_lo == pytest.approx(left_lo) and diff_hi == pytest.approx(left_hi)
+
+    # Fit signals is unaffected by zero-marker positions
+    v.set_channel_visible(1, True)
+    v.diff_button.click()
+    v.fit()
+    fit_lo, fit_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert fit_lo > 0.0 and fit_hi < 1.3
+
+
+def test_unknown_channel_visibility_and_diff_curve_name_after_set_info(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+
+    # R2: unknown channel numbers are skipped without KeyError
+    v.set_channel_visible(3, False)
+    v.set_channel_visible(3, True)
+
+    # R3: diff_curve.opts["name"] updates when set_info() changes channel labels
+    v.diff_button.click()
+    assert v.diff_curve.opts["name"] == "CH1 − CH2"
+    v.set_info("meter", FLUKE_SETTINGS)
+    assert v.diff_curve.opts["name"] == "A − B"
+    v.flip_button.click()
+    assert v.diff_curve.opts["name"] == "B − A"
 

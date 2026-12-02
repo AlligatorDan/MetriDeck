@@ -810,3 +810,27 @@ def test_help_copy_in_the_temp_folder_is_named_for_freescope(monkeypatch, tmp_pa
     path = win_mod._help_file_path()
     assert path == folder / f"freescope_help_{app_version()}.html"
     assert "WinUSB" in path.read_text(encoding="utf-8")
+
+
+def test_desk_status_bar_keeps_height_when_buttons_toggle(made, qtbot):
+    win, _, _ = made
+    win.setFixedSize(1024, 700)
+    win.show()
+    QApplication.processEvents()
+    central_h = win.centralWidget().height()
+    bar_h = win.statusBar().height()
+    desk_h = win.desk_status.height()
+
+    win.desk_status.set_state("amber", "In use by notebook (PID 99)", buttons=True)
+    QApplication.processEvents()
+    assert win.desk_status.ask_button.isVisible() and win.desk_status.override_button.isVisible()
+    assert win.centralWidget().height() == central_h
+    assert win.statusBar().height() == bar_h
+    assert win.desk_status.height() == desk_h
+
+    win.desk_status.set_state("green", "Free", buttons=False)
+    QApplication.processEvents()
+    assert not win.desk_status.ask_button.isVisible() and not win.desk_status.override_button.isVisible()
+    assert win.centralWidget().height() == central_h
+    assert win.statusBar().height() == bar_h
+    assert win.desk_status.height() == desk_h

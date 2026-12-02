@@ -508,14 +508,15 @@ DC staircase on A from −1.4 to −2.5 V in 12 steps; 500 mV/div, DC, zero at t
 - **The meter sometimes mishears a command.** Over 15 back-to-back sessions (open, `IS`, `QM` ×4, twice, `QS`, close) about one query per session got acknowledge 1 (its ack came about 0.1 s late instead of 0.02 s), and in 4 of 15 one query got no acknowledge at all: three times the first command after `PC 19200`, once in mid-session after a `QM`. The meter then waits for the rest of the command until ESC. 160 raw `PC` switches and 200 raw `IS` queries in a row, and 48 raw open/switch/close cycles, had no such error, so it seems to come with the meter being busy after `QM` and `QS` rather than with the switch itself. FreeScope therefore proves each new speed with an `IS` (ESC and again on failure), and resends a read-only query, after ESC, when its acknowledge has not come within 2 s, as it already did after acknowledge 1. With that, 35 sessions and 175 queries had no failure (12 recoveries). It is not the owner's external switch-mode supply: the same 35-session run (open, `IS`, `QM` ×4, twice, `QS`, close) on battery alone had 43 acknowledges 1 and 8 unanswered commands in 744 (6.9 %), and with the supply connected 67 and 8 in 770 (9.7 %); no failures either way. Actions are not resent; `ST` is not either, since a refused `ST` replaces the error word it was asked for.
 - **Pacing the bytes stops the mishearing.** Sending each command one byte at a time, about 15 ms apart (a 10 ms sleep lasts about 15 ms on Windows with Python 3.10), gave 0 errors in 600 commands at 19200 baud, against 7 to 10 % of commands misheard when they were sent whole; at 1200 baud it gave 0 in 401. FreeScope now sends every command that way (a `PS` block and ESC are written whole), which costs about 0.1 s for a six-byte command. The retry after acknowledge 1 and after silence stays as a safeguard.
 
-## F5b. Setup nodes (mapped on 2026-11-30)
+## F5b. Setup nodes (mapped on 2026-11-30 and 2026-12-02)
 
-The owner changed one setting at a time on the meter while FreeScope read `QS` before and after; the 17 blocks are in `tests/fluke/setup_map/` (`00_trend_on_baseline.bin` … `16_restored_owner.bin`, named for the change). Node numbers are the ids in the `QS` reply; bytes are counted from the start of the node's data.
+The owner changed one setting at a time on the meter while FreeScope read `QS` before and after; the 18 blocks are in `tests/fluke/setup_map/` (`00_trend_on_baseline.bin` … `16_restored_owner.bin`, plus `17_positions_a-3_b-3.bin` mapped on 2026-12-02 with both zero markers moved via the meter's MOVE menu). Node numbers are the ids in the `QS` reply; bytes are counted from the start of the node's data.
 
 | Node | What changed it | Reading |
 |---|---|---|
 | 10 / 20 | A / B on and off, A coupling | bit 0x80: channel on; bit 0x40: AC coupled (else DC). Seen 0x80, 0xC0, 0x00. Both places on the meter that set A's coupling (the menu's AC/DC and the A meter options' "AC only" / "AC+DC") change this one bit. |
 | 11 | A probe 1:1 → 10:1 | 0x01 = 1:1, 0x03 = 10:1. Node 21 (B) held 0x01 throughout. |
+| 13 / 23 | A / B zero-marker position (MOVE menu) | 2-byte big-endian signed 16-bit count; `252` counts = 1 vertical division, positive above screen centre, independent of V/div range (changing A from 100 mV/div to 200 mV/div left node 13 unchanged). B sat 2 counts (0.008 div, 0.16 px) above A's grid, so FreeScope uses `count / 252` for both. Since waveform samples are absolute volts (`y_zero = 0`), 0 V sits at `position` divisions above centre and the 8-division screen runs from `(−4 − position) × V/div` to `(4 − position) × V/div`. `QP` screenshots confirm the direction (+1 div put A 20 px above centre; −3 div put both 60 px below). |
 | 14 / 24 | A / B range | byte 1: 0x04, 0x08 or 0x10 = 0.5, 1 or 2; byte 2: a signed power of ten. Volts per division = that × 10^byte 2, before the probe factor (the screen showed 2 V/div for 200 mV × 10:1). Seen: 500 mV, 1 V, 2 V, 5 V, 200 mV. |
 | 31 | TrendPlot on → off | byte 0 bit 0x20 set while TrendPlot ran (20 01 00 → 00 01 00). Node 110 also went 00 03 → 00 00. |
 | 101 | trigger slope | byte 1 bit 0x80: rising (0xA8 rising, 0x28 falling). |
@@ -525,7 +526,22 @@ The owner changed one setting at a time on the meter while FreeScope read `QS` b
 | 12 | measurement functions | byte 1 was 0x01 for volts and 0x03 for ohms; bytes 3–5 changed with B on and off. Not decoded beyond that. |
 | 130 | — | the closing node: the annotation text FreeScope already shows. |
 
-Not identified, listed as follow-ups: nodes 13 and 23 (changed by the trip through ohms mode; perhaps trace positions), 17 and 27 (rewritten by every `PS`), 110 (with TrendPlot), 115 (00 → 01 after ohms mode and stayed), B's probe (node 21 presumably, never changed), and every value of a known node that was not seen. Switching to ohms mode also turned B off, changed the timebase and reset the trigger slope and level; choosing V DC again went back to scope mode.
+Zero-marker mapping (2026-12-02):
+
+| Marker | Count | Hex | Divisions |
+|---|---|---|---|
+| A centre | 0 | `0000` | 0 |
+| A +1 | 252 | `00fc` | +1 |
+| A +2 | 504 | `01f8` | +2 |
+| A −1 | −252 | `ff04` | −1 |
+| A −3 | −756 | `fd0c` | −3 |
+| B "centre" | 2 | `0002` | ≈ 0 |
+| B +1 | 254 | `00fe` | ≈ +1 |
+| B +2 | 506 | `01fa` | ≈ +2 |
+| B −1 | −250 | `ff06` | ≈ −1 |
+| B −3 | −754 | `fd0e` | ≈ −3 |
+
+Not identified, listed as follow-ups: nodes 17 and 27 (rewritten by every `PS`), 110 (with TrendPlot), 115 (00 → 01 after ohms mode and stayed), B's probe (node 21 presumably, never changed), and every value of a known node that was not seen. Switching to ohms mode also turned B off, changed the timebase and reset the trigger slope and level; choosing V DC again went back to scope mode.
 
 ## F6. Not yet verified on the real meter
 
