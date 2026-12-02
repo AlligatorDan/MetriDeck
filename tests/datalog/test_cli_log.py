@@ -265,33 +265,45 @@ def test_cli_log_ctrl_c_exit_0(service, tmp_path, monkeypatch):
     assert service.clients() == []                            # the meter and the scope were both closed
 
 
-def test_cli_log_does_not_block_other_clients(service, tmp_path):
+def test_cli_log_does_not_block_other_clients(service, tmp_path, monkeypatch):
     """A log holds each instrument for one row and gives it back: while it is still running, another
-    client connects and measures together inside one interval."""
+    client connects and measures together inside one interval. Readiness comes from the runner's
+    post-commit `on_row`: what the CSV happens to hold says nothing about the writer's commit point,
+    and a row that is visible can still be rolled back."""
     out = tmp_path / "logs"
-    interval_s, rows = 2.0, 4
+    interval_s = 2.0
     results: list = []
+    first_row = threading.Event()
+    runners: list = []
+    real_runner = cli.LogRunner
+
+    class SignallingRunner(real_runner):
+        """The runner with a bell on the callback that reports a row the writer has already committed."""
+
+        def __init__(self, *args, on_row=None, **kwargs):
+            def reported(row: dict) -> None:
+                if on_row is not None:
+                    on_row(row)
+                first_row.set()
+
+            super().__init__(*args, on_row=reported, **kwargs)
+            runners.append(self)
+
+    monkeypatch.setattr(cli, "LogRunner", SignallingRunner)
     thread = threading.Thread(target=lambda: results.append(
-        run_log("--read", "hantek:ch1.freq", "--every", str(interval_s), "--rows", str(rows),
-                "--out", str(out))))
-
-    def first_row_committed() -> bool:
-        """The log is past its startup and between rows once its first row has reached the CSV."""
-        csvs = list(out.glob("*.csv"))
-        try:
-            return bool(csvs) and len(csvs[0].read_text(encoding="utf-8").splitlines()) >= 2
-        except OSError:                                     # the writer may be mid-line: look again
-            return False
-
+        run_log("--read", "hantek:ch1.freq", "--every", str(interval_s), "--rows", "999", "--out", str(out))))
     thread.start()
     try:
-        _wait_until(first_row_committed, "the log never committed a row")
+        assert first_row.wait(15), "the log never committed a row"
         started = time.monotonic()
-        with Scope.open(kind="client", share=True, name="other") as other:
+        # `wait_s` bounds the second client's wait: a log that hogged the scope fails this test, not hangs it
+        with Scope.open(kind="client", share=True, name="other", wait_s=10) as other:
             value = other.measure(1, "freq", invalid="none")["freq"]
         took = time.monotonic() - started                   # connecting and measuring, together
-        assert thread.is_alive(), "the log had already ended when the other client measured"
+        assert thread.is_alive(), "the log had ended before the measurement finished"
     finally:
+        for runner in runners:                              # the log runs until this test says otherwise
+            runner.stop()
         thread.join(30)
         assert not thread.is_alive()
 
@@ -299,7 +311,7 @@ def test_cli_log_does_not_block_other_clients(service, tmp_path):
     assert took < interval_s, f"connecting and measuring took {took:.2f} s, a whole interval"
     assert results and results[0].exit_code == 0, results[0].stderr if results else "the log never ran"
     _, sidecar, _ = log_files(out)
-    assert sidecar["rows"] == rows
+    assert sidecar["stop_reason"] == "stopped" and sidecar["rows"] >= 1
 
 
 @pytest.mark.parametrize("failure, code", [(RuntimeError("the runner could not be built"), 2),
@@ -335,6 +347,17 @@ def test_cli_log_fake_needs_no_service(configured, tmp_path):
 
 # ---- what the global options may say about a log ---------------------------------------------------------------
 
+def test_the_hardware_guard_is_in_place():
+    """The `conftest.py` guard is live for this test too, so nothing here can reach the bench - not a
+    red test, and not a re-added direct path. It checks the openers rather than calling them: were it to
+    call them and the guard had gone, it would be the thing that reached the hardware."""
+    import pyvisa
+    import serial
+
+    assert getattr(pyvisa.ResourceManager, "refuses_hardware", "") == "pyvisa: a USB/VISA scan or open"
+    assert getattr(serial.Serial, "refuses_hardware", "") == "pyserial: a COM port"
+
+
 def test_cli_log_ignores_an_unknown_instrument_option(tmp_path):
     """An `-i` the log does not use cannot veto it: a preset saves even if the name means nothing."""
     preset = tmp_path / "p.json"
@@ -355,14 +378,33 @@ def test_cli_log_runs_with_an_unrelated_instrument_option(service, tmp_path):
     assert service.bench.asked == [] and service.clients() == []
 
 
+@pytest.fixture
+def refused_opens(monkeypatch):
+    """The CLI's own open entry points, recorded and refused. The service's own assertions cannot see a
+    direct connection - it goes around the service - so the call itself is what this watches for."""
+    calls: list[str] = []
+
+    def refuse(what: str):
+        def opener(*args, **kwargs):
+            calls.append(what)
+            raise AssertionError(f"the CLI tried to open {what}")
+        return classmethod(opener)
+
+    monkeypatch.setattr(cli.Scope, "open", refuse("the scope"))
+    monkeypatch.setattr(cli.Fluke123, "connect", refuse("a meter"))
+    return calls
+
+
 @pytest.mark.parametrize("ref", ["hantek:ch1.freq", "fluke123:A.main"])
-def test_cli_log_direct_is_refused(service, tmp_path, ref):
+def test_cli_log_direct_is_refused(service, tmp_path, refused_opens, ref):
     """Ruling L9: a log always goes through the shared service, so `--direct` is refused before anything
-    is opened - no connection, no instrument traffic, no log files."""
+    is opened - no instrument asked for, no connection, no instrument traffic, no log files. The
+    `conftest.py` guard is the backstop: neither pyvisa nor pyserial may be reached either."""
     out = tmp_path / "logs"
     r = CliRunner().invoke(main, ["--direct", "log", "--read", ref, "--every", "0.2", "--rows", "1",
                                   "--out", str(out)])
     assert r.exit_code == 2, r.stdout + r.stderr
+    assert refused_opens == [], f"the log asked for {refused_opens}"      # the sharpest witness: no open
     assert "direct" in r.stderr
     assert not out.exists()
     assert service.clients() == [] and service.bench.asked == [] and service.hantek.log == []
