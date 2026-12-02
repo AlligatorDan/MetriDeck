@@ -17,6 +17,7 @@ from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, Si
 
 from ..errors import DsoError, FlukeRejected, Preempted, ScopeBusy
 from ..instruments.fluke import Fluke123
+from ..instruments.fluke.setup_map_123 import active_channels
 from ..instruments.registry import InstrumentConfig, load_instruments, normalize_port
 from .worker import Cancelled, ScopeWorker, is_outage
 
@@ -40,19 +41,6 @@ def _panel_settings(settings: dict) -> dict[str, str]:
     """Extract the meter's decoded settings from a capture's combined settings dict."""
     return {str(k): str(v) for k, v in settings.items()
             if k not in _RECORD_ONLY_KEYS and not str(k).startswith(":")}
-
-
-def _active_channels(settings: dict[str, str]) -> str:
-    """Pick the meter channels ("A", "B", "AB", or "" when both are off) from decoded QS settings."""
-    a = str(settings.get("A", "")).strip().lower()
-    b = str(settings.get("B", "")).strip().lower()
-    if a == "off" and b == "off":
-        return ""
-    if a == "off":
-        return "B"
-    if b == "off":
-        return "A"
-    return "AB"
 
 
 def _waveform_input(command: str) -> str | None:
@@ -587,7 +575,7 @@ class FlukeWorker(QObject):
                         panel_live = _panel_settings(live_settings)
                         if panel_live:
                             self._emit(self.settings, panel_live)
-                        selected = _active_channels(live_settings)
+                        selected = active_channels(live_settings)
                         if not selected:
                             self._emit(self.capture_skipped, tag, "inputs A and B are off on the meter")
                             return

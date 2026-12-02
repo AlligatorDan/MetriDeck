@@ -18,16 +18,18 @@ def test_config_defaults_and_roundtrip(tmp_config, monkeypatch):
     assert cfg.theme == "dark"
     assert cfg.captures_dir == Path("X:/Redirected/Documents") / "FreeScope" / "captures"
     assert cfg.reports_dir == Path("X:/Redirected/Documents") / "FreeScope" / "reports"
+    assert cfg.logs_dir == Path("X:/Redirected/Documents") / "FreeScope" / "logs"
     assert cfg.report_sections == {} and cfg.window == {}
     cfg.theme = "light"
     cfg.captures_dir = Path("D:/caps")
+    cfg.logs_dir = Path("D:/logs")
     cfg.report_sections = {"stats": False}
     cfg.window = {"geometry": "abc"}
     cfg.save()
     raw = json.loads(tmp_config.read_text(encoding="utf-8"))
     assert raw["captures_dir"] == str(Path("D:/caps")) and raw["theme"] == "light"
     again = DeskConfig.load()
-    assert again.captures_dir == Path("D:/caps")
+    assert again.captures_dir == Path("D:/caps") and again.logs_dir == Path("D:/logs")
     assert (again.theme, again.report_sections, again.window) == ("light", {"stats": False}, {"geometry": "abc"})
 
 

@@ -122,6 +122,19 @@ def decode_positions(raw: bytes) -> dict[int, float]:
     return positions
 
 
+def active_channels(settings: dict[str, str]) -> str:
+    """Pick the meter channels ("A", "B", "AB", or "" when both are off) from decoded QS settings."""
+    a = str(settings.get("A", "")).strip().lower()
+    b = str(settings.get("B", "")).strip().lower()
+    if a == "off" and b == "off":
+        return ""
+    if a == "off":
+        return "B"
+    if b == "off":
+        return "A"
+    return "AB"
+
+
 def decode_settings(raw: bytes) -> dict[str, str]:
     """The settings in a whole `QS` reply (`Fluke123.setup().raw`), in a fixed order."""
     nodes = {node.id: node.data for node in parse_setup(raw)}

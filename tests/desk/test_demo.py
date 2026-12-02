@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 
 import numpy as np
 
@@ -13,6 +13,7 @@ def test_demo_isolation_and_sample(tmp_path, monkeypatch):
     cfg = demo.configure(tmp_path / "demo")
     assert cfg.captures_dir == tmp_path / "demo" / "captures"
     assert cfg.reports_dir == tmp_path / "demo" / "reports"
+    assert cfg.logs_dir == tmp_path / "demo" / "logs"
     assert cfg.path == tmp_path / "demo" / "desk.json"
     import os
     assert os.environ["FREESCOPE_SERVICE_DIR"] == str(tmp_path / "demo" / "service")

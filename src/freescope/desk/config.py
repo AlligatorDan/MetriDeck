@@ -51,6 +51,7 @@ def default_config_path() -> Path:
 class DeskConfig:
     captures_dir: Path = field(default_factory=lambda: _docs("captures"))
     reports_dir: Path = field(default_factory=lambda: _docs("reports"))
+    logs_dir: Path = field(default_factory=lambda: _docs("logs"))
     theme: str = "dark"                                   # "dark" | "light"
     report_sections: dict = field(default_factory=dict)   # empty = defaults
     window: dict = field(default_factory=dict)            # geometry etc.
@@ -66,7 +67,7 @@ class DeskConfig:
             return cfg
         if not isinstance(raw, dict):
             return cfg
-        for key in ("captures_dir", "reports_dir"):
+        for key in ("captures_dir", "reports_dir", "logs_dir"):
             if isinstance(raw.get(key), str) and raw[key]:
                 setattr(cfg, key, Path(raw[key]))
         if raw.get("theme") in ("dark", "light"):
@@ -80,6 +81,7 @@ class DeskConfig:
     def save(self) -> None:
         p = self.path if self.path is not None else default_config_path()
         data = {"captures_dir": str(self.captures_dir), "reports_dir": str(self.reports_dir),
+                "logs_dir": str(self.logs_dir),
                 "theme": self.theme, "report_sections": self.report_sections, "window": self.window}
         atomic_write_text(p, json.dumps(data, indent=2))
 

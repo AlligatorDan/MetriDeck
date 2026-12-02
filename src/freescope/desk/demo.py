@@ -1,4 +1,4 @@
-﻿"""Isolated first-run demonstration data and controls."""
+"""Isolated first-run demonstration data and controls."""
 from __future__ import annotations
 
 import json
@@ -46,6 +46,7 @@ def configure(root: Path, *, endpoint_dir: Path | None = None) -> DeskConfig:
     cfg = DeskConfig.load(root / "desk.json")
     cfg.captures_dir = root / "captures"
     cfg.reports_dir = root / "reports"
+    cfg.logs_dir = root / "logs"
     return cfg
 
 
