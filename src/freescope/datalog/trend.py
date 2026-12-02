@@ -206,8 +206,9 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     is how a log written by a program with nobody watching keeps its history (ruling L8).
 
     Writing the three files is one boundary: a failure or a Ctrl-C part-way through closes every handle it
-    opened, takes back what this call created and re-raises, so a half log is never left in the log folder for
-    the Library to list."""
+    opened, takes back what this call created and re-raises the failure that started it - a close that fails
+    afterwards is not allowed to replace that one - so a half log is never left in the log folder for the
+    Library to list."""
     wanted = _channels(channels)
     started = _naive(pc_now())
     records, statistics, meter_now, pc_at_clock = _download(meter, wanted, pc_now)
@@ -229,13 +230,12 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     journal_path = folder / f"{stem}.events.jsonl"
     sidecar_path = folder / f"{stem}.json"
     created = [csv_path]
+    journal_file = None
+    failed: BaseException | None = None               # what went wrong before the files were closed
     try:
-        with contextlib.ExitStack() as handles:
-            # every handle this call opens is handed to the stack, so it is closed on the way out of the block,
-            # whatever the failure order: Windows will not delete a file a handle of ours is still open on
-            handles.enter_context(csv_file)
-            journal_file = handles.enter_context(open(journal_path, "xb", buffering=0))
-            created.append(journal_path)                      # a log's journal, empty when there is nothing to say
+        try:
+            journal_file = open(journal_path, "xb", buffering=0)
+            created.append(journal_path)              # a log's journal, empty when there is nothing to say
             if notice is not None:
                 _write_line(journal_file, event_line("notice", {"instrument": _INSTRUMENT, "reason": notice}))
             journal_file.flush()
@@ -243,6 +243,25 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
             for line in lines:
                 _write_line(csv_file, line)
             csv_file.flush()
+        except BaseException as e:                    # a Ctrl-C or a full disk: known before the closes run
+            failed = e
+            raise
+        finally:
+            # both files are closed before anything is deleted: Windows will not remove a file it has open, and
+            # each close is attempted even if an earlier one failed. A close that fails while the download is
+            # already failing is noise - the first failure is what the caller hears, unchanged. A close that
+            # fails on its own is the failure, and is reported like any other write failure.
+            close_error: OSError | None = None
+            for file in (journal_file, csv_file):
+                if file is None:
+                    continue
+                try:
+                    file.close()
+                except OSError as e:
+                    if failed is None and close_error is None:
+                        close_error = e
+            if failed is None and close_error is not None:
+                raise close_error
         meta = {"format": 1, "kind": "trendplot", "name": name,
                 "started": started.isoformat(), "stopped": _naive(pc_now()).isoformat(),
                 "stop_reason": "downloaded", "rows": len(lines),
@@ -262,10 +281,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
                 "meter_clock": meter_now.isoformat(),
                 "stats": _stat_block(statistics, records, meter_now, shift, synced),
                 "journal": journal_path.name}
-        # claimed before it is written: `reserve_stem` granted this stem because no sidecar was there, so a
-        # sidecar this folder holds afterwards is this call's, even when the interrupt lands after `os.replace`
-        # claimed before it is written: `reserve_stem` granted this stem because no sidecar was there, so a
-        # sidecar this folder holds afterwards is this call's, even when the interrupt lands after `os.replace`
+        # the sidecar is claimed before it is written, which is what makes it safe to take back (see `_take_back`)
         created.append(sidecar_path)
         write_json_atomic(sidecar_path, meta)
     except BaseException as e:

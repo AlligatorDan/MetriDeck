@@ -467,6 +467,108 @@ def test_interrupted_after_the_sidecar_is_published_leaves_no_log(tmp_path, monk
     assert list(tmp_path.iterdir()) == []        # no orphan sidecar, and no CSV or journal either
 
 
+class StubbornClose:
+    """The CSV as `reserve_stem` hands it over, except its `close()` raises: a full disk can fail in the flush
+    `close` starts with. The real handle is closed first, so cleanup can still unlink - which is what the file
+    is only worth reporting for when nothing else went wrong."""
+
+    def __init__(self, file, *, why: str = "the close failed"):
+        self._file, self._why = file, why
+
+    def write(self, data) -> int:
+        return self._file.write(data)
+
+    def flush(self) -> None:
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+        raise OSError(5, self._why)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def test_a_close_error_does_not_replace_the_interrupt(tmp_path, monkeypatch):
+    """Ctrl-C part-way through the CSV, and the CSV's close then fails too: the person pressing Ctrl-C is told
+    what they did, not what the close cost. Both closes are still attempted, so nothing is left behind."""
+    a = record("A", step_s=1.0, minimum=[1.0, 2.0, 3.0], maximum=[2.0, 3.0, 4.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    real_reserve = trend_module.reserve_stem
+    written: list[str] = []
+
+    def reserve_with_a_bad_close(folder, started, name):
+        stem, file = real_reserve(folder, started, name)
+        return stem, StubbornClose(file)
+
+    def interrupted(file, line: str) -> None:
+        written.append(line)
+        if len(written) == 3:                        # the header and one row got through; this one is cut short
+            raise KeyboardInterrupt
+        trend_module._write_line(file, line)
+
+    monkeypatch.setattr(trend_module, "reserve_stem", reserve_with_a_bad_close)
+    monkeypatch.setattr(trend_module, "_write_line", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):           # not LogWriteError from the close
+        save(meter, tmp_path, "A")
+
+    assert len(written) == 3
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_close_error_on_its_own_is_the_failure_reported(tmp_path, monkeypatch):
+    """Nothing else went wrong and only the close failed: that close is the failure, and it is reported as
+    the cause of the `LogWriteError`. The half log is taken back all the same."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    real_reserve = trend_module.reserve_stem
+
+    def reserve_with_a_bad_close(folder, started, name):
+        stem, file = real_reserve(folder, started, name)
+        return stem, StubbornClose(file)
+
+    monkeypatch.setattr(trend_module, "reserve_stem", reserve_with_a_bad_close)
+
+    with pytest.raises(trend_module.LogWriteError, match="the close failed") as raised:
+        save(meter, tmp_path, "A")
+
+    assert isinstance(raised.value.__cause__, OSError)
+    assert "the close failed" in str(raised.value.__cause__)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_first_of_two_close_failures_is_the_one_reported(tmp_path, monkeypatch):
+    """A full disk can fail the last flush of each file, so both closes can fail. Each is still attempted, so
+    nothing is left open on Windows, and the first of them is the failure the caller is told about."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    real_reserve = trend_module.reserve_stem
+    real_open = open
+
+    def reserve_with_a_bad_close(folder, started, name):
+        stem, file = real_reserve(folder, started, name)
+        return stem, StubbornClose(file, why="the CSV close failed")
+
+    def open_with_a_bad_journal(path, *args, **kwargs):
+        file = real_open(path, *args, **kwargs)
+        if str(path).endswith(".events.jsonl"):
+            return StubbornClose(file, why="the journal close failed")
+        return file
+
+    monkeypatch.setattr(trend_module, "reserve_stem", reserve_with_a_bad_close)
+    monkeypatch.setattr("builtins.open", open_with_a_bad_journal)
+
+    with pytest.raises(trend_module.LogWriteError, match="the journal close failed") as raised:
+        save(meter, tmp_path, "A")
+
+    assert "the CSV close failed" not in str(raised.value)   # the CSV's close was attempted, and its noise dropped
+    assert list(tmp_path.iterdir()) == []                    # both handles were closed, so both files went
+
+
 # ---- the statistics -----------------------------------------------------------------------------------------
 
 def test_stats_across_midnight(tmp_path):
