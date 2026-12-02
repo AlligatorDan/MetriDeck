@@ -324,6 +324,8 @@ class CaptureTab(QWidget):
         self._bench_saving: object = None   # its save task, while that record is being written
         self._closing = False               # closing: a save may still be on its way after `shutdown`
         self._last_capture = None           # the capture this panel last took, for the bench lane to show
+        self._last_capture_name: str | None = None
+        self._last_capture_settings: dict | None = None
         self._apply.connect(worker.apply_settings)
         if hasattr(worker, "set_live_session"):
             self._live_with_session.connect(worker.set_live_session)
@@ -924,6 +926,14 @@ class CaptureTab(QWidget):
         """The capture this panel took last, still in memory for the bench lane to show."""
         return self._last_capture
 
+    @property
+    def last_capture_name(self) -> str | None:
+        return self._last_capture_name
+
+    @property
+    def last_capture_settings(self) -> dict | None:
+        return self._last_capture_settings
+
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this scope, in the panel's own words."""
         parts = []
@@ -1036,6 +1046,8 @@ class CaptureTab(QWidget):
         self._set_capturing(False, saving=True)        # the transfer is over: no Cancel any more
         self._last_capture = cap
         name = self.name_edit.text().strip() or DEFAULT_NAME
+        self._last_capture_name = name
+        self._last_capture_settings = dict(settings)
         kwargs = dict(name=name, notes=self.notes_edit.text(), settings=settings, client=CLIENT)
         if self._bench_tag is not None:
             kwargs["group"] = self._bench_group       # one record, written once, already knowing its group
@@ -1077,6 +1089,8 @@ class CaptureTab(QWidget):
         if record is not None:
             self._next_name(record.name)      # only now: a failed save keeps the name the user typed
         if not live_save and self._current_live is None:
+            self._last_capture_name = name
+            self._last_capture_settings = record.settings if record is not None else None
             self.view.set_capture_info(name, cap, record.settings if record is not None else None)
             self.view.show_capture(cap)
         if record is not None:

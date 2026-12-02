@@ -1322,3 +1322,83 @@ def test_flip_button_uses_glyph_only_when_font_supports_it(qtbot):
     finally:
         for fid in added:
             QFontDatabase.removeApplicationFont(fid)
+
+
+# ---- F8: decimation keeps final partial block and NaN-aware extrema -------------------------------
+
+def test_band_decimation_includes_final_partial_block_and_nan_blocks(qtbot):
+    from freescope.desk.plot import MAX_PAIRS
+
+    n = MAX_PAIRS + 1                               # 20,001: final sample sits in a 1-sample partial block
+    lo = np.zeros(n)
+    hi = np.zeros(n)
+    mid = np.zeros(n)
+    lo[0], hi[0] = np.nan, np.nan                   # block 0 has a NaN and finite extrema
+    lo[1], hi[1] = -12.0, 35.0
+    lo[2:4], hi[2:4] = np.nan, np.nan               # block 1 is all-NaN: must remain a gap
+    lo[-1], hi[-1] = 42.0, 42.0                     # only 42 V peak is the final sample
+
+    cap = Capture({1: Trace(1, mid, 1e6, 0.0, 0.0, unit="V", envelope=(lo, hi))}, True)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(cap)
+
+    _bx, by = v.bands[1].getData()
+    assert np.isnan(by).any()
+    finite_by = by[np.isfinite(by)]
+    assert finite_by.max() == 42.0
+    assert finite_by.min() == -12.0
+    assert 35.0 in finite_by
+
+    v.fit()
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y0 <= -12.0 and y1 >= 42.0
+
+
+def test_diff_decimation_includes_final_partial_block_and_nan_extrema(qtbot):
+    from freescope.desk.plot import MAX_PAIRS
+
+    n = 2 * MAX_PAIRS + 1                           # 40,001: k=3, m=13,333, rem=2
+    v1 = np.zeros(n)
+    v2 = np.zeros(n)
+    v2[0] = np.nan                                  # block 0: NaN at 0, +77 V at 1
+    v1[1] = 77.0
+    v1[30:80] = np.nan                              # multi-block all-NaN gap: stays NaN in rendered curve
+    v1[-1] = 99.0                                   # final partial block: 99 V at the end
+
+    tr1 = Trace(1, v1, 1e6, 1.0, 0.0, unit="V")
+    tr2 = Trace(2, v2, 1e6, 1.0, 0.0, unit="V")
+    cap = Capture({1: tr1, 2: tr2}, True)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(cap)
+    v.diff_button.click()
+    v.fit()
+
+    _dx, dy = v.diff_curve.getData()
+    assert np.isnan(dy).any()
+    finite_dy = dy[np.isfinite(dy)]
+    assert finite_dy.max() == 99.0
+    assert 77.0 in finite_dy
+
+    _y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y1 >= 99.0
+
+    # Undecimated cursor values at sample 0 (NaN), sample 1 (77 V), and last sample (99 V)
+    t0 = -tr1.trigger_index / tr1.srate
+    t1 = (1 - tr1.trigger_index) / tr1.srate
+    t_last = (n - 1 - tr1.trigger_index) / tr1.srate
+    v.set_cursors(t0, t1)
+    assert "–" in v.readout_text() and "77.00 V" in v.readout_text()
+    v.set_cursors(t1, t_last)
+    assert "99.00 V" in v.readout_text()
+
+    # Single-channel curve decimation also keeps both 77 V and 99 V in curve.getData() and Fit
+    v_single = WaveformView()
+    qtbot.addWidget(v_single)
+    v_single.show_capture(Capture({1: Trace(1, v1.copy(), 1e6, 1.0, 0.0)}, True))
+    v_single.fit()
+    _cx, cy = v_single.curves[1].getData()
+    assert np.isnan(cy).any()
+    assert np.nanmax(cy) == 99.0 and 77.0 in cy[np.isfinite(cy)]
+    assert v_single.plot.getPlotItem().vb.viewRange()[1][1] >= 99.0

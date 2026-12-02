@@ -318,9 +318,9 @@ class AnalyseTab(QWidget):
         """What this channel is measured in: 'V' on the scope, 'A' or '°C' on a meter."""
         if ch is None:
             ch = self.channel_combo.currentData()
-        if self._cap is None or ch is None or int(ch) not in self._cap.traces:
+        if self._cap is None or not isinstance(ch, int) or isinstance(ch, bool) or ch not in self._cap.traces:
             return "V"
-        return self._cap.traces[int(ch)].unit
+        return self._cap.traces[ch].unit
 
     def _field_unit(self, field_unit: str) -> str:
         """A field's unit: the ones written for volts mean whatever the channel is measured in."""
@@ -446,13 +446,17 @@ class AnalyseTab(QWidget):
             if not isinstance(e, dict):
                 continue
             ch = e.get("channel")
-            label = qty.short_channel_label(int(ch), settings) if isinstance(ch, int) else None
-            item = QListWidgetItem(qty.describe(e.get("tool"), e.get("params"), ch, label=label))
-            detail = qty.describe_params(e.get("params"), self._unit(ch))
+            is_int_ch = isinstance(ch, int) and not isinstance(ch, bool)
+            label = qty.short_channel_label(ch, settings) if is_int_ch else None
+            tool = e.get("tool")
+            tool_name = tool if isinstance(tool, str) else str(tool or "unknown")
+            params = e.get("params") if isinstance(e.get("params"), dict) else None
+            item = QListWidgetItem(qty.describe(tool_name, params, ch, label=label))
+            detail = qty.describe_params(params, self._unit(ch) if is_int_ch else "V")
             if detail:
                 item.setText(f"{item.text()} ({detail})")
             item.setData(Qt.UserRole, e)
-            item.setIcon(channel_icon(e.get("channel"), self._dark))
+            item.setIcon(channel_icon(ch if is_int_ch else None, self._dark))
             self.stored_list.addItem(item)
         self.remove_button.setEnabled(False)
 

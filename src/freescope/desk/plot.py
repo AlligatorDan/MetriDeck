@@ -17,7 +17,8 @@ import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLayoutItem,
-                               QPushButton, QScrollArea, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+from pyqtgraph.graphicsItems.PlotDataItem import PlotDataset
 
 from ..units import eng_scale
 from ..waveform import Capture, Trace
@@ -35,25 +36,69 @@ MAX_PAIRS = 20_000                                     # (min, max) pairs per ch
 NO_LIMIT = 1e307                                       # pyqtgraph's own "no limit" (None breaks log axes)
 
 
+def _block_extrema_indices(blocks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-row `(first_idx, second_idx)` of finite min and max in time order; all-NaN rows yield `(0, 0)`."""
+    lo_i = blocks.argmin(axis=1)
+    hi_i = blocks.argmax(axis=1)
+    bad = np.isnan(blocks[np.arange(len(blocks)), lo_i])
+    if bad.any():
+        bad_blocks = blocks[bad]
+        ok = ~np.isnan(bad_blocks).all(axis=1)
+        b_lo = np.zeros(len(bad_blocks), dtype=np.int64)
+        b_hi = np.zeros(len(bad_blocks), dtype=np.int64)
+        if ok.any():
+            b_lo[ok] = np.nanargmin(bad_blocks[ok], axis=1)
+            b_hi[ok] = np.nanargmax(bad_blocks[ok], axis=1)
+        lo_i[bad] = b_lo
+        hi_i[bad] = b_hi
+    return np.minimum(lo_i, hi_i), np.maximum(lo_i, hi_i)
+
+
+def _nan_block_extremum(blocks: np.ndarray, *, high: bool) -> np.ndarray:
+    """Per-row NaN-aware min (`high=False`) or max (`high=True`); all-NaN rows stay NaN."""
+    out = blocks.max(axis=1) if high else blocks.min(axis=1)
+    bad = np.isnan(out)
+    if bad.any():
+        bad_blocks = blocks[bad]
+        ok = ~np.isnan(bad_blocks).all(axis=1)
+        fixed = np.full(len(bad_blocks), np.nan, dtype=float)
+        if ok.any():
+            fn = np.nanmax if high else np.nanmin
+            fixed[ok] = fn(bad_blocks[ok], axis=1)
+        out = out.astype(float, copy=True)
+        out[bad] = fixed
+    return out
+
+
+def _select_extrema_indices(volts: np.ndarray, k: int) -> np.ndarray:
+    """Indices of per-block (min, max) pairs in time order, including any final partial block."""
+    n = len(volts)
+    m = n // k
+    rem = n - m * k
+    first, second = _block_extrema_indices(volts[: m * k].reshape(m, k))
+    base = np.arange(m) * k
+    idx = np.empty(2 * (m + (1 if rem else 0)), dtype=np.int64)
+    idx[0 : 2 * m : 2] = base + first
+    idx[1 : 2 * m : 2] = base + second
+    if rem:
+        tf, ts = _block_extrema_indices(volts[m * k:][None, :])
+        idx[-2] = m * k + int(tf[0])
+        idx[-1] = m * k + int(ts[0])
+    return idx
+
+
 def _display_data(tr: Trace) -> tuple[np.ndarray, np.ndarray]:
     """The trace for the screen: at most `MAX_PAIRS` (min, max) pairs, in time order within each block,
     and the time vector for those samples only.
 
     The raw record is never copied: `Trace.time_from_trigger` builds a new array on every access, and at
     the 8 M depth that is 64 MB per channel (twice per capture) on the GUI thread. The pairs keep the
-    true min/max envelope of the whole record, so no peak is lost."""
+    true min/max envelope of the whole record (including any final partial block), and NaN-aware
+    min/max ensures a NaN never hides finite extrema in its block while all-NaN blocks stay NaN."""
     n = len(tr.volts)
     if n <= 2 * MAX_PAIRS:
         return (np.arange(n) - tr.trigger_index) / tr.srate, tr.volts
-    k = -(-n // MAX_PAIRS)                       # the block size (ceil)
-    m = n // k
-    blocks = tr.volts[: m * k].reshape(m, k)     # a view: the record itself is not copied
-    lo_i, hi_i = blocks.argmin(axis=1), blocks.argmax(axis=1)
-    first = np.minimum(lo_i, hi_i)
-    second = np.maximum(lo_i, hi_i)
-    base = np.arange(m) * k
-    idx = np.empty(2 * m, dtype=np.int64)
-    idx[0::2], idx[1::2] = base + first, base + second
+    idx = _select_extrema_indices(tr.volts, -(-n // MAX_PAIRS))
     return (idx - tr.trigger_index) / tr.srate, tr.volts[idx]
 
 
@@ -66,16 +111,24 @@ def _time_span(tr: Trace) -> tuple[float, float]:
 def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """A min/max trace's band for the screen: at most `MAX_PAIRS` low and high points, and their times.
 
-    Each block keeps its own lowest low and highest high, so no peak is lost and the screen is never
-    handed the whole record (the same rule as `_display_data`)."""
+    Each block (including any final partial block) keeps its own lowest low and highest high using
+    NaN-aware extrema, so no peak is lost, gaps stay NaN, and the screen is never handed the whole
+    record (the same rule as `_display_data`)."""
     lo, hi = (np.asarray(a) for a in tr.envelope)
     n = len(lo)
     if n <= MAX_PAIRS:
         return (np.arange(n) - tr.trigger_index) / tr.srate, lo, hi
     k = -(-n // MAX_PAIRS)                            # the block size (ceil)
     m = n // k
+    rem = n - m * k
     t = (np.arange(m) * k + k // 2 - tr.trigger_index) / tr.srate
-    return t, lo[: m * k].reshape(m, k).min(axis=1), hi[: m * k].reshape(m, k).max(axis=1)
+    blo = _nan_block_extremum(lo[: m * k].reshape(m, k), high=False)
+    bhi = _nan_block_extremum(hi[: m * k].reshape(m, k), high=True)
+    if rem:
+        t = np.concatenate([t, np.array([(m * k + rem // 2 - tr.trigger_index) / tr.srate])])
+        blo = np.concatenate([blo, _nan_block_extremum(lo[m * k:][None, :], high=False)])
+        bhi = np.concatenate([bhi, _nan_block_extremum(hi[m * k:][None, :], high=True)])
+    return t, blo, bhi
 
 
 def trace_colours(dark: bool) -> dict[int, str]:
@@ -423,10 +476,53 @@ def _blend(colour: str, bg: str, strength: float) -> QColor:
     return QColor.fromRgbF(*(strength * x + (1 - strength) * y for x, y in zip(c.getRgbF()[:3], b.getRgbF()[:3])))
 
 
+class _PeakPlotDataItem(pg.PlotDataItem):
+    """PlotDataItem whose peak auto-downsampler keeps NaN-adjacent extrema and the final partial block."""
+
+    def _getDisplayDataset(self):
+        if self.opts["downsampleMethod"] != "peak" or not self.opts["autoDownsample"]:
+            return super()._getDisplayDataset()
+        prev = self._datasetDisplay
+        self.opts["autoDownsample"] = False
+        try:
+            res = super()._getDisplayDataset()
+        finally:
+            self.opts["autoDownsample"] = True
+        if res is None or res is prev:
+            return res
+        x, y = res.x, res.y
+        view = self.getViewBox()
+        vr = view.viewRect() if view is not None else None
+        if vr is not None and len(x) > 2:
+            dx = float(x[-1] - x[0]) / (len(x) - 1)
+            width = view.width()
+            if dx > 0 and width > 0:
+                ds_float = max(1.0, abs(vr.width() / dx / (width * self.opts["autoDownsampleFactor"])))
+                ds = int(ds_float) if math.isfinite(ds_float) else 1
+                if ds > 1 and len(y) > ds:
+                    idx = _select_extrema_indices(y, ds)
+                    res = PlotDataset(x[idx], y[idx], res.xAllFinite, res.yAllFinite, res.connect)
+                    self._datasetDisplay = res
+        return res
+
+
+class _CompactPlotWidget(pg.PlotWidget):
+    """PlotWidget for bench lanes: smaller minimum height and sizeHint so two lanes fit at 1280x800."""
+
+    def sizeHint(self) -> QSize:
+        return QSize(480, 175)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(200, 130)
+
+
 class WaveformView(QWidget):
-    def __init__(self) -> None:
+    def __init__(self, *, compact: bool = False) -> None:
         super().__init__()
-        self.plot = pg.PlotWidget()
+        self._compact = bool(compact)
+        self.plot = _CompactPlotWidget() if self._compact else pg.PlotWidget()
+        if self._compact:
+            self.plot.setMinimumHeight(130)
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.setLabel("bottom", "Time, 0 = trigger", units="s")
         item = self.plot.getPlotItem()
@@ -490,6 +586,12 @@ class WaveformView(QWidget):
         self._readout_scroll.setWidget(self.readout)
         self._readout_scroll.horizontalScrollBar().rangeChanged.connect(self._sync_readout_height)
         self._readout_scroll.hide()
+        self._compact_readout = QLabel()
+        self._compact_readout.setWordWrap(False)
+        self._compact_readout.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._compact_readout.setFont(self._readout_value_font)
+        self._compact_readout.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._compact_readout.hide()
         self._show_label = QLabel("Show:")
         self._show_label.hide()
         self._channel_buttons_layout = QHBoxLayout()
@@ -524,6 +626,7 @@ class WaveformView(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.plot, 1)
         lay.addWidget(self._readout_scroll)
+        lay.addWidget(self._compact_readout)
         show_group = QHBoxLayout()
         show_group.setContentsMargins(0, 0, 0, 0)
         show_group.setSpacing(4)
@@ -628,6 +731,7 @@ class WaveformView(QWidget):
         self._label_axes()
         self._place_level_marker()
         self._style_readout_headers()
+        self._compact_readout.setStyleSheet(f"color: {self._fg};")
 
     def _style_channel_buttons(self) -> None:
         for ch, btn in self.channel_buttons.items():
@@ -775,7 +879,7 @@ class WaveformView(QWidget):
         if self._diff_active():
             self._diff_trace = _compute_diff_trace(self._traces[1], self._traces[2], flipped=self._diff_flipped)
             if self.diff_curve is None:
-                self.diff_curve = pg.PlotDataItem(connect="finite")
+                self.diff_curve = _PeakPlotDataItem(connect="finite")
                 self.diff_curve.setDownsampling(auto=True, method="peak")
                 self.diff_curve.setClipToView(True)
                 self._views[1].addItem(self.diff_curve)
@@ -953,13 +1057,14 @@ class WaveformView(QWidget):
             view = self._views.get(ch, self._views[1])
             curve = self.curves.get(ch)
             if curve is None:
-                curve = pg.PlotDataItem(pen=pg.mkPen(self.colours.get(ch, "#888888"), width=1), name=f"CH{ch}")
+                curve = _PeakPlotDataItem(pen=pg.mkPen(self.colours.get(ch, "#888888"), width=1), name=f"CH{ch}",
+                                          connect="finite")
                 curve.setDownsampling(auto=True, method="peak")
                 curve.setClipToView(True)
                 view.addItem(curve)
                 self.curves[ch] = curve
             t, v = _display_data(tr)          # decimated: the raw record is never copied here
-            curve.setData(t, v, skipFiniteCheck=True)
+            curve.setData(t, v, skipFiniteCheck=bool(np.isfinite(v).all()))
             if tr.envelope is None:
                 finite = v[np.isfinite(v)]
                 if len(finite):
@@ -980,8 +1085,9 @@ class WaveformView(QWidget):
                     view.addItem(band)
                     self.bands[ch] = band
                 bt, blo, bhi = _band_data(tr)
+                band_finite = bool(np.isfinite(blo).all() and np.isfinite(bhi).all())
                 band.setData(np.concatenate([bt, bt[::-1]]), np.concatenate([bhi, blo[::-1]]),
-                             skipFiniteCheck=True)
+                             skipFiniteCheck=band_finite)
         self._sync_channel_buttons()
         self._sync_diff_buttons()
         self._update_diff_trace()
@@ -1131,6 +1237,9 @@ class WaveformView(QWidget):
         self._readout_rows = []
         self.readout.hide()
         self._readout_scroll.hide()
+        self._compact_readout.clear()
+        self._compact_readout.setToolTip("")
+        self._compact_readout.hide()
 
     def _sync_readout_height(self, *_a) -> None:
         if not self._readout_rows:
@@ -1191,9 +1300,14 @@ class WaveformView(QWidget):
         self._readout_grid.setColumnStretch(total_cols, 1)
         self._readout_rows = rows
         self._style_readout_headers()
-        self.readout.show()
-        self._readout_scroll.show()
-        self._sync_readout_height()
+        if self._compact:
+            self.readout.hide()
+            self._readout_scroll.hide()
+            self._compact_readout.show()
+        else:
+            self.readout.show()
+            self._readout_scroll.show()
+            self._sync_readout_height()
 
     def readout_text(self) -> str:
         """Plain-text table of the cursor readout, one tab-separated line per row ('' when empty)."""
@@ -1239,3 +1353,15 @@ class WaveformView(QWidget):
             self._readout_cells[(1, col)].setText(_fmt_cursor(a, u))
             self._readout_cells[(2, col)].setText(_fmt_cursor(b, u))
             self._readout_cells[(3, col)].setText(_fmt_cursor(b - a, u) if a is not None and b is not None else "–")
+        if self._compact:
+            a_vals = ", ".join(f"{name} {self._readout_cells[(1, 2 + idx)].text()}" for idx, (_c, name, _u) in enumerate(cols))
+            b_vals = ", ".join(f"{name} {self._readout_cells[(2, 2 + idx)].text()}" for idx, (_c, name, _u) in enumerate(cols))
+            t1_s = self._readout_cells[(1, 1)].text()
+            t2_s = self._readout_cells[(2, 1)].text()
+            dt_s = self._readout_cells[(3, 1)].text()
+            freq_s = self._readout_cells[(4, 1)].text()
+            a_part = f"A {t1_s} ({a_vals})" if a_vals else f"A {t1_s}"
+            b_part = f"B {t2_s} ({b_vals})" if b_vals else f"B {t2_s}"
+            dt_part = f"Δt {dt_s}" + (f" ({freq_s})" if freq_s != "–" else "")
+            self._compact_readout.setText(f"{a_part}   {b_part}   {dt_part}")
+            self._compact_readout.setToolTip(self.readout_text())

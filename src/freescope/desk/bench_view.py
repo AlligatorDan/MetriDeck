@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig
@@ -64,6 +64,8 @@ class Lane(QWidget):
         self.ident = ident
         self._dark = dark
         self.shown: object = None       # the capture its plot is showing, so it is never drawn twice
+        self._shown_meta: tuple[str | None, dict | None] | None = None
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
 
         self.name = QPushButton(title)
         self.name.setFlat(True)
@@ -73,7 +75,7 @@ class Lane(QWidget):
         self.status = QLabel("")
         self.settings_label = QLabel(NOT_READ)
         self.outcome = QLabel("")
-        self.plot = WaveformView()
+        self.plot = WaveformView(compact=True)
         self.plot.set_empty_text("no capture yet")
 
         top = QHBoxLayout()
@@ -103,11 +105,21 @@ class Lane(QWidget):
     def set_settings(self, text: str) -> None:
         self.settings_label.setText(text or NOT_READ)
 
-    def show_capture(self, cap: object) -> None:
+    def show_capture(self, cap: object, *, name: str | None = None, settings: dict | None = None) -> None:
         """Its latest capture, as its own panel has it in memory: never read back off the disk here."""
-        if cap is None or cap is self.shown:
+        if cap is None:
+            if self.shown is not None or self._shown_meta is not None or self.plot.curves or self.plot.bands:
+                self.shown = None
+                self._shown_meta = None
+                self.plot.clear()
+                self.plot.set_info()
+            return
+        meta = (name, dict(settings) if settings is not None else None)
+        if cap is self.shown and meta == self._shown_meta:
             return
         self.shown = cap
+        self._shown_meta = meta
+        self.plot.set_capture_info(name, cap, settings)
         self.plot.show_capture(cap)
 
     def say(self, text: str, colour: str | None) -> None:
@@ -134,6 +146,7 @@ class BenchView(QWidget):
         self.group: dict | None = None      # the Capture all being taken, or the last one taken
         self.manifest: dict | None = None   # its outcome, as written; None until every one has answered
         self._configs: dict[str, InstrumentConfig] = {}
+        self._lane_panels: dict[str, object] = {}
         self._names: dict[str, str] = {}          # instrument -> what it was called when the run started
         self._views: dict[str, StatusView] = {}
         self._me_pid = 0
@@ -159,7 +172,6 @@ class BenchView(QWidget):
         self._lane_box = QWidget()
         self._lane_layout = QVBoxLayout(self._lane_box)
         self._lane_layout.setContentsMargins(0, 0, 0, 0)
-        self._lane_layout.addStretch(1)
         self._scroll.setWidget(self._lane_box)
         layout = QVBoxLayout(self)
         layout.addWidget(self.capture_button)
@@ -168,12 +180,27 @@ class BenchView(QWidget):
         self.capture_button.clicked.connect(self.capture)
 
     # ---- what the page tells us ---------------------------------------------------------------------
+    @staticmethod
+    def _sync_lane(lane: Lane, panel: object) -> None:
+        if panel is None:
+            lane.set_settings("")
+            lane.show_capture(None)
+            return
+        lane.set_settings(getattr(panel, "bench_summary", lambda: NOT_READ)())
+        lane.show_capture(
+            getattr(panel, "last_capture", None),
+            name=getattr(panel, "last_capture_name", None),
+            settings=getattr(panel, "last_capture_settings", None),
+        )
+
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
         """One lane per instrument, in the order of the instrument list: the Hantek first, then the meters."""
         wanted = [HANTEK] + [config for config in items if config.id != HANTEK.id]
+        old_configs = dict(self._configs)
         self._configs = {config.id: config for config in wanted}
         for ident in [gone for gone in self.lanes if gone not in self._configs]:
             lane = self.lanes.pop(ident)
+            self._lane_panels.pop(ident, None)
             self._lane_layout.removeWidget(lane)
             lane.hide()
             lane.deleteLater()
@@ -183,9 +210,15 @@ class BenchView(QWidget):
                 lane = Lane(config.id, display_name(config.id, config), self._dark)
                 lane.selected.connect(self.selected)
                 self.lanes[config.id] = lane
-                self._lane_layout.insertWidget(position, lane)
+                self._lane_layout.insertWidget(position, lane, 1)
             else:
                 lane.set_title(display_name(config.id, config))
+            panel = self.panels.get(config.id)
+            prev_panel = self._lane_panels.get(config.id)
+            if panel is not prev_panel or old_configs.get(config.id) != config:
+                lane.say("", None)
+                self._sync_lane(lane, panel)
+            self._lane_panels[config.id] = panel
         # a panel that has left the bench is dropped here, so the bench is never what keeps a removed
         # instrument's page alive: the connection belongs to the panel itself, so a result that arrives while
         # it is still closing (the page parks those) reaches the run it was asked by all the same
@@ -213,11 +246,7 @@ class BenchView(QWidget):
     def refresh(self) -> None:
         """What each panel shows now: its key settings, and the capture it last took."""
         for ident, lane in self.lanes.items():
-            panel = self.panels.get(ident)
-            if panel is None:
-                continue
-            lane.set_settings(getattr(panel, "bench_summary", lambda: NOT_READ)())
-            lane.show_capture(getattr(panel, "last_capture", None))
+            self._sync_lane(lane, self.panels.get(ident))
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
@@ -351,7 +380,12 @@ class BenchView(QWidget):
             if warning:
                 self._warnings[ident] = str(warning)
             if lane is not None:
-                lane.show_capture(getattr(self.panels.get(ident), "last_capture", None))
+                live_panel = self.panels.get(ident)
+                lane.show_capture(
+                    getattr(live_panel, "last_capture", None),
+                    name=getattr(live_panel, "last_capture_name", None) or getattr(record, "name", None),
+                    settings=getattr(live_panel, "last_capture_settings", None) or getattr(record, "settings", None),
+                )
                 if warning:
                     lane.say(f"captured {getattr(record, 'created_label', '')} ({warning})", "amber")
                 else:

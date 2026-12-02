@@ -488,3 +488,29 @@ def test_report_missing_channel_on_b_only_fluke_capture_uses_input_name(tmp_path
         assert "CH1" not in txt
     finally:
         wb.close()
+
+
+def test_invalid_channel_in_saved_analysis_is_reported_and_export_continues(tmp_path):
+    import json
+
+    lib, rec = _record(tmp_path)
+    rec = lib.add_analysis(rec, analyses.entry(analyses.run(rec.load_capture().channel(1), "measurements", {})))
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [
+        {"tool": "measurements", "channel": [], "params": {}},
+        {"tool": "events", "channel": "x", "params": {"kind": "pulses"}},
+        {"tool": "measurements", "channel": True, "params": {}},
+    ] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), "utf-8")
+    rec = lib.list_captures()[0]
+
+    out = report.export_report([rec], name="bad_ch", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert txt.count("Could not run:") >= 3
+        assert "Measurements, CH[]" in txt
+        assert "Find events – pulses, CHx" in txt
+        assert "Frequency" in txt
+    finally:
+        wb.close()

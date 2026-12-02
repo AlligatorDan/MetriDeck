@@ -584,9 +584,11 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 continue
             ch = e.get("channel")
             res, problem = None, None
-            trace_unit = cap.traces[ch].unit if ch in cap.traces else "V"
             is_int_ch = isinstance(ch, int) and not isinstance(ch, bool)
+            trace_unit = cap.traces[ch].unit if is_int_ch and ch in cap.traces else "V"
             try:
+                if not is_int_ch:
+                    raise ValueError(f"invalid channel {ch!r}")
                 res = analyses.rerun(e, cap)
                 problem = res.error
             except Exception as ex:          # one bad entry must not stop the export
@@ -603,10 +605,13 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             if heading:
                 ws.write(row, 0, "Analysis results", book.h)
                 row, heading = row + 1, False
-            ws.write_string(row, 0, qty.describe(e.get("tool"), e.get("params"), ch,
+            params = e.get("params") if isinstance(e.get("params"), dict) else None
+            tool = e.get("tool")
+            tool_name = tool if isinstance(tool, str) else str(tool or "unknown")
+            ws.write_string(row, 0, qty.describe(tool_name, params, ch,
                                                  label=name_of(ch) if is_int_ch else None),
-                            book.chan_title(ch))
-            ws.write_string(row, 1, qty.describe_params(e.get("params"), trace_unit))
+                            book.chan_title(ch if is_int_ch else None))
+            ws.write_string(row, 1, qty.describe_params(params, trace_unit))
             row += 1
             if problem:
                 ws.write_string(row, 0, str(problem), book.err)

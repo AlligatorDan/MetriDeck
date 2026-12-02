@@ -130,6 +130,8 @@ class FlukePanel(QWidget):
         self._bench_tag: object = None      # Capture all: the request that has not been answered yet
         self._bench_saving: object = None   # its save task, while that record is being written
         self._last_capture = None           # the capture this panel took last, for the bench lane to show
+        self._last_capture_name: str | None = None
+        self._last_capture_settings: dict | None = None
         self._request = 0
         self._keypad_locked = False
         self._raw_dialog = None
@@ -456,6 +458,14 @@ class FlukePanel(QWidget):
         """The capture this panel took last, still in memory for the bench lane to show."""
         return self._last_capture
 
+    @property
+    def last_capture_name(self) -> str | None:
+        return self._last_capture_name
+
+    @property
+    def last_capture_settings(self) -> dict | None:
+        return self._last_capture_settings
+
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this meter, in the words its own panel uses."""
         values = list(self.setting_values().items())
@@ -608,6 +618,8 @@ class FlukePanel(QWidget):
         label = _capture_label(capture, settings, label)
         self._last_capture = capture
         saved = dict(settings, **({"Serial port": self.config.port} if self.config.port else {}))
+        self._last_capture_name = f"{self.display} {label}"
+        self._last_capture_settings = saved
         kwargs = dict(name=f"{self.display} {label}", notes="", settings=saved, client=CLIENT)
         if group is not None:
             kwargs["group"] = group       # one record, written once, already knowing the run it belongs to
@@ -688,6 +700,8 @@ class FlukePanel(QWidget):
             self._failure = None
             if getattr(record, "warning", None):
                 self._tell(f"Saved {record.npz.name}, but {record.warning}")
+            self._last_capture_name = record.name
+            self._last_capture_settings = record.settings
             self.view.set_capture_info(record.name, capture, record.settings)
             self.view.show_capture(capture)
             self.capture_saved.emit(record)

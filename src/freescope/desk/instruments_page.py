@@ -368,6 +368,8 @@ class InstrumentsPage(QWidget):
         if worker is not None:
             self._stopped.discard(worker)
         panel._last_capture = None
+        panel._last_capture_name = None
+        panel._last_capture_settings = None
         panel.deleteLater()
 
     def _stop_worker(self, panel) -> bool:

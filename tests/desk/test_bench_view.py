@@ -992,3 +992,132 @@ def test_library_row_updates_when_meter_times_out_after_hantek_saves(qtbot, make
     qtbot.waitUntil(lambda: desk.bench.manifest is not None, timeout=10000)
     qtbot.waitUntil(lambda: "skipped" in t.item(0, lt.GROUP_COL).toolTip(), timeout=10000)
     assert "still has the meter" in t.item(0, lt.GROUP_COL).toolTip()
+
+
+# ---- F9: bench lane shows capture metadata and clears when panel assignment changes -----------------
+
+def test_fluke_bench_lane_shows_ab_names_scale_and_zero_position(qtbot, make_desk):
+    import numpy as np
+    from freescope.waveform import Capture, Trace
+
+    desk = make_desk(FLUKE)
+    worker = desk.worker(FLUKE.id)
+    t = np.arange(500) / 1e6
+    worker.capture_value = Capture({
+        1: Trace(1, 0.2 + 0.1 * np.sin(2 * np.pi * 1e3 * t), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
+        2: Trace(2, 0.5 + 0.2 * np.cos(2 * np.pi * 1e3 * t), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
+    }, True, METER_AT, fresh=None)
+    worker.capture_settings = {
+        "Instrument": "Fluke 123",
+        "Channel 1 label": "A",
+        "Channel 2 label": "B",
+        ":CHANnel1:SCALe": "0.5",
+        ":CHANnel1:POSition": "-3",
+        ":CHANnel1:COUPling": "DC",
+        ":CHANnel2:SCALe": "2.0",
+        ":CHANnel2:POSition": "1",
+        ":CHANnel2:COUPling": "DC",
+    }
+    desk.bench.capture_button.click()
+    desk.wait_for_manifest()
+
+    lane = desk.bench.lanes[FLUKE.id]
+    panel = desk.panel(FLUKE.id)
+    assert lane.plot.plot.getAxis("left").labelText.startswith("A (V)")
+    assert lane.plot.plot.getAxis("right").labelText.startswith("B (V)")
+    assert lane.plot.diff_button.text() == "A − B"
+    assert "A (V)" in lane.plot.readout_text() and "B (V)" in lane.plot.readout_text()
+    assert lane.plot.plot.getPlotItem().vb.viewRange()[1] == pytest.approx(
+        panel.view.plot.getPlotItem().vb.viewRange()[1]
+    )
+    assert lane.plot.vb2.viewRange()[1] == pytest.approx(panel.view.vb2.viewRange()[1])
+
+    # Hantek lane keeps CH1 / CH2 and its own division range
+    h_lane = desk.bench.lanes[HANTEK.id]
+    assert h_lane.plot.plot.getAxis("left").labelText.startswith("CH1 (V)")
+    assert h_lane.plot.plot.getAxis("right").labelText.startswith("CH2 (V)")
+
+
+def test_bench_lane_clears_waveform_when_reassigned_or_cleared(qtbot, make_desk):
+    desk = make_desk(FLUKE)
+    desk.bench.capture_button.click()
+    desk.wait_for_manifest()
+
+    lane = desk.bench.lanes[FLUKE.id]
+    assert lane.plot.curves
+
+    lane.show_capture(None)
+    assert lane.shown is None
+    assert not lane.plot.curves
+    assert not lane.plot.empty_label.isHidden()
+
+    # Re-populate via another capture, then reassign the same ID to a new port
+    desk.bench.capture_button.click()
+    desk.wait_for_manifest()
+    assert lane.plot.curves
+
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
+    desk.page.reload()
+
+    reassigned_lane = desk.bench.lanes[FLUKE.id]
+    assert reassigned_lane.shown is None
+    assert not reassigned_lane.plot.curves
+    assert not reassigned_lane.plot.empty_label.isHidden()
+
+    # Capture on COM8, then remove and re-add in two steps
+    desk.bench.capture_button.click()
+    desk.wait_for_manifest()
+    assert reassigned_lane.plot.curves
+    desk.without(FLUKE.id)
+    assert FLUKE.id not in desk.bench.lanes
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": FLUKE.id, "model": FLUKE.model, "port": "COM6"}]}), encoding="utf-8")
+    desk.page.reload()
+    assert desk.bench.lanes[FLUKE.id].shown is None
+    assert not desk.bench.lanes[FLUKE.id].plot.curves
+
+
+# ---- F10: two populated bench lanes fit at 1280x800 without scrolling --------------------------------
+
+def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_desk):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+
+    desk = make_desk(FLUKE, window=True)
+    win = desk.win
+    win.resize(1280, 800)
+    win.show()
+    desk.page.select(BENCH)
+    desk.bench.capture_button.click()
+    desk.wait_for_manifest()
+    QApplication.processEvents()
+
+    assert (win.width(), win.height()) == (1280, 800)
+    viewport = desk.bench._scroll.viewport()
+    assert desk.bench._scroll.verticalScrollBar().maximum() == 0
+
+    for ident in (HANTEK.id, FLUKE.id):
+        lane = desk.bench.lanes[ident]
+        assert len(lane.plot.curves) == 2
+        for widget in (
+            lane.plot.plot,
+            lane.plot.reset_button,
+            lane.plot.fit_button,
+            lane.plot.diff_button,
+            lane.plot.flip_button,
+            lane.plot.channel_buttons[1],
+            lane.plot.channel_buttons[2],
+        ):
+            assert widget.isVisible(), f"{ident}: {widget} is not visible"
+            top_left = widget.mapTo(viewport, QPoint(0, 0))
+            bottom_right = widget.mapTo(viewport, QPoint(widget.width() - 1, widget.height() - 1))
+            assert top_left.y() >= 0 and bottom_right.y() < viewport.height(), (
+                f"{ident}: {widget} ({top_left.y()}..{bottom_right.y()}) outside viewport 0..{viewport.height()}"
+            )
+
+    # Full readout remains one click away in each instrument's own panel
+    desk.bench.lanes[FLUKE.id].name.click()
+    QApplication.processEvents()
+    assert desk.page.current() == FLUKE.id
+    assert desk.panel(FLUKE.id).view._readout_scroll.isVisible()

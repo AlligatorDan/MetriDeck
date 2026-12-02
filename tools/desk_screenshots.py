@@ -118,11 +118,17 @@ def main() -> int:
                 panel.findChild(QSplitter).setSizes([790, 900])
                 panel.refresh()
                 _wait(app, lambda: _panel_answered(panel), "the meter panel to read its meter")
+                panel.capture_ab_button.click()
+                _wait(app, lambda: panel.last_capture is not None and not panel.capture_in_progress()
+                      and bool(panel.view.curves), "the meter panel to show its capture")
+                for _ in range(5):
+                    app.processEvents()
+                    time.sleep(0.02)
                 _shoot(win, LIST_SHOT)
 
                 page.select(BENCH)
                 bench = page.bench_page
-                win.resize(1720, 1300)      # tall enough for both lanes and their plots, like a maximized window
+                win.resize(1280, 800)       # both lanes fit cleanly at a standard 1280x800 laptop size
                 _wait(app, lambda: all(lane.settings_label.text() != NOT_READ for lane in bench.lanes.values()),
                       "every bench lane to show its settings")
                 bench.capture_button.click()

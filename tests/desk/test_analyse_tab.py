@@ -563,3 +563,22 @@ def test_analyse_saved_fluke_record_uses_scope_view_position(rig):
     right_lo, right_hi = rig.tab.view.vb2.viewRange()[1]
     assert -0.25 <= left_lo <= -0.19 and 1.39 <= left_hi <= 1.45
     assert -10.4 <= right_lo <= -9.9 and 5.9 <= right_hi <= 6.4
+
+
+def test_stored_analysis_with_non_numeric_channel_does_not_crash(rig):
+    import json
+
+    rec = rig.save()
+    rec = rig.win.library.add_analysis(rec, {"tool": "measurements", "channel": 1, "params": {}})
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [
+        {"tool": "measurements", "channel": "x", "params": {}},
+        {"tool": "events", "channel": [], "params": {"kind": "pulses", "width_gt": 1e-4}},
+        {"tool": "measurements", "channel": True, "params": {}},
+    ] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), "utf-8")
+
+    rig.select(rig.win.library.list_captures()[0])
+    assert rig.tab.stored_list.count() == 4
+    items = [rig.tab.stored_list.item(i).text() for i in range(rig.tab.stored_list.count())]
+    assert any("CH1" in text for text in items)
