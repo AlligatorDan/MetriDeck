@@ -1,0 +1,381 @@
+"""`freescope-cli log`: the definition first, then the instruments, then one row at a time.
+
+Everything runs in this process: the service is the in-process fake of `service/test_slots.py` (a
+`FakeTransport` for the Hantek, a simulated Fluke 123 behind a real `SerialLink` for the meter), and the
+instrument registry, the service folder and the desk config are the temp ones of `conftest.py`. No test
+starts a service process, opens a real serial port, or writes outside its own temp folder."""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from freescope import cli
+from freescope.cli import main
+from freescope.datalog import sources as sources_module
+from freescope.fake import FakeTransport
+from freescope.instruments.registry import add_instrument, load_instruments
+from freescope.scope import Scope
+from freescope.service import launch
+from freescope.service.server import ScopeService
+
+from service.test_slots import Bench, MeterPort, no_link_pauses  # noqa: F401 - the autouse fixture
+
+
+@pytest.fixture(autouse=True)
+def no_service_process(tmp_path, monkeypatch):
+    """The CLI finds the in-process service below; it must never start, stop or reach another one."""
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "svc"))
+
+    def start_service(*args, **kwargs):
+        raise AssertionError("a test tried to start a scope service process")
+
+    monkeypatch.setattr(launch, "start_service", start_service)
+
+
+@pytest.fixture
+def configured():
+    """The meter the readings can name: `fluke123` on COM6, in this test's own registry."""
+    return add_instrument("fluke123", "COM6")
+
+
+class MeterBench(Bench):
+    """The bench of `test_slots.py`, with a simulated meter for whatever instrument is asked for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list[str] = []              # every instrument whose link the service opened
+
+    def port(self, ident) -> MeterPort:
+        return self.ports.setdefault(ident, MeterPort())
+
+    def open(self, config):
+        self.asked.append(config.id)
+        self.port(config.id)
+        return super().open(config)
+
+
+class FakeService:
+    """An in-process FreeScope service: the simulated scope and meters, its endpoint in the temp folder."""
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        self.bench = MeterBench()
+        self.hantek = FakeTransport()
+        self.service = ScopeService(self._factory, idle_s=600, endpoint_dir=directory,
+                                    instruments=load_instruments(), open_fluke_link=self.bench.open)
+        self.ep = self.service.start()
+
+    def _factory(self, resource, ms) -> FakeTransport:
+        self.hantek.closed = False              # (re)opening USB hands out the same simulated scope
+        return self.hantek
+
+    def status(self) -> dict:
+        return self.service.status_v2()
+
+    def clients(self) -> list[dict]:
+        """Who the service is talking to now: an instrument left open by the CLI still shows here."""
+        return self.status()["clients"]
+
+    def stop(self) -> None:
+        self.service.stop()
+
+
+@pytest.fixture
+def service(configured, tmp_path):
+    svc = FakeService(tmp_path / "svc")
+    yield svc
+    svc.stop()
+
+
+def run_log(*args, json_mode: bool = False):
+    return CliRunner().invoke(main, ["--json", "log", *args] if json_mode else ["log", *args])
+
+
+def _wait_until(pred, why: str, timeout: float = 10.0) -> None:
+    """Poll something the service changes on its own thread, and say so when it never happens."""
+    deadline = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > deadline:
+            raise AssertionError(why)
+        time.sleep(0.01)
+
+
+def log_files(folder: Path) -> tuple[Path, dict, list[dict]]:
+    """The one log in `folder`: its CSV, its sidecar and its journal events."""
+    csvs = list(folder.glob("*.csv"))
+    assert len(csvs) == 1, list(folder.iterdir())
+    sidecar = json.loads(csvs[0].with_suffix(".json").read_text(encoding="utf-8"))
+    journal = csvs[0].with_suffix(".events.jsonl")
+    events = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return csvs[0], sidecar, events
+
+
+# ---- a run through the service --------------------------------------------------------------------------------
+
+def test_cli_log_rows_and_files(service, tmp_path):
+    """Two instruments, three rows: the three log files, the header's units, and rows on stdout."""
+    out = tmp_path / "logs"
+    r = run_log("--read", "hantek:ch1.freq", "--read", "fluke123:A.main", "--every", "0.2",
+                "--rows", "3", "--name", "Bench run", "--out", str(out))
+    assert r.exit_code == 0, r.stderr
+
+    csv_path, sidecar, _ = log_files(out)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d_\d{6}_Bench run", csv_path.stem), csv_path.name
+    assert csv_path.with_suffix(".json").exists() and csv_path.with_suffix(".events.jsonl").exists()
+
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "time,elapsed_s,hantek.ch1.freq [Hz],fluke123.A.main"
+    assert len(lines) == 4                                    # header + three rows
+    stamp = lines[1].split(",")[0]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d{2}:\d{2}", stamp), stamp
+
+    assert sidecar["stop_reason"] == "rows" and sidecar["rows"] == 3
+    assert sidecar["definition"]["interval_s"] == 0.2 and sidecar["definition"]["max_rows"] == 3
+    assert sidecar["journal"] == f"{csv_path.stem}.events.jsonl"
+    hantek, meter = sidecar["instruments"]["hantek"], sidecar["instruments"]["fluke123"]
+    assert hantek["model"] == "dso2d15" and "DSO2D15" in hantek["identity"]
+    assert meter["model"] == "fluke123" and meter["identity"]
+    assert hantek["settings_at_start"]["CH1 scale"] and meter["settings_at_start"]
+
+    rows = [line for line in r.stdout.splitlines() if line.strip()]
+    assert len(rows) == 3, r.stdout
+    assert "hantek.ch1.freq=" in rows[0] and "kHz" in rows[0] and "fluke123.A.main=" in rows[0]
+    assert str(csv_path) in r.stderr and "rows" in r.stderr
+    assert service.bench.asked == ["fluke123"]
+    assert service.clients() == []                            # every connection closed by the end
+
+
+def test_cli_log_fluke_only(service, tmp_path):
+    """Readings from one meter only: the scope is never opened, not even to look at it."""
+    out = tmp_path / "logs"
+    results: list = []
+    thread = threading.Thread(target=lambda: results.append(
+        run_log("--read", "fluke123:A.main", "--every", "0.5", "--rows", "3", "--out", str(out))))
+    thread.start()
+    try:
+        _wait_until(lambda: any(c["name"] == "freescope-cli log" for c in service.clients()),
+                    "the log never connected")
+        during = service.status()                   # what the service sees while the log is running
+    finally:
+        thread.join(30)
+        assert not thread.is_alive()
+
+    assert [c["instrument"] for c in during["clients"]] == ["fluke123"]
+    assert during["instruments"]["hantek"]["usb"] == "closed"
+    assert results and results[0].exit_code == 0, results[0].stderr if results else "the log never ran"
+    assert service.hantek.log == []                 # not one SCPI query went to the scope, at all
+    assert service.bench.asked == ["fluke123"]
+    _, sidecar, _ = log_files(out)
+    assert list(sidecar["instruments"]) == ["fluke123"]
+
+
+# ---- the definition, before any hardware -----------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, seconds", [("2h", 7200.0), ("90m", 5400.0), ("30s", 30.0), ("45", 45.0),
+                                           ("1.5h", 5400.0)])
+def test_cli_log_duration_parse(tmp_path, text, seconds):
+    """`--duration` is `2h`, `90m`, `30s` or plain seconds, and reaches the definition as seconds."""
+    preset = tmp_path / "p.json"
+    r = run_log("--read", "hantek:ch1.freq", "--duration", text, "--save-preset", str(preset))
+    assert r.exit_code == 0, r.stderr
+    assert json.loads(preset.read_text(encoding="utf-8"))["duration_s"] == seconds
+
+
+@pytest.mark.parametrize("text", ["2d", "h2", "90x", "-5s", "2 hours", "0"])
+def test_cli_log_duration_refused(tmp_path, text):
+    preset = tmp_path / "p.json"
+    r = run_log("--read", "hantek:ch1.freq", "--duration", text, "--save-preset", str(preset))
+    assert r.exit_code == 2
+    assert "duration" in r.stderr
+    assert not preset.exists()
+
+
+@pytest.mark.parametrize("ref, why", [("hantek:not_a_reading", "not_a_reading"),
+                                      ("fluke123:A.nope", "A.nope"),
+                                      ("nosuch:A.main", "nosuch")])
+def test_cli_log_invalid_definition_before_hardware(service, tmp_path, ref, why):
+    """A reading that cannot be logged is refused while the files and the instruments still sit untouched."""
+    out = tmp_path / "logs"
+    r = run_log("--read", ref, "--every", "0.2", "--rows", "1", "--out", str(out))
+    assert r.exit_code == 2
+    assert why in r.stderr
+    assert not out.exists()
+    assert service.bench.asked == [] and service.hantek.log == [] and service.clients() == []
+
+
+def test_cli_log_save_preset_without_device(service, tmp_path):
+    """`--save-preset` writes the definition and leaves: no instrument is opened, and it exits 0."""
+    preset = tmp_path / "p.json"
+    r = run_log("--read", "hantek:ch1.vpp", "--read", "fluke123:A.main", "--every", "5",
+                "--duration", "90m", "--rows", "100", "--waveform-every", "10", "--name", "Night",
+                "--save-preset", str(preset))
+    assert r.exit_code == 0, r.stderr
+    data = json.loads(preset.read_text(encoding="utf-8"))
+    assert data == {"format": 1, "name": "Night", "readings": ["hantek:ch1.vpp", "fluke123:A.main"],
+                    "interval_s": 5.0, "duration_s": 5400.0, "max_rows": 100, "waveform_every": 10}
+    assert service.bench.asked == [] and service.hantek.log == [] and service.clients() == []
+    assert not list(tmp_path.rglob("*.csv"))
+
+
+def test_cli_log_preset_then_overrides(service, tmp_path):
+    """The preset first, then the command line: `--rows` shortens it, and a preset with no `--read` logs."""
+    preset = tmp_path / "p.json"
+    made = run_log("--read", "hantek:ch1.freq", "--every", "2", "--rows", "50", "--name", "From preset",
+                   "--save-preset", str(preset))
+    assert made.exit_code == 0, made.stderr
+
+    out = tmp_path / "logs"
+    r = run_log("--preset", str(preset), "--every", "0.2", "--rows", "2", "--out", str(out))
+    assert r.exit_code == 0, r.stderr
+    csv_path, sidecar, _ = log_files(out)
+    assert csv_path.stem.endswith("_From preset"), csv_path.name
+    assert sidecar["definition"]["interval_s"] == 0.2 and sidecar["definition"]["max_rows"] == 2
+    assert sidecar["definition"]["readings"] == ["hantek:ch1.freq"]
+
+
+# ---- ending, and the instruments afterwards ---------------------------------------------------------------------
+
+def test_cli_log_ctrl_c_exit_0(service, tmp_path, monkeypatch):
+    """Ctrl-C in a reading: the log is closed and rolled back, every connection is let go, exit 0."""
+    calls: list[int] = []
+
+    def interrupted_read(self, readings):
+        calls.append(len(readings))
+        if len(calls) >= 2:
+            raise KeyboardInterrupt
+        return {name: (1.0, None) for name in readings}
+
+    monkeypatch.setattr(sources_module.HantekSource, "read", interrupted_read)
+    out = tmp_path / "logs"
+    r = run_log("--read", "hantek:ch1.freq", "--read", "fluke123:A.main", "--every", "0.2", "--rows", "9",
+                "--out", str(out))
+    assert r.exit_code == 0, r.stderr
+    assert len(calls) == 2
+
+    csv_path, sidecar, _ = log_files(out)
+    assert sidecar["stop_reason"] == "interrupted" and sidecar["rows"] == 1
+    assert len(csv_path.read_text(encoding="utf-8").splitlines()) == 2   # the interrupted row left nothing
+    assert "interrupted" in r.stderr
+    assert service.clients() == []                            # the meter and the scope were both closed
+
+
+def test_cli_log_does_not_block_other_clients(service, tmp_path):
+    """A log at 1 s holds the scope for one row at a time: another client's `measure` answers inside
+    one interval."""
+    out = tmp_path / "logs"
+    results: list = []
+    thread = threading.Thread(target=lambda: results.append(
+        run_log("--read", "hantek:ch1.freq", "--every", "1", "--rows", "3", "--out", str(out))))
+    thread.start()
+    try:
+        _wait_until(lambda: any(c["name"] == "freescope-cli log" for c in service.clients()),
+                    "the log never connected")
+        with Scope.open(kind="client", share=True, name="other") as other:
+            started = time.monotonic()
+            value = other.measure(1, "freq", invalid="none")["freq"]
+            took = time.monotonic() - started
+    finally:
+        thread.join(30)
+        assert not thread.is_alive()
+
+    assert value == pytest.approx(1000, rel=0.01)
+    assert took < 1.0, f"the other client waited {took:.2f} s for one measure"
+    assert results and results[0].exit_code == 0, results[0].stderr if results else "the log never ran"
+    _, sidecar, _ = log_files(out)
+    assert sidecar["rows"] == 3
+
+
+def test_cli_log_fake_needs_no_service(configured, tmp_path):
+    """`--fake` logs from the simulated instruments of its own: no service, no port, no hardware."""
+    out = tmp_path / "logs"
+    r = CliRunner().invoke(main, ["--fake", "log", "--read", "hantek:ch1.freq", "--read", "fluke123:A.main",
+                                  "--every", "0.2", "--rows", "2", "--out", str(out)])
+    assert r.exit_code == 0, r.stderr
+    _, sidecar, _ = log_files(out)
+    assert sidecar["rows"] == 2
+    assert set(sidecar["instruments"]) == {"hantek", "fluke123"}
+    assert sidecar["instruments"]["hantek"]["identity"] and sidecar["instruments"]["fluke123"]["identity"]
+
+
+# ---- what reaches stdout --------------------------------------------------------------------------------------
+
+def test_cli_log_json_stdout_only_json(service, tmp_path):
+    """With `--json` stdout is one JSON object per row and nothing else."""
+    out = tmp_path / "logs"
+    r = run_log("--read", "hantek:ch1.freq", "--read", "fluke123:A.main", "--every", "0.2", "--rows", "2",
+                "--out", str(out), json_mode=True)
+    assert r.exit_code == 0, r.stderr
+
+    lines = [line for line in r.stdout.splitlines() if line.strip()]
+    assert len(lines) == 2, r.stdout
+    rows = [json.loads(line) for line in lines]
+    assert [row["row"] for row in rows] == [0, 1]
+    assert rows[0]["values"]["hantek.ch1.freq"] == pytest.approx(1000, rel=0.01)
+    assert "fluke123.A.main" in rows[0]["values"]
+    assert rows[0]["time"] and rows[1]["elapsed_s"] > rows[0]["elapsed_s"]
+    assert str(out) in r.stderr                               # the path is not part of the JSON stream
+
+
+def test_cli_log_default_folder_follows_config(service, tmp_path, monkeypatch):
+    """No `--out`: the log goes to the desk config's log folder, so the Library lists it."""
+    logs = tmp_path / "chosen logs"
+    config = tmp_path / "freescope.json"
+    config.write_text(json.dumps({"logs_dir": str(logs)}), encoding="utf-8")
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+
+    r = run_log("--read", "fluke123:A.main", "--every", "0.2", "--rows", "1")
+    assert r.exit_code == 0, r.stderr
+    assert logs.is_dir()
+    _, sidecar, _ = log_files(logs)
+    assert sidecar["rows"] == 1
+
+
+def test_cli_log_waveforms_join_the_library(service, tmp_path, monkeypatch):
+    """`--waveform-every` saves each waveform into the Library's captures folder, grouped by the log."""
+    logs, captures = tmp_path / "logs", tmp_path / "captures"
+    config = tmp_path / "freescope.json"
+    config.write_text(json.dumps({"logs_dir": str(logs), "captures_dir": str(captures)}), encoding="utf-8")
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+
+    r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "3", "--waveform-every", "2",
+                "--name", "With waves", "--out", str(logs))
+    assert r.exit_code == 0, r.stderr
+
+    npzs = sorted(captures.glob("*.npz"))
+    assert len(npzs) == 1, npzs                              # after the 2nd of three rows
+    assert "With waves row 1 hantek" in npzs[0].name, npzs[0].name
+    meta = json.loads(npzs[0].with_suffix(".json").read_text(encoding="utf-8"))
+    csv_path, sidecar, events = log_files(logs)
+    assert meta["client"] == "freescope-cli log"
+    assert meta["group"]["id"] == csv_path.stem
+    assert meta["group"]["instruments"] == ["hantek"]
+    assert meta["settings"]["CH1 scale"]
+    assert sidecar["counts"]["waveforms"] == 1
+    saved = [e for e in events if e["kind"] == "waveform"]
+    assert [e["npz"] for e in saved] == [npzs[0].name]
+
+
+def test_log_is_not_a_scope_command(service, tmp_path):
+    """`log` reads its instruments from its readings, so the global `-i` is not what it opens."""
+    out = tmp_path / "logs"
+    r = CliRunner().invoke(main, ["-i", "fluke123", "log", "--read", "fluke123:A.main",
+                                  "--every", "0.2", "--rows", "1", "--out", str(out)])
+    assert r.exit_code == 0, r.stderr
+    assert service.bench.asked == ["fluke123"]
+    assert service.hantek.log == []
+
+
+def test_log_help_lists_the_options():
+    """The command documents itself: what to read, how often, when to stop, and presets."""
+    r = CliRunner().invoke(main, ["log", "--help"])
+    assert r.exit_code == 0, r.stderr
+    for flag in ("--read", "--every", "--duration", "--rows", "--waveform-every", "--name", "--out",
+                 "--preset", "--save-preset"):
+        assert flag in r.output, flag
+    assert "log" in cli.main.commands

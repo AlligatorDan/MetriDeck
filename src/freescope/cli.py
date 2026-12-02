@@ -1,7 +1,8 @@
 """`freescope-cli` command-line interface.
 
 Commands act on the Hantek scope unless `-i NAME` names a configured Fluke 123, for which `capture`, `measure`
-and `watch` have versions of their own (cli_fluke.py).
+and `watch` have versions of their own (cli_fluke.py). `log` is the exception: it takes its instruments from
+its own readings and opens each of them once, so several instruments go into one log.
 
 Exit codes: 0 ok/pass, 1 check failed (including no signal), 2 error (scope/USB/arguments).
 """
@@ -12,6 +13,7 @@ import dataclasses
 import functools
 import json
 import logging
+import re
 import sys
 import time
 from pathlib import Path
@@ -20,8 +22,11 @@ import click
 
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
-from .cli_fluke import FLUKE_VARIANTS, _exit_codes, fluke, fluke_channel
+from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
+from .datalog import CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, ReadingRef, header_units
+from .datalog.runner import pc_now
 from .errors import CheckFailed, DsoError, NoTrigger
+from .instruments.fluke import Fluke123
 from .instruments import registry
 from .instruments.models import MODELS
 from .instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, remove_instrument
@@ -100,20 +105,24 @@ def _show(d: dict, units: dict | None = None) -> str:
     return "  ".join(parts)
 
 
-def _open(ctx: click.Context) -> Scope:
-    o = ctx.obj
-    noticed = []
+def _waiting_notice(what: str):
+    """An `on_wait` that says once, on stderr, that another program has the instrument."""
+    noticed: list[bool] = []
 
     def on_wait(holder):
         if noticed:
             return
         noticed.append(True)
-        click.echo(f"waiting for {holder.get('name', '?')} (PID {holder.get('pid', '?')}) to finish with the scope…"
-                   if holder else "waiting for the scope…", err=True)
+        click.echo(f"waiting for {holder.get('name', '?')} (PID {holder.get('pid', '?')}) to finish with the "
+                   f"{what}…" if holder else f"waiting for the {what}…", err=True)
+    return on_wait
 
+
+def _open(ctx: click.Context) -> Scope:
+    o = ctx.obj
     return Scope.open(o["resource"], fake=o["fake"], strict=o["strict"], timeout_ms=int(o["timeout"] * 1000),
                       direct=o["direct"], kind="client", name=f"freescope-cli {ctx.info_name}",
-                      wait_s=o["wait_scope"], on_wait=on_wait)
+                      wait_s=o["wait_scope"], on_wait=_waiting_notice("scope"))
 
 
 def _refuse_big_csv(fn):
@@ -775,6 +784,251 @@ def raw(ctx, scope: Scope, cmd):
     """Send any SCPI command (freescope-cli raw ":TIMebase:SCALe?")."""
     reply = scope.raw(cmd)
     _emit(ctx, {"command": cmd, "reply": reply}, reply if reply is not None else "ok")
+
+
+# ---- logging ----------------------------------------------------------------------------------------------
+
+_LOG_CLIENT = "freescope-cli log"          # how the service, and the Library, see this program
+_LOG_METER = "fluke123"                    # the only meter model `datalog.sources` can read
+_LOG_DURATION = re.compile(r"\s*(\d+(?:\.\d+)?)\s*([hms]?)\s*")
+_LOG_DURATION_S = {"h": 3600.0, "m": 60.0, "s": 1.0, "": 1.0}
+
+
+def _log_duration(ctx: click.Context, param: click.Parameter, value: str | None) -> float | None:
+    """`2h`, `90m`, `30s` or plain seconds, as seconds; refused here, before anything is opened."""
+    if value is None:
+        return None
+    match = _LOG_DURATION.fullmatch(str(value))
+    if not match:
+        raise click.BadParameter(f"a duration is 2h, 90m, 30s or a number of seconds, not {value!r}",
+                                 param_hint="--duration")
+    return float(match.group(1)) * _LOG_DURATION_S[match.group(2)]
+
+
+@contextlib.contextmanager
+def _log_exit_codes(ctx: click.Context):
+    """Map errors to exit codes without tracebacks, as the other commands do - except that the interrupt
+    the log ends on is a normal end (exit 0, like `watch`): `LogRunner` has closed the files by then, so
+    that is only true of an interrupt it re-raises, not of one before the first row."""
+    try:
+        yield
+    except (click.ClickException, click.exceptions.Exit):
+        raise
+    except (DsoError, ValueError, OSError) as e:
+        click.echo(f"error: {e}", err=True)
+        ctx.exit(2)
+    except KeyboardInterrupt:
+        click.echo("interrupted", err=True)
+        ctx.exit(130)
+    except Exception as e:  # noqa: BLE001 - anything unexpected is an error (2), never a traceback
+        click.echo(f"error: {type(e).__name__}: {e}", err=True)
+        ctx.exit(2)
+
+
+def _log_definition(ctx: click.Context, reads, every, duration, rows, waveform_every, name,
+                    preset_file) -> LogDefinition:
+    """What to log: the preset first, then what the command line says, then the defaults - validated once,
+    here, before any instrument is named or opened. A reading its instrument does not have, an interval
+    below 0.2 s or a preset that cannot be read is refused while nothing on the bench has been touched."""
+    preset = LogDefinition.load_preset(preset_file) if preset_file else None
+    chosen = {"name": preset.name if preset else "log",
+              "readings": preset.readings if preset else (),
+              "interval_s": preset.interval_s if preset else 1.0,
+              "duration_s": preset.duration_s if preset else None,
+              "max_rows": preset.max_rows if preset else None,
+              "waveform_every": preset.waveform_every if preset else None}
+    if name is not None:
+        chosen["name"] = name
+    if reads:
+        chosen["readings"] = tuple(ReadingRef.parse(ref) for ref in reads)
+    if every is not None:
+        chosen["interval_s"] = every
+    if duration is not None:
+        chosen["duration_s"] = duration
+    if rows is not None:
+        chosen["max_rows"] = rows
+    if waveform_every is not None:
+        chosen["waveform_every"] = waveform_every
+    return LogDefinition(**chosen)
+
+
+def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
+    """Every instrument the readings name, as the instrument list says it is, resolved before any of them
+    is opened. A meter is reached through the service on the port it is configured on, so an instrument
+    that is not in the list - or is not one the log can read - is a clear error, not a connection."""
+    configured = {config.id: config for config in load_instruments()}
+    wanted: dict[str, InstrumentConfig] = {}
+    for ref in definition.readings:
+        ident = ref.instrument
+        if ident in wanted:
+            continue
+        if ident == HANTEK.id:
+            wanted[ident] = HANTEK                      # always there, never in the file
+            continue
+        config = configured.get(ident)
+        if config is None:
+            model = ident if ident in MODELS and MODELS[ident].addable else "<model>"
+            raise DsoError(f"no instrument named {ident!r} (configured: {', '.join(configured) or 'none'}); "
+                           f"freescope-cli instruments add {model} COMx")
+        if config.model != _LOG_METER:
+            shown = MODELS[config.model].display_name if config.model in MODELS else config.model
+            raise DsoError(f"log cannot read {ident} ({shown}): only the Hantek and a Fluke 123")
+        if not config.port:
+            raise DsoError(f"{ident} has no serial port in the instrument list: freescope-cli instruments "
+                           f"add {config.model} COMx")
+        wanted[ident] = config
+    return wanted
+
+
+@contextlib.contextmanager
+def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
+    """One instrument of the log, opened for it and closed when the log ends. It is a shared client: the
+    log holds it for one row at a time and gives it back, so other programs keep their turns."""
+    o = ctx.obj
+    if ident == HANTEK.id:
+        scope = Scope.open(o["resource"], fake=o["fake"], strict=o["strict"],
+                           timeout_ms=int(o["timeout"] * 1000), direct=o["direct"], kind="client", share=True,
+                           name=_LOG_CLIENT, wait_s=o["wait_scope"], on_wait=_waiting_notice("scope"))
+        try:
+            yield HantekSource(scope, ident)
+        finally:
+            scope.close()
+        return
+    if o["fake"]:
+        meter = Fluke123.connect(fake=True, fake_mode=_fake_mode())
+    elif o["direct"]:
+        meter = Fluke123.connect(direct=True, port=config.port)
+    else:
+        meter = Fluke123.connect(ident, kind="client", share=True, name=_LOG_CLIENT, wait_s=o["wait_scope"],
+                                 on_wait=_waiting_notice(f"meter ({ident})"), expect_port=config.port)
+    try:
+        yield FlukeSource(meter, ident)
+    finally:
+        meter.close()                                     # through the client: the meter ends at 1200 baud
+
+
+def _echo_log_row(ctx: click.Context, row: dict, units: dict) -> None:
+    """One committed row on stdout: the instant it was taken at, and each reading as its column."""
+    if ctx.obj["json"]:
+        out = {"row": row["row"], "time": row["time"], "elapsed_s": row["elapsed_s"],
+               "values": {ref.column: value for ref, value in row["values"].items()}}
+        if row["events"]:
+            out["events"] = [{"kind": kind, **event} for kind, event in row["events"]]
+        click.echo(json.dumps(out, default=str))
+        return
+    cells = []
+    for ref, value in row["values"].items():
+        unit = units.get(ref.instrument, {}).get(ref.reading)
+        if value is None:
+            cells.append(f"{ref.column}=-")
+        elif unit:
+            cells.append(f"{ref.column}={format_eng(value, unit)}")
+        else:                                       # a reading the instrument gives no unit for
+            cells.append(f"{ref.column}={value:g}")
+    click.echo(f"{row['time'][11:23]}  " + "  ".join(cells))
+
+
+def _log_notice(kind: str, event: dict) -> None:
+    """What the log had to say about a row, or about an instrument it could not reach: stderr, so that with
+    `--json` stdout carries the rows and nothing else."""
+    where = f"row {event['row']} " if event.get("row") is not None else ""
+    what = event.get("reading") or event.get("instrument") or ""
+    if kind == "waveform":
+        click.echo(f"  waveform {where}-> {event.get('npz', '')}", err=True)
+    elif kind == "delay":
+        click.echo(f"  late {where}by {event.get('late_s', 0):.1f} s", err=True)
+    elif kind == "settings_change":
+        click.echo(f"  settings {where}{what}: {', '.join(sorted(event.get('after', {})))}", err=True)
+    else:
+        click.echo(f"  warning {where}{what}: {event.get('reason', 'no reading')}", err=True)
+
+
+def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None) -> None:
+    """The run: open every instrument the readings name, log one row at a time, and close them all
+    whatever happens in between - an `ExitStack`, so a later failure lets go of everything opened before
+    it, and the meter's session always ends through its client."""
+    from .desk.config import DeskConfig        # the log and captures folders, as `trend download --log` does
+    from .desk.library import Library
+
+    settings = DeskConfig.load()
+    folder = out_dir if out_dir is not None else settings.logs_dir
+    started = pc_now()
+    with contextlib.ExitStack() as stack:
+        sources = {}
+        for ident, config in _log_instruments(definition).items():
+            sources[ident] = stack.enter_context(_log_source(ctx, ident, config))
+        units = header_units(definition, sources)      # from the models' tables: no instrument traffic
+        writer = CsvLogWriter(folder, definition, sources, started=started, units=units)
+        library = Library(settings.captures_dir)
+        group = {"id": writer.csv_path.stem, "started": started.isoformat(timespec="seconds"),
+                 "instruments": list(sources)}
+        rows_done = 0
+
+        def save_waveform(capture, instrument_settings, instrument, row) -> Path:
+            """One waveform, in the Library as part of this log's group."""
+            return library.save_capture(capture, name=f"{definition.name} row {row} {instrument}",
+                                        settings=instrument_settings, client=_LOG_CLIENT, group=group).npz
+
+        def row_reported(row: dict) -> None:
+            nonlocal rows_done
+            rows_done += 1
+            _echo_log_row(ctx, row, units)
+
+        click.echo(f"logging {len(definition.readings)} readings from {', '.join(sources)} every "
+                   f"{format_eng(definition.interval_s, 's')} to {writer.csv_path}", err=True)
+        runner = LogRunner(definition, sources, writer, save_capture=save_waveform, on_row=row_reported,
+                           on_notice=_log_notice)
+        interrupted = False
+        try:
+            reason = runner.run()
+        except KeyboardInterrupt:
+            reason, interrupted = "interrupted", True     # the runner closed the log with that reason
+    if reason.startswith("write error:"):
+        click.echo(f"error: {reason} ({rows_done} rows written)", err=True)
+        ctx.exit(2)
+    click.echo(f"{reason}: {rows_done} rows in {writer.csv_path}", err=True)
+    if interrupted:
+        ctx.exit(0)                                       # Ctrl-C ends a log the way it ends `watch`
+
+
+@main.command()
+@click.option("--read", "reads", metavar="INSTR:READING", multiple=True,
+              help="One reading to log (hantek:ch1.freq, fluke123:A.main); repeat it for more. The log's "
+                   "instruments are the ones these name, not the one -i names.")
+@click.option("--every", type=float, default=None, metavar="S",
+              help="Seconds between rows (default: 1, or the preset's).")
+@click.option("--duration", callback=_log_duration, default=None, metavar="2h|90m|30s",
+              help="Stop after this long: 2h, 90m, 30s.")
+@click.option("--rows", type=int, default=None, metavar="N", help="Stop after N rows.")
+@click.option("--waveform-every", "waveform_every", type=int, default=None, metavar="N",
+              help="Save a waveform into the Library every N rows.")
+@click.option("--name", default=None, metavar="NAME", help="The log's name, in its file names (default: log).")
+@click.option("--out", "out_dir", type=click.Path(file_okay=False), default=None, metavar="DIR",
+              help="Where the log goes (default: the log folder, so the Library lists it).")
+@click.option("--preset", "preset_file", type=click.Path(dir_okay=False), default=None, metavar="FILE",
+              help="Start from a saved definition; the options here override it.")
+@click.option("--save-preset", "save_preset", type=click.Path(dir_okay=False), default=None, metavar="FILE",
+              help="Write the definition here and stop: no instrument is opened.")
+@click.pass_context
+def log(ctx: click.Context, reads, every, duration, rows, waveform_every, name, out_dir, preset_file,
+        save_preset):
+    """Log readings from one or more instruments until --duration or --rows, or Ctrl-C.
+
+    One log is three files in --out (default: the log folder): a CSV with one row per reading set, a JSON
+    sidecar and a JSONL event journal, all named <YYYY-mm-dd_HHMMSS>_<name>.<ext>. Each instrument is
+    held for one row at a time and then given back, so other programs keep their turns with it.
+
+    The definition - the readings, the cadence and the stop conditions - is checked before any instrument
+    is opened, and can be saved with --save-preset to be started again with --preset.
+    """
+    with _log_exit_codes(ctx):
+        definition = _log_definition(ctx, reads, every, duration, rows, waveform_every, name, preset_file)
+        if save_preset:
+            definition.save_preset(save_preset)
+            _emit(ctx, {"preset": str(save_preset), "definition": definition.to_json()},
+                  f"saved {save_preset}")
+            return
+        _run_log(ctx, definition, Path(out_dir) if out_dir else None)
 
 
 # ---- the service and the instrument list ------------------------------------------------------------------
