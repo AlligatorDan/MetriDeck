@@ -81,6 +81,76 @@ def trace_colours(dark: bool) -> dict[int, str]:
     return CH_COLOURS if dark else CH_COLOURS_LIGHT
 
 
+DIFF_COLOURS = {True: "#e070d8", False: "#8a2585"}       # distinct from CH1, CH2 and cursors (>= 3:1 contrast)
+
+
+def diff_colour(dark: bool) -> str:
+    return DIFF_COLOURS[bool(dark)]
+
+
+_DIFF_COL = "diff"
+
+
+def _compute_diff_trace(tr1: Trace, tr2: Trace, *, flipped: bool = False) -> Trace:
+    """Compute CH1 - CH2 (or CH2 - CH1 when `flipped`) on `tr1`'s time grid.
+
+    Samples outside the common time span, or with NaN in either input, become NaN.
+    Min/max records use their midpoint (`volts`) and carry no envelope band.
+    """
+    n1, n2 = len(tr1.volts), len(tr2.volts)
+    if n1 == 0:
+        volts = np.array([], dtype=float)
+    elif n2 == 0 or tr1.srate <= 0 or tr2.srate <= 0:
+        volts = np.full(n1, np.nan, dtype=float)
+    elif tr1.srate == tr2.srate and tr1.trigger_index == tr2.trigger_index and n1 == n2:
+        v1 = tr1.volts.astype(float, copy=False)
+        v2 = tr2.volts.astype(float, copy=False)
+        volts = (v2 - v1) if flipped else (v1 - v2)
+    else:
+        t1 = (np.arange(n1) - tr1.trigger_index) / tr1.srate
+        t2 = (np.arange(n2) - tr2.trigger_index) / tr2.srate
+        v1 = tr1.volts.astype(float, copy=False)
+        v2 = np.interp(t1, t2, tr2.volts.astype(float, copy=False), left=np.nan, right=np.nan)
+        volts = (v2 - v1) if flipped else (v1 - v2)
+    return Trace(
+        channel=0,
+        volts=volts,
+        srate=tr1.srate,
+        vdiv=tr1.vdiv,
+        offset=tr1.offset,
+        trigger_offset=tr1.trigger_offset,
+        sample_resolution=tr1.sample_resolution,
+        unit=tr1.unit,
+    )
+
+
+def _check_button_style(dark: bool, accent: str, text_colour: str) -> str:
+    """Compact checkable button: coloured border and text when checked, muted when unchecked."""
+    on_fill = colours.TOGGLE_OFF[dark][0]
+    off_fill = colours.WINDOW[dark]
+    border = colours.TOGGLE_OFF[dark][2]
+    hover = colours.TOGGLE_HOVER[dark]
+    muted_txt = colours.muted(dark)
+    return (f"QPushButton {{ background-color: {off_fill}; color: {muted_txt}; border: 1px solid {border}; "
+            f"padding: 4px 6px; border-radius: 3px; }}"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+            f"QPushButton:checked {{ background-color: {on_fill}; color: {text_colour}; "
+            f"border: 1px solid {accent}; font-weight: 600; }}"
+            f"QPushButton:focus {{ border: 1px solid {colours.CAPTURE_FILL}; }}"
+            f"QPushButton:disabled, QPushButton:checked:disabled {{ background-color: {off_fill}; "
+            f"color: {muted_txt}; border-color: {border}; font-weight: normal; }}")
+
+
+def _small_button_style(dark: bool) -> str:
+    off_fill, off_text, border = colours.TOGGLE_OFF[dark]
+    hover = colours.TOGGLE_HOVER[dark]
+    return (f"QPushButton {{ background-color: {off_fill}; color: {off_text}; border: 1px solid {border}; "
+            f"padding: 4px 5px; border-radius: 3px; }}"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+            f"QPushButton:focus {{ border: 1px solid {colours.CAPTURE_FILL}; }}"
+            f"QPushButton:disabled {{ background-color: {colours.WINDOW[dark]}; color: {colours.muted(dark)}; }}")
+
+
 def _capture_span(traces: dict[int, Trace]) -> tuple[float, float]:
     """The time the record covers, over every channel."""
     spans = [_time_span(tr) for tr in traces.values() if len(tr.volts)]
@@ -247,6 +317,12 @@ class WaveformView(QWidget):
         self._envelope: dict[int, tuple[float, float]] = {}    # the whole record's min and max per channel
         self._settings: dict = {}
         self._emphasis: int | None = None
+        self._hidden_channels: set[int] = set()
+        self.channel_buttons: dict[int, QPushButton] = {}
+        self._diff_on = False
+        self._diff_flipped = False
+        self._diff_trace: Trace | None = None
+        self.diff_curve: pg.PlotDataItem | None = None
         self.fitted = False                             # False: the scope's divisions; True: fitted to signals
         self.trigger_marker = pg.InfiniteLine(pos=0, angle=90, movable=False,
                                               pen=pg.mkPen("#888888", style=Qt.DashLine))
@@ -270,10 +346,21 @@ class WaveformView(QWidget):
         self._readout_grid.setHorizontalSpacing(14)
         self._readout_grid.setVerticalSpacing(2)
         self._readout_value_font = _tabular_font(self.readout.font())
-        self._readout_cols: tuple[tuple[int, str, str], ...] = ()
-        self._readout_headers: dict[int, QLabel] = {}
+        self._readout_cols: tuple[tuple[int | str, str, str], ...] = ()
+        self._readout_headers: dict[int | str, QLabel] = {}
         self._readout_cells: dict[tuple[int, int], QLabel] = {}
         self._readout_rows: list[list[QLabel | None]] = []
+        self._show_label = QLabel("Show:")
+        self._show_label.hide()
+        self._channel_buttons_layout = QHBoxLayout()
+        self._channel_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self._channel_buttons_layout.setSpacing(4)
+        self.diff_button = QPushButton("CH1 \u2212 CH2")
+        self.diff_button.setCheckable(True)
+        self.diff_button.setChecked(False)
+        self.diff_button.toggled.connect(self._on_diff_toggled)
+        self.flip_button = QPushButton("\u21c4")
+        self.flip_button.clicked.connect(self._on_flip_clicked)
         # one two-way toggle: the filled side is the vertical scaling in use (clicking it again shows the
         # whole capture once more)
         self.reset_button = QPushButton("Scope view")
@@ -290,8 +377,15 @@ class WaveformView(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.plot, 1)
+        lay.addWidget(self.readout)
         bottom = QHBoxLayout()
-        bottom.addWidget(self.readout)
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(4)
+        bottom.addWidget(self._show_label)
+        bottom.addLayout(self._channel_buttons_layout)
+        bottom.addSpacing(6)
+        bottom.addWidget(self.diff_button)
+        bottom.addWidget(self.flip_button)
         bottom.addStretch(1)
         toggle = QHBoxLayout()
         toggle.setSpacing(0)
@@ -300,6 +394,8 @@ class WaveformView(QWidget):
         bottom.addLayout(toggle)
         lay.addLayout(bottom)
         self.apply_theme(True)
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
         self._label_axes()
         self._show_empty()
 
@@ -347,16 +443,170 @@ class WaveformView(QWidget):
         self.colours = trace_colours(dark)
         self.reset_button.setStyleSheet(toggle_style(self._dark, "left"))
         self.fit_button.setStyleSheet(toggle_style(self._dark, "right"))
+        self._show_label.setStyleSheet(f"color: {self._fg};")
+        self._style_channel_buttons()
+        self._style_diff_buttons()
+        self._style_diff_curve()
         self.set_emphasis(self._emphasis)
         self._label_axes()
         self._place_level_marker()
         self._style_readout_headers()
 
+    def _style_channel_buttons(self) -> None:
+        for ch, btn in self.channel_buttons.items():
+            accent = self.colours.get(ch, self._fg)
+            text_col = colours.text(ch, self._dark) if ch in (1, 2) else self._fg
+            btn.setStyleSheet(_check_button_style(self._dark, accent, text_col))
+
+    def _style_diff_buttons(self) -> None:
+        dc = diff_colour(self._dark)
+        self.diff_button.setStyleSheet(_check_button_style(self._dark, dc, dc))
+        self.flip_button.setStyleSheet(_small_button_style(self._dark))
+
+    def _style_diff_curve(self) -> None:
+        if self.diff_curve is not None:
+            self.diff_curve.setPen(pg.mkPen(diff_colour(self._dark), width=1, style=Qt.DashLine))
+
+    def _diff_available(self) -> bool:
+        return 1 in self._traces and 2 in self._traces and self._traces[1].unit == self._traces[2].unit
+
+    def _diff_active(self) -> bool:
+        return self._diff_on and self._diff_available()
+
+    def _diff_label(self, flipped: bool | None = None) -> str:
+        f = self._diff_flipped if flipped is None else flipped
+        u1 = self._traces[1].unit if 1 in self._traces else "V"
+        u2 = self._traces[2].unit if 2 in self._traces else "V"
+        n1 = short_channel_label(1, self._settings, unit=u1)
+        n2 = short_channel_label(2, self._settings, unit=u2)
+        return f"{n2} \u2212 {n1}" if f else f"{n1} \u2212 {n2}"
+
+    def channel_visible(self, ch: int) -> bool:
+        return ch not in self._hidden_channels
+
+    def set_channel_visible(self, ch: int, visible: bool) -> None:
+        visible = bool(visible)
+        changed = (ch not in self._hidden_channels) != visible
+        if visible:
+            self._hidden_channels.discard(ch)
+        else:
+            self._hidden_channels.add(ch)
+        btn = self.channel_buttons.get(ch)
+        if btn is not None and btn.isChecked() != visible:
+            btn.blockSignals(True)
+            btn.setChecked(visible)
+            btn.blockSignals(False)
+        if changed or ch in self._traces:
+            self._apply_visibility()
+            self._label_axes()
+            self._place_level_marker()
+            if self._traces:
+                self._scale_vertical(channels=(ch,))
+            self._update_readout()
+
+    def _on_channel_toggled(self, ch: int, checked: bool) -> None:
+        self.set_channel_visible(ch, checked)
+
+    def _on_diff_toggled(self, checked: bool) -> None:
+        self._diff_on = bool(checked)
+        self._update_diff_trace()
+        self._label_axes()
+        if self._traces:
+            self._scale_vertical(channels=(1,))
+        self._update_readout()
+
+    def _on_flip_clicked(self) -> None:
+        self._diff_flipped = not self._diff_flipped
+        self._sync_diff_buttons()
+        if self._diff_active():
+            self._update_diff_trace()
+            self._label_axes()
+            if self._traces:
+                self._scale_vertical(channels=(1,))
+            self._update_readout()
+
+    def _sync_channel_buttons(self) -> None:
+        channels = sorted(self._traces)
+        if list(self.channel_buttons) != channels:
+            for ch in list(self.channel_buttons):
+                btn = self.channel_buttons.pop(ch)
+                self._channel_buttons_layout.removeWidget(btn)
+                btn.hide()
+                btn.setParent(None)
+                btn.deleteLater()
+            for ch in channels:
+                btn = QPushButton()
+                btn.setCheckable(True)
+                btn.toggled.connect(lambda checked, c=ch: self._on_channel_toggled(c, checked))
+                self._channel_buttons_layout.addWidget(btn)
+                self.channel_buttons[ch] = btn
+        for ch, btn in self.channel_buttons.items():
+            name = short_channel_label(ch, self._settings, unit=self._traces[ch].unit)
+            btn.setText(name)
+            btn.setToolTip(f"Show or hide {name}")
+            btn.blockSignals(True)
+            btn.setChecked(self.channel_visible(ch))
+            btn.blockSignals(False)
+        self._show_label.setVisible(bool(channels))
+        self._style_channel_buttons()
+
+    def _sync_diff_buttons(self) -> None:
+        avail = self._diff_available()
+        cur = self._diff_label()
+        nxt = self._diff_label(not self._diff_flipped)
+        self.diff_button.blockSignals(True)
+        self.diff_button.setChecked(self._diff_on)
+        self.diff_button.blockSignals(False)
+        self.diff_button.setText(cur)
+        self.diff_button.setEnabled(avail)
+        self.flip_button.setEnabled(avail)
+        if avail:
+            self.diff_button.setToolTip(f"Show or hide {cur}")
+            self.flip_button.setToolTip(f"Swap the order: {nxt}")
+        else:
+            tip = "Needs both channels in the same unit"
+            self.diff_button.setToolTip(tip)
+            self.flip_button.setToolTip(tip)
+
+    def _apply_visibility(self) -> None:
+        for ch, curve in self.curves.items():
+            curve.setVisible(self.channel_visible(ch))
+        for ch, band in self.bands.items():
+            band.setVisible(self.channel_visible(ch))
+
+    def _update_diff_trace(self) -> None:
+        if self._diff_active():
+            self._diff_trace = _compute_diff_trace(self._traces[1], self._traces[2], flipped=self._diff_flipped)
+            if self.diff_curve is None:
+                self.diff_curve = pg.PlotDataItem(connect="finite")
+                self.diff_curve.setDownsampling(auto=True, method="peak")
+                self.diff_curve.setClipToView(True)
+                self._views[1].addItem(self.diff_curve)
+            self._style_diff_curve()
+            t, v = _display_data(self._diff_trace)
+            self.diff_curve.setData(t, v)
+            self.diff_curve.opts["name"] = self._diff_label()
+            self.diff_curve.setVisible(True)
+        else:
+            self._diff_trace = None
+            if self.diff_curve is not None:
+                self.diff_curve.setVisible(False)
+
     def _label_axes(self) -> None:
+        diff_shown = self._diff_active()
+        ch1_shown = 1 in self._traces and self.channel_visible(1)
+        ch2_shown = 2 in self._traces and self.channel_visible(2)
         for ch, side in _AXIS.items():
             ax = self.plot.getAxis(side)
-            shown = ch in self._traces
-            unit = self._traces[ch].unit if shown else "V"
+            shown = ch in self._traces and self.channel_visible(ch)
+            if ch == 1 and not shown and diff_shown and self._diff_trace is not None:
+                dc = diff_colour(self._dark)
+                ax.setStyle(showValues=True)
+                ax.setLabel(_channel_header(self._diff_label(), self._diff_trace.unit), color=dc)
+                ax.setPen(pg.mkPen(self._fg))
+                ax.setTextPen(pg.mkPen(dc))
+                continue
+            unit = self._traces[ch].unit if ch in self._traces else "V"
             ax.setStyle(showValues=shown)
             ax.setLabel(channel_label(ch, self._settings, unit=unit) if shown else "",
                         color=self.colours.get(ch, self._fg) if shown else self._fg)
@@ -364,8 +614,9 @@ class WaveformView(QWidget):
             ax.setTextPen(pg.mkPen(self.colours.get(ch, self._fg) if shown else self._fg))
             if ch in self.curves:                                  # the trace's name follows the capture too
                 self.curves[ch].opts["name"] = short_channel_label(ch, self._settings, unit=unit)
-        # one horizontal grid: CH1's, or CH2's when it is alone (both sit on the same divisions)
-        grid_ch = 1 if 1 in self._traces or 2 not in self._traces else 2
+        # one horizontal grid: left axis when CH1 or diff is shown (or nothing is), else CH2
+        left_active = ch1_shown or diff_shown
+        grid_ch = 1 if left_active or not ch2_shown else 2
         self.plot.getAxis("left").setGrid(int(0.25 * 255) if grid_ch == 1 else False)
         self.plot.getAxis("right").setGrid(int(0.25 * 255) if grid_ch == 2 else False)
 
@@ -377,6 +628,8 @@ class WaveformView(QWidget):
         self.set_title(title)
         self.plot.getPlotItem().titleLabel.setToolTip("")
         self._settings = dict(settings or {})
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
         self._label_axes()
         self._place_level_marker()
         if self._traces:
@@ -456,8 +709,9 @@ class WaveformView(QWidget):
             self._level_view.removeItem(self.level_marker)
             self._level_view = None
         self._level_ch = None
-        if level is None or ch is None or ch not in self.curves or not mode.startswith("EDGE"):
-            self.level_marker.hide()                    # another trigger mode: the edge level is not in use
+        if (level is None or ch is None or ch not in self.curves or not self.channel_visible(ch)
+                or not mode.startswith("EDGE")):
+            self.level_marker.hide()                    # another trigger mode (or hidden channel)
             return
         self._level_view = self._views[ch]
         self._level_view.addItem(self.level_marker, ignoreBounds=True)
@@ -474,6 +728,12 @@ class WaveformView(QWidget):
             self._views.get(ch, self._views[1]).removeItem(self.bands.pop(ch))
         self._traces = {}
         self._envelope = {}
+        self._diff_trace = None
+        if self.diff_curve is not None:
+            self.diff_curve.setData([], [])
+            self.diff_curve.setVisible(False)
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
         self._limit_time(None)
         self.plot.setTitle(None)
         self._label_axes()
@@ -523,6 +783,10 @@ class WaveformView(QWidget):
                 bt, blo, bhi = _band_data(tr)
                 band.setData(np.concatenate([bt, bt[::-1]]), np.concatenate([bhi, blo[::-1]]),
                              skipFiniteCheck=True)
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
+        self._update_diff_trace()
+        self._apply_visibility()
         self.set_emphasis(self._emphasis)
         self._scale_vertical()
         if cap.traces:
@@ -543,23 +807,40 @@ class WaveformView(QWidget):
         self._show_empty()
         self._update_readout()
 
-    def _scale_vertical(self) -> None:
+    def _fit_envelope(self, ch: int, tr: Trace | None) -> tuple[float, float] | None:
+        env = self._envelope.get(ch)
+        if env is None and tr is not None and len(tr.volts):
+            finite = tr.volts[np.isfinite(tr.volts)]
+            if len(finite):
+                return float(finite.min()), float(finite.max())
+        return env
+
+    def _scale_vertical(self, channels: tuple[int, ...] = (1, 2)) -> None:
         """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions."""
-        for ch, side in _AXIS.items():
+        diff_shown = self._diff_active()
+        for ch in channels:
+            side = _AXIS[ch]
             ax, vb, tr = self.plot.getAxis(side), self._views[ch], self._traces.get(ch)
-            rng = division_range(tr, self._settings) if tr is not None and not self.fitted else None
-            if tr is None:
+            ch_shown = tr is not None and self.channel_visible(ch)
+            left_with_diff = (ch == 1 and diff_shown)
+            if not ch_shown and not left_with_diff:
                 ax.setTicks(None)
                 continue
+            rng = division_range(tr, self._settings) if tr is not None and not self.fitted else None
             if rng is None:                             # fitted, or the scale is unknown
                 ax.setTicks(None)
-                env = self._envelope.get(ch)
-                if env is None and len(tr.volts):
-                    finite = tr.volts[np.isfinite(tr.volts)]
-                    if len(finite):
-                        env = (float(finite.min()), float(finite.max()))
-                if env is not None:
-                    lo, hi = env
+                envs: list[tuple[float, float]] = []
+                if ch_shown:
+                    env = self._fit_envelope(ch, tr)
+                    if env is not None:
+                        envs.append(env)
+                if left_with_diff and self._diff_trace is not None and len(self._diff_trace.volts):
+                    finite_d = self._diff_trace.volts[np.isfinite(self._diff_trace.volts)]
+                    if len(finite_d):
+                        envs.append((float(finite_d.min()), float(finite_d.max())))
+                if envs:
+                    lo = min(a for a, _ in envs)
+                    hi = max(b for _, b in envs)
                     pad = max((hi - lo) * 0.08, 1e-3)
                     vb.setYRange(lo - pad, hi + pad, padding=0)
                 continue
@@ -649,19 +930,27 @@ class WaveformView(QWidget):
 
     def _style_readout_headers(self) -> None:
         for ch, lbl in self._readout_headers.items():
-            lbl.setStyleSheet(f"color: {self.colours.get(ch, self._fg)};")
+            colour = diff_colour(self._dark) if ch == _DIFF_COL else self.colours.get(ch, self._fg)
+            lbl.setStyleSheet(f"color: {colour};")
 
-    def _rebuild_readout(self, cols: tuple[tuple[int, str, str], ...]) -> None:
+    def _readout_col_width(self, ch: int | str, name: str, u: str, hdr_font: QFont) -> int:
+        if ch == _DIFF_COL:
+            return max(
+                _column_width((u,), _channel_header(self._diff_label(False), u), self._readout_value_font, hdr_font),
+                _column_width((u,), _channel_header(self._diff_label(True), u), self._readout_value_font, hdr_font),
+            )
+        return _column_width((u,), _channel_header(name, u), self._readout_value_font, hdr_font)
+
+    def _rebuild_readout(self, cols: tuple[tuple[int | str, str, str], ...]) -> None:
         self._clear_readout()
         self._readout_cols = cols
         hdr_font = self.readout.font()
         time_w = _column_width(("s", "Hz"), "Time", self._readout_value_font, hdr_font)
-        col_widths = [time_w] + [_column_width((u,), _channel_header(name, u), self._readout_value_font, hdr_font)
-                                 for _ch, name, u in cols]
+        col_widths = [time_w] + [self._readout_col_width(ch, name, u, hdr_font) for ch, name, u in cols]
         total_cols = 2 + len(cols)
         rows: list[list[QLabel | None]] = [[None] * total_cols for _ in range(5)]
 
-        # Header row: Time + one per shown channel
+        # Header row: Time + one per shown channel (and diff if active)
         time_hdr = self._make_readout_label("Time", Qt.AlignRight | Qt.AlignVCenter, min_width=time_w)
         self._readout_grid.addWidget(time_hdr, 0, 1)
         rows[0][1] = time_hdr
@@ -710,8 +999,14 @@ class WaveformView(QWidget):
         if not self._traces:
             self._clear_readout()
             return
-        cols = tuple((ch, short_channel_label(ch, self._settings, unit=tr.unit), tr.unit)
-                     for ch, tr in sorted(self._traces.items()))
+        col_list: list[tuple[int | str, str, str]] = [
+            (ch, short_channel_label(ch, self._settings, unit=tr.unit), tr.unit)
+            for ch, tr in sorted(self._traces.items())
+            if self.channel_visible(ch)
+        ]
+        if self._diff_active() and self._diff_trace is not None:
+            col_list.append((_DIFF_COL, self._diff_label(), self._diff_trace.unit))
+        cols = tuple(col_list)
         if cols != self._readout_cols:
             self._rebuild_readout(cols)
         t1, t2 = (c.value() for c in self.cursors)
@@ -721,7 +1016,8 @@ class WaveformView(QWidget):
         self._readout_cells[(3, 1)].setText(_fmt_cursor(dt, "s"))
         self._readout_cells[(4, 1)].setText(_fmt_cursor(abs(1 / dt), "Hz") if dt else "–")
         for idx, (ch, _name, u) in enumerate(cols):
-            tr = self._traces[ch]
+            tr = self._diff_trace if ch == _DIFF_COL else self._traces[ch]
+            assert tr is not None
             a, b = self._value_at(tr, t1), self._value_at(tr, t2)
             col = 2 + idx
             self._readout_cells[(1, col)].setText(_fmt_cursor(a, u))

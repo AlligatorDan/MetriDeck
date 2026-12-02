@@ -684,3 +684,308 @@ def test_cursor_readout_empty_unit_omits_empty_parens(qtbot):
     assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "CH1"]
     assert "CH1 ()" not in v.readout_text()
     assert v.plot.getAxis("left").labelText == "CH1"
+
+
+# ---- D1: channel show/hide ----------------------------------------------------------------------------
+
+def test_channel_show_hide_preserves_ranges_and_restores(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap = _meter_capture(unit="V", envelope=5.0, channels=(1, 2), points=2000)
+    settings = {":CHANnel1:SCALe": "2", ":CHANnel2:SCALe": "1"}
+    v.set_info("scope", settings)
+    v.show_capture(cap)
+    v.zoom_to(-0.0005, 0.0005)
+    v.set_cursors(-0.0002, 0.0002)
+
+    assert set(v.channel_buttons) == {1, 2}
+    assert v.channel_buttons[1].isCheckable() and v.channel_buttons[1].isChecked()
+    assert v.channel_buttons[2].isCheckable() and v.channel_buttons[2].isChecked()
+    assert v.channel_buttons[1].text() == "CH1"
+    assert v.channel_buttons[2].text() == "CH2"
+    assert v.channel_buttons[2].toolTip() == "Show or hide CH2"
+    assert v.channel_visible(1) and v.channel_visible(2)
+
+    x_before = v.plot.getPlotItem().vb.viewRange()[0]
+    y1_before = v.plot.getPlotItem().vb.viewRange()[1]
+    c_before = [c.value() for c in v.cursors]
+
+    # Hide CH2 via button click
+    v.channel_buttons[2].click()
+    assert not v.channel_visible(2)
+    assert not v.channel_buttons[2].isChecked()
+    assert not v.curves[2].isVisible()
+    assert not v.bands[2].isVisible()
+    assert v.curves[1].isVisible() and v.bands[1].isVisible()
+    assert "CH2 (V)" not in v.readout_text()
+    assert "CH1 (V)" in v.readout_text()
+    assert v.plot.getAxis("right").labelText == ""
+    assert v.plot.getAxis("right").style["showValues"] is False
+    assert v.plot.getPlotItem().vb.viewRange()[0] == pytest.approx(x_before)
+    assert v.plot.getPlotItem().vb.viewRange()[1] == pytest.approx(y1_before)
+    assert [c.value() for c in v.cursors] == pytest.approx(c_before)
+
+    # Show CH2 again via public API
+    v.set_channel_visible(2, True)
+    assert v.channel_visible(2)
+    assert v.channel_buttons[2].isChecked()
+    assert v.curves[2].isVisible() and v.bands[2].isVisible()
+    assert "CH2 (V)" in v.readout_text()
+    assert "CH2 (V)" in v.plot.getAxis("right").labelText
+    assert v.plot.getAxis("right").style["showValues"] is True
+    assert not v.fitted
+    assert v.plot.getPlotItem().vb.viewRange()[0] == pytest.approx(x_before)
+
+
+def test_channel_visibility_survives_new_capture_and_absent_channels(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+    v.set_channel_visible(2, False)
+    assert not v.channel_visible(2)
+
+    # New capture with same channels: CH2 remains hidden
+    v.show_capture(make_capture(points=1000))
+    assert set(v.channel_buttons) == {1, 2}
+    assert not v.channel_visible(2)
+    assert not v.channel_buttons[2].isChecked()
+    assert not v.curves[2].isVisible()
+    assert "CH2 (V)" not in v.readout_text()
+
+    # One-channel capture: only CH1 has a button
+    v.show_capture(Capture({1: Trace(1, np.zeros(100), 1e6, 1.0, 0.0)}, True))
+    assert list(v.channel_buttons) == [1]
+
+    # Two-channel capture returns: CH2 remembers it was hidden
+    v.show_capture(make_capture())
+    assert set(v.channel_buttons) == {1, 2}
+    assert not v.channel_visible(2)
+    assert not v.channel_buttons[2].isChecked()
+    assert not v.curves[2].isVisible()
+
+
+def test_fluke_channel_buttons_hide_all_emphasis_and_theme(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap = _meter_capture(unit="V", channels=(1, 2))
+    v.set_info("meter", FLUKE_SETTINGS)
+    v.show_capture(cap)
+    assert v.channel_buttons[1].text() == "A"
+    assert v.channel_buttons[2].text() == "B"
+    assert v.channel_buttons[1].toolTip() == "Show or hide A"
+    assert v.channel_buttons[2].toolTip() == "Show or hide B"
+    assert v.colours[1] in v.channel_buttons[1].styleSheet()
+
+    # Theme switch updates button colour
+    v.apply_theme(False)
+    assert v.colours[1] in v.channel_buttons[1].styleSheet()
+
+    # Hide all channels: only Time column remains, empty_label stays hidden, set_emphasis doesn't unhide
+    v.set_channel_visible(1, False)
+    v.set_channel_visible(2, False)
+    assert not v.empty_label.isVisible()
+    headers = v.readout_text().splitlines()[0].split("\t")
+    assert headers == ["", "Time"]
+    v.set_emphasis(1)
+    assert not v.curves[1].isVisible()
+    assert not v.curves[2].isVisible()
+
+
+# ---- D2: CH1/CH2 difference trace ---------------------------------------------------------------------
+
+def test_diff_trace_values_flip_and_fluke_labels(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    t1 = Trace(1, np.array([1.0, 3.0, 5.0, 2.0]), 1e6, 2.0, 0.0, trigger_offset=1)
+    t2 = Trace(2, np.array([0.5, 1.0, 2.0, 4.0]), 1e6, 2.0, 0.0, trigger_offset=1)
+    v.show_capture(Capture({1: t1, 2: t2}, True))
+
+    assert v.diff_button.isCheckable() and not v.diff_button.isChecked()
+    assert v.diff_button.isEnabled() and v.flip_button.isEnabled()
+    assert v.diff_button.text() == "CH1 − CH2"
+    assert v.flip_button.text() in ("⇄", "Flip")
+    assert v.flip_button.toolTip() == "Swap the order: CH2 − CH1"
+    assert "CH1 − CH2 (V)" not in v.readout_text()
+
+    # Turn on difference
+    v.diff_button.click()
+    assert v.diff_button.isChecked()
+    assert v.diff_curve is not None and v.diff_curve.isVisible()
+    v.set_cursors(0.0, 1e-6)  # sample 1: 3.0 - 1.0 = 2.0; sample 2: 5.0 - 2.0 = 3.0; delta = 1.0
+    lines = v.readout_text().splitlines()
+    assert lines[0].split("\t") == ["", "Time", "CH1 (V)", "CH2 (V)", "CH1 − CH2 (V)"]
+    assert lines[1].split("\t")[-1] == "2.000 V"
+    assert lines[2].split("\t")[-1] == "3.000 V"
+    assert lines[3].split("\t")[-1] == "1.000 V"
+
+    # Flip polarity
+    v.flip_button.click()
+    assert v.diff_button.text() == "CH2 − CH1"
+    assert v.flip_button.toolTip() == "Swap the order: CH1 − CH2"
+    lines = v.readout_text().splitlines()
+    assert lines[0].split("\t")[-1] == "CH2 − CH1 (V)"
+    assert lines[1].split("\t")[-1] == "-2.000 V"
+    assert lines[2].split("\t")[-1] == "-3.000 V"
+    assert lines[3].split("\t")[-1] == "-1.000 V"
+
+    # Fluke A/B labels
+    v.flip_button.click()  # back to A - B
+    v.set_info("meter", FLUKE_SETTINGS)
+    assert v.diff_button.text() == "A − B"
+    assert v.flip_button.toolTip() == "Swap the order: B − A"
+    assert v.readout_text().splitlines()[0].split("\t")[-1] == "A − B (V)"
+
+
+def test_diff_colour_contrast_and_distinct(qtbot):
+    from PySide6.QtCore import Qt
+    from freescope.desk import colours
+    from freescope.desk.plot import _DIFF_COL, _THEMES, CURSOR_COLOURS, diff_colour, trace_colours
+
+    for dark in (True, False):
+        bg = _THEMES[dark][0]
+        dc = diff_colour(dark)
+        assert dc not in trace_colours(dark).values()
+        assert dc not in CURSOR_COLOURS[dark]
+        assert colours.contrast(dc, bg) >= 3.0
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+    v.diff_button.click()
+    pen = v.diff_curve.opts["pen"]
+    assert pen.color().name() == diff_colour(True)
+    assert pen.style() == Qt.DashLine or pen.widthF() < 1.0
+    assert diff_colour(True) in v._readout_headers[_DIFF_COL].styleSheet()
+    v.apply_theme(False)
+    assert v.diff_curve.opts["pen"].color().name() == diff_colour(False)
+    assert diff_colour(False) in v._readout_headers[_DIFF_COL].styleSheet()
+
+
+def test_diff_disabled_for_mismatched_units_or_single_channel(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.diff_button.setChecked(True)  # even if previously toggled on
+
+    # Mismatched units (V and A)
+    cap_mismatch = Capture({
+        1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0, unit="V"),
+        2: Trace(2, np.array([0.5, 1.0]), 1e6, 1.0, 0.0, unit="A"),
+    }, True)
+    v.show_capture(cap_mismatch)
+    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
+    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
+    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
+    assert v.diff_curve is None or not v.diff_curve.isVisible()
+    assert "−" not in v.readout_text().splitlines()[0]
+
+    # Single-channel capture
+    v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0, unit="V")}, True))
+    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
+    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
+    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
+    assert v.diff_curve is None or not v.diff_curve.isVisible()
+
+
+def test_diff_different_srate_interpolation_and_nan(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    # CH1 at 2 MSa/s: [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0] us
+    # CH2 at 1 MSa/s: [0.0, 1.0] us with values [1.0, 3.0] -> at 0.5 us interp is 2.0
+    tr1 = Trace(1, np.array([0.0, 1.0, 5.0, 6.0, 7.0, 8.0, 9.0]), 2e6, 2.0, 0.0, trigger_offset=2)
+    tr2 = Trace(2, np.array([1.0, 3.0]), 1e6, 2.0, 0.0, trigger_offset=0)
+    v.show_capture(Capture({1: tr1, 2: tr2}, True))
+    v.diff_button.click()
+    v.set_cursors(0.5e-6, 1.5e-6)  # 0.5 us is in common span (6.0 - 2.0 = 4.0 V); 1.5 us is outside tr2 -> '–'
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "4.000 V"
+    assert lines[2].split("\t")[-1] == "–"
+    assert lines[3].split("\t")[-1] == "–"
+
+    # NaN in either input gives NaN -> '–', and min/max envelopes use midpoints with no diff band
+    lo1, hi1 = np.array([1.0, 2.0, 3.0]), np.array([3.0, 4.0, 5.0])
+    lo2, hi2 = np.array([0.0, np.nan, 1.0]), np.array([2.0, np.nan, 3.0])
+    env_cap = Capture({
+        1: Trace(1, (lo1 + hi1) / 2, 1e6, 2.0, 0.0, trigger_offset=0, envelope=(lo1, hi1)),
+        2: Trace(2, (lo2 + hi2) / 2, 1e6, 2.0, 0.0, trigger_offset=0, envelope=(lo2, hi2)),
+    }, True)
+    v.show_capture(env_cap)
+    assert set(v.bands) == {1, 2}
+    v.set_cursors(0.0, 1e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "1.000 V"  # (1+3)/2 - (0+2)/2 = 2.0 - 1.0
+    assert lines[2].split("\t")[-1] == "–"        # NaN in CH2 -> '–'
+    assert lines[3].split("\t")[-1] == "–"
+
+
+def test_diff_persists_across_captures_and_when_channels_hidden(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap1 = Capture({
+        1: Trace(1, np.array([2.0, 4.0, 2.0]), 1e6, 1.0, 0.0, trigger_offset=1),
+        2: Trace(2, np.array([1.0, 1.0, 1.0]), 1e6, 1.0, 0.0, trigger_offset=1),
+    }, True)
+    v.show_capture(cap1)
+    v.diff_button.click()
+    v.flip_button.click()
+
+    # Survives a new capture (even after an intermediate 1-ch capture)
+    v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0)}, True))
+    assert not v.diff_button.isEnabled()
+    cap2 = Capture({
+        1: Trace(1, np.array([0.0, 5.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1),
+        2: Trace(2, np.array([0.0, 1.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1),
+    }, True)
+    v.show_capture(cap2)
+    assert v.diff_button.isEnabled() and v.diff_button.isChecked()
+    assert v.diff_button.text() == "CH2 − CH1"
+    assert v.diff_curve.isVisible()
+    v.set_cursors(0.0, 1e-6)
+    assert v.readout_text().splitlines()[1].split("\t")[-1] == "-4.000 V"
+
+    # Hiding CH1 and CH2 keeps diff visible and in readout; Scope view keeps CH1's divisions, Fit fits to diff
+    v.set_channel_visible(1, False)
+    v.set_channel_visible(2, False)
+    assert v.diff_curve.isVisible()
+    assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "CH2 − CH1 (V)"]
+    y_scope = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y_scope[0] <= -8.0 and y_scope[1] >= 8.0  # CH1's 8 divisions (2 V/div -> -8..8 V)
+    v.fit()
+    y_fit = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y_fit[0] < -4.0 and y_fit[1] > 0.0 and y_fit[1] < 2.0
+
+
+def test_diff_readout_geometry_stable_across_polarity_flip(qtbot):
+    from PySide6.QtGui import QFontMetrics
+    from PySide6.QtWidgets import QApplication
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    v.show_capture(make_capture())
+    v.diff_button.click()
+    v.set_cursors(-1e-6, 1e-6)
+    QApplication.processEvents()
+    before_geom = [(c.x(), c.width()) for c in v.readout_value_cells()]
+    v.flip_button.click()
+    QApplication.processEvents()
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == before_geom
+
+    # Bottom bar ordering and flip button fit
+    assert v.channel_buttons[1].x() < v.channel_buttons[2].x() < v.diff_button.x()
+    assert v.diff_button.x() < v.flip_button.x() < v.reset_button.x() < v.fit_button.x()
+    fm = QFontMetrics(v.flip_button.font())
+    assert v.flip_button.width() >= fm.horizontalAdvance(v.flip_button.text())
+
+
+def test_diff_fit_covers_ch1_and_diff(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    # CH1 in [0, 2] V, CH2 = 10 V -> diff = [-10, -8] V; Fit must cover [-10, 2] V
+    tr1 = Trace(1, np.array([0.0, 2.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1)
+    tr2 = Trace(2, np.array([10.0, 10.0, 10.0]), 1e6, 5.0, 0.0, trigger_offset=1)
+    v.show_capture(Capture({1: tr1, 2: tr2}, True))
+    v.diff_button.click()
+    v.fit()
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y0 <= -10.0 and y1 >= 2.0
+
