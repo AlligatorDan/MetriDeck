@@ -585,11 +585,13 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             ch = e.get("channel")
             res, problem = None, None
             trace_unit = cap.traces[ch].unit if ch in cap.traces else "V"
+            is_int_ch = isinstance(ch, int) and not isinstance(ch, bool)
             try:
                 res = analyses.rerun(e, cap)
                 problem = res.error
             except Exception as ex:          # one bad entry must not stop the export
-                problem = "Could not run: " + (f"CH{ch} is not in this capture" if isinstance(ex, KeyError)
+                missing = name_of(ch) if is_int_ch else f"CH{ch}"
+                problem = "Could not run: " + (f"{missing} is not in this capture" if isinstance(ex, KeyError)
                                                else f"{type(ex).__name__}: {ex}")
             if problem:
                 body = []
@@ -602,7 +604,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 ws.write(row, 0, "Analysis results", book.h)
                 row, heading = row + 1, False
             ws.write_string(row, 0, qty.describe(e.get("tool"), e.get("params"), ch,
-                                                 label=name_of(ch) if ch in cap.traces else None),
+                                                 label=name_of(ch) if is_int_ch else None),
                             book.chan_title(ch))
             ws.write_string(row, 1, qty.describe_params(e.get("params"), trace_unit))
             row += 1

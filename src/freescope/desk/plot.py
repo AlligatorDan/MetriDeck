@@ -175,6 +175,19 @@ def toggle_style(dark: bool, side: str) -> str:
             f"QPushButton:checked:disabled {{ background-color: {border}; border-color: {border}; }}")
 
 
+def _fit_checked_width(btn: QPushButton, chrome: int, *texts: str) -> None:
+    """Give a button whose `:checked` rule uses font-weight 600 a minimum width from bold metrics."""
+    base = btn.font()
+    max_w = 0
+    for weight in (QFont.Weight.DemiBold, QFont.Weight.Bold):
+        bf = QFont(base)
+        bf.setWeight(weight)
+        fm = QFontMetrics(bf)
+        for t in (texts or (btn.text(),)):
+            max_w = max(max_w, fm.horizontalAdvance(t))
+    btn.setMinimumWidth(max_w + chrome)
+
+
 _THEMES = {True: ("#1e1e1e", "#c8c8c8"), False: ("#ffffff", "#202020")}
 _AXIS = {1: "left", 2: "right"}
 # A and B differ in lightness (told apart without colour vision), and both stand out from the background
@@ -288,6 +301,8 @@ def division_range(tr: Trace, settings: dict | None = None) -> tuple[float, floa
         pos = _setting(s, f":CHANnel{tr.channel}:POSition") or 0.0
         if not math.isfinite(pos):
             pos = 0.0
+        # The Fluke 123 places zero markers on whole screen pixels (20 px/div = 0.05 div).
+        pos = round(pos * 20) / 20
         # Fluke 123: 0 V sits `pos` divisions above centre (8 divisions total).
         return (-DIVS - pos) * scale, (DIVS - pos) * scale
     return None
@@ -374,7 +389,7 @@ class WaveformView(QWidget):
         self.diff_button.setCheckable(True)
         self.diff_button.setChecked(False)
         self.diff_button.toggled.connect(self._on_diff_toggled)
-        self.flip_button = QPushButton("\u21c4")
+        self.flip_button = QPushButton("Flip")
         self.flip_button.clicked.connect(self._on_flip_clicked)
         # one two-way toggle: the filled side is the vertical scaling in use (clicking it again shows the
         # whole capture once more)
@@ -427,6 +442,8 @@ class WaveformView(QWidget):
         super().changeEvent(event)
         if event.type() in (QEvent.FontChange, QEvent.StyleChange):
             self._sync_readout_height()
+            if hasattr(self, "reset_button"):
+                self._sync_button_widths()
 
     def set_empty_text(self, text: str) -> None:
         self.empty_label.setText(text)
@@ -466,6 +483,7 @@ class WaveformView(QWidget):
         self._show_label.setStyleSheet(f"color: {self._fg};")
         self._style_channel_buttons()
         self._style_diff_buttons()
+        self._sync_button_widths()
         self._style_diff_curve()
         self.set_emphasis(self._emphasis)
         self._label_axes()
@@ -482,6 +500,13 @@ class WaveformView(QWidget):
         dc = diff_colour(self._dark)
         self.diff_button.setStyleSheet(_check_button_style(self._dark, dc, dc))
         self.flip_button.setStyleSheet(_small_button_style(self._dark))
+
+    def _sync_button_widths(self) -> None:
+        _fit_checked_width(self.reset_button, 26)
+        _fit_checked_width(self.fit_button, 28)
+        _fit_checked_width(self.diff_button, 16, self._diff_label(False), self._diff_label(True))
+        for btn in self.channel_buttons.values():
+            _fit_checked_width(btn, 16)
 
     def _style_diff_curve(self) -> None:
         if self.diff_curve is not None:
@@ -569,6 +594,7 @@ class WaveformView(QWidget):
             btn.blockSignals(False)
         self._show_label.setVisible(bool(channels))
         self._style_channel_buttons()
+        self._sync_button_widths()
 
     def _sync_diff_buttons(self) -> None:
         avail = self._diff_available()
@@ -587,6 +613,7 @@ class WaveformView(QWidget):
             tip = "Needs both channels in the same unit"
             self.diff_button.setToolTip(tip)
             self.flip_button.setToolTip(tip)
+        self._sync_button_widths()
 
     def _apply_visibility(self) -> None:
         for ch, curve in self.curves.items():
@@ -946,6 +973,8 @@ class WaveformView(QWidget):
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
+        for c in range(self._readout_grid.columnCount()):
+            self._readout_grid.setColumnStretch(c, 0)
         self._readout_cols = ()
         self._readout_headers = {}
         self._readout_cells = {}
@@ -1009,6 +1038,7 @@ class WaveformView(QWidget):
                 self._readout_cells[(r, c)] = cell
                 rows[r][c] = cell
 
+        self._readout_grid.setColumnStretch(total_cols, 1)
         self._readout_rows = rows
         self._style_readout_headers()
         self.readout.show()

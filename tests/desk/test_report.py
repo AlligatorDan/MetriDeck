@@ -472,3 +472,19 @@ def test_report_fluke_acquisition_never_says_freshness_unknown(tmp_path):
         assert "Panel readings for reference" not in txt     # read in the same hold as the traces
     finally:
         wb.close()
+
+
+def test_report_missing_channel_on_b_only_fluke_capture_uses_input_name(tmp_path):
+    cap = _meter_capture(unit="V", channels=(2,))
+    b_only_settings = {"Instrument": "Fluke 123", "Channel 2 label": "B", "Serial port": "COM6"}
+    lib, rec = _record(tmp_path, cap, settings=b_only_settings)
+    lib.add_analysis(rec, {"tool": "measurements", "channel": 1, "params": {}, "summary": {"vpp": 1.0}})
+    out = report.export_report([rec], name="b_only", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert "Measurements, A" in txt
+        assert "A is not in this capture" in txt
+        assert "CH1" not in txt
+    finally:
+        wb.close()

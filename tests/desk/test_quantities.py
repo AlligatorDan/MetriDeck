@@ -195,3 +195,12 @@ def test_readable_fluke_settings_an_empty_identity_keeps_the_instrument():
     shown = dict(q.readable_fluke_settings({"Instrument": "Fluke 123", "Fluke identity": "  "}))
     assert shown.get("Instrument") == "Fluke 123"
     assert "Meter" not in shown
+
+
+def test_short_channel_label_fluke_fallback_without_both_channel_labels():
+    b_only = {"Instrument": "Fluke 123", "Channel 2 label": "B"}
+    assert q.short_channel_label(1, b_only) == "A"
+    assert q.short_channel_label(2, b_only) == "B"
+    assert q.short_channel_label(1, {"Channel 2 label": "B"}) == "A"
+    assert q.short_channel_label(2, {"Channel 1 label": "A"}) == "B"
+    assert q.short_channel_label(1, {"Instrument": "Hantek DSO2D15"}) == "CH1"

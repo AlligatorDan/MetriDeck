@@ -807,7 +807,7 @@ def test_diff_trace_values_flip_and_fluke_labels(qtbot):
     assert v.diff_button.isCheckable() and not v.diff_button.isChecked()
     assert v.diff_button.isEnabled() and v.flip_button.isEnabled()
     assert v.diff_button.text() == "CH1 − CH2"
-    assert v.flip_button.text() in ("⇄", "Flip")
+    assert v.flip_button.text() == "Flip"
     assert v.flip_button.toolTip() == "Swap the order: CH2 − CH1"
     assert "CH1 − CH2 (V)" not in v.readout_text()
 
@@ -1057,3 +1057,153 @@ def test_unknown_channel_visibility_and_diff_curve_name_after_set_info(qtbot):
     v.flip_button.click()
     assert v.diff_curve.opts["name"] == "B − A"
 
+
+# ---- Fix 5 (S1–S4 & checked toggle width) -------------------------------------------------------------
+
+def test_readout_grid_stays_compact_on_left_at_wide_width(qtbot):
+    from PySide6.QtWidgets import QApplication
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(1300, 700)
+    v.show()
+    v.show_capture(make_capture())
+    v.set_cursors(-1e-6, 1e-6)
+    QApplication.processEvents()
+
+    min_w_two_ch = v.minimumSizeHint().width()
+    spacing = v._readout_grid.horizontalSpacing()
+    cells = [w for w in v._readout_rows[1][1:] if w is not None]
+    assert len(cells) == 3  # Time, CH1, CH2
+    for prev, curr in zip(cells, cells[1:]):
+        gap = (curr.x() + curr.width()) - (prev.x() + prev.width())
+        assert abs(gap - (curr.minimumWidth() + spacing)) <= 1
+    assert cells[-1].x() + cells[-1].width() < 0.6 * v.width()
+    three_col_right = cells[-1].x() + cells[-1].width()
+
+    # Toggling diff on and off keeps the compact left-aligned grid and does not inflate minimum width
+    v.diff_button.click()
+    QApplication.processEvents()
+    assert v.minimumSizeHint().width() <= min_w_two_ch + 20
+    diff_cells = [w for w in v._readout_rows[1][1:] if w is not None]
+    assert len(diff_cells) == 4
+    for prev, curr in zip(diff_cells, diff_cells[1:]):
+        gap = (curr.x() + curr.width()) - (prev.x() + prev.width())
+        assert abs(gap - (curr.minimumWidth() + spacing)) <= 1
+    assert abs((diff_cells[-1].x() + diff_cells[-1].width()) - (three_col_right + diff_cells[-1].minimumWidth() + spacing)) <= 1
+    assert v._readout_scroll.horizontalScrollBar().maximum() == 0
+
+    # At minimum width with a wider readout (diff on), horizontal scrollbar appears without squeezing columns
+    v.resize(v.minimumSizeHint().width(), 500)
+    QApplication.processEvents()
+    assert v._readout_scroll.horizontalScrollBar().maximum() > 0
+    for c in diff_cells:
+        assert c.width() >= c.minimumWidth()
+
+    v.resize(1300, 700)
+    v.diff_button.click()
+    QApplication.processEvents()
+    cells_after = [w for w in v._readout_rows[1][1:] if w is not None]
+    assert len(cells_after) == 3
+    assert cells_after[-1].x() + cells_after[-1].width() < 0.6 * v.width()
+
+
+def test_fluke_division_range_snaps_to_screen_pixel_and_clean_ticks(qtbot):
+    from freescope.desk.plot import division_range
+    from freescope.desk.quantities import readable_fluke_settings
+
+    tr_a = Trace(1, np.array([0.0, 1.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
+    tr_b = Trace(2, np.array([-2.0, 2.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
+    cap = Capture({2: tr_b}, True)
+
+    # B at -250 counts (-250/252 = -0.99206... div) at 2 V/div snaps to -1.0 div -> (-6, 10)
+    b_pos = -250 / 252
+    s_b = {
+        "Instrument": "Fluke 123",
+        "Channel 2 label": "B",
+        ":CHANnel2:SCALe": "2.0",
+        ":CHANnel2:POSition": repr(b_pos),
+    }
+    assert division_range(tr_b, s_b) == pytest.approx((-6.0, 10.0))
+
+    # Stored :POSition and readable "B position" remain unsnapped
+    assert dict(readable_fluke_settings(s_b))["B position"] == "-0.99 div"
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_capture_info("Fluke 123 B", cap, s_b)
+    v.show_capture(cap)
+    right_ticks = v.plot.getAxis("right")._tickLevels[0]
+    assert [lbl for _val, lbl in right_ticks] == ["-6", "-4", "-2", "0", "2", "4", "6", "8", "10"]
+
+    # A at +0.35 div at 1 V/div -> (-4.35, 3.65)
+    s_a = {"Instrument": "Fluke 123", "Channel 1 label": "A", ":CHANnel1:SCALe": "1.0", ":CHANnel1:POSition": "0.35"}
+    assert division_range(tr_a, s_a) == pytest.approx((-4.35, 3.65))
+
+
+def test_b_only_fluke_record_names_diff_button_a_minus_b(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap_b = _meter_capture(unit="V", channels=(2,))
+    s_b_only = {"Instrument": "Fluke 123", "Channel 2 label": "B", ":CHANnel2:SCALe": "2.0"}
+    v.set_capture_info("Fluke 123 B", cap_b, s_b_only)
+    v.show_capture(cap_b)
+    assert not v.diff_button.isEnabled()
+    assert v.diff_button.text() == "A − B"
+
+    # Even without "Instrument", a single Fluke channel label identifies Fluke settings
+    v.set_info("meter", {"Channel 2 label": "B"})
+    assert not v.diff_button.isEnabled()
+    assert v.diff_button.text() == "A − B"
+
+
+def test_bottom_bar_glyphs_and_checked_button_widths(qtbot):
+    import os
+    from pathlib import Path
+    from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics
+    from PySide6.QtWidgets import QApplication
+
+    added_ids: list[int] = []
+    fonts_dir = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
+    for face in ("segoeui.ttf", "segoeuib.ttf"):
+        p = fonts_dir / face
+        if p.is_file():
+            fid = QFontDatabase.addApplicationFont(str(p))
+            if fid >= 0:
+                added_ids.append(fid)
+    try:
+        v = WaveformView()
+        qtbot.addWidget(v)
+        if added_ids:
+            v.setFont(QFont("Segoe UI", 9))
+        v.resize(1300, 700)
+        v.show_capture(make_capture())
+        v.diff_button.click()
+        v.show()
+        QApplication.processEvents()
+
+        # S4: every character of flip_button has a real glyph in the button's font
+        assert v.flip_button.text() == "Flip"
+        fm_flip = QFontMetrics(v.flip_button.font())
+        assert all(fm_flip.inFontUcs4(ord(ch)) for ch in v.flip_button.text())
+
+        # Also: checked buttons with font-weight: 600 must fit their bold text inside padding + border
+        def assert_bold_fits(btn, chrome: int) -> None:
+            for weight in (QFont.Weight.DemiBold, QFont.Weight.Bold):
+                bf = QFont(btn.font())
+                bf.setWeight(weight)
+                w = QFontMetrics(bf).horizontalAdvance(btn.text())
+                assert btn.width() - chrome >= w, (
+                    f"{btn.text()!r}: width {btn.width()} - chrome {chrome} < bold width {w}"
+                )
+
+        assert_bold_fits(v.reset_button, 25)
+        v.fit()
+        QApplication.processEvents()
+        assert_bold_fits(v.fit_button, 26)
+        assert_bold_fits(v.diff_button, 14)
+        assert_bold_fits(v.channel_buttons[1], 14)
+        assert_bold_fits(v.channel_buttons[2], 14)
+    finally:
+        for fid in added_ids:
+            QFontDatabase.removeApplicationFont(fid)

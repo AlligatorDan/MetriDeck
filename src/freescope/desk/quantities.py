@@ -57,11 +57,16 @@ def axis_title(unit: str) -> str:
 
 
 def short_channel_label(ch: int, settings: dict | None, *, unit: str = "V") -> str:
-    """A channel's name: 'A' for a Fluke input (its capture says so), 'CH1' for everything else.
+    """A channel's name: 'A'/'B' for a Fluke input, 'CH1'/'CH2' for everything else.
 
     `unit` is not part of the name - it keeps this and `plot.channel_label`'s signatures alike (G10), so
     both can be called with the trace's unit wherever a Trace is what is being labelled."""
-    return str((settings or {}).get(f"Channel {ch} label") or "").strip() or f"CH{ch}"
+    explicit = str((settings or {}).get(f"Channel {ch} label") or "").strip()
+    if explicit:
+        return explicit
+    if is_fluke_settings(settings) and ch in (1, 2):
+        return "A" if ch == 1 else "B"
+    return f"CH{ch}"
 
 
 _FLUKE_FW = re.compile(r"V\d[\w.-]*$", re.IGNORECASE)
