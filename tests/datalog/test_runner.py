@@ -89,7 +89,8 @@ class FakeSource:
         # holds
         self.held_by: str | None = None                      # refuses every hold as held by that name
         self.refused: set[int] = set()                       # those hold calls are refused
-        self.gate: threading.Event | None = None             # the first hold waits until it is set
+        self.gate: threading.Event | None = None             # that hold waits until it is set
+        self.gate_calls: set[int] | None = None              # which hold calls the gate holds (default: first)
         self.entered = threading.Event()                     # set when a gated hold has been entered
         self.after: dict[str, Callable[[], None]] = {}       # run this after that kind of call returns
         self.holds = 0
@@ -191,7 +192,8 @@ class FakeSource:
         if self.held_by is not None or call in self.refused:
             raise ScopeBusy(f"scope busy: held by {self.held_by or 'pytest'} (PID 7)",
                             holder={"name": self.held_by or "pytest", "pid": 7})
-        if self.gate is not None and not self._gate_used:
+        if self.gate is not None and not self._gate_used \
+                and (self.gate_calls is None or call in self.gate_calls):
             self._gate_used = True
             self.entered.set()
             assert self.gate.wait(20), "the test never let the hold go"
@@ -400,6 +402,69 @@ def test_stop_from_a_row_callback_does_not_capture(tmp_path):
     assert not (Path(tmp_path) / "hantek-0.npz").exists()
 
 
+def test_stop_while_the_waveform_hold_is_being_waited_for_does_not_capture(tmp_path):
+    """Stop pressed while the runner is still waiting for the waveform hold: the hold is granted and
+    released, but nothing is captured under it and no waveform is noted."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=2, waveform_every=1)
+    sources = make_sources(clock)
+    hantek = sources["hantek"]
+    hantek.gate = threading.Event()
+    hantek.gate_calls = {2}                     # its holds: startup, row 0, then the waveform one
+    saved: list = []
+
+    def save(capture, settings, instrument, row):
+        saved.append((instrument, row))
+        return tmp_path / f"{instrument}-{row}.npz"
+
+    def stop_while_waiting():
+        assert hantek.entered.wait(5), "the runner never asked for the waveform hold"
+        runner.stop()
+        hantek.gate.set()
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock, save_capture=save)
+    threading.Thread(target=stop_while_waiting, daemon=True).start()
+    assert runner.run() == "stopped"
+
+    assert hantek.asked["capture"] == 0, f"captured under a stopped run: {hantek.asked}"
+    assert saved == []
+    assert hantek.max_holds == 1                        # the hold it was waiting in, and it was released
+    assert [(e["row"], e["instrument"]) for e in journal_events(writer)
+            if e["kind"] == "waveform"] == []
+    assert sidecar(writer)["counts"]["waveforms"] == 0
+
+
+def test_what_startup_learned_survives_a_run_that_never_reaches_a_row(tmp_path):
+    """An instrument that answered at startup is in the log's record from then on: a Stop during the *next*
+    instrument's startup hold leaves no rows, and still reports the first one's identity and settings."""
+    clock = RunClock()
+    definition = make_definition(max_rows=3)
+    sources = make_sources(clock)
+    hantek, fluke = sources["hantek"], sources["fluke123"]
+    fluke.gate = threading.Event()
+    fluke.gate_calls = {0}                              # the meter's startup hold is the one it waits in
+
+    def stop_while_waiting():
+        assert fluke.entered.wait(5), "the runner never asked for the meter's startup hold"
+        runner.stop()
+        fluke.gate.set()
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    threading.Thread(target=stop_while_waiting, daemon=True).start()
+    assert runner.run() == "stopped"
+
+    assert hantek.asked_of_the_instrument() == {"identity": 1, "snapshot": 1, "read": 0, "capture": 0}
+    assert fluke.asked_of_the_instrument() == {"identity": 0, "snapshot": 0, "read": 0, "capture": 0}
+    meta = sidecar(writer)
+    assert meta["rows"] == 0 and meta["stop_reason"] == "stopped"
+    assert meta["instruments"]["hantek"]["identity"] == "Hantek DSO2D15 CN000123 (firmware 2.3.1)"
+    assert meta["instruments"]["hantek"]["settings_at_start"] == {"CH1 scale": "10",
+                                                                  "trigger level": "1.5"}
+    assert meta["instruments"]["fluke123"]["identity"] == ""
+    assert meta["instruments"]["fluke123"]["settings_at_start"] == {}
+
+
 # ---- the cadence -------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("read_call, row_work", [
@@ -484,7 +549,8 @@ def test_held_instrument_does_not_stall_others(tmp_path, rig, held, never_the_re
         with contextlib.suppress(Exception):
             client.close()
 
-    # every client is put down as soon as it is acquired, so a setup that fails halfway cleans up too
+    # everything this test connects is put in the list the moment it is acquired, and all of that happens
+    # inside the scope that puts them down: a setup that fails halfway still closes what it opened
     clients: list = []
 
     def open_client(make):
@@ -492,11 +558,11 @@ def test_held_instrument_does_not_stall_others(tmp_path, rig, held, never_the_re
         clients.append(client)
         return client
 
-    open_client(lambda: rig.fluke("pytest", share=False) if held == "fluke123"
-                else rig.scope("pytest", share=False))
-    scope_transport = open_client(lambda: RemoteTransport.connect(rig.ep, name="log", share=True))
-    meter = open_client(lambda: Fluke123.connect("fluke123", name="log", share=True))
     try:
+        open_client(lambda: rig.fluke("pytest", share=False) if held == "fluke123"
+                    else rig.scope("pytest", share=False))
+        scope_transport = open_client(lambda: RemoteTransport.connect(rig.ep, name="log", share=True))
+        meter = open_client(lambda: Fluke123.connect("fluke123", name="log", share=True))
         sources = {"hantek": HantekSource(Scope(scope_transport)),
                    "fluke123": FlukeSource(meter, "fluke123")}
         definition = make_definition(max_rows=3)
@@ -547,13 +613,14 @@ def test_held_instrument_does_not_stall_others(tmp_path, rig, held, never_the_re
             close_quietly(client)
 
     rig.service.stop()
-    # and the session ends the way a real one does: the meter is back at the baud it listens at, and any
-    # port the service opened for it is closed again. The held meter was never opened at all.
+    # and the session ends the way a real one does: the meter is back at the baud it listens at, and no
+    # link to it is left open - whether the log read through it or never got the slot at all
     assert rig.port.meter_baud == 1200
+    assert rig.slot.state == "closed"
     if held == "hantek":
-        assert rig.port.opens >= 1 and rig.port.is_open is False
+        assert rig.port.opens >= 1 and rig.port.is_open is False   # opened for the log, closed again at the end
     else:
-        assert rig.port.opens == 0
+        assert rig.port.opens == 0                                 # the held meter's port was never opened
 
 
 # ---- what a row says when it is not all there ---------------------------------------------------------------
@@ -993,9 +1060,9 @@ def test_a_failure_only_in_the_final_write_returns_the_write_error(tmp_path, mon
 # ---- a long degraded run -----------------------------------------------------------------------------------
 
 def test_long_degraded_run_bounded(tmp_path, monkeypatch):
-    """100 000 rows, every one late and every one with a fault: the run's peak traced memory stays under
-    5 MB, the sidecar is rewritten at most once a second of the run's clock and never forced, and the
-    journal keeps every event.
+    """100 000 rows, every one late and every one with a fault: the run's traced memory never grows more
+    than 5 MB above where it started (peak, not what happens to be held at the end), the sidecar is
+    rewritten at most once a second of the run's clock and never forced, and the journal keeps every event.
 
     A degraded log of 100 000 rows spans 30 000 seconds of run time, so the throttle alone asks for some
     30 000 rewrites. The atomic rewrite itself is the writer's, tested in test_writer.py, so only every
@@ -1046,14 +1113,16 @@ def test_long_degraded_run_bounded(tmp_path, monkeypatch):
 
     tracemalloc.start()
     tracemalloc.reset_peak()                 # the peak above this point, not the biggest line still held
+    baseline = tracemalloc.get_traced_memory()[0]      # what was already held when the run started
     try:
         runner = LogRunner(definition, {"hantek": hantek}, writer, clock=clock.now)
         assert runner.run() == "rows"
-        peak, _live = tracemalloc.get_traced_memory()
+        _current, peak = tracemalloc.get_traced_memory()   # (current, peak): the peak is the second one
     finally:
         tracemalloc.stop()
 
-    assert peak < 5 * 1024 * 1024, f"the run's peak traced memory was {peak / 1e6:.1f} MB"
+    grew_by = peak - baseline
+    assert grew_by < 5 * 1024 * 1024, f"the run's traced memory peaked {grew_by / 1e6:.1f} MB above its start"
 
     delays = rows - 1                        # row 0 starts at once, so only the rows after it can be late
     journal = writer.journal_path.read_text(encoding="utf-8")

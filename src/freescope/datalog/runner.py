@@ -12,15 +12,16 @@
   rows never start less than half an interval apart and small jitter never drifts the schedule. Every
   row carries its real time.
 * **Nothing is asked of an instrument outside its hold.** Identity and settings are read under a hold -
-  the startup hold, or the hold of the instrument's first good row - and reach the sidecar only with a
-  row that was actually committed. The writer is told everything: it calls no source itself.
-  `header_units` is the one exception, and an easy one: a source's `units()` is answered from the model's
-  tables, with no traffic, so it never queues for anyone.
+  the startup hold, or the hold of the instrument's first good row. What startup learns is the record of
+  how the run began and reaches the writer at once; what the first good row of an instrument startup
+  missed learns reaches it only with a row that was actually committed. The writer is told everything: it
+  calls no source itself. `header_units` is the one exception, and an easy one: a source's `units()` is
+  answered from the model's tables, with no traffic, so it never queues for anyone.
 
 Stop is checked before every piece of hardware work - before each startup hold, once inside it, between
-the startup asks, after the wait between rows and before a waveform - so a Stop never starts a request;
-what is already in flight unwinds through its hold. The log is closed exactly once, on every way out,
-including a callback or a clock that raises.
+the startup asks, after the wait between rows, before a waveform hold and once inside that one too - so a
+Stop never starts a request; what is already in flight unwinds through its hold. The log is closed exactly
+once, on every way out, including a callback or a clock that raises.
 
 A row is committed by the writer, and only then do its staged events reach the files, the counts and the
 callbacks: a row that fails or is interrupted leaves nothing behind. Ctrl-C closes the log with the
@@ -224,7 +225,8 @@ class LogRunner:
         """Who each instrument is and what it starts with, asked under that instrument's own hold.
 
         An instrument that is not there now is not an error: the sidecar says so and it is described on
-        its first good row instead."""
+        its first good row instead. What startup *did* learn is the log's record of how the run began, so
+        it goes to the writer at once: a run that never reaches a row still says what the instruments were."""
         for instrument, refs in self._columns.items():
             if self.stop_event.is_set():              # a Stop is never followed by another instrument's work
                 return
@@ -245,24 +247,28 @@ class LogRunner:
                 log.info("log: %s was not there at startup: %s", instrument, e)
                 self._notice("error", {"row": None, "instrument": instrument, "reason": _why(e)})
                 continue
-            self._describe(instrument, identity, snapshot)
+            self._describe(instrument, snapshot)
+            self._record_metadata(instrument, identity, snapshot)
 
-    def _describe(self, instrument: str, identity: object, snapshot: dict[str, str]) -> None:
-        """Remember what this instrument said under its own hold, to publish with the next committed row.
-
-        Nothing is written here: an instrument that reached its hold but whose row then failed or was
-        interrupted has never been seen by the log, and its words are not the log's. This is also the
-        point the next row's settings are compared against."""
-        self._metadata.append((instrument, identity, dict(snapshot)))
+    def _describe(self, instrument: str, snapshot: dict[str, str]) -> None:
+        """What this instrument's settings were, as the baseline the next look at it is compared against."""
         self._described.add(instrument)
         self._settings[instrument] = dict(snapshot)
 
+    def _record_metadata(self, instrument: str, identity: object, snapshot: dict[str, str]) -> None:
+        """Tell the writer who this instrument is and how it started, so the sidecar can say so too."""
+        self.writer.set_identity(instrument, "" if identity is None else str(identity))
+        self.writer.set_snapshot(instrument, dict(snapshot))
+
     def _publish_metadata(self) -> None:
-        """Hand the writer what a committed row learned: the identity and starting settings it reports."""
+        """Hand the writer what a committed row learned about an instrument startup had not reached.
+
+        Nothing is written here for a row that has not been committed: an instrument that reached its hold
+        but whose row then failed or was interrupted has never been seen by the log, and its words are not
+        the log's."""
         pending, self._metadata = self._metadata, []
         for instrument, identity, snapshot in pending:
-            self.writer.set_identity(instrument, "" if identity is None else str(identity))
-            self.writer.set_snapshot(instrument, snapshot)
+            self._record_metadata(instrument, identity, snapshot)
 
     # ---- one row --------------------------------------------------------------------------------------------
 
@@ -293,8 +299,12 @@ class LogRunner:
                                                 "before": {key: previous.get(key) for key in changed},
                                                 "after": {key: snapshot.get(key) for key in changed}})
             if describing:
-                self._describe(instrument, identity, snapshot)
-            self._settings[instrument] = dict(snapshot)
+                self._describe(instrument, snapshot)
+                # an instrument startup never reached is described by this row, so its identity and
+                # starting settings wait for the row to be committed
+                self._metadata.append((instrument, identity, dict(snapshot)))
+            else:
+                self._settings[instrument] = dict(snapshot)
             for ref in refs:
                 value, reason = readings.get(ref.reading, (None, "the instrument did not answer for it"))
                 if value is None:
@@ -323,6 +333,10 @@ class LogRunner:
                 continue
             try:
                 with source.hold(self.row_wait_s):
+                    # Stop may have arrived while this hold was being waited for: a hold granted to a run
+                    # that has ended is released, not used
+                    if self.stop_event.is_set():
+                        return
                     capture, settings = source.capture()
             except Exception as e:                    # noqa: BLE001 - a missed waveform says so and moves on
                 self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
