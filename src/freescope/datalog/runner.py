@@ -11,9 +11,16 @@
   interval late is noted once and the next row is due a whole interval after that row *started*, so two
   rows never start less than half an interval apart and small jitter never drifts the schedule. Every
   row carries its real time.
-* **Nothing is asked of an instrument outside its hold.** The identity and settings the sidecar reports
-  are read under the startup hold - or, for an instrument that was not there then, under the hold of its
-  first good row - and handed to the writer, which never calls a source itself.
+* **Nothing is asked of an instrument outside its hold.** Identity and settings are read under a hold -
+  the startup hold, or the hold of the instrument's first good row - and reach the sidecar only with a
+  row that was actually committed. The writer is told everything: it calls no source itself.
+  `header_units` is the one exception, and an easy one: a source's `units()` is answered from the model's
+  tables, with no traffic, so it never queues for anyone.
+
+Stop is checked before every piece of hardware work - before each startup hold, once inside it, between
+the startup asks, after the wait between rows and before a waveform - so a Stop never starts a request;
+what is already in flight unwinds through its hold. The log is closed exactly once, on every way out,
+including a callback or a clock that raises.
 
 A row is committed by the writer, and only then do its staged events reach the files, the counts and the
 callbacks: a row that fails or is interrupted leaves nothing behind. Ctrl-C closes the log with the
@@ -25,7 +32,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from ..errors import ScopeBusy
 from .definition import LogDefinition, ReadingRef
@@ -53,6 +60,31 @@ def _why(e: BaseException) -> str:
             pid = holder.get("pid")
             return f"held by {name}" + (f" (PID {pid})" if pid else "")
     return str(e) or type(e).__name__
+
+
+def _changed_keys(before: Mapping[str, str], after: Mapping[str, str]) -> list[str]:
+    """The settings that differ between two looks at one instrument - only those keys, so a change says
+    what changed. The fingerprint itself is the source's, and cheap enough to take once a row."""
+    keys = [key for key in before if after.get(key) != before[key]]
+    keys += [key for key in after if key not in before]
+    return keys
+
+
+def header_units(definition: LogDefinition, sources: Mapping[str, Source]) -> dict[str, dict[str, str | None]]:
+    """What to label a log's columns with, read from each source's own table.
+
+    This is the metadata a `CsvLogWriter` needs at construction, before any instrument has been held:
+    `units()` answers from the model's readings table with no traffic at all, so asking it outside a hold
+    queues for nothing - and it is asked once here rather than by the writer as well (ruling L5)."""
+    readings: dict[str, list[str]] = {}
+    for ref in definition.readings:
+        readings.setdefault(ref.instrument, []).append(ref.reading)
+    prepared: dict[str, dict[str, str | None]] = {}
+    for instrument, names in readings.items():
+        source = sources.get(instrument)
+        if source is not None:
+            prepared[instrument] = dict(source.units(names))
+    return prepared
 
 
 class LogRunner:
@@ -85,8 +117,9 @@ class LogRunner:
         # what each instrument last said, and whether the sidecar has it yet
         self._settings: dict[str, dict[str, str]] = {}
         self._described: set[str] = set()
-        # the events staged for the row being built, and what its commit will report
+        # the events staged for the row being built, and the identity/settings its commit may publish
         self._events: list[tuple[str, dict]] = []
+        self._metadata: list[tuple[str, object, dict[str, str]]] = []
         # the definition's readings, by instrument, in the definition's order
         self._columns: dict[str, list[ReadingRef]] = {}
         for ref in definition.readings:
@@ -102,59 +135,88 @@ class LogRunner:
 
     def run(self) -> str:
         """The log, until a limit, a Stop, a write error or Ctrl-C. Returns why it stopped."""
+        reason, failure, reraise = "stopped", None, False
+        try:
+            try:
+                if not self.stop_event.is_set():
+                    self._startup()
+                if not self.stop_event.is_set():
+                    reason = self._rows()
+            except KeyboardInterrupt as e:            # Ctrl-C: the log is closed, and the signal travels
+                reason, failure, reraise = "interrupted", e, True
+            except LogWriteError as e:                # a failed write is the run's ending, in words
+                reason, failure = f"write error: {e}", e
+            except BaseException as e:                # a clock or callback that broke: close, then let go
+                reason, failure, reraise = "failed", e, True
+            finally:
+                reason = self._finalize(reason, failure)
+            if reraise:
+                raise failure
+            return reason
+        finally:
+            self._events.clear()
+            self._metadata.clear()
+
+    def _finalize(self, reason: str, failure: BaseException | None) -> str:
+        """Close the log, exactly once, whatever is ending the run.
+
+        `close` is told what is already ending it, so if the last sidecar write fails as well the caller
+        still sees the first failure and the previous sidecar stays on disk. When nothing else failed, a
+        failed final write is reported the way every other write failure is: as the reason."""
+        try:
+            self.writer.close(reason, failure)
+        except BaseException as e:                    # the last write, or the failure handed back to us
+            if failure is not None:
+                log.warning("log: closing %s failed as well: %s", self.writer.csv_path, e)
+            elif isinstance(e, LogWriteError):
+                reason = f"write error: {e}"
+                log.warning("log: the last sidecar write failed: %s", e)
+            else:
+                raise
+        return reason
+
+    def _rows(self) -> str:
+        """The row loop: the cadence, and why it ended."""
         interval_s = self.definition.interval_s
         max_rows = self.definition.max_rows
+        first = due = self.clock()                    # row 0 starts at once; `elapsed_s` counts from here
+        deadline = (None if self.definition.duration_s is None
+                    else first + self.definition.duration_s)
         rows = 0
-        reason = "stopped"
-        try:
-            self._startup()
-            first = due = self.clock()           # row 0 starts at once; `elapsed_s` counts from here
-            deadline = (None if self.definition.duration_s is None
-                        else first + self.definition.duration_s)
-            while True:
-                if self.stop_event.is_set():
-                    break
-                if max_rows is not None and rows >= max_rows:
-                    reason = "rows"
-                    break
-                if deadline is not None and due >= deadline:
-                    reason = "duration"          # a row never starts after the deadline
-                    break
-                wait_s = due - self.clock()
-                if wait_s > 0 and self.stop_event.wait(wait_s):
-                    break
-                started_at = self.clock()
-                if deadline is not None and started_at >= deadline:
-                    reason = "duration"
-                    break
-                late_s = started_at - due
-                if late_s > interval_s / 2:      # late: one note, and the cadence starts from this row
-                    self._stage("delay", {"row": rows, "late_s": late_s})
-                    due = started_at + interval_s
-                else:
-                    due = due + interval_s
+        while True:
+            if self.stop_event.is_set():
+                return "stopped"
+            if max_rows is not None and rows >= max_rows:
+                return "rows"
+            if deadline is not None and due >= deadline:
+                return "duration"                     # a row never starts after the deadline
+            wait_s = due - self.clock()
+            if wait_s > 0 and self.stop_event.wait(wait_s):
+                return "stopped"
+            if self.stop_event.is_set():              # the wait is over, but the answer is already no
+                return "stopped"
+            started_at = self.clock()
+            if deadline is not None and started_at >= deadline:
+                return "duration"
+            late_s = started_at - due
+            if late_s > interval_s / 2:               # late: one note, and the cadence starts from here
+                self._stage("delay", {"row": rows, "late_s": late_s})
+                due = started_at + interval_s
+            else:
+                due = due + interval_s
 
-                values = self._read_row(rows)
-                when = self.now()
-                row_info = {"row": rows, "time": when.isoformat(timespec="milliseconds"),
-                            "elapsed_s": started_at - first, "values": values,
-                            "events": list(self._events)}
-                rows = self.writer.commit_row(when, started_at - first, values)
-                events, self._events = self._events, []
-                self.writer.write_sidecar()      # the writer's throttle says how often
-                if self.on_row is not None:
-                    self.on_row(row_info)
-                self._deliver(events)
-                self._save_waveforms(rows - 1, rows)
-        except KeyboardInterrupt:
-            self.writer.close("interrupted")
-            raise
-        except LogWriteError as e:
-            reason = f"write error: {e}"
-            self.writer.close(reason)
-            return reason
-        self.writer.close(reason)
-        return reason
+            values = self._read_row(rows)
+            when = self.now()
+            row_info = {"row": rows, "time": when.isoformat(timespec="milliseconds"),
+                        "elapsed_s": started_at - first, "values": values, "events": list(self._events)}
+            rows = self.writer.commit_row(when, started_at - first, values)
+            events, self._events = self._events, []
+            self._publish_metadata()                  # what this row learned, now that it is committed
+            self.writer.write_sidecar()               # the writer's throttle says how often
+            if self.on_row is not None:
+                self.on_row(row_info)
+            self._deliver(events)
+            self._save_waveforms(rows - 1, rows)
 
     # ---- what the instruments say once ----------------------------------------------------------------------
 
@@ -164,6 +226,8 @@ class LogRunner:
         An instrument that is not there now is not an error: the sidecar says so and it is described on
         its first good row instead."""
         for instrument, refs in self._columns.items():
+            if self.stop_event.is_set():              # a Stop is never followed by another instrument's work
+                return
             source = self.sources.get(instrument)
             if source is None:
                 self._notice("error", {"row": None, "instrument": instrument,
@@ -171,22 +235,34 @@ class LogRunner:
                 continue
             try:
                 with source.hold(self.row_wait_s):
+                    if self.stop_event.is_set():
+                        return
                     identity = source.identity()
-                    source.units([ref.reading for ref in refs])   # under the hold, as everything else is
+                    if self.stop_event.is_set():
+                        return
                     snapshot = source.snapshot()
-            except Exception as e:                # noqa: BLE001 - a missing instrument starts out blank
+            except Exception as e:                    # noqa: BLE001 - a missing instrument starts out blank
                 log.info("log: %s was not there at startup: %s", instrument, e)
                 self._notice("error", {"row": None, "instrument": instrument, "reason": _why(e)})
                 continue
             self._describe(instrument, identity, snapshot)
 
     def _describe(self, instrument: str, identity: object, snapshot: dict[str, str]) -> None:
-        """The first identity and settings we got for this instrument, into the sidecar. Both were read
-        under this instrument's hold: the writer is told, it never asks."""
-        self.writer.set_identity(instrument, "" if identity is None else str(identity))
-        self.writer.set_snapshot(instrument, dict(snapshot))
-        self._settings[instrument] = dict(snapshot)
+        """Remember what this instrument said under its own hold, to publish with the next committed row.
+
+        Nothing is written here: an instrument that reached its hold but whose row then failed or was
+        interrupted has never been seen by the log, and its words are not the log's. This is also the
+        point the next row's settings are compared against."""
+        self._metadata.append((instrument, identity, dict(snapshot)))
         self._described.add(instrument)
+        self._settings[instrument] = dict(snapshot)
+
+    def _publish_metadata(self) -> None:
+        """Hand the writer what a committed row learned: the identity and starting settings it reports."""
+        pending, self._metadata = self._metadata, []
+        for instrument, identity, snapshot in pending:
+            self.writer.set_identity(instrument, "" if identity is None else str(identity))
+            self.writer.set_snapshot(instrument, snapshot)
 
     # ---- one row --------------------------------------------------------------------------------------------
 
@@ -200,11 +276,25 @@ class LogRunner:
                 continue
             try:
                 with source.hold(self.row_wait_s):
-                    self._check_settings(row, instrument, source)
+                    snapshot = source.snapshot()
+                    # the first row that reaches an instrument describes it; a later one compares instead
+                    describing = instrument not in self._described
+                    identity = source.identity() if describing else None
+                    previous = dict(self._settings.get(instrument, {}))
+                    changed = [] if describing else _changed_keys(previous, snapshot)
                     readings = source.read([ref.reading for ref in refs])
-            except Exception as e:                # noqa: BLE001 - one instrument's turn never stops the row
+            except Exception as e:                    # noqa: BLE001 - one instrument's turn never stops the row
                 self._stage_unavailable(row, refs, _why(e))
                 continue
+            # the read worked, so this attempt is the one that may describe the instrument and move its
+            # settings on; a row that fails earlier leaves neither in the log
+            if changed:
+                self._stage("settings_change", {"row": row, "instrument": instrument,
+                                                "before": {key: previous.get(key) for key in changed},
+                                                "after": {key: snapshot.get(key) for key in changed}})
+            if describing:
+                self._describe(instrument, identity, snapshot)
+            self._settings[instrument] = dict(snapshot)
             for ref in refs:
                 value, reason = readings.get(ref.reading, (None, "the instrument did not answer for it"))
                 if value is None:
@@ -212,22 +302,6 @@ class LogRunner:
                                           "reason": reason or "no reading"})
                 values[ref] = value
         return values
-
-    def _check_settings(self, row: int, instrument: str, source: Source) -> None:
-        """The cheap settings fingerprint, once a row: what changed since the row before is written down,
-        so numbers never quietly change what they mean."""
-        if instrument not in self._described:     # first row that reached it: that is its starting point
-            self._describe(instrument, source.identity(), source.snapshot())
-            return
-        before = self._settings.get(instrument, {})
-        snapshot = source.snapshot()
-        keys = [key for key in before if snapshot.get(key) != before[key]]
-        keys += [key for key in snapshot if key not in before]
-        if keys:
-            self._stage("settings_change", {"row": row, "instrument": instrument,
-                                            "before": {key: before.get(key) for key in keys},
-                                            "after": {key: snapshot.get(key) for key in keys}})
-        self._settings[instrument] = dict(snapshot)
 
     def _stage_unavailable(self, row: int, refs: list[ReadingRef], reason: str) -> None:
         """One instrument had no turn in this row: an empty cell and a reason for each of its readings."""
@@ -237,11 +311,11 @@ class LogRunner:
     # ---- waveforms ------------------------------------------------------------------------------------------
 
     def _save_waveforms(self, row: int, committed: int) -> None:
-        """Every `waveform_every` committed rows: the capture under that instrument's hold, the file
-        outside every hold (writing while holding an instrument would keep it from everyone else). Only
-        the first instrument that can capture has waveforms, and a failure is a note, never a stop."""
+        """Every `waveform_every` committed rows: the capture under the hold of the first instrument in
+        the definition that has a source, the file written outside every hold (writing while holding an
+        instrument would keep it from everyone else). A failure is a note, never a stop."""
         every = self.definition.waveform_every
-        if every is None or self.save_capture is None or committed % every:
+        if every is None or self.save_capture is None or committed % every or self.stop_event.is_set():
             return
         for instrument in self._columns:
             source = self.sources.get(instrument)
@@ -250,12 +324,12 @@ class LogRunner:
             try:
                 with source.hold(self.row_wait_s):
                     capture, settings = source.capture()
-            except Exception as e:                # noqa: BLE001 - a missed waveform says so and moves on
+            except Exception as e:                    # noqa: BLE001 - a missed waveform says so and moves on
                 self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
                 return
             try:
                 path = self.save_capture(capture, settings, instrument, row)
-            except Exception as e:                # noqa: BLE001 - saving the file is the caller's to fail
+            except Exception as e:                    # noqa: BLE001 - saving the file is the caller's to fail
                 self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
                 return
             self._notice("waveform", {"row": row, "instrument": instrument,

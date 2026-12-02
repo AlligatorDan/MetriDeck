@@ -1,9 +1,10 @@
 """FreeScope logging (Plan 4): a Qt-free core - what to log, instrument adapters, the CSV writer with a
 JSON sidecar and an event journal, and the per-row runner that drives them."""
 from .definition import LogDefinition, ReadingRef
-from .runner import LogRunner
+from .runner import LogRunner, header_units
 from .sources import FlukeSource, HantekSource, Source, capture_available
 from .writer import CsvLogWriter, LogWriteError, reserve_stem, write_json_atomic
 
 __all__ = ["CsvLogWriter", "FlukeSource", "HantekSource", "LogDefinition", "LogRunner", "LogWriteError",
-           "ReadingRef", "Source", "capture_available", "reserve_stem", "write_json_atomic"]
+           "ReadingRef", "Source", "capture_available", "header_units", "reserve_stem",
+           "write_json_atomic"]

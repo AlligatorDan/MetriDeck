@@ -28,15 +28,18 @@ def make_definition(name: str = "My Log") -> LogDefinition:
 
 
 class FakeSource:
-    """The `Source` protocol, without instruments."""
+    """The `Source` protocol, without instruments. `asked` counts what the writer was able to ask it."""
 
     def __init__(self, id: str, model: str, units_map: dict):  # noqa: A002
         self.id, self.model, self._units = id, model, units_map
+        self.asked = {"identity": 0, "units": 0}
 
     def identity(self) -> str:
+        self.asked["identity"] += 1
         return f"{self.id} identity"
 
     def units(self, readings):
+        self.asked["units"] += 1
         return {r: self._units.get(r) for r in readings}
 
     def hold(self, wait_s):
@@ -55,6 +58,11 @@ class FakeSource:
 def make_sources() -> dict:
     return {"hantek": FakeSource("hantek", "dso2d15", {"ch1.freq": "Hz"}),
             "fluke123": FakeSource("fluke123", "fluke123", {"A.max_time": "s"})}
+
+
+def make_units() -> dict:
+    """What a caller would have read from those sources: the header's column suffixes."""
+    return {"hantek": {"ch1.freq": "Hz"}, "fluke123": {"A.main": None, "A.max_time": "s"}}
 
 
 class FlakyFile:
@@ -128,7 +136,7 @@ class InterruptAfterPublish(CsvLogWriter):
 
 
 def make_writer(tmp_path, cls: type = CsvLogWriter, name: str = "My Log") -> CsvLogWriter:
-    return cls(tmp_path, make_definition(name), make_sources(), started=STARTED)
+    return cls(tmp_path, make_definition(name), make_sources(), started=STARTED, units=make_units())
 
 
 def csv_lines(writer) -> list[str]:
@@ -504,16 +512,11 @@ def test_note_keeps_staged_row_events(tmp_path):
 # ---- what the runner gives the writer (rulings L5 and L6) ---------------------------------------------------
 
 def test_the_writer_never_asks_a_source_anything(tmp_path):
-    """Ruling L5: `set_identity` is how the sidecar learns an instrument's identity words. The writer
-    never calls a source itself - that would be a request outside the caller's hold."""
+    """Ruling L5: the writer's only source of an instrument's words is what it is told - `set_identity`
+    for the identity, `units=` for the header. It calls nothing on a source itself, and a source that is
+    asked by someone else is counted, so a restored lazy lookup could not hide behind a throwing stub."""
     sources = make_sources()
-
-    def refuse():
-        raise AssertionError("the writer asked a source for its identity")
-
-    for source in sources.values():
-        source.identity = refuse
-    w = CsvLogWriter(tmp_path, make_definition(), sources, started=STARTED)
+    w = CsvLogWriter(tmp_path, make_definition(), sources, started=STARTED, units=make_units())
     try:
         w.commit_row(ROW1_TIME, 5.0, ROW1)
         assert sidecar(w)["instruments"]["fluke123"]["identity"] == ""    # blank until someone says
@@ -521,8 +524,28 @@ def test_the_writer_never_asks_a_source_anything(tmp_path):
         meta = sidecar(w)
         assert meta["instruments"]["hantek"]["identity"] == "Hantek DSO2D15 CN000123 (firmware 2.3.1)"
         assert meta["instruments"]["fluke123"]["identity"] == ""
+        w.set_snapshot("hantek", {"CH1 scale": "10"})
+        w.write_sidecar(force=True)
     finally:
         w.close("stopped")
+
+    asked = {source.id: source.asked for source in sources.values()}
+    assert asked == {"hantek": {"identity": 0, "units": 0},
+                     "fluke123": {"identity": 0, "units": 0}}, asked
+
+
+def test_the_header_comes_from_the_units_it_is_given(tmp_path):
+    """The column suffixes are prepared metadata, not a question: whatever a source would answer, the
+    header says what the caller passed in."""
+    sources = make_sources()
+    w = CsvLogWriter(tmp_path, make_definition(), sources, started=STARTED,
+                     units={"hantek": {"ch1.freq": "kHz"}, "fluke123": {"A.max_time": "s"}})
+    try:
+        assert csv_lines(w)[0] == ("time,elapsed_s,hantek.ch1.freq [kHz],fluke123.A.main,"
+                                   "fluke123.A.max_time [s]")
+    finally:
+        w.close("stopped")
+    assert [source.asked["units"] for source in sources.values()] == [0, 0]
 
 
 def test_the_sidecar_throttle_follows_the_clock_it_is_given(tmp_path):

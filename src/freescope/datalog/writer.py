@@ -144,14 +144,18 @@ class CsvLogWriter:
     and the CSV row as one boundary; `note` writes an event that belongs to no row."""
 
     def __init__(self, folder: str | Path, definition: LogDefinition,
-                 sources: Mapping[str, Any], *, started: datetime, clock: Callable[[], float] | None = None):
-        """`sources` is only read for `model` and `units()`, both answered without touching the
-        instrument; everything else arrives through `set_identity` and `set_snapshot`. `clock` is the
-        sidecar throttle's, and a runner gives it its own (ruling L6)."""
+                 sources: Mapping[str, Any], *, started: datetime, clock: Callable[[], float] | None = None,
+                 units: Mapping[str, Mapping[str, str | None]] | None = None):
+        """`sources` is read for `model` only - an attribute, never a call. The column suffixes come from
+        `units` (what the caller read from each source's own table: see `runner.header_units`), the
+        identity and settings from `set_identity` and `set_snapshot` (ruling L5), and the sidecar
+        throttle keeps time by `clock`, which a runner gives it its own (ruling L6)."""
         self.definition = definition
         self.sources = dict(sources)
         self.started = started
         self.clock = clock if clock is not None else time.monotonic
+        self.units: dict[str, dict[str, str | None]] = {instrument: dict(by_reading)
+                                                        for instrument, by_reading in (units or {}).items()}
         folder = Path(folder)
         self._stem: str | None = None
         self._csv = None
@@ -174,7 +178,7 @@ class CsvLogWriter:
             self.sidecar_path = folder / f"{self._stem}.json"
             self.journal_path = folder / f"{self._stem}.events.jsonl"
             self._created.append(self.csv_path)      # reserve_stem returns only a CSV it just made
-            header = self._header_line()             # a bad source says so before any file is opened
+            header = self._header_line()             # made from what the caller gave us, not from a source
             self._journal = open(self.journal_path, "xb", buffering=0)
             self._created.append(self.journal_path)  # an "xb" that raised FileExistsError acquired nothing
             _write_line(self._csv, header + "\n")
@@ -189,18 +193,9 @@ class CsvLogWriter:
     # ---- paths and the header ---------------------------------------------------------------------------
 
     def _header_line(self) -> str:
-        names: dict[str, list[str]] = {}
-        for ref in self.definition.readings:
-            names.setdefault(ref.instrument, []).append(ref.reading)
-        units: dict[tuple[str, str], str | None] = {}
-        for instrument, readings in names.items():
-            source = self.sources.get(instrument)
-            if source is not None:
-                for reading, unit in source.units(readings).items():
-                    units[(instrument, reading)] = unit
         columns = ["time", "elapsed_s"]
         for ref in self.definition.readings:
-            unit = units.get((ref.instrument, ref.reading))
+            unit = self.units.get(ref.instrument, {}).get(ref.reading)
             columns.append(ref.column + (f" [{unit}]" if unit else ""))
         return ",".join(columns)
 
