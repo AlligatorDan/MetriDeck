@@ -197,7 +197,8 @@ def command(fn=None, *, lazy: bool = False):
 @click.option("--strict", is_flag=True, help="Error if the scope keeps a different value than requested.")
 @click.option("--json", "as_json", is_flag=True, help="Print JSON instead of text.")
 @click.option("--direct", is_flag=True,
-              help="Open the instrument directly (USB or serial port), not through the scope service.")
+              help="Open the instrument directly (USB or serial port), not through the scope service. "
+                   "Refused for log, which always uses the service.")
 @click.option("--wait-scope", "wait_scope", type=float, default=None, metavar="S",
               help="Seconds to wait for another program to finish with the instrument (default: wait "
                    "indefinitely).")
@@ -207,7 +208,9 @@ def main(ctx: click.Context, instrument_name, fake, resource, timeout, strict, a
     logging.basicConfig(level=logging.WARNING, format="warning: %(message)s", stream=sys.stderr)
     ctx.obj = {"fake": fake, "resource": resource, "timeout": timeout, "strict": strict, "json": as_json,
                "direct": direct, "wait_scope": wait_scope, "instrument_name": instrument_name}
-    ctx.obj["instrument"] = _instrument(ctx, instrument_name)
+    # `log` names the instruments it opens inside its own readings, so an `-i` it would never use must not
+    # veto it: resolve one only for the commands that act on a single instrument
+    ctx.obj["instrument"] = HANTEK if ctx.invoked_subcommand == "log" else _instrument(ctx, instrument_name)
 
 
 @main.command()
@@ -883,11 +886,13 @@ def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
 @contextlib.contextmanager
 def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
     """One instrument of the log, opened for it and closed when the log ends. It is a shared client: the
-    log holds it for one row at a time and gives it back, so other programs keep their turns."""
+    log holds it for one row at a time and gives it back, so other programs keep their turns. A log is
+    always a service client (`--direct` is refused for it, ruling L9), and a meter always connects on the
+    port the instrument list gives it, so its session ends through the service (ruling L3)."""
     o = ctx.obj
     if ident == HANTEK.id:
         scope = Scope.open(o["resource"], fake=o["fake"], strict=o["strict"],
-                           timeout_ms=int(o["timeout"] * 1000), direct=o["direct"], kind="client", share=True,
+                           timeout_ms=int(o["timeout"] * 1000), kind="client", share=True,
                            name=_LOG_CLIENT, wait_s=o["wait_scope"], on_wait=_waiting_notice("scope"))
         try:
             yield HantekSource(scope, ident)
@@ -895,9 +900,7 @@ def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
             scope.close()
         return
     if o["fake"]:
-        meter = Fluke123.connect(fake=True, fake_mode=_fake_mode())
-    elif o["direct"]:
-        meter = Fluke123.connect(direct=True, port=config.port)
+        meter = Fluke123.connect(fake=True, fake_mode=_fake_mode())     # the simulator of its own
     else:
         meter = Fluke123.connect(ident, kind="client", share=True, name=_LOG_CLIENT, wait_s=o["wait_scope"],
                                  on_wait=_waiting_notice(f"meter ({ident})"), expect_port=config.port)
@@ -911,9 +914,9 @@ def _echo_log_row(ctx: click.Context, row: dict, units: dict) -> None:
     """One committed row on stdout: the instant it was taken at, and each reading as its column."""
     if ctx.obj["json"]:
         out = {"row": row["row"], "time": row["time"], "elapsed_s": row["elapsed_s"],
-               "values": {ref.column: value for ref, value in row["values"].items()}}
-        if row["events"]:
-            out["events"] = [{"kind": kind, **event} for kind, event in row["events"]]
+               "values": {ref.column: value for ref, value in row["values"].items()},
+               # always an array, empty when the row published nothing: one shape for whatever reads it
+               "events": [{"kind": kind, **event} for kind, event in row["events"]]}
         click.echo(json.dumps(out, default=str))
         return
     cells = []
@@ -959,6 +962,10 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
             sources[ident] = stack.enter_context(_log_source(ctx, ident, config))
         units = header_units(definition, sources)      # from the models' tables: no instrument traffic
         writer = CsvLogWriter(folder, definition, sources, started=started, units=units)
+        # From here the writer owns open files, so it gets a cleanup owner at once: if anything between
+        # here and the run fails or is interrupted, the log is still finalized. `close` does nothing once
+        # the runner has closed the log itself, so it is never closed twice.
+        stack.callback(writer.close, "failed to start")
         library = Library(settings.captures_dir)
         group = {"id": writer.csv_path.stem, "started": started.isoformat(timespec="seconds"),
                  "instruments": list(sources)}
@@ -1020,13 +1027,23 @@ def log(ctx: click.Context, reads, every, duration, rows, waveform_every, name, 
 
     The definition - the readings, the cadence and the stop conditions - is checked before any instrument
     is opened, and can be saved with --save-preset to be started again with --preset.
+
+    A log always goes through the scope service, so --direct is refused for it; --fake logs from the
+    built-in simulated instruments instead.
     """
     with _log_exit_codes(ctx):
+        if ctx.obj["direct"]:
+            raise click.UsageError("log goes through the scope service, so --direct cannot be used with it",
+                                   ctx)
         definition = _log_definition(ctx, reads, every, duration, rows, waveform_every, name, preset_file)
         if save_preset:
             definition.save_preset(save_preset)
-            _emit(ctx, {"preset": str(save_preset), "definition": definition.to_json()},
-                  f"saved {save_preset}")
+            if ctx.obj["json"]:
+                # stdout is for rows only, so a call that logs nothing leaves it empty
+                click.echo(json.dumps({"preset": str(save_preset), "definition": definition.to_json()},
+                                      default=str), err=True)
+            else:
+                click.echo(f"saved {save_preset}")
             return
         _run_log(ctx, definition, Path(out_dir) if out_dir else None)
 

@@ -266,29 +266,59 @@ def test_cli_log_ctrl_c_exit_0(service, tmp_path, monkeypatch):
 
 
 def test_cli_log_does_not_block_other_clients(service, tmp_path):
-    """A log at 1 s holds the scope for one row at a time: another client's `measure` answers inside
-    one interval."""
+    """A log holds each instrument for one row and gives it back: while it is still running, another
+    client connects and measures together inside one interval."""
     out = tmp_path / "logs"
+    interval_s, rows = 2.0, 4
     results: list = []
     thread = threading.Thread(target=lambda: results.append(
-        run_log("--read", "hantek:ch1.freq", "--every", "1", "--rows", "3", "--out", str(out))))
+        run_log("--read", "hantek:ch1.freq", "--every", str(interval_s), "--rows", str(rows),
+                "--out", str(out))))
+
+    def first_row_committed() -> bool:
+        """The log is past its startup and between rows once its first row has reached the CSV."""
+        csvs = list(out.glob("*.csv"))
+        try:
+            return bool(csvs) and len(csvs[0].read_text(encoding="utf-8").splitlines()) >= 2
+        except OSError:                                     # the writer may be mid-line: look again
+            return False
+
     thread.start()
     try:
-        _wait_until(lambda: any(c["name"] == "freescope-cli log" for c in service.clients()),
-                    "the log never connected")
+        _wait_until(first_row_committed, "the log never committed a row")
+        started = time.monotonic()
         with Scope.open(kind="client", share=True, name="other") as other:
-            started = time.monotonic()
             value = other.measure(1, "freq", invalid="none")["freq"]
-            took = time.monotonic() - started
+        took = time.monotonic() - started                   # connecting and measuring, together
+        assert thread.is_alive(), "the log had already ended when the other client measured"
     finally:
         thread.join(30)
         assert not thread.is_alive()
 
     assert value == pytest.approx(1000, rel=0.01)
-    assert took < 1.0, f"the other client waited {took:.2f} s for one measure"
+    assert took < interval_s, f"connecting and measuring took {took:.2f} s, a whole interval"
     assert results and results[0].exit_code == 0, results[0].stderr if results else "the log never ran"
     _, sidecar, _ = log_files(out)
-    assert sidecar["rows"] == 3
+    assert sidecar["rows"] == rows
+
+
+@pytest.mark.parametrize("failure, code", [(RuntimeError("the runner could not be built"), 2),
+                                           (KeyboardInterrupt(), 130)])
+def test_cli_log_a_failure_before_the_run_still_closes_the_log(service, tmp_path, monkeypatch, failure, code):
+    """Whatever goes wrong between opening the log and handing it to the runner, the log is finalized
+    and the instruments let go: the writer has an owner from the moment it exists."""
+    def broken_runner(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(cli, "LogRunner", broken_runner)
+    out = tmp_path / "logs"
+    r = run_log("--read", "fluke123:A.main", "--every", "0.2", "--rows", "1", "--out", str(out))
+    assert r.exit_code == code, r.stderr
+
+    csv_path, sidecar, _ = log_files(out)
+    assert sidecar["stop_reason"] == "failed to start" and sidecar["rows"] == 0
+    assert len(csv_path.read_text(encoding="utf-8").splitlines()) == 1      # the header, and no row
+    assert service.clients() == []
 
 
 def test_cli_log_fake_needs_no_service(configured, tmp_path):
@@ -301,6 +331,41 @@ def test_cli_log_fake_needs_no_service(configured, tmp_path):
     assert sidecar["rows"] == 2
     assert set(sidecar["instruments"]) == {"hantek", "fluke123"}
     assert sidecar["instruments"]["hantek"]["identity"] and sidecar["instruments"]["fluke123"]["identity"]
+
+
+# ---- what the global options may say about a log ---------------------------------------------------------------
+
+def test_cli_log_ignores_an_unknown_instrument_option(tmp_path):
+    """An `-i` the log does not use cannot veto it: a preset saves even if the name means nothing."""
+    preset = tmp_path / "p.json"
+    r = CliRunner().invoke(main, ["-i", "nosuch", "log", "--read", "hantek:ch1.freq",
+                                  "--save-preset", str(preset)])
+    assert r.exit_code == 0, r.stderr
+    assert json.loads(preset.read_text(encoding="utf-8"))["readings"] == ["hantek:ch1.freq"]
+
+
+def test_cli_log_runs_with_an_unrelated_instrument_option(service, tmp_path):
+    """Same while logging: the log's instruments come from its readings, so an unknown `-i` is ignored."""
+    out = tmp_path / "logs"
+    r = CliRunner().invoke(main, ["-i", "nosuch", "log", "--read", "hantek:ch1.freq",
+                                  "--every", "0.2", "--rows", "2", "--out", str(out)])
+    assert r.exit_code == 0, r.stderr
+    _, sidecar, _ = log_files(out)
+    assert sidecar["rows"] == 2
+    assert service.bench.asked == [] and service.clients() == []
+
+
+@pytest.mark.parametrize("ref", ["hantek:ch1.freq", "fluke123:A.main"])
+def test_cli_log_direct_is_refused(service, tmp_path, ref):
+    """Ruling L9: a log always goes through the shared service, so `--direct` is refused before anything
+    is opened - no connection, no instrument traffic, no log files."""
+    out = tmp_path / "logs"
+    r = CliRunner().invoke(main, ["--direct", "log", "--read", ref, "--every", "0.2", "--rows", "1",
+                                  "--out", str(out)])
+    assert r.exit_code == 2, r.stdout + r.stderr
+    assert "direct" in r.stderr
+    assert not out.exists()
+    assert service.clients() == [] and service.bench.asked == [] and service.hantek.log == []
 
 
 # ---- what reaches stdout --------------------------------------------------------------------------------------
@@ -320,6 +385,28 @@ def test_cli_log_json_stdout_only_json(service, tmp_path):
     assert "fluke123.A.main" in rows[0]["values"]
     assert rows[0]["time"] and rows[1]["elapsed_s"] > rows[0]["elapsed_s"]
     assert str(out) in r.stderr                               # the path is not part of the JSON stream
+
+
+def test_cli_log_json_rows_always_carry_events(service, tmp_path):
+    """A row object always has `events`, empty when the row published none: one shape, always parseable."""
+    out = tmp_path / "logs"
+    r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "2", "--out", str(out),
+                json_mode=True)
+    assert r.exit_code == 0, r.stderr
+
+    rows = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+    assert len(rows) == 2, r.stdout
+    assert [row["events"] for row in rows] == [[], []]
+
+
+def test_cli_log_json_preset_leaves_stdout_empty(service, tmp_path):
+    """stdout is for rows only: a preset-only call writes its file and acknowledges on stderr."""
+    preset = tmp_path / "p.json"
+    r = run_log("--read", "hantek:ch1.freq", "--save-preset", str(preset), json_mode=True)
+    assert r.exit_code == 0, r.stderr
+    assert r.stdout == "", r.stdout
+    assert json.loads(preset.read_text(encoding="utf-8"))["readings"] == ["hantek:ch1.freq"]
+    assert "preset" in r.stderr                               # the acknowledgement is still there
 
 
 def test_cli_log_default_folder_follows_config(service, tmp_path, monkeypatch):
