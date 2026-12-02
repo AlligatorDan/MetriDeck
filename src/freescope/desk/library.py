@@ -25,6 +25,29 @@ GROUPS_DIR = "groups"
 _GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
 
 
+def _normalize_manifest(data: object) -> dict | None:
+    """Normalise optional manifest fields when read; ignore malformed warnings without dropping valid fields."""
+    if not isinstance(data, dict):
+        return None
+    out = dict(data)
+    if "started" in out and out["started"] is not None:
+        out["started"] = str(out["started"])
+    for key in ("captured", "skipped"):
+        if key in out:
+            val = out[key]
+            out[key] = {str(k): str(v) for k, v in val.items()} if isinstance(val, dict) else {}
+    if "warnings" in out:
+        val = out["warnings"]
+        if isinstance(val, dict):
+            out["warnings"] = {str(k): str(v) for k, v in val.items()}
+        else:
+            out.pop("warnings", None)
+    if "instruments" in out:
+        inst = out["instruments"]
+        out["instruments"] = [str(x) for x in inst] if isinstance(inst, list) else []
+    return out
+
+
 def group_mark(group: dict | None) -> str:
     """A capture's Capture all in a few words: the instant the run started ("" if it belongs to no run).
     The full outcome of the run is its manifest, not this."""
@@ -270,15 +293,33 @@ class Library:
         return path
 
     def group_manifest(self, group_id: str | None) -> dict | None:
-        """The outcome of a Capture all, as written; None if there is no manifest for it (or it is half
-        written, which there is no way to read)."""
+        """The outcome of a Capture all, as written and normalised; None if there is no manifest for it (or
+        it is half written or not a JSON object)."""
         path = self._manifest_path(str(group_id or ""))
         if path is None:
             return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
+        return _normalize_manifest(data)
+
+    def list_group_manifests(self) -> dict[str, dict]:
+        """Every readable Capture all manifest in the library, keyed by group id."""
+        gdir = self.group_dir()
+        if not gdir.is_dir():
+            return {}
+        manifests: dict[str, dict] = {}
+        try:
+            paths = sorted(gdir.glob("*.json"))
+        except OSError:
+            return {}
+        for path in paths:
+            gid = path.stem
+            manifest = self.group_manifest(gid)
+            if manifest is not None:
+                manifests[gid] = manifest
+        return manifests
 
     def _manifest_path(self, group_id: str, captures_dir: Path | None = None) -> Path | None:
         """A manifest path only for an id that can be one: never a path out of the groups folder."""

@@ -445,13 +445,14 @@ class AnalyseTab(QWidget):
         for e in (self._rec.analyses if self._rec is not None else []):
             if not isinstance(e, dict):
                 continue
-            ch = e.get("channel")
-            is_int_ch = isinstance(ch, int) and not isinstance(ch, bool)
+            raw_ch = e.get("channel")
+            ch = qty.normalize_channel(raw_ch)
+            is_int_ch = ch is not None
             label = qty.short_channel_label(ch, settings) if is_int_ch else None
             tool = e.get("tool")
             tool_name = tool if isinstance(tool, str) else str(tool or "unknown")
             params = e.get("params") if isinstance(e.get("params"), dict) else None
-            item = QListWidgetItem(qty.describe(tool_name, params, ch, label=label))
+            item = QListWidgetItem(qty.describe(tool_name, params, ch if is_int_ch else raw_ch, label=label))
             detail = qty.describe_params(params, self._unit(ch) if is_int_ch else "V")
             if detail:
                 item.setText(f"{item.text()} ({detail})")

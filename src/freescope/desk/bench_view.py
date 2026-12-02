@@ -374,13 +374,14 @@ class BenchView(QWidget):
         panel = self._asked.pop(ident, None)    # this request is answered: its panel no longer owes one
         self._abandon(panel, tag)
         lane = self.lanes.get(ident)
+        live_panel = self.panels.get(ident)
+        paint_lane = lane is not None and panel is live_panel
         if record is not None:
             self._captured[ident] = str(record.npz.name)
             warning = reason or getattr(record, "warning", None)
             if warning:
                 self._warnings[ident] = str(warning)
-            if lane is not None:
-                live_panel = self.panels.get(ident)
+            if paint_lane:
                 lane.show_capture(
                     getattr(live_panel, "last_capture", None),
                     name=getattr(live_panel, "last_capture_name", None) or getattr(record, "name", None),
@@ -392,7 +393,7 @@ class BenchView(QWidget):
                     lane.say(f"captured {getattr(record, 'created_label', '')}", "green")
         else:
             self._skipped[ident] = reason or "not captured"
-            if lane is not None:
+            if paint_lane:
                 lane.say(self._skipped[ident], "amber")
 
     def _abandon(self, panel: object, tag: object) -> None:

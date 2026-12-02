@@ -1402,3 +1402,143 @@ def test_diff_decimation_includes_final_partial_block_and_nan_extrema(qtbot):
     assert np.isnan(cy).any()
     assert np.nanmax(cy) == 99.0 and 77.0 in cy[np.isfinite(cy)]
     assert v_single.plot.getPlotItem().vb.viewRange()[1][1] >= 99.0
+
+
+# ---- N4: NaN gaps survive both downsampling passes ----------------------------------------------------
+
+def _shown_view(qtbot, cap):
+    """A WaveformView shown at a real size, so pyqtgraph's pixel pass actually downsamples the display."""
+    from PySide6.QtWidgets import QApplication
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(700, 500)
+    v.show()
+    qtbot.waitExposed(v)
+    v.show_capture(cap)
+    QApplication.processEvents()
+    return v
+
+
+def test_gaps_survive_the_pixel_downsample_on_a_shown_trace(qtbot):
+    """N4: a 40,001-sample difference trace. A 3-sample gap sits exactly in one k=3 block: the first
+    pass keeps it as two NaNs, but the custom pixel pass (ds~7) saw only mixed blocks and bridged it,
+    leaving zero NaNs in what is rendered. The rendered data must still break at the gap, and the
+    extrema and Fit must stay right (the F8 checks)."""
+    from PySide6.QtWidgets import QApplication
+
+    from freescope.desk.plot import MAX_PAIRS
+
+    n = 2 * MAX_PAIRS + 1                            # 40,001: k=3
+    v1 = np.zeros(n)
+    v2 = np.zeros(n)
+    v1[5_001:5_004] = np.nan                         # exactly block 1667: two NaNs after pass 1
+    v1[10] = 77.0
+    v1[-1] = 99.0
+    cap = Capture({1: Trace(1, v1, 1e6, 1.0, 0.0, unit="V"),
+                   2: Trace(2, v2, 1e6, 1.0, 0.0, unit="V")}, True)
+    v = _shown_view(qtbot, cap)
+    v.diff_button.click()
+    v.fit()
+    QApplication.processEvents()
+
+    _dx, dy = v.diff_curve.getData()                 # what is actually rendered, after both passes
+    assert np.isnan(dy).any(), "the pixel pass bridged the NaN gap"
+    finite = dy[np.isfinite(dy)]
+    assert finite.max() == 99.0 and 77.0 in finite
+    assert v.plot.getPlotItem().vb.viewRange()[1][1] >= 99.0
+
+    _cx, cy = v.curves[1].getData()
+    assert np.isnan(cy).any(), "the pixel pass bridged the gap on the channel curve too"
+
+
+def test_band_never_bridges_a_gap_and_keeps_its_extrema(qtbot):
+    """N4: a min/max band with a 2,000-sample gap. The filled band used one continuous path
+    (connect='all'); it must be drawn as separate finite spans, with the extrema still in it."""
+    from PySide6.QtWidgets import QApplication
+
+    from freescope.desk.plot import MAX_PAIRS
+
+    n = MAX_PAIRS + 1
+    lo = np.zeros(n)
+    hi = np.zeros(n)
+    mid = np.zeros(n)
+    lo[2_000:4_000] = np.nan
+    hi[2_000:4_000] = np.nan
+    lo[100], hi[100] = -12.0, 35.0
+    lo[-1], hi[-1] = 42.0, 42.0
+    cap = Capture({1: Trace(1, mid, 1e6, 0.0, 0.0, unit="V", envelope=(lo, hi))}, True)
+    v = _shown_view(qtbot, cap)
+    v.fit()
+    QApplication.processEvents()
+
+    _bx, by = v.bands[1].getData()
+    assert np.isnan(by).any(), "the band data bridges the gap"
+    finite = by[np.isfinite(by)]
+    assert finite.min() == -12.0 and finite.max() == 42.0 and 35.0 in finite
+
+    path = v.bands[1].getPath()                      # the painter path: one subpath per finite span
+    moves = sum(1 for i in range(path.elementCount()) if path.elementAt(i).isMoveTo())
+    assert moves >= 2, "the filled band is one continuous path across the gap"
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y0 <= -12.0 and y1 >= 42.0
+
+
+# ---- N5: decimating a deep record with sparse NaNs stays in bounded memory -----------------------------
+
+def _peak_mb_and_time(fn):
+    """Wall time of `fn`, plus both `tracemalloc` peak temporaries and RSS delta above baseline (MiB)."""
+    import threading
+    import tracemalloc
+
+    import psutil
+
+    proc = psutil.Process()
+    base = proc.memory_info().rss
+    peak_rss = [base]
+    stop = threading.Event()
+
+    def poll() -> None:
+        while not stop.is_set():
+            rss = proc.memory_info().rss
+            if rss > peak_rss[0]:
+                peak_rss[0] = rss
+            time.sleep(0.002)
+
+    sampler = threading.Thread(target=poll, daemon=True)
+    sampler.start()
+    tracemalloc.start()
+    try:
+        t0 = time.perf_counter()
+        fn()
+        elapsed = time.perf_counter() - t0
+        _, tm_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        stop.set()
+        sampler.join(5)
+    return elapsed, tm_peak / 2**20, (peak_rss[0] - base) / 2**20
+
+
+def test_deep_record_decimation_bounded_time_and_memory(qtbot):
+    """N5: 8,000,000 float64 points with a NaN every 113 samples. The NaN fallback used to copy nearly
+    the whole record several times over on the GUI thread (~191 MiB / ~123 MiB measured at review).
+    Each pass must keep its temporary allocations under 64 MiB."""
+    from freescope.desk.plot import _band_data, _display_data
+
+    n = 8_000_000
+    volts = np.zeros(n)
+    volts[::113] = np.nan
+    lo = np.where(np.arange(n) % 2, volts, -volts)
+    hi = np.where(np.arange(n) % 2, -volts, volts)
+    tr = Trace(1, volts, 1e6, 1.0, 0.0, unit="V")
+    tr_env = Trace(1, volts, 1e6, 1.0, 0.0, unit="V", envelope=(lo, hi))
+
+    t_disp, tm_disp, rss_disp = _peak_mb_and_time(lambda: _display_data(tr))
+    t_band, tm_band, rss_band = _peak_mb_and_time(lambda: _band_data(tr_env))
+    assert tm_disp < 64.0, f"_display_data tracemalloc peaked at {tm_disp:.1f} MiB"
+    assert tm_band < 64.0, f"_band_data tracemalloc peaked at {tm_band:.1f} MiB"
+    assert rss_disp < 64.0, f"_display_data RSS peaked {rss_disp:.0f} MiB above baseline"
+    assert rss_band < 64.0, f"_band_data RSS peaked {rss_band:.0f} MiB above baseline"
+    assert t_disp < 20.0, f"_display_data took {t_disp:.2f} s"
+    assert t_band < 20.0, f"_band_data took {t_band:.2f} s"

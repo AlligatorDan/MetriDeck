@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import Signal  # noqa: E402
+from PySide6.QtCore import QObject, Signal  # noqa: E402
 from PySide6.QtWidgets import QWidget  # noqa: E402
 
 from freescope.desk import colours  # noqa: E402
@@ -32,6 +32,23 @@ class StubThread:
 
     def isFinished(self) -> bool:
         return False
+
+
+class FakeThread(QObject):
+    """A worker thread the test can finish by hand: `finished` like QThread's, `isFinished()` after."""
+
+    finished = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._done = False
+
+    def finish(self) -> None:
+        self._done = True
+        self.finished.emit()
+
+    def isFinished(self) -> bool:
+        return self._done
 
 
 class StubbornWorker(StubFlukeWorker):
@@ -478,5 +495,50 @@ def test_replaced_meter_with_save_in_flight_finishes_save_then_destroys_panel(qt
         assert panel_ref() is None
     finally:
         gate.set()
+        page.stop_workers()
+        page.shutdown()
+
+
+# ---- N3: a retired panel is disposed once both worker threads have finished --------------------------
+
+def test_panel_parked_after_exhausted_shutdown_retries_is_disposed_when_both_threads_finish(
+        qtbot, registry, tmp_path):
+    """N3: the first shutdown attempt runs out of retries, so the worker is never in `_stopped`. When its
+    threads later finish - the control thread last - the parked panel must still be disposed of, on the
+    GUI thread, checked with a weakref after deferred deletes."""
+    import gc
+    import weakref
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    registry(FLUKE)
+    capture_tab = StubCaptureTab()
+
+    page = InstrumentsPage(capture_tab, Library(tmp_path / "lib"), StubFlukeWorker)
+    qtbot.addWidget(page)
+    try:
+        panel = page.panels[FLUKE.id]
+        panel_ref = weakref.ref(panel)
+        stuck = StubbornWorker(FLUKE.id)
+        stuck.qthread, stuck._ctrl_thread = FakeThread(), FakeThread()
+        panel.worker = stuck
+
+        registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))   # same id, new port: the panel retires
+        page.reload()
+        assert stuck.shutdown_asks == WORKER_TRIES                  # the tries ran out
+        assert panel in page._closing
+
+        stuck.qthread.finish()                                      # the I/O thread ends first...
+        qtbot.wait(100)                                             # (the disposal is queued, not direct)
+        QCoreApplication.processEvents()
+        assert panel in page._closing, "disposed before the control thread finished"
+
+        stuck._ctrl_thread.finish()                                 # ...and the control thread last
+        qtbot.waitUntil(lambda: panel not in page._closing, timeout=5000)
+        del panel
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+        gc.collect()
+        assert panel_ref() is None, "the retired panel survived its threads finishing"
+    finally:
         page.stop_workers()
         page.shutdown()

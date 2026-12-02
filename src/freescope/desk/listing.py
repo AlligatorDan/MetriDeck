@@ -17,16 +17,40 @@ class _Done(QObject):
 
 def _group_notes(library: Library, records: list) -> dict:
     """The outcome of every Capture all these records belong to: group id -> its manifest, or None when it
-    was never written (or cannot be read). Read here, with the records: a manifest is a file, and the GUI
-    thread must not be reading files while it fills a table."""
+    was never written (or cannot be read). Bare NPZ rows whose sidecar failed are matched to manifests by
+    captured filename so warnings survive a restart. Read here, with the records: a manifest is a file, and
+    the GUI thread must not be reading files while it fills a table."""
     notes: dict[str, dict | None] = {}
+    has_bare = False
     for rec in records:
         group = getattr(rec, "group", None)
         if group is None:
+            has_bare = True
             continue
         ident = str(group.get("id"))
         if ident not in notes:
             notes[ident] = library.group_manifest(ident)
+    if has_bare:
+        by_filename: dict[str, dict] = {}
+        for gid, manifest in library.list_group_manifests().items():
+            notes.setdefault(gid, manifest)
+            captured = manifest.get("captured")
+            if not isinstance(captured, dict):
+                continue
+            group_info = {
+                "id": str(manifest.get("id") or gid),
+                "started": str(manifest.get("started") or ""),
+                "instruments": list(manifest.get("instruments") or []),
+            }
+            for filename in captured.values():
+                if isinstance(filename, str) and filename:
+                    by_filename[filename] = group_info
+        if by_filename:
+            for rec in records:
+                if getattr(rec, "group", None) is None:
+                    matched = by_filename.get(rec.npz.name)
+                    if matched is not None:
+                        rec.group = dict(matched)
     return notes
 
 

@@ -9,12 +9,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QCoreApplication, Qt, Signal
+from PySide6.QtCore import QCoreApplication, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QSplitter, QStackedWidget, QWidget
 
 from ..instruments.models import MODELS
-from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
+from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
 from . import colours
 from .add_instrument import AddInstrumentDialog
 from .bench_view import BenchView
@@ -345,20 +345,26 @@ class InstrumentsPage(QWidget):
         panel.hide()
         panel.setParent(None)
         self._closing.append(panel)
-        worker_thread = getattr(panel.worker, "qthread", None)
-        if worker_thread is not None and hasattr(worker_thread, "finished"):
-            worker_thread.finished.connect(lambda p=panel: self._try_dispose(p))
+        for thread in (getattr(panel.worker, "qthread", None), getattr(panel.worker, "_ctrl_thread", None)):
+            if thread is not None and hasattr(thread, "finished"):
+                thread.finished.connect(self._on_closing_changed, Qt.QueuedConnection)
         if hasattr(panel, "saves_finished"):
-            panel.saves_finished.connect(lambda p=panel: self._try_dispose(p))
+            panel.saves_finished.connect(self._on_closing_changed, Qt.QueuedConnection)
         self._try_dispose(panel)
 
     def _panel_ready_to_dispose(self, panel) -> bool:
         worker = getattr(panel, "worker", None)
-        worker_thread = getattr(worker, "qthread", None)
-        thread_done = worker_thread is None or worker_thread.isFinished()
-        stopped = worker is None or worker in self._stopped
+        threads_done = all(
+            thread is None or thread.isFinished()
+            for thread in (getattr(worker, "qthread", None), getattr(worker, "_ctrl_thread", None))
+        )
         saves_done = not getattr(panel, "saves_pending", lambda: False)()
-        return thread_done and stopped and saves_done
+        return threads_done and saves_done
+
+    @Slot()
+    def _on_closing_changed(self) -> None:
+        for panel in list(self._closing):
+            self._try_dispose(panel)
 
     def _try_dispose(self, panel) -> None:
         if panel not in self._closing or not self._panel_ready_to_dispose(panel):
@@ -387,8 +393,37 @@ class InstrumentsPage(QWidget):
         return False
 
     # ---- status, theme and closing -----------------------------------------------------------------
+    def _service_assignments_differ(self, status: dict | None) -> bool:
+        if not isinstance(status, dict):
+            return False
+        instruments = status.get("instruments")
+        if not isinstance(instruments, dict):
+            return False
+        full_status = "usb" in status
+        for ident, panel in self.panels.items():
+            if ident == HANTEK.id:
+                continue
+            slot = instruments.get(ident)
+            if slot is None:
+                if full_status:
+                    return True
+                continue
+            if not isinstance(slot, dict) or slot.get("retiring"):
+                return True
+            slot_port = slot.get("port")
+            if isinstance(slot_port, str):
+                slot_port = normalize_port(slot_port)
+            if (panel.config.model, panel.config.port) != (slot.get("model"), slot_port):
+                return True
+        for ident, slot in instruments.items():
+            if ident != HANTEK.id and isinstance(slot, dict) and not slot.get("retiring") and ident not in self.panels:
+                return True
+        return False
+
     def set_status(self, status: dict | None, me_pid: int) -> None:
         self._service, self._me_pid = status, me_pid
+        if self._service_assignments_differ(status):
+            self.reload()
         self.instrument_list.set_status(status, me_pid)
         self.bench_page.set_status(status, me_pid)
         instruments = (status or {}).get("instruments") or {}

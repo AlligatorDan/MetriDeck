@@ -582,3 +582,31 @@ def test_stored_analysis_with_non_numeric_channel_does_not_crash(rig):
     assert rig.tab.stored_list.count() == 4
     items = [rig.tab.stored_list.item(i).text() for i in range(rig.tab.stored_list.count())]
     assert any("CH1" in text for text in items)
+
+
+def test_stored_analysis_with_a_numeric_string_channel_gets_the_channel_label(rig):
+    """N9: a saved `"channel": "1"` (a form the old analysis runner accepted with `int()`) must normalize
+    to 1, so it gets the capture's channel label and the channel's units exactly like the int form.
+    Booleans, lists and non-numeric strings stay unlabelled fallbacks."""
+    import json
+
+    cap = make_capture()
+    cap.traces[1] = Trace(1, cap.traces[1].volts, 1e6, 1.0, 0.0, unit="A")
+    rec = rig.save(cap=cap, name="labelled", settings={"Channel 1 label": "Loop"})
+    rec = rig.win.library.add_analysis(rec, {"tool": "stats", "channel": 1, "params": {"kind": "periods", "level": 0.5}})
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [
+        {"tool": "stats", "channel": "1", "params": {"kind": "periods", "level": 0.5}},
+        {"tool": "measurements", "channel": "x", "params": {}},
+        {"tool": "measurements", "channel": True, "params": {}},
+        {"tool": "measurements", "channel": [], "params": {}},
+    ] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), encoding="utf-8")
+
+    rig.select(rig.win.library.list_captures()[0])
+    items = [rig.tab.stored_list.item(i).text() for i in range(rig.tab.stored_list.count())]
+    # the int and the numeric string both carry the capture's label and the ampere unit
+    assert sum(1 for text in items if text == "Statistics – periods, Loop (level 500 mA)") == 2, items
+    assert any("CHx" in text for text in items)
+    assert any("CHTrue" in text for text in items)
+    assert any("CH[]" in text for text in items)

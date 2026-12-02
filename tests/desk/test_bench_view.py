@@ -1078,6 +1078,48 @@ def test_bench_lane_clears_waveform_when_reassigned_or_cleared(qtbot, make_desk)
     assert not desk.bench.lanes[FLUKE.id].plot.curves
 
 
+# ---- N8: a late save from a retired panel is recorded but never paints the new lane ---------------------
+
+def test_late_save_from_a_retired_panel_records_the_manifest_but_leaves_the_new_lane_unpainted(
+        qtbot, make_desk, monkeypatch, tmp_path):
+    """N8: a same-ID reassignment while a grouped save is in flight. The save lands after the replacement
+    panel is live: its answer still belongs in the manifest, but the new lane must not be painted with
+    the retired panel's capture timestamp or warning."""
+    import threading
+
+    monkeypatch.setattr(fluke_module, "SAVE_WAIT_MS", 50)
+    desk = make_desk(FLUKE, answer="never")
+    entered, gate = threading.Event(), threading.Event()
+    real_save = desk.library.save_capture
+
+    def gated_save(cap, **kwargs):
+        if kwargs.get("group") is not None and "Fluke" in str(kwargs.get("name")):
+            entered.set()
+            assert gate.wait(10), "the save was never released"
+        return real_save(cap, **kwargs)
+    monkeypatch.setattr(desk.library, "save_capture", gated_save)
+
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(desk.dones_for(HANTEK.id)), timeout=10000)
+    desk.worker(FLUKE.id).finish()                      # the meter's transfer lands
+    assert entered.wait(10), "the fluke save never started"
+
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
+    desk.page.reload()                                  # same id, new port: the panel retires mid-save
+    lane = desk.bench.lanes[FLUKE.id]
+    assert lane.shown is None and not lane.plot.curves  # the replacement lane starts blank
+
+    gate.set()                                          # the retired panel's save completes
+    manifest = desk.wait_for_manifest()
+    fluke_files = {rec.npz.name for rec in desk.library.list_captures()}
+    assert manifest["captured"].get(FLUKE.id) in fluke_files, "the late answer was not recorded"
+
+    assert lane.shown is None, "the retired panel's capture painted the new lane"
+    assert not lane.plot.curves
+    assert lane.outcome.text() == "", f"the new lane was told about the old panel: {lane.outcome.text()!r}"
+
+
 # ---- F10: two populated bench lanes fit at 1280x800 without scrolling --------------------------------
 
 def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_desk):

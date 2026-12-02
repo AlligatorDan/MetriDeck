@@ -170,6 +170,7 @@ class FlukeWorker(QObject):
         self._job_seq = 0
         self._outage: str | None = None      # reported once: the service or the meter link is gone
         self._override_held = False
+        self._override_meter: Fluke123 | None = None
         self._override_job = 0               # the action that took the meter; the next one lets it go
         self._waiting_for_lock = False
         self._overridden_wait = False
@@ -254,7 +255,10 @@ class FlukeWorker(QObject):
                 except OSError:
                     pass
         with self._state_lock:
-            meters = [m for m in (self._meter, self._ctrl_meter) if m is not None]
+            meters: list[Fluke123] = []
+            for m in (self._meter, self._ctrl_meter, self._override_meter):
+                if m is not None and m not in meters:
+                    meters.append(m)
         for meter in meters:
             meter.abort()
 
@@ -271,26 +275,40 @@ class FlukeWorker(QObject):
             if self._poll_timer is not None:
                 self._poll_timer.stop()
         with self._state_lock:
-            self._override_held = False
             meter, self._meter = self._meter, None
-        if meter is not None:
-            try:
-                meter.close()               # lets go of the meter as well
-            except Exception:  # noqa: BLE001 - closing anyway
-                pass
+            if meter is not None and meter is self._override_meter:
+                self._override_held = False
+                self._override_meter = None
+            leftover = None
+            if self._ctrl_meter is None and self._override_meter is not None:
+                leftover, self._override_meter = self._override_meter, None
+                self._override_held = False
+        for m in (meter, leftover):
+            if m is not None:
+                try:
+                    m.close()               # lets go of the meter as well
+                except Exception:  # noqa: BLE001 - closing anyway
+                    pass
 
     def _cleanup_ctrl(self) -> None:
         if self._ctrl is not None and QThread.currentThread() is self._ctrl.thread():
             if self._override_timer is not None:
                 self._override_timer.stop()
         with self._state_lock:
-            self._override_held = False
             ctrl_meter, self._ctrl_meter = self._ctrl_meter, None
-        if ctrl_meter is not None:
-            try:
-                ctrl_meter.close()
-            except Exception:  # noqa: BLE001 - closing anyway
-                pass
+            if ctrl_meter is not None and ctrl_meter is self._override_meter:
+                self._override_held = False
+                self._override_meter = None
+            leftover = None
+            if self._meter is None and self._override_meter is not None:
+                leftover, self._override_meter = self._override_meter, None
+                self._override_held = False
+        for m in (ctrl_meter, leftover):
+            if m is not None:
+                try:
+                    m.close()
+                except Exception:  # noqa: BLE001 - closing anyway
+                    pass
 
     # ---- the meter --------------------------------------------------------------------
     def _connect_meter(self) -> Fluke123:
@@ -306,7 +324,8 @@ class FlukeWorker(QObject):
             raise Cancelled()               # shut down: open no connection any more
         old = None
         with self._state_lock:
-            if self._override_held and self._ctrl_meter is not None:
+            if (self._override_held and self._ctrl_meter is not None
+                    and self._ctrl_meter is self._override_meter):
                 # Adopt the connection holding the override so our next action runs under that hold.
                 old, self._meter, self._ctrl_meter = self._meter, self._ctrl_meter, None
             if self._meter is not None:
@@ -371,10 +390,13 @@ class FlukeWorker(QObject):
     def _drop(self) -> None:
         """The connection is gone (service stopped, or our hold was taken): the next call connects again."""
         with self._state_lock:
-            self._override_held = False
             self._waiting_for_lock = False
             meter, self._meter = self._meter, None
-        if self._override_timer is not None:
+            clear_override = meter is not None and meter is self._override_meter
+            if clear_override:
+                self._override_held = False
+                self._override_meter = None
+        if clear_override and self._override_timer is not None:
             self._release_timer_stop.emit()
         if meter is not None:
             try:
@@ -384,9 +406,12 @@ class FlukeWorker(QObject):
 
     def _drop_ctrl(self) -> None:
         with self._state_lock:
-            self._override_held = False
             meter, self._ctrl_meter = self._ctrl_meter, None
-        if self._override_timer is not None:
+            clear_override = meter is not None and meter is self._override_meter
+            if clear_override:
+                self._override_held = False
+                self._override_meter = None
+        if clear_override and self._override_timer is not None:
             self._release_timer_stop.emit()
         if meter is not None:
             try:
@@ -641,9 +666,18 @@ class FlukeWorker(QObject):
         if self._cleaned or self._stopping.is_set():
             return
         try:
-            revoked = self._ensure_ctrl().override()
+            with self._state_lock:
+                if self._override_held and self._override_meter is not None and self._override_meter is self._meter:
+                    # An adopted connection already holds the override for the active action; keep that
+                    # hold until the action finishes rather than preempting ourselves on a new socket.
+                    self._outage = None
+                    self._emit(self.done, "override")
+                    return
+            ctrl = self._ensure_ctrl()
+            revoked = ctrl.override()
             with self._state_lock:
                 self._override_held = True
+                self._override_meter = ctrl
                 self._override_job = self._job_seq
                 cut_waiting = self._meter if self._waiting_for_lock else None
                 if cut_waiting is not None:
@@ -671,7 +705,7 @@ class FlukeWorker(QObject):
             if not self._override_held:
                 return
             self._override_held = False
-            meter = self._ctrl_meter if self._ctrl_meter is not None else self._meter
+            meter, self._override_meter = self._override_meter, None
         if self._override_timer is not None:
             if QThread.currentThread() is self._override_timer.thread():
                 self._override_timer.stop()

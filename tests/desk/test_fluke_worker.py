@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import QObject, Signal  # noqa: E402
+from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
 
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.worker import ScopeWorker  # noqa: E402
@@ -92,18 +92,42 @@ class Recorder(QObject):
         super().__init__()
         self.events: list[tuple[str, tuple]] = []
         for name in SIGNALS:
-            getattr(w, name).connect(self._record(name))
-
-    def _record(self, name: str):
-        def record(*args):
-            self.events.append((name, args))
-        return record
+            getattr(w, name).connect(getattr(self, f"_on_{name}"))
 
     def args(self, name: str) -> list[tuple]:
         return [arguments for signal, arguments in self.events if signal == name]
 
     def fired(self, name: str) -> bool:
         return any(signal == name for signal, _ in self.events)
+
+    @Slot(bool)
+    def _on_busy(self, v): self.events.append(("busy", (v,)))
+    @Slot(str)
+    def _on_failed(self, v): self.events.append(("failed", (v,)))
+    @Slot(str)
+    def _on_identity(self, v): self.events.append(("identity", (v,)))
+    @Slot(dict)
+    def _on_settings(self, v): self.events.append(("settings", (v,)))
+    @Slot(object)
+    def _on_setup_block(self, v): self.events.append(("setup_block", (v,)))
+    @Slot(dict)
+    def _on_readings(self, v): self.events.append(("readings", (v,)))
+    @Slot(object)
+    def _on_clock(self, v): self.events.append(("clock", (v,)))
+    @Slot(object, dict, object)
+    def _on_captured(self, a, b, c): self.events.append(("captured", (a, b, c)))
+    @Slot(object, str)
+    def _on_capture_skipped(self, a, b): self.events.append(("capture_skipped", (a, b)))
+    @Slot(object, str)
+    def _on_capture_failed(self, a, b): self.events.append(("capture_failed", (a, b)))
+    @Slot(str)
+    def _on_screenshot_saved(self, v): self.events.append(("screenshot_saved", (v,)))
+    @Slot(str)
+    def _on_setup_saved(self, v): self.events.append(("setup_saved", (v,)))
+    @Slot(str)
+    def _on_done(self, v): self.events.append(("done", (v,)))
+    @Slot()
+    def _on_released(self): self.events.append(("released", ()))
 
 
 class StubMeter:
@@ -829,3 +853,102 @@ def test_ask_and_override_complete_promptly_right_after_refresh_while_held(qtbot
             assert time.monotonic() - t1 < 1.5
     finally:
         holder.close()
+
+
+# ---- N1: the override releases the connection the service actually granted -------------------------
+
+def test_override_releases_the_granted_connection_after_ask_during_an_action(qtbot, rig, workers, monkeypatch):
+    """N1: Override grants the hold to the control connection; the action adopts it. An Ask during that
+    action makes a fresh control connection, and the release at the action's end must still land on the
+    connection that was granted - not the new one. Afterwards the slot is free and the idle close brings
+    the simulated meter back to 1200 baud."""
+    from freescope.service import slots
+
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)   # only the finished action can release
+    monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
+    rig.fluke("A", share=False)                                 # another program holds the meter
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+
+    drv.override.emit()                                         # the hold is granted to the ctrl connection
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
+
+    rig.port.arm("ID")                                          # the action adopts that connection...
+    drv.refresh.emit()
+    assert rig.port.entered.wait(10), "refresh never reached the simulated meter"
+
+    drv.ask_release.emit()                                      # ...and Ask replaces the ctrl connection
+    until(qtbot, lambda: worker._ctrl_meter is not None, timeout=5000)
+
+    rig.port.gate.set()                                         # the action ends: its release must land
+    until(qtbot, lambda: rec.args("released"), timeout=10000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+    wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
+    assert rec.args("failed") == []
+
+
+def test_ask_and_second_override_during_an_action_do_not_lose_the_release(qtbot, rig, workers, monkeypatch):
+    """N1: Ask and a second Override arrive while an action runs on the adopted (granted) connection.
+    The granted release must not be redirected or lost; afterwards the slot is free and the fake meter's
+    idle close runs, restoring 1200 baud."""
+    from freescope.service import slots
+
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)   # only the finished action can release
+    monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
+    rig.fluke("A", share=False)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
+
+    rig.port.arm("ID")                                          # the action adopts the granted link...
+    drv.refresh.emit()
+    assert rig.port.entered.wait(10), "refresh never reached the simulated meter"
+
+    drv.ask_release.emit()                                      # a fresh control connection appears
+    until(qtbot, lambda: worker._ctrl_meter is not None, timeout=5000)
+    drv.override.emit()                                         # and the second Override arrives mid-action
+
+    rig.port.gate.set()
+    until(qtbot, lambda: rec.args("released"), timeout=10000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+    wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
+
+
+def test_second_override_after_action_with_prior_ask_releases_and_restores_1200(qtbot, rig, workers, monkeypatch):
+    """N1: Ask during an action on the adopted connection, then after the action frees the slot, another
+    holder takes it and a second Override runs on the Ask-created control socket. Both holds are released
+    and idle close restores 1200 baud."""
+    from freescope.service import slots
+
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.5)
+    monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
+    rig.fluke("A", share=False)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
+
+    rig.port.arm("ID")
+    drv.refresh.emit()
+    assert rig.port.entered.wait(10), "refresh never reached the simulated meter"
+
+    drv.ask_release.emit()
+    until(qtbot, lambda: worker._ctrl_meter is not None, timeout=5000)
+    rig.port.gate.set()
+    until(qtbot, lambda: rec.args("released"), timeout=5000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+
+    rig.fluke("B", share=False)
+    wait_until(lambda: test_slots.holder_name(rig.meter_status()) == "B", timeout=5)
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: len(rec.args("released")) >= 2, timeout=5000)
+    wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+    wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
+    assert rec.args("failed") == []

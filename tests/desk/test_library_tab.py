@@ -308,6 +308,63 @@ def test_a_group_with_no_readable_outcome_says_so(rig):
         assert "its outcome was not written" in tip, f"{name}: {tip!r}"
 
 
+# ---- N6: manifest fields are normalised when read -------------------------------------------------------
+
+@pytest.mark.parametrize("bad", [["sidecar failed", "again"], "sidecar failed"])
+def test_a_manifest_with_a_malformed_warnings_field_still_fills_the_table(rig, bad):
+    """N6: an older manifest has no `warnings`; a hand-edited one can hold a list or a string. Filling
+    the table must not break on it, and the valid captured and skipped details are still shown."""
+    library = rig.win.library
+    _save_grouped(rig, "scope member", 5, GROUP)
+    library.write_group_manifest(dict(
+        GROUP, finished="2026-11-18T09:30:25",
+        captured={HANTEK.id: "x.npz"},
+        skipped={FLUKE.id: "meter busy"},
+        warnings=bad))
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    assert t.rowCount() == 1
+    tip = t.item(0, lt.GROUP_COL).toolTip()
+    assert "captured hantek" in tip and "meter busy" in tip
+
+
+# ---- N7: warnings still reach bare rows when every sidecar write failed --------------------------------
+
+def test_warnings_survive_a_restart_when_every_sidecar_write_failed(rig, monkeypatch):
+    """N7: both sidecar writes failed, so both NPZs are bare and no row carries a group id. The manifest
+    still records both captures and their warnings: a fresh listing must match the bare rows to it by
+    captured filename, and the rows' tooltips must show the warnings."""
+    library = rig.win.library
+
+    def broken_sidecar(rec):
+        raise OSError("disk refused the sidecar")
+    monkeypatch.setattr(lib_mod, "_write_sidecar", broken_sidecar)
+
+    first = library.save_capture(_at(make_capture(), 5), name="first member", settings={}, group=GROUP)
+    second = library.save_capture(_at(make_capture(), 20), name="second member", settings={}, group=GROUP)
+    monkeypatch.undo()
+    assert first.group is None and second.group is None       # published bare, with a warning each
+
+    library.write_group_manifest(dict(
+        GROUP, finished="2026-11-18T09:30:25",
+        captured={HANTEK.id: first.npz.name, FLUKE.id: second.npz.name},
+        skipped={},
+        warnings={HANTEK.id: "metadata sidecar was not saved",
+                  FLUKE.id: "metadata sidecar was not saved"}))
+
+    rig.tab.refresh()                                        # a fresh listing, as after a restart
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    assert t.rowCount() == 2
+    rows = {t.item(r, 1).data(Qt.UserRole).npz.name: r for r in range(t.rowCount())}
+    for name in (first.npz.name, second.npz.name):
+        tip = t.item(rows[name], lt.GROUP_COL).toolTip()
+        assert "metadata sidecar was not saved" in tip, f"{name}: {tip!r}"
+
+
 # ---- colour ------------------------------------------------------------------------------------
 
 def _slots(icon):

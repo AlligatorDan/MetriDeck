@@ -582,17 +582,18 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 ws.write_string(row, 0, f"Skipped: not a valid analysis entry ({str(e)[:60]})", book.err)
                 row += 2
                 continue
-            ch = e.get("channel")
+            raw_ch = e.get("channel")
+            ch = qty.normalize_channel(raw_ch)
+            is_int_ch = ch is not None
             res, problem = None, None
-            is_int_ch = isinstance(ch, int) and not isinstance(ch, bool)
             trace_unit = cap.traces[ch].unit if is_int_ch and ch in cap.traces else "V"
             try:
                 if not is_int_ch:
-                    raise ValueError(f"invalid channel {ch!r}")
+                    raise ValueError(f"invalid channel {raw_ch!r}")
                 res = analyses.rerun(e, cap)
                 problem = res.error
             except Exception as ex:          # one bad entry must not stop the export
-                missing = name_of(ch) if is_int_ch else f"CH{ch}"
+                missing = name_of(ch) if is_int_ch else f"CH{raw_ch}"
                 problem = "Could not run: " + (f"{missing} is not in this capture" if isinstance(ex, KeyError)
                                                else f"{type(ex).__name__}: {ex}")
             if problem:
@@ -608,7 +609,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             params = e.get("params") if isinstance(e.get("params"), dict) else None
             tool = e.get("tool")
             tool_name = tool if isinstance(tool, str) else str(tool or "unknown")
-            ws.write_string(row, 0, qty.describe(tool_name, params, ch,
+            ws.write_string(row, 0, qty.describe(tool_name, params, ch if is_int_ch else raw_ch,
                                                  label=name_of(ch) if is_int_ch else None),
                             book.chan_title(ch if is_int_ch else None))
             ws.write_string(row, 1, qty.describe_params(params, trace_unit))

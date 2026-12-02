@@ -248,9 +248,14 @@ class LibraryTab(QWidget):
         manifest = self.lister.group_notes.get(str(group.get("id")))
         if manifest is None:
             return f"Capture all {group.get('started', '')} - its outcome was not written"
-        captured = ", ".join(manifest.get("captured") or {})
-        skipped = "; ".join(f"{ident}: {why}" for ident, why in (manifest.get("skipped") or {}).items())
-        warnings = "; ".join(f"{ident}: {why}" for ident, why in (manifest.get("warnings") or {}).items())
+        captured_map = manifest.get("captured")
+        skipped_map = manifest.get("skipped")
+        warnings_map = manifest.get("warnings")
+        captured = ", ".join(str(k) for k in captured_map) if isinstance(captured_map, dict) else ""
+        skipped = ("; ".join(f"{ident}: {why}" for ident, why in skipped_map.items())
+                   if isinstance(skipped_map, dict) else "")
+        warnings = ("; ".join(f"{ident}: {why}" for ident, why in warnings_map.items())
+                    if isinstance(warnings_map, dict) else "")
         note = f"Capture all {manifest.get('started', '')}"
         if captured:
             note += f" - captured {captured}"

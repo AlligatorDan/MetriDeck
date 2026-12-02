@@ -12,6 +12,20 @@ from datetime import datetime
 from ..units import eng_scale, format_eng, parse_eng
 
 _PEAK = re.compile(r"^(?:peak|h)(\d+)_(hz|amp)$")
+_INT_CHANNEL = re.compile(r"[+-]?[0-9]+")
+
+
+def normalize_channel(ch: object) -> int | None:
+    """Normalise a saved analysis channel (int or numeric string such as '1') to int; None if invalid."""
+    if isinstance(ch, bool):
+        return None
+    if isinstance(ch, int):
+        return ch
+    if isinstance(ch, str):
+        s = ch.strip()
+        if _INT_CHANNEL.fullmatch(s):
+            return int(s)
+    return None
 
 LABELS = {
     "freq": "Frequency", "period": "Period", "vpp": "Peak-to-peak", "vmin": "Minimum", "vmax": "Maximum",

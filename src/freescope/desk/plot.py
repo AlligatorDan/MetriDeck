@@ -34,67 +34,91 @@ DIVS = 4                                               # divisions above and bel
 EMPTY_TEXT = "No capture yet. Press Capture (Space) or Live (L)."
 MAX_PAIRS = 20_000                                     # (min, max) pairs per channel on the screen
 NO_LIMIT = 1e307                                       # pyqtgraph's own "no limit" (None breaks log axes)
+_CHUNK_SAMPLES = 250_000                               # ~2 MiB per float64 chunk during decimation
 
 
-def _block_extrema_indices(blocks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per-row `(first_idx, second_idx)` of finite min and max in time order; all-NaN rows yield `(0, 0)`."""
+def _chunk_extrema_indices(blocks: np.ndarray, base_offset: int) -> np.ndarray:
+    """Per-row extrema indices for a chunk of `(r, k)` blocks, keeping NaN separators in mixed blocks."""
+    r, k = blocks.shape
     lo_i = blocks.argmin(axis=1)
     hi_i = blocks.argmax(axis=1)
-    bad = np.isnan(blocks[np.arange(len(blocks)), lo_i])
-    if bad.any():
-        bad_blocks = blocks[bad]
-        ok = ~np.isnan(bad_blocks).all(axis=1)
-        b_lo = np.zeros(len(bad_blocks), dtype=np.int64)
-        b_hi = np.zeros(len(bad_blocks), dtype=np.int64)
-        if ok.any():
-            b_lo[ok] = np.nanargmin(bad_blocks[ok], axis=1)
-            b_hi[ok] = np.nanargmax(bad_blocks[ok], axis=1)
-        lo_i[bad] = b_lo
-        hi_i[bad] = b_hi
-    return np.minimum(lo_i, hi_i), np.maximum(lo_i, hi_i)
+    bad = np.isnan(blocks[np.arange(r), lo_i])
+    if not bad.any():
+        first = np.minimum(lo_i, hi_i)
+        second = np.maximum(lo_i, hi_i)
+        base = base_offset + np.arange(r, dtype=np.int64) * k
+        out = np.empty(2 * r, dtype=np.int64)
+        out[0::2] = base + first
+        out[1::2] = base + second
+        return out
 
+    keep = np.zeros((r, 5), dtype=bool)
+    pos = np.zeros((r, 5), dtype=np.int64)
+    finite_rows = ~bad
+    if finite_rows.any():
+        keep[finite_rows, 1] = True
+        pos[finite_rows, 1] = np.minimum(lo_i[finite_rows], hi_i[finite_rows])
+        keep[finite_rows, 3] = True
+        pos[finite_rows, 3] = np.maximum(lo_i[finite_rows], hi_i[finite_rows])
 
-def _nan_block_extremum(blocks: np.ndarray, *, high: bool) -> np.ndarray:
-    """Per-row NaN-aware min (`high=False`) or max (`high=True`); all-NaN rows stay NaN."""
-    out = blocks.max(axis=1) if high else blocks.min(axis=1)
-    bad = np.isnan(out)
-    if bad.any():
-        bad_blocks = blocks[bad]
-        ok = ~np.isnan(bad_blocks).all(axis=1)
-        fixed = np.full(len(bad_blocks), np.nan, dtype=float)
-        if ok.any():
-            fn = np.nanmax if high else np.nanmin
-            fixed[ok] = fn(bad_blocks[ok], axis=1)
-        out = out.astype(float, copy=True)
-        out[bad] = fixed
-    return out
+    bad_blocks = blocks[bad]
+    nan_mask = np.isnan(bad_blocks)
+    all_nan = nan_mask.all(axis=1)
+    bad_idx = np.flatnonzero(bad)
+    if all_nan.any():
+        keep[bad_idx[all_nan], 0] = True
+    mixed = ~all_nan
+    if mixed.any():
+        m_blocks = bad_blocks[mixed]
+        m_nan = nan_mask[mixed]
+        m_lo = np.nanargmin(m_blocks, axis=1)
+        m_hi = np.nanargmax(m_blocks, axis=1)
+        first = np.minimum(m_lo, m_hi)
+        second = np.maximum(m_lo, m_hi)
+        cols = np.arange(k, dtype=np.int64)[None, :]
+        m_before = m_nan & (cols < first[:, None])
+        m_between = m_nan & (cols > first[:, None]) & (cols < second[:, None])
+        m_after = m_nan & (cols > second[:, None])
+        mix_idx = bad_idx[mixed]
+        keep[mix_idx, 0] = m_before.any(axis=1)
+        pos[mix_idx, 0] = m_before.argmax(axis=1)
+        keep[mix_idx, 1] = True
+        pos[mix_idx, 1] = first
+        keep[mix_idx, 2] = m_between.any(axis=1)
+        pos[mix_idx, 2] = m_between.argmax(axis=1)
+        keep[mix_idx, 3] = True
+        pos[mix_idx, 3] = second
+        keep[mix_idx, 4] = m_after.any(axis=1)
+        pos[mix_idx, 4] = m_after.argmax(axis=1)
+
+    row_bases = (base_offset + np.arange(r, dtype=np.int64) * k)[:, None]
+    return (row_bases + pos)[keep]
 
 
 def _select_extrema_indices(volts: np.ndarray, k: int) -> np.ndarray:
-    """Indices of per-block (min, max) pairs in time order, including any final partial block."""
+    """Indices of per-block (min, max) pairs in time order, including NaN separators and final partial block."""
     n = len(volts)
     m = n // k
     rem = n - m * k
-    first, second = _block_extrema_indices(volts[: m * k].reshape(m, k))
-    base = np.arange(m) * k
-    idx = np.empty(2 * (m + (1 if rem else 0)), dtype=np.int64)
-    idx[0 : 2 * m : 2] = base + first
-    idx[1 : 2 * m : 2] = base + second
+    chunk_rows = max(1, _CHUNK_SAMPLES // max(k, 1))
+    parts: list[np.ndarray] = []
+    for start_row in range(0, m, chunk_rows):
+        end_row = min(m, start_row + chunk_rows)
+        chunk = volts[start_row * k : end_row * k].reshape(end_row - start_row, k)
+        parts.append(_chunk_extrema_indices(chunk, start_row * k))
     if rem:
-        tf, ts = _block_extrema_indices(volts[m * k:][None, :])
-        idx[-2] = m * k + int(tf[0])
-        idx[-1] = m * k + int(ts[0])
-    return idx
+        parts.append(_chunk_extrema_indices(volts[m * k :][None, :], m * k))
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
 def _display_data(tr: Trace) -> tuple[np.ndarray, np.ndarray]:
-    """The trace for the screen: at most `MAX_PAIRS` (min, max) pairs, in time order within each block,
-    and the time vector for those samples only.
+    """The trace for the screen: at most `MAX_PAIRS` (min, max) pairs (plus NaN separators in mixed
+    blocks), in time order within each block, and the time vector for those samples only.
 
     The raw record is never copied: `Trace.time_from_trigger` builds a new array on every access, and at
     the 8 M depth that is 64 MB per channel (twice per capture) on the GUI thread. The pairs keep the
     true min/max envelope of the whole record (including any final partial block), and NaN-aware
-    min/max ensures a NaN never hides finite extrema in its block while all-NaN blocks stay NaN."""
+    min/max ensures a NaN never hides finite extrema in its block while gaps stay broken."""
     n = len(tr.volts)
     if n <= 2 * MAX_PAIRS:
         return (np.arange(n) - tr.trigger_index) / tr.srate, tr.volts
@@ -108,12 +132,75 @@ def _time_span(tr: Trace) -> tuple[float, float]:
     return (-tr.trigger_index / tr.srate, (n - 1 - tr.trigger_index) / tr.srate)
 
 
-def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """A min/max trace's band for the screen: at most `MAX_PAIRS` low and high points, and their times.
+def _chunk_band_data(lo_b: np.ndarray, hi_b: np.ndarray, base_offset: int,
+                     trigger_index: float, srate: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-row `(t, lo, hi)` for a chunk of `(r, k)` envelope blocks, keeping NaN separators in mixed blocks."""
+    r, k = lo_b.shape
+    lo_nan = np.isnan(lo_b)
+    hi_nan = np.isnan(hi_b)
+    any_nan = lo_nan | hi_nan
+    row_has_nan = any_nan.any(axis=1)
+    if not row_has_nan.any():
+        t = (base_offset + np.arange(r, dtype=np.float64) * k + k // 2 - trigger_index) / srate
+        return t, lo_b.min(axis=1), hi_b.max(axis=1)
 
-    Each block (including any final partial block) keeps its own lowest low and highest high using
-    NaN-aware extrema, so no peak is lost, gaps stay NaN, and the screen is never handed the whole
-    record (the same rule as `_display_data`)."""
+    keep = np.zeros((r, 3), dtype=bool)
+    t_grid = np.empty((r, 3), dtype=np.float64)
+    lo_grid = np.full((r, 3), np.nan, dtype=np.float64)
+    hi_grid = np.full((r, 3), np.nan, dtype=np.float64)
+
+    finite_rows = ~row_has_nan
+    if finite_rows.any():
+        keep[finite_rows, 1] = True
+        t_grid[finite_rows, 1] = base_offset + np.flatnonzero(finite_rows) * k + k // 2
+        lo_grid[finite_rows, 1] = lo_b[finite_rows].min(axis=1)
+        hi_grid[finite_rows, 1] = hi_b[finite_rows].max(axis=1)
+
+    all_nan = lo_nan.all(axis=1) | hi_nan.all(axis=1)
+    all_nan_rows = row_has_nan & all_nan
+    if all_nan_rows.any():
+        keep[all_nan_rows, 1] = True
+        t_grid[all_nan_rows, 1] = base_offset + np.flatnonzero(all_nan_rows) * k + k // 2
+
+    mixed_rows = row_has_nan & ~all_nan
+    if mixed_rows.any():
+        mix_idx = np.flatnonzero(mixed_rows)
+        m_lo = lo_b[mixed_rows]
+        m_hi = hi_b[mixed_rows]
+        m_nan = any_nan[mixed_rows]
+        fin_mask = ~m_nan
+        # A block where lo and hi are never finite at the same sample still keeps its finite extrema,
+        # separated by NaN so the band breaks.
+        has_joint = fin_mask.any(axis=1)
+        first_fin = np.where(has_joint, fin_mask.argmax(axis=1), 0)
+        last_fin = np.where(has_joint, k - 1 - fin_mask[:, ::-1].argmax(axis=1), k - 1)
+        fin_mid = (first_fin + last_fin) * 0.5
+        cols = np.arange(k, dtype=np.int64)[None, :]
+        has_before = m_nan & (cols < first_fin[:, None])
+        has_after = m_nan & (cols > first_fin[:, None])
+        row_starts = base_offset + mix_idx * k
+
+        before_any = has_before.any(axis=1)
+        keep[mix_idx, 0] = before_any
+        t_grid[mix_idx, 0] = row_starts + has_before.argmax(axis=1)
+
+        keep[mix_idx, 1] = True
+        t_grid[mix_idx, 1] = row_starts + fin_mid
+        lo_grid[mix_idx, 1] = np.nanmin(m_lo, axis=1)
+        hi_grid[mix_idx, 1] = np.nanmax(m_hi, axis=1)
+
+        after_any = has_after.any(axis=1)
+        keep[mix_idx, 2] = after_any
+        t_grid[mix_idx, 2] = row_starts + np.maximum(fin_mid + 0.5, k - 0.5)
+
+    return ((t_grid[keep] - trigger_index) / srate, lo_grid[keep], hi_grid[keep])
+
+
+def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A min/max trace's band for the screen: at most `MAX_PAIRS` low and high points (plus NaN separators
+    for mixed blocks), and their times.
+
+    Processed in bounded chunks so sparse NaNs never duplicate a deep record on the GUI thread."""
     lo, hi = (np.asarray(a) for a in tr.envelope)
     n = len(lo)
     if n <= MAX_PAIRS:
@@ -121,14 +208,61 @@ def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     k = -(-n // MAX_PAIRS)                            # the block size (ceil)
     m = n // k
     rem = n - m * k
-    t = (np.arange(m) * k + k // 2 - tr.trigger_index) / tr.srate
-    blo = _nan_block_extremum(lo[: m * k].reshape(m, k), high=False)
-    bhi = _nan_block_extremum(hi[: m * k].reshape(m, k), high=True)
+    chunk_rows = max(1, _CHUNK_SAMPLES // max(k, 1))
+    ts: list[np.ndarray] = []
+    los: list[np.ndarray] = []
+    his: list[np.ndarray] = []
+    for start_row in range(0, m, chunk_rows):
+        end_row = min(m, start_row + chunk_rows)
+        rows = end_row - start_row
+        ct, clo, chi = _chunk_band_data(
+            lo[start_row * k : end_row * k].reshape(rows, k),
+            hi[start_row * k : end_row * k].reshape(rows, k),
+            start_row * k, tr.trigger_index, tr.srate,
+        )
+        ts.append(ct)
+        los.append(clo)
+        his.append(chi)
     if rem:
-        t = np.concatenate([t, np.array([(m * k + rem // 2 - tr.trigger_index) / tr.srate])])
-        blo = np.concatenate([blo, _nan_block_extremum(lo[m * k:][None, :], high=False)])
-        bhi = np.concatenate([bhi, _nan_block_extremum(hi[m * k:][None, :], high=True)])
-    return t, blo, bhi
+        ct, clo, chi = _chunk_band_data(
+            lo[m * k :][None, :], hi[m * k :][None, :], m * k, tr.trigger_index, tr.srate,
+        )
+        ts.append(ct)
+        los.append(clo)
+        his.append(chi)
+    if len(ts) == 1:
+        return ts[0], los[0], his[0]
+    return np.concatenate(ts), np.concatenate(los), np.concatenate(his)
+
+
+def _band_polygon(bt: np.ndarray, blo: np.ndarray, bhi: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Close each finite span of `(bt, blo, bhi)` into its own polygon separated by NaNs."""
+    ok = np.isfinite(bt) & np.isfinite(blo) & np.isfinite(bhi)
+    if ok.all():
+        return np.concatenate([bt, bt[::-1]]), np.concatenate([bhi, blo[::-1]]), True
+    if not ok.any():
+        return bt, np.full_like(blo, np.nan), False
+    padded = np.concatenate(([False], ok, [False]))
+    diffs = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    xs: list[np.ndarray] = []
+    ys: list[np.ndarray] = []
+    nan_pt = np.array([np.nan], dtype=float)
+    if starts[0] > 0:
+        xs.append(nan_pt)
+        ys.append(nan_pt)
+    for idx, (s, e) in enumerate(zip(starts, ends)):
+        if idx > 0:
+            xs.append(nan_pt)
+            ys.append(nan_pt)
+        tx = bt[s:e]
+        xs.append(np.concatenate([tx, tx[::-1]]))
+        ys.append(np.concatenate([bhi[s:e], blo[s:e][::-1]]))
+    if ends[-1] < len(ok) and len(starts) == 1 and starts[0] == 0:
+        xs.append(nan_pt)
+        ys.append(nan_pt)
+    return np.concatenate(xs), np.concatenate(ys), False
 
 
 def trace_colours(dark: bool) -> dict[int, str]:
@@ -1074,20 +1208,18 @@ class WaveformView(QWidget):
             else:
                 # a min/max record: `volts` is the midpoint, so the line is the midpoint and the band around
                 # it is what the instrument really saw; Fit and the axes follow the band, not the midpoint
-                lo, hi = (np.asarray(a) for a in tr.envelope)
-                finite_lo, finite_hi = lo[np.isfinite(lo)], hi[np.isfinite(hi)]
+                bt, blo, bhi = _band_data(tr)
+                finite_lo, finite_hi = blo[np.isfinite(blo)], bhi[np.isfinite(bhi)]
                 if len(finite_lo) and len(finite_hi):
                     self._envelope[ch] = (float(finite_lo.min()), float(finite_hi.max()))
                 band = self.bands.get(ch)
                 if band is None:
-                    band = pg.PlotCurveItem(pen=pg.mkPen(width=0), fillLevel="enclosed")
+                    band = pg.PlotCurveItem(pen=pg.mkPen(width=0), fillLevel="enclosed", connect="finite")
                     band.setZValue(-1)                  # the band behind the line, never over it
                     view.addItem(band)
                     self.bands[ch] = band
-                bt, blo, bhi = _band_data(tr)
-                band_finite = bool(np.isfinite(blo).all() and np.isfinite(bhi).all())
-                band.setData(np.concatenate([bt, bt[::-1]]), np.concatenate([bhi, blo[::-1]]),
-                             skipFiniteCheck=band_finite)
+                bx, by, band_finite = _band_polygon(bt, blo, bhi)
+                band.setData(bx, by, skipFiniteCheck=band_finite)
         self._sync_channel_buttons()
         self._sync_diff_buttons()
         self._update_diff_trace()

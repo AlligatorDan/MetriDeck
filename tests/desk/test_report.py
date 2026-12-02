@@ -514,3 +514,38 @@ def test_invalid_channel_in_saved_analysis_is_reported_and_export_continues(tmp_
         assert "Frequency" in txt
     finally:
         wb.close()
+
+
+def test_numeric_string_channel_in_saved_analysis_runs_like_the_int(tmp_path):
+    """N9: `"channel": "1"` was the form the old runner accepted with `int()`; the export must run it
+    as channel 1 with its label and units, not write `Could not run: ValueError: invalid channel '1'`.
+    Booleans, lists and non-numeric strings keep being rejected."""
+    import json
+
+    cap = make_capture()
+    cap.traces[1] = Trace(1, cap.traces[1].volts, 1e6, 1.0, 0.0, unit="A")
+    lib, rec = _record(tmp_path, cap=cap, settings={"Channel 1 label": "A"})
+    rec = lib.add_analysis(rec, analyses.entry(analyses.run(rec.load_capture().channel(1), "measurements", {})))
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [
+        {"tool": "measurements", "channel": "1", "params": {}},
+        {"tool": "measurements", "channel": "x", "params": {}},
+        {"tool": "measurements", "channel": True, "params": {}},
+        {"tool": "measurements", "channel": [], "params": {}},
+    ] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), "utf-8")
+    rec = lib.list_captures()[0]
+
+    out = report.export_report([rec], name="str_ch", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert "invalid channel '1'" not in txt
+        assert txt.count("Measurements, A") >= 2            # the int entry and the "1" entry both ran with label
+        assert txt.count("Frequency") >= 2                  # both measurement result tables
+        assert txt.count("RMS") >= 2 and "\nA\n" in txt     # trace unit A preserved
+        assert "Could not run: ValueError: invalid channel 'x'" in txt
+        assert "Could not run: ValueError: invalid channel True" in txt
+        assert "Could not run: ValueError: invalid channel []" in txt
+    finally:
+        wb.close()

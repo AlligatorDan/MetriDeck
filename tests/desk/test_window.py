@@ -191,6 +191,27 @@ def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
     assert not win.desk_status.ask_button.isVisible() and not win.desk_status.override_button.isVisible()
 
 
+def test_registry_change_from_elsewhere_rebuilds_the_open_panel(made):
+    """N2: another FreeScope (or the CLI) re-points an instrument's id to a new port while its panel is
+    open. The service's next status says COM8; the COM6 panel must be rebuilt without a manual reload."""
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    old_panel = win.instruments_page.panels[FLUKE.id]
+    old_worker = old_panel.worker
+
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
+    moved = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8", "state": "closed", "error": None,
+             "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
+    worker.service_status.emit({"instruments": {FLUKE.id: moved},
+                                "usb": "ok", "holder": None, "clients": []})   # the window's event path
+
+    new_panel = win.instruments_page.panels[FLUKE.id]
+    assert new_panel is not old_panel, "the panel stayed stale after the service reported COM8"
+    assert new_panel.config.port == "COM8"
+    assert "shutdown" in old_worker.calls                    # the stale panel's worker was stopped
+
+
 def test_override_targets_the_selected_instrument(made, monkeypatch):
     """The meter is held elsewhere while the scope is free: Override takes the meter, never the scope."""
     win, worker, _ = made
