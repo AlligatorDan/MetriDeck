@@ -1,0 +1,224 @@
+"""A TrendPlot recording saved as a log: one CSV, one sidecar, and the meter clock said honestly.
+
+The meter keeps its own TrendPlot per input, and each input has its own step and its own first-pair time, so
+a download of A and B is two grids. The CSV has one row per distinct sample time across them; a channel with
+no sample at that time leaves its cells empty, as does a pair the meter has no value for.
+
+Times are the meter's own unless its clock agrees with this computer's to within a minute, and then they are
+moved onto this computer's clock. The sidecar always says which of the two a row is (`time_source`), how far
+apart the clocks were (`meter_minus_pc_s`), and each channel's own `meter_start` and `step_s`, so a reader can
+redo the arithmetic. A record whose stamp the meter could not read has no clock reference at all: its rows come
+after the timed ones, timed from their own first sample with the time column left empty, and the sidecar marks
+that channel `"times": "relative"`.
+
+One `meter.hold()` covers the whole download - both records, the statistics and the clock - so no other
+program's command comes between them. The clock is read **last**, and this computer's clock right after it, so
+the clock reference is never older than any statistic: a TrendPlot that ran across midnight, or a download that
+did, is put in time the way it happened, with each statistic's raw seconds since midnight kept beside the date
+the meter's clock gave.
+
+The rows are the trend's own (min and max per input, each with its unit), not a log definition's readings, so
+this writes its own CSV; what it shares with the rest of logging is how a log is named (`reserve_stem`) and the
+atomic sidecar write (ruling L1)."""
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Callable
+
+from ..instruments.fluke.f123 import Fluke123, TrendRecord
+from .writer import LogWriteError, reserve_stem, write_json_atomic
+
+_INSTRUMENT = "fluke123"                  # the id the log's columns are named by, as in a logged run
+_SYNC_TOLERANCE_S = 60.0                  # further off than this and the meter's times are kept as they are
+_STAT_ITEMS = ("max", "avg", "min")       # each with its `<item>_time`: seconds since midnight on the meter
+
+
+def _naive(when: datetime) -> datetime:
+    """The same wall clock without a timezone: the meter's clock is naive local time, so the difference between
+    the two clocks, and everything derived from it, is kept the same way."""
+    return when.astimezone().replace(tzinfo=None) if when.tzinfo is not None else when
+
+
+def _iso(when: datetime) -> str:
+    """An instant as the CSV writes it: ISO 8601 carrying this machine's UTC offset."""
+    return (when if when.tzinfo is not None else when.astimezone()).isoformat(timespec="milliseconds")
+
+
+def _cell(value: float | None) -> str:
+    """A sample as a CSV cell: empty where the meter has no value (it NaNs the pairs it never filled)."""
+    if value is None:
+        return ""
+    number = float(value)
+    return "" if math.isnan(number) else repr(number)
+
+
+def _duration(seconds: float) -> str:
+    """1234 s as "20 min 34 s", and 10 days as "10 d 0 h 0 min 0 s": how far off the meter's clock is, in
+    words long enough for a meter whose clock was never set."""
+    days, rest = divmod(abs(int(round(seconds))), 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    parts = [f"{days} d"] if days else []
+    parts += [f"{hours} h"] if hours or days else []
+    parts += [f"{minutes} min"] if minutes or hours or days else []
+    parts.append(f"{seconds} s")
+    return " ".join(parts)
+
+
+def _channels(channels: str) -> tuple[str, ...]:
+    if not isinstance(channels, str) or channels.upper() not in ("A", "B", "AB"):
+        raise ValueError(f'channels must be "A", "B" or "AB", not {channels!r}')
+    return tuple(channels.upper())
+
+
+def _stat_names(channels: tuple[str, ...]) -> list[str]:
+    """The statistics of the inputs being downloaded: `A.max` and the moment it happened, `A.max_time`."""
+    return [f"{channel}.{item}" + suffix for channel in channels for item in _STAT_ITEMS
+            for suffix in ("", "_time")]
+
+
+def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], datetime]):
+    """The records, the statistics and the clock, under one hold, in the order that keeps the clock reference
+    from being older than anything it puts in time: records, statistics, the meter's clock, this computer's."""
+    with meter.hold():
+        records: dict[str, TrendRecord] = {channel: meter.trend(channel) for channel in channels}
+        statistics = meter.readings(_stat_names(channels))
+        meter_now = meter.clock()
+        pc_at_clock = _naive(pc_now())
+    return records, statistics, meter_now, pc_at_clock
+
+
+def _row_lines(records: dict[str, TrendRecord], channels: tuple[str, ...], shift: timedelta,
+               synced: bool) -> list[str]:
+    """One line per distinct sample time, oldest first.
+
+    The channels that have a clock reference share one grid: a channel's sample is its own first pair plus
+    `pair x step`, and two channels share a row when their samples land on the same instant. A channel with no
+    clock reference cannot be placed on that grid at all, so its samples come after the timed ones, timed from
+    their own first pair with the time column left empty."""
+    timed = [c for c in channels if records[c].meter_start is not None]
+    origin = min(records[c].meter_start for c in timed) if timed else None
+    rows: dict[tuple[int, int], list] = {}
+    for group, group_channels in ((0, timed), (1, [c for c in channels if c not in timed])):
+        for channel in group_channels:
+            record = records[channel]
+            for pair, (low, high) in enumerate(zip(record.minimum, record.maximum)):
+                offset = timedelta(seconds=pair * record.step_s)
+                meter_when = record.meter_start + offset if group == 0 else None
+                elapsed = (offset + (record.meter_start - origin)).total_seconds() if group == 0 \
+                    else offset.total_seconds()
+                row = rows.setdefault((group, round(elapsed * 1e6)),
+                                      [elapsed, meter_when, {}])
+                row[2][channel] = (low, high)
+
+    lines = []
+    for (_, _), (elapsed, meter_when, cells) in sorted(rows.items()):
+        when = None if meter_when is None else (meter_when - shift if synced else meter_when)
+        cells_in_order = [value for channel in channels for value in cells.get(channel, (None, None))]
+        lines.append(",".join(["" if when is None else _iso(when), repr(float(elapsed)),
+                               *(_cell(value) for value in cells_in_order)]) + "\n")
+    return lines
+
+
+def _stat_block(statistics: dict[str, float | None], records: dict[str, TrendRecord], meter_now: datetime,
+                shift: timedelta, synced: bool) -> dict[str, dict]:
+    """The meter's statistics as instants. The meter gives only seconds since midnight, so the date comes from
+    the clock read: an event counted later in the day than that read's own time of day happened before the
+    midnight it has already passed."""
+    seconds_of_day = meter_now.hour * 3600 + meter_now.minute * 60 + meter_now.second
+    midnight = meter_now - timedelta(seconds=seconds_of_day)
+    out: dict[str, dict] = {}
+    for channel in records:
+        entry: dict[str, dict] = {}
+        for item in _STAT_ITEMS:
+            raw = statistics.get(f"{channel}.{item}_time")
+            when = None
+            if raw is not None:
+                when = midnight + timedelta(seconds=float(raw))
+                if float(raw) > seconds_of_day:
+                    when -= timedelta(days=1)
+                if synced:
+                    when -= shift
+            entry[item] = {"value": statistics.get(f"{channel}.{item}"),
+                           "meter_seconds_since_midnight": None if raw is None else float(raw),
+                           "time": None if when is None else _iso(when)}
+        out[channel] = entry
+    return out
+
+
+def _write_line(file, text: str) -> None:
+    """A whole line to an unbuffered binary file: a raw write can stop short, so keep going and say when the
+    rest will not fit."""
+    data = text.encode("utf-8")
+    left = memoryview(data)
+    while left:
+        written = file.write(left)
+        if not written:
+            raise OSError(f"the disk took no more bytes: {len(data) - len(left)} of {len(data)}")
+        left = left[written:]
+
+
+def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = "TrendPlot",
+                   pc_now: Callable[[], datetime] = datetime.now,
+                   on_notice: Callable[[str], None] | None = None) -> Path:
+    """Download the TrendPlot of `"A"`, `"B"` or `"AB"` and save it as a log in `folder`; returns the CSV's
+    path, with the sidecar beside it under the same stem.
+
+    `pc_now` is this computer's clock, read straight after the meter's so the two can be compared. `on_notice`
+    is called with what the caller should tell the person using it: today only that the meter's clock is too
+    far from this computer's for its times to be moved onto ours."""
+    wanted = _channels(channels)
+    started = _naive(pc_now())
+    records, statistics, meter_now, pc_at_clock = _download(meter, wanted, pc_now)
+
+    meter_minus_pc_s = (meter_now - pc_at_clock).total_seconds()
+    synced = abs(meter_minus_pc_s) <= _SYNC_TOLERANCE_S
+    shift = timedelta(seconds=meter_minus_pc_s)
+
+    header = ["time", "elapsed_s"]
+    for channel in wanted:
+        unit = records[channel].unit
+        header += [f"{_INSTRUMENT}.{channel}.min [{unit}]", f"{_INSTRUMENT}.{channel}.max [{unit}]"]
+    lines = _row_lines(records, wanted, shift, synced)
+
+    folder = Path(folder)
+    stem, csv_file = reserve_stem(folder, started, name)
+    csv_path = folder / f"{stem}.csv"
+    try:
+        with csv_file:
+            _write_line(csv_file, ",".join(header) + "\n")
+            for line in lines:
+                _write_line(csv_file, line)
+            csv_file.flush()
+    except OSError as e:
+        csv_path.unlink(missing_ok=True)             # this call made it: a half log is nobody's log
+        raise LogWriteError(f"writing the TrendPlot log {stem} in {folder}: {e}") from e
+
+    meta = {"format": 1, "kind": "trendplot", "name": name,
+            "started": started.isoformat(), "stopped": _naive(pc_now()).isoformat(),
+            "stop_reason": "downloaded", "rows": len(lines),
+            "instruments": {_INSTRUMENT: {"model": _INSTRUMENT,
+                                          "identity": str(getattr(meter, "identity", "")),
+                                          "settings_at_start": {}}},
+            "channels": {channel: {"unit": records[channel].unit, "step_s": records[channel].step_s,
+                                   "pairs": len(records[channel].minimum),
+                                   "meter_start": None if records[channel].meter_start is None
+                                   else records[channel].meter_start.isoformat(),
+                                   "meter_stamp": None if records[channel].meter_stamp is None
+                                   else records[channel].meter_stamp.isoformat(),
+                                   **({} if records[channel].meter_start is not None else {"times": "relative"})}
+                         for channel in wanted},
+            "time_source": "pc" if synced else "meter",
+            "meter_minus_pc_s": meter_minus_pc_s,
+            "meter_clock": meter_now.isoformat(),
+            "stats": _stat_block(statistics, records, meter_now, shift, synced)}
+    try:
+        write_json_atomic(folder / f"{stem}.json", meta)
+    except OSError as e:
+        raise LogWriteError(f"writing the TrendPlot sidecar {stem}.json: {e}") from e
+
+    if not synced and on_notice is not None:
+        on_notice(f"the meter clock is off by {_duration(meter_minus_pc_s)}; times are the meter's")
+    return csv_path

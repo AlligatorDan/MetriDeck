@@ -13,6 +13,7 @@ import contextlib
 import csv
 import errno
 import functools
+import json
 import logging
 import os
 import sys
@@ -24,6 +25,7 @@ from pathlib import Path
 import click
 import numpy as np
 
+from .datalog.trend import save_trend_log
 from .errors import DsoError, FlukeRejected, ProtocolError
 from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
@@ -486,14 +488,60 @@ def trend():
     """TrendPlot: download a record or read its statistics."""
 
 
+def _check_trend_download(arguments: dict) -> None:
+    """What to download, decided before the meter is opened: one input for Plan 1's `--csv`, and `--log` for
+    the log (which is the only way to take both inputs at once)."""
+    channel, log_channels = arguments["channel"], arguments["log_channels"]
+    csv_path, out_dir = arguments["csv_path"], arguments["out_dir"]
+    if out_dir and not log_channels:
+        raise ValueError("--out is where --log writes: add --log A|B|AB")
+    if channel is None and log_channels is None:
+        raise ValueError("nothing to download: give a channel (A or B), or --log A|B|AB for the log")
+    if channel and log_channels and channel.upper() != log_channels.upper():
+        raise ValueError(f"--log {log_channels} is not the channel given ({channel}): give one of them, not two")
+    if csv_path and (channel or log_channels).upper() not in ("A", "B"):
+        raise ValueError(f'--csv writes one input: name the channel it is for (A or B), not "{log_channels}"')
+
+
+def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_dir: str | None) -> None:
+    """`trend download --log`: the recording as a log in the Library's log folder, and what the meter's clock
+    means for its times."""
+    from .desk.config import DeskConfig        # the log folder, as `capture` takes its captures folder
+
+    folder = Path(out_dir) if out_dir else DeskConfig.load().logs_dir
+    notices: list[str] = []
+    csv_path = save_trend_log(meter, channels, folder, on_notice=notices.append)
+    sidecar = csv_path.with_suffix(".json")
+    meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    grids = ", ".join(f"{channel} every {format_eng(entry['step_s'], 's')}, in {entry['unit']}"
+                      for channel, entry in meta["channels"].items())
+    data = {"log": str(csv_path), "sidecar": str(sidecar), "channels": channels, "rows": meta["rows"],
+            "time_source": meta["time_source"], "meter_minus_pc_s": meta["meter_minus_pc_s"]}
+    lines = [f"TrendPlot {' and '.join(channels)}: logged {meta['rows']} rows, {grids}",
+             f"  saved {csv_path}", f"  and {sidecar}"]
+    if meta["time_source"] == "pc":
+        lines.append("  times are this computer's clock")
+    _emit(ctx, data, "\n".join(lines + notices))
+
+
 @trend.command()
-@click.argument("channel", type=click.Choice(("A", "B"), case_sensitive=False), metavar="A|B")
+@click.argument("channel", type=click.Choice(("A", "B"), case_sensitive=False), metavar="[A|B]",
+                required=False, default=None)
 @click.option("--csv", "csv_path", type=click.Path(dir_okay=False),
               help="Save as CSV: time_s from the first pair, min and max (empty where there is no value).")
-@_meter_command
-def download(ctx, meter: Fluke123, channel, csv_path):
-    """Download the TrendPlot record of input A or B."""
-    record = meter.trend(channel)
+@click.option("--log", "log_channels", type=click.Choice(("A", "B", "AB"), case_sensitive=False),
+              metavar="A|B|AB", help="Save the recording as a log (a CSV and its JSON sidecar): one row per "
+                                     "sample time, both inputs side by side, each with its own min and max.")
+@click.option("--out", "out_dir", type=click.Path(file_okay=False),
+              help="Where --log writes (default: the log folder, so the Library lists it).")
+@_meter_command(check=_check_trend_download)
+def download(ctx, meter: Fluke123, channel, csv_path, log_channels, out_dir):
+    """Download the TrendPlot record of input A or B (--log AB takes both, as one log)."""
+    if log_channels:
+        _log_trend_download(ctx, meter, log_channels.upper(), out_dir)
+        if not csv_path:
+            return
+    record = meter.trend(channel or log_channels)
     pairs = len(record.minimum)
     missing = int((np.isnan(record.minimum) | np.isnan(record.maximum)).sum())
     start, stamp = (None if when is None else when.isoformat()

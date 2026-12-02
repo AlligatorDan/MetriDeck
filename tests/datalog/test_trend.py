@@ -1,0 +1,489 @@
+"""A TrendPlot recording saved as a log (`datalog.trend.save_trend_log`) and `fluke trend download --log`.
+
+The meter is scripted for the rows, the two channels' own grids and the clock: what matters there is the
+arithmetic, not what the simulator happens to have recorded. The two CLI tests drive the real simulated
+meter in trend mode (`FREESCOPE_FLUKE_FAKE_MODE=trend`) through the real `Fluke123`, and
+`test_single_hold_for_sequence` puts the sequence behind a real lock so a second client's command really
+does get kept out (a recorded call order would not prove anything)."""
+from __future__ import annotations
+
+import contextlib
+import csv
+import json
+import math
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import pytest
+from click.testing import CliRunner
+
+from freescope.cli import main
+from freescope.datalog.trend import save_trend_log
+from freescope.instruments.fluke import sim123
+from freescope.instruments.fluke.f123 import TrendRecord
+
+START = datetime(2026, 11, 29, 9, 0, 0)          # the meter clock of the first sample
+STAT_ITEMS = ("max", "avg", "min", "max_time", "avg_time", "min_time")
+
+
+def record(channel: str, *, step_s: float = 1.0, meter_start: datetime | None = START,
+           minimum, maximum, unit: str = "V") -> TrendRecord:
+    """A `TrendRecord` as `Fluke123.trend` hands one back, stamp derived from its first pair."""
+    pairs = len(minimum)
+    stamp = None if meter_start is None else meter_start + timedelta(seconds=(pairs - 1) * step_s)
+    return TrendRecord(channel, unit, step_s, meter_start, np.array(minimum, dtype=float),
+                       np.array(maximum, dtype=float), stamp)
+
+
+def stats(**values: float | None) -> dict[str, float | None]:
+    """The meter's statistics as `readings()` answers them: `stats(A_max=1.0, A_max_time=3600.0)`."""
+    out: dict[str, float | None] = {}
+    for key, value in values.items():
+        channel, item = key.split("_", 1)
+        name = f"{channel.upper()}.{item}"
+        assert name in {f"{ch}.{i}" for ch in "AB" for i in STAT_ITEMS}, name
+        out[name] = value
+    return out
+
+
+class FakeMeter:
+    """A scripted TrendPlot meter behind a real lock. Every command takes the meter on its own, as a
+    `share=True` client does, and nested takes count depth as the service link does; `pause_before` makes
+    it stand between two commands with the meter free, which is where another client would slip in."""
+
+    MODEL = "Fluke 123"
+    identity = "FLUKE 123;V02.04;2019-05-01;English"
+
+    def __init__(self, records: dict[str, TrendRecord], readings: dict[str, float | None],
+                 meter_now: datetime, *, pause_before: str | None = None):
+        self.records, self.readings_answer, self.meter_now = records, readings, meter_now
+        self.pause_before = pause_before
+        self.commands: list[tuple[str, int]] = []    # (command, holds already open when it ran)
+        self.attempts: list[str] = []                # every command that asked for the meter
+        self.paused, self.resume = threading.Event(), threading.Event()
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    @contextlib.contextmanager
+    def hold(self, wait_s: float | None = None):
+        with self._lock:
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+
+    @contextlib.contextmanager
+    def _taken(self, name: str):
+        self.attempts.append(name)
+        with self._lock:                      # the meter: one client's command at a time
+            self.commands.append((name, self._depth))     # before this command takes it itself
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+
+    def _between_commands(self, name: str) -> None:
+        if self.pause_before == name:
+            self.paused.set()
+            assert self.resume.wait(20), "the test never let go of the meter"
+
+    def trend(self, channel: str) -> TrendRecord:
+        self._between_commands(f"trend {channel}")
+        with self._taken(f"trend {channel}"):
+            return self.records[channel]
+
+    def readings(self, names) -> dict[str, float | None]:
+        self._between_commands("readings")
+        with self._taken("readings"):
+            return {name: self.readings_answer.get(name) for name in names}
+
+    def clock(self) -> datetime:
+        self._between_commands("clock")
+        with self._taken("clock"):
+            return self.meter_now
+
+    def other_client_command(self) -> None:
+        """What another client of this meter does with it: it waits its turn, as the service's queue does."""
+        with self._taken("other client"):
+            pass
+
+
+class Bg:
+    """`fn` on a thread; `get` waits (bounded) for its result."""
+
+    def __init__(self, fn):
+        self.value = None
+        self.error = None
+        self.done = threading.Event()
+
+        def run():
+            try:
+                self.value = fn()
+            except BaseException as e:  # noqa: BLE001
+                self.error = e
+            finally:
+                self.done.set()
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def get(self, timeout: float = 20):
+        assert self.done.wait(timeout), "still running"
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+
+def wait_until(pred, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached in time")
+        time.sleep(0.005)
+
+
+def save(meter: FakeMeter, folder: Path, channels: str = "A", *, pc_now: datetime = START,
+         notices: list[str] | None = None, **kw) -> Path:
+    """`save_trend_log` with this test's PC clock, collecting what it told the caller about the meter."""
+    return save_trend_log(meter, channels, folder, pc_now=lambda: pc_now,
+                          on_notice=(notices if notices is not None else []).append, **kw)
+
+
+def table(csv_path: Path) -> list[list[str]]:
+    with open(csv_path, newline="", encoding="utf-8") as fh:
+        return list(csv.reader(fh))
+
+
+def sidecar(csv_path: Path) -> dict:
+    return json.loads(csv_path.with_suffix(".json").read_text(encoding="utf-8"))
+
+
+def local(when: datetime) -> datetime:
+    """A naive wall-clock time as an instant with this machine's UTC offset (what the CSV writes)."""
+    return when if when.tzinfo else when.astimezone()
+
+
+# ---- the rows ---------------------------------------------------------------------------------------------
+
+def test_trend_log_rows_and_empty_nan(tmp_path):
+    """One row per sample; a pair the meter has no value for leaves its cells empty, not the row."""
+    a = record("A", step_s=1.0, minimum=[1.0, np.nan, 3.0], maximum=[2.0, 5.0, np.nan])
+    meter = FakeMeter({"A": a}, stats(A_max=1.0, A_max_time=3600.0), START)
+    told: list[str] = []
+
+    path = save(meter, tmp_path, "A", notices=told)
+
+    assert path.name == "2026-11-29_090000_TrendPlot.csv"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name, path.with_suffix(".json").name]
+    rows = table(path)
+    assert rows[0] == ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]"]
+    assert [row[1] for row in rows[1:]] == ["0.0", "1.0", "2.0"]
+    assert [row[2:] for row in rows[1:]] == [["1.0", "2.0"], ["", "5.0"], ["3.0", ""]]
+    assert [datetime.fromisoformat(row[0]) for row in rows[1:]] == [
+        local(START + timedelta(seconds=second)) for second in (0, 1, 2)]
+    for row in rows:                              # every row has a cell for every column
+        assert len(row) == 4
+
+    raw = path.read_bytes()
+    assert b"\r" not in raw and not raw.startswith(b"\xef\xbb\xbf")    # UTF-8 without a BOM, LF only
+
+    meta = sidecar(path)
+    assert meta["format"] == 1 and meta["kind"] == "trendplot"
+    assert meta["name"] == "TrendPlot" and meta["rows"] == 3
+    assert meta["channels"]["A"]["step_s"] == 1.0
+    assert meta["channels"]["A"]["unit"] == "V"
+    assert meta["channels"]["A"]["meter_start"] == "2026-11-29T09:00:00"
+    assert meta["instruments"]["fluke123"]["identity"] == FakeMeter.identity
+    assert [name for name, _ in meter.commands] == ["trend A", "readings", "clock"]
+    assert told == []                             # the meter clock is this computer's own
+
+
+def test_channels_on_different_grids(tmp_path):
+    """A every 0.5 s and B every 1 s: one row per distinct sample time, B's cells empty on A's own times."""
+    a = record("A", step_s=0.5, minimum=[1.0, 2.0, 3.0, 4.0], maximum=[1.5, 2.5, 3.5, 4.5])
+    b = record("B", step_s=1.0, minimum=[10.0, 20.0, 30.0], maximum=[11.0, 21.0, 31.0])
+    meter = FakeMeter({"A": a, "B": b}, stats(), START)
+
+    path = save(meter, tmp_path, "AB")
+
+    rows = table(path)
+    assert rows[0] == ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]",
+                       "fluke123.B.min [V]", "fluke123.B.max [V]"]
+    assert [row[1] for row in rows[1:]] == ["0.0", "0.5", "1.0", "1.5", "2.0"]
+    assert [row[2] for row in rows[1:]] == ["1.0", "2.0", "3.0", "4.0", ""]
+    assert [row[4] for row in rows[1:]] == ["10.0", "", "20.0", "", "30.0"]
+    meta = sidecar(path)["channels"]
+    assert (meta["A"]["step_s"], meta["B"]["step_s"]) == (0.5, 1.0)
+    assert [name for name, _ in meter.commands] == ["trend A", "trend B", "readings", "clock"]
+
+
+def test_missing_start_relative_only(tmp_path):
+    """A record whose stamp the meter could not read: `elapsed_s` from its own first sample, no time."""
+    a = record("A", step_s=1.0, meter_start=None, minimum=[1.0, 2.0, 3.0], maximum=[2.0, 3.0, 4.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+
+    path = save(meter, tmp_path, "A")
+
+    rows = table(path)
+    assert [row[0] for row in rows[1:]] == ["", "", ""]
+    assert [row[1] for row in rows[1:]] == ["0.0", "1.0", "2.0"]
+    assert [row[2:] for row in rows[1:]] == [["1.0", "2.0"], ["2.0", "3.0"], ["3.0", "4.0"]]
+    meta = sidecar(path)["channels"]["A"]
+    assert meta["meter_start"] is None and meta["times"] == "relative"
+
+
+def test_relative_channel_kept_apart_from_an_absolute_one(tmp_path):
+    """B has no clock reference while A does: B's samples get their own rows, with the time left empty."""
+    a = record("A", step_s=1.0, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    b = record("B", step_s=1.0, meter_start=None, minimum=[10.0, 20.0, 30.0],
+               maximum=[11.0, 21.0, 31.0])
+    meter = FakeMeter({"A": a, "B": b}, stats(), START)
+
+    path = save(meter, tmp_path, "AB")
+
+    rows = table(path)
+    assert [row[0] != "" for row in rows[1:]] == [True, True, False, False, False]
+    assert [row[1] for row in rows[1:]] == ["0.0", "1.0", "0.0", "1.0", "2.0"]
+    assert [row[4] for row in rows[1:3]] == ["", ""]                    # B: no sample at A's times
+    assert [row[2:4] for row in rows[3:]] == [["", ""], ["", ""], ["", ""]]
+    assert [row[4] for row in rows[3:]] == ["10.0", "20.0", "30.0"]
+    meta = sidecar(path)["channels"]
+    assert meta["B"]["times"] == "relative" and "times" not in meta["A"]
+
+
+# ---- the meter clock ---------------------------------------------------------------------------------------
+
+def test_uses_pc_time_when_synced(tmp_path):
+    """The meter clock within a minute of this computer: the times are put on this computer's clock."""
+    a = record("A", step_s=1.0, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), START + timedelta(minutes=5, seconds=10))
+    told: list[str] = []
+
+    path = save(meter, tmp_path, "A", pc_now=START + timedelta(minutes=5), notices=told)
+
+    rows = table(path)
+    assert [datetime.fromisoformat(row[0]) for row in rows[1:]] == [
+        local(START - timedelta(seconds=10)), local(START - timedelta(seconds=9))]
+    meta = sidecar(path)
+    assert meta["time_source"] == "pc" and meta["meter_minus_pc_s"] == 10.0
+    assert told == []
+
+
+def test_keeps_meter_time_when_unsynced(tmp_path):
+    """Further off than a minute: nothing is invented, the times stay the meter's own, and the caller is
+    told."""
+    a = record("A", step_s=1.0, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), START + timedelta(minutes=20, seconds=34))
+    told: list[str] = []
+
+    path = save(meter, tmp_path, "A", pc_now=START, notices=told)
+
+    rows = table(path)
+    assert [datetime.fromisoformat(row[0]) for row in rows[1:]] == [
+        local(START), local(START + timedelta(seconds=1))]
+    meta = sidecar(path)
+    assert meta["time_source"] == "meter" and meta["meter_minus_pc_s"] == 1234.0
+    assert told == ["the meter clock is off by 20 min 34 s; times are the meter's"]
+
+
+def test_pc_time_sign(tmp_path):
+    """The meter is 20 s ahead, so a meter time becomes 20 s earlier on this computer's clock."""
+    a = record("A", step_s=1.0, minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START + timedelta(seconds=20))
+
+    path = save(meter, tmp_path, "A", pc_now=START)
+
+    assert sidecar(path)["meter_minus_pc_s"] == 20.0
+    assert datetime.fromisoformat(table(path)[1][0]) == local(START - timedelta(seconds=20))
+
+
+def test_meter_start_is_the_meter_s_own_time(tmp_path):
+    """The sidecar keeps each channel's own first-pair time, unconverted, beside its step."""
+    a = record("A", step_s=0.5, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), START + timedelta(seconds=30))
+
+    meta = sidecar(save(meter, tmp_path, "A", pc_now=START))
+
+    assert meta["channels"]["A"]["meter_start"] == START.isoformat()
+    assert meta["channels"]["A"]["step_s"] == 0.5
+
+
+# ---- the statistics -----------------------------------------------------------------------------------------
+
+def test_stats_across_midnight(tmp_path):
+    """The statistics are seconds since midnight: one later than the clock read's time of day happened on
+    the day before it."""
+    clock = datetime(2026, 11, 30, 0, 2, 0)
+    a = record("A", meter_start=datetime(2026, 11, 29, 23, 0, 0), minimum=[-1.0], maximum=[1.0])
+    meter = FakeMeter({"A": a}, stats(A_max=1.0, A_max_time=86300.0, A_avg=0.5, A_avg_time=3600.0,
+                                      A_min=-1.0, A_min_time=0.0), clock)
+
+    meta = sidecar(save(meter, tmp_path, "A", pc_now=clock))
+
+    by_item = meta["stats"]["A"]
+    assert by_item["max"]["value"] == 1.0 and by_item["max"]["meter_seconds_since_midnight"] == 86300.0
+    assert datetime.fromisoformat(by_item["max"]["time"]) == local(datetime(2026, 11, 29, 23, 58, 20))
+    # 01:00:00 since midnight is also after the clock read's time of day, so it is the previous day's too
+    assert datetime.fromisoformat(by_item["avg"]["time"]) == local(datetime(2026, 11, 29, 1, 0, 0))
+    assert datetime.fromisoformat(by_item["min"]["time"]) == local(datetime(2026, 11, 30, 0, 0, 0))
+
+
+def test_midnight_crossed_during_download(tmp_path):
+    """The clock read at the end says the date has already turned over: a statistic 5 s after midnight
+    belongs to the new day, not the one the download started on."""
+    started = datetime(2026, 11, 30, 23, 59, 58)
+    a = record("A", step_s=1.0, meter_start=started, minimum=[1.0, 2.0, 3.0], maximum=[2.0, 3.0, 4.0])
+    meter = FakeMeter({"A": a}, stats(A_max=3.0, A_max_time=5.0), datetime(2026, 12, 1, 0, 0, 7))
+
+    path = save(meter, tmp_path, "A", pc_now=datetime(2026, 12, 1, 0, 0, 7))
+
+    assert [datetime.fromisoformat(row[0]) for row in table(path)[1:]] == [
+        local(started), local(started + timedelta(seconds=1)), local(started + timedelta(seconds=2))]
+    stat = sidecar(path)["stats"]["A"]["max"]
+    assert stat["meter_seconds_since_midnight"] == 5.0
+    assert datetime.fromisoformat(stat["time"]) == local(datetime(2026, 12, 1, 0, 0, 5))
+
+
+def test_a_statistic_the_meter_does_not_show(tmp_path):
+    """A field the meter answers nothing for: no value, no time, and the row is still written."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(A_max=1.0, A_max_time=3600.0), START)
+
+    meta = sidecar(save(meter, tmp_path, "A"))
+
+    assert meta["stats"]["A"]["max"]["value"] == 1.0
+    assert meta["stats"]["A"]["avg"] == {"value": None, "meter_seconds_since_midnight": None, "time": None}
+
+
+# ---- one hold for the whole sequence ---------------------------------------------------------------------------
+
+def test_single_hold_for_sequence(tmp_path):
+    """The download is one hold: another client of the same meter cannot get a command between its parts,
+    and every part ran inside the hold."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    b = record("B", minimum=[3.0], maximum=[4.0])
+    meter = FakeMeter({"A": a, "B": b}, stats(), START, pause_before="readings")
+
+    download = Bg(lambda: save_trend_log(meter, "AB", tmp_path))
+    assert meter.paused.wait(10), "the download never reached its middle"
+    other = Bg(meter.other_client_command)
+    wait_until(lambda: "other client" in meter.attempts)
+
+    assert not other.done.wait(0.3), "another client's command came between the download's commands"
+    meter.resume.set()
+    path = download.get()
+    other.get()
+
+    names = [name for name, _ in meter.commands]
+    assert names == ["trend A", "trend B", "readings", "clock", "other client"]
+    assert all(depth >= 1 for _, depth in meter.commands[:4]), meter.commands
+    assert table(path)[0] == ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]",
+                              "fluke123.B.min [V]", "fluke123.B.max [V]"]
+
+
+# ---- freescope-cli fluke trend download ------------------------------------------------------------------------
+
+@pytest.fixture
+def ports(monkeypatch):
+    """Every simulated meter port the CLI opens, in order, to see what the meter received."""
+    made: list[sim123.FakeFluke123Port] = []
+
+    class RecordedPort(sim123.FakeFluke123Port):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(sim123, "FakeFluke123Port", RecordedPort)
+    return made
+
+
+def run_cli(*args, json_output: bool = True):
+    """`freescope-cli [--json] fluke --fake …` against the simulated meter."""
+    prefix = ["--json"] if json_output else []
+    return CliRunner().invoke(main, [*prefix, "fluke", "--fake", *args])
+
+
+def run_json(*args) -> dict:
+    result = run_cli(*args)
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def assert_closed(ports) -> None:
+    """The meter is back at 1200 baud, idle, and the port is closed."""
+    assert ports, "no port was opened"
+    for port in ports:
+        assert port.meter_baud == 1200
+        assert not port.busy
+        assert not port.is_open
+
+
+def test_cli_trend_download_log_ab(monkeypatch, tmp_path, ports):
+    """`trend download --log AB --out DIR` makes one log: a wide CSV and its sidecar, in the log folder."""
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    logs = tmp_path / "logs"
+
+    data = run_json("trend", "download", "--log", "AB", "--out", str(logs))
+    assert data["log"].endswith(".csv")
+    path = Path(data["log"])
+    assert path.parent == logs
+    assert sorted(p.name for p in logs.iterdir()) == [path.name, path.with_suffix(".json").name]
+
+    rows = table(path)
+    assert rows[0] == ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]",
+                       "fluke123.B.min [V]", "fluke123.B.max [V]"]
+    assert len(rows) - 1 == data["rows"] >= 240                  # both records share the 0.5 s grid
+    assert all(len(row) == 6 for row in rows)
+    filled = [row for row in rows[1:] if row[2] != "" and row[4] != ""]
+    assert filled and all(math.isfinite(float(cell)) for row in rows[1:] for cell in row[2:] if cell != "")
+
+    meta = sidecar(path)
+    assert meta["kind"] == "trendplot" and meta["format"] == 1
+    assert meta["channels"]["A"]["step_s"] == 0.5 and meta["channels"]["B"]["unit"] == "V"
+    assert meta["time_source"] in ("pc", "meter")
+    assert meta["stats"]["B"]["max"]["value"] == pytest.approx(4.947)
+
+    # the simulated meter's clock is 1995: far from this computer's, so the times stay the meter's and
+    # the command says so
+    assert meta["time_source"] == "meter"
+    text = run_cli("trend", "download", "--log", "A", "--out", str(logs), json_output=False)
+    assert text.exit_code == 0, text.output
+    assert "the meter clock is off by" in text.stdout and "times are the meter's" in text.stdout
+    assert_closed(ports)
+
+
+def test_cli_trend_log_refuses_before_the_meter(monkeypatch, tmp_path, ports):
+    """The new options are checked before the meter is opened: a wrong combination sends nothing."""
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    logs = tmp_path / "logs"
+
+    for args, why in [(["trend", "download"], "nothing to download"),
+                      (["trend", "download", "--out", str(logs)], "--out is where --log writes"),
+                      (["trend", "download", "--log", "AB", "--csv", str(tmp_path / "t.csv")],
+                       "--csv writes one input"),
+                      (["trend", "download", "A", "--log", "AB"], "not the channel given")]:
+        result = run_cli(*args)
+        assert result.exit_code == 2, result.output
+        assert why in result.stderr, result.stderr
+    assert ports == []                                # nothing was opened, so nothing was sent
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_trend_csv_single_channel_unchanged(monkeypatch, tmp_path, ports):
+    """Plan 1's `trend download A --csv` is untouched: the plain per-channel CSV, and no log."""
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    out = tmp_path / "trend.csv"
+
+    data = run_json("trend", "download", "A", "--csv", str(out))
+
+    assert list(tmp_path.iterdir()) == [out]                      # no log folder, no sidecar
+    rows = table(out)
+    assert rows[0] == ["time_s", "min [V]", "max [V]"]
+    assert len(rows) == 241 and data["pairs"] == 240 and data["nan"] == 58
+    assert [float(row[0]) for row in rows[1:4]] == [0.0, 0.5, 1.0]
+    assert_closed(ports)
