@@ -57,6 +57,21 @@ def _clock_off(then: datetime) -> str:
     return f"{seconds / 3600:.1f} hours"
 
 
+def _dated_filename(instrument_id: str, suffix: str, now: datetime | None = None) -> str:
+    ts = datetime.now() if now is None else now
+    return f"{instrument_id}{suffix}-{ts:%Y-%m-%d_%H-%M-%S}"
+
+
+def proposed_screenshot_name(instrument_id: str, now: datetime | None = None) -> str:
+    """Proposed PNG filename for a meter screenshot at `now` (default: PC local time)."""
+    return f"{_dated_filename(instrument_id, '-screen', now)}.png"
+
+
+def proposed_setup_name(instrument_id: str, now: datetime | None = None) -> str:
+    """Proposed setup filename for a meter setup at `now` (default: PC local time)."""
+    return f"{_dated_filename(instrument_id, '', now)}.fluke-setup.json"
+
+
 class FlukePanel(QWidget):
     """One meter: its settings, its numbers, its captures and the meter's own actions."""
 
@@ -118,8 +133,10 @@ class FlukePanel(QWidget):
         self.settings_table = self._table(0, ("Setting", "Value"))
         self.readings_table = self._table(len(READINGS), ("Reading", "A", "B"))
         self.readings_table.verticalHeader().setVisible(False)
+        self.readings_table.setWordWrap(False)
         for row, (label, _key) in enumerate(READINGS):
             self.readings_table.setItem(row, 0, QTableWidgetItem(label))
+        self._fit_readings_height()
         self.clock_label = QLabel()
         self.clock_label.setTextFormat(Qt.PlainText)
         self.clock_label.setWordWrap(True)
@@ -138,6 +155,16 @@ class FlukePanel(QWidget):
         self.auto_set_button = self._action_button("Auto set", "auto_set")
         self.arm_button = self._action_button("Arm", "arm")
         self.force_trigger_button = self._action_button("Force trigger", "force_trigger")
+        self.screenshot_button = QPushButton("Screenshot…")
+        self.screenshot_button.clicked.connect(self._screenshot_to_file)
+        self.clock_button = QPushButton("Sync clock")
+        self.clock_button.clicked.connect(self.sync_clock)
+        self.keypad_button = QPushButton("Lock keypad")
+        self.keypad_button.clicked.connect(lambda _=False: self.set_keypad(not self._keypad_locked))
+        self.save_setup_button = QPushButton("Save setup…")
+        self.save_setup_button.clicked.connect(self._save_setup_to_file)
+        self.load_setup_button = QPushButton("Load setup…")
+        self.load_setup_button.clicked.connect(self._load_setup_from_file)
         self.meter_menu = QMenu("Meter", self)
         self.meter_menu.setToolTipsVisible(True)      # so a disabled action says why, on hover (ruling G2)
         self._build_meter_menu()
@@ -163,9 +190,9 @@ class FlukePanel(QWidget):
         row.addStretch(1)
         controls.addLayout(row)
         controls.addWidget(QLabel("Settings"))
-        controls.addWidget(self.settings_table, 2)
+        controls.addWidget(self.settings_table, 1)
         controls.addWidget(QLabel("Readings"))
-        controls.addWidget(self.readings_table, 1)
+        controls.addWidget(self.readings_table)
         controls.addWidget(self.clock_label)
         controls.addWidget(self.clock_sync_bar)
         capture = QGridLayout()
@@ -177,10 +204,14 @@ class FlukePanel(QWidget):
         actions = QGridLayout()
         actions.addWidget(self.auto_set_button, 0, 0)
         actions.addWidget(self.arm_button, 0, 1)
-        actions.addWidget(self.force_trigger_button, 1, 0)
-        actions.addWidget(self.meter_button, 1, 1)
+        actions.addWidget(self.force_trigger_button, 0, 2)
+        actions.addWidget(self.screenshot_button, 1, 0)
+        actions.addWidget(self.clock_button, 1, 1)
+        actions.addWidget(self.keypad_button, 1, 2)
+        actions.addWidget(self.save_setup_button, 2, 0)
+        actions.addWidget(self.load_setup_button, 2, 1)
+        actions.addWidget(self.meter_button, 2, 2)
         controls.addLayout(actions)
-        controls.addStretch(1)
         box = QWidget()
         box.setLayout(controls)
         scroll = QScrollArea()
@@ -247,6 +278,13 @@ class FlukePanel(QWidget):
         hdr.setStretchLastSection(True)
         return table
 
+    def _fit_readings_height(self) -> None:
+        """Show the header and all 5 reading rows without a vertical scrollbar."""
+        self.readings_table.resizeRowsToContents()
+        hdr_h = self.readings_table.horizontalHeader().sizeHint().height()
+        rows_h = sum(self.readings_table.rowHeight(r) for r in range(self.readings_table.rowCount()))
+        self.readings_table.setFixedHeight(hdr_h + rows_h + 2 * self.readings_table.frameWidth())
+
     def _capture_button(self, label: str) -> QPushButton:
         button = QPushButton(f"Capture {label}")
         button.clicked.connect(lambda _=False, text=label: self.capture(text))
@@ -265,13 +303,6 @@ class FlukePanel(QWidget):
             self.meter_menu.addMenu(submenu)
             for register in range(1, 11):
                 submenu.addAction(QAction(str(register), submenu, triggered=lambda _=False, n=register, p=pick: p(n)))
-        self._menu_action("Save setup to file…", self._save_setup_to_file)
-        self._menu_action("Load setup from file…", self._load_setup_from_file)
-        self._menu_action("Screenshot…", self._screenshot_to_file)
-        self._menu_action("Sync clock", self.sync_clock)
-        self._keypad_action = QAction("Lock keypad", self)
-        self._keypad_action.triggered.connect(lambda _=False: self.set_keypad(not self._keypad_locked))
-        self.meter_menu.addAction(self._keypad_action)
         self._menu_action("Power off…", lambda: self.run_action("power_off", confirm=(
             "Power off", "Switch the meter off? FreeScope cannot wake it: bring it back with its own "
             "power button.")))
@@ -440,7 +471,7 @@ class FlukePanel(QWidget):
 
     def set_keypad(self, locked: bool) -> None:
         self._keypad_locked = bool(locked)
-        self._keypad_action.setText("Unlock keypad" if locked else "Lock keypad")
+        self.keypad_button.setText("Unlock keypad" if self._keypad_locked else "Lock keypad")
         self._ask_keypad.emit(self._keypad_locked)
 
     def ask_release(self) -> None:
@@ -451,7 +482,7 @@ class FlukePanel(QWidget):
 
     def _save_setup_to_file(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save the meter's setup",
-                                              str(self.library.dir / f"{self.config.id}.fluke-setup.json"),
+                                              str(self.library.dir / proposed_setup_name(self.config.id)),
                                               "FreeScope setup (*.fluke-setup.json)")
         if path:
             self._ask_save_setup.emit(path)
@@ -471,7 +502,7 @@ class FlukePanel(QWidget):
 
     def _screenshot_to_file(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save the meter's screen",
-                                              str(self.library.dir / f"{self.config.id}-screen.png"),
+                                              str(self.library.dir / proposed_screenshot_name(self.config.id)),
                                               "PNG image (*.png)")
         if path:
             self._ask_screenshot.emit(path)
@@ -537,6 +568,7 @@ class FlukePanel(QWidget):
                 item = self.readings_table.item(row, column) or QTableWidgetItem()
                 item.setText(text)
                 self.readings_table.setItem(row, column, item)
+        self._fit_readings_height()
 
     @Slot(object)
     def _on_setup_block(self, block) -> None:
@@ -682,8 +714,14 @@ class FlukePanel(QWidget):
             (self.auto_set_button, "Let the meter choose its range, coupling and trigger"),
             (self.arm_button, "Arm one single-shot capture"),
             (self.force_trigger_button, "Trigger now, whether the signal is ready or not"),
+            (self.screenshot_button, "Save a PNG of the meter's screen"),
+            (self.clock_button, "Set the meter's clock to this PC's time"),
+            (self.sync_clock_button, "Set the meter's clock to this PC's time"),
+            (self.keypad_button, "Lock or unlock the meter's front-panel buttons"),
+            (self.save_setup_button, "Save the meter's setup to a file"),
+            (self.load_setup_button, "Program a saved setup file into the meter"),
             (self.raw_setup_button, "See the setup exactly as the meter sent it"),
-            (self.meter_button, "The meter's own setups, clock, keypad and resets"),
+            (self.meter_button, "Default setup, the meter's 10 setup registers, power off and resets"),
         ]
 
     def _paint_controls(self) -> None:

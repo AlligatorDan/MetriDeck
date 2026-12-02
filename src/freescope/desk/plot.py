@@ -10,16 +10,19 @@ trace (a Fluke envelope) draws its band as well as the midpoint line, and Fit sc
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics
+from PySide6.QtWidgets import QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from ..units import eng_scale
 from ..waveform import Capture, Trace
 from . import colours
 from .colours import trace_colours
-from .quantities import eng, is_fluke_settings, points, short_channel_label
+from .quantities import NO_PREFIX_UNITS, eng, is_fluke_settings, points, short_channel_label
 
 CH_COLOURS = trace_colours(True)                       # on the dark plot background
 CH_COLOURS_LIGHT = trace_colours(False)                # darker: readable on white
@@ -105,6 +108,53 @@ _THEMES = {True: ("#1e1e1e", "#c8c8c8"), False: ("#ffffff", "#202020")}
 _AXIS = {1: "left", 2: "right"}
 # A and B differ in lightness (told apart without colour vision), and both stand out from the background
 CURSOR_COLOURS = {True: ("#f0f0f0", "#9a9a9a"), False: ("#202020", "#808080")}
+_SI_PREFIXES = ("p", "n", "µ", "m", "", "k", "M", "G")
+
+
+def _tabular_font(base: QFont) -> QFont:
+    """Value-cell font with equal-width digits: OpenType tabular figures, or fixed font as fallback."""
+    font = QFont(base)
+    if hasattr(font, "setFeature") and hasattr(QFont, "Tag"):
+        font.setFeature(QFont.Tag("tnum"), 1)
+        return font
+    return QFontDatabase.systemFont(QFontDatabase.FixedFont)
+
+
+def _fmt_cursor(value: float, unit: str = "", digits: int = 4) -> str:
+    """Format `value` with `digits` significant digits, keeping trailing zeros (e.g. '4.510 V', '0.000 V')."""
+    if not math.isfinite(value):
+        return f"{value:g} {unit}".rstrip()
+    if value == 0:
+        return f"{0.0:.{digits - 1}f} {unit}".rstrip()
+    if unit in NO_PREFIX_UNITS:
+        mag = abs(float(f"{value:.{digits}g}"))
+        decimals = max(0, digits - 1 - math.floor(math.log10(mag))) if mag else digits - 1
+        return f"{value:.{decimals}f} {unit}".rstrip()
+    if abs(value) < 1e-12 * 0.9999:
+        return f"{value:.{digits}g} {unit}".rstrip()
+    scale, prefix = eng_scale(value, digits)
+    p = "µ" if prefix == "u" else prefix
+    scaled = value / scale
+    mag = abs(float(f"{scaled:.{digits}g}"))
+    decimals = max(0, digits - 1 - math.floor(math.log10(mag))) if mag else digits - 1
+    return f"{scaled:.{decimals}f} {p}{unit}".rstrip()
+
+
+def _column_width(units: tuple[str, ...], header_text: str, value_font: QFont, header_font: QFont) -> int:
+    """Fixed minimum width for one readout column: wide enough for its header and the widest value."""
+    fm_val = QFontMetrics(value_font)
+    fm_hdr = QFontMetrics(header_font)
+    widths = [fm_hdr.horizontalAdvance(header_text), fm_val.horizontalAdvance("–")]
+    for u in units:
+        if u in NO_PREFIX_UNITS:
+            samples = (f"-888.8 {u}", f"-88.88 {u}", f"-8.888 {u}", f"-8888 {u}")
+        else:
+            samples = tuple(f"{pat} {p}{u}".rstrip()
+                            for p in _SI_PREFIXES
+                            for pat in ("-888.8", "-88.88", "-8.888"))
+        for s in samples:
+            widths.append(fm_val.horizontalAdvance(s))
+    return max(widths) + 4
 
 
 def _setting(settings: dict, key: str):
@@ -205,9 +255,17 @@ class WaveformView(QWidget):
         self.empty_label = QLabel(EMPTY_TEXT, self.plot)
         self.empty_label.setAlignment(Qt.AlignCenter)
         self.empty_label.setWordWrap(True)
-        self.readout = QLabel("")
-        self.readout.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.readout.setWordWrap(True)
+        self.readout = QWidget()
+        self.readout.setToolTip("Drag the A and B cursors on the plot")
+        self._readout_grid = QGridLayout(self.readout)
+        self._readout_grid.setContentsMargins(0, 0, 0, 0)
+        self._readout_grid.setHorizontalSpacing(14)
+        self._readout_grid.setVerticalSpacing(2)
+        self._readout_value_font = _tabular_font(self.readout.font())
+        self._readout_cols: tuple[tuple[int, str, str], ...] = ()
+        self._readout_headers: dict[int, QLabel] = {}
+        self._readout_cells: dict[tuple[int, int], QLabel] = {}
+        self._readout_rows: list[list[QLabel | None]] = []
         # one two-way toggle: the filled side is the vertical scaling in use (clicking it again shows the
         # whole capture once more)
         self.reset_button = QPushButton("Scope view")
@@ -225,7 +283,8 @@ class WaveformView(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.plot, 1)
         bottom = QHBoxLayout()
-        bottom.addWidget(self.readout, 1)
+        bottom.addWidget(self.readout)
+        bottom.addStretch(1)
         toggle = QHBoxLayout()
         toggle.setSpacing(0)
         toggle.addWidget(self.reset_button)
@@ -260,7 +319,7 @@ class WaveformView(QWidget):
         self.fit_button.setEnabled(not empty)
         self.reset_button.setEnabled(not empty)
         if empty:
-            self.readout.setText("")
+            self._clear_readout()
 
     # ---- appearance ---------------------------------------------------------------------------
     def apply_theme(self, dark: bool) -> None:
@@ -283,6 +342,7 @@ class WaveformView(QWidget):
         self.set_emphasis(self._emphasis)
         self._label_axes()
         self._place_level_marker()
+        self._style_readout_headers()
 
     def _label_axes(self) -> None:
         for ch, side in _AXIS.items():
@@ -313,6 +373,7 @@ class WaveformView(QWidget):
         self._place_level_marker()
         if self._traces:
             self._scale_vertical()
+            self._update_readout()
 
     def set_capture_info(self, name: str | None, cap: Capture, panel_settings: dict | None = None,
                          *, live: bool = False) -> None:
@@ -538,20 +599,109 @@ class WaveformView(QWidget):
         i = int(round(t * tr.srate)) + tr.trigger_index
         return float(tr.volts[min(max(i, 0), len(tr.volts) - 1)])
 
+    def _make_readout_label(self, text: str, align: Qt.AlignmentFlag, *,
+                            font: QFont | None = None, min_width: int = 0) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setWordWrap(False)
+        lbl.setAlignment(align)
+        lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        if font is not None:
+            lbl.setFont(font)
+        if min_width:
+            lbl.setMinimumWidth(min_width)
+        return lbl
+
+    def _clear_readout(self) -> None:
+        while self._readout_grid.count():
+            item = self._readout_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._readout_cols = ()
+        self._readout_headers = {}
+        self._readout_cells = {}
+        self._readout_rows = []
+        self.readout.hide()
+
+    def _style_readout_headers(self) -> None:
+        for ch, lbl in self._readout_headers.items():
+            lbl.setStyleSheet(f"color: {self.colours.get(ch, self._fg)};")
+
+    def _rebuild_readout(self, cols: tuple[tuple[int, str, str], ...]) -> None:
+        self._clear_readout()
+        self._readout_cols = cols
+        hdr_font = self.readout.font()
+        time_w = _column_width(("s", "Hz"), "Time", self._readout_value_font, hdr_font)
+        col_widths = [time_w] + [_column_width((u,), f"{name} ({u})", self._readout_value_font, hdr_font)
+                                 for _ch, name, u in cols]
+        total_cols = 2 + len(cols)
+        rows: list[list[QLabel | None]] = [[None] * total_cols for _ in range(5)]
+
+        # Header row: Time + one per shown channel
+        time_hdr = self._make_readout_label("Time", Qt.AlignRight | Qt.AlignVCenter, min_width=time_w)
+        self._readout_grid.addWidget(time_hdr, 0, 1)
+        rows[0][1] = time_hdr
+        for idx, (ch, name, u) in enumerate(cols):
+            col = 2 + idx
+            hdr = self._make_readout_label(f"{name} ({u})", Qt.AlignRight | Qt.AlignVCenter,
+                                           min_width=col_widths[1 + idx])
+            self._readout_grid.addWidget(hdr, 0, col)
+            self._readout_headers[ch] = hdr
+            rows[0][col] = hdr
+
+        # Row labels + value cells
+        for r, title in enumerate(("Cursor A", "Cursor B", "Δ (B − A)", "1/Δt"), start=1):
+            rlbl = self._make_readout_label(title, Qt.AlignLeft | Qt.AlignVCenter)
+            self._readout_grid.addWidget(rlbl, r, 0)
+            rows[r][0] = rlbl
+            max_col = 2 if r == 4 else total_cols
+            for c in range(1, max_col):
+                cell = self._make_readout_label("", Qt.AlignRight | Qt.AlignVCenter,
+                                                font=self._readout_value_font, min_width=col_widths[c - 1])
+                self._readout_grid.addWidget(cell, r, c)
+                self._readout_cells[(r, c)] = cell
+                rows[r][c] = cell
+
+        self._readout_rows = rows
+        self._style_readout_headers()
+        self.readout.show()
+
+    def readout_text(self) -> str:
+        """Plain-text table of the cursor readout, one tab-separated line per row ('' when empty)."""
+        if not self._readout_rows:
+            return ""
+        lines = []
+        for row in self._readout_rows:
+            cells = ["" if w is None else w.text() for w in row]
+            while cells and cells[-1] == "":
+                cells.pop()
+            lines.append("\t".join(cells))
+        return "\n".join(lines)
+
+    def readout_value_cells(self) -> list[QLabel]:
+        """The value QLabel cells in row-major order."""
+        return [self._readout_cells[k] for k in sorted(self._readout_cells)]
+
     def _update_readout(self, *_a) -> None:
         if not self._traces:
-            self.readout.setText("")
+            self._clear_readout()
             return
+        cols = tuple((ch, short_channel_label(ch, self._settings, unit=tr.unit), tr.unit)
+                     for ch, tr in sorted(self._traces.items()))
+        if cols != self._readout_cols:
+            self._rebuild_readout(cols)
         t1, t2 = (c.value() for c in self.cursors)
         dt = t2 - t1
-        text = f"Δt = {eng(dt, 's')}"
-        if dt:
-            text += f" (1/Δt = {eng(abs(1 / dt), 'Hz')})"
-        text += f"   A = {eng(t1, 's')}, B = {eng(t2, 's')}"
-        for ch, tr in sorted(self._traces.items()):
+        self._readout_cells[(1, 1)].setText(_fmt_cursor(t1, "s"))
+        self._readout_cells[(2, 1)].setText(_fmt_cursor(t2, "s"))
+        self._readout_cells[(3, 1)].setText(_fmt_cursor(dt, "s"))
+        self._readout_cells[(4, 1)].setText(_fmt_cursor(abs(1 / dt), "Hz") if dt else "–")
+        for idx, (ch, _name, u) in enumerate(cols):
+            tr = self._traces[ch]
             a, b = self._value_at(tr, t1), self._value_at(tr, t2)
-            u = tr.unit                                # 'CH1 ΔV' for a scope trace, 'B ΔA' for an amperes one
-            name = short_channel_label(ch, self._settings, unit=u)
-            text += f"   {name} Δ{u} = {eng(b - a, u)} (A {eng(a, u)}, B {eng(b, u)})"
-        self.readout.setText(text)
-        self.readout.setToolTip("Drag the A and B cursors on the plot")
+            col = 2 + idx
+            self._readout_cells[(1, col)].setText(_fmt_cursor(a, u))
+            self._readout_cells[(2, col)].setText(_fmt_cursor(b, u))
+            self._readout_cells[(3, col)].setText(_fmt_cursor(b - a, u))

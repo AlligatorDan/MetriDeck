@@ -35,10 +35,16 @@ def test_cursor_readout(qtbot):
     qtbot.addWidget(v)
     v.show_capture(make_capture())          # 1 MSa/s, CH1 square at 1 kHz, 0..5 V
     v.set_cursors(0.0, 0.0005)
-    assert "Δt = 500 µs" in v.readout.text()
-    assert "ΔV" in v.readout.text()
+    text = v.readout_text()
+    assert "Time" in text and "CH1 (V)" in text and "CH2 (V)" in text
+    assert "500.0 µs" in text and "2.000 kHz" in text
+    assert v.readout.toolTip() == "Drag the A and B cursors on the plot"
     v.set_cursors(-0.00025, 0.0)
-    assert v.readout.text().startswith("Δt = 250 µs")
+    text = v.readout_text()
+    assert "250.0 µs" in text and "4.000 kHz" in text
+    v.clear()
+    assert v.readout_text() == ""
+    assert not v.readout.isVisible()
 
 
 def test_zoom_to(qtbot):
@@ -75,7 +81,7 @@ def test_each_channel_has_its_own_axis_title_and_trigger_level(qtbot):
     assert "500 mV/div" in v.plot.getAxis("right").labelText
     assert v.level_marker.isVisible() and v.level_marker.value() == 2.5
     assert "bench" in v.plot.getPlotItem().titleLabel.text and "points" in v.plot.getPlotItem().titleLabel.text
-    assert "CH1 ΔV" in v.readout.text() and "CH2 ΔV" in v.readout.text()
+    assert "CH1 (V)" in v.readout_text() and "CH2 (V)" in v.readout_text()
     v.set_emphasis(2)
     assert v.curves[1].opts["pen"].color().name() != v.colours[1] and v.curves[2].opts["pen"].color().name() == v.colours[2]
 
@@ -310,14 +316,15 @@ def test_cursor_values_use_unit(qtbot):
     v.set_info("meter", FLUKE_SETTINGS)
     v.show_capture(_meter_capture())
     v.set_cursors(0.0001, 0.0007)
-    text = v.readout.text()
-    assert "A ΔA = -2 A (A 2 A, B 0 A)" in text                     # named A, and amperes, not volts
-    assert "ΔV" not in text and " V)" not in text
+    text = v.readout_text()
+    assert "A (A)" in text                                         # named A, and amperes, not volts
+    assert "2.000 A" in text and "0.000 A" in text and "-2.000 A" in text
+    assert "(V)" not in text and " V" not in text
     v2 = WaveformView()
     qtbot.addWidget(v2)
-    v2.show_capture(make_capture())                                 # a scope capture keeps 'CH1 ΔV'
+    v2.show_capture(make_capture())                                 # a scope capture keeps 'CH1 (V)'
     v2.set_cursors(0.0001, 0.0007)
-    assert "CH1 ΔV" in v2.readout.text() and "ΔA" not in v2.readout.text()
+    assert "CH1 (V)" in v2.readout_text() and "A (A)" not in v2.readout_text()
 
 
 def test_hantek_text_unchanged(qtbot, tmp_path):
@@ -339,8 +346,13 @@ def test_hantek_text_unchanged(qtbot, tmp_path):
     v.show_capture(cap)
     shown = {"left": v.plot.getAxis("left").labelText, "right": v.plot.getAxis("right").labelText,
              "bottom": v.plot.getAxis("bottom").labelText, "title": v.title(),
-             "curves": ", ".join(c.name() for c in v.curves.values()), "readout": v.readout.text()}
-    assert shown == dict(line.partition("=")[::2] for line in golden["plot"].splitlines())
+             "curves": ", ".join(c.name() for c in v.curves.values())}
+    golden_plot = {k: val for k, val in (line.partition("=")[::2] for line in golden["plot"].splitlines())
+                   if k != "readout"}
+    assert shown == golden_plot
+    readout = v.readout_text()
+    assert "CH1 (V)" in readout and "CH2 (V)" in readout
+    assert "799.8 µs" in readout and "1.250 kHz" in readout and "5.000 V" in readout
 
     lib = Library(tmp_path / "caps")
     rec = lib.save_capture(cap, name="run", notes="first", settings=GOLDEN_SETTINGS)
@@ -431,9 +443,87 @@ def test_fluke_title_shows_capture_time_and_keeps_channel_labels_when_fresh_is_n
     assert "Freshness unknown" not in tip and "no acquisition freshness metadata" not in tip
     assert v.plot.getAxis("left").labelText.startswith("A (V)")
     v.set_cursors(0.0, 2e-7)
-    assert "A ΔV" in v.readout.text()
+    assert "A (V)" in v.readout_text() and "B (V)" in v.readout_text()
 
     # Legacy Hantek capture with fresh=None keeps "Freshness unknown"
     hantek_legacy = make_capture()
     hantek_legacy.fresh = None
     assert "Freshness unknown" in capture_title("old", hantek_legacy)
+
+
+# ---- C1: aligned cursor readout grid ------------------------------------------------------------------
+
+def test_cursor_readout_grid_cells_do_not_shift_when_dragging(qtbot):
+    from PySide6.QtWidgets import QApplication
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    # 10 samples at 1 MHz (-5 µs .. 4 µs): 1.000 V at -2 µs, -10.00 V at 1 µs, 4.510 V at 2 µs
+    volts = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, 4.51, -0.0125, 0.0])
+    cap = Capture({1: Trace(1, volts, 1e6, 2.0, 0.0)}, True)
+    v.show_capture(cap)
+    v.set_cursors(-2e-6, 2e-6)
+    QApplication.processEvents()
+    before_geom = [(cell.x(), cell.width()) for cell in v.readout_value_cells()]
+    before_h = v.readout.height()
+    assert before_geom
+    assert "1.000 V" in v.readout_text()
+    assert "4.510 V" in v.readout_text()
+
+    # Drag Cursor A to -10.00 V and Cursor B to -12.50 mV
+    v.cursors[0].setValue(1e-6)
+    v.cursors[1].setValue(3e-6)
+    QApplication.processEvents()
+    after_geom = [(cell.x(), cell.width()) for cell in v.readout_value_cells()]
+    assert after_geom == before_geom
+    assert v.readout.height() == before_h
+    assert "-10.00 V" in v.readout_text()
+    assert "-12.50 mV" in v.readout_text()
+
+
+def test_cursor_readout_trailing_zeros_single_channel_fluke_headers_and_zero_dt(qtbot):
+    from PySide6.QtWidgets import QApplication
+    # Scope single-channel capture: one channel column CH1 (V), trailing zeros, Δt = 0 -> '–'
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    volts = np.array([0.0, 4.51, -0.0125, 1.0])
+    cap = Capture({1: Trace(1, volts, 1e6, 1.0, 0.0)}, True)
+    v.show_capture(cap)
+    v.set_cursors(-2e-6, -1e-6)
+    QApplication.processEvents()
+    lines = v.readout_text().splitlines()
+    assert lines[0].split("\t") == ["", "Time", "CH1 (V)"]
+    assert "0.000 V" in lines[1]
+    assert "4.510 V" in lines[2]
+    assert "CH2" not in v.readout_text()
+    geom_nonzero = [(c.x(), c.width()) for c in v.readout_value_cells()]
+
+    # Δt = 0 shows '–' for 1/Δt and keeps identical cell geometry
+    v.set_cursors(0.0, 0.0)
+    QApplication.processEvents()
+    lines_zero = v.readout_text().splitlines()
+    assert lines_zero[4].split("\t") == ["1/Δt", "–"]
+    assert "-12.50 mV" in lines_zero[1]
+    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == geom_nonzero
+
+    # Fluke 2-channel capture with V and A units shows 'A (V)' and 'B (A)'
+    cap_fluke = Capture({
+        1: Trace(1, np.array([0.0, 4.51, 1.0, 0.0]), 1e6, 0.0, 0.0, unit="V"),
+        2: Trace(2, np.array([0.0, 0.5, -0.0125, 0.0]), 1e6, 0.0, 0.0, unit="A"),
+    }, True)
+    v.set_info("meter", FLUKE_SETTINGS)
+    v.show_capture(cap_fluke)
+    v.set_cursors(-1e-6, 0.0)
+    headers = v.readout_text().splitlines()[0].split("\t")
+    assert headers == ["", "Time", "A (V)", "B (A)"]
+    assert v.colours[1] in v._readout_headers[1].styleSheet()
+    assert v.colours[2] in v._readout_headers[2].styleSheet()
+    v.apply_theme(False)
+    assert v.colours[1] in v._readout_headers[1].styleSheet()
+
+    # Dropping back to 1 channel removes the B column
+    v.show_capture(cap)
+    assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "A (V)"]

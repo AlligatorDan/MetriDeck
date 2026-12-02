@@ -315,8 +315,9 @@ def test_destructive_actions_ask_first(qtbot, library, monkeypatch):
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or Btn.No)
     monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getOpenFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
-    for words in (("default setup",), ("reset",), ("clear memories",), ("power off",), ("load", "setup")):
+    for words in (("default setup",), ("reset",), ("clear memories",), ("power off",)):
         menu_action(panel, *words).trigger()
+    panel.load_setup_button.click()
     assert worker.calls == []                                 # nothing reached the meter, file picked or not
     assert len(asked) == 5
     assert any("saved setups" in text for text in asked)      # Clear memories says what it wipes
@@ -354,9 +355,9 @@ def test_setup_and_screenshot_files_go_to_and_from_the_meter(qtbot, library, mon
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.png"), "")))
     monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getOpenFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
-    menu_action(panel, "screenshot").trigger()
-    menu_action(panel, "save", "setup").trigger()
-    menu_action(panel, "load", "setup").trigger()
+    panel.screenshot_button.click()
+    panel.save_setup_button.click()
+    panel.load_setup_button.click()
     joined = " ".join(worker.calls)
     assert "save_screenshot" in joined and "save_setup" in joined and "load_setup" in joined
     assert worker.calls.count("refresh") == 1              # Load setup is the one that programs the meter
@@ -372,16 +373,25 @@ def test_power_on_cannot_be_reached_and_says_why(qtbot, library):
 
 def test_keypad_locks_and_unlocks(qtbot, library):
     panel, worker = build(qtbot, library)
-    menu_action(panel, "keypad").trigger()
+    assert panel.keypad_button.text() == "Lock keypad"
+    panel.keypad_button.click()
     assert worker.calls == ["set_keypad True"]
-    menu_action(panel, "keypad").trigger()
+    assert panel.keypad_button.text() == "Unlock keypad"
+    panel.keypad_button.click()
     assert worker.calls[-1] == "set_keypad False"
+    assert panel.keypad_button.text() == "Lock keypad"
 
 
 def test_meter_menu_is_a_button_of_the_panel(qtbot, library):
     panel, _ = build(qtbot, library)
     assert panel.meter_button.menu() is panel.meter_menu
     assert "Meter" in panel.meter_button.text()
+    top_texts = [a.text().replace("&", "") for a in panel.meter_menu.actions()]
+    for expected in ("Default setup…", "Store setup", "Recall setup", "Power off…", "Power on",
+                     "Reset…", "Clear memories…"):
+        assert expected in top_texts
+    for moved in ("Screenshot…", "Sync clock", "Save setup to file…", "Load setup from file…", "Lock keypad"):
+        assert moved not in top_texts
 
 
 def test_ask_and_override_go_to_this_meter(qtbot, library):
@@ -532,15 +542,94 @@ def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, li
     vp = scroll.viewport().rect()
     for btn in (panel.capture_a_button, panel.capture_b_button, panel.capture_ab_button,
                 panel.minmax_check, panel.auto_set_button, panel.arm_button,
-                panel.force_trigger_button, panel.meter_button):
+                panel.force_trigger_button, panel.screenshot_button, panel.clock_button,
+                panel.keypad_button, panel.save_setup_button, panel.load_setup_button,
+                panel.meter_button):
         top_left = btn.mapTo(scroll.viewport(), QPoint(0, 0))
         bottom_right = btn.mapTo(scroll.viewport(), QPoint(btn.width() - 1, btn.height() - 1))
         assert vp.contains(top_left) and vp.contains(bottom_right), f"{btn.text()} clipped: {top_left}..{bottom_right} vs {vp}"
+
+    # Unlock keypad text is wider: panel still fits without horizontal scrollbar or clipping
+    panel.keypad_button.click()
+    QApplication.processEvents()
+    assert not hbar.isVisible() or hbar.maximum() == 0
+    vp = scroll.viewport().rect()
+    top_left = panel.keypad_button.mapTo(scroll.viewport(), QPoint(0, 0))
+    bottom_right = panel.keypad_button.mapTo(scroll.viewport(), QPoint(panel.keypad_button.width() - 1,
+                                                                     panel.keypad_button.height() - 1))
+    assert vp.contains(top_left) and vp.contains(bottom_right)
+
+    # C3: Readings table shows header + all 5 rows without vertical scrollbar
+    vbar = panel.readings_table.verticalScrollBar()
+    assert not vbar.isVisible() or vbar.maximum() == 0
+    rvp = panel.readings_table.viewport().rect()
+    for r in range(panel.readings_table.rowCount()):
+        y = panel.readings_table.rowViewportPosition(r)
+        h = panel.readings_table.rowHeight(r)
+        assert y >= rvp.top() and y + h <= rvp.bottom() + 1
 
     for table in (panel.settings_table, panel.readings_table):
         hdr = table.horizontalHeader()
         assert hdr.sectionResizeMode(0) == QHeaderView.ResizeToContents
         assert hdr.stretchLastSection() or hdr.sectionResizeMode(table.columnCount() - 1) == QHeaderView.Stretch
+
+
+# ---- C2 & C4: dated filenames and button enable/disable rules -----------------------------------------
+
+def test_proposed_screenshot_and_setup_names_include_timestamp(qtbot, library, monkeypatch):
+    from freescope.desk.fluke_panel import proposed_screenshot_name, proposed_setup_name
+
+    fixed = datetime(2026, 12, 1, 21, 30, 5)
+    assert proposed_screenshot_name("fluke123", fixed) == "fluke123-screen-2026-12-01_21-30-05.png"
+    assert proposed_setup_name("fluke123", fixed) == "fluke123-2026-12-01_21-30-05.fluke-setup.json"
+
+    class _FixedDatetime:
+        @staticmethod
+        def now():
+            return fixed
+
+    monkeypatch.setattr("freescope.desk.fluke_panel.datetime", _FixedDatetime)
+    proposed: list[str] = []
+    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getSaveFileName",
+                        staticmethod(lambda _p, _t, path, *_a: (proposed.append(path) or "", "")))
+    panel, _ = build(qtbot, library)
+    panel.screenshot_button.click()
+    panel.save_setup_button.click()
+    assert proposed == [
+        str(library.dir / "fluke123-screen-2026-12-01_21-30-05.png"),
+        str(library.dir / "fluke123-2026-12-01_21-30-05.fluke-setup.json"),
+    ]
+
+
+def test_new_meter_buttons_disabled_when_busy_or_blocked(qtbot, library):
+    panel, worker = build(qtbot, library)
+    buttons = (panel.screenshot_button, panel.clock_button, panel.keypad_button,
+               panel.save_setup_button, panel.load_setup_button, panel.meter_button)
+    for btn in buttons:
+        assert btn.isEnabled()
+        assert btn.toolTip()
+
+    panel.clock_button.click()
+    assert "sync_clock" in worker.calls
+
+    worker.busy.emit(True)
+    for btn in buttons:
+        assert not btn.isEnabled()
+    worker.busy.emit(False)
+    for btn in buttons:
+        assert btn.isEnabled()
+
+    worker.answer_captures = False
+    panel.capture_ab_button.click()
+    for btn in buttons:
+        assert not btn.isEnabled()
+    panel._pending.clear()
+    panel._paint_controls()
+
+    panel.set_status(slot(state="error", error="no meter on COM6"), ME)
+    for btn in buttons:
+        assert not btn.isEnabled()
+        assert "no meter on COM6" in btn.toolTip()
 
 
 # ---- F4: off inputs disabled and refused at once -----------------------------------------------------
