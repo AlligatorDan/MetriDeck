@@ -150,11 +150,12 @@ class InstrumentsPage(QWidget):
     """The Capture tab: the list, and the page of whichever instrument it shows."""
 
     capture_saved = Signal(object)          # whatever the visible page saved
+    group_finished = Signal(object)         # Capture all manifest was written
     message = Signal(str)
     selected = Signal(str)
     add_requested = Signal()
 
-    def __init__(self, capture_tab, library, make_fluke_worker: Callable[[str], object],
+    def __init__(self, capture_tab, library, make_fluke_worker: Callable[[InstrumentConfig], object],
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.capture_tab = capture_tab
@@ -193,6 +194,7 @@ class InstrumentsPage(QWidget):
         self.instrument_list.add_requested.connect(self.add_requested)
         self.bench_page.selected.connect(self.select)         # clicking a lane goes to that instrument
         self.bench_page.message.connect(self.message)
+        self.bench_page.group_finished.connect(self.group_finished)
         # a lane shows what its panel shows: refresh it when that panel changes or captures
         capture_tab.capture_saved.connect(lambda _rec: self.refresh_bench())
         capture_tab.controls_changed.connect(self.refresh_bench)
@@ -286,9 +288,9 @@ class InstrumentsPage(QWidget):
         for ident, panel in self.panels.items():
             if ident == HANTEK.id:
                 continue
-            config, was = wanted.get(ident), self._configs.get(ident)
+            config = wanted.get(ident)
             if (config is None or not self._is_meter(config.model)
-                    or (was.model, was.port) != (config.model, config.port)):
+                    or (panel.config.model, panel.config.port) != (config.model, config.port)):
                 stale.add(ident)
         for ident in sorted(stale):
             self._close_panel(ident)
@@ -307,7 +309,7 @@ class InstrumentsPage(QWidget):
         return MODELS[model].connection == "serial"
 
     def _add_panel(self, config: InstrumentConfig) -> None:
-        panel = FlukePanel(config, self.library, self._make_worker(config.id))
+        panel = FlukePanel(config, self.library, self._make_worker(config))
         panel.capture_saved.connect(self.capture_saved)
         panel.message.connect(self.message)
         # a lane shows what its own panel shows, so it follows what that panel reads and saves
@@ -326,22 +328,47 @@ class InstrumentsPage(QWidget):
         What its panel already sent is still its answer: its worker is stopped, the results that had already
         been sent are delivered, and the panel is left to answer for its part of a run itself. Only then does
         the bench answer for whatever that panel could not answer for. The panel stays in `panels` through
-        all of it, so the bench can still ask it whether a record is on its way to the library."""
+        all of it, so the bench can still ask it whether a record is on its way to the library. Once its
+        worker thread has stopped and its last save signal has been handled, the panel is deleted and its
+        bookkeeping released."""
         panel = self.panels.get(ident)
         if panel is None:
             return
         self.bench_page.instrument_leaving(ident)      # nothing more is to be asked of this one
         self._stop_worker(panel)                       # no capture may arrive after the saves are drained
         QCoreApplication.sendPostedEvents()            # its capture already on its way lands, and is saved
-        draining = panel.shutdown()                    # and it answers its part of a Capture all itself
+        panel.shutdown()                               # and it answers its part of a Capture all itself
+        QCoreApplication.sendPostedEvents()            # deliver any save-done signal from waitForDone()
         self.bench_page.instrument_closing(ident)      # what it still owes is cancelled only now
         self.panels.pop(ident)
         self.stack.removeWidget(panel)
         panel.hide()
+        panel.setParent(None)
+        self._closing.append(panel)
         worker_thread = getattr(panel.worker, "qthread", None)
-        if (worker_thread is not None and not worker_thread.isFinished()) or not draining:
-            # its saves are still its own until its thread stops and its records have all landed
-            self._closing.append(panel)
+        if worker_thread is not None and hasattr(worker_thread, "finished"):
+            worker_thread.finished.connect(lambda p=panel: self._try_dispose(p))
+        if hasattr(panel, "saves_finished"):
+            panel.saves_finished.connect(lambda p=panel: self._try_dispose(p))
+        self._try_dispose(panel)
+
+    def _panel_ready_to_dispose(self, panel) -> bool:
+        worker = getattr(panel, "worker", None)
+        worker_thread = getattr(worker, "qthread", None)
+        thread_done = worker_thread is None or worker_thread.isFinished()
+        stopped = worker is None or worker in self._stopped
+        saves_done = not getattr(panel, "saves_pending", lambda: False)()
+        return thread_done and stopped and saves_done
+
+    def _try_dispose(self, panel) -> None:
+        if panel not in self._closing or not self._panel_ready_to_dispose(panel):
+            return
+        self._closing.remove(panel)
+        worker = getattr(panel, "worker", None)
+        if worker is not None:
+            self._stopped.discard(worker)
+        panel._last_capture = None
+        panel.deleteLater()
 
     def _stop_worker(self, panel) -> bool:
         """Stop one meter's thread. Its own `shutdown` cuts any call it is waiting on short, so this returns
@@ -390,8 +417,10 @@ class InstrumentsPage(QWidget):
         they had already sent have been delivered."""
         self.bench_page.abort()                 # nothing of a Capture all is to be started any more
         panels = [panel for ident, panel in sorted(self.panels.items()) if ident != HANTEK.id]
-        panels += self._closing
+        panels += list(self._closing)
         results = [self._stop_worker(panel) for panel in panels]
+        for panel in list(self._closing):
+            self._try_dispose(panel)
         return all(results)
 
     def shutdown(self) -> bool:
@@ -409,6 +438,9 @@ class InstrumentsPage(QWidget):
             self.add_dialog.close()
         self.stop_workers()                         # no capture can arrive after the saves are drained
         QCoreApplication.sendPostedEvents()         # the captures those threads had sent land, and are saved
-        draining = [panel.shutdown() for panel in list(self.panels.values()) + self._closing]
+        draining = [panel.shutdown() for panel in list(self.panels.values()) + list(self._closing)]
+        QCoreApplication.sendPostedEvents()
+        for panel in list(self._closing):
+            self._try_dispose(panel)
         self.bench_page.shutdown()                  # the bench answers for what no panel could answer for
         return all(result is not False for result in draining)

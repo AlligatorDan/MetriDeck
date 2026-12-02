@@ -687,3 +687,145 @@ def test_worker_explains_refused_waveform_naming_the_asked_input(qtbot, workers,
     assert why.startswith(f"The meter refused to send input {letter}'s waveform.")
     assert "Roll mode" in why
     assert "execution error" in why and command in why
+
+
+# ---- F1: immutable config/port binding across cold connect and reconnect ----------------------------
+
+def _write_registry(entries: list[tuple[str, str]]) -> None:
+    instruments_path().write_text(json.dumps(
+        {"format": 1, "instruments": [{"id": ident, "model": "fluke123", "port": port}
+                                      for ident, port in entries]}), encoding="utf-8")
+
+
+def test_worker_cold_refuses_external_same_id_port_replacement(qtbot, make_service, workers):
+    """External COM6->COM8 replacement before a cold worker connects: Clear memories and Power off must be
+    refused and never reach COM8."""
+    from freescope.instruments.registry import InstrumentConfig
+
+    com8 = InstrumentConfig("fluke123", "fluke123", "COM8")
+    ports = {("fluke123", "COM6"): test_slots.MeterPort(), ("fluke123", "COM8"): test_slots.MeterPort()}
+
+    def open_link(cfg):
+        port = ports[(cfg.id, cfg.port)]
+        def open_port(*a, **kw):
+            port.is_open = True
+            port.opens += 1
+            port.baudrate = 1200
+            return port
+        link = test_slots.SerialLink(cfg.port, open_port=open_port)
+        link.open()
+        return link
+
+    _write_registry([("fluke123", "COM6")])
+    worker = workers(InstrumentConfig("fluke123", "fluke123", "COM6"))
+    rec, drv = Recorder(worker), Driver(worker)
+
+    _write_registry([("fluke123", "COM8")])
+    make_service(lambda resource, ms: FakeTransport(), instruments=[HANTEK, com8],
+                 open_fluke_link=open_link)
+    drv.run_action.emit("clear_memory")
+    until(qtbot, lambda: len(rec.args("failed")) >= 1, timeout=5000)
+    drv.run_action.emit("power_off")
+    until(qtbot, lambda: len(rec.args("failed")) >= 2, timeout=5000)
+
+    assert "COM8" in rec.args("failed")[0][0] and "COM6" in rec.args("failed")[0][0]
+    assert ports[("fluke123", "COM8")].opens == 0
+    assert ports[("fluke123", "COM8")].log == []
+    assert rec.args("done") == []
+
+
+def test_worker_reconnect_refuses_external_same_id_port_replacement(qtbot, make_service, workers):
+    """External COM6->COM8 replacement after a worker connected and lost its service: reconnect must still
+    require COM6 and never reach COM8."""
+    from freescope.instruments.registry import InstrumentConfig
+
+    com6 = InstrumentConfig("fluke123", "fluke123", "COM6")
+    com8 = InstrumentConfig("fluke123", "fluke123", "COM8")
+    ports = {("fluke123", "COM6"): test_slots.MeterPort(), ("fluke123", "COM8"): test_slots.MeterPort()}
+
+    def open_link(cfg):
+        port = ports[(cfg.id, cfg.port)]
+        def open_port(*a, **kw):
+            port.is_open = True
+            port.opens += 1
+            port.baudrate = 1200
+            return port
+        link = test_slots.SerialLink(cfg.port, open_port=open_port)
+        link.open()
+        return link
+
+    _write_registry([("fluke123", "COM6")])
+    svc1, _ = make_service(lambda resource, ms: FakeTransport(), instruments=[HANTEK, com6],
+                           open_fluke_link=open_link)
+    worker = workers("fluke123")
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("done")) == 1, timeout=10000)
+    assert ports[("fluke123", "COM6")].opens == 1
+
+    svc1.stop()
+    wait_until(lambda: read_endpoint(service_dir()) is None, timeout=10)
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("failed")) == 1, timeout=5000)
+
+    _write_registry([("fluke123", "COM8")])
+    make_service(lambda resource, ms: FakeTransport(), instruments=[HANTEK, com8],
+                 open_fluke_link=open_link)
+
+    drv.run_action.emit("clear_memory")
+    until(qtbot, lambda: len(rec.args("failed")) >= 2, timeout=5000)
+    drv.run_action.emit("power_off")
+    until(qtbot, lambda: len(rec.args("failed")) >= 3, timeout=5000)
+
+    assert "COM8" in rec.args("failed")[1][0] and "COM6" in rec.args("failed")[1][0]
+    assert "COM8" in rec.args("failed")[2][0] and "COM6" in rec.args("failed")[2][0]
+    assert ports[("fluke123", "COM8")].opens == 0
+    assert ports[("fluke123", "COM8")].log == []
+
+
+# ---- F2: bounded acquisition wait and independent holder-management requests ----------------------
+
+def test_ordinary_io_acquisition_is_bounded_when_held(qtbot, rig, workers, monkeypatch):
+    """Refresh while another client holds the meter fails after the acquisition bound with a clear message."""
+    monkeypatch.setattr(FlukeWorker, "ACQUIRE_WAIT_S", 0.3, raising=False)
+    holder = rig.fluke("A", share=False)
+    try:
+        worker = workers()
+        rec, drv = Recorder(worker), Driver(worker)
+        started = time.monotonic()
+        drv.refresh.emit()
+        until(qtbot, lambda: rec.args("failed"), timeout=2500)
+        assert time.monotonic() - started < 2.0
+        (why,), = rec.args("failed")
+        assert "A" in why and "still has the meter" in why
+        assert rig.port.opens == 0
+    finally:
+        holder.close()
+
+
+def test_ask_and_override_complete_promptly_right_after_refresh_while_held(qtbot, rig, workers, monkeypatch):
+    """While another client holds the meter and Refresh is already queued waiting, Ask to release and
+    Override still complete promptly without waiting behind Refresh."""
+    monkeypatch.setattr(FlukeWorker, "ACQUIRE_WAIT_S", 10.0, raising=False)
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)
+    holder = remote(rig, monkeypatch, instrument="fluke123", name="A", share=True)
+    asked: list[str] = []
+    holder.on_release_request(lambda who: asked.append(who["name"]))
+    try:
+        with holder.hold():
+            worker = workers()
+            rec, drv = Recorder(worker), Driver(worker)
+            drv.refresh.emit()
+            wait_until(lambda: any(w["name"] == "FreeScope" for w in rig.meter_status()["waiting"]), timeout=5)
+
+            t0 = time.monotonic()
+            drv.ask_release.emit()
+            wait_until(lambda: asked == ["FreeScope"], timeout=2.0)
+            assert time.monotonic() - t0 < 1.5
+
+            t1 = time.monotonic()
+            drv.override.emit()
+            until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=2000)
+            assert time.monotonic() - t1 < 1.5
+    finally:
+        holder.close()

@@ -65,9 +65,14 @@ class StubFlukeWorker(QObject):
     done = Signal(str)
     released = Signal()
 
-    def __init__(self, instrument_id: str = "fluke123") -> None:
+    def __init__(self, instrument: InstrumentConfig | str = "fluke123") -> None:
         super().__init__()
-        self.instrument_id = instrument_id
+        if isinstance(instrument, InstrumentConfig):
+            self.config = instrument
+            self.instrument_id = instrument.id
+        else:
+            self.instrument_id = instrument
+            self.config = InstrumentConfig(instrument, "fluke123", None)
         self.calls: list[str] = []
         self.identity_text = "FLUKE ELECTRONIC INTERNATIONAL;FLUKE 123;0001;V02.04"
         self.settings_values = {"Input": "A DC coupled", "Timebase": "1 ms/div"}
@@ -482,13 +487,18 @@ def test_shutdown_drains_a_save_that_is_already_on_its_way(qtbot, library):
     assert len(library.list_captures()) == 1 and len(saved) == 1
 
 
-def test_a_transfer_that_never_finished_saves_nothing(qtbot, real_panel, library):
+def test_a_transfer_that_never_finished_saves_nothing(qtbot, real_panel, rig, library):
     """Stopping the worker cuts a 20 s transfer short; the panel then drains and finds nothing to save."""
     panel, worker = real_panel
+    rig.port.arm("QW 11")
     panel.capture_ab_button.click()
-    assert worker.shutdown(5.0) is True
-    panel.shutdown()
-    assert library.list_captures() == []
+    assert rig.port.entered.wait(10), "the meter was never reached"
+    try:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+        assert library.list_captures() == []
+    finally:
+        rig.port.gate.set()
 
 
 # ---- F1: layout, identity short form, and no horizontal scrollbar at 1280x800 -----------------------

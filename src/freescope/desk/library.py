@@ -60,6 +60,7 @@ class CaptureRecord:
     analyses: list[dict] = field(default_factory=list)
     error: str | None = None
     group: dict | None = None    # the Capture all this is part of: {"id", "started", "instruments"}
+    warning: str | None = None
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -198,13 +199,15 @@ class Library:
         self._bare: dict[Path, tuple] = {}      # npz without sidecar -> (file version, record)
 
     def save_capture(self, cap: Capture, *, name: str, notes: str = "", settings: dict[str, str],
-                     client: str = "FreeScope", group: dict | None = None) -> CaptureRecord:
+                     client: str = "FreeScope", group: dict | None = None,
+                     captures_dir: Path | None = None) -> CaptureRecord:
         """Writes the record, with `group` if it is one instrument's part of a Capture all: the id of the
         bench run, when it started and which instruments were in it. The run's outcome is written separately,
         once, by `write_group_manifest`: this record is never rewritten to say what happened to the others."""
-        self.dir.mkdir(parents=True, exist_ok=True)
+        target_dir = self.dir if captures_dir is None else Path(captures_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{cap.timestamp:%Y-%m-%d_%H%M%S}_{safe_name(name)}"
-        npz, n = self.dir / f"{stem}.npz", 1
+        npz, n = target_dir / f"{stem}.npz", 1
         while True:                         # reserve the name atomically: concurrent saves never overwrite
             if not npz.with_suffix(".json").exists():
                 try:
@@ -213,7 +216,7 @@ class Library:
                 except FileExistsError:
                     pass
             n += 1
-            npz = self.dir / f"{stem}_{n}.npz"
+            npz = target_dir / f"{stem}_{n}.npz"
         with self._lock:
             self._saving.add(npz)
         published = False
@@ -225,7 +228,17 @@ class Library:
                                     dict(settings), client, [],
                                     group=dict(group) if group is not None else None,
                                     _file_version=_file_version(npz))
-                _write_sidecar(rec)
+                try:
+                    _write_sidecar(rec)
+                except Exception as e:
+                    if group is not None:
+                        # Keep the published NPZ recoverable and return a warning for the group manifest
+                        # rather than leaving a bare NPZ that the manifest claims was skipped.
+                        return replace(
+                            rec, group=None,
+                            warning=f"metadata sidecar was not saved ({e}); group and settings metadata were not written",
+                        )
+                    raise
                 return rec
         except BaseException:
             if not published:
@@ -238,19 +251,19 @@ class Library:
             with self._lock:
                 self._saving.discard(npz)
 
-    def group_dir(self) -> Path:
+    def group_dir(self, captures_dir: Path | None = None) -> Path:
         """Where a Capture all's manifest lives: a folder of its own, so a manifest is never listed as a
         capture and a capture's folder never has to be scanned for one."""
-        return self.dir / GROUPS_DIR
+        return (self.dir if captures_dir is None else Path(captures_dir)) / GROUPS_DIR
 
-    def write_group_manifest(self, manifest: dict) -> Path:
+    def write_group_manifest(self, manifest: dict, *, captures_dir: Path | None = None) -> Path:
         """One file per Capture all, written whole, and only when every instrument in it has been answered.
 
         Written atomically (a temp file beside it, then os.replace), so a reader never sees half a manifest.
         It is the only place the outcome of a run is kept: the records themselves are written once, each with
         the group it belongs to, and are never rewritten to say who was skipped. Rewriting a manifest (the
         same group id again) changes nothing else, so a rerun cannot disturb the captures."""
-        path = self._manifest_path(str(manifest.get("id") or ""))
+        path = self._manifest_path(str(manifest.get("id") or ""), captures_dir=captures_dir)
         if path is None:
             raise ValueError(f"{manifest.get('id')!r} is not a Capture all id")
         atomic_write_text(path, json.dumps(manifest, indent=2))
@@ -267,11 +280,11 @@ class Library:
         except (OSError, ValueError):
             return None
 
-    def _manifest_path(self, group_id: str) -> Path | None:
+    def _manifest_path(self, group_id: str, captures_dir: Path | None = None) -> Path | None:
         """A manifest path only for an id that can be one: never a path out of the groups folder."""
         if not _GROUP_ID.match(group_id):
             return None
-        return self.group_dir() / f"{group_id}.json"
+        return self.group_dir(captures_dir) / f"{group_id}.json"
 
     def list_captures(self) -> list[CaptureRecord]:
         """Every capture, newest first. A capture still being saved is left out: one this library writes,

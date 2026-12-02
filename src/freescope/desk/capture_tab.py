@@ -320,6 +320,7 @@ class CaptureTab(QWidget):
         self._saving: set = set()           # running save tasks (kept alive until they report)
         self._bench_tag: object = None      # Capture all: the request that has not been answered yet
         self._bench_group: dict | None = None       # the run it belongs to, as the Library records it
+        self._bench_dir = None              # the run's starting captures folder, pinned for the whole run
         self._bench_saving: object = None   # its save task, while that record is being written
         self._closing = False               # closing: a save may still be on its way after `shutdown`
         self._last_capture = None           # the capture this panel last took, for the bench lane to show
@@ -881,7 +882,7 @@ class CaptureTab(QWidget):
         return self._explicit
 
     # ---- Capture all: this panel's part of a run across every instrument ------------------------------
-    def request_bench_capture(self, tag: object, group: dict | None) -> None:
+    def request_bench_capture(self, tag: object, group: dict | None, captures_dir=None) -> None:
         """Capture all: this panel's own capture, its own name and settings, saved as part of `group`.
 
         It asks and returns at once: the answer is `bench_capture_done`, exactly once per request, whether
@@ -890,7 +891,7 @@ class CaptureTab(QWidget):
         if self._bench_tag is not None or self.capture_in_progress():
             self.bench_capture_done.emit(tag, None, "this instrument is already capturing")
             return
-        self._bench_tag, self._bench_group = tag, group
+        self._bench_tag, self._bench_group, self._bench_dir = tag, group, captures_dir
         self._explicit = True                   # the same capturing state a Capture click puts up
         self._waiting = True
         self.error_label.hide()
@@ -908,14 +909,15 @@ class CaptureTab(QWidget):
         instrument was skipped. So stop owing it, and drop the group it was to be saved under: a capture that
         turns up afterwards is an ordinary one, never a Library record of a run that skipped this scope."""
         if tag is not None and tag == self._bench_tag and self._bench_saving is None:
-            self._bench_tag, self._bench_group = None, None
+            self._bench_tag, self._bench_group, self._bench_dir = None, None, None
 
     def _end_bench(self, record, reason: str | None) -> None:
         """The one answer the outstanding Capture all request gets, from capture, save, failure or closing."""
         tag = self._bench_tag
-        self._bench_tag, self._bench_group, self._bench_saving = None, None, None
+        self._bench_tag, self._bench_group, self._bench_dir, self._bench_saving = None, None, None, None
         if tag is not None:
-            self.bench_capture_done.emit(tag, record, None if record is not None else (reason or "cancelled"))
+            out_reason = getattr(record, "warning", None) if record is not None else (reason or "cancelled")
+            self.bench_capture_done.emit(tag, record, out_reason)
 
     @property
     def last_capture(self):
@@ -1037,6 +1039,8 @@ class CaptureTab(QWidget):
         kwargs = dict(name=name, notes=self.notes_edit.text(), settings=settings, client=CLIENT)
         if self._bench_tag is not None:
             kwargs["group"] = self._bench_group       # one record, written once, already knowing its group
+            if self._bench_dir is not None:
+                kwargs["captures_dir"] = self._bench_dir
         task = _SaveTask(self.library, cap, kwargs)
         self._saving.add(task)
         if self._bench_tag is not None:
@@ -1067,6 +1071,8 @@ class CaptureTab(QWidget):
         self._update_block()
         if error is not None:
             self.message.emit(f"Could not save the capture: {error}")
+        elif record is not None and getattr(record, "warning", None):
+            self.message.emit(f"Saved {record.npz.name}, but {record.warning}")
         name = record.name if record is not None else "Not saved"
         if record is not None:
             self._next_name(record.name)      # only now: a failed save keeps the name the user typed

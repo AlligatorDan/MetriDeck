@@ -722,4 +722,3 @@ def test_the_demo_service_reads_the_list_it_started_with(tmp_path, monkeypatch):
             connection.close()
         live = launch.fetch_status(endpoint, protocol=2)
         assert live["instruments"][demo.SIMULATED_METER.id]["port"] == demo.SIMULATED_METER.port
-

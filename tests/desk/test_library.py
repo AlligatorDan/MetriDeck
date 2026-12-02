@@ -496,3 +496,19 @@ def test_the_group_manifest_is_one_file_written_atomically(tmp_path):
     assert lib.list_captures() == [rec]                       # the manifest folder is not a capture folder
     for wanted in ("not-a-group", "../outside", "", None):
         assert lib.group_manifest(wanted) is None             # never reads outside the groups folder
+
+
+def test_grouped_save_sidecar_failure_keeps_npz_and_warns(tmp_path, monkeypatch):
+    """F7: When NPZ publication succeeds and sidecar write fails for a grouped capture, the NPZ stays
+    recoverable and the returned record carries a clear warning so the manifest can record it."""
+    lib = Library(tmp_path)
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(library, "_write_sidecar", boom)
+    rec = lib.save_capture(make_capture(), name="bench 1", settings={"A": "on"}, group=GROUP)
+    assert rec.npz.exists()
+    assert rec.warning and "sidecar" in rec.warning.lower()
+    recs = lib.list_captures()
+    assert len(recs) == 1 and recs[0].npz == rec.npz and recs[0].error is None

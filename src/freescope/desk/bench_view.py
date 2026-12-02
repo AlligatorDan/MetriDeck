@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
@@ -123,6 +124,7 @@ class BenchView(QWidget):
 
     message = Signal(str)
     selected = Signal(str)              # a lane's name was clicked: show that instrument
+    group_finished = Signal(object)     # the manifest was written for the finished Capture all
 
     def __init__(self, library, panels: dict[str, object], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -141,6 +143,8 @@ class BenchView(QWidget):
         self._asked: dict[str, object] = {}         # instrument -> the panel it was asked by, while it owes
         self._captured: dict[str, str] = {}         # instrument -> the file its record went to
         self._skipped: dict[str, str] = {}          # instrument -> why it was not captured
+        self._warnings: dict[str, str] = {}         # instrument -> warning on a saved capture (e.g. sidecar)
+        self._run_dir: Path | None = None           # starting captures folder, pinned for the run
         self._watched: list[object] = []            # panels whose `bench_capture_done` we listen to
         self._aborted = self._advancing = self._finished = False
 
@@ -234,7 +238,8 @@ class BenchView(QWidget):
         self._names = {ident: display_name(ident, self._configs.get(ident))
                        for ident in self.group["instruments"]}
         self.manifest = None
-        self._captured, self._skipped = {}, {}
+        self._captured, self._skipped, self._warnings = {}, {}, {}
+        self._run_dir = Path(self.library.dir)
         self._seq, self._outstanding, self._asked = list(self.group["instruments"]), {}, {}
         self._aborted = self._advancing = self._finished = False
         for lane in self.lanes.values():
@@ -306,7 +311,7 @@ class BenchView(QWidget):
 
     def _advance(self) -> None:
         """Ask the next instrument - and keep going while the answers arrive as fast as the questions."""
-        if self._advancing:
+        if self._advancing or self._outstanding:
             return
         self._advancing = True
         try:
@@ -319,7 +324,7 @@ class BenchView(QWidget):
                     self._resolve(ident, tag, None, "this instrument cannot be captured")
                     continue
                 self._outstanding[ident], self._asked[ident] = tag, panel
-                ask(tag, self.group)
+                ask(tag, self.group, captures_dir=self._run_dir)
                 if ident in self._outstanding:
                     return                      # it is still working: its answer continues the run
         finally:
@@ -342,9 +347,15 @@ class BenchView(QWidget):
         lane = self.lanes.get(ident)
         if record is not None:
             self._captured[ident] = str(record.npz.name)
+            warning = reason or getattr(record, "warning", None)
+            if warning:
+                self._warnings[ident] = str(warning)
             if lane is not None:
                 lane.show_capture(getattr(self.panels.get(ident), "last_capture", None))
-                lane.say(f"captured {getattr(record, 'created_label', '')}", "green")
+                if warning:
+                    lane.say(f"captured {getattr(record, 'created_label', '')} ({warning})", "amber")
+                else:
+                    lane.say(f"captured {getattr(record, 'created_label', '')}", "green")
         else:
             self._skipped[ident] = reason or "not captured"
             if lane is not None:
@@ -364,10 +375,17 @@ class BenchView(QWidget):
         self._asked = {}                        # the run holds no panel any more
         self.manifest = dict(self.group, finished=datetime.now().astimezone().isoformat(timespec="seconds"),
                              captured=dict(self._captured), skipped=dict(self._skipped))
+        if self._warnings:
+            self.manifest["warnings"] = dict(self._warnings)
+        wrote = False
         try:
-            self.library.write_group_manifest(self.manifest)
+            self.library.write_group_manifest(self.manifest, captures_dir=self._run_dir)
+            wrote = True
         except OSError as e:
             self.message.emit(f"Could not write the note for this Capture all: {e}")
+        self._run_dir = None
+        if wrote:
+            self.group_finished.emit(self.manifest)
         self._paint()
         self.message.emit(self._summary())
 
@@ -377,9 +395,12 @@ class BenchView(QWidget):
         names = self._names
         got = [names[ident] for ident in order if ident in self._captured]
         missed = [f"{names[ident]}: {self._skipped[ident]}" for ident in order if ident in self._skipped]
+        warned = [f"{names[ident]}: {self._warnings[ident]}" for ident in order if ident in self._warnings]
         line = f"Captured {', '.join(got)}" if got else "Captured nothing"
         if missed:
             line += ("; skipped " if got else "; ") + "; ".join(missed)
+        if warned:
+            line += "; warning: " + "; ".join(warned)
         return line
 
     # ---- painting -----------------------------------------------------------------------------------

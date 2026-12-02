@@ -178,8 +178,8 @@ class MainWindow(QMainWindow):
         if make_fluke_worker is None:
             from .fluke_worker import FlukeWorker
 
-            def make_fluke_worker(instrument_id: str):
-                return FlukeWorker(instrument_id).start()
+            def make_fluke_worker(instrument):
+                return FlukeWorker(instrument).start()
         self._make_fluke_worker = make_fluke_worker
         self.worker = worker
         self._me_pid = getattr(worker, "me_pid", os.getpid())
@@ -242,6 +242,7 @@ class MainWindow(QMainWindow):
         self.instruments_page.capture_saved.connect(self.library_tab.on_capture_saved)
         self.instruments_page.capture_saved.connect(self.analyse_tab.on_capture_saved)
         self.instruments_page.capture_saved.connect(self.report_tab.on_capture_saved)
+        self.instruments_page.group_finished.connect(lambda _manifest: self.lister.refresh())
         self.instruments_page.message.connect(self.show_message)
         self.instruments_page.selected.connect(lambda _ident: self._on_instrument_changed())
         # The "+ Add instrument…" row: the dialog writes the instrument list and tells a running service

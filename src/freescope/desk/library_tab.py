@@ -250,11 +250,14 @@ class LibraryTab(QWidget):
             return f"Capture all {group.get('started', '')} - its outcome was not written"
         captured = ", ".join(manifest.get("captured") or {})
         skipped = "; ".join(f"{ident}: {why}" for ident, why in (manifest.get("skipped") or {}).items())
+        warnings = "; ".join(f"{ident}: {why}" for ident, why in (manifest.get("warnings") or {}).items())
         note = f"Capture all {manifest.get('started', '')}"
         if captured:
             note += f" - captured {captured}"
         if skipped:
             note += f" - skipped {skipped}"
+        if warnings:
+            note += f" - warnings {warnings}"
         return note
 
     def _fill_captures(self, recs: list) -> None:

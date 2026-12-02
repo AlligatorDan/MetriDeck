@@ -352,3 +352,131 @@ def test_instrument_list_is_resizable_in_a_splitter_with_narrow_default(qtbot, m
     splitter.setSizes([240, 1040])
     qtbot.wait(20)
     assert w.instrument_list.width() >= 220                # user can drag it wider
+
+
+# ---- F1 & F6: reassignment port filing and panel/worker disposal -------------------------------------
+
+def test_reassigned_meter_rebuilds_panel_and_files_captures_with_new_port(qtbot, registry, tmp_path):
+    """F1: When the registry maps an ID to a new port and reloads, the old worker stops, a new panel+worker
+    are built for the new config, and captures are filed with the new port."""
+    seen_configs: list[object] = []
+
+    from freescope.desk.fluke_panel import FlukePanel
+
+    registry(FLUKE)
+    capture_tab = StubCaptureTab()
+    workers: list[StubFlukeWorker] = []
+
+    def make_worker(config):
+        seen_configs.append(config)
+        w = StubFlukeWorker(config)
+        workers.append(w)
+        return w
+
+    page = InstrumentsPage(capture_tab, Library(tmp_path / "lib"), make_worker)
+    qtbot.addWidget(page)
+    try:
+        assert seen_configs[-1] == FLUKE
+        old_panel = page.panels[FLUKE.id]
+        old_worker = workers[-1]
+        registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM8"))
+        page.reload()
+        assert seen_configs[-1] == InstrumentConfig(FLUKE.id, FLUKE.model, "COM8")
+        assert page.panels[FLUKE.id] is not old_panel
+        assert "shutdown" in old_worker.calls
+        new_panel = page.panels[FLUKE.id]
+        assert isinstance(new_panel, FlukePanel)
+        new_panel.capture_ab_button.click()
+        qtbot.waitUntil(lambda: bool(page.library.list_captures()), timeout=5000)
+        assert page.library.list_captures()[0].settings["Serial port"] == "COM8"
+    finally:
+        page.stop_workers()
+        page.shutdown()
+
+
+def test_replaced_meter_panels_and_last_captures_are_destroyed(qtbot, registry, tmp_path):
+    """F6: Replacing a meter several times after captures destroys old panels, workers and last captures."""
+    import gc
+    import weakref
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    registry(FLUKE)
+    capture_tab = StubCaptureTab()
+    live_workers: list[StubFlukeWorker] = []
+
+    def make_worker(config):
+        w = StubFlukeWorker(config)
+        live_workers.append(w)
+        return w
+
+    page = InstrumentsPage(capture_tab, Library(tmp_path / "lib"), make_worker)
+    qtbot.addWidget(page)
+    panel_refs: list[weakref.ref] = []
+    worker_refs: list[weakref.ref] = []
+    try:
+        for port in ("COM7", "COM8", "COM9"):
+            panel = page.panels[FLUKE.id]
+            panel.capture_ab_button.click()
+            qtbot.waitUntil(lambda p=panel: p.last_capture is not None and not p.capture_in_progress(), timeout=5000)
+            panel_refs.append(weakref.ref(panel))
+            worker_refs.append(weakref.ref(panel.worker))
+            live_workers.clear()
+            registry(InstrumentConfig(FLUKE.id, FLUKE.model, port))
+            page.reload()
+
+        del panel
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+        gc.collect()
+        assert page._closing == []
+        assert all(ref() is None for ref in panel_refs), "retired panel(s) survived replacement"
+        assert all(ref() is None for ref in worker_refs), "retired worker(s) survived replacement"
+    finally:
+        page.stop_workers()
+        page.shutdown()
+
+
+def test_replaced_meter_with_save_in_flight_finishes_save_then_destroys_panel(qtbot, registry, tmp_path, monkeypatch):
+    """F6: Replacing a meter while a save is in flight lets the save finish, then destroys the old panel."""
+    import gc
+    import threading
+    import weakref
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from freescope.desk import fluke_panel as fluke_module
+
+    monkeypatch.setattr(fluke_module, "SAVE_WAIT_MS", 50)
+    registry(FLUKE)
+    lib = Library(tmp_path / "lib")
+    entered, gate = threading.Event(), threading.Event()
+    real_save = lib.save_capture
+
+    def gated_save(cap, **kwargs):
+        entered.set()
+        assert gate.wait(10)
+        return real_save(cap, **kwargs)
+
+    monkeypatch.setattr(lib, "save_capture", gated_save)
+    page = InstrumentsPage(StubCaptureTab(), lib, StubFlukeWorker)
+    qtbot.addWidget(page)
+    try:
+        panel = page.panels[FLUKE.id]
+        panel_ref = weakref.ref(panel)
+        panel.capture_ab_button.click()
+        qtbot.waitUntil(entered.is_set, timeout=5000)
+
+        registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))
+        page.reload()
+        assert panel_ref() is not None                    # kept alive until the in-flight save lands
+        assert panel in page._closing
+
+        gate.set()
+        qtbot.waitUntil(lambda: len(lib.list_captures()) == 1 and not page._closing, timeout=5000)
+        del panel
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.processEvents()
+        gc.collect()
+        assert panel_ref() is None
+    finally:
+        gate.set()
+        page.stop_workers()
+        page.shutdown()

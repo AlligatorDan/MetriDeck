@@ -72,6 +72,20 @@ def proposed_setup_name(instrument_id: str, now: datetime | None = None) -> str:
     return f"{_dated_filename(instrument_id, '', now)}.fluke-setup.json"
 
 
+def _capture_label(capture, settings: dict, fallback: str) -> str:
+    """Channel label ("A", "B", or "A+B") matching the traces actually captured."""
+    chs = sorted(getattr(capture, "traces", {}) or {})
+    if chs == [1]:
+        return str(settings.get("Channel 1 label") or "A")
+    if chs == [2]:
+        return str(settings.get("Channel 2 label") or "B")
+    if chs == [1, 2]:
+        a = str(settings.get("Channel 1 label") or "A")
+        b = str(settings.get("Channel 2 label") or "B")
+        return f"{a}+{b}"
+    return fallback if fallback in CHANNELS else "A+B"
+
+
 class FlukePanel(QWidget):
     """One meter: its settings, its numbers, its captures and the meter's own actions."""
 
@@ -79,6 +93,7 @@ class FlukePanel(QWidget):
     message = Signal(str)
     settings_changed = Signal()             # the panel re-read what its meter is set to: a lane re-reads it
     bench_capture_done = Signal(object, object, object)   # Capture all: tag, CaptureRecord | None, reason
+    saves_finished = Signal()               # no save tasks remain in flight on this panel
 
     _ask_refresh = Signal()
     _ask_read_setup = Signal()
@@ -244,6 +259,8 @@ class FlukePanel(QWidget):
             getattr(self.worker, signal).connect(slot)
         if hasattr(self.worker, "capture_failed"):      # which capture a refusal is the answer to
             self.worker.capture_failed.connect(self._on_capture_failed)
+        if hasattr(self.worker, "done"):
+            self.worker.done.connect(self._on_worker_done)
         # a worker with `capture_failed` answers a Capture all request itself, by its tag: a bare `failed`
         # is then something else the meter was doing, and never that request's answer
         self._tagged_failures = hasattr(self.worker, "capture_failed")
@@ -389,28 +406,23 @@ class FlukePanel(QWidget):
             return
         self._request += 1
         tag = self._request
-        self._pending[tag] = (label, None)
+        self._pending[tag] = (label, None, None)
         self._ask_capture.emit(CHANNELS[label], self.minmax_check.isChecked(), tag, None)
         self._paint_controls()
 
-    def request_bench_capture(self, tag: object, group: dict | None = None) -> None:
-        """Capture all: this meter's own capture of the inputs that are on, saved as part of `group`. It waits
-        `BENCH_WAIT_S` for the meter and is skipped, not started later, if the meter is not free by then.
+    def request_bench_capture(self, tag: object, group: dict | None = None, captures_dir=None) -> None:
+        """Capture all: this meter's own capture of the inputs that are on at capture time (read from QS
+        inside the worker's bench hold), saved as part of `group`. It waits `BENCH_WAIT_S` for the meter and
+        is skipped, not started later, if the meter is not free by then.
 
         It asks and returns at once. The answer the bench waits for is `bench_capture_done`, exactly once per
         request - captured, refused, busy, cancelled, or never started because this panel is being closed."""
         if tag in self._pending or self._bench_tag is not None or self._bench_saving is not None:
             self.bench_capture_done.emit(tag, None, "this meter is already capturing")
             return
-        a_off = self._input_on("A") is False
-        b_off = self._input_on("B") is False
-        if a_off and b_off:
-            self.bench_capture_done.emit(tag, None, "inputs A and B are off on the meter")
-            return
-        label = "A" if b_off else ("B" if a_off else "A+B")
         self._bench_tag = tag
-        self._pending[tag] = (label, group)
-        self._ask_capture.emit(CHANNELS[label], False, tag, BENCH_WAIT_S)
+        self._pending[tag] = ("A+B", group, captures_dir)
+        self._ask_capture.emit("", False, tag, BENCH_WAIT_S)
         self._paint_controls()
 
     def bench_saving(self) -> object:
@@ -436,7 +448,8 @@ class FlukePanel(QWidget):
             self._pending.pop(tag, None)
             self._paint_controls()
         if tag is not None:
-            self.bench_capture_done.emit(tag, record, None if record is not None else (reason or "cancelled"))
+            out_reason = getattr(record, "warning", None) if record is not None else (reason or "cancelled")
+            self.bench_capture_done.emit(tag, record, out_reason)
 
     @property
     def last_capture(self):
@@ -591,12 +604,15 @@ class FlukePanel(QWidget):
 
     @Slot(object, dict, object)
     def _on_captured(self, capture, settings: dict, tag: object) -> None:
-        label, group = self._pending.pop(tag, ("A+B", None))
+        label, group, captures_dir = self._pending.pop(tag, ("A+B", None, None))
+        label = _capture_label(capture, settings, label)
         self._last_capture = capture
         saved = dict(settings, **({"Serial port": self.config.port} if self.config.port else {}))
         kwargs = dict(name=f"{self.display} {label}", notes="", settings=saved, client=CLIENT)
         if group is not None:
             kwargs["group"] = group       # one record, written once, already knowing the run it belongs to
+        if captures_dir is not None:
+            kwargs["captures_dir"] = captures_dir
         task = self._save(capture, kwargs)
         if tag == self._bench_tag:
             self._bench_saving = task     # the run waits for that record, not just for the capture
@@ -627,6 +643,12 @@ class FlukePanel(QWidget):
     @Slot()
     def _on_released(self) -> None:
         self._tell(f"{self.display}: its meter was let go again")
+
+    @Slot(str)
+    def _on_worker_done(self, name: str) -> None:
+        if name == "override":
+            self._failure = None
+            self._paint_status()
 
     # ---- saving, exactly as CaptureTab does ---------------------------------------------------------
     class _SaveDone(QObject):
@@ -664,6 +686,8 @@ class FlukePanel(QWidget):
             self._tell(self._failure)
         else:
             self._failure = None
+            if getattr(record, "warning", None):
+                self._tell(f"Saved {record.npz.name}, but {record.warning}")
             self.view.set_capture_info(record.name, capture, record.settings)
             self.view.show_capture(capture)
             self.capture_saved.emit(record)
@@ -671,6 +695,8 @@ class FlukePanel(QWidget):
         self._paint_controls()
         if task is self._bench_saving:
             self._end_bench(record, error)        # the Capture all hears about this meter now, exactly once
+        if not self._saving:
+            self.saves_finished.emit()
 
     # ---- status, and what the panel may do --------------------------------------------------------
     def set_status(self, public: dict | None, me_pid: int) -> None:
@@ -694,6 +720,9 @@ class FlukePanel(QWidget):
 
     def capture_in_progress(self) -> bool:
         return bool(self._pending) or bool(self._saving)
+
+    def saves_pending(self) -> bool:
+        return bool(self._saving)
 
     def _blocked(self) -> bool:
         return self._reason is not None

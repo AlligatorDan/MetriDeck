@@ -743,37 +743,252 @@ def test_bench_done_exactly_once_on_every_path(qtbot, monkeypatch, make_desk, ca
         assert manifest["captured"][HANTEK.id] in desk.files()  # the save that was running is in the Library
 
 
-def test_capture_all_asks_only_for_on_inputs_and_skips_when_both_off(qtbot, make_desk):
+def test_capture_all_delegates_input_selection_to_worker_regardless_of_cached_settings(qtbot, make_desk):
+    """F5: Capture all does not rely on cached panel settings (which may be stale or empty): it always
+    asks the worker to read QS inside the bench hold."""
     desk = make_desk(FLUKE)
     worker = desk.worker()
-    worker.settings.emit({"A": "on", "B": "off"})
+    worker.settings.emit({"A": "off", "B": "off"})
     desk.bench.capture_button.click()
     manifest = desk.wait_for_manifest()
-    assert any(call.startswith("capture A ") for call in worker.calls)
-    assert not any(call.startswith("capture AB ") for call in worker.calls)
+    assert any(call == f"capture  minmax=False hold={BENCH_WAIT_S}" for call in worker.calls)
     assert manifest["captured"][FLUKE.id]
 
-    desk2 = make_desk(FLUKE)
-    worker2 = desk2.worker()
-    worker2.settings.emit({"A": "off", "B": "off"})
-    desk2.bench.capture_button.click()
-    manifest2 = desk2.wait_for_manifest()
-    assert worker2.calls == []
-    assert manifest2["skipped"][FLUKE.id] == "inputs A and B are off on the meter"
-    assert len(desk2.dones_for(FLUKE.id)) == 1
-
-    desk3 = make_desk(FLUKE)
-    worker3 = desk3.worker()
-    worker3.settings.emit({"A": "off", "B": "on"})
-    desk3.bench.capture_button.click()
-    manifest3 = desk3.wait_for_manifest()
-    assert any(call.startswith("capture B ") for call in worker3.calls)
-    assert manifest3["captured"][FLUKE.id]
-
-    # Direct request_bench_capture contract: exactly one bench_capture_done when both off
-    answers = []
+    # Direct request_bench_capture contract: refuses duplicate request while already capturing
+    desk2 = make_desk(FLUKE, answer="never")
     panel = desk2.panel()
+    answers = []
     panel.bench_capture_done.connect(lambda *a: answers.append(a))
-    tag = object()
-    panel.request_bench_capture(tag, None)
-    assert answers == [(tag, None, "inputs A and B are off on the meter")]
+    tag1, tag2 = object(), object()
+    panel.request_bench_capture(tag1, None)
+    panel.request_bench_capture(tag2, None)
+    assert answers == [(tag2, None, "this meter is already capturing")]
+
+
+# ---- F3: removing a queued lane does not start the next lane while one is in flight -----------------
+
+def test_removing_queued_meter_does_not_start_next_lane_while_hantek_outstanding(qtbot, make_desk):
+    """F3: Hantek outstanding, queued meter B removed -> meter A is NOT requested until Hantek finishes."""
+    hantek = HantekStub(answer="never")
+    desk = make_desk(FLUKE, OTHER, hantek=hantek, answer="never")
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(hantek.depths), timeout=5000)
+    assert desk.worker(FLUKE.id).calls == []
+    assert desk.worker(OTHER.id).calls == []
+
+    desk.without(OTHER.id)                                  # remove queued meter B while Hantek is in flight
+    assert desk.worker(FLUKE.id).calls == [], "meter A was requested before Hantek finished"
+    assert list(desk.bench._outstanding) == [HANTEK.id]
+
+    hantek._answer()
+    qtbot.waitUntil(lambda: bool(desk.worker(FLUKE.id).open_tags), timeout=5000)
+    desk.worker(FLUKE.id).finish()
+    manifest = desk.wait_for_manifest()
+    assert set(manifest["captured"]) == {HANTEK.id, FLUKE.id}
+    assert manifest["skipped"] == {OTHER.id: "cancelled"}
+
+
+# ---- F4: Capture all uses one starting folder even if Library folder changes mid-run ----------------
+
+def test_capture_all_keeps_starting_folder_when_library_folder_changes_mid_run(qtbot, make_desk, monkeypatch):
+    """F4: Changing folders in the Library mid-run keeps all of the run's files and its manifest in the
+    starting folder."""
+    from freescope.desk.library_tab import FoldersDialog
+
+    desk = make_desk(FLUKE, window=True, answer="never")
+    folder_a = desk.library.dir
+    folder_b = folder_a.parent / "folder_b"
+    folder_b.mkdir()
+
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(desk.dones_for(HANTEK.id)), timeout=10000)
+    assert list(folder_a.glob("*.npz"))
+
+    monkeypatch.setattr(FoldersDialog, "ask", staticmethod(lambda *a: (folder_b, desk.win.config.reports_dir)))
+    desk.win.library_tab.folders_button.click()
+    desk.win.lister.wait()
+    assert desk.library.dir == folder_b
+
+    desk.worker(FLUKE.id).finish()
+    qtbot.waitUntil(lambda: desk.bench.manifest is not None, timeout=10000)
+    manifest = desk.bench.manifest
+
+    assert list(folder_b.glob("*")) == []
+    assert (folder_a / "groups" / f"{manifest['id']}.json").exists()
+    assert {p.name for p in folder_a.glob("*.npz")} == set(manifest["captured"].values())
+
+
+# ---- F5: Capture all reads QS inside the bench hold and captures active inputs ----------------------
+
+def _qs_with_inputs(base: bytes, *, a_on: bool, b_on: bool) -> bytes:
+    from freescope.instruments.fluke.codec import parse_setup
+
+    out = bytearray(b"#0")
+    for n in parse_setup(base):
+        data = bytearray(n.data)
+        if n.id == 10 and data:
+            data[0] = (data[0] | 0x80) if a_on else (data[0] & ~0x80)
+        elif n.id == 20 and data:
+            data[0] = (data[0] | 0x80) if b_on else (data[0] & ~0x80)
+        head = bytes([0xA0 if n.last else 0x20, n.id]) + len(data).to_bytes(2, "big")
+        out += head + bytes(data) + bytes([sum(data) & 0xFF])
+    out += b"\r"
+    return bytes(out)
+
+
+def _install_off_channel_refusal(port) -> None:
+    """Real Fluke 123 rejects QW 11 when A is off and QW 21 when B is off."""
+    from freescope.instruments.fluke.setup_map_123 import decode_settings
+    from freescope.instruments.fluke.sim123 import _WRONG_STATE, _Rejected
+
+    real_execute = port._execute
+
+    def checked(name: str, argument: str) -> bytes:
+        if name == "QW" and argument in ("10", "11", "20", "21"):
+            s = decode_settings(port.setup)
+            letter = "A" if argument.startswith("1") else "B"
+            if s.get(letter) == "off":
+                raise _Rejected(2, _WRONG_STATE)
+        return real_execute(name, argument)
+
+    port._execute = checked
+
+
+def _bench_with_real_workers(qtbot, tmp_path):
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+    library = Library(tmp_path / "caps")
+    scope = ScopeWorker().start()
+    meters: list[FlukeWorker] = []
+
+    def make_worker(config) -> FlukeWorker:
+        worker = FlukeWorker(config).start()
+        meters.append(worker)
+        return worker
+
+    tab = CaptureTab(scope, library, lambda _w: None, lambda _w: None)
+    qtbot.addWidget(tab)
+    page = InstrumentsPage(tab, library, make_worker)
+    qtbot.addWidget(page)
+    return library, scope, meters, page
+
+
+def test_capture_all_cold_panel_with_a_on_b_off_captures_a_only(qtbot, tmp_path, rig, no_link_pauses):
+    """F5: A cold panel with A on and B off reads QS inside the hold, captures A only, and keeps A."""
+    rig.port.setup = _qs_with_inputs(rig.port.setup, a_on=True, b_on=False)
+    _install_off_channel_refusal(rig.port)
+    library, scope, meters, page = _bench_with_real_workers(qtbot, tmp_path)
+    try:
+        page.bench_page.capture_button.click()
+        qtbot.waitUntil(lambda: page.bench_page.manifest is not None, timeout=30000)
+        manifest = page.bench_page.manifest
+        assert FLUKE.id in manifest["captured"] and FLUKE.id not in manifest["skipped"]
+        meter_rec = next(r for r in library.list_captures() if r.npz.name == manifest["captured"][FLUKE.id])
+        assert meter_rec.name == "Fluke 123 A"
+        assert meter_rec.channels == [1]
+        assert meter_rec.settings.get("Channel 1 label") == "A"
+        assert "Channel 2 label" not in meter_rec.settings
+        assert "QW 21" not in rig.port.log
+    finally:
+        for w in [scope, *meters]:
+            w.shutdown()
+            assert w.qthread is None or w.qthread.wait(5000)
+        page.shutdown()
+
+
+def test_capture_all_picks_up_b_turned_on_after_cached_b_off(qtbot, tmp_path, rig, no_link_pauses):
+    """F5: Turning B on at the meter after a cached B-off Refresh captures both A and B."""
+    rig.port.setup = _qs_with_inputs(rig.port.setup, a_on=True, b_on=False)
+    _install_off_channel_refusal(rig.port)
+    library, scope, meters, page = _bench_with_real_workers(qtbot, tmp_path)
+    try:
+        panel = page.panels[FLUKE.id]
+        panel.refresh()
+        qtbot.waitUntil(lambda: panel.setting_values().get("B") == "off", timeout=10000)
+
+        rig.port.setup = _qs_with_inputs(rig.port.setup, a_on=True, b_on=True)
+        page.bench_page.capture_button.click()
+        qtbot.waitUntil(lambda: page.bench_page.manifest is not None, timeout=30000)
+        manifest = page.bench_page.manifest
+        assert FLUKE.id in manifest["captured"]
+        meter_rec = next(r for r in library.list_captures() if r.npz.name == manifest["captured"][FLUKE.id])
+        assert meter_rec.name == "Fluke 123 A+B"
+        assert meter_rec.channels == [1, 2]
+    finally:
+        for w in [scope, *meters]:
+            w.shutdown()
+            assert w.qthread is None or w.qthread.wait(5000)
+        page.shutdown()
+
+
+def test_capture_all_skips_with_clear_message_when_both_inputs_off_in_qs(qtbot, tmp_path, rig, no_link_pauses):
+    """F5: When QS shows both inputs off, Capture all skips the meter with a clear per-lane message."""
+    rig.port.setup = _qs_with_inputs(rig.port.setup, a_on=False, b_on=False)
+    library, scope, meters, page = _bench_with_real_workers(qtbot, tmp_path)
+    try:
+        page.bench_page.capture_button.click()
+        qtbot.waitUntil(lambda: page.bench_page.manifest is not None, timeout=30000)
+        manifest = page.bench_page.manifest
+        assert FLUKE.id not in manifest["captured"]
+        assert manifest["skipped"][FLUKE.id] == "inputs A and B are off on the meter"
+        assert "off" in page.bench_page.lanes[FLUKE.id].outcome.text()
+        assert not any(cmd.startswith("QW") for cmd in rig.port.log)
+    finally:
+        for w in [scope, *meters]:
+            w.shutdown()
+            assert w.qthread is None or w.qthread.wait(5000)
+        page.shutdown()
+
+
+# ---- F7: sidecar write failure after NPZ publication ------------------------------------------------
+
+def test_capture_all_sidecar_failure_records_saved_with_warning_in_manifest(qtbot, make_desk, monkeypatch):
+    """F7: When NPZ is published and sidecar write fails during Capture all, the NPZ stays recoverable
+    and the manifest records it as captured with a warning."""
+    from freescope.desk import library as lib_mod
+
+    desk = make_desk(FLUKE)
+    real_write = lib_mod._write_sidecar
+
+    def fail_on_fluke(rec):
+        if "Fluke" in rec.name:
+            raise OSError("sidecar denied")
+        return real_write(rec)
+
+    monkeypatch.setattr(lib_mod, "_write_sidecar", fail_on_fluke)
+    desk.bench.capture_button.click()
+    manifest = desk.wait_for_manifest()
+
+    assert set(manifest["captured"]) == {HANTEK.id, FLUKE.id}
+    assert manifest["skipped"] == {}
+    assert FLUKE.id in manifest.get("warnings", {})
+    assert "sidecar" in manifest["warnings"][FLUKE.id].lower()
+    assert (desk.library.dir / manifest["captured"][FLUKE.id]).exists()
+    assert not (desk.library.dir / manifest["captured"][FLUKE.id]).with_suffix(".json").exists()
+
+
+# ---- F11: Library refreshes on group_finished after manifest write ----------------------------------
+
+def test_library_row_updates_when_meter_times_out_after_hantek_saves(qtbot, make_desk):
+    """F11: Open Library while Hantek saved and meter is pending; when meter times out and manifest is
+    written, the shared lister refreshes on group_finished and updates the Library row tooltip."""
+    from freescope.desk import library_tab as lt
+
+    desk = make_desk(FLUKE, window=True, answer="never")
+    win = desk.win
+    win.bench_btn = desk.bench.capture_button
+    win.tabs.setCurrentWidget(win.library_tab)
+    desk.bench.capture_button.click()
+    qtbot.waitUntil(lambda: bool(desk.dones_for(HANTEK.id)), timeout=10000)
+    win.lister.wait()
+
+    t = win.library_tab.captures_table
+    assert t.rowCount() == 1
+    assert "its outcome was not written" in t.item(0, lt.GROUP_COL).toolTip()
+
+    worker = desk.worker(FLUKE.id)
+    tag = worker.open_tags.pop(0)
+    worker.capture_skipped.emit(tag, "A still has the meter")
+    qtbot.waitUntil(lambda: desk.bench.manifest is not None, timeout=10000)
+    qtbot.waitUntil(lambda: "skipped" in t.item(0, lt.GROUP_COL).toolTip(), timeout=10000)
+    assert "still has the meter" in t.item(0, lt.GROUP_COL).toolTip()
