@@ -169,6 +169,15 @@ def test_hantek_snapshot_read_only(scope):
     assert not any(k in snap for k in ("trigger status", "running"))   # never a live status field
 
 
+def test_hantek_snapshot_uses_the_scope_depth_getter(scope, monkeypatch):
+    """The depth is read through `Scope`'s own getter for `:ACQuire:POINts?`, not a second copy of
+    that query and its parsing, and the getter is part of the public acquire group."""
+    assert scope.acquire.depth == 4000                 # the query-only getter, now public
+    monkeypatch.setattr(scope, "_depth", lambda: 12345)
+    snap = HantekSource(scope).snapshot()
+    assert snap["acquire depth"] == "12345"
+
+
 def test_hantek_capture_is_the_pair(scope):
     src = HantekSource(scope)
     capture, settings = src.capture()

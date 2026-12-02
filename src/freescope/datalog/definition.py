@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,7 +51,14 @@ class LogDefinition:
     waveform_every: int | None = None
 
     def __post_init__(self) -> None:
-        validate(self)
+        """The one rule, and the one normalisation: what an accepted definition holds is a float for the
+        two cadences and a plain int for the two row counts, so the runner can do arithmetic with them
+        as they are."""
+        interval_s, duration_s, max_rows, waveform_every = validate(self)
+        object.__setattr__(self, "interval_s", interval_s)
+        object.__setattr__(self, "duration_s", duration_s)
+        object.__setattr__(self, "max_rows", max_rows)
+        object.__setattr__(self, "waveform_every", waveform_every)
 
     # ---- JSON (presets, the sidecar, the runner's messages) ------------------------------------------
 
@@ -81,23 +89,19 @@ class LogDefinition:
         return cls.from_json(json.loads(Path(path).read_bytes().decode("utf-8")))
 
 
-def validate(definition: LogDefinition) -> None:
-    """The one rule a definition must pass, shared by the CLI, the Log tab and every preset."""
-    try:
-        interval = float(definition.interval_s)
-    except (TypeError, ValueError):
-        interval = math.nan
-    if not math.isfinite(interval) or interval < 0.2:
-        raise ValueError(f"the interval must be a finite number of seconds, at least 0.2, "
-                         f"not {definition.interval_s!r}")
+def validate(definition: LogDefinition) -> tuple[float, float | None, int | None, int | None]:
+    """The one rule a definition must pass, shared by the CLI, the Log tab and every preset.
+
+    Returns the cadence as the numbers the definition now holds: `interval_s` and `duration_s` are
+    floats, `max_rows` and `waveform_every` plain ints, so whatever a caller accepts it can do
+    arithmetic with. Anything that is not really a number - a quoted `"0.5"`, a `True`, a NaN, an
+    out-of-range cadence - is refused here rather than reaching the runner."""
+    interval_s = _seconds(definition.interval_s, "the interval",
+                         "a finite number of seconds, at least 0.2", lambda v: v < 0.2)
+    duration_s = None
     if definition.duration_s is not None:
-        try:
-            duration = float(definition.duration_s)
-        except (TypeError, ValueError):
-            duration = math.nan
-        if not math.isfinite(duration) or duration <= 0:
-            raise ValueError(f"the duration must be a finite number of seconds greater than 0, "
-                             f"not {definition.duration_s!r}")
+        duration_s = _seconds(definition.duration_s, "the duration",
+                              "a finite number of seconds greater than 0", lambda v: v <= 0)
     for field in ("max_rows", "waveform_every"):
         value = getattr(definition, field)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
@@ -110,6 +114,17 @@ def validate(definition: LogDefinition) -> None:
             raise ValueError(f"reading {ref} is listed twice")
         seen.add(ref)
     _check_readings_against_models(definition.readings)
+    return interval_s, duration_s, definition.max_rows, definition.waveform_every
+
+
+def _seconds(value, name: str, rule: str, too_small) -> float:
+    """One cadence as a real number: no strings, no flags, no complex, finite and in range."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be {rule}, not {value!r}")
+    seconds = float(value)
+    if not math.isfinite(seconds) or too_small(seconds):
+        raise ValueError(f"{name} must be {rule}, not {value!r}")
+    return seconds
 
 
 def _check_readings_against_models(readings: tuple[ReadingRef, ...]) -> None:

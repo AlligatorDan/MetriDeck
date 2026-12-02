@@ -1,6 +1,6 @@
 """`ReadingRef` and `LogDefinition`: parsing, the one validation rule, and presets."""
+import json
 import math
-from pathlib import Path
 
 import pytest
 
@@ -40,12 +40,21 @@ def test_a_plain_definition_is_accepted():
     {"interval_s": math.nan},                       # not finite
     {"interval_s": math.inf},                       # not finite
     {"interval_s": 0.1},                            # below the 0.2 s floor
+    {"interval_s": "1.0"},                          # a number-shaped string is not a number
+    {"interval_s": True},                           # a flag is not a cadence
     {"duration_s": 0.0},                            # must be > 0
     {"duration_s": -5.0},                           # negative
     {"duration_s": math.nan},                       # not finite
+    {"duration_s": "60"},                           # a number-shaped string is not a number
+    {"duration_s": True},                           # a flag is not a duration
+    {"duration_s": 5j},                             # not a real number at all
     {"max_rows": 0},                                # at least one row
     {"max_rows": 2.5},                              # not an integer
+    {"max_rows": "100"},                            # the runner cannot count with a string
+    {"max_rows": True},                             # a flag is not a row count
     {"waveform_every": 0},                          # at least one row per waveform
+    {"waveform_every": "10"},                       # the runner cannot take a modulo of a string
+    {"waveform_every": True},                       # a flag is not a row count
     {"readings": ()},                               # nothing to log
     {"readings": (ReadingRef("hantek", "ch1.freq"), ReadingRef("hantek", "ch1.freq"))},   # duplicate
     {"readings": (ReadingRef("hantek", "ch1.nosuch"),)},          # not a reading of dso2d15
@@ -54,6 +63,39 @@ def test_a_plain_definition_is_accepted():
 def test_definition_validation(changes):
     with pytest.raises(ValueError):
         definition(**changes)
+
+
+def test_the_cadence_fields_of_an_accepted_definition_are_numbers():
+    """Whatever the shared validator accepts, the runner can do arithmetic with straight away."""
+    d = definition(interval_s=1, duration_s=30, max_rows=5, waveform_every=2)
+    assert isinstance(d.interval_s, float) and d.interval_s == 1.0
+    assert isinstance(d.duration_s, float) and d.duration_s == 30.0
+    assert isinstance(d.max_rows, int) and not isinstance(d.max_rows, bool)
+    assert isinstance(d.waveform_every, int) and not isinstance(d.waveform_every, bool)
+    assert d.duration_s / d.interval_s == 30.0
+    assert 5 % d.waveform_every == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"interval_s": "0.5"},                                  # quoted by hand in a preset
+    {"interval_s": "nope"},
+    {"interval_s": True},
+    {"duration_s": "60"},
+    {"duration_s": True},
+    {"max_rows": "100"},
+    {"waveform_every": "10"},
+])
+def test_malformed_presets_are_refused(tmp_path, changes):
+    """A preset edited by hand carries JSON types, and the runner must never see a string cadence."""
+    good = definition(interval_s=1.0, duration_s=60.0, max_rows=100, waveform_every=10)
+    path = tmp_path / "bench.preset.json"
+    good.save_preset(path)
+    data = json.loads(path.read_text(encoding="utf-8")) | changes
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        LogDefinition.load_preset(path)
+    with pytest.raises(ValueError):
+        LogDefinition.from_json(data)
 
 
 def test_duration_and_rows_together_are_accepted():

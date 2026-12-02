@@ -262,6 +262,14 @@ class Acquire(_Group):
     def count(self) -> int:
         return int(_to_float(self._q(":ACQuire:COUNt?")))
 
+    @property
+    def depth(self) -> int:
+        """The acquisition memory depth in points per channel - a read of `:ACQuire:POINts?`.
+
+        Read-only here: `Scope.capture()` is what chooses the depth, and it checks the unit accepted
+        the change, so there is no plain setter to offer."""
+        return self._scope._depth()
+
     def set(self, *, type: str | None = None, count: int | None = None) -> dict:
         if type is not None:
             t = str(type).lower()

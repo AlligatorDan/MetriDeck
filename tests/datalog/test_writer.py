@@ -1,5 +1,6 @@
 """`CsvLogWriter`: committed rows across the CSV and the journal, the atomic sidecar, and the naming."""
 import contextlib
+import io
 import json
 import os
 from datetime import datetime, timezone
@@ -15,6 +16,9 @@ ROW2_TIME = datetime(2026, 11, 29, 9, 0, 10, tzinfo=timezone.utc)
 REF_HZ = ReadingRef("hantek", "ch1.freq")
 REF_MAIN = ReadingRef("fluke123", "A.main")
 REF_MAXTIME = ReadingRef("fluke123", "A.max_time")
+
+ROW1 = {REF_HZ: 1.0, REF_MAIN: 2.0, REF_MAXTIME: 3.0}
+ROW2 = {REF_HZ: 9.0, REF_MAIN: 9.0, REF_MAXTIME: 9.0}
 
 
 def make_definition(name: str = "My Log") -> LogDefinition:
@@ -53,28 +57,45 @@ def make_sources() -> dict:
 
 class FlakyFile:
     """Wraps one of the writer's open files; every call delegates, except the named one which fails.
-    `fail_after_write=n` lets the first n writes through and fails the (n+1)-th."""
+
+    `fail="write"`: the first `fail_after_write` writes go through in full; the failing one writes
+    `prefix` bytes to the real file first and only then raises, so there are real partial bytes for
+    the writer to roll back. `fail="flush"`: the real `flush` happens, and the failure comes after
+    it, with the bytes already landed. `fail="tell"`: asking the file where it is fails, before any
+    byte of the row is written. `bytes_written` and `real_flushed` say what really reached the file.
+    """
 
     def __init__(self, real, fail: str, error: OSError | BaseException | None = None,
-                 fail_after_write: int = 0):
+                 fail_after_write: int = 0, prefix: int = 8):
         self._real, self._fail = real, fail
         self.error = error if error is not None else OSError(28, "No space left on device")
         self._writes_left = fail_after_write
+        self._prefix = prefix
+        self.bytes_written = 0
+        self.real_flushed = False
 
     def write(self, s):
         if self._fail == "write":
             if self._writes_left <= 0:
+                head = s[:self._prefix]           # partial bytes land for real, then the failure
+                if head:
+                    self.bytes_written += self._real.write(head)
                 raise self.error
             self._writes_left -= 1
-        return self._real.write(s)
+        n = self._real.write(s)
+        self.bytes_written += n
+        return n
 
     def flush(self):
         if self._fail == "flush":
-            self._real.flush()      # the bytes land, and only then the failure: the writer must roll back
+            self._real.flush()                    # the bytes land, and only then the failure
+            self.real_flushed = True
             raise self.error
         return self._real.flush()
 
     def tell(self):
+        if self._fail == "tell":
+            raise self.error
         return self._real.tell()
 
     def truncate(self, size=None):
@@ -130,11 +151,26 @@ def test_stem_reserved_exclusively(tmp_path):
     assert w2.csv_path.name == "2026-11-29_090000_My Log_2.csv"
     w1.close("stopped")
     w2.close("stopped")
-    # an existing sibling sidecar, with no CSV of its own, also bumps the suffix
+
+
+def test_sidecar_never_bumps_a_stem_while_its_log_is_open(tmp_path):
+    """A stem whose CSV and journal are still there is taken with or without a sidecar beside it -
+    finishing a log writes that sidecar, so the next log in the same second must not dodge it."""
+    w1 = make_writer(tmp_path)
+    w1.write_sidecar(force=True)
+    w1.close("stopped")
+    assert (tmp_path / "2026-11-29_090000_My Log.json").exists()
+    w2 = make_writer(tmp_path)
+    assert w2.csv_path.name == "2026-11-29_090000_My Log_2.csv"
+    w2.close("stopped")
+
+
+def test_stem_skips_a_sidecar_only_stem(tmp_path):
+    """A sidecar on its own - no CSV, no journal - still names a log that exists, so the stem bumps."""
     (tmp_path / "2026-11-29_090000_My Log.json").write_text("{}", encoding="utf-8")
-    w3 = make_writer(tmp_path)
-    assert w3.csv_path.name == "2026-11-29_090000_My Log_3.csv"
-    w3.close("stopped")
+    w = make_writer(tmp_path)
+    assert w.csv_path.name == "2026-11-29_090000_My Log_2.csv"
+    w.close("stopped")
 
 
 def test_stem_skips_orphan_journal(tmp_path):
@@ -196,14 +232,21 @@ def test_partial_row_rolled_back(tmp_path, monkeypatch, which, how):
     w = make_writer(tmp_path)
     try:
         w.stage("error", {"row": 0, "reading": "hantek.ch1.freq", "reason": "held"})
-        w.commit_row(ROW1_TIME, 5.0, {REF_HZ: 1.0, REF_MAIN: 2.0, REF_MAXTIME: 3.0})
+        w.commit_row(ROW1_TIME, 5.0, ROW1)
         good_csv, good_journal = w.csv_path.read_bytes(), w.journal_path.read_bytes()
 
         w.stage("error", {"row": 1, "reading": "hantek.ch1.freq", "reason": "boom"})
         w.stage("delay", {"row": 1, "late_s": 0.4})
-        monkeypatch.setattr(w, f"_{which}", FlakyFile(getattr(w, f"_{which}"), how))
+        flaky = FlakyFile(getattr(w, f"_{which}"), how)
+        monkeypatch.setattr(w, f"_{which}", flaky)
         with pytest.raises(LogWriteError):
-            w.commit_row(ROW2_TIME, 10.0, {REF_HZ: 9.0, REF_MAIN: 9.0, REF_MAXTIME: 9.0})
+            w.commit_row(ROW2_TIME, 10.0, ROW2)
+
+        # the failing call put bytes on disk for real first: this proves the rollback has something
+        # to cut, rather than a stub that refused before writing anything
+        assert flaky.bytes_written > 0
+        if how == "flush":
+            assert flaky.real_flushed
 
         # both files end at the last committed row; the row's events are in neither file nor counts
         assert w.csv_path.read_bytes() == good_csv
@@ -217,20 +260,71 @@ def test_partial_row_rolled_back(tmp_path, monkeypatch, which, how):
         w.close("stopped")
 
 
+def test_files_are_unbuffered_binary_so_truncate_is_exact(tmp_path):
+    """Both streams are raw binary with no buffering layer. A buffered text stream keeps a row's bytes
+    in its buffer when a flush fails, and the rollback's `truncate` then has to flush those same bytes
+    itself - and can fail again, silently leaving the uncommitted tail behind."""
+    w = make_writer(tmp_path)
+    try:
+        for stream in (w._csv, w._journal):
+            assert isinstance(stream, io.FileIO), stream       # no TextIOWrapper, no BufferedWriter
+        assert w.csv_path.read_bytes().startswith(b"time,elapsed_s")     # the header is bytes on disk
+        offset = w._journal.tell()
+        w._journal.write(b"an event line\n")
+        assert w.journal_path.read_bytes().endswith(b"an event line\n")  # it landed without a flush
+        w._journal.truncate(offset)
+        w._journal.seek(offset)
+        assert w.journal_path.read_bytes() == b""                        # and truncating undid it
+    finally:
+        w.close("stopped")
+
+
+def test_real_write_failure_rolls_back_row(tmp_path, monkeypatch):
+    """The CSV's own descriptor is closed under the writer at the moment it is asked to write, so the
+    real `write` call fails inside the operating system. The row's journal bytes are cut back, and the
+    writer says out loud that it could not cut the CSV back instead of hiding it."""
+    w = make_writer(tmp_path)
+    try:
+        w.commit_row(ROW1_TIME, 5.0, ROW1)
+        good_csv, good_journal = w.csv_path.read_bytes(), w.journal_path.read_bytes()
+        w.stage("error", {"row": 1, "reading": "hantek.ch1.freq", "reason": "boom"})
+        w.stage("delay", {"row": 1, "late_s": 0.3})
+
+        class PullThePlug(FlakyFile):
+            """Closes the real descriptor as the write is asked for: the write, and the rollback that
+            follows it, both fail in the OS rather than in a stub."""
+
+            def write(self, s):
+                os.close(self._real.fileno())
+                return self._real.write(s)
+
+        monkeypatch.setattr(w, "_csv", PullThePlug(w._csv, "write"))
+        with pytest.raises(LogWriteError) as caught:
+            w.commit_row(ROW2_TIME, 10.0, ROW2)
+        assert "roll back" in str(caught.value)    # the CSV could not be restored: reported
+        assert w.journal_path.read_bytes() == good_journal
+        assert w.csv_path.read_bytes() == good_csv
+    finally:
+        w.close("stopped")
+
+
 def test_journal_failure_rolls_back_row(tmp_path, monkeypatch):
     w = make_writer(tmp_path)
     try:
-        w.commit_row(ROW1_TIME, 5.0, {REF_HZ: 1.0, REF_MAIN: 2.0, REF_MAXTIME: 3.0})
+        w.commit_row(ROW1_TIME, 5.0, ROW1)
         good_csv, good_journal = w.csv_path.read_bytes(), w.journal_path.read_bytes()
         before = sidecar(w)
 
         w.stage("error", {"row": 1, "reading": "hantek.ch1.freq", "reason": "one"})
         w.stage("error", {"row": 1, "reading": "fluke123.A.main", "reason": "two"})
-        # the journal write fails after the first of the two staged events landed
-        monkeypatch.setattr(w, "_journal", FlakyFile(w._journal, "write", fail_after_write=1))
+        # the journal write fails after the first of the two staged events landed in full, and the
+        # second one has written a few bytes before it fails
+        flaky = FlakyFile(w._journal, "write", fail_after_write=1)
+        monkeypatch.setattr(w, "_journal", flaky)
         with pytest.raises(LogWriteError):
-            w.commit_row(ROW2_TIME, 10.0, {REF_HZ: 9.0, REF_MAIN: 9.0, REF_MAXTIME: 9.0})
+            w.commit_row(ROW2_TIME, 10.0, ROW2)
 
+        assert flaky.bytes_written > 0
         assert w.journal_path.read_bytes() == good_journal   # the first event's bytes are gone too
         assert w.csv_path.read_bytes() == good_csv           # and so is the CSV row
         after = sidecar(w)
@@ -245,7 +339,7 @@ def test_interrupt_before_publish_rolls_back_row(tmp_path, monkeypatch, after_pu
     cls = InterruptAfterPublish if after_publish else CsvLogWriter
     w = make_writer(tmp_path, cls=cls)
     w.stage("error", {"row": 0, "reading": "hantek.ch1.freq", "reason": "one"})
-    w.commit_row(ROW1_TIME, 5.0, {REF_HZ: 1.0, REF_MAIN: 2.0, REF_MAXTIME: 3.0})
+    w.commit_row(ROW1_TIME, 5.0, ROW1)
     good_csv, good_journal = w.csv_path.read_bytes(), w.journal_path.read_bytes()
 
     w.stage("error", {"row": 1, "reading": "hantek.ch1.freq", "reason": "two"})
@@ -253,7 +347,7 @@ def test_interrupt_before_publish_rolls_back_row(tmp_path, monkeypatch, after_pu
         # the interrupt lands after the CSV flush and before the state is published
         monkeypatch.setattr(w, "_csv", FlakyFile(w._csv, "flush", error=KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
-        w.commit_row(ROW2_TIME, 10.0, {REF_HZ: 9.0, REF_MAIN: 9.0, REF_MAXTIME: 9.0})
+        w.commit_row(ROW2_TIME, 10.0, ROW2)
     w.close("interrupted")
 
     meta = json.loads(w.sidecar_path.read_text(encoding="utf-8"))
@@ -272,12 +366,12 @@ def test_interrupt_before_publish_rolls_back_row(tmp_path, monkeypatch, after_pu
 def test_interrupt_during_commit_rolled_back(tmp_path, monkeypatch):
     w = make_writer(tmp_path)
     try:
-        w.commit_row(ROW1_TIME, 5.0, {REF_HZ: 1.0, REF_MAIN: 2.0, REF_MAXTIME: 3.0})
+        w.commit_row(ROW1_TIME, 5.0, ROW1)
         good_csv, good_journal = w.csv_path.read_bytes(), w.journal_path.read_bytes()
         w.stage("delay", {"row": 1, "late_s": 0.2})
         monkeypatch.setattr(w, "_journal", FlakyFile(w._journal, "write", error=KeyboardInterrupt()))
         with pytest.raises(KeyboardInterrupt):
-            w.commit_row(ROW2_TIME, 10.0, {REF_HZ: 9.0, REF_MAIN: 9.0, REF_MAXTIME: 9.0})
+            w.commit_row(ROW2_TIME, 10.0, ROW2)
         assert w.csv_path.read_bytes() == good_csv
         assert w.journal_path.read_bytes() == good_journal
     finally:
@@ -285,14 +379,98 @@ def test_interrupt_during_commit_rolled_back(tmp_path, monkeypatch):
     assert json.loads(w.sidecar_path.read_text(encoding="utf-8"))["rows"] == 1
 
 
+def test_failure_before_any_byte_written_still_clears_staged_events(tmp_path, monkeypatch):
+    """The row fails while getting ready - here, asking the journal where it is, before a byte of the
+    row has been written. The staged events are dropped all the same, so the next row cannot inherit
+    them, and the sidecar still describes only the committed row."""
+    w = make_writer(tmp_path)
+    try:
+        w.commit_row(ROW1_TIME, 5.0, ROW1)
+        good_csv, good_journal = w.csv_path.read_bytes(), w.journal_path.read_bytes()
+        before = sidecar(w)
+
+        w.stage("error", {"row": 1, "reading": "hantek.ch1.freq", "reason": "boom"})
+        real_journal = w._journal
+        monkeypatch.setattr(w, "_journal", FlakyFile(real_journal, "tell"))
+        with pytest.raises(LogWriteError):
+            w.commit_row(ROW2_TIME, 10.0, ROW2)
+
+        assert w._state.staged == ()
+        assert w.csv_path.read_bytes() == good_csv
+        assert w.journal_path.read_bytes() == good_journal
+        after = sidecar(w)
+        assert after["counts"] == before["counts"]
+        assert after["recent"] == before["recent"]
+
+        w._journal = real_journal                  # the fault is over: the log carries on
+        w.commit_row(ROW2_TIME, 10.0, ROW2)        # and the next row is clean: no leftover event
+        assert len(csv_lines(w)) == 3
+        assert journal_lines(w) == []              # the dropped event never reached the disk either
+        assert sidecar(w)["counts"] == {"errors": 0, "settings_changes": 0, "delays": 0, "waveforms": 0}
+    finally:
+        w.close("stopped")
+
+
+def test_failed_rollback_is_reported_and_stops_the_writer(tmp_path, monkeypatch):
+    """A rollback that cannot cut the journal back is reported, not swallowed, and the writer will not
+    write another row or note into a log it knows is inconsistent."""
+    w = make_writer(tmp_path)
+    try:
+        w.commit_row(ROW1_TIME, 5.0, ROW1)
+        good_csv = w.csv_path.read_bytes()
+
+        class NoTruncate(FlakyFile):
+            def truncate(self, size=None):
+                raise OSError(5, "Access is denied")
+
+        monkeypatch.setattr(w, "_journal", NoTruncate(w._journal, "write"))
+        w.stage("error", {"row": 1, "reading": "hantek.ch1.freq", "reason": "boom"})
+        with pytest.raises(LogWriteError) as caught:
+            w.commit_row(ROW2_TIME, 10.0, ROW2)
+        assert "roll back" in str(caught.value)
+        assert "journal" in str(caught.value)
+
+        for attempt in (lambda: w.commit_row(ROW2_TIME, 10.0, ROW2),
+                        lambda: w.note("error", {"row": 1, "reason": "again"}),
+                        lambda: w.stage("error", {"row": 1, "reason": "again"})):
+            with pytest.raises(LogWriteError, match="not written to again"):
+                attempt()
+        assert w.csv_path.read_bytes() == good_csv     # nothing more reached the CSV
+    finally:
+        w.close("stopped")
+
+
+# ---- events that belong to no row ---------------------------------------------------------------------------
+
+def test_note_keeps_staged_row_events(tmp_path):
+    """A standalone note must not swallow what is staged for the row being built: the note and the
+    staged event each reach the journal, the counts and `recent` exactly once."""
+    w = make_writer(tmp_path)
+    try:
+        row_event = {"row": 0, "reading": "hantek.ch1.freq", "reason": "held"}
+        w.stage("error", row_event)
+        w.note("waveform", {"row": 0, "instrument": "hantek", "npz": "x.npz"})
+        assert w._state.staged == (("error", row_event),)   # still pending for the row
+
+        assert w.commit_row(ROW1_TIME, 5.0, ROW1) == 1
+        assert [e["kind"] for e in journal_lines(w)] == ["waveform", "error"]
+        meta = sidecar(w)
+        assert meta["rows"] == 1
+        assert meta["counts"] == {"errors": 1, "settings_changes": 0, "delays": 0, "waveforms": 1}
+        assert meta["recent"]["error"] == [row_event]
+        assert meta["recent"]["waveform"] == [{"row": 0, "instrument": "hantek", "npz": "x.npz"}]
+    finally:
+        w.close("stopped")
+
+
 # ---- a failed final sidecar -------------------------------------------------------------------------------
 
 def test_final_sidecar_failure_keeps_previous(tmp_path, monkeypatch):
     w = make_writer(tmp_path)
-    w.commit_row(ROW1_TIME, 5.0, {REF_HZ: 1.0, REF_MAIN: 2.0, REF_MAXTIME: 3.0})
+    w.commit_row(ROW1_TIME, 5.0, ROW1)
     w.write_sidecar()
     good = w.sidecar_path.read_bytes()
-    w.commit_row(ROW2_TIME, 10.0, {REF_HZ: 9.0, REF_MAIN: 9.0, REF_MAXTIME: 9.0})
+    w.commit_row(ROW2_TIME, 10.0, ROW2)
 
     original = RuntimeError("the disk went away")
 

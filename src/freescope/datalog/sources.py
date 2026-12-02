@@ -118,9 +118,7 @@ class HantekSource:
         snap["timebase scale"] = _fmt(scope.timebase.scale)
         snap["timebase position"] = _fmt(scope.timebase.position)
         snap["acquire mode"] = scope.acquire.type
-        points = scope.raw(":ACQuire:POINts?")   # the memory depth, as the unit keeps it
-        if points is not None:
-            snap["acquire depth"] = str(int(float(points)))
+        snap["acquire depth"] = str(scope.acquire.depth)   # Scope's own read of :ACQuire:POINts?
         trigger = scope.trigger
         snap["trigger type"] = trigger.mode
         snap["trigger source"] = f"CH{trigger.source}"
