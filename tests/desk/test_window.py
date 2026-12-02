@@ -191,7 +191,7 @@ def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
     assert not win.desk_status.ask_button.isVisible() and not win.desk_status.override_button.isVisible()
 
 
-def test_registry_change_from_elsewhere_rebuilds_the_open_panel(made):
+def test_registry_change_from_elsewhere_rebuilds_the_open_panel(made, qtbot):
     """N2: another FreeScope (or the CLI) re-points an instrument's id to a new port while its panel is
     open. The service's next status says COM8; the COM6 panel must be rebuilt without a manual reload."""
     win, worker, _ = made
@@ -206,10 +206,147 @@ def test_registry_change_from_elsewhere_rebuilds_the_open_panel(made):
     worker.service_status.emit({"instruments": {FLUKE.id: moved},
                                 "usb": "ok", "holder": None, "clients": []})   # the window's event path
 
+    until(qtbot, lambda: win.instruments_page.panels[FLUKE.id] is not old_panel, timeout=5000)
     new_panel = win.instruments_page.panels[FLUKE.id]
     assert new_panel is not old_panel, "the panel stayed stale after the service reported COM8"
     assert new_panel.config.port == "COM8"
     assert "shutdown" in old_worker.calls                    # the stale panel's worker was stopped
+
+
+def test_queued_retiring_and_replacement_statuses_keep_selected_panel(made, qtbot, monkeypatch):
+    """P2: two back-to-back queued statuses (retiring COM6, then COM8) arrive from a non-GUI thread
+    through the real window signal path while the meter is selected. They must coalesce into a single
+    registry refresh without re-entering teardown or losing the COM8 panel or its selection."""
+    import sys
+    import threading
+    from PySide6.QtCore import QCoreApplication, QtMsgType, qInstallMessageHandler
+    from freescope.desk import instruments_page as page_module
+
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    win.instruments_page.select(FLUKE.id)
+    old_panel = win.instruments_page.panels[FLUKE.id]
+
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
+
+    load_calls = 0
+    real_load = page_module.load_instruments
+
+    def counting_load():
+        nonlocal load_calls
+        load_calls += 1
+        return real_load()
+
+    monkeypatch.setattr(page_module, "load_instruments", counting_load)
+
+    slot_errors: list[tuple] = []
+    qt_errors: list[tuple] = []
+    prev_excepthook = sys.excepthook
+
+    def record_exc(exc_type, exc, tb):
+        slot_errors.append((exc_type, exc))
+
+    def record_qt(msg_type, context, message):
+        if msg_type in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg) or (
+            msg_type == QtMsgType.QtWarningMsg and "QFontDatabase" not in message
+        ):
+            qt_errors.append((msg_type, message))
+
+    sys.excepthook = record_exc
+    prev_handler = qInstallMessageHandler(record_qt)
+    try:
+        retiring = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM6", "state": "open", "error": None,
+                    "identity": None, "holder": None, "since": None, "waiting": [], "retiring": True}
+        moved = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8", "state": "closed", "error": None,
+                 "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
+
+        def send_burst() -> None:
+            worker.service_status.emit({"instruments": {FLUKE.id: retiring},
+                                        "usb": "ok", "holder": None, "clients": []})
+            worker.service_status.emit({"instruments": {FLUKE.id: moved},
+                                        "usb": "ok", "holder": None, "clients": []})
+
+        t = threading.Thread(target=send_burst)
+        t.start()
+        t.join(timeout=5)
+        assert not t.is_alive()
+
+        until(qtbot, lambda: FLUKE.id in win.instruments_page.panels
+              and win.instruments_page.panels[FLUKE.id] is not old_panel, timeout=5000)
+        qtbot.wait(50)
+        QCoreApplication.processEvents()
+
+        assert slot_errors == []
+        assert qt_errors == []
+        assert FLUKE.id in win.instruments_page.panels
+        new_panel = win.instruments_page.panels[FLUKE.id]
+        assert new_panel.config.port == "COM8"
+        assert win.instruments_page.current() == FLUKE.id
+        assert win.instruments_page.instrument_list.current_id() == FLUKE.id
+        assert win.instruments_page.stack.currentWidget() is new_panel
+        assert load_calls == 1
+    finally:
+        sys.excepthook = prev_excepthook
+        qInstallMessageHandler(prev_handler)
+
+
+def test_activity_and_holder_statuses_cause_no_registry_rereads(made, qtbot, monkeypatch):
+    """P2: ten statuses that differ only in activity or holder after the COM8 panel is in place (including
+    while the old slot reports retiring) must cause zero further registry reads."""
+    from PySide6.QtCore import QCoreApplication
+    from freescope.desk import instruments_page as page_module
+
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    win.instruments_page.select(FLUKE.id)
+    old_panel = win.instruments_page.panels[FLUKE.id]
+
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
+
+    load_calls = 0
+    real_load = page_module.load_instruments
+
+    def counting_load():
+        nonlocal load_calls
+        load_calls += 1
+        return real_load()
+
+    monkeypatch.setattr(page_module, "load_instruments", counting_load)
+
+    # First status reports the retiring COM6 slot; GUI reloads once and puts COM8 in place.
+    retiring_base = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM6", "state": "open", "error": None,
+                     "identity": None, "holder": None, "since": None, "waiting": [], "retiring": True}
+    worker.service_status.emit({"instruments": {FLUKE.id: retiring_base},
+                                "usb": "ok", "holder": None, "clients": []})
+    until(qtbot, lambda: win.instruments_page.panels[FLUKE.id] is not old_panel, timeout=5000)
+    assert win.instruments_page.panels[FLUKE.id].config.port == "COM8"
+    assert load_calls == 1
+
+    # Ten statuses while retiring that vary only in activity/holder cause zero further registry reads.
+    for i in range(10):
+        slot = dict(retiring_base,
+                    state="open" if i % 2 else "closed",
+                    holder={"name": f"client-{i}", "pid": 100 + i, "kind": "client"} if i % 2 else None)
+        worker.service_status.emit({"instruments": {FLUKE.id: slot},
+                                    "usb": "ok", "holder": None, "clients": []})
+    QCoreApplication.processEvents()
+    qtbot.wait(30)
+    assert load_calls == 1
+
+    # Ten statuses once COM8 is reported, varying only in activity/holder, also cause zero reads.
+    com8_base = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8", "state": "closed", "error": None,
+                 "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
+    for i in range(10):
+        slot = dict(com8_base,
+                    state="open" if i % 2 else "closed",
+                    holder={"name": f"other-{i}", "pid": 200 + i, "kind": "client"} if i % 2 else None)
+        worker.service_status.emit({"instruments": {FLUKE.id: slot},
+                                    "usb": "ok", "holder": None, "clients": []})
+    QCoreApplication.processEvents()
+    qtbot.wait(30)
+    assert load_calls == 1
 
 
 def test_override_targets_the_selected_instrument(made, monkeypatch):

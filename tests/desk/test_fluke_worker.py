@@ -952,3 +952,72 @@ def test_second_override_after_action_with_prior_ask_releases_and_restores_1200(
     wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
     wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
     assert rec.args("failed") == []
+
+
+def test_second_override_timer_not_stopped_by_stale_release_stop(qtbot, rig, workers, monkeypatch):
+    """P1: Ask creates a second control connection, a second Override is queued while control's event
+    queue is gated, and the I/O action releases the first grant (queuing its timer stop after the second
+    Override). When control unblocks, it grants the second Override and starts its timer, then delivers the
+    first grant's stale stop. With no following action, the second grant must still time out and release,
+    freeing the slot and letting idle close return the simulated meter to 1200 baud."""
+    from freescope.service import slots
+
+    class CtrlGate(QObject):
+        trigger = Signal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.gate = threading.Event()
+
+        @Slot()
+        def block(self) -> None:
+            self.entered.set()
+            self.gate.wait(10)
+
+    monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.4)
+    monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
+    rig.fluke("A", share=False)
+    worker = workers()
+    rec, drv = Recorder(worker), Driver(worker)
+
+    # 1. First Override granted on initial control connection; action adopts it and blocks on meter.
+    drv.override.emit()
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
+
+    rig.port.arm("ID")
+    drv.refresh.emit()
+    assert rig.port.entered.wait(10), "refresh never reached the simulated meter"
+
+    # 2. Ask creates a second control connection; wait until Ask finishes on control.
+    drv.ask_release.emit()
+    until(qtbot, lambda: worker._ctrl_meter is not None and len(rec.args("done")) >= 2, timeout=5000)
+
+    # 3. Gate control's event queue so Override 2 queues ahead of grant 1's stale timer stop.
+    ctrl_gate = CtrlGate()
+    ctrl_gate.moveToThread(worker._ctrl_thread)
+    ctrl_gate.trigger.connect(ctrl_gate.block)
+    try:
+        ctrl_gate.trigger.emit()
+        assert ctrl_gate.entered.wait(5), "control thread did not enter the gate"
+
+        drv.override.emit()                                     # queued ahead of stale stop
+        rig.port.gate.set()                                     # I/O action releases grant 1
+        until(qtbot, lambda: len(rec.args("released")) == 1, timeout=5000)
+        wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+
+        rig.fluke("B", share=False)                             # another client takes the freed slot
+        wait_until(lambda: test_slots.holder_name(rig.meter_status()) == "B", timeout=5)
+
+        ctrl_gate.gate.set()                                    # control runs Override 2, then stale stop 1
+        until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+
+        # No following action: Override 2's timer must still fire after OVERRIDE_KEEP_S.
+        until(qtbot, lambda: len(rec.args("released")) >= 2, timeout=5000)
+        wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
+        wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
+        assert rec.args("failed") == []
+    finally:
+        ctrl_gate.gate.set()
+        rig.port.gate.set()

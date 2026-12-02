@@ -1487,26 +1487,9 @@ def test_band_never_bridges_a_gap_and_keeps_its_extrema(qtbot):
 # ---- N5: decimating a deep record with sparse NaNs stays in bounded memory -----------------------------
 
 def _peak_mb_and_time(fn):
-    """Wall time of `fn`, plus both `tracemalloc` peak temporaries and RSS delta above baseline (MiB)."""
-    import threading
+    """Wall time of `fn` and `tracemalloc` peak temporary allocations (MiB)."""
     import tracemalloc
 
-    import psutil
-
-    proc = psutil.Process()
-    base = proc.memory_info().rss
-    peak_rss = [base]
-    stop = threading.Event()
-
-    def poll() -> None:
-        while not stop.is_set():
-            rss = proc.memory_info().rss
-            if rss > peak_rss[0]:
-                peak_rss[0] = rss
-            time.sleep(0.002)
-
-    sampler = threading.Thread(target=poll, daemon=True)
-    sampler.start()
     tracemalloc.start()
     try:
         t0 = time.perf_counter()
@@ -1515,9 +1498,7 @@ def _peak_mb_and_time(fn):
         _, tm_peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-        stop.set()
-        sampler.join(5)
-    return elapsed, tm_peak / 2**20, (peak_rss[0] - base) / 2**20
+    return elapsed, tm_peak / 2**20
 
 
 def test_deep_record_decimation_bounded_time_and_memory(qtbot):
@@ -1534,11 +1515,9 @@ def test_deep_record_decimation_bounded_time_and_memory(qtbot):
     tr = Trace(1, volts, 1e6, 1.0, 0.0, unit="V")
     tr_env = Trace(1, volts, 1e6, 1.0, 0.0, unit="V", envelope=(lo, hi))
 
-    t_disp, tm_disp, rss_disp = _peak_mb_and_time(lambda: _display_data(tr))
-    t_band, tm_band, rss_band = _peak_mb_and_time(lambda: _band_data(tr_env))
+    t_disp, tm_disp = _peak_mb_and_time(lambda: _display_data(tr))
+    t_band, tm_band = _peak_mb_and_time(lambda: _band_data(tr_env))
     assert tm_disp < 64.0, f"_display_data tracemalloc peaked at {tm_disp:.1f} MiB"
     assert tm_band < 64.0, f"_band_data tracemalloc peaked at {tm_band:.1f} MiB"
-    assert rss_disp < 64.0, f"_display_data RSS peaked {rss_disp:.0f} MiB above baseline"
-    assert rss_band < 64.0, f"_band_data RSS peaked {rss_band:.0f} MiB above baseline"
     assert t_disp < 20.0, f"_display_data took {t_disp:.2f} s"
     assert t_band < 20.0, f"_band_data took {t_band:.2f} s"

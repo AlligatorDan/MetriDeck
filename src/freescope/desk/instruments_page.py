@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QCoreApplication, Qt, Signal, Slot
+from PySide6.QtCore import QCoreApplication, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QSplitter, QStackedWidget, QWidget
 
@@ -169,6 +169,13 @@ class InstrumentsPage(QWidget):
         self._dark = True                              # the theme the window is using, for a panel built later
         self._service: dict | None = None              # the last status the window passed in, and who we are
         self._me_pid = 0
+        self._refresh_pending = False
+        self._refresh_guard = 0
+        self._last_assignment_snapshot: tuple[bool, dict[str, tuple[object, object, bool]]] | None = None
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(0)
+        self._refresh_timer.timeout.connect(self._apply_service_refresh)
         self.demo = False                              # `freescope --demo`: its own meters, nothing to scan for
         self.add_dialog: AddInstrumentDialog | None = None   # the "+ Add instrument…" dialog, while it is open
 
@@ -239,7 +246,13 @@ class InstrumentsPage(QWidget):
     def reload(self) -> None:
         """Reread the instrument list: a new meter gets a panel, one that went away or changed its model or
         port is shut down and rebuilt, and one that is untouched keeps its panel, its worker and its plot."""
-        self.set_instruments(load_instruments())
+        self._refresh_guard += 1
+        try:
+            self.set_instruments(load_instruments())
+        finally:
+            self._refresh_guard -= 1
+        if self._refresh_guard == 0 and self._refresh_pending:
+            self._drain_pending_refresh()
 
     def set_demo(self, demo: bool) -> None:
         """`freescope --demo` has meters of its own, so the Add dialog must not go looking for real ones."""
@@ -301,7 +314,11 @@ class InstrumentsPage(QWidget):
         self.instrument_list.set_instruments(items)
         self.instrument_list.select(self._selected)
         self.bench_page.set_instruments(items)
-        if self._selected not in (BENCH, *self.panels):
+        if self._selected in self.panels:
+            self.stack.setCurrentWidget(self.panels[self._selected])
+            if self._selected in stale:
+                self.selected.emit(self._selected)
+        elif self._selected != BENCH:
             self.select(HANTEK.id)
 
     @staticmethod
@@ -334,23 +351,29 @@ class InstrumentsPage(QWidget):
         panel = self.panels.get(ident)
         if panel is None:
             return
-        self.bench_page.instrument_leaving(ident)      # nothing more is to be asked of this one
-        self._stop_worker(panel)                       # no capture may arrive after the saves are drained
-        QCoreApplication.sendPostedEvents()            # its capture already on its way lands, and is saved
-        panel.shutdown()                               # and it answers its part of a Capture all itself
-        QCoreApplication.sendPostedEvents()            # deliver any save-done signal from waitForDone()
-        self.bench_page.instrument_closing(ident)      # what it still owes is cancelled only now
-        self.panels.pop(ident)
-        self.stack.removeWidget(panel)
-        panel.hide()
-        panel.setParent(None)
-        self._closing.append(panel)
-        for thread in (getattr(panel.worker, "qthread", None), getattr(panel.worker, "_ctrl_thread", None)):
-            if thread is not None and hasattr(thread, "finished"):
-                thread.finished.connect(self._on_closing_changed, Qt.QueuedConnection)
-        if hasattr(panel, "saves_finished"):
-            panel.saves_finished.connect(self._on_closing_changed, Qt.QueuedConnection)
-        self._try_dispose(panel)
+        self._refresh_guard += 1
+        try:
+            self.bench_page.instrument_leaving(ident)      # nothing more is to be asked of this one
+            self._stop_worker(panel)                       # no capture may arrive after the saves are drained
+            QCoreApplication.sendPostedEvents()            # its capture already on its way lands, and is saved
+            panel.shutdown()                               # and it answers its part of a Capture all itself
+            QCoreApplication.sendPostedEvents()            # deliver any save-done signal from waitForDone()
+            self.bench_page.instrument_closing(ident)      # what it still owes is cancelled only now
+            self.panels.pop(ident)
+            self.stack.removeWidget(panel)
+            panel.hide()
+            panel.setParent(None)
+            self._closing.append(panel)
+            for thread in (getattr(panel.worker, "qthread", None), getattr(panel.worker, "_ctrl_thread", None)):
+                if thread is not None and hasattr(thread, "finished"):
+                    thread.finished.connect(self._on_closing_changed, Qt.QueuedConnection)
+            if hasattr(panel, "saves_finished"):
+                panel.saves_finished.connect(self._on_closing_changed, Qt.QueuedConnection)
+            self._try_dispose(panel)
+        finally:
+            self._refresh_guard -= 1
+        if self._refresh_guard == 0 and self._refresh_pending:
+            self._drain_pending_refresh()
 
     def _panel_ready_to_dispose(self, panel) -> bool:
         worker = getattr(panel, "worker", None)
@@ -393,6 +416,25 @@ class InstrumentsPage(QWidget):
         return False
 
     # ---- status, theme and closing -----------------------------------------------------------------
+    @staticmethod
+    def _assignment_snapshot(
+        status: dict | None,
+    ) -> tuple[bool, dict[str, tuple[object, object, bool]]] | None:
+        if not isinstance(status, dict):
+            return None
+        instruments = status.get("instruments")
+        if not isinstance(instruments, dict):
+            return None
+        snapshot: dict[str, tuple[object, object, bool]] = {}
+        for ident, slot in instruments.items():
+            if ident == HANTEK.id or not isinstance(slot, dict):
+                continue
+            port = slot.get("port")
+            if isinstance(port, str):
+                port = normalize_port(port)
+            snapshot[ident] = (slot.get("model"), port, bool(slot.get("retiring")))
+        return ("usb" in status, snapshot)
+
     def _service_assignments_differ(self, status: dict | None) -> bool:
         if not isinstance(status, dict):
             return False
@@ -420,10 +462,40 @@ class InstrumentsPage(QWidget):
                 return True
         return False
 
+    def _needs_service_refresh(self, status: dict | None) -> bool:
+        snapshot = self._assignment_snapshot(status)
+        if snapshot is None or snapshot == self._last_assignment_snapshot:
+            return False
+        return self._service_assignments_differ(status)
+
+    def _schedule_service_refresh(self) -> None:
+        self._refresh_pending = True
+        if self._refresh_guard == 0 and not self._refresh_timer.isActive():
+            self._refresh_timer.start()
+
+    def _drain_pending_refresh(self) -> None:
+        if not self._refresh_pending or self._refresh_guard:
+            return
+        self._refresh_pending = False
+        if self._needs_service_refresh(self._service) and not self._refresh_timer.isActive():
+            self._refresh_timer.start()
+
+    @Slot()
+    def _apply_service_refresh(self) -> None:
+        if self._refresh_guard:
+            self._refresh_pending = True
+            return
+        self._refresh_pending = False
+        status = self._service
+        if not self._needs_service_refresh(status):
+            return
+        self._last_assignment_snapshot = self._assignment_snapshot(status)
+        self.reload()
+
     def set_status(self, status: dict | None, me_pid: int) -> None:
         self._service, self._me_pid = status, me_pid
-        if self._service_assignments_differ(status):
-            self.reload()
+        if self._needs_service_refresh(status):
+            self._schedule_service_refresh()
         self.instrument_list.set_status(status, me_pid)
         self.bench_page.set_status(status, me_pid)
         instruments = (status or {}).get("instruments") or {}
@@ -471,6 +543,8 @@ class InstrumentsPage(QWidget):
         False: a record is still being written somewhere under this page, so its result has nowhere to come
         back to yet. The window keeps itself open, hidden, until it lands: either it is in the library or it
         is not, and the note for the Capture all it was part of has to say which."""
+        self._refresh_pending = False
+        self._refresh_timer.stop()
         if self.add_dialog is not None:
             self.add_dialog.close()
         self.stop_workers()                         # no capture can arrive after the saves are drained

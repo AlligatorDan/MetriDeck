@@ -88,9 +88,12 @@ class _FlukeControl(QObject):
     """Holder-management requests (`ask_release`, `override`) on a separate thread and service
     connection, so they never queue behind ordinary meter I/O."""
 
+    override_timeout = Signal(int)
+
     def __init__(self, owner: "FlukeWorker") -> None:
         super().__init__()
         self._owner = owner
+        self._override_timer_gen = 0
 
     @Slot()
     def on_started(self) -> None:
@@ -109,6 +112,32 @@ class _FlukeControl(QObject):
             QMetaObject.invokeMethod(self, "override", Qt.QueuedConnection)
             return
         self._owner._do_override()
+
+    def start_override_timer(self, gen: int, timeout_ms: int) -> None:
+        timer = self._owner._override_timer
+        if timer is None:
+            return
+        with self._owner._state_lock:
+            if not self._owner._override_held or gen != self._owner._override_gen:
+                return
+            self._override_timer_gen = gen
+        timer.start(timeout_ms)
+
+    @Slot(int)
+    def stop_override_timer(self, gen: int) -> None:
+        with self._owner._state_lock:
+            if gen != self._owner._override_gen:
+                return
+        if self._owner._override_timer is not None:
+            self._owner._override_timer.stop()
+
+    @Slot()
+    def on_override_timeout(self) -> None:
+        gen = self._override_timer_gen
+        with self._owner._state_lock:
+            if not self._owner._override_held or gen != self._owner._override_gen:
+                return
+        self.override_timeout.emit(gen)
 
     @Slot()
     def finish(self) -> None:
@@ -136,7 +165,7 @@ class FlukeWorker(QObject):
     done = Signal(str)                       # one action the panel asked for is finished
     released = Signal()                      # a meter taken by override() was let go again
 
-    _release_timer_stop = Signal()
+    _release_timer_stop = Signal(int)
 
     ACTIONS = ("auto_set", "default_setup", "reset", "arm", "force_trigger", "clear_memory", "power_off")
 
@@ -171,6 +200,7 @@ class FlukeWorker(QObject):
         self._outage: str | None = None      # reported once: the service or the meter link is gone
         self._override_held = False
         self._override_meter: Fluke123 | None = None
+        self._override_gen = 0               # generation per override grant; stops/timeouts match only current
         self._override_job = 0               # the action that took the meter; the next one lets it go
         self._waiting_for_lock = False
         self._overridden_wait = False
@@ -208,8 +238,9 @@ class FlukeWorker(QObject):
     def _init_ctrl_timers(self, parent: QObject) -> None:
         self._override_timer = QTimer(parent)
         self._override_timer.setSingleShot(True)
-        self._override_timer.timeout.connect(self._release_override)
-        self._release_timer_stop.connect(self._override_timer.stop)
+        self._override_timer.timeout.connect(self._ctrl.on_override_timeout)
+        self._ctrl.override_timeout.connect(self._on_override_timeout)
+        self._release_timer_stop.connect(self._ctrl.stop_override_timer)
 
     def shutdown(self, timeout_s: float = 10.0) -> bool:
         """Stop accepting work, cut short whatever is running and end the thread; returns whether the
@@ -394,10 +425,11 @@ class FlukeWorker(QObject):
             meter, self._meter = self._meter, None
             clear_override = meter is not None and meter is self._override_meter
             if clear_override:
+                clear_gen = self._override_gen
                 self._override_held = False
                 self._override_meter = None
         if clear_override and self._override_timer is not None:
-            self._release_timer_stop.emit()
+            self._release_timer_stop.emit(clear_gen)
         if meter is not None:
             try:
                 meter.close()
@@ -409,10 +441,14 @@ class FlukeWorker(QObject):
             meter, self._ctrl_meter = self._ctrl_meter, None
             clear_override = meter is not None and meter is self._override_meter
             if clear_override:
+                clear_gen = self._override_gen
                 self._override_held = False
                 self._override_meter = None
         if clear_override and self._override_timer is not None:
-            self._release_timer_stop.emit()
+            if QThread.currentThread() is self._override_timer.thread():
+                self._ctrl.stop_override_timer(clear_gen)
+            else:
+                self._release_timer_stop.emit(clear_gen)
         if meter is not None:
             try:
                 meter.close()
@@ -676,6 +712,8 @@ class FlukeWorker(QObject):
             ctrl = self._ensure_ctrl()
             revoked = ctrl.override()
             with self._state_lock:
+                self._override_gen += 1
+                gen = self._override_gen
                 self._override_held = True
                 self._override_meter = ctrl
                 self._override_job = self._job_seq
@@ -687,15 +725,17 @@ class FlukeWorker(QObject):
             if revoked is not None:
                 log.info("%s: override took the meter from %s (PID %s)", self.instrument_id,
                          revoked.get("name", "?"), revoked.get("pid", "?"))
-            if self._override_timer is not None:      # the same hold FreeScope keeps the scope for
-                self._override_timer.start(int(ScopeWorker.OVERRIDE_KEEP_S * 1000))
+            self._ctrl.start_override_timer(gen, int(ScopeWorker.OVERRIDE_KEEP_S * 1000))
             self._outage = None
             self._emit(self.done, "override")
         except Exception as e:  # noqa: BLE001
             self._ctrl_failure(e)
 
-    @Slot()
-    def _release_override(self) -> None:
+    @Slot(int)
+    def _on_override_timeout(self, gen: int) -> None:
+        self._release_override(gen)
+
+    def _release_override(self, gen: int | None = None) -> None:
         """Let go of a meter taken by `override()`: its action is over, or `OVERRIDE_KEEP_S` has passed.
         Nothing when the worker is closing: `shutdown()` has already cut the link, and `_cleanup` lets go of
         the meter, so the blocking call here must not be made then."""
@@ -704,13 +744,16 @@ class FlukeWorker(QObject):
         with self._state_lock:
             if not self._override_held:
                 return
+            if gen is not None and gen != self._override_gen:
+                return
+            release_gen = self._override_gen
             self._override_held = False
             meter, self._override_meter = self._override_meter, None
         if self._override_timer is not None:
             if QThread.currentThread() is self._override_timer.thread():
-                self._override_timer.stop()
+                self._ctrl.stop_override_timer(release_gen)
             else:
-                self._release_timer_stop.emit()
+                self._release_timer_stop.emit(release_gen)
         if meter is not None:
             try:
                 meter.release()

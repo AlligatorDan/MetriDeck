@@ -542,3 +542,41 @@ def test_panel_parked_after_exhausted_shutdown_retries_is_disposed_when_both_thr
     finally:
         page.stop_workers()
         page.shutdown()
+
+
+def test_status_arriving_mid_teardown_is_deferred_until_reload_finishes(qtbot, make_page, registry):
+    """P2: a queued status delivered by `sendPostedEvents()` inside `_close_panel()` must not re-enter
+    teardown; it is deferred by the guard until reload finishes and then runs once if still needed."""
+    from PySide6.QtCore import QMetaObject, Qt, Slot
+
+    page = make_page(FLUKE)
+    page.widget.select(FLUKE.id)
+    old_panel = page.panel(FLUKE.id)
+    events: list[str] = []
+
+    class MidTeardownEmitter(QObject):
+        @Slot()
+        def trigger(self) -> None:
+            events.append("mid_teardown_status")
+            registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))
+            page.widget.set_status({"instruments": {FLUKE.id: _slot(FLUKE.id, "COM9")},
+                                    "usb": "ok", "holder": None, "clients": []}, ME)
+            assert page.widget._refresh_guard > 0
+
+    emitter = MidTeardownEmitter()
+    orig_shutdown = old_panel.worker.shutdown
+
+    def shutdown_and_post(*a, **kw):
+        events.append("shutdown")
+        QMetaObject.invokeMethod(emitter, "trigger", Qt.QueuedConnection)
+        return orig_shutdown(*a, **kw)
+
+    old_panel.worker.shutdown = shutdown_and_post
+    registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM8"))
+    page.widget.reload()
+
+    assert events == ["shutdown", "mid_teardown_status"]
+    qtbot.waitUntil(lambda: FLUKE.id in page.widget.panels
+                    and page.widget.panels[FLUKE.id].config.port == "COM9", timeout=5000)
+    assert page.widget.current() == FLUKE.id
+    assert page.widget.stack.currentWidget() is page.panel(FLUKE.id)
