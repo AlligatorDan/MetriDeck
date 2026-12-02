@@ -472,8 +472,8 @@ class StubbornClose:
     `close` starts with. The real handle is closed first, so cleanup can still unlink - which is what the file
     is only worth reporting for when nothing else went wrong."""
 
-    def __init__(self, file, *, why: str = "the close failed"):
-        self._file, self._why = file, why
+    def __init__(self, file, *, why: str = "the close failed", interrupt: bool = False):
+        self._file, self._why, self._interrupt = file, why, interrupt
 
     def write(self, data) -> int:
         return self._file.write(data)
@@ -483,6 +483,8 @@ class StubbornClose:
 
     def close(self) -> None:
         self._file.close()
+        if self._interrupt:                          # Ctrl-C pressed while this file was being closed
+            raise KeyboardInterrupt
         raise OSError(5, self._why)
 
     def __enter__(self):
@@ -498,6 +500,7 @@ def test_a_close_error_does_not_replace_the_interrupt(tmp_path, monkeypatch):
     a = record("A", step_s=1.0, minimum=[1.0, 2.0, 3.0], maximum=[2.0, 3.0, 4.0])
     meter = FakeMeter({"A": a}, stats(), START)
     real_reserve = trend_module.reserve_stem
+    real_write = trend_module._write_line
     written: list[str] = []
 
     def reserve_with_a_bad_close(folder, started, name):
@@ -508,7 +511,7 @@ def test_a_close_error_does_not_replace_the_interrupt(tmp_path, monkeypatch):
         written.append(line)
         if len(written) == 3:                        # the header and one row got through; this one is cut short
             raise KeyboardInterrupt
-        trend_module._write_line(file, line)
+        real_write(file, line)
 
     monkeypatch.setattr(trend_module, "reserve_stem", reserve_with_a_bad_close)
     monkeypatch.setattr(trend_module, "_write_line", interrupted)
@@ -567,6 +570,53 @@ def test_the_first_of_two_close_failures_is_the_one_reported(tmp_path, monkeypat
 
     assert "the CSV close failed" not in str(raised.value)   # the CSV's close was attempted, and its noise dropped
     assert list(tmp_path.iterdir()) == []                    # both handles were closed, so both files went
+
+
+def _journal_interrupted_on_close(monkeypatch):
+    real_open = open
+
+    def open_with_an_interrupted_journal(path, *args, **kwargs):
+        file = real_open(path, *args, **kwargs)
+        if str(path).endswith(".events.jsonl"):
+            return StubbornClose(file, interrupt=True)
+        return file
+
+    monkeypatch.setattr("builtins.open", open_with_an_interrupted_journal)
+
+
+def test_ctrl_c_during_the_journal_close_still_closes_the_csv(tmp_path, monkeypatch):
+    """Ctrl-C lands while the journal is being closed: the CSV is still closed before cleanup, so Windows lets
+    it be removed, and the interrupt is what the caller hears."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    _journal_interrupted_on_close(monkeypatch)
+
+    with pytest.raises(KeyboardInterrupt):
+        save(meter, tmp_path, "A")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_ctrl_c_during_a_close_does_not_replace_the_first_failure(tmp_path, monkeypatch):
+    """The disk fills while the CSV is written, then Ctrl-C lands during the journal close: the full disk is
+    still the failure reported, and both files are closed and taken back."""
+    a = record("A", minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    real_write = trend_module._write_line
+
+    def disk_full(file, line: str) -> None:
+        if line.startswith("time,"):
+            raise OSError(28, "no space left on device")
+        real_write(file, line)
+
+    _journal_interrupted_on_close(monkeypatch)
+    monkeypatch.setattr(trend_module, "_write_line", disk_full)
+
+    with pytest.raises(trend_module.LogWriteError, match="no space left") as raised:
+        save(meter, tmp_path, "A")
+
+    assert isinstance(raised.value.__cause__, OSError) and raised.value.__cause__.errno == 28
+    assert list(tmp_path.iterdir()) == []
 
 
 # ---- the statistics -----------------------------------------------------------------------------------------

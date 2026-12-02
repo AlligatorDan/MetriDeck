@@ -250,18 +250,19 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
             # both files are closed before anything is deleted: Windows will not remove a file it has open, and
             # each close is attempted even if an earlier one failed. A close that fails while the download is
             # already failing is noise - the first failure is what the caller hears, unchanged. A close that
-            # fails on its own is the failure, and is reported like any other write failure.
-            close_error: OSError | None = None
+            # fails on its own is the failure, and is reported like any other write failure. That holds for a
+            # Ctrl-C during a close as well: the other file is still closed before it is let through.
+            close_failure: BaseException | None = None
             for file in (journal_file, csv_file):
                 if file is None:
                     continue
                 try:
                     file.close()
-                except OSError as e:
-                    if failed is None and close_error is None:
-                        close_error = e
-            if failed is None and close_error is not None:
-                raise close_error
+                except BaseException as e:
+                    if close_failure is None:
+                        close_failure = e
+            if failed is None and close_failure is not None:
+                raise close_failure
         meta = {"format": 1, "kind": "trendplot", "name": name,
                 "started": started.isoformat(), "stopped": _naive(pc_now()).isoformat(),
                 "stop_reason": "downloaded", "rows": len(lines),
