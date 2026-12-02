@@ -1,4 +1,5 @@
 """`CsvLogWriter`: committed rows across the CSV and the journal, the atomic sidecar, and the naming."""
+import builtins
 import contextlib
 import io
 import json
@@ -7,6 +8,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from freescope.datalog import writer as writer_module
 from freescope.datalog import CsvLogWriter, LogDefinition, LogWriteError, ReadingRef
 
 STARTED = datetime(2026, 11, 29, 9, 0, 0, tzinfo=timezone.utc)
@@ -178,6 +180,40 @@ def test_stem_skips_orphan_journal(tmp_path):
     w = make_writer(tmp_path)
     assert w.csv_path.name == "2026-11-29_090000_My Log_2.csv"
     w.close("stopped")
+
+
+def test_failed_startup_keeps_a_journal_another_process_made(tmp_path, monkeypatch):
+    """A journal that lands between the stem check and the exclusive open belongs to someone else.
+    Startup fails, that journal stays exactly as it was, and only this writer's own CSV - the file its
+    own exclusive create did make - is removed."""
+    journal = tmp_path / "2026-11-29_090000_My Log.events.jsonl"
+    foreign = '{"kind": "waveform", "row": 3}\n'
+
+    def racing_open(path, *args, **kwargs):
+        if str(path).endswith(".events.jsonl") and not journal.exists():
+            journal.write_text(foreign, encoding="utf-8")      # another process wins the race
+        return builtins.open(path, *args, **kwargs)
+
+    monkeypatch.setattr(writer_module, "open", racing_open, raising=False)
+    with pytest.raises(LogWriteError):
+        make_writer(tmp_path)
+
+    assert journal.read_text(encoding="utf-8") == foreign       # foreign, still there, untouched
+    assert not (tmp_path / "2026-11-29_090000_My Log.csv").exists()     # its own empty CSV is gone
+    assert not (tmp_path / "2026-11-29_090000_My Log.json").exists()    # it never wrote a sidecar
+
+
+def test_failed_startup_removes_the_files_it_did_create(tmp_path, monkeypatch):
+    """The other half: when both files are this writer's own and the header cannot be written, the
+    half-made log is thrown away - CSV and journal both."""
+    def refuse(file, line):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(writer_module, "_write_line", refuse)
+    with pytest.raises(LogWriteError):
+        make_writer(tmp_path)
+    assert not (tmp_path / "2026-11-29_090000_My Log.csv").exists()
+    assert not (tmp_path / "2026-11-29_090000_My Log.events.jsonl").exists()
 
 
 # ---- header, rows and the sidecar -------------------------------------------------------------------------

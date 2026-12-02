@@ -52,7 +52,8 @@ def write_json_atomic(path: str | Path, obj: Any) -> None:
 def reserve_stem(folder: str | Path, started: datetime, name: str) -> tuple[str, Any]:
     """Claim "<YYYY-mm-dd_HHMMSS>_<safe name>" for one log (then "_2", "_3", …, the Library's
     pattern): the CSV is created exclusively in binary mode, and only when none of the log's three
-    files - .csv, .json, .events.jsonl - exists for that stem. Returns the stem and the open CSV."""
+    files - .csv, .json, .events.jsonl - exists for that stem. Returns the stem and the open CSV: the
+    caller made that file, and it is the only one of the three this call acquires."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     base = f"{started:%Y-%m-%d_%H%M%S}_{safe_name(name)}"
@@ -151,6 +152,7 @@ class CsvLogWriter:
         self.journal_path: Path | None = None
         self._closed = False
         self._damaged = False
+        self._created: list[Path] = []               # only what this instance's own exclusive creates made
         self._stopped: str | None = None
         self._stop_reason: str | None = None
         self._last_sidecar_s: float | None = None
@@ -163,8 +165,10 @@ class CsvLogWriter:
             self.csv_path = folder / f"{self._stem}.csv"
             self.sidecar_path = folder / f"{self._stem}.json"
             self.journal_path = folder / f"{self._stem}.events.jsonl"
+            self._created.append(self.csv_path)      # reserve_stem returns only a CSV it just made
             header = self._header_line()             # a bad source says so before any file is opened
             self._journal = open(self.journal_path, "xb", buffering=0)
+            self._created.append(self.journal_path)  # an "xb" that raised FileExistsError acquired nothing
             _write_line(self._csv, header + "\n")
             self._csv.flush()
         except BaseException as e:
@@ -336,10 +340,10 @@ class CsvLogWriter:
                 pass
 
     def _remove_started_files(self) -> None:
-        """Only a log that never got its header is thrown away, and only the files this writer made."""
-        if self._stem is None:
-            return
-        for path in (self.journal_path, self.csv_path):
+        """Throw away a log that never got its header, and only the files this instance actually made.
+        A file that appeared between the stem check and the exclusive create belongs to whoever made
+        it: an `"xb"` that raised `FileExistsError` acquired nothing, so it is not ours to delete."""
+        for path in reversed(self._created):         # the journal before the CSV it was named with
             try:
                 path.unlink()
             except OSError:
