@@ -14,10 +14,10 @@ import math
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics
-from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                               QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLayoutItem,
+                               QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from ..units import eng_scale
 from ..waveform import Capture, Trace
@@ -142,14 +142,29 @@ def _check_button_style(dark: bool, accent: str, text_colour: str) -> str:
             f"color: {muted_txt}; border-color: {border}; font-weight: normal; }}")
 
 
-def _small_button_style(dark: bool) -> str:
-    off_fill, off_text, border = colours.TOGGLE_OFF[dark]
+def _diff_toggle_style(dark: bool, side: str) -> str:
+    """One half ('left' = difference toggle, 'right' = Flip) of the joined Math control."""
+    dc = diff_colour(dark)
+    on_fill = colours.TOGGLE_OFF[dark][0]
+    off_fill, off_text, border = colours.WINDOW[dark], colours.TOGGLE_OFF[dark][1], colours.TOGGLE_OFF[dark][2]
     hover = colours.TOGGLE_HOVER[dark]
-    return (f"QPushButton {{ background-color: {off_fill}; color: {off_text}; border: 1px solid {border}; "
-            f"padding: 4px 5px; border-radius: 3px; }}"
+    muted_txt = colours.muted(dark)
+    if side == "left":
+        corners = "border-top-left-radius: 3px; border-bottom-left-radius: 3px; border-right: none;"
+        base_color = muted_txt
+        extra = (f"QPushButton:checked {{ background-color: {on_fill}; color: {dc}; "
+                 f"border: 1px solid {dc}; border-right: none; font-weight: 600; }}")
+    else:
+        corners = "border-top-right-radius: 3px; border-bottom-right-radius: 3px;"
+        base_color = off_text
+        extra = f"QPushButton:pressed {{ background-color: {on_fill}; }}"
+    return (f"QPushButton {{ background-color: {off_fill}; color: {base_color}; border: 1px solid {dc}; "
+            f"padding: 4px 6px; {corners} }}"
             f"QPushButton:hover {{ background-color: {hover}; }}"
+            f"{extra}"
             f"QPushButton:focus {{ border: 1px solid {colours.CAPTURE_FILL}; }}"
-            f"QPushButton:disabled {{ background-color: {colours.WINDOW[dark]}; color: {colours.muted(dark)}; }}")
+            f"QPushButton:disabled, QPushButton:checked:disabled {{ background-color: {off_fill}; "
+            f"color: {muted_txt}; border-color: {border}; font-weight: normal; }}")
 
 
 def _capture_span(traces: dict[int, Trace]) -> tuple[float, float]:
@@ -186,6 +201,101 @@ def _fit_checked_width(btn: QPushButton, chrome: int, *texts: str) -> None:
         for t in (texts or (btn.text(),)):
             max_w = max(max_w, fm.horizontalAdvance(t))
     btn.setMinimumWidth(max_w + chrome)
+
+
+class _BottomBarLayout(QLayout):
+    """Single-row bottom bar that wraps its right-hand toggle onto a second row if the view is narrow."""
+
+    def __init__(self, spacing: int = 4) -> None:
+        super().__init__()
+        self._items: list[QLayoutItem] = []
+        self._spacing = spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addGroup(self, layout: QLayout) -> None:
+        self.addChildLayout(layout)
+        self.addItem(layout)
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientations:
+        return Qt.Orientations()
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, apply=True)
+
+    def _visible_items(self) -> list[QLayoutItem]:
+        return [it for it in self._items if not it.isEmpty()]
+
+    def sizeHint(self) -> QSize:
+        vis = self._visible_items()
+        if not vis:
+            return QSize(0, 0)
+        w = sum(it.sizeHint().width() for it in vis) + self._spacing * max(len(vis) - 1, 0)
+        h = max(it.sizeHint().height() for it in vis)
+        return QSize(w, h)
+
+    def minimumSize(self) -> QSize:
+        vis = self._visible_items()
+        if not vis:
+            return QSize(0, 0)
+        w = max(it.minimumSize().width() for it in vis)
+        h = max(it.minimumSize().height() for it in vis)
+        return QSize(w, h)
+
+    def _do_layout(self, rect: QRect, *, apply: bool) -> int:
+        vis = self._visible_items()
+        if not vis:
+            return 0
+        # Flow items into rows; align the trailing item (the view-mode toggle) flush right on its row.
+        rows: list[list[tuple[QLayoutItem, QSize]]] = []
+        row: list[tuple[QLayoutItem, QSize]] = []
+        row_w = 0
+        for it in vis:
+            sz = it.sizeHint().expandedTo(it.minimumSize())
+            needed = sz.width() if not row else row_w + self._spacing + sz.width()
+            if row and rect.width() > 0 and needed > rect.width():
+                rows.append(row)
+                row = [(it, sz)]
+                row_w = sz.width()
+            else:
+                row.append((it, sz))
+                row_w = needed
+        if row:
+            rows.append(row)
+
+        y = rect.y()
+        for r_idx, r in enumerate(rows):
+            row_h = max(sz.height() for _, sz in r)
+            if apply:
+                x = rect.x()
+                is_last_row = r_idx == len(rows) - 1
+                for i, (it, sz) in enumerate(r):
+                    if is_last_row and i == len(r) - 1 and it is vis[-1]:
+                        tx = max(x, rect.x() + rect.width() - sz.width())
+                        it.setGeometry(QRect(QPoint(tx, y + (row_h - sz.height()) // 2), sz))
+                    else:
+                        it.setGeometry(QRect(QPoint(x, y + (row_h - sz.height()) // 2), sz))
+                        x += sz.width() + self._spacing
+            y += row_h + (self._spacing if r_idx < len(rows) - 1 else 0)
+        return y - rect.y()
 
 
 _THEMES = {True: ("#1e1e1e", "#c8c8c8"), False: ("#ffffff", "#202020")}
@@ -385,12 +495,18 @@ class WaveformView(QWidget):
         self._channel_buttons_layout = QHBoxLayout()
         self._channel_buttons_layout.setContentsMargins(0, 0, 0, 0)
         self._channel_buttons_layout.setSpacing(4)
+        self._math_sep = QFrame()
+        self._math_sep.setFrameShape(QFrame.NoFrame)
+        self._math_sep.setFixedWidth(9)
+        self._math_sep.hide()
+        self._math_label = QLabel("Math:")
         self.diff_button = QPushButton("CH1 \u2212 CH2")
         self.diff_button.setCheckable(True)
         self.diff_button.setChecked(False)
         self.diff_button.toggled.connect(self._on_diff_toggled)
         self.flip_button = QPushButton("Flip")
         self.flip_button.clicked.connect(self._on_flip_clicked)
+        self.flip_button.installEventFilter(self)
         # one two-way toggle: the filled side is the vertical scaling in use (clicking it again shows the
         # whole capture once more)
         self.reset_button = QPushButton("Scope view")
@@ -408,20 +524,30 @@ class WaveformView(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.plot, 1)
         lay.addWidget(self._readout_scroll)
-        bottom = QHBoxLayout()
-        bottom.setContentsMargins(0, 0, 0, 0)
-        bottom.setSpacing(4)
-        bottom.addWidget(self._show_label)
-        bottom.addLayout(self._channel_buttons_layout)
-        bottom.addSpacing(6)
-        bottom.addWidget(self.diff_button)
-        bottom.addWidget(self.flip_button)
-        bottom.addStretch(1)
+        show_group = QHBoxLayout()
+        show_group.setContentsMargins(0, 0, 0, 0)
+        show_group.setSpacing(4)
+        show_group.addWidget(self._show_label)
+        show_group.addLayout(self._channel_buttons_layout)
+        show_group.addWidget(self._math_sep)
+        math_group = QHBoxLayout()
+        math_group.setContentsMargins(0, 0, 0, 0)
+        math_group.setSpacing(4)
+        math_group.addWidget(self._math_label)
+        math_toggle = QHBoxLayout()
+        math_toggle.setSpacing(0)
+        math_toggle.addWidget(self.diff_button)
+        math_toggle.addWidget(self.flip_button)
+        math_group.addLayout(math_toggle)
         toggle = QHBoxLayout()
+        toggle.setContentsMargins(0, 0, 0, 0)
         toggle.setSpacing(0)
         toggle.addWidget(self.reset_button)
         toggle.addWidget(self.fit_button)
-        bottom.addLayout(toggle)
+        bottom = _BottomBarLayout(spacing=4)
+        bottom.addGroup(show_group)
+        bottom.addGroup(math_group)
+        bottom.addGroup(toggle)
         lay.addLayout(bottom)
         self.apply_theme(True)
         self._sync_channel_buttons()
@@ -442,8 +568,16 @@ class WaveformView(QWidget):
         super().changeEvent(event)
         if event.type() in (QEvent.FontChange, QEvent.StyleChange):
             self._sync_readout_height()
+            if hasattr(self, "flip_button"):
+                self._update_flip_text()
             if hasattr(self, "reset_button"):
                 self._sync_button_widths()
+
+    def eventFilter(self, obj, event: QEvent) -> bool:
+        if obj is getattr(self, "flip_button", None) and event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._update_flip_text()
+            self._sync_button_widths()
+        return super().eventFilter(obj, event)
 
     def set_empty_text(self, text: str) -> None:
         self.empty_label.setText(text)
@@ -481,6 +615,11 @@ class WaveformView(QWidget):
         self.reset_button.setStyleSheet(toggle_style(self._dark, "left"))
         self.fit_button.setStyleSheet(toggle_style(self._dark, "right"))
         self._show_label.setStyleSheet(f"color: {self._fg};")
+        self._math_label.setStyleSheet(f"color: {self._fg};")
+        self._math_sep.setStyleSheet(
+            f"QFrame {{ border: none; border-left: 1px solid {colours.TOGGLE_OFF[self._dark][2]}; "
+            f"margin: 2px 4px; }}"
+        )
         self._style_channel_buttons()
         self._style_diff_buttons()
         self._sync_button_widths()
@@ -497,9 +636,8 @@ class WaveformView(QWidget):
             btn.setStyleSheet(_check_button_style(self._dark, accent, text_col))
 
     def _style_diff_buttons(self) -> None:
-        dc = diff_colour(self._dark)
-        self.diff_button.setStyleSheet(_check_button_style(self._dark, dc, dc))
-        self.flip_button.setStyleSheet(_small_button_style(self._dark))
+        self.diff_button.setStyleSheet(_diff_toggle_style(self._dark, "left"))
+        self.flip_button.setStyleSheet(_diff_toggle_style(self._dark, "right"))
 
     def _sync_button_widths(self) -> None:
         _fit_checked_width(self.reset_button, 26)
@@ -593,8 +731,19 @@ class WaveformView(QWidget):
             btn.setChecked(self.channel_visible(ch))
             btn.blockSignals(False)
         self._show_label.setVisible(bool(channels))
+        self._math_sep.setVisible(bool(channels))
         self._style_channel_buttons()
         self._sync_button_widths()
+
+    def _flip_text(self) -> str:
+        candidate = "\u21c5 Flip"
+        fm = QFontMetrics(self.flip_button.font())
+        return candidate if all(fm.inFontUcs4(ord(ch)) for ch in candidate) else "Flip"
+
+    def _update_flip_text(self) -> None:
+        text = self._flip_text()
+        if self.flip_button.text() != text:
+            self.flip_button.setText(text)
 
     def _sync_diff_buttons(self) -> None:
         avail = self._diff_available()
@@ -604,6 +753,7 @@ class WaveformView(QWidget):
         self.diff_button.setChecked(self._diff_on)
         self.diff_button.blockSignals(False)
         self.diff_button.setText(cur)
+        self._update_flip_text()
         self.diff_button.setEnabled(avail)
         self.flip_button.setEnabled(avail)
         if avail:

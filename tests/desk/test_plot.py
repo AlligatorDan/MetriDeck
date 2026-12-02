@@ -1207,3 +1207,118 @@ def test_bottom_bar_glyphs_and_checked_button_widths(qtbot):
     finally:
         for fid in added_ids:
             QFontDatabase.removeApplicationFont(fid)
+
+
+# ---- Fix 6: Math group (joined diff + Flip control) ----------------------------------------------------
+
+def test_math_group_joined_control_geometry_and_width_stability(qtbot):
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(900, 500)
+    v.show()
+    v.show_capture(make_capture())
+    QApplication.processEvents()
+
+    math_labels = [lbl for lbl in v.findChildren(QLabel) if lbl.text() == "Math:"]
+    assert len(math_labels) == 1
+    math_label = math_labels[0]
+    assert math_label.isVisible()
+    assert math_label.styleSheet() == v._show_label.styleSheet()
+    assert v.channel_buttons[2].x() < math_label.x() < v.diff_button.x()
+
+    # The two halves are adjacent with no spacing between them
+    assert abs(v.flip_button.geometry().left() - (v.diff_button.geometry().right() + 1)) <= 1
+    assert not v.flip_button.isCheckable()
+
+    # Total width stays identical across polarity flip and diff on/off
+    total_w = v.diff_button.width() + v.flip_button.width()
+    v.flip_button.click()  # flip while diff is off
+    QApplication.processEvents()
+    assert v.diff_button.text() == "CH2 − CH1"
+    assert v.diff_button.width() + v.flip_button.width() == total_w
+    assert abs(v.flip_button.geometry().left() - (v.diff_button.geometry().right() + 1)) <= 1
+
+    v.diff_button.click()  # turn diff on
+    QApplication.processEvents()
+    assert v.diff_button.width() + v.flip_button.width() == total_w
+
+    v.flip_button.click()  # flip while diff is on
+    QApplication.processEvents()
+    assert v.diff_button.text() == "CH1 − CH2"
+    assert v.diff_button.width() + v.flip_button.width() == total_w
+
+    v.diff_button.click()  # turn diff off
+    QApplication.processEvents()
+    assert v.diff_button.width() + v.flip_button.width() == total_w
+
+
+def test_math_group_disabled_together_and_styled_as_one_control(qtbot):
+    from freescope.desk.plot import diff_colour
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0)}, True))
+    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
+    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
+    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
+
+    for dark in (True, False):
+        v.apply_theme(dark)
+        dc = diff_colour(dark)
+        diff_ss = v.diff_button.styleSheet()
+        flip_ss = v.flip_button.styleSheet()
+        assert "border-top-left-radius" in diff_ss and "border-bottom-left-radius" in diff_ss
+        assert "border-top-right-radius" not in diff_ss and "border-right: none" in diff_ss
+        assert "border-top-right-radius" in flip_ss and "border-bottom-right-radius" in flip_ss
+        assert "border-top-left-radius" not in flip_ss
+        assert dc in diff_ss and dc in flip_ss
+
+
+def test_flip_button_uses_glyph_only_when_font_supports_it(qtbot):
+    import os
+    from pathlib import Path
+    from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics
+    from PySide6.QtWidgets import QApplication
+
+    fonts_dir = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
+    added: list[int] = []
+    sym_family = None
+    for face in ("seguisym.ttf", "arial.ttf"):
+        p = fonts_dir / face
+        if p.is_file():
+            fid = QFontDatabase.addApplicationFont(str(p))
+            if fid >= 0:
+                added.append(fid)
+                fams = QFontDatabase.applicationFontFamilies(fid)
+                if fams and QFontMetrics(QFont(fams[0], 9)).inFontUcs4(0x21C5):
+                    sym_family = fams[0]
+                    break
+    ui_family = None
+    p_ui = fonts_dir / "segoeui.ttf"
+    if p_ui.is_file():
+        fid = QFontDatabase.addApplicationFont(str(p_ui))
+        if fid >= 0:
+            added.append(fid)
+            fams = QFontDatabase.applicationFontFamilies(fid)
+            if fams and not QFontMetrics(QFont(fams[0], 9)).inFontUcs4(0x21C5):
+                ui_family = fams[0]
+
+    try:
+        v = WaveformView()
+        qtbot.addWidget(v)
+        v.show_capture(make_capture())
+        if sym_family is not None:
+            v.flip_button.setFont(QFont(sym_family, 9))
+            QApplication.processEvents()
+            assert v.flip_button.text() == "\u21c5 Flip"
+            fm = QFontMetrics(v.flip_button.font())
+            assert all(fm.inFontUcs4(ord(ch)) for ch in v.flip_button.text())
+        if ui_family is not None:
+            v.flip_button.setFont(QFont(ui_family, 9))
+            QApplication.processEvents()
+            assert v.flip_button.text() == "Flip"
+    finally:
+        for fid in added:
+            QFontDatabase.removeApplicationFont(fid)
