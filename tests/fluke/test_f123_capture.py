@@ -3,6 +3,7 @@ Time is simulated, as in test_link.py: `time.sleep` only advances a clock."""
 import time
 from datetime import datetime, timedelta
 from importlib.resources import files
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -418,9 +419,8 @@ def test_capture_leaves_scale_out_when_trace_not_volts_or_setup_not_volts(meter)
     _, settings_amps = meter.capture("A")
     assert ":CHANnel1:SCALe" not in settings_amps
 
-    ohms_setup = (SIM.parent.parent.parent.parent / "tests" / "fluke" / "setup_map" / "13_meter_ohms.bin")
-    if ohms_setup.exists():
-        port_of(meter).setup = ohms_setup.read_bytes()
-        port_of(meter).replies["QW 11"] = qw_reply([1, 2, 3], y_unit=1)
-        _, settings_ohms = meter.capture("A")
-        assert ":CHANnel1:SCALe" not in settings_ohms
+    ohms_setup = Path(__file__).resolve().parent / "setup_map" / "13_meter_ohms.bin"
+    port_of(meter).setup = ohms_setup.read_bytes()
+    port_of(meter).replies["QW 11"] = qw_reply([1, 2, 3], y_unit=1)
+    _, settings_ohms = meter.capture("A")
+    assert ":CHANnel1:SCALe" not in settings_ohms

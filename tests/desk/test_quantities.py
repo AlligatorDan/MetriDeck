@@ -182,3 +182,9 @@ def test_readable_fluke_settings_formats_record_keys_and_values():
     # no duplicate A range
     names = [k for k, _v in q.readable_fluke_settings(raw)]
     assert names.count("A range") == 1
+
+
+def test_readable_fluke_settings_an_empty_identity_keeps_the_instrument():
+    shown = dict(q.readable_fluke_settings({"Instrument": "Fluke 123", "Fluke identity": "  "}))
+    assert shown.get("Instrument") == "Fluke 123"
+    assert "Meter" not in shown

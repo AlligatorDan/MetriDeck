@@ -434,7 +434,8 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         row += 1
         ws.write_string(row, 0, "Voltage conversion uses the channel offsets read at download.")
         row += 1
-    if rec.settings and (sections["setup"] or sections["generator"]):
+    if rec.settings and (sections["setup"] or sections["generator"]) and not qty.is_fluke_settings(rec.settings):
+        # a Fluke record's setup was read in the same hold as its traces: not a panel reading
         ws.write_string(row, 0, "Panel readings for reference. Settings at acquisition may differ.")
         row += 1
     row += 1

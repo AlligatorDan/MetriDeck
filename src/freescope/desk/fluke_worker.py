@@ -28,11 +28,6 @@ POLL_MIN_MS = 50                     # a readings poll may not spin
 # outage rule of `ScopeWorker`, it means: the connection is finished, the next call makes a new one.
 SLOT_STOPPING = "the FreeScope service is stopping"
 
-# What the meter wants before it will give up a waveform, which its acknowledge alone does not say. It is
-# the one refusal a panel can do something about without reading the manual.
-WAVEFORM_HINT = ". Enable the Channel A voltage waveform and use a timebase outside Roll mode."
-
-
 # Record-only keys kept in saved capture metadata, never shown in the live panel's Settings table.
 _RECORD_ONLY_KEYS = frozenset({
     "Instrument", "Fluke identity", "Serial port",

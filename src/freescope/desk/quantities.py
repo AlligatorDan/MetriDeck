@@ -96,7 +96,7 @@ def readable_fluke_settings(settings: dict | None) -> list[tuple[str, str]]:
     """Turn a Fluke capture record's stored settings dict into readable (name, value) pairs for display."""
     s = settings or {}
     out: dict[str, str] = {}
-    has_identity = "Fluke identity" in s
+    has_identity = bool(str(s.get("Fluke identity") or "").strip())
     for key, raw_val in s.items():
         val = str(raw_val)
         if key in ("Channel 1 label", "Channel 2 label"):
@@ -104,6 +104,8 @@ def readable_fluke_settings(settings: dict | None) -> list[tuple[str, str]]:
         if key == "Instrument" and has_identity:
             continue
         if key == "Fluke identity":
+            if not has_identity:
+                continue                # an empty identity: "Instrument" names the meter instead
             out["Meter"] = format_fluke_identity(val)
         elif key == "Fluke first sample (s from trigger)":
             try:

@@ -463,5 +463,6 @@ def test_report_fluke_acquisition_never_says_freshness_unknown(tmp_path):
     try:
         assert "Freshness unknown" not in txt
         assert "Meter capture" in txt
+        assert "Panel readings for reference" not in txt     # read in the same hold as the traces
     finally:
         wb.close()
