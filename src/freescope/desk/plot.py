@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QV
 from ..waveform import Capture, Trace
 from . import colours
 from .colours import trace_colours
-from .quantities import eng, points, short_channel_label
+from .quantities import eng, is_fluke_settings, points, short_channel_label
 
 CH_COLOURS = trace_colours(True)                       # on the dark plot background
 CH_COLOURS_LIGHT = trace_colours(False)                # darker: readable on white
@@ -129,24 +129,34 @@ def channel_label(ch: int, settings: dict | None, *, unit: str = "V") -> str:
     return " · ".join(parts)
 
 
-def capture_title(name: str | None, cap: Capture) -> str:
+def _local_timestamp(cap: Capture) -> str:
+    ts = cap.timestamp.astimezone() if cap.timestamp.tzinfo is not None else cap.timestamp
+    return f"{ts:%Y-%m-%d %H:%M:%S}"
+
+
+def capture_title(name: str | None, cap: Capture, settings: dict | None = None) -> str:
     """'Cal square 400K · 400 k points · 50 MSa/s' (a saved capture) or 'Live (not saved)' style titles."""
     first = next(iter(cap.traces.values()), None)
     bits = [name] if name else []
     bits.append(f"{points(cap.points)} points")
     if first is not None:
         bits.append(f"{eng(first.srate, 'Sa/s')}")
-    if cap.fresh is not True:
+    if is_fluke_settings(settings):
+        bits.append(_local_timestamp(cap))
+    elif cap.fresh is not True:
         bits.append(cap.freshness_label)
     return " · ".join(bits)
 
 
-def division_range(tr: Trace) -> tuple[float, float] | None:
-    """The voltages at the bottom and top of the scope's screen for this trace (None: scale unknown)."""
-    if not tr.vdiv or tr.vdiv <= 0:
-        return None
-    centre = -tr.offset                                 # volts = counts * vdiv / 25 - offset
-    return centre - DIVS * tr.vdiv, centre + DIVS * tr.vdiv
+def division_range(tr: Trace, settings: dict | None = None) -> tuple[float, float] | None:
+    """The voltages at the bottom and top of the instrument's screen for this trace (None: scale unknown)."""
+    if tr.vdiv and tr.vdiv > 0:
+        centre = -tr.offset                                 # volts = counts * vdiv / 25 - offset
+        return centre - DIVS * tr.vdiv, centre + DIVS * tr.vdiv
+    scale = _setting(settings or {}, f":CHANnel{tr.channel}:SCALe")
+    if scale is not None and scale > 0 and tr.unit == "V":
+        return -DIVS * scale, DIVS * scale                  # Fluke 123: 8 divisions centred on 0 V
+    return None
 
 
 def _blend(colour: str, bg: str, strength: float) -> QColor:
@@ -301,12 +311,23 @@ class WaveformView(QWidget):
         self._settings = dict(settings or {})
         self._label_axes()
         self._place_level_marker()
+        if self._traces:
+            self._scale_vertical()
 
     def set_capture_info(self, name: str | None, cap: Capture, panel_settings: dict | None = None,
                          *, live: bool = False) -> None:
-        title = capture_title(name, cap)
+        fluke = is_fluke_settings(panel_settings)
+        title = capture_title(name, cap, panel_settings)
         if live:
             title = "Live (not saved) · " + title
+        if fluke:
+            settings = dict(panel_settings or {})
+            for ch, trace in cap.traces.items():
+                if trace.vdiv > 0:
+                    settings[f":CHANnel{ch}:SCALe"] = trace.vdiv
+            self.set_info(title, settings)
+            self.plot.getPlotItem().titleLabel.setToolTip(f"Meter capture taken {_local_timestamp(cap)}.")
+            return
         reference = panel_settings if cap.fresh is True else None
         settings = dict(reference or {})
         for ch, trace in cap.traces.items():
@@ -452,7 +473,7 @@ class WaveformView(QWidget):
         """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions."""
         for ch, side in _AXIS.items():
             ax, vb, tr = self.plot.getAxis(side), self._views[ch], self._traces.get(ch)
-            rng = division_range(tr) if tr is not None and not self.fitted else None
+            rng = division_range(tr, self._settings) if tr is not None and not self.fitted else None
             if tr is None:
                 ax.setTicks(None)
                 continue
@@ -465,8 +486,9 @@ class WaveformView(QWidget):
                     vb.setYRange(lo - pad, hi + pad, padding=0)
                 continue
             lo, hi = rng
+            vdiv = (hi - lo) / (2 * DIVS)
             vb.setYRange(lo, hi, padding=0.02)
-            ticks = [(lo + k * tr.vdiv, f"{lo + k * tr.vdiv:.4g}") for k in range(2 * DIVS + 1)]
+            ticks = [(lo + k * vdiv, f"{lo + k * vdiv:.4g}") for k in range(2 * DIVS + 1)]
             ax.setTicks([ticks, []])
 
     def _limit_time(self, span: tuple[float, float] | None) -> None:

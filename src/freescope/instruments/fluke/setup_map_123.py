@@ -60,15 +60,40 @@ def _probe(nodes: dict[int, bytes], node: int) -> tuple[str, int | None] | None:
     return code if code else (_unknown(data), None)
 
 
+def _range_volts(nodes: dict[int, bytes], node: int, factor: int | None) -> Decimal | None:
+    """Numeric volts per division for a channel range node (14 for A, 24 for B), probe factor applied."""
+    data = nodes.get(node)
+    if data is None or len(data) != 3:
+        return None
+    mantissa = _RANGE_MANTISSA.get(data[1])
+    if mantissa is None or factor is None:
+        return None
+    return mantissa * Decimal(factor) * Decimal(1).scaleb(_signed(data[2]))
+
+
 def _range(nodes: dict[int, bytes], node: int, factor: int | None) -> str | None:
     data = nodes.get(node)
     if data is None:
         return None
-    mantissa = _RANGE_MANTISSA.get(data[1]) if len(data) == 3 else None
-    if mantissa is None or factor is None:
-        return _unknown(data)
-    volts = mantissa * Decimal(factor) * Decimal(1).scaleb(_signed(data[2]))
-    return _eng(volts, _VOLT_UNITS) + "/div"
+    volts = _range_volts(nodes, node, factor)
+    return _unknown(data) if volts is None else _eng(volts, _VOLT_UNITS) + "/div"
+
+
+def decode_scales(raw: bytes) -> dict[int, float]:
+    """Numeric volts per division per channel (1 = A, 2 = B) when in volts mode and decodable."""
+    nodes = {node.id: node.data for node in parse_setup(raw)}
+    function = nodes.get(12)
+    if function is None or len(function) <= 1 or function[1] != _VOLTS:
+        return {}
+    scales: dict[int, float] = {}
+    for channel, probe_node, range_node in ((1, 11, 14), (2, 21, 24)):
+        probe = _probe(nodes, probe_node)
+        if probe is None:
+            continue
+        volts = _range_volts(nodes, range_node, probe[1])
+        if volts is not None:
+            scales[channel] = float(volts)
+    return scales
 
 
 def decode_settings(raw: bytes) -> dict[str, str]:

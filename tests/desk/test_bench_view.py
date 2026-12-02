@@ -741,3 +741,39 @@ def test_bench_done_exactly_once_on_every_path(qtbot, monkeypatch, make_desk, ca
     if case in ("window closed while a save runs", "save slower than the close drain"):
         assert manifest["skipped"][FLUKE.id] == "cancelled"    # never asked, so never captured
         assert manifest["captured"][HANTEK.id] in desk.files()  # the save that was running is in the Library
+
+
+def test_capture_all_asks_only_for_on_inputs_and_skips_when_both_off(qtbot, make_desk):
+    desk = make_desk(FLUKE)
+    worker = desk.worker()
+    worker.settings.emit({"A": "on", "B": "off"})
+    desk.bench.capture_button.click()
+    manifest = desk.wait_for_manifest()
+    assert any(call.startswith("capture A ") for call in worker.calls)
+    assert not any(call.startswith("capture AB ") for call in worker.calls)
+    assert manifest["captured"][FLUKE.id]
+
+    desk2 = make_desk(FLUKE)
+    worker2 = desk2.worker()
+    worker2.settings.emit({"A": "off", "B": "off"})
+    desk2.bench.capture_button.click()
+    manifest2 = desk2.wait_for_manifest()
+    assert worker2.calls == []
+    assert manifest2["skipped"][FLUKE.id] == "inputs A and B are off on the meter"
+    assert len(desk2.dones_for(FLUKE.id)) == 1
+
+    desk3 = make_desk(FLUKE)
+    worker3 = desk3.worker()
+    worker3.settings.emit({"A": "off", "B": "on"})
+    desk3.bench.capture_button.click()
+    manifest3 = desk3.wait_for_manifest()
+    assert any(call.startswith("capture B ") for call in worker3.calls)
+    assert manifest3["captured"][FLUKE.id]
+
+    # Direct request_bench_capture contract: exactly one bench_capture_done when both off
+    answers = []
+    panel = desk2.panel()
+    panel.bench_capture_done.connect(lambda *a: answers.append(a))
+    tag = object()
+    panel.request_bench_capture(tag, None)
+    assert answers == [(tag, None, "inputs A and B are off on the meter")]

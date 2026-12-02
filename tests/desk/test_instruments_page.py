@@ -333,3 +333,22 @@ def test_a_meter_that_appears_later_gets_the_theme_and_the_status(make_page, reg
     assert "could not open COM6" in panel.status_label.text()
     assert not panel.capture_ab_button.isEnabled() and panel.refresh_button.isEnabled()
     assert panel.status_label.styleSheet() == colours.style("red", False)   # light, like the rest
+
+
+def test_instrument_list_is_resizable_in_a_splitter_with_narrow_default(qtbot, make_page):
+    from PySide6.QtWidgets import QSplitter
+
+    page = make_page(FLUKE, OTHER)
+    w = page.widget
+    w.resize(1280, 800)
+    w.show()
+    qtbot.wait(50)
+    splitter = w.findChild(QSplitter)
+    assert splitter is not None
+    assert splitter.indexOf(w.instrument_list) == 0 and splitter.indexOf(w.stack) == 1
+    assert 110 <= w.instrument_list.minimumWidth() <= 140
+    assert w.instrument_list.maximumWidth() > 200          # not fixed at 200 px
+    assert 130 <= w.instrument_list.width() <= 170         # default around 150 px
+    splitter.setSizes([240, 1040])
+    qtbot.wait(20)
+    assert w.instrument_list.width() >= 220                # user can drag it wider

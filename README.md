@@ -453,12 +453,12 @@ freescope-cli -i fluke123 watch a main --every 1
 
 ### In the desktop app
 
-The **Capture** tab keeps every instrument FreeScope knows in a list on the left: **All instruments**, the Hantek, one row per configured meter, and **+ Add instrument…**. Selecting a row shows that instrument's own capture page.
+The **Capture** tab keeps every instrument FreeScope knows in a list on the left (drag its divider to resize it): **All instruments**, the Hantek, one row per configured meter, and **+ Add instrument…**. Selecting a row shows that instrument's own capture page.
 
 ![The Capture tab with the instrument list and a Fluke 123 panel (demo mode)](docs/images/freescope-demo-instruments.png)
 
-- **Meter pages** show the meter's identity, status, readings, settings and clock, and capture input A, B or A+B into the Library; tick **Min/Max (deep)** to ask for the meter's min/max record as well. **Auto set**, **Arm** and **Force trigger** are buttons on the page; the **Meter** menu has the setups, the screenshot, the clock and the other front-panel actions. **Power on** is greyed out: a meter that is off can't be reached through the service.
-- **All instruments** is a bench view: one lane per instrument, with its status dot, its key settings and its latest capture. **Capture all** captures them one after the other; an instrument another program is using is waited for for 5 s and then skipped, with the reason shown on its lane. Each run writes a note beside the captures (`captures\groups\<id>.json`) naming every file it captured or skipped, and its captures share one group.
+- **Meter pages** show the meter's identity, status, readings, settings and clock, and capture input A, B or A+B into the Library (inputs switched off on the meter are disabled, and **Scope view** uses the meter's V/div when in volts mode); tick **Min/Max (deep)** to ask for the meter's min/max record as well. **Auto set**, **Arm** and **Force trigger** are buttons on the page; the **Meter** menu has the setups, the screenshot, the clock and the other front-panel actions. **Power on** is greyed out: a meter that is off can't be reached through the service.
+- **All instruments** is a bench view: one lane per instrument, with its status dot, its key settings and its latest capture. **Capture all** captures them one after the other (for a meter, whichever inputs A, B or A+B are switched on); an instrument another program is using is waited for for 5 s and then skipped, with the reason shown on its lane. Each run writes a note beside the captures (`captures\groups\<id>.json`) naming every file it captured or skipped, and its captures share one group.
 
 ![The All instruments bench view after a Capture all (demo mode)](docs/images/freescope-demo-capture-all.png)
 

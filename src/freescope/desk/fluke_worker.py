@@ -33,10 +33,39 @@ SLOT_STOPPING = "the FreeScope service is stopping"
 WAVEFORM_HINT = ". Enable the Channel A voltage waveform and use a timebase outside Roll mode."
 
 
+# Record-only keys kept in saved capture metadata, never shown in the live panel's Settings table.
+_RECORD_ONLY_KEYS = frozenset({
+    "Instrument", "Fluke identity", "Serial port",
+    "Fluke first sample (s from trigger)", "Fluke waveform clock",
+    "Channel 1 label", "Channel 2 label",
+})
+
+
+def _panel_settings(settings: dict) -> dict[str, str]:
+    """Extract the meter's decoded settings from a capture's combined settings dict."""
+    return {str(k): str(v) for k, v in settings.items()
+            if k not in _RECORD_ONLY_KEYS and not str(k).startswith(":")}
+
+
+def _waveform_input(command: str) -> str | None:
+    parts = command.split()
+    if len(parts) == 2 and parts[0] == "QW":
+        if parts[1] in ("10", "11"):
+            return "A"
+        if parts[1] in ("20", "21"):
+            return "B"
+    return None
+
+
 def _explain(e: Exception) -> str:
-    """The meter's own words, with that hint added when it refuses a waveform query."""
+    """Plain sentence first when the meter refuses a waveform query, keeping the meter's own words."""
     if isinstance(e, FlukeRejected) and e.command.startswith("QW") and e.ack == 2:
-        return f"{e}{WAVEFORM_HINT}"
+        letter = _waveform_input(e.command)
+        if letter is not None:
+            return (f"The meter refused to send input {letter}'s waveform. Check that {letter} is on and "
+                    f"showing a voltage waveform, and that the timebase is not in Roll mode. ({e})")
+        return (f"The meter refused to send the waveform. Check that the input is on and "
+                f"showing a voltage waveform, and that the timebase is not in Roll mode. ({e})")
     return str(e)
 
 
@@ -302,7 +331,9 @@ class FlukeWorker(QObject):
                     self._emit(self.capture_failed, tag, _explain(e))
                 raise
             self._emit(self.captured, capture, settings, tag)
-            self._emit(self.settings, settings)    # what the meter was set to, from the same hold
+            panel_settings = _panel_settings(settings)
+            if panel_settings:
+                self._emit(self.settings, panel_settings)    # decoded meter settings from the same hold
         self._run(act, name="capture")
 
     @Slot(str)

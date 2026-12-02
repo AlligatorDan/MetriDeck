@@ -656,3 +656,34 @@ def test_worker_explains_a_waveform_the_meter_refuses(qtbot, workers):
     (why,), = rec.args("failed")
     assert "not valid in the meter's present state" in why
     assert "Roll mode" in why
+
+
+def test_worker_capture_emits_decoded_settings_not_record_keys(qtbot, workers):
+    meter = Fluke123.open(None, fake=True)
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("AB", False, object(), None)
+    until(qtbot, lambda: rec.args("settings"), timeout=10000)
+    (panel_settings,), = rec.args("settings")
+    assert panel_settings["A range"] == "500 mV/div"
+    assert panel_settings["Timebase"] == "500 µs/div"
+    for forbidden in (":CHANnel1:COUPling", ":CHANnel1:SCALe", "Channel 1 label",
+                      "Fluke identity", "Fluke first sample (s from trigger)",
+                      "Fluke waveform clock", "Instrument"):
+        assert forbidden not in panel_settings
+
+
+@pytest.mark.parametrize("command, letter", [
+    ("QW 10", "A"), ("QW 11", "A"), ("QW 20", "B"), ("QW 21", "B"),
+])
+def test_worker_explains_refused_waveform_naming_the_asked_input(qtbot, workers, command, letter):
+    meter = StubMeter()
+    meter.refuse_once = [FlukeRejected(command, 2, 0, "execution error")]
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.capture.emit("B" if letter == "B" else "A", False, object(), None)
+    until(qtbot, lambda: rec.args("failed"), timeout=5000)
+    (why,), = rec.args("failed")
+    assert why.startswith(f"The meter refused to send input {letter}'s waveform.")
+    assert "Roll mode" in why
+    assert "execution error" in why and command in why

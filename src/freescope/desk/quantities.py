@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime
 
 from ..units import eng_scale, format_eng, parse_eng
 
@@ -61,6 +62,73 @@ def short_channel_label(ch: int, settings: dict | None, *, unit: str = "V") -> s
     `unit` is not part of the name - it keeps this and `plot.channel_label`'s signatures alike (G10), so
     both can be called with the trace's unit wherever a Trace is what is being labelled."""
     return str((settings or {}).get(f"Channel {ch} label") or "").strip() or f"CH{ch}"
+
+
+_FLUKE_FW = re.compile(r"V\d[\w.-]*$", re.IGNORECASE)
+_FLUKE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}$")
+
+
+def format_fluke_identity(raw: str) -> str:
+    """Short form of a Fluke ID reply ('FLUKE 123;V02.04;2009-01-12;English,...'); raw if it does not parse."""
+    text = str(raw).strip()
+    parts = [p.strip() for p in text.split(";")]
+    if len(parts) >= 3 and _FLUKE_FW.match(parts[1]) and _FLUKE_DATE.match(parts[2]):
+        model = f"Fluke {parts[0][6:].strip()}" if parts[0].upper().startswith("FLUKE ") else parts[0]
+        return f"{model} · firmware {parts[1]} ({parts[2]})"
+    if len(parts) in (2, 3) and _FLUKE_FW.match(parts[1]):
+        model = f"Fluke {parts[0][6:].strip()}" if parts[0].upper().startswith("FLUKE ") else parts[0]
+        return f"{model} · firmware {parts[1]}"
+    return text
+
+
+def is_fluke_settings(settings: dict | None) -> bool:
+    """True when `settings` came from a Fluke meter capture."""
+    if not settings:
+        return False
+    instrument = str(settings.get("Instrument") or "").strip().lower()
+    if instrument.startswith("fluke"):
+        return True
+    return any(key.startswith("Fluke ") or (key.startswith("Channel ") and key.endswith(" label"))
+               for key in settings)
+
+
+def readable_fluke_settings(settings: dict | None) -> list[tuple[str, str]]:
+    """Turn a Fluke capture record's stored settings dict into readable (name, value) pairs for display."""
+    s = settings or {}
+    out: dict[str, str] = {}
+    has_identity = "Fluke identity" in s
+    for key, raw_val in s.items():
+        val = str(raw_val)
+        if key in ("Channel 1 label", "Channel 2 label"):
+            continue
+        if key == "Instrument" and has_identity:
+            continue
+        if key == "Fluke identity":
+            out["Meter"] = format_fluke_identity(val)
+        elif key == "Fluke first sample (s from trigger)":
+            try:
+                out["First sample"] = f"{eng(float(val), 's')} from trigger"
+            except ValueError:
+                out["First sample"] = val
+        elif key == "Fluke waveform clock":
+            try:
+                out["Meter clock"] = datetime.strptime(val.strip(), "%Y%m%d %H%M%S").strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                out["Meter clock"] = val
+        elif key.startswith(":CHANnel") and key.endswith(":COUPling"):
+            ch = key[len(":CHANnel"):].partition(":")[0]
+            label = short_channel_label(int(ch), s) if ch.isdigit() else f"CH{ch}"
+            out.setdefault(f"{label} coupling", val.strip().upper())
+        elif key.startswith(":CHANnel") and key.endswith(":SCALe"):
+            ch = key[len(":CHANnel"):].partition(":")[0]
+            label = short_channel_label(int(ch), s) if ch.isdigit() else f"CH{ch}"
+            try:
+                out.setdefault(f"{label} range", f"{eng(float(val), 'V')}/div")
+            except ValueError:
+                out.setdefault(f"{label} range", val)
+        else:
+            out[key] = val
+    return list(out.items())
 
 
 def label(key: str) -> str:

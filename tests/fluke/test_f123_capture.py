@@ -105,7 +105,7 @@ def test_capture_a_matches_recorded_scaling(meter):
     assert settings[":CHANnel1:COUPling"] == "DC"
     assert settings["Fluke waveform clock"] == admin.stamp.strftime("%Y%m%d %H%M%S")
     assert all(isinstance(value, str) for value in settings.values())
-    assert port_of(meter).log[-2:] == ["IS", "QW 11"]
+    assert port_of(meter).log[-3:] == ["IS", "QW 11", "QS"]
 
 
 def test_synthetic_scaling_and_trigger(meter, tmp_path):
@@ -165,14 +165,14 @@ def test_capture_ab_stores_b_as_channel_2(meter):
     assert settings["Channel 1 label"] == "A" and settings["Channel 2 label"] == "B"
     assert settings[":CHANnel1:COUPling"] == settings[":CHANnel2:COUPling"] == "DC"
     assert settings["Fluke waveform clock"] == fixture("qw11_scope.bin")[0].stamp.strftime("%Y%m%d %H%M%S")
-    assert port_of(meter).log[-3:] == ["IS", "QW 11", "QW 21"]
+    assert port_of(meter).log[-4:] == ["IS", "QW 11", "QW 21", "QS"]
 
 
 def test_capture_b_alone(meter):
     capture, settings = meter.capture("B")
     assert capture.traces.keys() == {2}
     assert settings["Channel 2 label"] == "B" and "Channel 1 label" not in settings
-    assert port_of(meter).log[-1] == "QW 21"
+    assert port_of(meter).log[-3:] == ["IS", "QW 21", "QS"]
 
 
 @pytest.mark.parametrize("second", [{"x_res": (4, -6)}, {"x_zero": (-6, -6)}])
@@ -400,3 +400,27 @@ def test_capture_refuses_a_reply_of_the_other_kind(meter, minmax, command, reply
     port_of(meter).replies[command] = sim_data(reply)
     with pytest.raises(ProtocolError, match="min/max"):
         meter.capture("A", minmax=minmax)
+
+
+def test_capture_reads_setup_for_scales_and_decoded_settings(meter):
+    capture, settings = meter.capture("AB")
+    assert port_of(meter).log[-4:] == ["IS", "QW 11", "QW 21", "QS"]
+    assert float(settings[":CHANnel1:SCALe"]) == pytest.approx(0.5)
+    assert float(settings[":CHANnel2:SCALe"]) == pytest.approx(2.0)
+    assert settings["A range"] == "500 mV/div"
+    assert settings["B range"] == "2 V/div"
+    assert settings["Timebase"] == "500 µs/div"
+    assert capture.ch1.vdiv == 0.0 and capture.ch2.vdiv == 0.0
+
+
+def test_capture_leaves_scale_out_when_trace_not_volts_or_setup_not_volts(meter):
+    port_of(meter).replies["QW 11"] = qw_reply([1, 2, 3], y_unit=2)
+    _, settings_amps = meter.capture("A")
+    assert ":CHANnel1:SCALe" not in settings_amps
+
+    ohms_setup = (SIM.parent.parent.parent.parent / "tests" / "fluke" / "setup_map" / "13_meter_ohms.bin")
+    if ohms_setup.exists():
+        port_of(meter).setup = ohms_setup.read_bytes()
+        port_of(meter).replies["QW 11"] = qw_reply([1, 2, 3], y_unit=1)
+        _, settings_ohms = meter.capture("A")
+        assert ":CHANnel1:SCALe" not in settings_ohms

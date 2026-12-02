@@ -156,3 +156,14 @@ def test_settings_on_the_model_decode_the_present_setup():
     with Fluke123.open(None, fake=True) as meter:
         assert meter.settings() == decode_settings(meter.setup().raw)
         assert meter.settings()["Timebase"] == "500 µs/div"
+
+
+def test_decode_scales_returns_numeric_volts_per_div_with_probe_applied():
+    from freescope.instruments.fluke.setup_map_123 import decode_scales
+
+    assert decode_scales((MAP / "01_trend_off.bin").read_bytes()) == {1: 0.5, 2: 2.0}
+    assert decode_scales((MAP / "15_a_probe_10to1.bin").read_bytes()) == {1: 2.0, 2: 5.0}
+    assert decode_scales((MAP / "13_meter_ohms.bin").read_bytes()) == {}
+    assert decode_scales(rebuild(BASE, drop=(12,))) == {}
+    assert decode_scales(rebuild(BASE, {14: b"\x00\x20\x00"})) == {2: 2.0}
+    assert decode_scales(rebuild(BASE, {11: b"\x02"})) == {2: 2.0}

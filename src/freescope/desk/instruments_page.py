@@ -11,7 +11,7 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QCoreApplication, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QStackedWidget, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QSplitter, QStackedWidget, QWidget
 
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
@@ -24,7 +24,8 @@ from .status import StatusView, instrument_view, view
 BENCH = "*bench*"                 # the selection that means "show every instrument"; no registry id has a *
 BENCH_LABEL = "All instruments"
 ADD_LABEL = "+ Add instrument…"
-LIST_WIDTH = 200                  # the mockup's narrow column: model, port and a dot
+LIST_WIDTH = 150                  # default width: fits "Fluke 123 · COM6" and "+ Add instrument…"
+LIST_MIN_WIDTH = 110              # floor when dragging the splitter so the list cannot vanish
 WORKER_WAIT_S = 2.0               # one try at stopping a meter thread before trying again
 WORKER_TRIES = 4                  # then the window closes anyway: a stuck thread is logged, not waited on
 
@@ -171,15 +172,22 @@ class InstrumentsPage(QWidget):
         self.add_dialog: AddInstrumentDialog | None = None   # the "+ Add instrument…" dialog, while it is open
 
         self.instrument_list = InstrumentList()
-        self.instrument_list.setMinimumWidth(LIST_WIDTH)
-        self.instrument_list.setMaximumWidth(LIST_WIDTH)
+        self.instrument_list.setMinimumWidth(LIST_MIN_WIDTH)
         self.stack = QStackedWidget()
         self.bench_page = BenchView(library, self.panels)     # "All instruments": every lane at once
         self.stack.addWidget(self.bench_page)
         self.stack.addWidget(capture_tab)
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(self.instrument_list)
+        split.addWidget(self.stack)
+        split.setCollapsible(0, False)
+        split.setCollapsible(1, False)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([LIST_WIDTH, 1000])
+        self.splitter = split
         layout = QHBoxLayout(self)
-        layout.addWidget(self.instrument_list)
-        layout.addWidget(self.stack, 1)
+        layout.addWidget(split)
 
         self.instrument_list.selected.connect(self.select)
         self.instrument_list.add_requested.connect(self.add_requested)

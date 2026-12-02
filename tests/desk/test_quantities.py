@@ -147,3 +147,38 @@ def test_result_units_follow_the_trace_they_came_from():
     assert q.unit("stats", {"kind": "periods"}, "mean") == "s"                  # default: today's answers
     assert q.fmt_result("measurements", {}, "vpp", 2.0, None, trace_unit="A") == "2 A"
     assert q.fmt_result("stats", {"kind": "histogram"}, "max", 0.0123, None, trace_unit="°C") == "0.0123 °C"
+
+
+def test_readable_fluke_settings_formats_record_keys_and_values():
+    raw = {
+        "Instrument": "Fluke 123",
+        "Fluke identity": "FLUKE 123;V02.04;2009-01-12;English,French",
+        "Channel 1 label": "A",
+        "Channel 2 label": "B",
+        ":CHANnel1:COUPling": "DC",
+        ":CHANnel2:COUPling": "AC",
+        ":CHANnel1:SCALe": "0.5",
+        ":CHANnel2:SCALe": "2",
+        "Fluke first sample (s from trigger)": "-2e-05",
+        "Fluke waveform clock": "20261201 193920",
+        "A range": "500 mV/div",
+        "Timebase": "500 µs/div",
+        "Serial port": "COM6",
+    }
+    shown = dict(q.readable_fluke_settings(raw))
+    assert shown["Meter"] == "Fluke 123 · firmware V02.04 (2009-01-12)"
+    assert shown["A coupling"] == "DC"
+    assert shown["B coupling"] == "AC"
+    assert shown["A range"] == "500 mV/div"
+    assert shown["B range"] == "2 V/div"
+    assert shown["First sample"] == "-20 µs from trigger"
+    assert shown["Meter clock"] == "2026-12-01 19:39:20"
+    assert shown["Timebase"] == "500 µs/div"
+    assert shown["Serial port"] == "COM6"
+    for omitted in ("Channel 1 label", "Channel 2 label", ":CHANnel1:COUPling",
+                    ":CHANnel1:SCALe", "Fluke identity", "Fluke first sample (s from trigger)",
+                    "Fluke waveform clock"):
+        assert omitted not in shown
+    # no duplicate A range
+    names = [k for k, _v in q.readable_fluke_settings(raw)]
+    assert names.count("A range") == 1

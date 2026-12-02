@@ -421,3 +421,47 @@ def test_report_chart_axes_use_unit(tmp_path):
     assert _chart_axis_texts(next(out2.glob("*.xlsx"))) == [
         "CH1 waveform", "Time (ms, 0 = trigger)", "Volts (V)",
         "CH2 waveform", "Time (ms, 0 = trigger)", "Volts (V)"]           # A1: today's titles, in order
+
+
+def test_report_fluke_setup_table_uses_readable_names_and_values(tmp_path):
+    settings = {
+        **METER_SETTINGS,
+        "Fluke identity": "FLUKE 123;V02.04;2009-01-12;English,French",
+        ":CHANnel1:COUPling": "DC",
+        ":CHANnel2:COUPling": "AC",
+        ":CHANnel1:SCALe": "0.5",
+        ":CHANnel2:SCALe": "2",
+        "Fluke first sample (s from trigger)": "-2e-05",
+        "Fluke waveform clock": "20261201 193920",
+        "A range": "500 mV/div",
+        "B range": "2 V/div",
+        "Timebase": "500 µs/div",
+    }
+    _, rec = _record(tmp_path, _meter_capture(unit="V"), settings=settings)
+    out = report.export_report([rec], name="fluke", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        for wanted in ("Fluke 123 · firmware V02.04 (2009-01-12)", "A coupling", "B coupling",
+                       "First sample", "-20 µs from trigger", "Meter clock", "2026-12-01 19:39:20",
+                       "500 mV/div", "2 V/div", "500 µs/div"):
+            assert wanted in txt, wanted
+        for raw_key in (":CHANnel1:COUPling", ":CHANnel1:SCALe", "Channel 1 label",
+                        "Fluke identity", "Fluke first sample", "Fluke waveform clock"):
+            assert raw_key not in txt, raw_key
+    finally:
+        wb.close()
+
+
+def test_report_fluke_acquisition_never_says_freshness_unknown(tmp_path):
+    cap = _meter_capture(unit="V")
+    cap.fresh = None
+    _, rec = _record(tmp_path, cap, settings=METER_SETTINGS)
+    out = report.export_report([rec], name="fluke_fresh", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert "Freshness unknown" not in txt
+        assert "Meter capture" in txt
+    finally:
+        wb.close()

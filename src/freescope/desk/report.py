@@ -427,7 +427,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         ws.write_string(row, 0, f"Could not read {rec.npz.name}: {type(e).__name__}: {e}", book.err)
         return row + 3
     ws.write_string(row, 0, "Acquisition")
-    ws.write_string(row, 1, cap.freshness_label)
+    ws.write_string(row, 1, "Meter capture" if qty.is_fluke_settings(rec.settings) else cap.freshness_label)
     row += 1
     if cap.fresh is False:
         ws.write_string(row, 0, "The frame was downloaded at the recorded time. Its acquisition time is unknown.")
@@ -504,24 +504,39 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             row += 1
         row += 1
     if sections["setup"]:
-        chans, other = setup_rows(rec.settings)
-        book.keep(row, 3 + len(chans) + len(other) if rec.settings else 3)
-        ws.write(row, 0, "Scope setup", book.h)
-        row += 1
-        if not rec.settings:
-            ws.write_string(row, 0, "(no settings were recorded with this capture)")
-            row += 2
+        if qty.is_fluke_settings(rec.settings):
+            rows = qty.readable_fluke_settings(rec.settings)
+            book.keep(row, 2 + len(rows) if rows else 3)
+            ws.write(row, 0, "Meter setup", book.h)
+            row += 1
+            if not rows:
+                ws.write_string(row, 0, "(no settings were recorded with this capture)")
+                row += 2
+            else:
+                for label, v in rows:
+                    ws.write_string(row, 0, label)
+                    ws.write_string(row, 1, v)
+                    row += 1
+                row += 1
         else:
-            ws.write_row(row, 0, ["", name_of(1), name_of(2)], book.bold)
+            chans, other = setup_rows(rec.settings)
+            book.keep(row, 3 + len(chans) + len(other) if rec.settings else 3)
+            ws.write(row, 0, "Scope setup", book.h)
             row += 1
-            for label, a, b in chans:
-                ws.write_row(row, 0, [label, a, b])
+            if not rec.settings:
+                ws.write_string(row, 0, "(no settings were recorded with this capture)")
+                row += 2
+            else:
+                ws.write_row(row, 0, ["", name_of(1), name_of(2)], book.bold)
                 row += 1
-            for label, v in other:
-                ws.write_string(row, 0, label)
-                ws.write_string(row, 1, v)
+                for label, a, b in chans:
+                    ws.write_row(row, 0, [label, a, b])
+                    row += 1
+                for label, v in other:
+                    ws.write_string(row, 0, label)
+                    ws.write_string(row, 1, v)
+                    row += 1
                 row += 1
-            row += 1
     if sections["generator"]:
         gen = generator_rows(rec.settings) or [("(none recorded)", "")]
         book.keep(row, 2 + len(gen))

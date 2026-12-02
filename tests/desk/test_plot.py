@@ -364,3 +364,76 @@ def test_hantek_text_unchanged(qtbot, tmp_path):
         charts = [(name, re.findall(r"<a:t>(.*?)</a:t>", z.read(name).decode("utf-8")))
                   for name in sorted(z.namelist()) if name.startswith("xl/charts/chart") and name.endswith(".xml")]
     assert "\n".join("\n".join([n, *t]) for n, t in charts) == golden["chart-axes"]
+
+
+def test_fluke_scope_view_uses_recorded_scale_centered_on_zero(qtbot):
+    t = np.arange(500) / 1e6
+    v1 = 0.2 + 0.1 * np.sin(2 * np.pi * 1e3 * t)
+    v2 = 0.5 + 0.2 * np.cos(2 * np.pi * 1e3 * t)
+    cap = Capture({
+        1: Trace(1, v1, 1e6, 0.0, -0.3, sample_resolution=1e-3, unit="V"),
+        2: Trace(2, v2, 1e6, 0.0, -0.7, sample_resolution=1e-3, unit="V"),
+    }, True, datetime(2026, 12, 1, 19, 39, 20), fresh=None)
+    settings = {
+        "Instrument": "Fluke 123",
+        "Channel 1 label": "A",
+        "Channel 2 label": "B",
+        ":CHANnel1:SCALe": "0.5",
+        ":CHANnel2:SCALe": "2.0",
+    }
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_capture_info("Fluke 123 A+B", cap, settings)
+    v.show_capture(cap)
+    left_lo, left_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    right_lo, right_hi = v.vb2.viewRange()[1]
+    assert -2.2 <= left_lo <= -1.95 and 1.95 <= left_hi <= 2.2
+    assert -8.5 <= right_lo <= -7.9 and 7.9 <= right_hi <= 8.5
+
+    v.fit()
+    fit_left_lo, fit_left_hi = v.plot.getPlotItem().vb.viewRange()[1]
+    fit_right_lo, fit_right_hi = v.vb2.viewRange()[1]
+    assert fit_left_lo > -1.0 and fit_left_hi < 1.0
+    assert fit_right_lo > -1.0 and fit_right_hi < 1.0
+    assert (fit_left_lo, fit_left_hi) != (left_lo, left_hi)
+
+    v.reset_view()
+    assert v.plot.getPlotItem().vb.viewRange()[1] == pytest.approx([left_lo, left_hi])
+
+
+def test_fluke_title_shows_capture_time_and_keeps_channel_labels_when_fresh_is_none(qtbot):
+    from freescope.desk.plot import capture_title
+    from freescope.desk.quantities import is_fluke_settings
+
+    ts = datetime(2026, 12, 1, 19, 39, 20)
+    cap = Capture({
+        1: Trace(1, np.array([0.0, 2.0, 0.0, 2.0]), 5_000_000, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
+        2: Trace(2, np.array([0.0, 1.0, 0.0, 1.0]), 5_000_000, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
+    }, True, ts, fresh=None)
+    settings = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                ":CHANnel1:SCALe": "0.5", ":CHANnel1:COUPling": "DC"}
+    assert is_fluke_settings(settings) is True
+    assert is_fluke_settings({":CHANnel1:SCALe": "2"}) is False
+    assert is_fluke_settings(None) is False
+
+    title = capture_title("Fluke 123 A+B", cap, settings)
+    assert "2026-12-01 19:39:20" in title
+    assert "Freshness unknown" not in title
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_capture_info("Fluke 123 A+B", cap, settings)
+    v.show_capture(cap)
+    assert "2026-12-01 19:39:20" in v.title()
+    assert "Freshness unknown" not in v.title()
+    assert "Panel reference" not in v.title()
+    tip = v.plot.getPlotItem().titleLabel.toolTip()
+    assert "Freshness unknown" not in tip and "no acquisition freshness metadata" not in tip
+    assert v.plot.getAxis("left").labelText.startswith("A (V)")
+    v.set_cursors(0.0, 2e-7)
+    assert "A ΔV" in v.readout.text()
+
+    # Legacy Hantek capture with fresh=None keeps "Freshness unknown"
+    hantek_legacy = make_capture()
+    hantek_legacy.fresh = None
+    assert "Freshness unknown" in capture_title("old", hantek_legacy)

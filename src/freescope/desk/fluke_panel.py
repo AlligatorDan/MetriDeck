@@ -11,9 +11,9 @@ from datetime import datetime
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMenu,
-                               QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSplitter,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+                               QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig
@@ -21,6 +21,7 @@ from . import colours
 from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an instrument it does not hold
 from .library import Library
 from .plot import WaveformView
+from .quantities import format_fluke_identity
 from .status import StatusView, instrument_view
 
 CLIENT = "Fluke 123"
@@ -108,9 +109,12 @@ class FlukePanel(QWidget):
         # ---- what the meter says ------------------------------------------------------------------
         self.identity_label = QLabel(f"{self.display} on {config.port}: {NO_METER}")
         self.identity_label.setTextFormat(Qt.PlainText)
+        self.identity_label.setWordWrap(True)
+        self.identity_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status_label = QLabel()
         self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setWordWrap(True)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.settings_table = self._table(0, ("Setting", "Value"))
         self.readings_table = self._table(len(READINGS), ("Reading", "A", "B"))
         self.readings_table.verticalHeader().setVisible(False)
@@ -118,6 +122,8 @@ class FlukePanel(QWidget):
             self.readings_table.setItem(row, 0, QTableWidgetItem(label))
         self.clock_label = QLabel()
         self.clock_label.setTextFormat(Qt.PlainText)
+        self.clock_label.setWordWrap(True)
+        self.clock_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
         # ---- what the panel asks for ---------------------------------------------------------------
         self.refresh_button = QPushButton("Refresh")
@@ -162,17 +168,17 @@ class FlukePanel(QWidget):
         controls.addWidget(self.readings_table, 1)
         controls.addWidget(self.clock_label)
         controls.addWidget(self.clock_sync_bar)
-        capture = QHBoxLayout()
-        capture.addWidget(self.capture_a_button)
-        capture.addWidget(self.capture_b_button)
-        capture.addWidget(self.capture_ab_button)
-        capture.addWidget(self.minmax_check)
+        capture = QGridLayout()
+        capture.addWidget(self.capture_a_button, 0, 0)
+        capture.addWidget(self.capture_b_button, 0, 1)
+        capture.addWidget(self.capture_ab_button, 0, 2)
+        capture.addWidget(self.minmax_check, 1, 0, 1, 3)
         controls.addLayout(capture)
-        actions = QHBoxLayout()
-        actions.addWidget(self.auto_set_button)
-        actions.addWidget(self.arm_button)
-        actions.addWidget(self.force_trigger_button)
-        actions.addWidget(self.meter_button)
+        actions = QGridLayout()
+        actions.addWidget(self.auto_set_button, 0, 0)
+        actions.addWidget(self.arm_button, 0, 1)
+        actions.addWidget(self.force_trigger_button, 1, 0)
+        actions.addWidget(self.meter_button, 1, 1)
         controls.addLayout(actions)
         controls.addStretch(1)
         box = QWidget()
@@ -181,13 +187,18 @@ class FlukePanel(QWidget):
         scroll.setFrameShape(QScrollArea.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setWidget(box)
+        self.scroll = scroll
 
         self.view = WaveformView()
         self.view.set_empty_text(f"{self.display} on {config.port}: capture A, B or A+B.")
         split = QSplitter(Qt.Horizontal)
         split.addWidget(scroll)
         split.addWidget(self.view)
+        split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 3)
+        controls_w = max(box.sizeHint().width() + scroll.verticalScrollBar().sizeHint().width() + 8, 320)
+        split.setSizes([controls_w, max(900 - controls_w, 500)])
+        self.splitter = split
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(split)
@@ -229,7 +240,11 @@ class FlukePanel(QWidget):
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         table.setSelectionBehavior(QTableWidget.SelectRows)
         table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        hdr = table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        for col in range(1, len(headers)):
+            hdr.setSectionResizeMode(col, QHeaderView.Stretch)
+        hdr.setStretchLastSection(True)
         return table
 
     def _capture_button(self, label: str) -> QPushButton:
@@ -306,7 +321,41 @@ class FlukePanel(QWidget):
     def read_setup(self) -> None:
         self._ask_read_setup.emit()
 
+    def _input_on(self, letter: str) -> bool | None:
+        val = self._settings.get(letter, "").strip().lower()
+        if val == "on":
+            return True
+        if val == "off":
+            return False
+        return None
+
+    def _input_off_reason(self, label: str) -> str | None:
+        a_off = self._input_on("A") is False
+        b_off = self._input_on("B") is False
+        if label == "A" and a_off:
+            if b_off:
+                return "Both inputs A and B are off on the meter. Switch A or B on at the meter, then press Refresh."
+            return "Input A is off on the meter. Switch A on at the meter (or capture B only), then press Refresh."
+        if label == "B" and b_off:
+            if a_off:
+                return "Both inputs A and B are off on the meter. Switch A or B on at the meter, then press Refresh."
+            return "Input B is off on the meter. Switch B on at the meter (or capture A only), then press Refresh."
+        if label == "A+B" and (a_off or b_off):
+            if a_off and b_off:
+                return "Both inputs A and B are off on the meter. Switch A or B on at the meter, then press Refresh."
+            if b_off:
+                return "Input B is off on the meter. Switch B on at the meter (or capture A only), then press Refresh."
+            return "Input A is off on the meter. Switch A on at the meter (or capture B only), then press Refresh."
+        return None
+
     def capture(self, label: str = "A+B") -> None:
+        off_why = self._input_off_reason(label)
+        if off_why is not None:
+            self._failure = off_why
+            self._tell(off_why)
+            self._paint_status()
+            self._paint_controls()
+            return
         self._request += 1
         tag = self._request
         self._pending[tag] = (label, None)
@@ -314,17 +363,23 @@ class FlukePanel(QWidget):
         self._paint_controls()
 
     def request_bench_capture(self, tag: object, group: dict | None = None) -> None:
-        """Capture all: this meter's own A+B capture, saved as part of `group`. It waits `BENCH_WAIT_S` for
-        the meter and is skipped, not started later, if the meter is not free by then.
+        """Capture all: this meter's own capture of the inputs that are on, saved as part of `group`. It waits
+        `BENCH_WAIT_S` for the meter and is skipped, not started later, if the meter is not free by then.
 
         It asks and returns at once. The answer the bench waits for is `bench_capture_done`, exactly once per
         request - captured, refused, busy, cancelled, or never started because this panel is being closed."""
         if tag in self._pending or self._bench_tag is not None or self._bench_saving is not None:
             self.bench_capture_done.emit(tag, None, "this meter is already capturing")
             return
+        a_off = self._input_on("A") is False
+        b_off = self._input_on("B") is False
+        if a_off and b_off:
+            self.bench_capture_done.emit(tag, None, "inputs A and B are off on the meter")
+            return
+        label = "A" if b_off else ("B" if a_off else "A+B")
         self._bench_tag = tag
-        self._pending[tag] = ("A+B", group)
-        self._ask_capture.emit("AB", False, tag, BENCH_WAIT_S)
+        self._pending[tag] = (label, group)
+        self._ask_capture.emit(CHANNELS[label], False, tag, BENCH_WAIT_S)
         self._paint_controls()
 
     def bench_saving(self) -> object:
@@ -457,7 +512,8 @@ class FlukePanel(QWidget):
     @Slot(str)
     def _on_identity(self, identity: str) -> None:
         self._failure = None
-        self.identity_label.setText(identity)
+        self.identity_label.setText(format_fluke_identity(identity))
+        self.identity_label.setToolTip(identity)
         self._paint_status()
 
     @Slot(dict)
@@ -468,6 +524,7 @@ class FlukePanel(QWidget):
         for row, (name, value) in enumerate(self._settings.items()):
             self.settings_table.setItem(row, 0, QTableWidgetItem(name))
             self.settings_table.setItem(row, 1, QTableWidgetItem(value))
+        self._paint_controls()
         self.settings_changed.emit()          # whatever shows these settings, the bench lane among them
 
     @Slot(dict)
@@ -577,7 +634,6 @@ class FlukePanel(QWidget):
             self._failure = None
             self.view.set_capture_info(record.name, capture, record.settings)
             self.view.show_capture(capture)
-            self.view.fit()                       # the meter's timebase is not the plot's default
             self.capture_saved.emit(record)
         self._paint_status()
         self._paint_controls()
@@ -636,6 +692,13 @@ class FlukePanel(QWidget):
         for widget, tip in self._paintable():
             widget.setEnabled(free)
             widget.setToolTip(self._reason or tip)
+        if free:
+            for button, label in ((self.capture_a_button, "A"), (self.capture_b_button, "B"),
+                                  (self.capture_ab_button, "A+B")):
+                off_why = self._input_off_reason(label)
+                if off_why is not None:
+                    button.setEnabled(False)
+                    button.setToolTip(off_why)
         self.refresh_button.setEnabled(True)
         self.refresh_button.setToolTip("Read the meter again (this is how a meter panel retries)")
 

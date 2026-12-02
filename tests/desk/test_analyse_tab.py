@@ -528,3 +528,17 @@ def test_analyse_level_parsed_in_trace_unit(rig):
     tab.channel_combo.setCurrentIndex(tab.channel_combo.findData(1))          # A: volts again
     tab.level_edit.setText("2 V")
     assert tab._params("stats") == {"kind": "periods", "level": pytest.approx(2.0)}
+
+
+def test_analyse_saved_fluke_record_uses_scope_view_scale(rig):
+    t = np.arange(500) / 1e6
+    cap = Capture({
+        1: Trace(1, 0.2 + 0.1 * np.sin(2 * np.pi * 1e3 * t), 1e6, 0.0, -0.3,
+                 sample_resolution=1e-3, unit="V"),
+    }, True)
+    settings = {**METER_SETTINGS, ":CHANnel1:SCALe": "0.5", ":CHANnel1:COUPling": "DC"}
+    rec = rig.save(cap, name="Fluke 123 A", settings=settings)
+    rig.select(rec)
+    lo, hi = rig.tab.view.plot.getPlotItem().vb.viewRange()[1]
+    assert -2.2 <= lo <= -1.95 and 1.95 <= hi <= 2.2
+    assert rig.tab.view.plot.getAxis("left").labelText.startswith("A (V)")

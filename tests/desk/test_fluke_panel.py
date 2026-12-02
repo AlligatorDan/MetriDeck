@@ -432,7 +432,7 @@ def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
     rig.bench.failures = []                                # the meter is back; the slot has not noticed
     assert rig.meter_status()["state"] == "error"
     panel.refresh_button.click()
-    until(qtbot, lambda: panel.identity_label.text().startswith("FLUKE"), timeout=10000)
+    until(qtbot, lambda: "V02.04" in panel.identity_label.text(), timeout=10000)
     until(qtbot, lambda: panel.reading_values()["A.main"] not in (None, "", "-"))
     until(qtbot, lambda: "not read yet" not in panel.clock_label.text(), timeout=10000)   # its clock too
     after = rig.meter_status()
@@ -450,6 +450,14 @@ def test_fluke_capture_through_the_service_enters_the_library_once(qtbot, real_p
     records = library.list_captures()
     assert len(records) == 1 and records[0].client == "Fluke 123"
     assert rig.port.opens >= 1 and rig.port2.opens == 0   # only its own meter was opened
+    shown = panel.setting_values()
+    assert shown["A range"] == "500 mV/div" and shown["Timebase"] == "500 µs/div"
+    assert ":CHANnel1:COUPling" not in shown and "Fluke identity" not in shown
+    left_lo, left_hi = panel.view.plot.getPlotItem().vb.viewRange()[1]
+    right_lo, right_hi = panel.view.vb2.viewRange()[1]
+    assert -2.2 <= left_lo <= -1.95 and 1.95 <= left_hi <= 2.2
+    assert -8.5 <= right_lo <= -7.9 and 7.9 <= right_hi <= 8.5
+    assert "Freshness unknown" not in panel.view.title()
 
 
 def test_shutdown_drains_a_save_that_is_already_on_its_way(qtbot, library):
@@ -471,3 +479,105 @@ def test_a_transfer_that_never_finished_saves_nothing(qtbot, real_panel, library
     assert worker.shutdown(5.0) is True
     panel.shutdown()
     assert library.list_captures() == []
+
+
+# ---- F1: layout, identity short form, and no horizontal scrollbar at 1280x800 -----------------------
+
+def test_identity_shows_short_form_and_keeps_full_text_in_tooltip(qtbot, library):
+    panel, worker = build(qtbot, library)
+    full = "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese"
+    worker.identity.emit(full)
+    assert panel.identity_label.text() == "Fluke 123 · firmware V02.04 (2009-01-12)"
+    assert panel.identity_label.toolTip() == full
+
+    worker.identity.emit("unparsed meter id")
+    assert panel.identity_label.text() == "unparsed meter id"
+    assert panel.identity_label.toolTip() == "unparsed meter id"
+
+
+def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, library, tmp_path, monkeypatch):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication, QHeaderView, QScrollArea
+    from freescope.desk.config import DeskConfig
+    from freescope.desk.window import MainWindow
+    from .test_window import StubWorker
+
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from freescope.instruments.registry import instruments_path
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps", reports_dir=tmp_path / "rep")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=lambda ident: StubFlukeWorker(ident))
+    qtbot.addWidget(win)
+    win.resize(1280, 800)
+    win.show()
+    win.instruments_page.select("fluke123")
+    panel = win.instruments_page.panels["fluke123"]
+    panel.worker.identity.emit(
+        "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese,Korean,Chinese")
+    panel.worker.settings.emit({
+        "TrendPlot": "off", "A": "on", "B": "on", "A coupling": "DC", "B coupling": "DC",
+        "A probe": "1:1", "B probe": "1:1", "A range": "500 mV/div", "B range": "2 V/div",
+        "Timebase": "500 µs/div", "Trigger source": "B", "Trigger slope": "rising",
+        "Trigger level (raw)": "104",
+    })
+    panel.worker.readings.emit({"A.main": 1.234, "A.sub": 50.0, "B.main": 2.345, "B.sub": 60.0})
+    QApplication.processEvents()
+
+    scroll = panel.findChild(QScrollArea)
+    assert scroll is not None
+    hbar = scroll.horizontalScrollBar()
+    assert not hbar.isVisible() or hbar.maximum() == 0
+    vp = scroll.viewport().rect()
+    for btn in (panel.capture_a_button, panel.capture_b_button, panel.capture_ab_button,
+                panel.minmax_check, panel.auto_set_button, panel.arm_button,
+                panel.force_trigger_button, panel.meter_button):
+        top_left = btn.mapTo(scroll.viewport(), QPoint(0, 0))
+        bottom_right = btn.mapTo(scroll.viewport(), QPoint(btn.width() - 1, btn.height() - 1))
+        assert vp.contains(top_left) and vp.contains(bottom_right), f"{btn.text()} clipped: {top_left}..{bottom_right} vs {vp}"
+
+    for table in (panel.settings_table, panel.readings_table):
+        hdr = table.horizontalHeader()
+        assert hdr.sectionResizeMode(0) == QHeaderView.ResizeToContents
+        assert hdr.stretchLastSection() or hdr.sectionResizeMode(table.columnCount() - 1) == QHeaderView.Stretch
+
+
+# ---- F4: off inputs disabled and refused at once -----------------------------------------------------
+
+def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, library):
+    panel, worker = build(qtbot, library)
+    # before settings are read (or when settings don't say A/B), capture buttons stay enabled
+    assert panel.capture_a_button.isEnabled() and panel.capture_b_button.isEnabled() and panel.capture_ab_button.isEnabled()
+
+    worker.settings.emit({"A": "on", "B": "off"})
+    assert panel.capture_a_button.isEnabled()
+    assert not panel.capture_b_button.isEnabled()
+    assert not panel.capture_ab_button.isEnabled()
+    assert "Input B is off" in panel.capture_b_button.toolTip()
+    assert "Input B is off" in panel.capture_ab_button.toolTip()
+
+    panel.capture("B")
+    assert worker.calls == []
+    assert "Input B is off" in panel.status_label.text()
+    panel.capture("A+B")
+    assert worker.calls == []
+    assert library.list_captures() == []
+
+    worker.settings.emit({"A": "off", "B": "on"})
+    assert not panel.capture_a_button.isEnabled()
+    assert panel.capture_b_button.isEnabled()
+    assert not panel.capture_ab_button.isEnabled()
+    assert "Input A is off" in panel.capture_a_button.toolTip()
+    panel.capture("A")
+    assert worker.calls == []
+    assert "Input A is off" in panel.status_label.text()
+
+    worker.settings.emit({"A": "off", "B": "off"})
+    assert not panel.capture_a_button.isEnabled()
+    assert not panel.capture_b_button.isEnabled()
+    assert not panel.capture_ab_button.isEnabled()
+    assert "A and B" in panel.capture_ab_button.toolTip()
+
+    worker.settings.emit({"A": "on", "B": "on"})
+    assert panel.capture_a_button.isEnabled() and panel.capture_b_button.isEnabled() and panel.capture_ab_button.isEnabled()
