@@ -335,12 +335,16 @@ class LogTab(QWidget):
             self.table.removeRow(0)
 
     def _displayed_notices(self) -> list[str]:
-        """The notices the panel shows, oldest first. The "more" line is a line of its own in the same
-        room, so when the list is full one notice has to give way to it: what is on screen is decided
-        here, once, and the count of what is not follows from it."""
-        if len(self._notices) + 1 <= MAX_VIEW_NOTICES:
-            return list(self._notices)
-        return list(self._notices[-(MAX_VIEW_NOTICES - 1):])
+        """The notices the panel shows, oldest first.
+
+        The "more" line is a line of its own in the same room, so a notice has to give way to it - but only
+        when there is something to say: the slot is reserved when this log has published more than the list
+        is holding, never when the list is merely full. What is on screen is decided here, once, and the
+        count of what is not follows from it."""
+        shown = list(self._notices)
+        if self._notices_total <= len(shown) or len(shown) + 1 <= MAX_VIEW_NOTICES:
+            return shown
+        return shown[-(MAX_VIEW_NOTICES - 1):]
 
     def _paint_notices(self) -> None:
         """The notices this tab is showing, and a line saying how many it is not: the log's journal has

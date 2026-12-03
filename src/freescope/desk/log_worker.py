@@ -106,7 +106,7 @@ class LogWorker(QObject):
         # the log's one stop token: the connects cancel on it and the runner stops on it
         self.stop_event = threading.Event()
         self._sockets: list[socket.socket] = []
-        self._connecting = False                   # a connector is still opening its instrument
+        self._window: object | None = None         # the connect still opening, by its own token
         self._socket_lock = threading.Lock()
         # what the view has not taken yet, all under `_lock`: one row, and a bounded tail of notices
         self._lock = threading.Lock()
@@ -193,14 +193,16 @@ class LogWorker(QObject):
             except OSError:
                 pass
 
-    def _track(self, sock: socket.socket) -> None:
-        """A socket of a connect that has not returned yet: `stop_log()`'s to close, because that connect
-        is blocked on it. A socket named outside that window - a connector whose connect has already
-        returned, whatever Stop has done since - belongs to that instrument's client and is left alone.
-        The window is asked about first, before anything is done on Stop's account, and the answer and the
-        list are held under the same lock `stop_log()` closes under."""
+    def _track(self, window: object, sock: socket.socket) -> None:
+        """A socket named by the callback of the connect whose window is open: `stop_log()`'s to close,
+        because that connect is blocked on it. Which connect that is, is said by the window the callback
+        carries, not by whether some connect happens to be opening: a callback from one that has returned
+        - whatever Stop has done since, and however another instrument's window is open now - names a
+        socket that belongs to that instrument's client, and is left alone. The window is asked about
+        first, before anything is done on Stop's account, and the answer and the list are held under the
+        same lock `stop_log()` closes under."""
         with self._socket_lock:
-            if not self._connecting:
+            if self._window is not window:
                 return
             if self.stop_event.is_set():
                 self._close(sock)
@@ -208,18 +210,19 @@ class LogWorker(QObject):
             self._sockets.append(sock)
 
     @contextlib.contextmanager
-    def _tracking(self):
-        """The window in which a connect's sockets are the worker's to close: while its instrument is still
-        being opened. Nothing is left in the list on the way out, so neither a later Stop nor the next log
-        finds a socket of a connect that has already handed over its instrument."""
+    def _tracking(self, window: object):
+        """The window in which one connect's sockets are the worker's to close: while its instrument is
+        still being opened. Nothing is left in the list on the way out, and the window stops naming that
+        connect, so neither a later Stop nor a callback of its own arriving late finds a socket of a connect
+        that has already handed over its instrument."""
         with self._socket_lock:
-            self._connecting = True
+            self._window = window
             self._sockets = []
         try:
             yield
         finally:
             with self._socket_lock:
-                self._connecting = False
+                self._window = None
                 self._sockets = []
 
     def _open(self, stack: contextlib.ExitStack, connector: Callable, **kw):
@@ -227,8 +230,13 @@ class LogWorker(QObject):
 
         Its sockets are the worker's to close only while the connect is running: once the source is handed
         over, the connection belongs to that instrument's client, and a Stop lets the read in flight finish
-        and the client say its own goodbye rather than shutting the connection down under it."""
-        with self._tracking():
+        and the client say its own goodbye rather than shutting the connection down under it. The callback
+        handed to the connector is stamped with that window, so it can only ever speak for its own connect:
+        one arriving late - while another instrument is being opened, or after - registers and closes
+        nothing."""
+        window = object()                                # this connect, for as long as it is opening
+        kw["on_socket"] = _SocketTracker(self, window)
+        with self._tracking(window):
             return stack.enter_context(connector(**kw))
 
     # ---- the run -----------------------------------------------------------------------------------------
@@ -249,8 +257,8 @@ class LogWorker(QObject):
                 with contextlib.ExitStack() as stack:
                     sources = {}
                     # Each instrument's sockets are the worker's to close only while its connect is running:
-                    # `_startup` tracks them for that while and hands them back to the client afterwards, so
-                    # a Stop during a row lets the read finish and the client say its own goodbye.
+                    # `_open` tracks them for that while and hands them back to the client afterwards, so a
+                    # Stop during a row lets the read finish and the client say its own goodbye.
                     for ident, (model, port) in self._instruments(definition).items():
                         if self.stop_event.is_set():
                             break                       # a Stop is never followed by another instrument's work
@@ -259,7 +267,7 @@ class LogWorker(QObject):
                             raise DsoError(f"{ident} is a {model}: the Log tab cannot log it")
                         sources[ident] = self._open(
                             stack, connector, ident=ident, port=port, kind="gui", share=True, name=CLIENT,
-                            cancel=self.stop_event, on_socket=self._track)
+                            cancel=self.stop_event)     # `_open` supplies this connect's own `on_socket`
                     if self.stop_event.is_set():
                         raise _Cancelled()
                     units = header_units(definition, sources)      # the models' tables: no instrument traffic
@@ -409,6 +417,22 @@ class LogWorker(QObject):
 
 class _Cancelled(Exception):
     """The Stop arrived before the log could open its instruments: it is not a failure."""
+
+
+class _SocketTracker:
+    """One connect's `on_socket`, stamped with the window it was made for.
+
+    A connector keeps this callback for as long as its client lives - and a client outlives its connect by
+    the whole rest of a log - so the callback cannot be asked which connect it belongs to. It knows, and
+    says so to `_track` with every socket, which is what lets the worker refuse a callback that outlived
+    its own connect instead of taking over, or shutting down, a connection some client already owns."""
+
+    def __init__(self, worker: LogWorker, window: object) -> None:
+        self._worker = worker
+        self.window = window                            # which connect this callback speaks for
+
+    def __call__(self, sock: socket.socket) -> None:
+        self._worker._track(self.window, sock)
 
 
 def _in_words(e: BaseException) -> str:

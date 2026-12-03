@@ -61,7 +61,11 @@ class FakeSource:
 
     `failing` makes every read raise, so each row publishes its warnings. `gated` stands in for an
     instrument in the middle of a `measure`: the read waits on `release` until the test lets it go, which
-    is how a test catches a Stop arriving while a row is in flight."""
+    is how a test catches a Stop arriving while a row is in flight. A read that has to wait says so in
+    `parks`, which it counts itself: a test that closes the gate and then waits for that count to move
+    knows which read is standing there, without any timing assumption. `answered` counts the reads that
+    got through, which is how a test knows how many rows the log has published without asking the worker.
+    """
 
     def __init__(self, ident: str, model: str, *, failing: str | None = None,
                  gated: bool = False) -> None:
@@ -73,6 +77,8 @@ class FakeSource:
         if not gated:
             self.release.set()                             # by default a read answers straight away
         self.reads = 0
+        self.parks = 0                                     # reads standing at a closed gate
+        self.answered = 0                                  # reads that got through, and published
         self.captures = 0
 
     def identity(self) -> str:
@@ -87,8 +93,11 @@ class FakeSource:
     def read(self, readings):
         self.reads += 1
         self.entered.set()
-        if not self.release.wait(10.0):
-            raise AssertionError("the test never let this read finish")
+        if not self.release.is_set():
+            self.parks += 1                                # this read is the one the gate is holding
+            if not self.release.wait(10.0):
+                raise AssertionError("the test never let this read finish")
+        self.answered += 1
         if self.failing is not None:
             raise DsoError(self.failing)
         return {name: (1.5, None) for name in readings}
@@ -230,7 +239,9 @@ def test_start_stop_writes_csv(qtbot, worker, bench, tmp_path):
     kw = bench.calls["hantek"]
     assert kw["kind"] == "gui" and kw["share"] is True and kw["name"] == "FreeScope log"
     assert kw["cancel"] is w.stop_event
-    assert bench.calls["hantek"]["on_socket"] == w._track   # its sockets are the worker's to close
+    tracker = bench.calls["hantek"]["on_socket"]
+    assert tracker.window is not None                    # its sockets are the worker's to close while that
+    assert tracker.window is not w._window               # connect opens - and that window is shut now
     assert bench.sources["hantek"].closed is True           # the log ended, and its instrument with it
 
 
@@ -487,12 +498,15 @@ def handing_socket():
     """A connector that hands its socket to the worker's tracker and then waits to be allowed to finish -
     so a test can have the handover land at a chosen moment. `events` records what happened, in order:
     `registered`, `handed over` (the source is the log's to use), and the client's own `goodbye` when the
-    log lets the connection go. `made["source"]` is the instrument that handover opened up."""
+    log lets the connection go. `made["source"]` is the instrument that handover opened up, and
+    `made["thread"]` the thread all of it runs on - which is what lets a test recognise that thread's own
+    way back into the socket lock: the handover."""
     def make(events: list[str]):
         made: dict[str, object] = {"handover": threading.Event()}
 
         @contextlib.contextmanager
         def connect(**kw):
+            made["thread"] = threading.current_thread().name
             watched = WatchedSocket(events)
             kw["on_socket"](watched)
             events.append("registered")
@@ -572,39 +586,85 @@ def test_stop_during_hello_still_closes_the_socket_of_that_connect(qtbot, monkey
         assert w.shutdown(5.0)
 
 
+class OwnershipLock:
+    """The worker's socket lock, watching one thing: what the connect's own thread does at the boundary
+    where it hands its connection over. `arrived` says that thread got as far as the boundary - let in, or
+    parked behind whoever holds the lock; `handed_over` says it was let in, so the transfer completed.
+
+    A Stop that is between taking a socket and ending it is exactly who should be holding the lock there.
+    So "arrived, not let in" is the good answer and "let in" is the defect: a connect let in there has
+    taken delivery of a connection a Stop already had in hand."""
+
+    def __init__(self, connect_thread: str) -> None:
+        self._real = threading.Lock()
+        self._connect_thread = connect_thread
+        self.arrived = threading.Event()
+        self.handed_over = threading.Event()
+        self.trace: list[str] = []
+
+    def __enter__(self) -> None:
+        mine = threading.current_thread().name == self._connect_thread
+        if mine and self._real.locked():
+            self.trace.append("handoff waits behind the lock")
+            self.arrived.set()
+        if not self._real.acquire(True, 10.0):
+            raise AssertionError("the socket lock never came free")
+        if mine:
+            self.trace.append("handoff acquired the lock")
+            self.arrived.set()
+            self.handed_over.set()
+        else:
+            self.trace.append("stop holds the lock")
+
+    def __exit__(self, *exc: object) -> bool:
+        self._real.release()
+        return False
+
+
 def test_a_stop_paused_over_a_socket_never_cuts_one_its_client_took_back(qtbot, tmp_path, handing_socket,
                                                                         gated_close):
     """Giving up a startup socket and shutting it down are one operation.
 
-    Stop holds the sockets of a connect that has not handed over, and that connect's own handover waits for
-    the same lock. So a connector let go while Stop stands between taking a socket and ending it cannot
-    finish, and its client cannot get as far as taking the connection back and saying goodbye: what Stop
-    ends is always a connection nobody has taken delivery of. A person feels the difference as their scope
-    written to mid-goodbye by a Stop that had already let go of the socket a moment earlier."""
+    The connect is let go while Stop is parked between taking its socket and ending it, and the socket lock
+    is watched from that moment: what must happen is that the connect gets as far as its handover and is
+    held there - arrived, not let in - so no instrument client ever takes delivery of a connection Stop is
+    on its way to ending. Nothing here waits on a timer: the gate, the arrival and the completion are all
+    witnessed, and every gate is opened and the Stop thread joined before the worker is shut down."""
     events: list[str] = []
     connect, made = handing_socket(events)
     w = LogWorker(connect_hantek=connect).start()
+    stop_thread: threading.Thread | None = None
     try:
         rec = Recorder(w)
         w.start_log(definition(interval_s=60.0), tmp_path / "logs")
         qtbot.waitUntil(lambda: "registered" in events, timeout=10_000)
 
-        threading.Thread(target=w.stop_log, daemon=True).start()   # Stop, from another thread, mid-connect
+        lock = OwnershipLock(str(made["thread"]))          # the connect's thread, as the connector named it
+        w._socket_lock = lock                              # nobody holds the old one: the connect is gated
+
+        stop_thread = threading.Thread(target=w.stop_log, name="stop-log", daemon=True)
+        stop_thread.start()                                # Stop, from another thread, mid-connect
         assert gated_close.inside.wait(10.0), "Stop never reached the socket it detached"
 
-        made["handover"].set()                                     # the connect may finish right here
-        qtbot.wait(400)                                            # ... and a free handover runs to the end
-        assert "goodbye" not in events, \
-            f"the client took its connection back while Stop was mid-shutdown: {events}"
+        made["handover"].set()                             # the connect may go on to its handover from here
+        assert lock.arrived.wait(10.0), "the connect never reached the handover it takes ownership at"
+        assert not lock.handed_over.is_set(), \
+            f"the connect took ownership while Stop held its socket: {lock.trace}"
+        assert "handoff waits behind the lock" in lock.trace, lock.trace
 
-        gated_close.go.set()                                       # Stop goes on with what it detached
+        gated_close.go.set()                               # Stop goes on with what it detached
         qtbot.waitUntil(lambda: len(gated_close.done) == len(gated_close.sockets), timeout=10_000)
-        qtbot.waitUntil(lambda: "goodbye" in events, timeout=10_000)
+        assert lock.handed_over.wait(10.0), "the handover never went through once Stop was done with it"
         qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
         assert rec.finished == ["stopped"]
         assert events.index("shutdown") < events.index("goodbye"), \
             f"Stop shut down a connection its client already owned: {events}"
     finally:
+        made["handover"].set()                             # every gate open, then join, then shut down
+        gated_close.go.set()
+        if stop_thread is not None:
+            stop_thread.join(10.0)
+            assert not stop_thread.is_alive(), "the Stop thread never came back"
         assert w.shutdown(5.0)
 
 
@@ -638,6 +698,49 @@ def test_a_socket_handed_over_after_the_connect_and_a_stop_is_left_alone(qtbot, 
         assert straggler.shutdowns == 0, "a callback outside the connect's window shut a socket down"
         assert w._sockets == [], "a socket was left behind for a later Stop to close"
     finally:
+        assert w.shutdown(5.0)
+
+
+def test_a_finished_connects_callback_owns_nothing_while_another_opens(qtbot, tmp_path, meter_registry):
+    """A callback belongs to its own connect, not to whichever connect happens to be opening.
+
+    The scope's connect has returned - its connection belongs to its client now - and the meter's connect
+    is inside its own window, held at a gate the test set. A callback that arrives from the scope's connect
+    there names a socket its client owns: it must be neither added to what a later Stop would close nor
+    ended on the spot. Two connects, two windows, two callbacks: the meter's window says nothing about the
+    scope's sockets."""
+    saved: dict[str, object] = {}
+    meter = type("Meter", (), {"entered": threading.Event(), "go": threading.Event()})()
+
+    @contextlib.contextmanager
+    def scope_connect(**kw):
+        saved["scope"] = kw["on_socket"]                    # kept, as a real client keeps its callbacks
+        yield FakeSource("hantek", "dso2d15")
+
+    @contextlib.contextmanager
+    def meter_connect(**kw):
+        saved["meter"] = kw["on_socket"]
+        meter.entered.set()                                 # the meter's window is open from here to its end
+        if not meter.go.wait(10.0):
+            raise AssertionError("the test never let the meter's connect finish")
+        yield FakeSource("fluke123", "fluke123")
+
+    w = LogWorker(connect_hantek=scope_connect, connect_fluke=meter_connect).start()
+    try:
+        w.start_log(definition(readings=(ReadingRef("hantek", "ch1.freq"),
+                                        ReadingRef("fluke123", "A.main"))), tmp_path / "logs")
+        assert meter.entered.wait(10.0), "the meter's connect never reached its own window"
+
+        straggler = WatchedSocket()
+        saved["scope"](straggler)                    # the scope's callback, arriving in the meter's window
+        assert straggler.shutdowns == 0, "a finished connect's callback shut down a socket of its client"
+        assert w._sockets == [], \
+            f"a finished connect's socket was taken over in another connect's window: {w._sockets}"
+        assert saved["scope"] is not saved["meter"], \
+            "both connects were handed the same callback: neither knows whose sockets it names"
+    finally:
+        meter.go.set()
+        w.stop_log()
         assert w.shutdown(5.0)
 
 
@@ -975,9 +1078,9 @@ def test_a_notice_published_at_the_looks_boundary_still_wakes_the_view(qtbot, tm
         qtbot.waitUntil(lambda: w.snapshot() is not None and w.snapshot().notice_events >= 1,
                         timeout=15_000)
 
-        source.release.clear()                              # nothing but this test publishes from here on:
-        source.entered.clear()                              # the producer is parked inside its next read
-        qtbot.waitUntil(lambda: source.entered.is_set(), timeout=15_000)
+        parks_before = source.parks                         # nothing but this test publishes from here on:
+        source.release.clear()                    # ... and the producer's next read says so by standing still
+        qtbot.waitUntil(lambda: source.parks > parks_before, timeout=15_000)
 
         entered, release = threading.Event(), threading.Event()
         w._notices = BoundaryQueue(entered, release, w._notices)
