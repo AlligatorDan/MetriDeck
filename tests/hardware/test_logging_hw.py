@@ -118,9 +118,8 @@ _CALIBRATE_JOIN_S = 180.0     # three rows of both instruments, at what this ben
 _PROBE_START_S = 90.0         # waiting for the log to reach a row it is sampling in
 _DOWNLOAD_JOIN_S = 300.0      # a full TrendPlot of both inputs at 1200 baud
 _SYNC_JOIN_S = 45.0           # one clock write and one clock read
-_RESTORE_JOIN_S = 120.0       # one restore attempt: drain, apply everything saved, and read it back
+_RESTORE_JOIN_S = 120.0       # one restore attempt: apply what is safe to write, and read everything back
 _LOG_START_JOIN_S = 120.0     # the log's own startup holds, before the row cadence applies
-_DRAIN_STALL_S = 10.0         # how long a waveform transfer may go quiet before it is taken as over
 
 GENERATOR_KEYS = tuple(key for key in SNAPSHOT_KEYS if key.startswith(":DDS"))
 # What a Hantek `measure` borrows while it works, and so what a log cut off in the middle of one can leave
@@ -230,6 +229,7 @@ class _Outcome:
     error: BaseException | None = None
     over: bool = False
     interrupted: BaseException | None = None
+    done_at: float | None = None        # monotonic time the worker's own `finally` ran
 
     @property
     def running(self) -> bool:
@@ -285,6 +285,7 @@ class _Guard:
             except BaseException as e:  # noqa: BLE001 - the main thread reports it, after it has recovered
                 out.error = e
             finally:
+                out.done_at = time.monotonic()
                 out.finished.set()
 
         out.worker = threading.Thread(target=run, name=what, daemon=True)
@@ -295,17 +296,21 @@ class _Guard:
               aborts: tuple[object, ...] = (), stop: Callable[[], None] | None = None) -> _Outcome:
         """Run one phase and wait for it at most `budget_s` seconds, in slices: a Ctrl-C lands in this thread
         and gets the same cancellation as a deadline, instead of landing inside `Thread.join`."""
+        deadline = time.monotonic() + budget_s     # fixed before the worker exists
         out = self.spawn(target, what)
-        deadline = time.monotonic() + budget_s
         try:
-            while not out.finished.wait(_JOIN_SLICE_S):
-                if time.monotonic() >= deadline:
-                    out.over = True         # decided at the deadline, whatever that worker does afterwards
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or out.finished.wait(min(_JOIN_SLICE_S, remaining)):
                     break
         except BaseException as e:          # noqa: BLE001 - Ctrl-C lands here, not in the worker
             out.interrupted = e
+        if out.running and time.monotonic() >= deadline:
+            out.over = True                 # decided at the deadline, whatever that worker does afterwards
         if out.running:                     # overrun or interrupt: the target may still be at the bench
             self.cancel(out, what, aborts=aborts, stop=stop)
+        if out.done_at is not None and out.done_at > deadline:
+            out.over = True                 # it did finish, but after its deadline: still an overrun
         if out.over:
             self.problems.append(f"{what} was still running {budget_s:g} s later and had to be cut off")
         if out.interrupted is not None:
@@ -332,10 +337,10 @@ class _Guard:
             out.over = True             # never finished: whoever asked keeps its failure, whatever it did next
         return out
 
-    @staticmethod
-    def _wait(out: _Outcome, seconds: float) -> None:
-        """Wait for a worker's own done signal in slices, and keep whatever interrupt arrives: a second
-        Ctrl-C must not skip the rest of the cleanup."""
+    def _wait(self, out: _Outcome, seconds: float) -> None:
+        """Wait for a worker's own done signal in slices, and keep whatever interrupt arrives - on the phase
+        and on the guard, so a Ctrl-C felt during any cleanup wait is re-raised at the end, never dropped. A
+        second Ctrl-C must not skip the rest of the cleanup."""
         deadline = time.monotonic() + seconds
         try:
             while not out.finished.wait(_JOIN_SLICE_S):
@@ -343,6 +348,7 @@ class _Guard:
                     return
         except BaseException as e:      # noqa: BLE001 - recorded here, re-raised once cleanup is done
             out.interrupted = out.interrupted or e
+            self.interrupt = self.interrupt or e
 
     # ---- connections -------------------------------------------------------------------------------------
 
@@ -398,7 +404,11 @@ class _Guard:
         def opened() -> None:
             client = open_client(name, cancel, sockets.append)
             with owner:                       # the caller may already have walked away from this open
-                box["late" if given_up[0] else "client"] = client
+                late = given_up[0]
+                if not late:
+                    box["client"] = client
+            if late:                          # nobody else will ever see it: this worker closes it, bounded
+                self.close(client, f"the late {name}")
 
         outcome = self.phase(opened, f"opening {name}", budget_s)
         with owner:
@@ -410,10 +420,7 @@ class _Guard:
             for sock in sockets:              # a `hello` still queued is ended by its socket going away
                 with contextlib.suppress(OSError):
                     sock.close()
-            self._wait(outcome, _CLOSE_JOIN_S)   # give a late client its chance to land and be closed
-            late = box.get("late")
-            if late is not None:
-                self.close(late, f"the late {name}")
+            self._wait(outcome, _CLOSE_JOIN_S)   # a late client lands and is closed by its own worker
             self.problems.append(f"could not open {name}: "
                                  f"{outcome.error or outcome.interrupted or 'it never came back'}")
         return client
@@ -642,66 +649,26 @@ def _journal_kinds(journal_path: Path) -> dict[str, int]:
 
 # ---- putting the instruments back ---------------------------------------------------------------------
 
-def _drain_before_writes(scope: Scope) -> str | None:
-    """Finish the waveform transfer still on the scope's wire, the way `Scope._acquire` does before it dares
-    to change the memory depth: this client's own abandoned capture first, then one waveform query to see
-    whether anything else is going, and that read to the end if it is.
-
-    Returns None when the wire is confirmed idle, or why it is not. Until then nothing may write
-    `:ACQuire:POINts` or `:RUNning`: a run-cycle after a depth change with the old transfer unfinished is the
-    jam of docs/hardware-notes.md section 8, and a depth write on its own leaves that transfer's cursor
-    alive. The hold the caller has taken is what bounds this: the service will not hand the scope to anyone
-    else while it runs, and the phase's own deadline ends it if the drain cannot be finished."""
-    try:
-        scope._finish_unfinished(_DRAIN_STALL_S)
-        scope._transfer_idle = False            # look at the wire, not at this client's own last transfer
-        scope._finish_transfer_in_progress(_DRAIN_STALL_S)
-    except BaseException as e:  # noqa: BLE001 - reported as an unconfirmed drain, never raised out of teardown
-        return f"the transfer still on the scope's wire could not be finished ({type(e).__name__}: {e})"
-    return None
-
-
-def _restore_acquisition(scope: Scope, saved: dict[str, str]) -> None:
-    """The memory depth and the run state, put back the library's own way: `_set_depth` waits for the depth to
-    read back, and `running` is the verified setter. Depth first, run state last, and only ever after a
-    confirmed drain - that is the order docs/hardware-notes.md section 8 says is safe."""
-    want_depth = int(float(saved[":ACQuire:POINts"]))
-    if scope._depth() != want_depth:
-        scope._set_depth(want_depth)
-    scope.running = saved[":RUNning"].strip().upper() not in ("0", "OFF")
-
-
-def _left_alone_words(note: str) -> str:
-    """Why the depth and the run state were not touched."""
-    return (f"{note}, so :ACQuire:POINts and :RUNning were left as they are: writing either of them with that "
-            "transfer unfinished is how the scope ends up answering only empty packets")
-
-
 def _apply_and_confirm(scope: Scope, saved: dict[str, str], name: str, keys: tuple[str, ...],
                        tell) -> str:
-    """One restore attempt, all of it inside one hold: the transfer on the wire finished, then the settings
-    that cannot cause a jam - the generator and the measurement panel - applied, and the memory depth and run
-    state only after a confirmed drain. Everything in `keys` is read back afterwards.
+    """One restore attempt, all of it inside one hold: the settings that cannot cause a jam - the generator
+    and the measurement panel - applied, and everything in `keys` read back.
+
+    The memory depth and the run state are only ever read back, never written here. A `measure` that finishes
+    puts both back itself; they can differ only when one was cut off mid-transfer, and then a depth write or a
+    run-cycle in front of the unfinished transfer is the jam of docs/hardware-notes.md section 8 - and nothing
+    a client of the service can see proves that transfer is over. So a difference there is reported, with the
+    recovery capture to run first, rather than written over.
 
     Returns CONFIRMED when the scope reports every one of them as it did before this test started, otherwise
     what is still not right, in words."""
     with _hold(scope):
-        drain_note = _drain_before_writes(scope)
         safe = {key: value for key, value in saved.items() if key not in ACQUISITION_KEYS}
         scope.apply_settings(safe)
-        deferred = "" if drain_note is None else _left_alone_words(drain_note)
-        if drain_note is None:
-            try:
-                _restore_acquisition(scope, saved)
-            except BaseException as e:  # noqa: BLE001 - those two settings stay unconfirmed, and say so
-                deferred = f"the memory depth and run state could not be put back ({type(e).__name__}: {e})"
         back = scope.settings(keys)
     wrong = _diff_settings(saved, back)
-    parts = [_wrong_words(wrong)] if wrong else []
-    if deferred:
-        parts.append(deferred)
-    if parts:
-        return "; ".join(parts)
+    if wrong:
+        return _wrong_words(wrong)
     tell(f"{name}: the saved settings are back and read back that way")
     return CONFIRMED
 
@@ -725,42 +692,43 @@ def _unconfirmed_words(outcome: _Outcome, note: Any) -> str:
 def _by_hand_words(saved: dict[str, str], keys: tuple[str, ...]) -> str:
     """How to put the scope's settings back by hand, in the order it is safe to do it.
 
-    `freescope-cli raw` sends what it is given and answers `ok` without checking anything, and a CLI that
-    cannot reach the service opens the scope over USB itself, so this is for an operator standing at the bench
-    with the FreeScope service running. The modulation depth/deviation header holds whichever modulation type
-    is selected - the snapshot keeps those values per type - so each type is selected before its value is
-    written, and the saved mode is left selected at the end. The depth and the run state come last, and only
-    after a capture at the depth the scope is left at has read out whatever is still on its wire."""
-    headers: list[str] = []
-    for key in keys:
-        header = key.partition("@")[0]
-        if header not in headers:
-            headers.append(header)
-    read_back = "; ".join(f'freescope-cli raw "{_query_cmd(header)}"' for header in headers)
+    Every command goes through `freescope-cli raw`, which sends what it is given and answers `ok` without
+    checking anything, so each write is followed by its own readback. A CLI that cannot reach the service
+    opens the scope over USB itself, so the text says the service has to be running. The modulation
+    depth/deviation header holds whichever modulation type is selected - the snapshot keeps one value per
+    type - so each type is selected, written and read back in turn, and the saved type is selected last.
 
-    writes: list[str] = []
+    The memory depth and the run state come last, after the recovery capture of docs/hardware-notes.md
+    section 8. Every waveform transfer this test starts is a 4K frame - `Scope.measure` reads 4000 points -
+    so a 4K capture is the one that reads out a transfer it left unfinished."""
+    def raw(cmd: str) -> str:
+        return f'freescope-cli raw "{cmd}"'
+
+    steps: list[str] = []
     mode = saved.get(MODE_TYPE_KEY)
     for key, value in saved.items():
         header, _, kind = key.partition("@")
-        if key in ACQUISITION_KEYS or header == MODE_TYPE_KEY:
+        if key in ACQUISITION_KEYS or header == MODE_TYPE_KEY or header not in keys:
             continue                    # the modulation type and the acquisition keys go in their own places
         if kind:
-            writes.append(f'freescope-cli raw "{_write_cmd(MODE_TYPE_KEY, kind)}"')
-        writes.append(f'freescope-cli raw "{_write_cmd(header, value)}"')
+            steps.append(raw(_write_cmd(MODE_TYPE_KEY, kind)))
+        steps.append(raw(_write_cmd(header, value)))
+        steps.append(f"{raw(_query_cmd(header))} (expect {value})")
     if mode is not None:
-        writes.append(f'freescope-cli raw "{_write_cmd(MODE_TYPE_KEY, mode)}"')
-    for key in ACQUISITION_KEYS:
-        if key in saved:
-            writes.append(f'freescope-cli raw "{_write_cmd(key, saved[key])}"')
-
-    depth = saved.get(":ACQuire:POINts", "4000")
-    recovery = ('check the depth the scope is left at (freescope-cli raw ":ACQuire:POINts?") and take a '
-                f"capture at that depth (freescope-cli capture --points <that depth>, which was {depth}) and "
-                "let it finish: that is how the rest of a transfer still on the wire is read out, per "
-                "docs/hardware-notes.md section 8. Write the depth or the run state before that and the scope "
-                "can be left answering only empty packets")
-    return (f"read them back with {read_back}; then {recovery}; then put them back with "
-            f"{'; '.join(writes)}")
+        steps.append(raw(_write_cmd(MODE_TYPE_KEY, mode)))
+        steps.append(f"{raw(_query_cmd(MODE_TYPE_KEY))} (expect {mode})")
+    text = ("With the FreeScope service running (freescope-cli status shows it; without it `raw` opens the "
+            "scope over USB directly), put these back one at a time, reading each back: " + "; ".join(steps))
+    acquisition = [key for key in ACQUISITION_KEYS if key in saved and key in keys]
+    if acquisition:
+        expect = ", ".join(f"{key} {saved[key]}" for key in acquisition)
+        text += ("; then, only if the depth or run state differs from what was saved (" + expect + "): first "
+                 "`freescope-cli capture --points 4k` and let it finish - every transfer this test started is "
+                 "4K, and that capture reads out one left unfinished (docs/hardware-notes.md section 8; if it "
+                 "only ever gets NoTrigger, the scope is jammed and section 8's recovery comes first). Only "
+                 "after that, " + "; ".join(f"{raw(_write_cmd(key, saved[key]))} then {raw(_query_cmd(key))}"
+                                            for key in acquisition))
+    return text
 
 
 def _restore_scope_settings(scope: Scope | None, fresh_open: Callable[..., Any], saved: dict[str, str],
@@ -896,11 +864,11 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
 
     Changes the Hantek's generator and everything `Scope.measure` borrows (`:MEASure:ENABle`, `:RUNning` and
     the depth it sets for its read), and puts all of that back and reads it back whatever happens, under the
-    same deadlines as the rest of the test. The generator and the measurement panel go back on their own; the
-    depth and the run state only once the waveform transfer still on the wire has been confirmed finished,
-    because a depth change or run-cycle in front of that is the jam of docs/hardware-notes.md section 8, and
-    if it cannot be confirmed those two are reported unconfirmed with the recovery capture to do first. A
-    restore starts on a fresh strict connection whenever any of this test's scope connections was cut off.
+    same deadlines as the rest of the test. The generator and the measurement panel are written back and read
+    back; the depth and the run state are only read back - a finished `measure` restores them itself, and
+    writing them in front of a transfer an aborted one left unfinished is the jam of docs/hardware-notes.md
+    section 8 - so a difference there is a failure naming the 4K recovery capture to run first. A restore
+    starts on a fresh strict connection whenever any of this test's scope connections was cut off.
     The meter is only read.
     """
     guard = _Guard(tell)
@@ -950,6 +918,8 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
             with _hold(gen_scope):
                 state = gen_scope.settings(GENERATOR_KEYS + MEASURE_KEYS)
                 saved.update(state)                         # from here the scope may have been changed
+                if setup_stopped.is_set():                  # told to stop while it waited for the hold or read
+                    raise AssertionError("the setup was stopped before it changed the scope")
                 _set_generator(gen_scope, tell)
             panel = state[":MEASure:ENABle"]
             tell(f"measurement panel was {panel}: the scope's screen is left as it was"
