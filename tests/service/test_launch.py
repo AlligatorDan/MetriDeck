@@ -462,30 +462,43 @@ def test_service_only_and_direct_are_opposite_ways_to_open():
         Scope.open(service_only=True, direct=True)
 
 
-def test_a_stop_between_a_lost_hello_and_the_retry_ends_the_open(tmp_path, monkeypatch,
-                                                                 no_service_and_no_usb):
-    """The token is looked at again as the retry queues its `hello`. A Stop that lands after the failed
-    `hello` - even one that lands while the reason for it is being weighed up, or during the retry's own
-    look for the service - ends the open instead of queueing a second `hello` behind it."""
+def test_a_stop_after_a_lost_hello_ends_the_open_before_the_retry_looks_again(tmp_path, monkeypatch,
+                                                                            no_service_and_no_usb):
+    """The token is looked at at the top of the retry, before the service is looked for again.
+
+    A lost `hello` is weighed up, and the retry's own look at the token is the last moment before the open
+    asks the service where it went. A Stop that lands there ends the open on the spot: the retry's discovery
+    - and the `hello` that would follow it - are never started behind a Stop."""
     import threading
 
     from freescope.service.client import RemoteTransport
 
-    cancel = threading.Event()
+    class WatchedToken(threading.Event):
+        """The Stop token with its asks counted. The test presses Stop at the second ask, which is the
+        retry's own look at the token; where the open looks for the service is what that tells us."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.asks = 0
+
+        def is_set(self):
+            self.asks += 1
+            if self.asks == 2:                    # the retry is about to look for the service again
+                super().set()                     # ... and that is when the Stop arrives
+            return super().is_set()
+
+    cancel = WatchedToken()
     ensures: list[int] = []
+    tries: list[int] = []
 
     def ensure(*a, **k):
         ensures.append(len(ensures) + 1)
-        if len(ensures) > 1:
-            cancel.set()                        # the Stop landed as the retry was getting under way
         return Endpoint(port=1, token="x", pid=os.getpid())
-
-    tries: list[int] = []
 
     def connect(endpoint, **k):
         tries.append(len(tries) + 1)
         if len(tries) == 1:
-            raise DsoError("lost connection to the scope service")     # the service idle-stopped
+            raise DsoError("lost connection to the scope service")     # as when the service idle-stops
         raise AssertionError("a `hello` was queued after the Stop")
 
     monkeypatch.setattr(launch, "ensure_service", ensure)
@@ -493,8 +506,40 @@ def test_a_stop_between_a_lost_hello_and_the_retry_ends_the_open(tmp_path, monke
     with pytest.raises(DsoError) as e:
         Scope.open(cancel=cancel, on_socket=lambda s: None)
     assert str(e.value) == "cancelled"
-    assert len(ensures) == 2 and len(tries) == 1, "a second `hello` was queued after the Stop"
+    assert cancel.asks == 2, f"the token was asked {cancel.asks} times: the test's moment never came"
+    assert len(ensures) == 1, "the retry looked for the service again after the Stop"
+    assert len(tries) == 1, "a second `hello` was queued after the Stop"
     assert no_service_and_no_usb.opened == []
+
+
+def test_a_stop_during_the_fallback_warning_never_opens_usb(tmp_path, monkeypatch, no_service_and_no_usb):
+    """The last look at the token is the one that matters here. A caller that keeps the legacy fallback
+    says in the log what it is about to do, and the Stop can land in that gap between saying it and doing
+    it: the open ends on the Stop, with the scope never taken off the service's hands."""
+    import logging
+    import threading
+
+    cancel = threading.Event()
+
+    def ensure(*a, **k):
+        raise DsoError("the scope service would not start")
+
+    class StopsTheWarning(logging.Handler):
+        """The Stop arrives at the very moment the open is explaining the fallback."""
+
+        def emit(self, record):
+            cancel.set()
+
+    monkeypatch.setattr(launch, "ensure_service", ensure)
+    handler = StopsTheWarning()
+    logging.getLogger("freescope").addHandler(handler)
+    try:
+        with pytest.raises(DsoError) as e:
+            Scope.open(cancel=cancel)
+    finally:
+        logging.getLogger("freescope").removeHandler(handler)
+    assert str(e.value) == "cancelled"
+    assert no_service_and_no_usb.opened == [], "USB was opened after the Stop arrived"
 
 
 def test_direct_open_ignores_cancel(tmp_path, monkeypatch, no_service_and_no_usb):

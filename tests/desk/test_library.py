@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -533,3 +534,28 @@ def test_a_group_without_an_id_is_not_labelled_a_log():
     assert library.group_mark({"id": stem}) == f"Log {stem}"
     assert library.is_log_group(GROUP) is False
     assert library.group_mark(GROUP) == "Capture all 09:30"
+
+
+def test_only_the_stem_a_log_names_its_files_by_is_labelled_a_log(tmp_path):
+    """A group is a log's when its id has the shape the log writer gives its files - the instant the log
+    started, then its name - so a stray word in a capture's group is not shown as a log, and a bench run's
+    hex id stays a bench run's whatever it looks like."""
+    from freescope.datalog.writer import reserve_stem
+
+    for stray in ("oops", "log", "capture", "???", "2026-11-18", "2026-11-18_0930", "2026-11-18_093015",
+                  "093015_Bench log", "2026-11-18_093015_", "2026-1-18_093015_Bench log",
+                  "2026-11-18 09:30:15 Bench log", "ffff_000000_deadbeef"):
+        assert library.is_log_group({"id": stray}) is False, stray
+        assert library.group_mark({"id": stray}) != f"Log {stray}", stray
+
+    # What the log writer really names its files by - and the "_2" it falls back to when that name is taken -
+    # is a log's. `TrendPlot` claims its stems the same way, so they are covered by these two.
+    started = datetime(2026, 11, 18, 9, 30, 15)
+    first, handle = reserve_stem(tmp_path, started, "Bench log")
+    handle.close()
+    second, handle2 = reserve_stem(tmp_path, started, "Bench log")
+    handle2.close()
+    assert (first, second) == ("2026-11-18_093015_Bench log", "2026-11-18_093015_Bench log_2")
+    for stem in (first, second):
+        assert library.is_log_group({"id": stem}) is True, stem
+        assert library.group_mark({"id": stem}) == f"Log {stem}", stem

@@ -30,7 +30,7 @@ from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
 from freescope.desk.log_tab import MAX_VIEW_NOTICES, STOP_ROWS, LogTab  # noqa: E402
-from freescope.desk.log_worker import MAX_NOTICES, LogWorker  # noqa: E402
+from freescope.desk.log_worker import MAX_NOTICES, LogState, LogWorker  # noqa: E402
 from freescope.errors import DsoError  # noqa: E402
 from freescope.instruments.models import MODELS  # noqa: E402
 
@@ -461,21 +461,25 @@ def test_pending_data_stays_bounded(qtbot, tmp_path):
 def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
     """A GUI that answers nothing for a second, or for ten, with a log outrunning its queue the whole time.
 
-    The log is already running - the source has answered a read - before the GUI thread stops answering
-    anything, and it ends on its own row limit, never on a Stop: so what the view shows when it comes back is
-    ordinary delivery, not a closing drain. At most one wake-up is ever queued; what the worker holds is one
-    row plus `MAX_NOTICES` notices and the count of everything else; and the view ends up showing the newest
-    row and the exact number of notices it missed."""
+    The log is already reading - the source has answered a read - before the GUI thread stops answering
+    anything, and it is still reading, held behind the source's own gate, when the view is looked at again:
+    what the person sees then is ordinary delivery, not a closing drain. During the stall the worker still
+    wakes the view - a busy view is not a view that hears nothing - but never more than once; what the
+    worker holds is one row plus `MAX_NOTICES` notices and the count of everything else; and the notice
+    lines the panel shows, together with the number it prints for the rest, account for every notice the
+    log has published - a number taken from the source, row by row, not from the worker."""
     config = DeskConfig(path=tmp_path / "cfg.json")
     config.logs_dir = tmp_path / "logs"
     library = Library(tmp_path / "captures")
-    source = FakeSource("hantek", "dso2d15", failing="no signal")
+    readings = len(MODELS["dso2d15"].readings)
+    source = FakeSource("hantek", "dso2d15", failing="no signal", gated=True)
     w = LogWorker(connect_hantek=connector(source)).start()
     try:
-        rec = Recorder(w)
+        sent: list[int] = []                        # every wake-up, counted as the worker sends it
+        w.pending.connect(lambda: sent.append(len(sent)), Qt.DirectConnection)
         tab = LogTab(library, config, w)
         tab.set_instruments([("hantek", "dso2d15")])
-        for ref in many_readings(len(MODELS["dso2d15"].readings)):     # every reading the scope has
+        for ref in many_readings(readings):                          # every reading the scope has
             tab.reading_checks[str(ref)].setChecked(True)
         tab.interval_spin.setValue(0.2)                                # the fastest the tab allows
         tab.stop_combo.setCurrentIndex(STOP_ROWS)                      # "For a number of rows"
@@ -484,34 +488,61 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
         tab.start_button.click()
 
         assert source.entered.wait(15.0), "the log never started reading"   # ready, and the GUI is still ours
+        source.release.set()                # reads answer as they come: the log runs on its own from here
+        woke_before = len(sent)
         time.sleep(stall_s)                                        # the GUI thread answers nothing at all
-        assert len(rec.wakeups) <= 1, f"{len(rec.wakeups)} wake-ups queued during a {stall_s} s stall"
+        woke = len(sent) - woke_before
+        assert woke >= 1, f"the log published for {stall_s} s and the view was woken not once"
+        assert woke <= 1, f"{woke} wake-ups queued during a {stall_s} s stall"
 
-        stalled = w.snapshot()                                     # what the worker held while nobody looked
+        source.release.clear()                        # the log stays alive, but its next read waits here
+        parked_after = source.reads
+        deadline = time.monotonic() + 15.0
+        while source.reads == parked_after and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert source.reads > parked_after or w.snapshot().finished is None, \
+            "the log stopped reading during the stall"
+        published = (source.reads - 1) * readings     # every read that answered said one notice per reading
+        assert published > MAX_NOTICES, (
+            f"only {published} notices in {stall_s} s: the queue never overflowed")
+
+        stalled = w.snapshot()                        # what the worker held while nobody looked
+        assert stalled.finished is None, "the log ended during the stall: nothing is live to check"
         assert stalled.rows >= 2, f"only {stalled.rows} rows ran in {stall_s} s: the test proves nothing"
-        assert stalled.notice_events > MAX_NOTICES, (
-            f"only {stalled.notice_events} notices in {stall_s} s: the queue never overflowed")
+        assert stalled.notice_events == published, "the log did not say what the source published"
         assert len(stalled.notices) <= MAX_NOTICES
         assert stalled.dropped == stalled.notice_events - len(stalled.notices)
 
-        # The view comes back on its own - the worker's wake-up, the tab's timer, one look - and shows the
-        # newest row it was given while the log is still running.
+        # The view comes back on its own - the worker's wake-up, the tab's timer, one look at a time - and
+        # while the log still runs its panel accounts for every notice the source has published.
         qtbot.waitUntil(lambda: tab.row_count() >= stalled.rows, timeout=10_000)
-        assert tab.latest_row() >= stalled.rows - 1                # that row, or a newer one: still logging
+        assert w.snapshot().finished is None, "the log ended before the view caught up: this is a closing look"
+        assert tab.latest_row() == stalled.rows - 1                # the newest row it was given, still logging
         assert tab.rows_label.text() == f"{tab.row_count()} rows"
-        assert tab.notices_missed() > 0, "the view says it missed nothing"
+        shown, printed = _shown(tab), _printed_missed(tab)
+        assert printed is not None and printed > 0, "the view says it missed nothing"
+        assert len(shown) + printed == published, \
+            f"the panel accounts for {len(shown) + printed} notices, and the log published {published}"
+        # What the view has is the tail the worker kept: the queue holds `MAX_NOTICES` and dropped the rest
+        # before they ever got here, and nothing more can arrive while the source is held at its gate.
+        assert len(shown) == len(stalled.notices), "the view is not showing the whole tail the worker held"
+        assert len(shown) <= MAX_VIEW_NOTICES
+        assert any("more" in line for line in tab.notice_lines())  # the missed ones are said out loud
 
-        # Then the log ends by itself, and the view's totals are exactly the log's: what it holds plus what
-        # it says it missed is every notice the log published.
+        # Then the log ends by itself, on its row limit, and the panel still accounts for all of it.
+        source.release.set()
         qtbot.waitUntil(lambda: w.snapshot().finished == "rows", timeout=30_000)
         final = w.snapshot()
-        assert final.rows == 70 and final.notice_events == 70 * len(MODELS["dso2d15"].readings)
+        assert final.rows == 70, f"the log ended after {final.rows} rows"
         qtbot.waitUntil(lambda: tab.row_count() == final.rows, timeout=10_000)
         assert tab.latest_row() == final.rows - 1                  # the newest row, not the one it missed
         assert tab.held_notices() == tab.held_notices()[-MAX_VIEW_NOTICES:]
-        assert tab.notices_missed() + len(tab.held_notices()) == final.notice_events
-        assert any("more" in line for line in tab.notice_lines())  # the missed ones are said out loud
+        shown, printed = _shown(tab), _printed_missed(tab)
+        assert len(shown) + printed == final.notice_events, \
+            f"the panel accounts for {len(shown) + printed} of the {final.notice_events} this log said"
+        assert len(shown) == MAX_VIEW_NOTICES - 1      # the list is full, and its summary line takes a slot
     finally:
+        source.release.set()
         w.stop_log()
         assert w.shutdown(5.0)
 
@@ -558,9 +589,6 @@ def test_notices_capped(qtbot, tmp_path):
         def is_logging(self) -> bool:
             return True
 
-        def drain(self) -> None:
-            pass
-
         def snapshot(self):
             return type("Snap", (), {
                 "rows": 600, "row": {"row": 599, "time": "2026-12-02T04:23:43.000+00:00",
@@ -578,6 +606,91 @@ def test_notices_capped(qtbot, tmp_path):
     lines = tab.notice_lines()
     assert len(lines) <= 500
     assert any("journal" in line for line in lines)
+
+
+class ScriptedWorker(QObject):
+    """A log worker that hands over exactly what the test scripted, one look at a time: the notices this
+    look brings, how many the worker's own queue had already dropped, and how many this log has said in
+    all. What the view makes of each look is then a matter of arithmetic the test can do on its own."""
+
+    finished = Signal(str)
+    pending = Signal()
+
+    def __init__(self, looks: list[LogState]) -> None:
+        super().__init__()
+        self.looks = list(looks)
+        self._last = looks[-1] if looks else None
+
+    def is_logging(self) -> bool:
+        return True
+
+    def take(self):
+        return self.looks.pop(0) if self.looks else None
+
+    def snapshot(self):
+        return self._last
+
+
+def _look(count: int, dropped: int, total: int) -> LogState:
+    """One look at a log that has said `total` notices, `dropped` of them before they ever reached the
+    view, and is now handing over `count` of them."""
+    return LogState(rows=total, row={"row": total - 1, "time": "2026-12-02T04:23:43.000+00:00",
+                                     "elapsed_s": 120.0, "values": {"hantek.ch1.freq": 1.0}},
+                    notices=tuple(f"row {n}: no reading" for n in range(total - count, total)),
+                    dropped=dropped, notice_events=total, elapsed_s=120.0, finished=None)
+
+
+def _printed_missed(tab: LogTab) -> int | None:
+    """The number the panel actually prints on its "more" line, or None when there is no such line."""
+    for line in tab.notice_lines():
+        if "more (" in line:
+            return int(line.split("more (")[0].split()[-1])
+    return None
+
+
+def _shown(tab: LogTab) -> list[str]:
+    """The notice lines on screen: what the panel shows, with its own "more" line left out."""
+    return [line for line in tab.notice_lines() if "more (" not in line]
+
+
+def test_the_more_line_counts_the_notice_its_own_line_hides(qtbot, tmp_path):
+    """A list 500 long and a log that said 501: the "more" line takes a slot in that list, so the number it
+    prints is everything the person cannot see - including the one notice that slot pushed out - and the
+    lines on screen and that number add up to what the log published."""
+    config = DeskConfig(path=tmp_path / "cfg.json")
+    tab = LogTab(Library(tmp_path / "captures"), config, ScriptedWorker([_look(501, 0, 501)]))
+    tab.set_instruments([("hantek", "dso2d15")])
+    tab.drain()
+
+    assert len(tab.notice_lines()) == MAX_VIEW_NOTICES, "the panel is not a full list"
+    shown = _shown(tab)
+    assert len(shown) == MAX_VIEW_NOTICES - 1        # one slot is the "more" line, not a notice
+    printed = _printed_missed(tab)
+    assert printed == 2, f"the panel says {printed} more; it is showing {len(shown)} of 501"
+    assert len(shown) + printed == 501
+
+
+def test_a_missed_count_mixing_queue_drops_and_its_own_evictions(qtbot, tmp_path):
+    """Two looks: the worker's queue dropped some notices before they got here, and this list let go of
+    older ones itself. The number printed is every notice not on screen, and the lines on screen plus that
+    number are everything the log said."""
+    config = DeskConfig(path=tmp_path / "cfg.json")
+    # 400 notices arrive whole, then 300 more with 250 dropped on the way: 950 said in all.
+    tab = LogTab(Library(tmp_path / "captures"), config,
+                 ScriptedWorker([_look(400, 0, 400), _look(300, 250, 950)]))
+    tab.set_instruments([("hantek", "dso2d15")])
+
+    tab.drain()                                      # nothing missed yet: 400 lines, no summary
+    assert _printed_missed(tab) is None
+    assert len(_shown(tab)) == 400
+
+    tab.drain()
+    shown = _shown(tab)
+    assert len(shown) == MAX_VIEW_NOTICES - 1        # the list is full and the summary line takes a slot
+    printed = _printed_missed(tab)
+    assert printed == 451, f"the panel says {printed} more; it shows {len(shown)} of 950"
+    assert len(shown) + printed == 950               # 250 dropped + 200 evicted + 1 hidden by the line
+    assert tab.notices_missed() == printed, "what the panel prints and what the view reports differ"
 
 
 # ---- the window, a running log, and closing ------------------------------------------------------------
@@ -614,9 +727,6 @@ class StubLogWorker(QObject):
     def take(self):
         """The one look at that nothing."""
         return self.snapshot()
-
-    def drain(self) -> None:
-        pass
 
     def shutdown(self, timeout_s: float = 10.0) -> bool:
         self.calls.append("shutdown")

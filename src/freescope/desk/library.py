@@ -23,6 +23,9 @@ TMP_PREFIX = ".capture-tmp-"
 # one Capture all (a Capture across every instrument): its folder, and what an id of one may look like
 GROUPS_DIR = "groups"
 _GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
+# a log's own group id: the stem `datalog.writer.reserve_stem` claims for a log's three files - the instant
+# it started, then its name (never empty), then "_2", "_3", ... when that name was already taken
+_LOG_STEM = re.compile(r"\d{4}-\d{2}-\d{2}_\d{6}_.+\Z")
 
 
 def _normalize_manifest(data: object) -> dict | None:
@@ -53,14 +56,19 @@ def is_log_group(group: dict | None) -> bool:
     file stem ("2026-11-18_093015_Bench log"), which is never the hex id a bench run is named by. A log
     writes no manifest of its own, so this is how the Library knows what such a row came from.
 
-    It takes an id to say so: a capture whose group is missing, empty or damaged belongs to no log, and
-    should not be labelled as one."""
+    It takes an id of that shape to say so: a capture whose group is missing, empty or damaged belongs to
+    no log, and neither does one whose group names something nobody wrote. The shape is the log writer's
+    own (`datalog.writer.reserve_stem`, which `TrendPlot` uses too): the instant the log started, then its
+    name, then "_2", "_3", ... if that name was taken. A bench run's hex id is asked about first and stays
+    a bench run's, which is what the manifest lookup beside it depends on."""
     if group is None:
         return False
     ident = group.get("id")
     if not isinstance(ident, str) or not ident.strip():
         return False
-    return _GROUP_ID.match(ident) is None
+    if _GROUP_ID.match(ident):
+        return False                                    # a bench run's id, whatever else it looks like
+    return _LOG_STEM.match(ident) is not None
 
 
 def group_mark(group: dict | None) -> str:

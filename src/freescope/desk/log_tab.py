@@ -334,15 +334,23 @@ class LogTab(QWidget):
         if self.table.rowCount() > MAX_VIEW_ROWS:       # the CSV keeps every row; the view keeps the last
             self.table.removeRow(0)
 
+    def _displayed_notices(self) -> list[str]:
+        """The notices the panel shows, oldest first. The "more" line is a line of its own in the same
+        room, so when the list is full one notice has to give way to it: what is on screen is decided
+        here, once, and the count of what is not follows from it."""
+        if len(self._notices) + 1 <= MAX_VIEW_NOTICES:
+            return list(self._notices)
+        return list(self._notices[-(MAX_VIEW_NOTICES - 1):])
+
     def _paint_notices(self) -> None:
-        """The notices this tab still holds, and a line saying how many it never got to see: the log's
-        journal has every one of them, which is why the view is allowed to forget. That count is exact -
-        everything this log said, minus what this list is still holding - so it covers both the notices the
-        worker's queue dropped before they ever reached the view and the ones this list let go of itself."""
-        lines = list(self._notices)
-        missed = self.notices_missed()
+        """The notices this tab is showing, and a line saying how many it is not: the log's journal has
+        every one of them, which is why the view is allowed to forget. That number is the gap between what
+        the log has published and what this panel actually has room for - so it covers the notices the
+        worker's queue dropped before they ever reached the view, the ones this list let go of itself, and
+        the one its own summary line pushes out."""
+        lines = self._displayed_notices()
+        missed = self._notices_total - len(lines)
         if missed:
-            lines = lines[-(MAX_VIEW_NOTICES - 1):]
             lines.insert(0, f"… {missed} more (older notices are in the log's journal)")
         self.notice_view.setPlainText("\n".join(lines))
 
@@ -354,9 +362,10 @@ class LogTab(QWidget):
         return list(self._notices)
 
     def notices_missed(self) -> int:
-        """How many of this log's notices the view is not showing - dropped on the way over, or let go of
-        by the list itself. `notices_missed() + len(held_notices())` is everything the log has published."""
-        return max(0, self._notices_total - len(self._notices))
+        """How many of this log's notices the panel is not showing: dropped on the way over, let go of by
+        the list itself, or pushed out by the line that says so. It is the number the panel prints, and
+        `notices_missed() + len(displayed notices)` is everything the log has published."""
+        return max(0, self._notices_total - len(self._displayed_notices()))
 
     def row_count(self) -> int:
         return self._rows

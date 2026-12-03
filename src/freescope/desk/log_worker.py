@@ -173,12 +173,16 @@ class LogWorker(QObject):
     def stop_log(self) -> None:
         """End the log. Safe from any thread and at any moment: it sets the stop token and closes the
         sockets of a connect that has not finished, which is how a blocked `hello` notices. An instrument
-        that is already connected is not touched: its own client ends that session."""
+        that is already connected is not touched: its own client ends that session.
+
+        Detaching those sockets and shutting them down are one operation, under the lock the connect's
+        handover needs: a connector that finishes while Stop has the list cannot have its client's fresh
+        connection cut from under it, because the handover simply waits until Stop is done with it."""
         self.stop_event.set()
         with self._socket_lock:
             socks, self._sockets = self._sockets, []
-        for sock in socks:
-            self._close(sock)
+            for sock in socks:
+                self._close(sock)
 
     @staticmethod
     def _close(sock: socket.socket) -> None:
@@ -191,14 +195,15 @@ class LogWorker(QObject):
 
     def _track(self, sock: socket.socket) -> None:
         """A socket of a connect that has not returned yet: `stop_log()`'s to close, because that connect
-        is blocked on it. A socket handed over after that belongs to the instrument's own client and is
-        left alone, and one handed over after a Stop is closed here, under the same lock `stop_log()` took
-        the list under - so a Stop and a registration can never pass each other by."""
+        is blocked on it. A socket named outside that window - a connector whose connect has already
+        returned, whatever Stop has done since - belongs to that instrument's client and is left alone.
+        The window is asked about first, before anything is done on Stop's account, and the answer and the
+        list are held under the same lock `stop_log()` closes under."""
         with self._socket_lock:
+            if not self._connecting:
+                return
             if self.stop_event.is_set():
                 self._close(sock)
-                return
-            if not self._connecting:
                 return
             self._sockets.append(sock)
 
@@ -271,9 +276,16 @@ class LogWorker(QObject):
             except _Cancelled:
                 reason = "stopped"
             except BaseException as e:                # noqa: BLE001 - the log ends, and says why, in the view
-                reason = "stopped" if self.stop_event.is_set() else f"failed: {_in_words(e)}"
-                self._notice(_in_words(e))
-                log.warning("log: could not start: %s", _in_words(e))
+                # The reason is settled from what the exception *is* before any words are asked for it:
+                # describing a failure can raise something of its own - even a Ctrl-C - and a log that was
+                # never stopped must not be left saying "stopped" because its description went wrong. Then
+                # one safely formed message is used for the notice, the warning and the reason alike.
+                reason = "stopped" if self.stop_event.is_set() else f"failed: {type(e).__name__}"
+                words = _in_words(e)
+                if reason != "stopped":
+                    reason = f"failed: {words}"
+                self._notice(words)
+                log.warning("log: could not start: %s", words)
         finally:
             self._finish(reason)                      # after the stack has unwound: closed, and told, once
 
@@ -366,12 +378,6 @@ class LogWorker(QObject):
             self._wake = True
         self.pending.emit()
 
-    def drain(self) -> None:
-        """The view has taken what was there: another wake-up may now be sent. `take()` does this itself,
-        in the same locked operation that hands the data over, so a view should call that instead."""
-        with self._lock:
-            self._wake = False
-
     def take(self) -> LogState | None:
         """What the view has not seen yet: the newest row, the notices since the last look, and how many
         fell out of the queue between looks. The notices and that count are consumed, and the wake flag is
@@ -407,10 +413,12 @@ class _Cancelled(Exception):
 
 def _in_words(e: BaseException) -> str:
     """A failure in the words the Log tab shows. Some failures cannot be asked for their text; their kind
-    is the next best thing, and a log that cannot be described still has to end and say so."""
+    is the next best thing, and a log that cannot be described still has to end and say so. Asking is done
+    once and can raise nothing itself: a `__str__` that throws - even a KeyboardInterrupt of its own - is
+    answered by the kind, not by a second failure on the way to the first one's report."""
     try:
         return str(e) or type(e).__name__
-    except Exception:                                   # noqa: BLE001 - a failure with no words to give
+    except BaseException:                             # noqa: BLE001 - a failure with no words to give
         return type(e).__name__
 
 

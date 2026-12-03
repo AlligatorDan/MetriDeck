@@ -708,8 +708,10 @@ class Scope:
         is blocked - on the discovery read, on starting the service, or on a `hello` queued for the scope -
         by setting `cancel` and closing every socket `on_socket` was given. A cancelled open raises
         `DsoError("cancelled")`, and cancellation is never a reason to fall back: neither to opening USB
-        directly nor to trying the service again. A `direct` open asks the service nothing, so it ignores
-        both.
+        directly nor to trying the service again. So the token is looked at again at the top of the retry,
+        before the service is looked for a second time, and once more immediately before a fallback open -
+        the moment between saying what is about to happen and doing it. A `direct` open asks the service
+        nothing, so it ignores both.
 
         `service_only=True` is for a program that has no business holding the scope itself - a log, which
         is written row by row while other clients take their turns. There is no fallback to USB for it at
@@ -735,6 +737,11 @@ class Scope:
         from .service.client import RemoteTransport
         watched = {} if cancel is None and on_socket is None else {"cancel": cancel, "on_socket": on_socket}
         for attempt in range(2):
+            if attempt:
+                # The top of the retry, before the service is looked for again: finding it is not what
+                # notices a Stop, and neither a second discovery nor the `hello` behind it belongs after
+                # one.
+                check_cancel(cancel)
             try:
                 ep = launch.ensure_service(**watched)
             except (DsoError, OSError) as e:      # OSError: e.g. the service dir can't be created
@@ -744,11 +751,12 @@ class Scope:
                 if service_only:                  # a log does not take the scope for itself: the service's
                     raise DsoError(f"no scope service: {e}") from e
                 log.warning("scope service unavailable (%s); opening USB directly", e)
-                return cls(VisaTransport.open(resource, timeout_ms), strict=strict)
-            if attempt:
-                # Entering the retry: the token is looked at again here, because finding the service again
-                # is not what notices a Stop - and a `hello` must not be queued behind one.
+                # The last look, immediately before the fallback: what the warning says and what the next
+                # statement does are two different moments, and a Stop that lands between them - the person
+                # pressing Stop while the open is still explaining itself - ends the open rather than
+                # taking the scope off the service's hands.
                 check_cancel(cancel)
+                return cls(VisaTransport.open(resource, timeout_ms), strict=strict)
             try:
                 t = RemoteTransport.connect(ep, name=name or Path(sys.argv[0]).stem or "python", kind=kind,
                                             share=share, resource=resource, wait_s=wait_s,
