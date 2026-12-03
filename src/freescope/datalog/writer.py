@@ -206,10 +206,15 @@ class CsvLogWriter:
         self._damaged = False
         self._created: list[Path] = []               # only what this instance's own exclusive creates made
         self._stopped: str | None = None
-        # how the log ended, as its own files say it: None until `close`, then the runner's reason
-        # (`rows`, `stopped`, `interrupted`, `write error: …`) or `failed to start`. Whoever reports the log
-        # to a person reads this, so the window and the sidecar never give two different endings for one run.
+        # how the log ended, as its own files say it: the runner's reason (`rows`, `stopped`, `interrupted`,
+        # `write error: …`) or `failed to start`, and only once `close` has written it into the sidecar.
+        # Whoever reports the log to a person reads this, so the window and the sidecar never give two
+        # different endings for one run.
         self.stop_reason: str | None = None
+        # ... and what the run ended as whether or not that ever reached the sidecar: `close` knows the
+        # ending before the last write that carries it, and an ending that was never published is still the
+        # run's ending - it is just not one its files can be checked against.
+        self.ending: str | None = None
         self._last_sidecar_s: float | None = None
         self._state = _State(instruments={instrument: {"model": getattr(source, "model", ""),
                                                        "identity": "", "settings_at_start": {}}
@@ -353,14 +358,16 @@ class CsvLogWriter:
 
     # ---- the sidecar ---------------------------------------------------------------------------------------
 
-    def _sidecar_dict(self) -> dict:
+    def _sidecar_dict(self, stop_reason: str | None = None) -> dict:
+        """The sidecar as one write sees it. `stop_reason` is the ending that write carries: the run's, when
+        `close` publishes it, and nothing at all while the run is still going on."""
         state = self._state
         instruments = {instrument: {"model": entry["model"], "identity": entry["identity"],
                                     "settings_at_start": dict(entry["settings_at_start"])}
                        for instrument, entry in state.instruments.items()}
         return {"format": 1, "name": self.definition.name, "definition": self.definition.to_json(),
                 "instruments": instruments, "started": self.started.isoformat(),
-                "stopped": self._stopped, "stop_reason": self.stop_reason, "rows": state.rows,
+                "stopped": self._stopped, "stop_reason": stop_reason, "rows": state.rows,
                 "counts": dict(state.counts),
                 "recent": {kind: [dict(event) for event in events]
                            for kind, events in state.recent.items()},
@@ -402,17 +409,22 @@ class CsvLogWriter:
                 pass
 
     def close(self, reason: str, error: BaseException | None = None) -> None:
-        """Finish the log: close CSV and journal, then rewrite the sidecar with the stop. If that
-        final rewrite fails, the previous sidecar stays and the original error (if any) is raised."""
+        """Finish the log: close CSV and journal, then rewrite the sidecar with the stop. If that final
+        rewrite fails, the previous sidecar stays and the original error (if any) is raised.
+
+        `stop_reason` is what the sidecar on disk says, so it waits for that write; `ending` is what the run
+        ended as either way. A Ctrl-C in the last write leaves the two apart, and a window that reported the
+        ending the files never got would be claiming something nobody can check."""
         if self._closed:
             return
         self._closed = True
         self._stopped = datetime.now().astimezone().isoformat(timespec="seconds")
-        self.stop_reason = reason
+        self.ending = reason
         self._close_files()
         try:
-            write_json_atomic(self.sidecar_path, self._sidecar_dict())
+            write_json_atomic(self.sidecar_path, self._sidecar_dict(reason))
         except OSError as e:
             if error is not None:
                 raise error from e
             raise LogWriteError(f"writing the final sidecar {self.sidecar_path}: {e}") from e
+        self.stop_reason = reason

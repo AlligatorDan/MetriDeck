@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import logging
 import os
 import socket
 import threading
@@ -969,6 +970,40 @@ def test_a_write_that_is_interrupted_still_ends_the_log_once(qtbot, worker, benc
     # the exact word the log ended with, not the kind of exception that happened to be on its way out: a
     # Ctrl-C mid-write is an interrupted log in its sidecar and in the window alike
     assert rec.finished[0] == sidecar["stop_reason"] == "interrupted", rec.finished
+
+
+def test_a_log_that_never_published_its_ending_does_not_report_one(qtbot, worker, bench, tmp_path,
+                                                                   monkeypatch, caplog):
+    """Ctrl-C in the last sidecar write, after the run reached its row limit: the rows, the journal and the
+    last good sidecar are all on disk, and that sidecar says nothing about how the run ended. The window read
+    `writer.stop_reason`, which `close` had set before that write, and told the person the log reached its
+    limit - an ending its own files never recorded, and one they could never be checked against."""
+    from freescope.datalog import writer as writer_module
+
+    real_atomic = writer_module.write_json_atomic
+
+    def interrupted_final_write(path, data):
+        """Only the write that carries an ending: the periodic rewrites and the journal are untouched."""
+        if isinstance(data, dict) and data.get("stop_reason") is not None:
+            raise KeyboardInterrupt("ctrl-c publishing the ending")
+        return real_atomic(path, data)
+
+    monkeypatch.setattr(writer_module, "write_json_atomic", interrupted_final_write)
+    w = worker()
+    rec = Recorder(w)
+    with caplog.at_level(logging.WARNING, logger="freescope.desk"):
+        w.start_log(definition(max_rows=3), tmp_path / "logs")
+        qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+    assert len(rec.finished) == 1, f"the view heard about this log {len(rec.finished)} times"
+    csv = log_files(tmp_path / "logs")
+    assert len(csv) == 1
+    sidecar = json.loads(csv[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["stop_reason"] is None, "the last good sidecar was overwritten"
+    assert sidecar["rows"] >= 1                        # the rows it did write are still there
+    assert rec.finished[0] != "rows", rec.finished     # the limit it reached is not what its files say
+    assert rec.finished[0].startswith("failed") and "ctrl-c" in rec.finished[0], rec.finished
+    said = [r.getMessage() for r in caplog.records if "never got" in r.getMessage()]
+    assert said == ["log: ended as rows, which its sidecar never got: ctrl-c publishing the ending"], said
 
 
 def test_a_failure_that_cannot_be_described_still_ends_the_log_once(qtbot, worker, bench, tmp_path):

@@ -312,6 +312,10 @@ class LogWorker(QObject):
                 self._notice(words)
                 if writer is None:
                     log.warning("log: could not start: %s", words)
+                elif writer.stop_reason is None and writer.ending not in (None, _STARTUP_ENDING):
+                    # the run ended one way and its sidecar never got to say so: the files on disk are the
+                    # last good ones, and this is the only place that ending is written down at all
+                    log.warning("log: ended as %s, which its sidecar never got: %s", writer.ending, words)
                 else:
                     log.warning("log: ended as %s: %s", reason, words)
         finally:
