@@ -81,12 +81,16 @@ def _repeats(reading: datetime) -> bool:
     on that reading cannot say when it happened. Only the platform's own conversion knows the difference: the
     answer it gives for the two readings of one face has two different offsets, and the face comes back
     unchanged. An hour the clock skips gives two different faces back, which is a different thing, and the
-    tolerance on the two clocks already covers it."""
+    tolerance on the two clocks already covers it.
+
+    The two readings are asked for by fold, not taken from the reading it was handed: `datetime.now()` marks the
+    second time round with `fold` 1 itself, and a face compared only with itself finds one offset and looks like
+    an ordinary hour - an hour away from when it was."""
     if reading.tzinfo is not None:
         return False
-    first, second = reading.astimezone(), reading.replace(fold=1).astimezone()
+    first, second = reading.replace(fold=0).astimezone(), reading.replace(fold=1).astimezone()
     return (first.utcoffset() != second.utcoffset()
-            and _face(first) == _face(second) == reading)
+            and _face(first) == _face(second) == reading.replace(fold=0))
 
 
 def _instant(meter_when: datetime, anchor: datetime, meter_now: datetime) -> datetime:

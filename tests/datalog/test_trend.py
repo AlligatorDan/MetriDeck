@@ -758,17 +758,22 @@ def test_a_stat_time_the_record_meets_on_several_days_certs_no_date(tmp_path):
 
 
 @pytest.mark.skipif(REPEATED_PC_FACE is None, reason="this machine's clock never repeats an hour")
-def test_a_pc_reading_in_the_hour_its_own_clock_repeats_keeps_the_meter_s_times(tmp_path):
+@pytest.mark.parametrize("fold", [0, 1], ids=["first time round", "second time round"])
+def test_a_pc_reading_in_the_hour_its_own_clock_repeats_keeps_the_meter_s_times(tmp_path, fold):
     """The hour this computer's clock change hands back is one reading of its own wall clock that cannot be
     tied to one instant: `datetime.now()` says 01:30 twice in a night and does not say which time round. The
     meter's face and this computer's agree exactly, so nothing else here can tell the two apart either, and an
     hour is far too much to pick by guesswork: the rows keep the meter's own times and say so, with
-    `elapsed_s` - which neither clock has to be believed for - carrying the spacing."""
+    `elapsed_s` - which neither clock has to be believed for - carrying the spacing.
+
+    The second time round arrives with `fold` already 1 on this platform, so both readings of the face have to
+    be asked for by fold: a face taken at its own fold compares with itself, finds one offset, and the log
+    anchors an hour away from when it happened."""
     a = record("A", step_s=120.0, meter_start=REPEATED_PC_FACE, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
     meter = FakeMeter({"A": a}, stats(), REPEATED_PC_FACE)          # the two faces read the same
     told: list[str] = []
 
-    path = save(meter, tmp_path, "A", pc_now=REPEATED_PC_FACE, notices=told)
+    path = save(meter, tmp_path, "A", pc_now=REPEATED_PC_FACE.replace(fold=fold), notices=told)
 
     assert [row[0] for row in table(path)[1:]] == [
         f"{REPEATED_PC_FACE.isoformat()}.000", f"{(REPEATED_PC_FACE + timedelta(seconds=120)).isoformat()}.000"]
