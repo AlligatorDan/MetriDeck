@@ -8,7 +8,7 @@ the flags below: they are read where the shared code has a rule for them.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from .codec import Framing
@@ -18,6 +18,23 @@ def _model_field_is(identity: str, wanted: str) -> bool:
     """True when the first `;` field of an `ID` reply names this model: the only identity check that can be
     made before the meter is opened, and the one every Fluke family answers in the same shape."""
     return identity.split(";")[0].strip().upper() == wanted
+
+
+def _series_190_ii_is(identity: str, last_digit: str) -> bool:
+    """True when the first `;` field of an `ID` reply names a Fluke 190 Series II whose type number ends in
+    `last_digit`.
+
+    The 2012 reference names the Series II instruments by type numbers of that shape - `Fluke-190-502`,
+    `Fluke-190-504` (p. 5) - and the last digit is the number of channels, which is why the two-channel and
+    four-channel profiles accept different endings and a `FLUKE 199C` (a 190-family meter of an older series,
+    three digits and a letter) answers neither. The reference never shows an `ID` reply for a Series II, so
+    both the spelling of the family name and the type number are an **assumption to verify on hardware**: a
+    Series II is accepted here by its first field starting with "FLUKE 190-" (the hyphen the reference writes
+    after the family name is allowed for) and ending with the channel count."""
+    field = identity.split(";")[0].strip().upper()
+    if field.startswith("FLUKE-190-"):
+        field = "FLUKE 190-" + field[len("FLUKE-190-"):]
+    return field.startswith("FLUKE 190-") and field.endswith(last_digit)
 
 
 @dataclass(frozen=True)
@@ -81,10 +98,63 @@ PROFILE_123 = FlukeProfile(
 )
 
 
+# A Fluke 190 Series II (the 2012 reference's "190-series-II": type numbers like `Fluke-190-502`). Its numbers
+# are the reference's own; where it says nothing, the profile says so and the shared code refuses the feature
+# by name rather than doing the 123's thing. The four-channel shape is the one the plan's structure needs -
+# inputs C and D, and their traces - and the two-channel one below is what is on the bench (ruling R5).
+PROFILE_190_II = FlukeProfile(
+    model_id="fluke190",
+    display_name="Fluke 190 Series II",
+    id_match=lambda identity: _series_190_ii_is(identity, "4"),
+
+    inputs=("A", "B", "C", "D"),
+    normal_trace={"A": 10, "B": 20, "C": 50, "D": 60},     # p. 41: scope trace, by input
+    minmax_trace={},                                       # p. 41: ScopeRecord reuses 10/20/50/60, so a
+                                                            # min/max record is not asked for by number: refused
+    trend_trace={"A": 11, "B": 21, "C": 31, "D": 41},       # p. 41: TrendPlot, by input
+    reading_fields={"R1": 11, "R2": 21, "R3": 31, "R4": 41},  # pp. 29-31: Series II measurement readings 1-4,
+                                                              # named here by display slot: which input each slot
+                                                              # reads is the meter's to say (`QM` with no numbers)
+
+    framing="190",                                          # appendix F: 2-byte admin length, 4-byte sample length
+    trend_tuple="min_avg_max",                              # p. 68: a TrendPlot step is a 16-bit triplet
+    screen=(0, 320, 240),                                   # QP 0: Epson graphics; a Series II screen is 4:3
+                                                            # (p. 34: format 0,0 is the 320 x 240 printer picture)
+    baud="fixed",                                           # p. 25: PC is "not used with 190-series-II"; a
+                                                            # Series II has a USB port instead, and stays at 1200
+    transfer_baud=1200,
+
+    qs_registers=None,                                      # p. 40: QS answers the active setup; a stored one is
+                                                            # read back only by RS
+    store_registers=range(1, 16),                           # pp. 26, 48: SS and RS use 1-15 (some setups 1-30)
+    recall_holds=True,                                      # p. 48: after RS the meter is in HOLD until AT or HO
+    trend_probe="qw_admin",                                 # no QM 13 in the 190's table: the downloaded record's
+                                                            # trace_result says whether TrendPlot made it
+    b_off_fallback=False,
+    has_cv=False,                                           # no CV in the 190 reference: never asked
+    screen_text_in_setup=False,                             # its setup nodes carry no readable screen words here
+)
+
+
+# The same Series II with two inputs: the same framing, the same readings, the same rules, and two fewer
+# traces to ask for. Kept by `dataclasses.replace` so that a rule changed for one is changed for both, and the
+# difference between them is the difference on the front panel.
+PROFILE_190_II_2CH = replace(
+    PROFILE_190_II,
+    model_id="fluke190-2ch",
+    display_name="Fluke 190 Series II (2 channels)",
+    id_match=lambda identity: _series_190_ii_is(identity, "2"),
+    inputs=("A", "B"),
+    normal_trace={"A": 10, "B": 20},
+    trend_trace={"A": 11, "B": 21},
+)
+
+
 # Every model this FreeScope can drive, by the id the instrument list and a service hello reply use: adding a
 # profile here is enough for the service path to reach it (`remote.py` resolves a link's profile from this, and
 # the meter layer reads that profile), before any model-specific class exists for it.
-PROFILES: dict[str, FlukeProfile] = {PROFILE_123.model_id: PROFILE_123}
+PROFILES: dict[str, FlukeProfile] = {profile.model_id: profile for profile in
+                                     (PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH)}
 
 
 def profile_for(model_id: str | None) -> FlukeProfile | None:

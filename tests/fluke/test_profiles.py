@@ -237,22 +237,31 @@ def test_a_model_that_has_no_cv_is_not_asked_for_one():
 
 
 def test_a_trend_probe_this_free_scope_cannot_make_is_refused_by_name():
-    link = StubLink(profile=variant(trend_probe="qw_admin"), model="fluke-test")
-    with pytest.raises(ProtocolError, match="'qw_admin' TrendPlot probe is not yet supported for Fluke Test"):
+    """The two probes this FreeScope can make are `qm13` (ask a TrendPlot statistic) and `qw_admin` (read the
+    record's own administration block, which is what a Fluke 190 Series II has to use: see
+    `test_profile_190`). A profile naming any other is refused by name rather than answered with the 123's."""
+    link = StubLink(profile=variant(trend_probe="status_bit"), model="fluke-test")
+    with pytest.raises(ProtocolError, match="'status_bit' TrendPlot probe is not yet supported for Fluke Test"):
         Fluke123(link).trend_active()
     assert link.asked == []
 
 
 def test_a_trend_plot_step_this_free_scope_cannot_read_is_refused_before_it_is_downloaded():
-    link = StubLink(profile=variant(trend_tuple="min_avg_max"), model="fluke-test")
-    with pytest.raises(ProtocolError, match="min_avg_max TrendPlot step is not yet supported for Fluke Test"):
+    """A step of two (a 123's min/max pair) and a step of three (a 190 Series II's minimum, average and
+    maximum: see `test_profile_190`) are laid out here; any other shape is refused before the download,
+    rather than read as something else's step."""
+    link = StubLink(profile=variant(trend_tuple="min_max_avg_count"), model="fluke-test")
+    with pytest.raises(ProtocolError,
+                       match="min_max_avg_count TrendPlot step is not yet supported for Fluke Test"):
         Fluke123(link).trend("A")
     assert link.asked == []
 
 
 def test_block_framing_this_codec_has_no_table_for_is_refused_by_name():
-    link = StubLink(profile=variant(framing="190"), model="fluke-test")
-    with pytest.raises(ProtocolError, match="'190' block framing is not yet supported for Fluke Test"):
+    """The 123 and 190 families have block tables in `codec.WAVEFORM_FRAMINGS`; a family with none is refused
+    by name rather than framed with another family's headers and widths."""
+    link = StubLink(profile=variant(framing="123B"), model="fluke-test")
+    with pytest.raises(ProtocolError, match="'123B' block framing is not yet supported for Fluke Test"):
         Fluke123(link).trend("A")
     assert link.asked == []
 

@@ -34,6 +34,14 @@ STATUS_BITS = {1: "Maintenance mode", 2: "Charging", 4: "Refreshing", 8: "AutoRa
                512: "Pre-calibration busy", 2048: "Ground error detected", 4096: "Triggered",
                8192: "Instrument on"}
 
+# the IS reply of the 190 family: its own words for three shared bits, and three bits the 123 has no name
+# for (190 reference p. 23)
+STATUS_BITS_190 = {1: "Maintenance mode", 2: "Charging", 4: "Recording", 8: "AutoRanging", 16: "Remote",
+                   32: "Battery connected", 64: "Power adapter connected", 128: "Calibration necessary",
+                   256: "Instrument in HOLD", 512: "Pre-calibration busy", 1024: "Pre-calibration valid",
+                   2048: "Replay buffer full", 4096: "Triggered", 8192: "Instrument on",
+                   16384: "Instrument reset occurred"}
+
 UNIT_CODES = {1: "V", 2: "A", 3: "Ω", 5: "F", 7: "s", 10: "Hz", 11: "°", 12: "°C", 13: "°F", 14: "%",
               15: "dBm50", 16: "dBm600", 17: "dBV", 18: "dBA"}
 
@@ -44,10 +52,13 @@ Framing = Literal["123", "190"]      # the `#0` block framing of a model family 
 
 @dataclass(frozen=True)
 class WaveformFraming:
-    """How one model family frames the `#0` blocks of a QW reply: which header bytes mark an administration
-    block and which a sample block, the fixed length of the administration data, how many bytes the length of
-    each kind of block occupies, and which field layout `decode_admin` reads the administration data with."""
+    """How one model family frames the `#0` blocks of a QW reply: its name, for an error that says which
+    framing refused a byte; which header bytes mark an administration block and which a sample block; the
+    fixed length of the administration data; how many bytes the length of each kind of block occupies (which
+    a reader takes from the kind of block it is on, never from the header byte); and which field layout
+    `decode_admin` reads the administration data with."""
 
+    name: str
     admin_headers: tuple[int, ...]
     sample_headers: tuple[int, ...]
     admin_length: int
@@ -58,8 +69,16 @@ class WaveformFraming:
 
 WAVEFORM_FRAMINGS: dict[Framing, WaveformFraming] = {
     # the Fluke 123 reference, appendix C: both blocks carry a 2-byte length, and the administration is 31
-    "123": WaveformFraming(admin_headers=(0, 128), sample_headers=(1, 128, 129), admin_length=31,
+    "123": WaveformFraming(name="123", admin_headers=(0, 128), sample_headers=(1, 128, 129), admin_length=31,
                            admin_length_bytes=2, sample_length_bytes=2, admin_layout="123"),
+    # the Fluke 190 reference, appendix F: an administration block carries a 2-byte length and a sample
+    # block a 4-byte one, and the administration is 47 bytes. Which header byte means which kind is what
+    # the two editions and the worked example disagree about (appendix F says administration 144 or 0 and
+    # samples 129, appendix G's example reads administration 128 or 0 and samples 144), so every byte any
+    # of them names is accepted for its own kind, and none of them chooses a width (ruling R6).
+    "190": WaveformFraming(name="190", admin_headers=(0, 128, 144), sample_headers=(129, 144),
+                           admin_length=47, admin_length_bytes=2, sample_length_bytes=4,
+                           admin_layout="190"),
 }
 
 
@@ -72,25 +91,20 @@ def waveform_framing(framing: Framing) -> WaveformFraming:
         raise ProtocolError(f"Fluke waveform framing {framing!r} is not known to this FreeScope") from None
 
 
-def block_length_bytes(header: int, framing: Framing = "123") -> int:
-    """How many bytes the length of a block whose header byte is `header` occupies. A QW reply begins with
-    its administration block, so a header byte that belongs to both kinds is read as one of them."""
-    widths = waveform_framing(framing)
-    if header in widths.admin_headers:
-        return widths.admin_length_bytes
-    return widths.sample_length_bytes if header in widths.sample_headers else widths.admin_length_bytes
-
-
 def explain_error(word: int) -> str:
     """The meaning of an ST error word, one phrase per set bit."""
     bits = (1 << n for n in range(word.bit_length()) if word & (1 << n))
     return "; ".join(ERROR_BITS.get(bit, f"unknown error bit {bit}") for bit in bits) or "no error"
 
 
-def status_flags(word: int) -> list[str]:
-    """The names of the set bits of an IS status word. Bits the manual does not name are left out
-    (a real 123 sets 1024)."""
-    return [name for bit, name in STATUS_BITS.items() if word & bit]
+def status_flags(word: int, *, framing: Framing = "123") -> list[str]:
+    """The names of the set bits of an IS status word, in the words the manual of `framing`'s family uses.
+    Bits the manual does not name are left out (a real 123 sets 1024, which its own table does not name).
+
+    The two families share most of the numbers but not all of them: a 190 names bit 4 "Recording" where a 123
+    names it "Refreshing", and has three bits the 123 has no name for (190 reference p. 23)."""
+    return [name for bit, name in (STATUS_BITS_190 if framing == "190" else STATUS_BITS).items()
+            if word & bit]
 
 
 def parse_reading(text: str) -> float | None:
@@ -104,13 +118,49 @@ def parse_reading(text: str) -> float | None:
     return None if abs(value) >= _NO_READING else value
 
 
+@dataclass(frozen=True)
+class ReadingInfo:
+    """What `QM` with no numbers (Syntax 1) says about one reading the meter has: which reading it is, whether
+    the meter has a valid value for it, which input it reads, its unit, the characteristic it measures, how it
+    is presented and its resolution (190 reference pp. 29-31)."""
+
+    number: int
+    valid: bool
+    source: int
+    unit: str
+    characteristic: int          # <type>: 2 rms, 4 peak peak, 11 frequency, ...
+    presentation: int            # 0 absolute, 1 relative, ...
+    resolution: float            # <float>: the least significant digit
+
+
+def parse_reading_table(text: str) -> list[ReadingInfo]:
+    """A `QM` reply with no numbers: `<no>,<valid>,<source>,<unit>,<type>,<pres>,<resol>` for each reading, the
+    readings separated by commas (190 reference p. 29). Its shape is checked before any number is read: a reply
+    that is not a whole number of these seven fields is refused, because a table read one field out of step
+    would report one reading's source as another's."""
+    fields = [field.strip() for field in text.split(",")]
+    if not text.strip() or len(fields) % 7:
+        raise ProtocolError(f"Fluke returned a reading table that is not a whole number of readings: {text!r}")
+    readings: list[ReadingInfo] = []
+    for part in (fields[i:i + 7] for i in range(0, len(fields), 7)):
+        try:
+            number, valid, source, unit, characteristic, presentation = (int(field) for field in part[:6])
+            resolution = float(part[6])
+        except ValueError:
+            raise ProtocolError(f"Fluke returned a reading table it cannot read: {text!r}") from None
+        readings.append(ReadingInfo(number, bool(valid), source, UNIT_CODES.get(unit, f"unit {unit}"),
+                                    characteristic, presentation, resolution))
+    return readings
+
+
 # ---- waveforms (QW) -------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class TraceAdmin:
     process: int               # 1 normal, 2 average (SMOOTH), 3 envelope
     result: int                # 1 acquisition, 2 TrendPlot, 3 Touch Hold
-    dc: bool                   # the coupling bit as sent; a 123 leaves it clear in a TrendPlot record
+    dc: bool | None            # the coupling bit as sent; a 123 leaves it clear in a TrendPlot record, and a
+                               # 190 administration block has no coupling field at all, so it is None
     y_unit: str
     x_unit: str
     y_zero: float              # the value of a sample of 0
@@ -131,22 +181,51 @@ class TraceAdmin:
 @dataclass(frozen=True)
 class SampleBlock:
     signed: bool
-    minmax: bool
-    width: int                 # bytes per sample on the wire
-    overload: int              # the three markers differ per format and channel: always from the header
+    minmax: bool                 # a step is more than one value: a pair, or a triplet
+    width: int                   # bytes per sample on the wire
+    overload: int                # the three markers differ per format and channel: always from the header
     underload: int
     invalid: int
-    values: np.ndarray         # int64; for min/max, interleaved min, max
+    values: np.ndarray           # int64; interleaved per step: min, max (123), or min, average, max (190)
+    triplets: bool = False       # a 190 Series II TrendPlot step: min, average and max (see `trend_tuple`)
 
 
-def _read_block(read: Callable[[int], bytes], framing: Framing, headers: tuple[int, ...]) -> bytes:
-    """One `#0 header length(n) data checksum` block; returns the data."""
+def _first_block_kind(payload: bytes, widths: WaveformFraming) -> str:
+    """Which kind of block a QW reply starts with, and so how wide its length field is. A header byte only
+    one kind can carry decides it on its own; one both kinds can (a 190 answers 144 for either) is the
+    administration block when the length after it is the fixed length of an administration block, and the
+    samples otherwise."""
+    if len(payload) < 4:
+        raise ProtocolError("Fluke waveform reply is truncated in a block header")
+    header = payload[2]
+    if header in widths.admin_headers and header not in widths.sample_headers:
+        return "administration"
+    if header in widths.sample_headers and header not in widths.admin_headers:
+        return "sample"
+    if header not in widths.admin_headers:
+        raise ProtocolError(f"Fluke waveform block header byte {header} is not one framing "
+                            f"{widths.name!r} returns at all")
+    width = widths.admin_length_bytes
+    if len(payload) >= 3 + width and int.from_bytes(payload[3:3 + width], "big") == widths.admin_length:
+        return "administration"
+    return "sample"
+
+
+def _read_block(read: Callable[[int], bytes], widths: WaveformFraming, kind: str) -> bytes:
+    """One `#0 header length(n) data checksum` block of `kind`, "administration" or "sample"; returns the
+    data. The kind of block sets how wide its length field is, not its header byte: a 190 answers header
+    byte 144 for both kinds, at 2 bytes for the administration and 4 for the samples (appendix F, ruling
+    R6). A header byte this kind of block never carries is refused, naming the byte."""
+    headers = widths.admin_headers if kind == "administration" else widths.sample_headers
     head = read(3)
     if len(head) < 3 and b"#0".startswith(head[:2]):
         raise ProtocolError("Fluke waveform reply is truncated in a block header")
-    if len(head) != 3 or head[:2] != b"#0" or head[2] not in headers:
+    if len(head) != 3 or head[:2] != b"#0":
         raise ProtocolError("Fluke returned an invalid waveform block header")
-    width = block_length_bytes(head[2], framing)
+    if head[2] not in headers:
+        raise ProtocolError(f"Fluke waveform {kind} block header byte {head[2]} is not one framing "
+                            f"{widths.name!r} returns for a {kind} block")
+    width = widths.admin_length_bytes if kind == "administration" else widths.sample_length_bytes
     field = read(width)
     if len(field) != width:
         raise ProtocolError("Fluke waveform reply is truncated in a block header")
@@ -163,17 +242,15 @@ def split_waveform(payload: bytes, *, framing: Framing = "123") -> tuple[bytes |
     """(admin data, sample data) of a QW reply; the part that was not asked for (`,S` / `,V`) is None."""
     widths = waveform_framing(framing)
     stream = io.BytesIO(payload)
-    first = _read_block(stream.read, framing, widths.admin_headers + widths.sample_headers)
-    kind = payload[2]
+    kind = _first_block_kind(payload, widths)
+    first = _read_block(stream.read, widths, kind)
     end = stream.read(1)
     if end == b",":
-        if kind not in widths.admin_headers:
+        if kind != "administration":
             raise ProtocolError("Fluke waveform reply has an invalid block header before the sample block")
-        admin, samples = first, _read_block(stream.read, framing, widths.sample_headers)
+        admin, samples = first, _read_block(stream.read, widths, "sample")
         end = stream.read(1)
-    # A lone block whose header could be either part is the administration block only at its fixed length.
-    elif kind in widths.admin_headers and (kind not in widths.sample_headers
-                                           or len(first) == widths.admin_length):
+    elif kind == "administration":
         admin, samples = first, None
     else:
         admin, samples = None, first
@@ -211,10 +288,35 @@ def _decode_admin_123(data: bytes, widths: WaveformFraming) -> TraceAdmin:
                       y_zero, x_zero, y_resolution, x_resolution, _stamp(data[17:]))
 
 
+def _decode_admin_190(data: bytes, widths: WaveformFraming) -> TraceAdmin:
+    """One model family's administration block, at the field order of the Fluke 190 reference's appendix F
+    (pp. 66-67); the widths of its `<unsigned_integer>` and `<float>` fields are those of the syntax
+    conventions (p. 12), which is what appendix G's own interpreter reads (pp. 72-75).
+
+    A 190's `<trace_result>` is not a number for one thing but a set of flags: bit 0 a direct acquisition,
+    bit 1 TrendPlot, bit 2 envelope, bit 3 reference, bit 4 mathematics. `process` and `result` are the 123's
+    one-value fields, so the flags are mapped onto them, and a block that reports both TrendPlot and an
+    envelope is taken as the TrendPlot record, which is the one FreeScope keeps. A 190 block carries no
+    coupling, so `dc` is None rather than a borrowed bit.
+
+    The reference warns that `<trace_result>` "is not available in all instrument types/versions alike"
+    (p. 67), so a meter that leaves it 0 is read as a plain acquisition."""
+    if len(data) != widths.admin_length:
+        raise ProtocolError(f"Fluke waveform administration block has the wrong length ({len(data)} bytes)")
+    result = data[0]
+    y_zero, x_zero, y_resolution, x_resolution = (_decimal(data[i:i + 3]) for i in (15, 18, 21, 24))
+    y_unit, x_unit = (UNIT_CODES.get(code, f"unit {code}") for code in data[1:3])
+    return TraceAdmin(3 if result & 0x04 else 1,                     # envelope flag, else a normal trace
+                      2 if result & 0x02 else 1,                     # TrendPlot flag, else an acquisition
+                      None, y_unit, x_unit,
+                      y_zero, x_zero, y_resolution, x_resolution, _stamp(data[33:]))
+
+
 # Which decoder reads a framing's administration data: `WaveformFraming.admin_layout` chooses it, so a family
 # that frames its blocks like the 123 but numbers its fields differently gets its own decoder, and a family no
 # decoder is written for is refused rather than read with the 123's offsets.
-ADMIN_LAYOUTS: dict[str, Callable[[bytes, WaveformFraming], TraceAdmin]] = {"123": _decode_admin_123}
+ADMIN_LAYOUTS: dict[str, Callable[[bytes, WaveformFraming], TraceAdmin]] = {"123": _decode_admin_123,
+                                                                            "190": _decode_admin_190}
 
 
 def decode_admin(data: bytes, *, framing: Framing = "123") -> TraceAdmin:
@@ -229,24 +331,33 @@ def decode_admin(data: bytes, *, framing: Framing = "123") -> TraceAdmin:
 
 
 def decode_samples(data: bytes) -> SampleBlock:
-    """Format byte (bit 7 signed, bit 6 min/max pairs, bits 0-2 width), the three markers, count, samples."""
+    """Format byte (bit 7 signed, bits 6-4 the sample combination, bits 2-0 the width of one value), the three
+    markers, count, samples.
+
+    Bits 6-4 say what one step of the trace holds: `000` one sample (a 123 trace, and a 190 Series II's scope
+    trace with `waveform options = normal`, which the reference says is 16-bit), `100` a min/max pair, and
+    `110` a min/max/average triplet - what a 190 Series II sends for a TrendPlot record (pp. 41, 68). `111`,
+    which the 190 reference explains as the step's values being equal rather than as a number of values, is
+    refused: reading it either way is a guess that would shift the whole record. A 123's format byte has bits
+    5 and 3 clear, so this admits no byte the old rule admitted, except the 190's triplet."""
     fmt = data[0] if data else 0
-    width = fmt & 7
+    width, combination = fmt & 7, (fmt >> 4) & 0b111
     start = 3 + 3 * width
-    if not width or fmt & 0x38 or len(data) < start:
+    if not width or fmt & 0x08 or combination not in (0, 0b100, 0b110) or len(data) < start:
         raise ProtocolError("Fluke returned an unsupported waveform sample format")
-    signed, minmax = bool(fmt & 0x80), bool(fmt & 0x40)
+    signed, triplets = bool(fmt & 0x80), combination == 0b110
+    minmax = combination != 0
     overload, underload, invalid = (int.from_bytes(data[i:i + width], "big", signed=signed)
                                     for i in range(1, start - 2, width))
-    count = int.from_bytes(data[start - 2:start], "big")
-    n_values = 2 * count if minmax else count            # for min/max the count is of pairs
+    count = int.from_bytes(data[start - 2:start], "big")            # steps, not values
+    n_values = count * (3 if triplets else 2 if minmax else 1)
     if len(data) != start + n_values * width:
         raise ProtocolError("Fluke waveform sample count does not match its block length")
     octets = np.frombuffer(data, np.uint8, offset=start).reshape(-1, width).astype(np.int64)
     values = octets @ (256 ** np.arange(width - 1, -1, -1, dtype=np.int64))
     if signed:
         values[values >= 1 << (8 * width - 1)] -= 1 << (8 * width)
-    return SampleBlock(signed, minmax, width, overload, underload, invalid, values)
+    return SampleBlock(signed, minmax, width, overload, underload, invalid, values, triplets)
 
 
 def sample_mask(block: SampleBlock, *, trend: bool) -> np.ndarray:
