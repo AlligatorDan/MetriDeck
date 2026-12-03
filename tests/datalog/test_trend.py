@@ -25,6 +25,7 @@ from freescope.cli import main
 from freescope.cli_fluke import _write_trend_csv
 from freescope.datalog import trend as trend_module
 from freescope.datalog.trend import save_trend_log
+from freescope.datalog.writer import COUNT_KEYS
 from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke.f123 import TrendRecord
 from freescope.instruments.registry import add_instrument
@@ -680,6 +681,72 @@ def test_a_statistic_the_meter_does_not_show(tmp_path):
     assert meta["stats"]["A"]["avg"] == {"value": None, "meter_seconds_since_midnight": None, "time": None}
 
 
+# ---- the sidecar's shape (the format-1 envelope every log shares) ------------------------------------------
+
+ENVELOPE = ("format", "name", "definition", "instruments", "started", "stopped", "stop_reason", "rows",
+            "counts", "recent", "journal")
+
+
+def test_the_trendplot_sidecar_carries_the_common_envelope(tmp_path):
+    """A log's sidecar has one envelope, whoever wrote it: the Logs tab, and anything else that reads a log,
+    asks every sidecar in the folder for `counts`, `definition` and `recent`, and a TrendPlot export used to
+    answer with a KeyError. Its own fields - the grid of each input, whose clock the times came from, the
+    statistics - are added beside the envelope, not instead of it."""
+    a = record("A", step_s=1.0, minimum=[1.0, 2.0], maximum=[1.5, 2.5])
+    meter = FakeMeter({"A": a}, stats(A_max=2.0, A_max_time=3600.0), START)
+
+    path = save(meter, tmp_path, "A")
+    meta = sidecar(path)
+
+    for key in ENVELOPE:
+        assert key in meta, f"{key} is missing from a TrendPlot sidecar: {sorted(meta)}"
+    assert meta["format"] == 1 and meta["kind"] == "trendplot"
+    assert meta["definition"] is None        # nothing was asked for: the meter's own recording is it
+    assert meta["counts"] == {key: 0 for key in COUNT_KEYS.values()}   # of the counted kinds, none happened
+    assert meta["recent"] == {}                  # and there was nothing to say
+    assert meta["stop_reason"] == "downloaded" and meta["rows"] == 2
+    assert meta["journal"] == path.with_suffix(".events.jsonl").name
+    # what a TrendPlot log knows besides the envelope (ruling L1)
+    assert meta["channels"]["A"] == {"unit": "V", "step_s": 1.0, "pairs": 2,
+                                     "meter_start": "2026-11-29T09:00:00",
+                                     "meter_stamp": "2026-11-29T09:00:01"}
+    assert meta["time_source"] == "pc" and meta["stats"]["A"]["max"]["value"] == 2.0
+
+
+def test_what_the_journal_says_is_in_the_sidecar_too(tmp_path):
+    """The clock notice goes to the journal (ruling L8) and to the sidecar's `recent` tail, in the same words:
+    a reader of the sidecar alone still learns that these are the meter's times, not this computer's."""
+    a = record("A", step_s=1.0, minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START + timedelta(minutes=30))
+    told: list[str] = []
+
+    path = save(meter, tmp_path, "A", notices=told)
+    meta = sidecar(path)
+    (line,) = path.with_suffix(".events.jsonl").read_text(encoding="utf-8").splitlines()
+    journal = json.loads(line)
+
+    assert journal["kind"] == "notice"
+    assert meta["recent"] == {"notice": [{key: value for key, value in journal.items() if key != "kind"}]}
+    assert meta["recent"]["notice"][0]["reason"] == told[0]
+    assert meta["time_source"] == "meter"
+
+
+def test_a_named_meter_is_recorded_under_its_own_id(tmp_path):
+    """The columns and the sidecar name the meter the recording came from. Two Fluke 123s on one bench are
+    `fluke123` and `fluke123-2` in the instrument list, and a log whose cells say `fluke123` is a log that can
+    no longer be traced back to the meter it was taken off."""
+    a = record("A", step_s=1.0, minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+
+    path = save(meter, tmp_path, "A", instrument="fluke123-2")
+
+    assert table(path)[0] == ["time", "elapsed_s", "fluke123-2.A.min [V]", "fluke123-2.A.max [V]"]
+    meta = sidecar(path)
+    assert list(meta["instruments"]) == ["fluke123-2"]
+    assert meta["instruments"]["fluke123-2"] == {"model": "fluke123", "identity": FakeMeter.IDENTITY,
+                                                 "settings_at_start": {}}
+
+
 # ---- one hold for the whole sequence ---------------------------------------------------------------------------
 
 def test_single_hold_for_sequence(tmp_path):
@@ -829,6 +896,28 @@ def test_cli_trend_log_refuses_before_the_meter(monkeypatch, tmp_path, ports):
         assert why in result.stderr, result.stderr
     assert ports == []                                # nothing was opened, so nothing was sent
     assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_trend_log_names_the_meter_it_was_given(monkeypatch, tmp_path, ports):
+    """`-i` is not decoration for a log: the cells and the sidecar say which meter the recording came from.
+    Two Fluke 123s on one bench are `fluke123` and `fluke123-2`, and a log that names the wrong one cannot be
+    traced back to it."""
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    add_instrument("fluke123", "COM7", id="fluke123-2")
+    logs = tmp_path / "logs"
+
+    r = CliRunner().invoke(main, ["-i", "fluke123-2", "--json", "fluke", "--fake",
+                                  "trend", "download", "--log", "AB", "--out", str(logs)])
+
+    assert r.exit_code == 0, r.output
+    (csv_path,) = sorted(logs.glob("*.csv"))
+    assert table(csv_path)[0] == ["time", "elapsed_s", "fluke123-2.A.min [V]", "fluke123-2.A.max [V]",
+                                  "fluke123-2.B.min [V]", "fluke123-2.B.max [V]"]
+    meta = sidecar(csv_path)
+    assert list(meta["instruments"]) == ["fluke123-2"]
+    assert meta["instruments"]["fluke123-2"]["model"] == "fluke123"
+    assert json.loads(r.stdout)["log"] == str(csv_path)
+    assert_closed(ports)
 
 
 # ---- what `trend download --log` may open, and what it holds (ruling L12) ----------------------------------

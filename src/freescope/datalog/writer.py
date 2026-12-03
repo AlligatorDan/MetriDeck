@@ -29,8 +29,8 @@ from .definition import LogDefinition, ReadingRef
 
 RECENT_LIMIT = 200                      # per kind, in memory and in the sidecar
 _SIDECAR_MIN_INTERVAL_S = 1.0           # the sidecar is rewritten at most once a second
-_COUNT_KEYS = {"error": "errors", "settings_change": "settings_changes",
-               "delay": "delays", "waveform": "waveforms"}
+COUNT_KEYS = {"error": "errors", "settings_change": "settings_changes",
+              "delay": "delays", "waveform": "waveforms"}   # the sidecar's `counts`, for every log writer
 
 
 class LogWriteError(OSError):
@@ -153,7 +153,7 @@ class _State:
     built, which reach the files only with the next commit."""
 
     rows: int = 0
-    counts: dict = field(default_factory=lambda: {key: 0 for key in _COUNT_KEYS.values()})
+    counts: dict = field(default_factory=lambda: {key: 0 for key in COUNT_KEYS.values()})
     recent: dict = field(default_factory=dict)         # kind -> tuple of events, newest last
     instruments: dict = field(default_factory=dict)    # id -> {"model", "identity", "settings_at_start"}
     staged: tuple = ()                                 # (kind, event) pairs
@@ -165,7 +165,7 @@ def _advance(state: _State, events: tuple, rows_delta: int, staged: tuple = ()) 
     counts = dict(state.counts)
     recent = dict(state.recent)
     for kind, event in events:
-        key = _COUNT_KEYS.get(kind)
+        key = COUNT_KEYS.get(kind)
         if key is not None:
             counts[key] = counts.get(key, 0) + 1
         recent[kind] = (recent.get(kind, ()) + (event,))[-RECENT_LIMIT:]

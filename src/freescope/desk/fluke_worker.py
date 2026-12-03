@@ -656,9 +656,11 @@ class FlukeWorker(QObject):
         """Download the meter's TrendPlot and save it as a log in `folder` - the desk's log folder, which is
         what the Library lists. The meter keeps its own clock, and what that means for the times in the file
         is said as a notice of its own, on the way: a person reading the log later needs to know whose times
-        these are. A meter with no recording refuses, and that refusal is the panel's to show."""
+        these are. The log is filed under the meter this worker is bound to, which for a second Fluke 123 is
+        `fluke123-2`, not the first one's name. A meter with no recording refuses, and that refusal is the
+        panel's to show."""
         def act() -> None:
-            path = save_trend_log(self._ensure(), str(channels), Path(folder),
+            path = save_trend_log(self._ensure(), str(channels), Path(folder), instrument=self.instrument_id,
                                   on_notice=lambda text: self._emit(self.trend_log_notice, str(text)))
             self._emit(self.trend_log_saved, str(path))
         self._run(act, name="save_trend_log")

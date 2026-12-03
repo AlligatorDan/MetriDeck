@@ -511,6 +511,30 @@ def test_worker_saves_a_trendplot_recording_as_a_log(qtbot, workers, tmp_path, m
     assert rec.args("failed") == []
 
 
+def test_worker_records_a_trendplot_log_under_its_own_meter(qtbot, workers, tmp_path, monkeypatch):
+    """The panel's "Download recording" writes a log, and a log names the meter it came from: a worker bound
+    to `fluke123-2` may not write a log that says `fluke123`, because that is a meter on another port."""
+    from freescope.desk import fluke_worker as fw
+
+    meter = StubMeter()
+    worker = workers("fluke123-2", connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    out = tmp_path / "logs"
+    seen: dict = {}
+
+    def fake_save(m, channels, folder, **kw):
+        seen.update(kw)
+        return out / "2026-11-18_093000_TrendPlot.csv"
+
+    monkeypatch.setattr(fw, "save_trend_log", fake_save)
+    drv.save_trend_log.emit("AB", str(out))
+    until(qtbot, lambda: rec.args("trend_log_saved"), timeout=10000)
+
+    assert seen["instrument"] == "fluke123-2", "the log was written under another meter's name"
+    assert callable(seen["on_notice"])
+    assert rec.args("failed") == []
+
+
 def test_worker_says_when_the_meter_has_no_recording(qtbot, workers, tmp_path, monkeypatch):
     """A meter that has nothing to give (TrendPlot off) is a failure the panel hears, and no log is claimed."""
     from freescope.desk import fluke_worker as fw

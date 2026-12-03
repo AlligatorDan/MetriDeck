@@ -19,8 +19,10 @@ beside the date the meter's clock gave.
 
 The rows are the trend's own (min and max per input, each with its unit), not a log definition's readings, so
 this writes its own CSV; what it shares with the rest of logging is how a log is named (`reserve_stem`), the
-atomic sidecar write, the journal line shape (`event_line`) and the three files every log has (ruling L8):
-a trend log's journal holds what the download had to say, today only that its times are the meter's."""
+atomic sidecar write, the journal line shape (`event_line`), the sidecar's envelope (`definition`, `counts`,
+`recent` - `definition` is null because a download asked for no readings list) and the three files every log
+has (ruling L8): a trend log's journal holds what the download had to say, today only that its times are the
+meter's."""
 from __future__ import annotations
 
 import contextlib
@@ -30,11 +32,32 @@ from pathlib import Path
 from typing import Callable
 
 from ..instruments.fluke.f123 import Fluke123, TrendRecord
-from .writer import LogWriteError, event_line, reserve_stem, write_json_atomic
+from .writer import COUNT_KEYS, RECENT_LIMIT, LogWriteError, event_line, reserve_stem, write_json_atomic
 
-_INSTRUMENT = "fluke123"                  # the id the log's columns are named by, as in a logged run
+_INSTRUMENT = "fluke123"                  # the id a lone Fluke 123's log columns are named by
+_MODEL = "fluke123"                       # what the instrument list calls this model, whichever meter it was
 _SYNC_TOLERANCE_S = 60.0                  # further off than this and the meter's times are kept as they are
 _STAT_ITEMS = ("max", "avg", "min")       # each with its `<item>_time`: seconds since midnight on the meter
+
+
+def _counts(said: list[tuple[str, dict]]) -> dict:
+    """The sidecar's `counts`, in the keys every log's sidecar uses: what a download can have to count is what
+    its journal recorded, and today that is nothing (a clock that disagrees is a notice, which is not counted)."""
+    counts = {key: 0 for key in COUNT_KEYS.values()}
+    for kind, _event in said:
+        key = COUNT_KEYS.get(kind)
+        if key is not None:
+            counts[key] += 1
+    return counts
+
+
+def _recent(said: list[tuple[str, dict]]) -> dict:
+    """The sidecar's `recent` tail: the same events the journal holds, oldest first, bounded the way a live
+    log's is. The journal is the complete history; the sidecar is what a reader wants without opening it."""
+    tail: dict[str, list[dict]] = {}
+    for kind, event in said:
+        tail.setdefault(kind, []).append(dict(event))
+    return {kind: events[-RECENT_LIMIT:] for kind, events in tail.items()}
 
 
 def _naive(when: datetime) -> datetime:
@@ -200,16 +223,22 @@ def _take_back(created: list[Path]) -> None:
             path.unlink(missing_ok=True)
 
 
-def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = "TrendPlot",
+def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: str = _INSTRUMENT,
+                   name: str = "TrendPlot",
                    pc_now: Callable[[], datetime] = datetime.now,
                    on_notice: Callable[[str], None] | None = None) -> Path:
     """Download the TrendPlot of `"A"`, `"B"` or `"AB"` and save it as a log in `folder`; returns the CSV's
     path, with the sidecar and the journal beside it under the same stem.
 
+    `instrument` is the id this recording is filed under. The instrument list can hold two Fluke 123s
+    (`fluke123` and `fluke123-2`), and a log whose columns name the wrong one can no longer be traced back to
+    the meter it was taken off; its model stays `fluke123` whichever of them it was.
+
     `pc_now` is this computer's clock, read straight after the meter's so the two can be compared. `on_notice`
     is called with what the caller should tell the person using it: today only that the meter's clock is too
     far from this computer's for its times to be moved onto ours. The same words go in the log's journal, which
-    is how a log written by a program with nobody watching keeps its history (ruling L8).
+    is how a log written by a program with nobody watching keeps its history (ruling L8), and in the sidecar's
+    `recent` tail: one envelope for every log in the folder, whatever wrote it.
 
     Writing the three files is one boundary: a failure or a Ctrl-C part-way through closes every handle it
     opened, takes back what this call created and re-raises the failure that started it - a close that fails
@@ -227,7 +256,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     header = ["time", "elapsed_s"]
     for channel in wanted:
         unit = records[channel].unit
-        header += [f"{_INSTRUMENT}.{channel}.min [{unit}]", f"{_INSTRUMENT}.{channel}.max [{unit}]"]
+        header += [f"{instrument}.{channel}.min [{unit}]", f"{instrument}.{channel}.max [{unit}]"]
     lines = _row_lines(records, wanted, shift, synced)
 
     folder = Path(folder)
@@ -238,12 +267,15 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     created = [csv_path]
     journal_file = None
     failed: BaseException | None = None               # what went wrong before the files were closed
+    said: list[tuple[str, dict]] = []                 # what the journal holds, which the sidecar repeats
     try:
         try:
             journal_file = open(journal_path, "xb", buffering=0)
             created.append(journal_path)              # a log's journal, empty when there is nothing to say
             if notice is not None:
-                _write_line(journal_file, event_line("notice", {"instrument": _INSTRUMENT, "reason": notice}))
+                event = {"instrument": instrument, "reason": notice}
+                said.append(("notice", event))
+                _write_line(journal_file, event_line("notice", event))
             journal_file.flush()
             _write_line(csv_file, ",".join(header) + "\n")
             for line in lines:
@@ -270,11 +302,13 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
             if failed is None and close_failure is not None:
                 raise close_failure
         meta = {"format": 1, "kind": "trendplot", "name": name,
+                "definition": None,               # a download asks for no readings list: the recording is it
                 "started": started.isoformat(), "stopped": _naive(pc_now()).isoformat(),
                 "stop_reason": "downloaded", "rows": len(lines),
-                "instruments": {_INSTRUMENT: {"model": _INSTRUMENT,
-                                              "identity": identity,
-                                              "settings_at_start": {}}},
+                "counts": _counts(said), "recent": _recent(said),
+                "instruments": {instrument: {"model": _MODEL,
+                                             "identity": identity,
+                                             "settings_at_start": {}}},
                 "channels": {channel: {"unit": records[channel].unit, "step_s": records[channel].step_s,
                                        "pairs": len(records[channel].minimum),
                                        "meter_start": None if records[channel].meter_start is None

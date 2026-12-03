@@ -296,6 +296,8 @@ def _log_meter(ctx: click.Context) -> Fluke123:
     Shared because the export wants the meter only for its download: it holds it for that one acquisition and
     gives it back before writing three files, which for a day of TrendPlot is longer than the download."""
     if ctx.obj["fluke_fake"]:
+        named = ctx.obj["instrument_name"] is not None       # -i says which meter this recording is filed under
+        ctx.obj["fluke_log_instrument"] = ctx.obj["instrument"].id if named else _MODEL
         return Fluke123.open(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
     if ctx.obj["fluke_direct"]:
         raise click.UsageError("a log is written through the FreeScope service, which shares the meter with "
@@ -307,6 +309,9 @@ def _log_meter(ctx: click.Context) -> Fluke123:
                                f"the instrument list, and {ctx.obj['fluke_port']} is not one of them: add it "
                                f"with `freescope-cli instruments add fluke123 {ctx.obj['fluke_port']}`, or "
                                f"leave --port out", ctx)
+    # left on the context because the log needs it: its columns and its sidecar name the meter this
+    # recording came from, and two Fluke 123s on one bench are two different meters
+    ctx.obj["fluke_log_instrument"] = instrument.id
     return _connect(ctx, instrument, share=True)
 
 
@@ -541,7 +546,8 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
 
     folder = Path(out_dir) if out_dir else DeskConfig.load().logs_dir
     notices: list[str] = []
-    csv_path = save_trend_log(meter, channels, folder, on_notice=notices.append)
+    csv_path = save_trend_log(meter, channels, folder, instrument=ctx.obj["fluke_log_instrument"],
+                              on_notice=notices.append)
     sidecar = csv_path.with_suffix(".json")
     journal = csv_path.with_suffix(".events.jsonl")
     meta = json.loads(sidecar.read_text(encoding="utf-8"))

@@ -10,6 +10,10 @@ import pytest
 
 from freescope.datalog import writer as writer_module
 from freescope.datalog import CsvLogWriter, LogDefinition, LogWriteError, ReadingRef
+from freescope.datalog.trend import save_trend_log
+from freescope.desk.library_tab import log_sidecar
+
+from .test_trend import START, FakeMeter, record, stats
 
 STARTED = datetime(2026, 11, 29, 9, 0, 0, tzinfo=timezone.utc)
 ROW1_TIME = datetime(2026, 11, 29, 9, 0, 5, tzinfo=timezone.utc)
@@ -642,3 +646,58 @@ def test_final_sidecar_failure_keeps_previous(tmp_path, monkeypatch):
         w.close("write error: disk full", original)
     assert caught.value is original
     assert w.sidecar_path.read_bytes() == good          # the previous sidecar is intact
+
+
+# ---- one sidecar shape for every log in the folder ---------------------------------------------------------
+
+ENVELOPE = ("format", "name", "definition", "instruments", "started", "stopped", "stop_reason", "rows",
+            "counts", "recent", "journal")
+
+
+def test_a_live_log_and_a_trendplot_log_have_the_same_sidecar_shape(tmp_path):
+    """The Library reads every sidecar in the log folder the same way, so the two writers that fill that
+    folder have to agree on what a log says about itself: the same envelope, the same instrument entries,
+    counts only of the kinds that are counted, and a `recent` tail of the same events the journal holds. One
+    sidecar of each is written here by the writer that makes it, and both are read back by the desk's own
+    reader."""
+    live_folder = tmp_path / "live"
+    live_folder.mkdir()
+    w = make_writer(live_folder)
+    w.set_identity("fluke123", "FLUKE 123;V02.04")
+    w.set_snapshot("fluke123", {"setting": "one"})
+    w.stage("error", {"row": 0, "reading": "fluke123.A.main", "reason": "no reading"})
+    w.commit_row(ROW1_TIME, 5.0, ROW1)
+    w.note("waveform", {"row": 0, "path": "x.npz"})
+    w.close("stopped")
+    live = json.loads(w.sidecar_path.read_text(encoding="utf-8"))
+
+    trend_folder = tmp_path / "trend"
+    trend_folder.mkdir()
+    meter = FakeMeter({"A": record("A", minimum=[1.0], maximum=[2.0])}, stats(), START)
+    trend_csv = save_trend_log(meter, "A", trend_folder, pc_now=lambda: START)
+    trend = json.loads(trend_csv.with_suffix(".json").read_text(encoding="utf-8"))
+
+    counts_of_every_kind = {key: 0 for key in writer_module.COUNT_KEYS.values()}
+    for meta in (live, trend):
+        for key in ENVELOPE:
+            assert key in meta, f"{key} is not in every log's sidecar: {sorted(meta)}"
+        assert meta["format"] == 1
+        for key in ("name", "started", "stopped", "stop_reason", "journal"):
+            assert isinstance(meta[key], str), key
+        assert type(meta["rows"]) is int
+        assert meta["definition"] is None or isinstance(meta["definition"], dict)
+        for key in ("instruments", "counts", "recent"):
+            assert isinstance(meta[key], dict), key
+        assert set(meta["counts"]) <= set(writer_module.COUNT_KEYS.values()), meta["counts"]
+        assert all(isinstance(events, list) for events in meta["recent"].values())
+        for entry in meta["instruments"].values():
+            assert set(entry) == {"model", "identity", "settings_at_start"}, entry
+
+    # the two differ only in what they have to say, never in how they say it
+    assert live["counts"] == {**counts_of_every_kind, "errors": 1, "waveforms": 1}
+    assert [event["reading"] for event in live["recent"]["error"]] == ["fluke123.A.main"]
+    assert live["definition"]["readings"] == ["hantek:ch1.freq", "fluke123:A.main", "fluke123:A.max_time"]
+    assert trend["definition"] is None                 # a download asks for no readings list
+    assert trend["counts"] == counts_of_every_kind
+    assert trend["recent"] == {}
+    assert log_sidecar(w.sidecar_path) and log_sidecar(trend_csv.with_suffix(".json"))
