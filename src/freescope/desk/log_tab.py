@@ -26,7 +26,13 @@ from .log_worker import LogWorker
 log = logging.getLogger("freescope.desk")
 
 MIN_INTERVAL_S = 0.2
-MAX_INTERVAL_S = 3600.0
+MAX_INTERVAL_S = 86_400.0             # the widest the desk goes: a row a day
+INTERVAL_PLACES = 2                   # what its field can enter, and so what a preset may ask for
+MIN_DURATION_S = 0.1
+MAX_DURATION_S = 30 * 86_400.0        # a month: the CLI takes any duration, the desk says where it stops
+DURATION_PLACES = 1
+MAX_ROWS = 10_000_000
+MAX_WAVEFORM_ROWS = 1_000_000
 MAX_VIEW_ROWS = 200                   # the rows the tab keeps: the log's own CSV has every one of them
 MAX_VIEW_NOTICES = 500                # the notices the tab keeps: the log's journal has the rest
 DRAIN_MS = 100                        # at most ten looks at the log a second, however fast its rows are
@@ -34,6 +40,51 @@ STOP_MANUAL, STOP_DURATION, STOP_ROWS, STOP_BOTH = range(4)
 STOP_CHOICES = ("Manual (until Stop)", "For a duration", "For a number of rows",
                 "Duration or rows, whichever comes first")
 NO_WAVEFORM = "no waveforms"
+
+
+def _number(value: float) -> str:
+    """A cadence in the words it was written in: 7776000.0 as 7776000, a third as 0.333333. `%g` would turn
+    the first into an exponent, which is not how anybody writes a duration."""
+    return f"{value:.0f}" if float(value).is_integer() else f"{value:.6f}".rstrip("0")
+
+
+def _field_refusal(what: str, value: float | int, low: float, high: float, places: int | None) -> str | None:
+    """Why the Log tab cannot show `value` in its `<what>` field, or None when it can. Outside the field's
+    range a spin box moves the number in silence; with more decimals than the field shows it rounds it. Either
+    way the desk would log something other than the preset that was loaded, and say nothing about it."""
+    if not low <= value <= high:
+        return (f"its {what} of {_number(value)} is outside what the desk can set "
+                f"({_number(low)} to {_number(high)})")
+    if places is not None and round(float(value), places) != float(value):
+        return (f"its {what} of {_number(value)} has more decimals than the desk can enter "
+                f"({places})")
+    return None
+
+
+def preset_refusals(definition: LogDefinition, connected: set[str]) -> list[str]:
+    """Why the desk cannot log this preset as it stands, in words: every value its fields cannot hold, and
+    every reading that names an instrument the service does not know. Empty means the desk can show all of it.
+
+    A preset is a thing the CLI, another person or last week's desk wrote, and `LogDefinition` allows more
+    than these spin boxes do: any duration, any interval from 0.2 s. Loading one that does not fit and letting
+    the widgets squeeze it - a 48-hour log becoming a 24-hour one, a two-hour cadence becoming an hourly one -
+    writes a log that is not the one the file asked for, and the person pressing Start has no idea. The same
+    goes for a reading whose instrument is not connected: ticking the ones that are there would start a log
+    with a column missing. So the whole preset is refused, with every reason named."""
+    out = [_r for _r in (
+        _field_refusal("interval", definition.interval_s, MIN_INTERVAL_S, MAX_INTERVAL_S, INTERVAL_PLACES),
+        None if definition.duration_s is None else
+        _field_refusal("duration", definition.duration_s, MIN_DURATION_S, MAX_DURATION_S, DURATION_PLACES),
+        None if definition.max_rows is None else
+        _field_refusal("row count", definition.max_rows, 1, MAX_ROWS, None),
+        None if definition.waveform_every is None else
+        _field_refusal("waveform row count", definition.waveform_every, 1, MAX_WAVEFORM_ROWS, None),
+    ) if _r is not None]
+    missing = sorted(str(ref) for ref in definition.readings if str(ref) not in connected)
+    if missing:
+        out.append("these readings name an instrument that is not connected: " + ", ".join(missing)
+                   + " - connect it, or take it out of the preset")
+    return out
 
 
 class LogTab(QWidget):
@@ -74,7 +125,7 @@ class LogTab(QWidget):
 
         self.interval_spin = QDoubleSpinBox()
         self.interval_spin.setRange(MIN_INTERVAL_S, MAX_INTERVAL_S)
-        self.interval_spin.setDecimals(2)
+        self.interval_spin.setDecimals(INTERVAL_PLACES)
         self.interval_spin.setSingleStep(0.5)
         self.interval_spin.setValue(1.0)
         self.interval_spin.setSuffix(" s")
@@ -82,16 +133,16 @@ class LogTab(QWidget):
         self.stop_combo = QComboBox()
         self.stop_combo.addItems(STOP_CHOICES)
         self.duration_spin = QDoubleSpinBox()
-        self.duration_spin.setRange(0.1, 86_400.0)
-        self.duration_spin.setDecimals(1)
+        self.duration_spin.setRange(MIN_DURATION_S, MAX_DURATION_S)
+        self.duration_spin.setDecimals(DURATION_PLACES)
         self.duration_spin.setValue(60.0)
         self.duration_spin.setSuffix(" s")
         self.rows_spin = QSpinBox()
-        self.rows_spin.setRange(1, 10_000_000)
+        self.rows_spin.setRange(1, MAX_ROWS)
         self.rows_spin.setValue(100)
         self.rows_spin.setSuffix(" rows")
         self.waveform_spin = QSpinBox()
-        self.waveform_spin.setRange(0, 1_000_000)
+        self.waveform_spin.setRange(0, MAX_WAVEFORM_ROWS)
         self.waveform_spin.setValue(0)
         self.waveform_spin.setSpecialValueText(NO_WAVEFORM)
         self.waveform_spin.setToolTip("Capture a waveform every N rows, into the Library")
@@ -402,6 +453,13 @@ class LogTab(QWidget):
         except (OSError, ValueError) as e:
             self._say(f"Could not load the preset: {e}")
             return
+        refusals = preset_refusals(definition, set(self.reading_checks))
+        if refusals:
+            # nothing is touched: a half-loaded preset is a log nobody wrote, and the tab would be showing
+            # numbers that are not in the file the person just chose
+            self._say(f"Log preset {definition.name} not loaded: " + "; ".join(refusals)
+                      + ". Nothing was changed.")
+            return
         self.name_edit.setText(definition.name)
         self.interval_spin.setValue(definition.interval_s)
         self.duration_spin.setValue(definition.duration_s or 60.0)
@@ -415,10 +473,7 @@ class LogTab(QWidget):
             STOP_ROWS if definition.max_rows is not None else STOP_MANUAL)
         self.stop_combo.setCurrentIndex(choice)
         self._paint_stop_fields()
-        missing = wanted - set(self.reading_checks)
-        self._say(f"Loaded preset {definition.name}"
-                  + (f"; tick these when their instrument is connected: {', '.join(sorted(missing))}"
-                     if missing else ""))
+        self._say(f"Loaded preset {definition.name}")
 
     def _say(self, text: str) -> None:
         log.info("log tab: %s", text)

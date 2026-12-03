@@ -24,11 +24,12 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
+from freescope.desk import log_tab as log_tab_mod  # noqa: E402
 from freescope.desk.log_tab import MAX_VIEW_NOTICES, STOP_ROWS, LogTab  # noqa: E402
 from freescope.desk.log_worker import MAX_NOTICES, LogState, LogWorker, notice_text  # noqa: E402
 from freescope.errors import DsoError  # noqa: E402
@@ -846,3 +847,132 @@ def test_close_while_logging_keeps_running_when_answered_no(qtbot, tmp_path, mon
     win.close()
     assert win.isVisible()
     assert stub.calls == ["start_log"]
+
+
+# ---- loading a preset: the desk logs what the file asked for -------------------------------------------
+
+class IdleWorker(ScriptedWorker):
+    """The scripted notice-view worker, saying no log is running: the tab keeps its fields and its Load
+    preset… button for itself, which is what a test that loads a preset needs."""
+
+    def is_logging(self) -> bool:
+        return False
+
+
+def preset_tab(tmp_path, instruments=(("hantek", "dso2d15"),)) -> LogTab:
+    """A Log tab with nothing started and nothing ticked, on a temp config."""
+    config = DeskConfig(path=tmp_path / "cfg.json")
+    config.logs_dir = tmp_path / "logs"
+    tab = LogTab(Library(tmp_path / "captures"), config, IdleWorker([]))
+    tab.set_instruments(list(instruments))
+    return tab
+
+
+def load_preset(tab: LogTab, monkeypatch, preset: LogDefinition, tmp_path) -> list[str]:
+    """Press Load preset… on a file written the way the CLI writes one; returns what the tab said."""
+    path = tmp_path / "preset.json"
+    preset.save_preset(path)
+    said: list[str] = []
+    tab.message.connect(said.append)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *args, **kwargs: (str(path), "Log preset (*.json)")))
+    tab.load_preset_button.click()
+    return said
+
+
+def field_values(tab: LogTab) -> tuple:
+    """What the tab's own cadence fields say right now."""
+    return (tab.interval_spin.value(), tab.duration_spin.value(), tab.rows_spin.value(),
+            tab.waveform_spin.value(), tab.stop_combo.currentIndex(), tab.name_edit.text())
+
+
+def test_a_preset_the_desk_cannot_show_is_refused_not_squeezed(qtbot, monkeypatch, tmp_path):
+    """A three-day log taking a row every two days is a valid preset - the CLI takes any duration and any
+    interval from 0.2 s - and the desk used to load it as whatever its spin boxes could hold: the numbers
+    were clamped on the way in and Start wrote a different log from the one the file asked for. The tab says
+    what it cannot show, in the words of the field that cannot show it, and changes nothing at all."""
+    tab = preset_tab(tmp_path)
+    before = field_values(tab)
+    preset = LogDefinition(name="Three days", readings=(ReadingRef("hantek", "ch1.freq"),),
+                           interval_s=172_800.0, duration_s=7_776_000.0, max_rows=24)
+
+    said = load_preset(tab, monkeypatch, preset, tmp_path)
+
+    assert field_values(tab) == before, "the tab took a preset it cannot show and squeezed it"
+    assert tab.selected_readings() == []
+    text = "\n".join(said)
+    assert "172800" in text and "7776000" in text, said
+    assert "interval" in text and "duration" in text, said
+    assert tab.name_edit.text() == "Bench log", "the tab was half-filled with a preset it refused"
+
+
+def test_a_two_day_preset_loads_as_the_two_day_log_it_says_it_is(qtbot, monkeypatch, tmp_path):
+    """The round trip the review asked for: a 48-hour preset at two-hour rows, with both stop limits and a
+    waveform every 50 rows, comes back out of the desk's fields as the same definition. A log the CLI can be
+    given is not something the desk may quietly shorten to a day."""
+    tab = preset_tab(tmp_path)
+    preset = LogDefinition(name="Two days", readings=(ReadingRef("hantek", "ch1.freq"),),
+                           interval_s=7200.0, duration_s=172_800.0, max_rows=24, waveform_every=50)
+
+    load_preset(tab, monkeypatch, preset, tmp_path)
+
+    assert tab.definition() == preset
+    assert tab.reading_checks["hantek:ch1.freq"].isChecked()
+
+
+def test_a_preset_more_precise_than_the_field_shows_is_refused(qtbot, monkeypatch, tmp_path):
+    """A row every third of a second is a valid preset and a field with two decimals is a field that shows
+    0.33: rounding it in silence is another log than the one that was asked for."""
+    tab = preset_tab(tmp_path)
+    preset = LogDefinition(name="Thirds", readings=(ReadingRef("hantek", "ch1.freq"),),
+                           interval_s=1 / 3, duration_s=60.0)
+
+    said = load_preset(tab, monkeypatch, preset, tmp_path)
+
+    assert tab.interval_spin.value() == 1.0, "the tab rounded an interval it cannot enter"
+    text = "\n".join(said)
+    assert "0.33333" in text or "0.333" in text, said
+    assert str(log_tab_mod.INTERVAL_PLACES) in text, said
+
+
+def test_a_preset_naming_an_instrument_that_is_not_there_is_refused(qtbot, monkeypatch, tmp_path):
+    """A preset for a scope and a meter, loaded with only the scope connected: ticking the reading it could
+    and saying nothing about the one it could not leaves Start writing a log with a column missing. Either
+    the whole preset is what the desk can log, or none of it is loaded."""
+    tab = preset_tab(tmp_path)
+    preset = LogDefinition(name="Mixed", readings=(ReadingRef("hantek", "ch1.freq"),
+                                                   ReadingRef("fluke123", "A.main")),
+                           interval_s=1.0, duration_s=60.0)
+
+    said = load_preset(tab, monkeypatch, preset, tmp_path)
+
+    assert tab.selected_readings() == [], "Start could log the subset the preset did not ask for"
+    text = "\n".join(said)
+    assert "fluke123" in text and "A.main" in text, said
+
+
+def test_a_preset_the_desk_can_show_still_loads_in_one_click(qtbot, monkeypatch, tmp_path):
+    """Refusing what cannot be shown must not make the ordinary case harder: a preset within the fields, for
+    instruments that are connected, loads as it always did."""
+    tab = preset_tab(tmp_path)
+    preset = LogDefinition(name="Ordinary", readings=(ReadingRef("hantek", "ch1.freq"),),
+                           interval_s=0.5, duration_s=3600.0, max_rows=1000, waveform_every=100)
+
+    said = load_preset(tab, monkeypatch, preset, tmp_path)
+
+    assert tab.definition() == preset
+    assert any("Ordinary" in line for line in said), said
+
+
+def test_the_refusal_names_what_the_fields_actually_hold(qtbot, tmp_path):
+    """The check and the spin boxes are two ways of saying the same limits, so they are made of the same
+    numbers: a refusal that named a limit the field did not have would be as misleading as the clamp was."""
+    tab = preset_tab(tmp_path)
+    assert (tab.interval_spin.minimum(), tab.interval_spin.maximum()) == (
+        log_tab_mod.MIN_INTERVAL_S, log_tab_mod.MAX_INTERVAL_S)
+    assert tab.interval_spin.decimals() == log_tab_mod.INTERVAL_PLACES
+    assert (tab.duration_spin.minimum(), tab.duration_spin.maximum()) == (
+        log_tab_mod.MIN_DURATION_S, log_tab_mod.MAX_DURATION_S)
+    assert tab.duration_spin.decimals() == log_tab_mod.DURATION_PLACES
+    assert (tab.rows_spin.minimum(), tab.rows_spin.maximum()) == (1, log_tab_mod.MAX_ROWS)
+    assert (tab.waveform_spin.minimum(), tab.waveform_spin.maximum()) == (0, log_tab_mod.MAX_WAVEFORM_ROWS)
