@@ -683,6 +683,61 @@ def test_final_sidecar_failure_keeps_previous(tmp_path, monkeypatch):
     assert w.sidecar_path.read_bytes() == good          # the previous sidecar is intact
 
 
+# ---- an interrupt on either side of the final replacement ----------------------------------------------------
+
+def test_an_interrupt_before_the_final_replacement_says_the_ending_was_not_published(tmp_path, monkeypatch):
+    """Ctrl-C while the final sidecar is still being made: what stays on disk is the last good one, which
+    says nothing about how the run ended, and the writer must not claim an ending its own files cannot be
+    checked against. It can still say what the run ended as - `ending` - because that is the one thing this
+    test, and the log line beside it, need."""
+    real_atomic = writer_module.write_json_atomic
+
+    def interrupted_before(path, obj):
+        """Only the write that carries an ending is interrupted: the periodic ones really happen."""
+        if isinstance(obj, dict) and obj.get("stop_reason") is not None:
+            raise KeyboardInterrupt("ctrl-c before the replacement")
+        real_atomic(path, obj)
+
+    monkeypatch.setattr(writer_module, "write_json_atomic", interrupted_before)
+    w = make_writer(tmp_path)
+    w.commit_row(ROW1_TIME, 5.0, ROW1)
+    w.write_sidecar(force=True)                     # the last good sidecar: rows, and no ending
+
+    with pytest.raises(KeyboardInterrupt):
+        w.close("rows")
+
+    on_disk = json.loads(w.sidecar_path.read_text(encoding="utf-8"))
+    assert on_disk["stop_reason"] is None and on_disk["rows"] == 1
+    assert w.stop_reason is None, "the writer claimed an ending that never reached the disk"
+    assert w.ending == "rows"
+
+
+def test_an_interrupt_after_the_final_replacement_counts_the_ending_as_published(tmp_path, monkeypatch):
+    """Ctrl-C the moment after the replacement: the new sidecar - ending and all - is the file on disk, and a
+    write that was interrupted after it landed still published what it carried. The writer read its own
+    `stop_reason` as nothing in that case, so the window reported a log whose sidecar had just said `rows`,
+    and said out loud that the sidecar never got the ending it really did get."""
+    real_atomic = writer_module.write_json_atomic
+
+    def interrupted_after(path, obj):
+        real_atomic(path, obj)                      # this write, replacement included, really happened
+        if isinstance(obj, dict) and obj.get("stop_reason") is not None:
+            raise KeyboardInterrupt("ctrl-c after the replacement")
+
+    monkeypatch.setattr(writer_module, "write_json_atomic", interrupted_after)
+    w = make_writer(tmp_path)
+    w.commit_row(ROW1_TIME, 5.0, ROW1)
+    w.write_sidecar(force=True)
+
+    with pytest.raises(KeyboardInterrupt):          # the interruption itself still travels
+        w.close("rows")
+
+    on_disk = json.loads(w.sidecar_path.read_text(encoding="utf-8"))
+    assert on_disk["stop_reason"] == "rows", "the replacement did not land, and this test lost its meaning"
+    assert w.stop_reason == "rows", "the ending was published, and the writer said it was not"
+    assert w.ending == "rows"
+
+
 # ---- one sidecar shape for every log in the folder ---------------------------------------------------------
 
 ENVELOPE = ("format", "name", "definition", "instruments", "started", "stopped", "stop_reason", "rows",

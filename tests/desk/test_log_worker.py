@@ -1006,6 +1006,39 @@ def test_a_log_that_never_published_its_ending_does_not_report_one(qtbot, worker
     assert said == ["log: ended as rows, which its sidecar never got: ctrl-c publishing the ending"], said
 
 
+def test_a_log_whose_ending_reached_the_disk_reports_that_ending(qtbot, worker, bench, tmp_path,
+                                                                monkeypatch, caplog):
+    """The other side of the same write: Ctrl-C a moment after the replacement, when the new sidecar - ending
+    and all - is the file on disk. The writer's own `stop_reason` was still nothing, so the window reported a
+    publication failure and the log line claimed the sidecar never got an ending it had just got. What the
+    files say is what the window says; the interruption is still said out loud."""
+    from freescope.datalog import writer as writer_module
+
+    real_atomic = writer_module.write_json_atomic
+
+    def interrupted_after_the_write(path, data):
+        real_atomic(path, data)                     # this write, replacement included, really happened
+        if isinstance(data, dict) and data.get("stop_reason") is not None:
+            raise KeyboardInterrupt("ctrl-c after the replacement")
+
+    monkeypatch.setattr(writer_module, "write_json_atomic", interrupted_after_the_write)
+    w = worker()
+    rec = Recorder(w)
+    with caplog.at_level(logging.WARNING, logger="freescope.desk"):
+        w.start_log(definition(max_rows=3), tmp_path / "logs")
+        qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+    assert len(rec.finished) == 1, f"the view heard about this log {len(rec.finished)} times"
+    csv = log_files(tmp_path / "logs")
+    assert len(csv) == 1
+    sidecar = json.loads(csv[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["stop_reason"] == "rows", "the replacement did not land, and this test lost its meaning"
+    assert rec.finished[0] == "rows", f"the window disagreed with the log's own sidecar: {rec.finished}"
+    said = [r.getMessage() for r in caplog.records if "ended as" in r.getMessage()]
+    assert said == ["log: ended as rows: ctrl-c after the replacement"], said
+    assert not [r.getMessage() for r in caplog.records if "never got" in r.getMessage()], \
+        "the log line claimed an ending had not been published when it had"
+
+
 def test_a_failure_that_cannot_be_described_still_ends_the_log_once(qtbot, worker, bench, tmp_path):
     """A failure whose text cannot be formed is reported by its kind, and the log still finishes, once:
     the completion does not depend on the reporting having worked."""

@@ -410,7 +410,11 @@ class CsvLogWriter:
 
         `stop_reason` is what the sidecar on disk says, so it waits for that write; `ending` is what the run
         ended as either way. A Ctrl-C in the last write leaves the two apart, and a window that reported the
-        ending the files never got would be claiming something nobody can check."""
+        ending the files never got would be claiming something nobody can check.
+
+        A signal can land on either side of the replacement though, and only one of those leaves the ending
+        published - so an interrupted write asks the sidecar what it says rather than assuming the worst. The
+        interruption is the run's story either way and travels."""
         if self._closed:
             return
         self._closed = True
@@ -423,4 +427,22 @@ class CsvLogWriter:
             if error is not None:
                 raise error from e
             raise LogWriteError(f"writing the final sidecar {self.sidecar_path}: {e}") from e
+        except BaseException:
+            # not a refusal to write, but a signal part-way through: the sidecar is replaced rather than
+            # rewritten, so either the new one - ending and all - is the file on disk or the last good one
+            # still is, and the sidecar itself is what says which. Whatever it says is what this log can be
+            # reported as; the signal is not swallowed on the way out.
+            self.stop_reason = self._published_ending()
+            raise
         self.stop_reason = reason
+
+    def _published_ending(self) -> str | None:
+        """What the sidecar on disk says about how the run ended: None when it says nothing, and None when it
+        cannot be read at all - which is only ever the safe answer, since nothing was then shown to be
+        published."""
+        try:
+            published = json.loads(self.sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        value = published.get("stop_reason") if isinstance(published, dict) else None
+        return value if isinstance(value, str) else None
