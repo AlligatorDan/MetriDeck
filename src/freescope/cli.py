@@ -23,7 +23,8 @@ import click
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
-from .datalog import CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, ReadingRef, header_units
+from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, ReadingRef,
+                      Waveform, header_units)
 from .datalog.runner import pc_now
 from .errors import CheckFailed, DsoError, NoTrigger
 from .instruments.fluke import Fluke123
@@ -972,10 +973,14 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
                  "instruments": list(sources)}
         rows_done = 0
 
-        def save_waveform(capture, instrument_settings, instrument, row) -> Path:
-            """One waveform, in the Library as part of this log's group."""
-            return library.save_capture(capture, name=f"{definition.name} row {row} {instrument}",
-                                        settings=instrument_settings, client=_LOG_CLIENT, group=group).npz
+        def save_waveform(capture, instrument_settings, instrument, row) -> Waveform:
+            """One waveform, in the Library as part of this log's group. A capture the Library kept without
+            its metadata comes back with the warning that says so: the waveform is on disk and worth
+            recovering, its group and settings are not, and the log has to carry that beside the file rather
+            than note an ordinary success."""
+            saved = library.save_capture(capture, name=f"{definition.name} row {row} {instrument}",
+                                         settings=instrument_settings, client=_LOG_CLIENT, group=group)
+            return Waveform(saved.npz, saved.warning)
 
         def row_reported(row: dict) -> None:
             nonlocal rows_done

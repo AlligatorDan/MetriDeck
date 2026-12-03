@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping
@@ -42,8 +43,21 @@ from .writer import CsvLogWriter, LogWriteError
 
 log = logging.getLogger("freescope.datalog")
 
-MAX_ROW_WAIT_S = 0.5        # one instrument is never held longer than this, however slow the cadence
-WaveformSaver = Callable[[object, dict, str, int], object]
+MAX_ROW_WAIT_S = 0.5        # how long a row will wait for an instrument, never how long it keeps it: a
+                            # source holds for one read, and this only bounds asking for the turn
+
+
+@dataclass(frozen=True)
+class Waveform:
+    """What saving one waveform brought back: the file it wrote, and anything that went wrong with the
+    metadata beside it. A capture whose sidecar could not be written is kept on disk - the waveform is the
+    part worth recovering - but it has no group and no settings, and the log has to say so rather than note
+    an ordinary success. A saver with nothing to warn about may return the path on its own."""
+    path: Path | str
+    warning: str | None = None
+
+
+WaveformSaver = Callable[..., Waveform | Path | str | None]
 
 
 def pc_now() -> datetime:
@@ -98,9 +112,9 @@ class LogRunner:
                  on_row: Callable[[dict], None] | None = None,
                  on_notice: Callable[[str, dict], None] | None = None):
         """`sources` is keyed by the instrument id the definition's readings name. `save_capture` saves
-        one waveform - capture, settings, instrument id, row - and returns the file it wrote; it is
-        called with every hold released. `on_row(row)` and `on_notice(kind, event)` report what the last
-        commit published.
+        one waveform - capture, settings, instrument id, row - and returns the file it wrote, or a `Waveform`
+        saying what went wrong with the metadata beside it; it is called with every hold released.
+        `on_row(row)` and `on_notice(kind, event)` report what the last commit published.
 
         The writer is given this run's `clock`, so its once-a-second sidecar throttle follows the same
         time the rows do (ruling L6); the runner itself never forces a rewrite."""
@@ -341,7 +355,8 @@ class LogRunner:
     def _save_waveforms(self, row: int, committed: int) -> None:
         """Every `waveform_every` committed rows: the capture under the hold of the first instrument in
         the definition that has a source, the file written outside every hold (writing while holding an
-        instrument would keep it from everyone else). A failure is a note, never a stop."""
+        instrument would keep it from everyone else). A failure is a note, never a stop, and so is a
+        waveform the saver kept without its metadata: the warning is journaled beside it."""
         every = self.definition.waveform_every
         if every is None or self.save_capture is None or committed % every or self.stop_event.is_set():
             return
@@ -360,12 +375,18 @@ class LogRunner:
                 self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
                 return
             try:
-                path = self.save_capture(capture, settings, instrument, row)
+                saved = self.save_capture(capture, settings, instrument, row)
             except Exception as e:                    # noqa: BLE001 - saving the file is the caller's to fail
                 self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
                 return
-            self._notice("waveform", {"row": row, "instrument": instrument,
-                                      "npz": path.name if isinstance(path, Path) else str(path or "")})
+            waveform = saved if isinstance(saved, Waveform) else Waveform("" if saved is None else saved)
+            npz = waveform.path.name if isinstance(waveform.path, Path) else str(waveform.path)
+            self._notice("waveform", {"row": row, "instrument": instrument, "npz": npz})
+            if waveform.warning:
+                # beside the waveform it belongs to: the capture is on disk, and what it is missing has to be
+                # in the log next to it, not only in a message somebody was shown while it ran
+                self._notice("warning", {"row": row, "instrument": instrument, "npz": npz,
+                                         "reason": waveform.warning})
             return
 
     # ---- events: staged for the row, or on their own ----------------------------------------------------------

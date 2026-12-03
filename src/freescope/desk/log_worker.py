@@ -30,7 +30,7 @@ from typing import Callable
 from PySide6.QtCore import QObject, QMetaObject, QThread, Qt, Signal, Slot
 
 from ..datalog.definition import LogDefinition
-from ..datalog.runner import LogRunner, header_units, pc_now
+from ..datalog.runner import LogRunner, Waveform, header_units, pc_now
 from ..datalog.sources import FlukeSource, HantekSource
 from ..datalog.writer import CsvLogWriter
 from ..errors import DsoError
@@ -342,17 +342,20 @@ class LogWorker(QObject):
 
     def _save_waveform(self, definition: LogDefinition, writer: CsvLogWriter):
         """The runner's save callback: the capture goes into the window's Library as part of this log's
-        group, which is how the Library can say which log a waveform came from."""
+        group, which is how the Library can say which log a waveform came from. What the Library could not
+        write comes back with it, so the log's journal says what is missing."""
         if self.library is None:
             return None
         group = {"id": writer.csv_path.stem, "started": writer.started.isoformat(timespec="seconds"),
                  "instruments": [ref.instrument for ref in definition.readings]}
 
         def save(capture, settings, instrument: str, row: int):
-            """One waveform, in the Library as part of this log's group; the runner notes the file."""
-            return self.library.save_capture(
+            """One waveform, in the Library as part of this log's group; the runner notes the file, and the
+            warning too when the Library had to keep the capture without its metadata."""
+            saved = self.library.save_capture(
                 capture, name=f"{definition.name} row {row} {instrument}", settings=settings,
-                client=CLIENT, group=group).npz
+                client=CLIENT, group=group)
+            return Waveform(saved.npz, saved.warning)
         return save
 
     def _on_row(self, row: dict) -> None:

@@ -27,6 +27,7 @@ from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
+from freescope.desk import library as library_mod  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
 from freescope.desk import log_tab as log_tab_mod  # noqa: E402
@@ -280,6 +281,30 @@ def test_waveforms_land_in_the_log_group(qtbot, worker, tmp_path):
     assert records, "no waveform was saved"
     stem = log_files(tmp_path / "logs")[0].stem
     assert all(rec.group is not None and rec.group["id"] == stem for rec in records)
+
+
+def test_a_waveform_that_lost_its_metadata_is_a_notice_and_not_a_success(qtbot, worker, tmp_path, monkeypatch):
+    """The desk's log saves its waveforms through the same Library, so the same failure has to reach the same
+    places: the log's own journal, on the line after the waveform it belongs to, with the warning the Library
+    gave - never a plain `waveform` note that says nothing is missing."""
+    library = Library(tmp_path / "captures")
+    monkeypatch.setattr(library_mod, "_write_sidecar",
+                        lambda _rec: (_ for _ in ()).throw(OSError(13, "denied")))
+    w = worker(library=library)
+    rec = Recorder(w)
+    out = tmp_path / "logs"
+    w.start_log(definition(waveform_every=2, max_rows=3), out)
+    qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+
+    npzs = sorted((tmp_path / "captures").glob("*.npz"))
+    assert npzs, "the capture was thrown away with its metadata"
+    assert not npzs[0].with_suffix(".json").exists()            # the metadata is what failed
+    events = [json.loads(line) for line in
+              log_files(out)[0].with_suffix(".events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [e["kind"] for e in events if e["kind"] in ("waveform", "warning")] == ["waveform", "warning"]
+    warning = [e for e in events if e["kind"] == "warning"][0]
+    assert warning["npz"] == npzs[0].name and "sidecar" in warning["reason"], warning
+    assert notice_text("warning", warning).startswith("warning row"), notice_text("warning", warning)
 
 
 def test_stop_during_long_interval(qtbot, worker, bench, tmp_path):

@@ -20,6 +20,7 @@ from typing import Callable
 import pytest
 
 from freescope.datalog import CsvLogWriter, LogDefinition, LogWriteError, ReadingRef
+from freescope.datalog import runner as runner_module
 from freescope.datalog import writer as writer_module
 from freescope.datalog.runner import LogRunner, header_units
 from freescope.errors import ScopeBusy
@@ -985,6 +986,32 @@ def test_waveform_saved_after_hold_released(tmp_path):
             for w in journal_events(writer) if w["kind"] == "waveform"] == [
         (1, "hantek", "hantek-1.npz"), (3, "hantek", "hantek-3.npz")]
     assert sidecar(writer)["counts"]["waveforms"] == 2
+
+
+def test_a_waveform_that_lost_its_metadata_is_journaled_beside_it(tmp_path):
+    """A capture whose metadata sidecar could not be written is kept on disk - the waveform is the part worth
+    recovering - and the saver says so. The runner must not note that as an ordinary success: the warning
+    goes on the line after the waveform it belongs to, naming the same row and the same file, so the log
+    itself says which capture has no group and no settings."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=2, waveform_every=1)
+    sources = make_sources(clock)
+    why = "metadata sidecar was not saved (denied); group and settings metadata were not written"
+
+    def save(capture, settings, instrument, row):
+        return runner_module.Waveform(tmp_path / f"{instrument}-{row}.npz", why)
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock, save_capture=save)
+    assert runner.run() == "rows"
+
+    events = journal_events(writer)
+    assert [e["kind"] for e in events] == ["waveform", "warning", "waveform", "warning"]
+    assert [(e["row"], e["npz"]) for e in events if e["kind"] == "waveform"] == [
+        (0, "hantek-0.npz"), (1, "hantek-1.npz")]
+    assert [(e["row"], e["npz"], e["reason"]) for e in events if e["kind"] == "warning"] == [
+        (0, "hantek-0.npz", why), (1, "hantek-1.npz", why)]
+    assert sidecar(writer)["counts"]["waveforms"] == 2      # the capture is there; only its metadata is not
 
 
 def test_waveform_failure_is_a_note_not_a_stop(tmp_path):

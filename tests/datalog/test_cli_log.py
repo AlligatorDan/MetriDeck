@@ -18,6 +18,7 @@ from click.testing import CliRunner
 from freescope import cli
 from freescope.cli import main
 from freescope.datalog import sources as sources_module
+from freescope.desk import library as library_mod
 from freescope.fake import FakeTransport
 from freescope.instruments.registry import add_instrument, load_instruments
 from freescope.scope import Scope
@@ -554,6 +555,34 @@ def test_cli_log_waveforms_join_the_library(service, tmp_path, monkeypatch):
     assert sidecar["counts"]["waveforms"] == 1
     saved = [e for e in events if e["kind"] == "waveform"]
     assert [e["npz"] for e in saved] == [npzs[0].name]
+
+
+def test_a_waveform_that_lost_its_metadata_is_said_out_loud(service, tmp_path, monkeypatch):
+    """`--waveform-every` with the Library's metadata write failing and its folder otherwise writable: the
+    NPZ is kept (it is the part worth recovering), and the log has to say what is missing rather than note an
+    ordinary waveform. The warning is in the journal beside the waveform, in the sidecar's `recent` tail, and
+    on stderr where the person watching the log can see it."""
+    logs, captures = tmp_path / "logs", tmp_path / "captures"
+    config = tmp_path / "freescope.json"
+    config.write_text(json.dumps({"logs_dir": str(logs), "captures_dir": str(captures)}), encoding="utf-8")
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+    monkeypatch.setattr(library_mod, "_write_sidecar",
+                        lambda _rec: (_ for _ in ()).throw(OSError(13, "denied")))
+
+    r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "3", "--waveform-every", "2",
+                "--name", "Half saved", "--out", str(logs))
+    assert r.exit_code == 0, r.stderr
+
+    npzs = sorted(captures.glob("*.npz"))
+    assert len(npzs) == 1, npzs                                 # the capture itself is kept
+    assert not npzs[0].with_suffix(".json").exists()            # its metadata is what failed
+    _, sidecar, events = log_files(logs)
+    assert [e["kind"] for e in events if e["kind"] in ("waveform", "warning")] == ["waveform", "warning"]
+    warning = [e for e in events if e["kind"] == "warning"][0]
+    assert warning["npz"] == npzs[0].name and warning["row"] == 1
+    assert "sidecar" in warning["reason"], warning
+    assert sidecar["recent"]["warning"][0]["npz"] == npzs[0].name
+    assert "warning row 1 hantek: metadata sidecar was not saved" in r.stderr, r.stderr
 
 
 def test_log_is_not_a_scope_command(service, tmp_path):
