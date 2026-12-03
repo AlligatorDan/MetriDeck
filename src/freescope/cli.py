@@ -972,9 +972,11 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
         # A waveform a log saves belongs to that log, and the log is wherever `--out` said, not necessarily
         # the configured log folder: the path is saved with the capture so the Library can name the log that
         # produced a row - and two logs that started in the same second, in two different folders, are not
-        # mistaken for one another.
+        # mistaken for one another. The writer resolves its folder when it is made, so this is a path a
+        # program reading it later can open: `--out run-output` and Windows' `--out D:run-output` are both
+        # relative to a working directory this Library will not be standing in.
         group = {"id": writer.csv_path.stem, "started": started.isoformat(timespec="seconds"),
-                 "instruments": list(sources), "log": str(writer.absolute_csv_path)}
+                 "instruments": list(sources), "log": str(writer.csv_path)}
         rows_done = 0
 
         def save_waveform(capture, instrument_settings, instrument, row) -> Waveform:

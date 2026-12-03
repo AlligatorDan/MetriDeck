@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -612,6 +613,36 @@ def test_a_relative_out_path_names_the_log_it_was_written_as(service, tmp_path, 
     saved = {json.loads(npz.with_suffix(".json").read_text(encoding="utf-8"))["group"]["log"]
              for npz in npzs}
     assert saved == {str(found[0]) for found in csvs}, saved
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a drive-relative path is a Windows spelling")
+def test_a_drive_relative_out_path_is_stored_fully_qualified(service, tmp_path, monkeypatch):
+    """`--out C:run-output` - a drive letter with no root - is Windows for "run-output in the current folder
+    of drive C". It is not absolute, and joining it onto the working directory of some *other* drive leaves it
+    exactly as it was: the log still lands where Windows means, but the path saved beside the waveforms names
+    no folder to anything reading it later, and two such logs are one log again. The drive here is the one
+    this test is already on, so nothing is written outside its temp folder."""
+    captures = tmp_path / "captures"
+    config = tmp_path / "freescope.json"
+    config.write_text(json.dumps({"logs_dir": str(tmp_path / "usual-logs"),
+                                  "captures_dir": str(captures)}), encoding="utf-8")
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+
+    desk = tmp_path / "one"
+    desk.mkdir()
+    monkeypatch.chdir(desk)                          # the working directory the drive letter's own means
+    drive = Path.cwd().drive                         # "C:", colon included - the drive this process is on
+    r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "2", "--waveform-every", "2",
+                "--name", "Drive face", "--out", f"{drive}run-output")
+    assert r.exit_code == 0, r.stderr
+
+    found = sorted((desk / "run-output").glob("*.csv"))
+    assert len(found) == 1, found                    # the folder Windows means, under this drive's directory
+    npzs = sorted(captures.glob("*.npz"))
+    assert len(npzs) == 1, npzs
+    saved = json.loads(npzs[0].with_suffix(".json").read_text(encoding="utf-8"))["group"]["log"]
+    assert Path(saved).is_absolute(), f"the log was saved as {saved!r}, which names no folder"
+    assert saved == str(found[0]), saved
 
 
 def test_a_waveform_that_lost_its_metadata_is_said_out_loud(service, tmp_path, monkeypatch):

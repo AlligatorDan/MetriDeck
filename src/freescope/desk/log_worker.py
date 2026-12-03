@@ -372,7 +372,9 @@ class LogWorker(QObject):
             return None
         group = {"id": writer.csv_path.stem, "started": writer.started.isoformat(timespec="seconds"),
                  "instruments": [ref.instrument for ref in definition.readings],
-                 "log": str(writer.absolute_csv_path)}
+                 # the writer's folder is resolved when the log is opened, so a `--out`-style folder named
+                 # relative to some other program's working directory still says where this log really is
+                 "log": str(writer.csv_path)}
 
         def save(capture, settings, instrument: str, row: int):
             """One waveform, in the Library as part of this log's group; the runner notes the file, and the

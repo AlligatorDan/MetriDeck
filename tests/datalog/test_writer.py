@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -226,6 +227,40 @@ def test_failed_startup_removes_the_files_it_did_create(tmp_path, monkeypatch):
         make_writer(tmp_path)
     assert not (tmp_path / "2026-11-29_090000_My Log.csv").exists()
     assert not (tmp_path / "2026-11-29_090000_My Log.events.jsonl").exists()
+
+
+# ---- where the log goes, and what it calls that folder -----------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a drive-relative path is a Windows spelling")
+def test_a_folder_spelled_against_another_drive_is_resolved_where_that_drive_is(tmp_path, monkeypatch):
+    """`--out D:run-output` is Windows for "run-output in the current folder of drive D": a drive letter with
+    no root is not absolute, and it is not relative to the directory this process happens to be standing in
+    either. Joining it onto that directory leaves the name exactly as it was, so the log's own files - and the
+    path saved beside the waveforms it wrote - carry something that names a folder only to a program already
+    on drive D. The folder is spelled out in full when the log is opened, the one moment that knows.
+
+    Drive Z: stands in for another drive: no test may write to a drive of this machine that is not its own,
+    and what is being checked here is the name, which resolves whether or not the drive is there."""
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(LogWriteError) as refused:
+        make_writer("Z:run-output")
+
+    assert "Z:\\run-output" in str(refused.value), f"the writer never resolved the folder: {refused.value}"
+
+
+def test_a_relative_folder_is_resolved_to_the_directory_it_was_asked_in(tmp_path, monkeypatch):
+    """The ordinary spelling of the same thing: `--out run-output` is a folder under wherever the command was
+    run from, and the writer's paths have to say so, because whatever reads them later - the Library, a
+    person with a different working directory - is standing somewhere else."""
+    monkeypatch.chdir(tmp_path)
+    writer = make_writer("run-output")
+    try:
+        assert writer.csv_path == tmp_path / "run-output" / writer.csv_path.name, writer.csv_path
+        assert writer.csv_path.is_absolute() and writer.csv_path.exists()
+    finally:
+        writer.close("stopped")
 
 
 # ---- header, rows and the sidecar -------------------------------------------------------------------------
