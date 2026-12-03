@@ -247,3 +247,77 @@ def test_recover_keeps_the_depth_after_a_failed_drain(monkeypatch, caplog):
     msgs = [r.getMessage() for r in caplog.records]
     assert any("not restoring depth 4000" in m for m in msgs), msgs
     assert g.baseline_depth is None and not g.pending_transfer
+
+
+# ---- the measurement panel a holder borrowed (I1) -------------------------------------------------------------
+
+def test_panel_turned_on_by_a_holder_is_turned_back_off_when_it_leaves():
+    """`Scope.measure` puts the measurement panel on when it was off and switches it off again. A holder
+    that dies mid-measurement cannot do the second half - its connection is gone - so the service does it
+    with the depth of the same borrowed session."""
+    fake = FakeTransport()
+    fake.state["MEAS:ENAB"] = False
+    g = TransferGuard(fake)
+    assert g.query(":MEASure:ENABle?") == "OFF"
+    g.write(":MEASure:ENABle ON")                 # the borrow: this is where the baseline is taken
+    assert fake.state["MEAS:ENAB"] is True
+    assert g.baseline_panel is False
+    assert g.recover() == ["restored measurement panel off"]
+    assert fake.state["MEAS:ENAB"] is False
+
+
+def test_panel_left_as_it_was_found_costs_nothing():
+    """A holder that found the panel on, and left it on, borrowed nothing: no baseline, no write."""
+    fake = FakeTransport()
+    g = TransferGuard(fake)                       # the fake starts with the panel on
+    g.query(":MEASure:ENABle?")
+    assert g.baseline_panel is None
+    assert g.recover() == []
+    assert fake.state["MEAS:ENAB"] is True
+
+
+def test_a_panel_the_holder_put_back_himself_costs_nothing():
+    """The ordinary measurement: on for the read, off again by the same client. The recovery at session
+    end finds the panel where it found it and writes nothing."""
+    fake = FakeTransport()
+    fake.state["MEAS:ENAB"] = False
+    g = TransferGuard(fake)
+    Scope(g).measure(1, "freq")
+    assert fake.state["MEAS:ENAB"] is False
+    assert g.baseline_panel is False
+    assert g.recover() == []
+
+
+def test_a_later_holders_panel_is_never_reset():
+    """The baseline belongs to one holder's session. When that session ends the baseline goes with it, so
+    what the next holder finds the panel at is where it stays: no earlier holder's cleanup undoes it."""
+    fake = FakeTransport()
+    fake.state["MEAS:ENAB"] = False
+    g = TransferGuard(fake)
+    g.write(":MEASure:ENABle ON")                      # holder one borrows the panel from off
+    assert g.recover() == ["restored measurement panel off"]
+    assert fake.state["MEAS:ENAB"] is False
+    g.write(":MEASure:ENABle ON")                      # holder two, starting from where holder one left it
+    assert g.baseline_panel is False
+    g.write(":MEASure:ENABle OFF")                     # ... and puts it back itself
+    assert g.recover() == []                           # nothing borrowed left: nothing to undo
+    g.write(":MEASure:ENABle ON")                      # holder three turns it on and says bye with it on
+    assert g.baseline_panel is False
+    g.reset()                                          # a clean bye: a panel set on purpose is left alone
+    assert g.baseline_panel is None
+    assert fake.state["MEAS:ENAB"] is True
+    g.write(":MEASure:ENABle ON")                      # the next holder finds it on: it borrows nothing
+    assert g.baseline_panel is True
+    assert g.recover() == []
+    assert fake.state["MEAS:ENAB"] is True
+
+
+def test_panel_restore_is_skipped_with_the_depth_restore():
+    """A per-operation timeout leaves the holder holding: nothing borrowed is undone while it is still
+    working, exactly as for the depth."""
+    fake = FakeTransport()
+    fake.state["MEAS:ENAB"] = False
+    g = TransferGuard(fake)
+    g.write(":MEASure:ENABle ON")
+    assert g.recover(restore_panel=False) == []
+    assert fake.state["MEAS:ENAB"] is True

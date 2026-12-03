@@ -539,7 +539,7 @@ class ScopeService:
             restore = abnormal or c.restore_depth      # (a bye from a capture it couldn't finish asks for it)
             if g.unread_reply or g.pending_transfer:
                 # never hand over a half-read reply or transfer; a clean end keeps a depth set on purpose
-                actions = g.recover(restore_depth=restore)
+                actions = g.recover(restore_depth=restore, restore_panel=restore)
             elif restore:
                 actions = g.recover()
             else:

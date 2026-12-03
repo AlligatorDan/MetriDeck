@@ -623,6 +623,61 @@ def test_held_instrument_does_not_stall_others(tmp_path, rig, held, never_the_re
         assert rig.port.opens == 0                                 # the held meter's port was never opened
 
 
+# ---- Ctrl-C in the middle of a real Hantek read (I1) ---------------------------------------------------------
+
+@pytest.mark.parametrize("panel_first", [False, True])
+def test_ctrl_c_in_a_hantek_read_ends_the_log_and_gives_the_panel_back(tmp_path, rig, panel_first,
+                                                                       never_the_real_service, monkeypatch):
+    """Ctrl-C during a Hantek read, through a real broker: the interrupt is the log's ending, not a blank
+    cell, and a measurement panel this log borrowed is given back.
+
+    The panel part is the service's to do: the interrupt drops the client's socket (a late reply would be
+    read as the next request), so `measure` cannot write the restore over the connection that borrowed the
+    panel. It keeps the interrupt as its own failure and the service puts the panel back when that client's
+    session ends. A panel that was already on when the row started is left on."""
+    from freescope.datalog.sources import HantekSource
+    from freescope.scope import Scope
+    from freescope.service import client as client_module
+
+    rig.hantek.state["MEAS:ENAB"] = panel_first
+    transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    try:
+        source = HantekSource(Scope(transport))
+        definition = make_definition((REF_HZ,), max_rows=3)
+        writer = CsvLogWriter(tmp_path, definition, {"hantek": source}, started=datetime.now().astimezone(),
+                              units={"hantek": {"ch1.freq": "Hz"}})
+        runner = LogRunner(definition, {"hantek": source}, writer)
+
+        real_send = client_module.send_msg
+        items: list[str] = []
+
+        def interrupt_at_the_second_item(sock, header, payload=b""):
+            """The item query is the read's own work: the panel has been turned on before it is asked for."""
+            if str(header.get("cmd", "")).startswith(":MEASure:CHANnel"):
+                items.append(str(header["cmd"]))
+                if len(items) == 2:
+                    raise KeyboardInterrupt
+            return real_send(sock, header, payload)
+
+        monkeypatch.setattr(client_module, "send_msg", interrupt_at_the_second_item)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                runner.run()
+        finally:
+            monkeypatch.setattr(client_module, "send_msg", real_send)
+
+        assert len(items) == 2, f"the interrupt never reached an item query: {items}"
+        rows = csv_rows(writer)
+        assert len(rows) == 1 and rows[0]["hantek.ch1.freq"] != ""    # the log stopped, it did not go blank
+        meta = sidecar(writer)
+        assert meta["stop_reason"] == "interrupted" and meta["rows"] == 1
+        assert writer.journal_path.read_text(encoding="utf-8") == ""  # nothing of the failed row is left
+        wait_until(lambda: rig.hantek.state["MEAS:ENAB"] is panel_first, timeout=5.0)
+    finally:
+        with contextlib.suppress(Exception):
+            transport.close()
+
+
 # ---- what a row says when it is not all there ---------------------------------------------------------------
 
 def test_none_values_noted(tmp_path):

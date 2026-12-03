@@ -1215,6 +1215,7 @@ class Scope:
         was_enabled = _to_bool(self.transport.query(":MEASure:ENABle?"))
         if not was_enabled:
             self._apply(":MEASure:ENABle", True, _to_bool, "measure enable")
+        failing: BaseException | None = None        # what the read itself ended on, if anything
         try:
             frame, _fresh = self._acquire(timeout_s)     # new frame exists; also tells us about clipping
             clipped = frame.channel(channel).clipped
@@ -1235,9 +1236,22 @@ class Scope:
                 else:
                     out[name] = v
             return out
+        except BaseException as e:                # noqa: BLE001 - remembered, and handed straight back
+            failing = e
+            raise
         finally:
             if not was_enabled:
-                self._apply(":MEASure:ENABle", False, _to_bool, "measure enable")
+                try:
+                    self._apply(":MEASure:ENABle", False, _to_bool, "measure enable")
+                except BaseException as e:        # noqa: BLE001 - a panel that cannot be put back
+                    if failing is None:
+                        raise                     # nothing else was going wrong: this is the failure
+                    # Ctrl-C is the usual reason here: the service client drops its socket when a request
+                    # is interrupted, because a late reply would be read as the next one, so the restore
+                    # has no connection to go over. It must not take the interrupt with it - that is what
+                    # the caller (and a log, which ends on it) needs to hear. The service puts the panel
+                    # back when that client's session ends; see `service.guard`.
+                    log.warning("could not turn the measurement panel back off: %s", e)
 
     @_held
     def check(self, channel: int, item: str, low: float, high: float, computed: bool = False,

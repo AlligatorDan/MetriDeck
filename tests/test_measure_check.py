@@ -4,6 +4,7 @@ import pytest
 
 from freescope import Scope
 from freescope.errors import CheckFailed, DsoError, InvalidMeasurement, NoTrigger, ProtocolError
+from freescope.fake import FakeTransport
 
 
 @pytest.fixture
@@ -49,6 +50,42 @@ def test_measure_restores_measure_enable(scope):
     scope.raw(":MEASure:ENABle OFF")
     scope.measure(1, "freq")
     assert scope.raw(":MEASure:ENABle?") == "OFF"
+
+
+class _CtrlCMidRead(FakeTransport):
+    """The connection as it is when Ctrl-C lands in an item query: the interrupt arrives there, and from
+    that moment the socket is gone, exactly as `RemoteTransport` leaves it (a late reply would be read as
+    the next request). So the panel this measurement turned on cannot be put back over that connection."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gone = False
+
+    def _refuse_if_gone(self) -> None:
+        if self.gone:
+            raise DsoError("lost connection to the scope service: connection closed")
+
+    def write(self, cmd: str) -> None:
+        self._refuse_if_gone()
+        super().write(cmd)
+
+    def query(self, cmd: str) -> str:
+        self._refuse_if_gone()
+        if "ITEM?" in cmd.upper():
+            self.gone = True                    # the socket is dropped as the interrupt travels
+            raise KeyboardInterrupt
+        return super().query(cmd)
+
+
+def test_ctrl_c_in_a_read_is_what_measure_raises():
+    """Ctrl-C in an item query, with the panel borrowed from off: `measure` raises the interrupt, not the
+    `DsoError` of a panel restore the dead connection cannot carry. The panel is left on for the service
+    to put back (see `service.guard`), and the caller is told the truth about what stopped the read."""
+    transport = _CtrlCMidRead()
+    transport.state["MEAS:ENAB"] = False
+    with pytest.raises(KeyboardInterrupt):
+        Scope(transport).measure(1, "freq")
+    assert transport.state["MEAS:ENAB"] is True         # nothing could be written over the dead socket
 
 
 def test_measure_computed(scope):

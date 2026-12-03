@@ -6,6 +6,7 @@ import re
 
 from .. import hardware as hw
 from ..errors import DsoError, ScopeTimeout
+from ..parsing import _to_bool
 from ..transport import Transport
 from ..waveform import drain_transfer, parse_header
 
@@ -13,7 +14,9 @@ _log = logging.getLogger("freescope.service")
 _DEPTH_WRITE = re.compile(r"^:?ACQ(?:UIRE)?:POIN(?:TS)?\s+\S+", re.I)
 _RUN_WRITE = re.compile(r"^:?RUN(?:NING)?\s+\S+", re.I)
 _WAVE_QUERY = re.compile(r"^:?PRIV(?:ATE)?:WAV(?:EFORM)?:DATA:ALL\?$", re.I)
+_PANEL_WRITE = re.compile(r"^:?MEAS(?:ure)?:ENAB(?:le)?\s+(ON|1)\s*$", re.I)
 _DEPTH_QUERY = ":ACQuire:POINts?"
+_PANEL_QUERY = ":MEASure:ENABle?"
 _DEPTH_RETRIES = 3
 STALL_S = 10.0                  # a drain gives up after this long without a data packet
 
@@ -26,7 +29,16 @@ class TransferGuard:
     def reset(self) -> None:
         self.unread_reply = False
         self.pending_transfer = False
+        # The acquisition depth and the measurement panel as this holder found them when it first changed
+        # either. `Scope.measure` turns the measurement panel on when it was off and switches it back off
+        # again; a holder that dies mid-measurement - Ctrl-C most of all, since its connection is dropped
+        # the moment a request is interrupted - has no connection left to write the restore over, and a
+        # scope left with the panel on is what the next holder meets. `recover` puts both back for this
+        # holder only: `reset` drops the baselines when that holder's session ends, so what the next holder
+        # leaves is its own, never undone. A clean bye is the same as for depth: a panel left on on purpose
+        # is left alone (see `server._cleanup`).
         self.baseline_depth: int | None = None
+        self.baseline_panel: bool | None = None
         self._wave_query = False       # the unread reply is a waveform packet
         self._before = False           # pending_transfer before that query
 
@@ -41,6 +53,9 @@ class TransferGuard:
     def _depth(self) -> int:
         return int(float(self.inner.query(_DEPTH_QUERY)))
 
+    def _panel(self) -> bool:
+        return _to_bool(self.inner.query(_PANEL_QUERY))
+
     def write(self, cmd: str) -> None:
         c = cmd.strip()
         depth_write = _DEPTH_WRITE.match(c) is not None
@@ -48,6 +63,8 @@ class TransferGuard:
             self._finish_transfer(c, STALL_S)
         if self.baseline_depth is None and depth_write:
             self.baseline_depth = self._depth()
+        if self.baseline_panel is None and _PANEL_WRITE.match(c):
+            self.baseline_panel = self._panel()
         self.inner.write(cmd)
         head = c.split(" ", 1)[0]
         if head.endswith("?"):
@@ -109,10 +126,11 @@ class TransferGuard:
     def close(self) -> None:
         self.inner.close()
 
-    def recover(self, stall_s: float = STALL_S, *, restore_depth: bool = True) -> list[str]:
-        """Discard an unread reply, drain a part-read transfer and (if `restore_depth`) restore the depth
-        changed since the last reset - but not after a failed drain (docs/hardware-notes.md s.8). Never raises
-        DsoError; always resets."""
+    def recover(self, stall_s: float = STALL_S, *, restore_depth: bool = True,
+                restore_panel: bool = True) -> list[str]:
+        """Discard an unread reply, drain a part-read transfer, restore the depth and the measurement panel
+        changed since the last reset (each skipped by its own flag) - but not the depth after a failed drain
+        (docs/hardware-notes.md s.8). Never raises DsoError; always resets."""
         actions: list[str] = []
         try:
             if self.unread_reply:
@@ -152,6 +170,14 @@ class TransferGuard:
                                          self.baseline_depth, self._depth())
                 except (DsoError, ValueError) as e:
                     _log.warning("could not restore depth: %s", e)
+            if restore_panel and self.baseline_panel is not None:
+                try:
+                    want = "ON" if self.baseline_panel else "OFF"
+                    if self._panel() != self.baseline_panel:
+                        self.inner.write(f":MEASure:ENABle {want}")
+                        actions.append(f"restored measurement panel {want.lower()}")
+                except (DsoError, ValueError) as e:
+                    _log.warning("could not restore the measurement panel: %s", e)
         finally:
             self.reset()
         return actions
