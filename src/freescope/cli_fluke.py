@@ -204,10 +204,11 @@ def _command_name(ctx: click.Context) -> str:
     return " ".join(["freescope-cli", *reversed(names)])
 
 
-def _connect(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
+def _connect(ctx: click.Context, config: InstrumentConfig, *, share: bool = False) -> Fluke123:
     """The configured meter `config` through the service, queueing for it if another program has it. The
     service refuses if it has that id on another port than `config` says (it has not reloaded the registry): a
-    command meant for one meter never reaches another."""
+    command meant for one meter never reaches another. `share` is for a program that wants the meter one
+    command at a time (a log), rather than for the length of its own session."""
     instrument = config.id
     noticed = []
 
@@ -219,7 +220,7 @@ def _connect(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
                    f"meter ({instrument})…" if holder else f"waiting for the meter ({instrument})…", err=True)
 
     return Fluke123.connect(instrument, name=_command_name(ctx), wait_s=ctx.obj["wait_scope"], on_wait=on_wait,
-                            expect_port=config.port)
+                            expect_port=config.port, share=share)
 
 
 def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
@@ -282,6 +283,33 @@ def _open(ctx: click.Context) -> Fluke123:
     return Fluke123.connect(direct=True, port=_direct_port(ctx))
 
 
+def _log_meter(ctx: click.Context) -> Fluke123:
+    """The meter of a `fluke` command that writes a log (ruling L12): through the service, on a port the
+    instrument list knows, and shared.
+
+    Every log producer reaches its instrument through the service - the live log with `--direct` refused for
+    it (L9) and the desk's with the USB fallback refused as well (L10) - because the service is what shares
+    one meter between programs and what knows which port a meter's id belongs to. A port this command opened
+    itself would be a meter the service cannot see anyone using, and the log's own files would say a meter
+    was recorded while another program was reading it. `--fake` is untouched: a simulated meter has no port.
+
+    Shared because the export wants the meter only for its download: it holds it for that one acquisition and
+    gives it back before writing three files, which for a day of TrendPlot is longer than the download."""
+    if ctx.obj["fluke_fake"]:
+        return Fluke123.open(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
+    if ctx.obj["fluke_direct"]:
+        raise click.UsageError("a log is written through the FreeScope service, which shares the meter with "
+                               "every other program: leave out --direct. A plain `trend download A --csv` "
+                               "still opens --port itself", ctx)
+    instrument = _service_instrument(ctx)
+    if instrument is None:
+        raise click.UsageError(f"a log is written through the FreeScope service, which reaches the meters in "
+                               f"the instrument list, and {ctx.obj['fluke_port']} is not one of them: add it "
+                               f"with `freescope-cli instruments add fluke123 {ctx.obj['fluke_port']}`, or "
+                               f"leave --port out", ctx)
+    return _connect(ctx, instrument, share=True)
+
+
 def _switch_on(ctx: click.Context) -> None:
     """SO. A meter that is off does not identify itself, which the service needs before anything else, so only
     the direct path (and the simulated meter) can send it."""
@@ -318,9 +346,11 @@ def _exit_codes(ctx: click.Context) -> Iterator[None]:
         ctx.exit(2)
 
 
-def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None):
+def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None, log_option: str | None = None):
     """Open the meter, run, close; map errors to exit codes without tracebacks. `check(arguments)` runs first,
-    before the meter is opened, and refuses with a ValueError."""
+    before the meter is opened, and refuses with a ValueError. `log_option` names the option that makes this
+    command write a log: with it given, the meter is opened the way every log opens its instrument (L12), and
+    that is decided before anything is opened either."""
     def decorate(fn):
         @functools.wraps(fn)
         @click.pass_context
@@ -328,7 +358,8 @@ def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None):
             with _exit_codes(ctx):
                 if check is not None:
                     check(kwargs)
-                with _open(ctx) as meter:           # closed before any handler above runs
+                opens_a_log = log_option is not None and kwargs.get(log_option)
+                with (_log_meter(ctx) if opens_a_log else _open(ctx)) as meter:   # closed before any handler
                     fn(ctx, meter, *args, **kwargs)
         return wrapper
 
@@ -536,7 +567,7 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
                                      "min and max.")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False),
               help="Where --log writes (default: the log folder, so the Library lists it).")
-@_meter_command(check=_check_trend_download)
+@_meter_command(check=_check_trend_download, log_option="log_channels")
 def download(ctx, meter: Fluke123, channel, csv_path, log_channels, out_dir):
     """Download the TrendPlot record of input A or B (--log AB takes both, as one log)."""
     if log_channels:

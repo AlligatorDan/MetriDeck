@@ -83,18 +83,24 @@ def _stat_names(channels: tuple[str, ...]) -> list[str]:
 
 
 def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], datetime]):
-    """The records, the statistics and the clock, under one hold, in the order that keeps the clock reference
-    from being older than anything it puts in time: records, statistics, the meter's clock, this computer's.
+    """The records, the statistics, the clock and what the meter says it is, under one hold, in the order
+    that keeps the clock reference from being older than anything it puts in time: the identity, the records,
+    the statistics, the meter's clock, this computer's.
 
     `pc_now` runs inside the hold, straight after the meter's clock: the pair that decides whether the whole
     log's times can be moved is read with the meter already held, so nothing the meter did in between can
-    make the two clocks look further (or nearer) apart than they were."""
+    make the two clocks look further (or nearer) apart than they were.
+
+    The identity is asked here rather than where the sidecar wants it because a client of the service asks
+    only when something asks it, and that is after the download: by then the meter has been handed back,
+    another program may hold it for a minute, and the log's files are already begun."""
     with meter.hold():
+        identity = str(getattr(meter, "identity", ""))
         records: dict[str, TrendRecord] = {channel: meter.trend(channel) for channel in channels}
         statistics = meter.readings(_stat_names(channels))
         meter_now = meter.clock()
         pc_at_clock = _naive(pc_now())
-    return records, statistics, meter_now, pc_at_clock
+    return records, statistics, meter_now, pc_at_clock, identity
 
 
 def _row_groups(records: dict[str, TrendRecord], channels: tuple[str, ...]) -> list[tuple[bool, list[str]]]:
@@ -211,7 +217,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
     Library to list."""
     wanted = _channels(channels)
     started = _naive(pc_now())
-    records, statistics, meter_now, pc_at_clock = _download(meter, wanted, pc_now)
+    records, statistics, meter_now, pc_at_clock, identity = _download(meter, wanted, pc_now)
 
     meter_minus_pc_s = (meter_now - pc_at_clock).total_seconds()
     synced = abs(meter_minus_pc_s) <= _SYNC_TOLERANCE_S
@@ -267,7 +273,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, name: str = 
                 "started": started.isoformat(), "stopped": _naive(pc_now()).isoformat(),
                 "stop_reason": "downloaded", "rows": len(lines),
                 "instruments": {_INSTRUMENT: {"model": _INSTRUMENT,
-                                              "identity": str(getattr(meter, "identity", "")),
+                                              "identity": identity,
                                               "settings_at_start": {}}},
                 "channels": {channel: {"unit": records[channel].unit, "step_s": records[channel].step_s,
                                        "pairs": len(records[channel].minimum),

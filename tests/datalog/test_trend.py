@@ -20,12 +20,19 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
+from freescope import cli_fluke
 from freescope.cli import main
 from freescope.cli_fluke import _write_trend_csv
 from freescope.datalog import trend as trend_module
 from freescope.datalog.trend import save_trend_log
 from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke.f123 import TrendRecord
+from freescope.instruments.registry import add_instrument
+
+from service import test_slots                            # the in-process fake service bench
+from service.conftest import make_service                 # noqa: F401 - the fixture `rig` needs
+
+rig, no_link_pauses = test_slots.rig, test_slots.no_link_pauses
 
 START = datetime(2026, 11, 29, 9, 0, 0)          # the meter clock of the first sample
 STAT_ITEMS = ("max", "avg", "min", "max_time", "avg_time", "min_time")
@@ -57,7 +64,7 @@ class FakeMeter:
     it stand between two commands with the meter free, which is where another client would slip in."""
 
     MODEL = "Fluke 123"
-    identity = "FLUKE 123;V02.04;2019-05-01;English"
+    IDENTITY = "FLUKE 123;V02.04;2019-05-01;English"
 
     def __init__(self, records: dict[str, TrendRecord], readings: dict[str, float | None],
                  meter_now: datetime, *, pause_before: str | None = None):
@@ -100,6 +107,13 @@ class FakeMeter:
         if self.pause_before == name:
             self.paused.set()
             assert self.resume.wait(20), "the test never let go of the meter"
+
+    @property
+    def identity(self) -> str:
+        """What the meter says it is - a command of its own, because a client of the service asks for it only
+        when something wants it, which is exactly when it can land after a hold has been given back."""
+        with self._taken("identity"):
+            return self.IDENTITY
 
     def trend(self, channel: str) -> TrendRecord:
         self._between_commands(f"trend {channel}")
@@ -211,8 +225,8 @@ def test_trend_log_rows_and_empty_nan(tmp_path):
     assert meta["channels"]["A"]["step_s"] == 1.0
     assert meta["channels"]["A"]["unit"] == "V"
     assert meta["channels"]["A"]["meter_start"] == "2026-11-29T09:00:00"
-    assert meta["instruments"]["fluke123"]["identity"] == FakeMeter.identity
-    assert [name for name, _ in meter.commands] == ["hold", "trend A", "readings", "clock"]
+    assert meta["instruments"]["fluke123"]["identity"] == FakeMeter.IDENTITY
+    assert [name for name, _ in meter.commands] == ["hold", "identity", "trend A", "readings", "clock"]
     assert told == []                             # the meter clock is this computer's own
 
 
@@ -232,7 +246,7 @@ def test_channels_on_different_grids(tmp_path):
     assert [row[4] for row in rows[1:]] == ["10.0", "", "20.0", "", "30.0"]
     meta = sidecar(path)["channels"]
     assert (meta["A"]["step_s"], meta["B"]["step_s"]) == (0.5, 1.0)
-    assert [name for name, _ in meter.commands] == ["hold", "trend A", "trend B", "readings", "clock"]
+    assert [name for name, _ in meter.commands] == ["hold", "identity", "trend A", "trend B", "readings", "clock"]
 
 
 def test_missing_start_relative_only(tmp_path):
@@ -685,15 +699,39 @@ def test_single_hold_for_sequence(tmp_path):
     path = download.get()
     other.get()
 
-    # the whole acquisition, with the hold depth each part ran at: the PC clock that the log's times are
-    # moved by is read inside the hold, straight after the meter's own clock, and the other client's command
-    # is nowhere in it
-    assert meter.commands[:7] == [("pc clock", 0), ("hold", 0), ("trend A", 1), ("trend B", 1),
+    # the whole acquisition, with the hold depth each part ran at: what the meter is, the records, the
+    # statistics, the meter's clock and the PC clock that the log's times are moved by, all inside one hold,
+    # and the other client's command is nowhere in it
+    assert meter.commands[:8] == [("pc clock", 0), ("hold", 0), ("identity", 1), ("trend A", 1), ("trend B", 1),
                                   ("readings", 1), ("clock", 1), ("pc clock", 1)]
     assert [name for name, _ in meter.commands].count("hold") == 1     # one outer acquisition
-    assert "other client" in [name for name, _ in meter.commands[7:]]
+    assert "other client" in [name for name, _ in meter.commands[8:]]
     assert table(path)[0] == ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]",
                               "fluke123.B.min [V]", "fluke123.B.max [V]"]
+
+
+def test_the_identity_the_log_records_is_asked_while_the_meter_is_held(tmp_path, monkeypatch):
+    """The other half of ruling L12's hold: a client of the service asks what the meter is only when
+    something wants an answer, and what wants one is the sidecar - written after the download, when the meter
+    has been handed back and someone else may be holding it for a minute. So the download asks once, inside
+    its own hold, and the files are made from what it heard there."""
+    a = record("A", minimum=[1.0], maximum=[2.0])
+    meter = FakeMeter({"A": a}, stats(), START)
+    asked_before_the_files: list = []
+    real_reserve = trend_module.reserve_stem
+
+    def watch_the_meter(folder, started, name):
+        asked_before_the_files.extend(meter.commands)
+        return real_reserve(folder, started, name)
+
+    monkeypatch.setattr(trend_module, "reserve_stem", watch_the_meter)
+    path = save_trend_log(meter, "A", tmp_path)
+
+    assert [name for name, _ in asked_before_the_files] == [
+        "hold", "identity", "trend A", "readings", "clock"]
+    assert all(depth == 1 for _, depth in asked_before_the_files[1:]), asked_before_the_files
+    assert sidecar(path)["instruments"]["fluke123"]["identity"] == FakeMeter.IDENTITY
+    assert meter.commands == asked_before_the_files       # and nothing asked of the meter after the hold
 
 
 # ---- freescope-cli fluke trend download ------------------------------------------------------------------------
@@ -791,6 +829,102 @@ def test_cli_trend_log_refuses_before_the_meter(monkeypatch, tmp_path, ports):
         assert why in result.stderr, result.stderr
     assert ports == []                                # nothing was opened, so nothing was sent
     assert list(tmp_path.iterdir()) == []
+
+
+# ---- what `trend download --log` may open, and what it holds (ruling L12) ----------------------------------
+
+@pytest.fixture
+def no_meter_opened(monkeypatch):
+    """Every way the `fluke` group opens a meter, recorded and refused. For these tests the sharpest witness
+    that a command was refused in time is that it never asked for a meter at all."""
+    asked: list[str] = []
+
+    def refuse(*args, **kwargs):
+        asked.append("a meter")
+        raise AssertionError("the CLI tried to open a meter")
+
+    monkeypatch.setattr(cli_fluke.Fluke123, "connect", classmethod(refuse))
+    monkeypatch.setattr(cli_fluke.Fluke123, "open", classmethod(refuse))
+    return asked
+
+
+def run_fluke(*args, json_output: bool = False):
+    """`freescope-cli [--json] fluke …` with no `--fake`: the meter it would open is a real one."""
+    prefix = ["--json"] if json_output else []
+    return CliRunner().invoke(main, [*prefix, "fluke", *args])
+
+
+@pytest.mark.parametrize("args, why", [
+    (["--direct", "--port", "COM6", "trend", "download", "--log", "AB"], "direct"),
+    (["--port", "COM9", "trend", "download", "--log", "AB"], "instrument list"),
+])
+def test_a_trend_log_refuses_a_meter_it_may_not_open(tmp_path, no_meter_opened, args, why):
+    """Ruling L12: a TrendPlot export is a log, so it is written through the service, on a port the
+    instrument list knows. `--direct`, and a port no configured meter is on, are refused while nothing has
+    been opened - no connection, no meter traffic, no files - which is what the refused openers prove."""
+    logs = tmp_path / "logs"
+    r = run_fluke(*args, "--out", str(logs))
+
+    assert r.exit_code == 2, r.output
+    assert why in r.stderr, r.stderr
+    assert no_meter_opened == [], f"the command asked for {no_meter_opened}"
+    assert not logs.exists()
+
+
+def test_a_plain_trend_download_still_opens_the_port_it_is_given(tmp_path, no_meter_opened):
+    """The refusal is only for `--log`: Plan 1's plain `trend download`, and its `--csv`, still reach the
+    port they are given and open it themselves, as they always did."""
+    r = run_fluke("--direct", "--port", "COM6", "trend", "download", "A",
+                  "--csv", str(tmp_path / "t.csv"))
+
+    assert r.exit_code != 0                        # it is the refused opener that stopped it
+    assert no_meter_opened == ["a meter"]          # the command did ask for the meter, as before
+
+
+def test_a_trend_log_holds_the_meter_only_while_it_downloads(tmp_path, rig, monkeypatch):
+    """Ruling L12 through a real broker: the export shares the meter and holds it for the download alone.
+    From the moment its three files begin, another program has the meter - a day of TrendPlot is a long
+    write, and a meter held through it is a meter nobody else can use - and the export asks the meter for
+    nothing after its own hold ends."""
+    add_instrument("fluke123", "COM6")
+    rig.port.mode = "trend"                         # the meter is running TrendPlot, as this export needs
+    logs = tmp_path / "logs"
+    writing = threading.Event()
+    go = threading.Event()
+    real_reserve = trend_module.reserve_stem
+
+    def watch_the_files(folder, started, name):
+        """The CSV is claimed: from here it is file writing, and the meter belongs to everyone else."""
+        stem, csv_file = real_reserve(folder, started, name)
+        writing.set()
+        assert go.wait(20), "the test never let the export finish its files"
+        return stem, csv_file
+
+    monkeypatch.setattr(trend_module, "reserve_stem", watch_the_files)
+    results: list = []
+    thread = threading.Thread(target=lambda: results.append(
+        run_fluke("trend", "download", "--log", "AB", "--out", str(logs))),
+        daemon=True)                    # a backstop for the interpreter, never a substitute for joining below
+    thread.start()
+    holder = None
+    try:
+        assert writing.wait(30), "the export never began writing its files"
+        status = rig.meter_status()
+        assert status["holder"] is None, f"the export still holds the meter: {status}"
+        asked_of_the_meter = len(rig.port.log)
+        holder = rig.fluke("other", share=False, wait_s=5)      # a second program takes its turn
+        wait_until(lambda: rig.meter_status()["holder"] is not None)
+        assert len(rig.port.log) == asked_of_the_meter, "the export asked the meter after its own hold"
+    finally:
+        go.set()
+        thread.join(30)
+        if holder is not None:
+            with contextlib.suppress(Exception):
+                holder.close()
+
+    assert not thread.is_alive(), "the export never finished its files"
+    assert results and results[0].exit_code == 0, results[0].output if results else "the export never ran"
+    assert len(list(logs.glob("*.csv"))) == 1
 
 
 def test_cli_trend_csv_single_channel_unchanged(monkeypatch, tmp_path, ports):

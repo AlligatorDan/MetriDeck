@@ -558,6 +558,8 @@ freescope-cli fluke trend download --log AB --out D:\logs
 
 That writes the same three files: one row per sample time, each input's min and max with its unit, and a sidecar that says the step and first sample time of each grid. The times come from the meter's own clock unless that agrees with the PC's to within a minute, in which case they are moved onto the PC's clock; the sidecar always says which it used (`time_source`) and how far apart the clocks were (`meter_minus_pc_s`), so the arithmetic can be redone. Set the meter's clock first with `freescope-cli fluke clock --sync`.
 
+Like every other log, this one reaches the meter through the FreeScope service: `--direct` is refused for `--log`, as is a port no meter in the instrument list is on (`trend download A --csv` still opens `--port` itself, as it always did). The meter is held for the download alone and given back before the files are written, so another program keeps its turn while a day of TrendPlot is being written out.
+
 **What one read costs, measured on the bench (2026-12-03, through the service, 10 reads each, each inside its own `hold()`, scope at 5 ms/div with both channels on, 4K frame).** These are single reads, not whole rows: a logged row also takes the instrument's settings snapshot — a `QS` block for the Fluke — so a row costs more than these numbers say.
 
 | read | min | median | max |
