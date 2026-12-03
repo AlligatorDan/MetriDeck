@@ -110,6 +110,12 @@ class ServiceFlukeLink(FlukeLink):
     def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
         return self.transport.hold(wait_s=wait_s)
 
+    @property
+    def lost(self) -> str | None:
+        """Why this connection to the service stopped working, or None while it works: a request that ran
+        out of its budget drops the connection, and this link is of no further use either way."""
+        return self.transport.lost
+
     def ask_release(self) -> bool:
         """Ask the meter's holder to let go. True when it listens for release requests."""
         return self.transport.ask_release()

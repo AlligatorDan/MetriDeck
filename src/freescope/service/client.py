@@ -52,6 +52,7 @@ class RemoteTransport:
         self._override_held = False             # override() left us holding; release() lets go
         self._preempted: Preempted | None = None
         self._closed = False
+        self._lost: str | None = None             # why a request had to give this connection up
         self._last_activity = float("-inf")
         self.client_id: int | None = None
         self.protocol = 1                       # what the hello negotiated
@@ -106,8 +107,23 @@ class RemoteTransport:
         return self
 
     # ---- wire ------------------------------------------------------------------------
-    def _drop_socket(self) -> None:
+    @property
+    def lost(self) -> str | None:
+        """Why this connection stopped working, or None while it is usable.
+
+        A request that had to give the socket up - the service went away, or it did not finish an operation
+        it had started within its budget - leaves the caller holding an error that says nothing about the
+        connection: the timeout is the instrument's, and the socket is gone with it. Whoever works through
+        this connection - a log, for one - has to be able to tell that from an instrument that did not
+        answer while the connection was still there, because asking again is not that caller's to decide."""
+        return self._lost
+
+    def _drop_socket(self, why: str | None = None) -> None:
+        """Close the link. `why`: the request that had to give it up - kept as `lost`, so a connection that
+        went is not mistaken for one that was closed on purpose."""
         self._closed = True
+        if why is not None and self._lost is None:
+            self._lost = why
         try:
             self._sock.close()
         except OSError:
@@ -177,12 +193,16 @@ class RemoteTransport:
                             deadline = time.monotonic() + deadline_s
                 except BaseException as e:
                     # the socket is out of step with the service (a late reply would be read as the next one)
-                    self._drop_socket()
                     if started and isinstance(e, socket.timeout):
-                        raise ScopeTimeout(f"the FreeScope service did not finish {header['op']} within "
-                                           f"{deadline_s:g} s of starting it") from e
+                        why = (f"the FreeScope service did not finish {header['op']} within "
+                               f"{deadline_s:g} s of starting it")
+                        self._drop_socket(why)      # the caller's error is the budget; the connection went too
+                        raise ScopeTimeout(why) from e
                     if isinstance(e, (OSError, ValueError)):   # ConnectionError and socket.timeout are OSErrors
-                        raise ServiceGone(f"lost connection to the scope service: {e}") from e
+                        why = f"lost connection to the scope service: {e}"
+                        self._drop_socket(why)
+                        raise ServiceGone(why) from e
+                    self._drop_socket()             # interrupted: nothing the connection itself ended on
                     raise
             try:
                 raise_for(reply)

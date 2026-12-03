@@ -136,6 +136,8 @@ class LogRunner:
         # reach it again (ruling L11: a log does not pick the service back up by itself), so this ends the
         # run after the row that lost it.
         self._lost: dict[str, str] = {}
+        # ... and which of those the journal has already been told about
+        self._lost_noticed: set[str] = set()
         # the events staged for the row being built, and the identity/settings its commit may publish
         self._events: list[tuple[str, dict]] = []
         self._metadata: list[tuple[str, object, dict[str, str]]] = []
@@ -159,7 +161,13 @@ class LogRunner:
             try:
                 if not self.stop_event.is_set():
                     self._startup()
-                if not self.stop_event.is_set():
+                if self._lost:
+                    # the connection went before or during startup: no later row of this run can reach the
+                    # service again (ruling L11), so the log ends here instead of blanking its way to a
+                    # limit. A Stop that arrived at the same moment is still the person's ending; the
+                    # journal says why the instruments were never read either way.
+                    reason = "stopped" if self.stop_event.is_set() else self._lost_ending()
+                elif not self.stop_event.is_set():
                     reason = self._rows()
             except KeyboardInterrupt as e:            # Ctrl-C: the log is closed, and the signal travels
                 reason, failure, reraise = "interrupted", e, True
@@ -238,14 +246,47 @@ class LogRunner:
             # before anything that can go wrong writing the sidecar (a Library reader holding the file on
             # Windows is the real case) can end the run
             self.writer.write_sidecar()
+            self._note_gone_sessions()              # giving this row's hold back can be where it went
             if self._lost:
                 # an instrument whose connection to the service went: its row is in the files, and this is
                 # where the log ends. Asking the service again is the person's to decide, not the run's.
-                instrument, why = next(iter(self._lost.items()))
-                self._notice("error", {"row": None, "instrument": instrument,
-                                       "reason": f"{why}; the log cannot reach it again"})
-                return f"failed: lost connection to {instrument}"
+                return self._lost_ending()
             self._save_waveforms(rows - 1, rows)
+            self._note_gone_sessions()              # ... or the waveform this row was due for
+            if self._lost:
+                return self._lost_ending()
+
+    # ---- a connection that is not coming back -----------------------------------------------------------------
+
+    def _note_gone_sessions(self) -> None:
+        """What this row's traffic learned about the connections it works through.
+
+        A row can be answered and its connection still be finished: the reply to giving the hold back never
+        came, or the service did not finish an operation it had started and the client had to drop the
+        socket to stay in step with it. Nothing in this run can ask the service again (ruling L11), so the
+        log ends on the row that found it, rather than waiting for the next cadence to trip over the closed
+        socket - or reaching its row limit first and calling that a finished log."""
+        for instrument in self._columns:
+            if instrument in self._lost:
+                continue
+            why = getattr(self.sources.get(instrument), "lost", None)
+            if why:
+                self._lost[instrument] = str(why)
+
+    def _lost_note(self) -> None:
+        """One journal line per instrument whose connection went, whichever boundary found it gone: the log
+        says which instrument it lost and that it cannot reach it again."""
+        for instrument, why in self._lost.items():
+            if instrument in self._lost_noticed:
+                continue
+            self._lost_noticed.add(instrument)
+            self._notice("error", {"row": None, "instrument": instrument,
+                                   "reason": f"{why}; the log cannot reach it again"})
+
+    def _lost_ending(self) -> str:
+        """The ending of a run whose service went, in the words the sidecar, the CLI and the Library all carry."""
+        self._lost_note()
+        return f"failed: lost connection to {next(iter(self._lost))}"
 
     # ---- what the instruments say once ----------------------------------------------------------------------
 
@@ -254,7 +295,10 @@ class LogRunner:
 
         An instrument that is not there now is not an error: the sidecar says so and it is described on
         its first good row instead. What startup *did* learn is the log's record of how the run began, so
-        it goes to the writer at once: a run that never reaches a row still says what the instruments were."""
+        it goes to the writer at once: a run that never reaches a row still says what the instruments were.
+
+        One instrument not answering and the connection this log works through going are not the same thing:
+        the first is that instrument's blank cells, the second ends the run (ruling L11)."""
         for instrument, refs in self._columns.items():
             if self.stop_event.is_set():              # a Stop is never followed by another instrument's work
                 return
@@ -273,7 +317,13 @@ class LogRunner:
                     snapshot = source.snapshot()
             except Exception as e:                    # noqa: BLE001 - a missing instrument starts out blank
                 log.info("log: %s was not there at startup: %s", instrument, e)
-                self._notice("error", {"row": None, "instrument": instrument, "reason": _why(e)})
+                if isinstance(e, ServiceGone):
+                    # the service, not the instrument: this run is over, and the journal says which
+                    # instrument it lost before anything else can take the ending
+                    self._lost[instrument] = _why(e)
+                    self._lost_note()
+                else:
+                    self._notice("error", {"row": None, "instrument": instrument, "reason": _why(e)})
                 continue
             self._describe(instrument, snapshot)
             self._record_metadata(instrument, identity, snapshot)
@@ -373,6 +423,10 @@ class LogRunner:
                     capture, settings = source.capture()
             except Exception as e:                    # noqa: BLE001 - a missed waveform says so and moves on
                 self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
+                if isinstance(e, ServiceGone):
+                    # one waveform lost is this row's; the connection going is the log's, and a scheduled
+                    # capture is as good a place as any to find out: nothing else in this row asked for it
+                    self._lost[instrument] = _why(e)
                 return
             try:
                 saved = self.save_capture(capture, settings, instrument, row)

@@ -700,6 +700,171 @@ def test_a_meter_that_goes_quiet_mid_log_only_blanks_its_cells(tmp_path, rig, ne
             meter.close()
 
 
+def test_a_service_that_is_gone_before_the_first_row_ends_the_log(tmp_path, rig, never_the_real_service):
+    """The connection can go before this run has read anything. Saying "that instrument was not there at
+    startup" and blanking every row to the row limit is the failure here: the service this log works
+    through is not coming back (ruling L11), so the log ends and says which instrument it lost."""
+    from freescope.datalog.sources import HantekSource
+    from freescope.scope import Scope
+
+    transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    try:
+        source = HantekSource(Scope(transport))
+        definition = make_definition((REF_HZ,), max_rows=3)
+        writer = CsvLogWriter(tmp_path, definition, {"hantek": source}, started=datetime.now().astimezone(),
+                              units={"hantek": {"ch1.freq": "Hz"}})
+        rig.service.stop()                            # idle-stopped between connecting and starting
+
+        runner = LogRunner(definition, {"hantek": source}, writer)
+        reason = runner.run()
+        assert reason == "failed: lost connection to hantek", reason
+
+        assert csv_rows(writer) == []
+        meta = sidecar(writer)
+        assert meta["stop_reason"] == reason and meta["rows"] == 0
+        errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+        assert [(e["row"], e.get("instrument")) for e in errors] == [(None, "hantek")]
+        assert "the log cannot reach it again" in errors[0]["reason"]
+    finally:
+        with contextlib.suppress(Exception):
+            transport.close()
+
+
+def test_a_lost_service_at_a_scheduled_capture_ends_the_log(tmp_path, rig, never_the_real_service):
+    """A periodic waveform is a request like any other, and the connection can go on the last row of the
+    log: reducing that to one missed-waveform note and then reporting the row limit as a finished log is
+    the failure here. The rows are the log's; the connection is not coming back."""
+    from freescope.datalog.sources import HantekSource
+    from freescope.scope import Scope
+
+    transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    try:
+        source = HantekSource(Scope(transport))
+        definition = make_definition((REF_HZ,), max_rows=2, waveform_every=2)
+        writer = CsvLogWriter(tmp_path, definition, {"hantek": source}, started=datetime.now().astimezone(),
+                              units={"hantek": {"ch1.freq": "Hz"}})
+        seen: list[int] = []
+
+        def lose_the_service(row: dict) -> None:
+            seen.append(row["row"])
+            if len(seen) == 2:
+                rig.service.stop()                    # the service goes on the row the capture is due for
+
+        runner = LogRunner(definition, {"hantek": source}, writer, on_row=lose_the_service,
+                           save_capture=lambda capture, settings, instrument, row: tmp_path / "w.npz")
+        reason = runner.run()
+        assert reason == "failed: lost connection to hantek", reason
+
+        meta = sidecar(writer)
+        assert meta["stop_reason"] == reason and meta["rows"] == 2
+        assert not [e for e in journal_events(writer) if e["kind"] == "waveform"]
+        errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+        assert [(e["row"], e.get("instrument")) for e in errors] == [(1, "hantek"), (None, "hantek")]
+        assert "the log cannot reach it again" in errors[-1]["reason"]
+    finally:
+        with contextlib.suppress(Exception):
+            transport.close()
+
+
+def test_a_lost_reply_to_the_hold_release_ends_the_log(tmp_path, rig, never_the_real_service):
+    """The row came back complete and the hold was given back - only the reply to giving it back never
+    arrived, because the connection went in that moment. Nothing else in this run asks the service
+    anything, so a log that ends at its row limit here never learns the connection is gone."""
+    from freescope.datalog.sources import HantekSource
+    from freescope.scope import Scope
+
+    class GoneAfterTheRead(HantekSource):
+        """The connection goes between the row's last read and the release that follows it."""
+
+        def read(self, readings: list[str]):
+            values = super().read(readings)
+            transport._sock.close()       # the service idle-stopping or dying here is what this looks like
+            return values
+
+    transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    try:
+        source = GoneAfterTheRead(Scope(transport))
+        definition = make_definition((REF_HZ,), max_rows=1)
+        writer = CsvLogWriter(tmp_path, definition, {"hantek": source}, started=datetime.now().astimezone(),
+                              units={"hantek": {"ch1.freq": "Hz"}})
+
+        runner = LogRunner(definition, {"hantek": source}, writer)
+        reason = runner.run()
+        assert reason == "failed: lost connection to hantek", reason
+
+        rows = csv_rows(writer)
+        assert len(rows) == 1 and rows[0]["hantek.ch1.freq"] != ""      # the row it did read is kept
+        meta = sidecar(writer)
+        assert meta["stop_reason"] == reason and meta["rows"] == 1
+        errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+        assert [(e["row"], e.get("instrument")) for e in errors] == [(None, "hantek")]
+        assert "the log cannot reach it again" in errors[0]["reason"]
+    finally:
+        with contextlib.suppress(Exception):
+            transport.close()
+
+
+def test_a_row_that_ends_with_its_connection_gone_ends_the_log(tmp_path):
+    """A row can be answered and its connection still be finished: the service did not finish an operation
+    it had started within its budget, and the client had to drop the socket to stay in step with it. The
+    readings are the log's, the connection is not coming back, and the log says so on that row - not at
+    the next cadence, and not by reaching its row limit first."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=3)
+    sources = make_sources(clock)
+    why = "the FreeScope service did not finish fluke_exchange within 8 s of starting it"
+    meter = sources["fluke123"]
+    meter.after["snapshot"] = lambda: setattr(meter, "lost", why)     # gone part-way through the row
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    reason = runner.run()
+    assert reason == "failed: lost connection to fluke123", reason
+
+    rows = csv_rows(writer)
+    assert len(rows) == 1 and all(cell != "" for cell in rows[0].values())   # the row it read is kept
+    meta = sidecar(writer)
+    assert meta["stop_reason"] == reason and meta["rows"] == 1
+    errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+    assert [(e["row"], e.get("instrument")) for e in errors] == [(None, "fluke123")]
+    assert why in errors[0]["reason"] and "the log cannot reach it again" in errors[0]["reason"]
+
+
+def test_a_meter_plugged_back_in_mid_log_is_read_again(tmp_path, rig, never_the_real_service):
+    """The other half of the same rule, with the meter back on the cable before the log ends: one
+    instrument going quiet and coming back is its own fault, not the log's connection. Its cells go empty
+    for the rows it was not there and fill in again, and nothing in the journal says the log lost it."""
+    from freescope.datalog.sources import FlukeSource
+
+    meter = Fluke123.connect("fluke123", name="log", share=True)
+    seen: list[int] = []
+    try:
+        source = FlukeSource(meter, "fluke123")
+        definition = make_definition((REF_MAIN,), max_rows=3)
+        writer = CsvLogWriter(tmp_path, definition, {"fluke123": source}, started=datetime.now().astimezone(),
+                              units={"fluke123": {"A.main": None}})
+
+        def unplug_and_replug(row: dict) -> None:
+            seen.append(row["row"])
+            rig.port.powered = len(seen) != 1     # the meter is off after the first row, back on before the third
+
+        runner = LogRunner(definition, {"fluke123": source}, writer, on_row=unplug_and_replug)
+        assert runner.run() == "rows"
+
+        rows = csv_rows(writer)
+        assert [row["fluke123.A.main"] != "" for row in rows] == [True, False, True]
+        meta = sidecar(writer)
+        assert meta["stop_reason"] == "rows" and meta["rows"] == 3
+        errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+        assert [(e["row"], e["reading"]) for e in errors if e["row"] is not None] == [
+            (1, "fluke123.A.main")]
+        assert not [e for e in errors if e["row"] is None]            # nothing here ended the log
+    finally:
+        rig.port.powered = True
+        with contextlib.suppress(Exception):
+            meter.close()
+
+
 # ---- Ctrl-C in the middle of a real Hantek read (I1) ---------------------------------------------------------
 
 @pytest.mark.parametrize("panel_first", [False, True])

@@ -135,6 +135,12 @@ class Fluke123:
         fields = self.identity.split(";")
         return fields[1].strip() if len(fields) > 1 else ""
 
+    @property
+    def lost(self) -> str | None:
+        """Why the connection to this meter stopped working, or None while it is usable. A meter on a serial
+        port this program opened itself has no connection of that kind to lose."""
+        return getattr(self._link, "lost", None)
+
     @classmethod
     def connect(cls, instrument: str = "fluke123", *, direct: bool = False, port: str | None = None,
                 fake: bool = False, fake_mode: str = "scope", name: str | None = None, kind: str = "client",

@@ -57,6 +57,12 @@ class Source(Protocol):
         """A waveform capture and the settings to store with it."""
         ...
 
+    @property
+    def lost(self) -> str | None:
+        """Why the connection this source works through stopped working, or None while it is usable. A
+        source that talks to its instrument itself has no connection of that kind to lose."""
+        ...
+
 
 class HantekSource:
     """A DSO2D15 through an open `Scope`."""
@@ -133,6 +139,12 @@ class HantekSource:
     def capture(self) -> tuple[Capture, dict[str, str]]:
         return self._scope.capture(), self.snapshot()
 
+    @property
+    def lost(self) -> str | None:
+        """Why the link to the scope service went, or None while it works. Over direct USB there is no link
+        of that kind to lose, so a Hantek that is not answering is one instrument's fault, not the log's."""
+        return getattr(self._scope.transport, "lost", None)
+
 
 class FlukeSource:
     """A Fluke 123 through an open `Fluke123`."""
@@ -169,6 +181,12 @@ class FlukeSource:
 
     def capture(self) -> tuple[Capture, dict[str, str]]:
         return capture_available(self._meter)
+
+    @property
+    def lost(self) -> str | None:
+        """Why the link to the scope service went, or None while it works - and None for a meter on a serial
+        port this program opened itself, which has no link of that kind to lose."""
+        return getattr(self._meter, "lost", None)
 
 
 def capture_available(meter: Fluke123) -> tuple[Capture, dict[str, str]]:
