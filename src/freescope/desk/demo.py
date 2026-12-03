@@ -47,6 +47,11 @@ def configure(root: Path, *, endpoint_dir: Path | None = None) -> DeskConfig:
     cfg.captures_dir = root / "captures"
     cfg.reports_dir = root / "reports"
     cfg.logs_dir = root / "logs"
+    # Write it down, so the folders are the demo's for anything that reads the config later rather than
+    # being handed this object: the `DeskConfig.load()` a window does on its own, and above all a
+    # `freescope-cli log` run in a terminal while the demo is up, which reads FREESCOPE_DESK_CONFIG and
+    # would otherwise log straight into the owner's own Documents folder.
+    cfg.save()
     return cfg
 
 

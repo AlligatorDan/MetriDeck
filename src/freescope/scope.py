@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import logging
 import math
+import socket
 import sys
+import threading
 import time
 import functools
 from contextlib import contextmanager, nullcontext
@@ -694,16 +696,26 @@ class Scope:
     def open(cls, resource: str | None = None, *, fake: bool = False, strict: bool = False,
              timeout_ms: int = 3000, direct: bool = False, kind: str = "client", name: str | None = None,
              share: bool = False, wait_s: float | None = None,
-             on_wait: Callable[[dict | None], None] | None = None) -> "Scope":
+             on_wait: Callable[[dict | None], None] | None = None,
+             cancel: threading.Event | None = None,
+             on_socket: Callable[[socket.socket], None] | None = None) -> "Scope":
         """Open the scope. By default through the scope service (started on demand), which lets several
         programs take turns; `direct=True` opens USB itself (refused while the service has clients);
-        `fake=True` uses the simulator."""
+        `fake=True` uses the simulator.
+
+        `cancel` and `on_socket` are those of `RemoteTransport.connect`: another thread ends a connect that
+        is blocked - on the discovery read, on starting the service, or on a `hello` queued for the scope -
+        by setting `cancel` and closing every socket `on_socket` was given. A cancelled open raises
+        `DsoError("cancelled")`, and cancellation is never a reason to fall back: neither to opening USB
+        directly nor to trying the service again. A `direct` open asks the service nothing, so it ignores
+        both."""
         if fake:
             from .fake import FakeTransport
             t: Transport = FakeTransport()
             t.timeout_ms = timeout_ms
             return cls(t, strict=strict)
         from .service import launch
+        from .service.protocol import check_cancel
         if direct:
             ep = launch.find_service()
             status = launch.fetch_status(ep) if ep is not None else None
@@ -713,17 +725,20 @@ class Scope:
                 raise ScopeBusy(f"scope in use through the service by {c['name']} (PID {c['pid']})", holder=c)
             return cls(VisaTransport.open(resource, timeout_ms), strict=strict)
         from .service.client import RemoteTransport
+        watched = {} if cancel is None and on_socket is None else {"cancel": cancel, "on_socket": on_socket}
         for attempt in range(2):
             try:
-                ep = launch.ensure_service()
+                ep = launch.ensure_service(**watched)
             except (DsoError, OSError) as e:      # OSError: e.g. the service dir can't be created
+                check_cancel(cancel)              # cancelled is not "no service": never open USB for it
                 log.warning("scope service unavailable (%s); opening USB directly", e)
                 return cls(VisaTransport.open(resource, timeout_ms), strict=strict)
             try:
                 t = RemoteTransport.connect(ep, name=name or Path(sys.argv[0]).stem or "python", kind=kind,
                                             share=share, resource=resource, wait_s=wait_s,
-                                            timeout_ms=timeout_ms, on_wait=on_wait)
+                                            timeout_ms=timeout_ms, on_wait=on_wait, **watched)
             except DsoError as e:
+                check_cancel(cancel)              # the same: a cancelled `hello` is not a lost connection
                 # the service may have idle-stopped between finding it and the hello: find/start it once more
                 if attempt == 0 and str(e).startswith("lost connection to the scope service"):
                     continue

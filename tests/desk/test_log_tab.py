@@ -1,0 +1,623 @@
+"""The Log tab and its worker: a log started from the desk, and a Stop that answers at once.
+
+No test here touches the bench. `LogWorker` connects through the service like the CLI does, so every
+test either hands the worker its own fake connectors or stops a real connect inside
+`launch.ensure_service` / `hello` with a socket the worker can close. And the two low-level openers are
+refused for this whole module, as they are in `tests/datalog`: a red test once went looking for real
+USB and a real COM port.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import os
+import socket
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from PySide6.QtCore import QObject, Signal  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.library import Library  # noqa: E402
+from freescope.desk.log_tab import LogTab  # noqa: E402
+from freescope.desk.log_worker import LogWorker  # noqa: E402
+from freescope.errors import DsoError  # noqa: E402
+from freescope.instruments.models import MODELS  # noqa: E402
+
+from .conftest import make_capture  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_real_instruments(monkeypatch):
+    """USB and the serial ports are refused, exactly as in `tests/datalog`: a log test that reaches them
+    is a bug, and it says so here rather than going to the bench."""
+
+    def refuse(what: str):
+        def opener(*args, **kwargs):
+            raise AssertionError(f"a desk log test tried to reach real hardware: {what}")
+        return opener
+
+    for module_name, attribute, what in (
+            ("pyvisa", "ResourceManager", "pyvisa: a USB/VISA scan or open"),
+            ("serial", "Serial", "pyserial: a COM port")):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        monkeypatch.setattr(module, attribute, refuse(what))
+
+
+# ---- the bench these tests log from ------------------------------------------------------------------
+
+
+class FakeSource:
+    """One instrument of a log, answering without hardware: what the worker's runner reads.
+
+    `failing` makes every read raise, so each row publishes its warnings. `gated` stands in for an
+    instrument in the middle of a `measure`: the read waits on `release` until the test lets it go, which
+    is how a test catches a Stop arriving while a row is in flight."""
+
+    def __init__(self, ident: str, model: str, *, failing: str | None = None,
+                 gated: bool = False) -> None:
+        self.id = ident                                    # noqa: A003 - the Source protocol's name
+        self.model = model
+        self.failing = failing
+        self.entered = threading.Event()                   # a read has started
+        self.release = threading.Event()                   # ... and may finish
+        if not gated:
+            self.release.set()                             # by default a read answers straight away
+        self.reads = 0
+        self.captures = 0
+
+    def identity(self) -> str:
+        return f"Fake {self.model} serial 1"
+
+    def units(self, readings):
+        return {name: "V" for name in readings}
+
+    def hold(self, wait_s):
+        return contextlib.nullcontext()
+
+    def read(self, readings):
+        self.reads += 1
+        self.entered.set()
+        if not self.release.wait(10.0):
+            raise AssertionError("the test never let this read finish")
+        if self.failing is not None:
+            raise DsoError(self.failing)
+        return {name: (1.5, None) for name in readings}
+
+    def snapshot(self) -> dict[str, str]:
+        return {"input on": "on"}
+
+    def capture(self):
+        self.captures += 1
+        return make_capture(), {"timebase scale": "0.001"}
+
+
+@pytest.fixture
+def bench():
+    """Fake connectors for a `LogWorker`, and the sources they handed out.
+    Each is a context manager, as the real ones are: it is called with the worker's `cancel` event and
+    `on_socket` tracker, it yields its source, and it is closed when the log ends - which is how a
+    meter's session is made to end at 1200 baud. Set `bench.gated = True` before starting the log to have
+    every read wait on its source's `release` until the test lets it go."""
+    made: dict[str, FakeSource] = {}
+    calls: dict[str, dict] = {}
+    bench = type("Bench", (), {"sources": made, "calls": calls, "gated": False})()
+
+    def connect(ident: str, model: str):
+        @contextlib.contextmanager
+        def connector(**kw):
+            calls[ident] = kw
+            source = FakeSource(ident, model, gated=bench.gated)
+            made[ident] = source
+            try:
+                yield source
+            finally:
+                source.closed = True
+        return connector
+
+    bench.connect_hantek = connect("hantek", "dso2d15")
+    bench.connect_fluke = connect("fluke123", "fluke123")
+    return bench
+
+
+def connector(source: FakeSource):
+    """A fake connector that hands out `source` and closes it when the log ends."""
+    @contextlib.contextmanager
+    def connect(**kw):
+        try:
+            yield source
+        finally:
+            source.closed = True
+    return connect
+
+
+def definition(**kw) -> LogDefinition:
+    kw.setdefault("name", "Bench log")
+    kw.setdefault("readings", (ReadingRef("hantek", "ch1.freq"),))
+    kw.setdefault("interval_s", 0.2)
+    return LogDefinition(**kw)
+
+
+def many_readings(count: int = 20) -> tuple[ReadingRef, ...]:
+    """Both channels, several items each: one failed row publishes one warning per reading, which is how
+    these tests fill a queue faster than a GUI can empty it."""
+    return tuple(ReadingRef("hantek", name) for name in MODELS["dso2d15"].readings[:count])
+
+
+class Recorder:
+    """What a worker said, and when. Connected straight, so it counts what the worker thread emitted."""
+
+    def __init__(self, worker: LogWorker) -> None:
+        self.finished: list[str] = []
+        self.finished_at: float | None = None
+        self.wakeups: list[float] = []
+        worker.finished.connect(self._finished)
+        worker.pending.connect(self._wakeup)
+
+    def _finished(self, reason: str) -> None:
+        self.finished_at = time.monotonic()
+        self.finished.append(reason)
+
+    def _wakeup(self) -> None:
+        self.wakeups.append(time.monotonic())
+
+
+@pytest.fixture
+def worker(qtbot, bench):
+    """Real `LogWorker`s on their own threads, logging from `bench`; every one stopped at teardown."""
+    started: list[LogWorker] = []
+
+    def make(**kw) -> LogWorker:
+        kw.setdefault("connect_hantek", bench.connect_hantek)
+        kw.setdefault("connect_fluke", bench.connect_fluke)
+        w = LogWorker(**kw)
+        started.append(w)
+        return w.start()
+
+    yield make
+    for w in started:
+        w.stop_log()
+        assert w.shutdown(5.0), f"{w} would not stop"
+
+
+def log_files(folder: Path) -> list[Path]:
+    return sorted(folder.glob("*.csv"))
+
+
+# ---- starting, running and stopping a log --------------------------------------------------------------
+
+
+def test_start_stop_writes_csv(qtbot, worker, bench, tmp_path):
+    w = worker()
+    rec = Recorder(w)
+    out = tmp_path / "logs"
+    w.start_log(definition(), out)
+
+    def rows() -> int:
+        snap = w.snapshot()
+        return 0 if snap is None else snap.rows
+
+    qtbot.waitUntil(lambda: rows() >= 3, timeout=10_000)
+    w.stop_log()
+    qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+
+    assert rec.finished == ["stopped"]                      # exactly one, whatever the way out
+    csv = log_files(out)
+    assert len(csv) == 1
+    lines = csv[0].read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "time,elapsed_s,hantek.ch1.freq [V]"
+    assert len(lines) == 1 + rows()
+    assert all(line.split(",")[2] == "1.5" for line in lines[1:])
+
+    sidecar = json.loads(csv[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["stop_reason"] == "stopped"
+    assert sidecar["rows"] == rows()
+    assert "kind" not in sidecar                            # a runner log is not a TrendPlot download
+    assert sidecar["instruments"]["hantek"]["identity"] == "Fake dso2d15 serial 1"
+
+    # the connect was a shared GUI client, cancellable, on the same event the runner stops on
+    kw = bench.calls["hantek"]
+    assert kw["kind"] == "gui" and kw["share"] is True and kw["name"] == "FreeScope log"
+    assert kw["cancel"] is w.stop_event
+    assert bench.calls["hantek"]["on_socket"] == w._track   # its sockets are the worker's to close
+    assert bench.sources["hantek"].closed is True           # the log ended, and its instrument with it
+
+
+def test_waveforms_land_in_the_log_group(qtbot, worker, tmp_path):
+    """`waveform_every` rows: each capture is saved through the window's Library as part of the log's own
+    group, which is how the Library can say which log a waveform came from."""
+    library = Library(tmp_path / "captures")
+    w = worker(library=library)
+    rec = Recorder(w)
+    w.start_log(definition(waveform_every=2, max_rows=4), tmp_path / "logs")
+    qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+    assert rec.finished == ["rows"]
+
+    records = library.list_captures()
+    assert records, "no waveform was saved"
+    stem = log_files(tmp_path / "logs")[0].stem
+    assert all(rec.group is not None and rec.group["id"] == stem for rec in records)
+
+
+def test_stop_during_long_interval(qtbot, worker, bench, tmp_path):
+    """A row in flight when Stop comes: the log ends as soon as that read lets go, not when the next
+    interval is due - which here would be a minute away."""
+    bench.gated = True                                       # the read waits until the test lets it go
+    w = worker()
+    rec = Recorder(w)
+    w.start_log(definition(interval_s=60.0), tmp_path / "logs")
+
+    qtbot.waitUntil(lambda: "hantek" in bench.sources, timeout=10_000)   # the connect made its source
+    source = bench.sources["hantek"]
+    assert source.entered.wait(10.0), "no row ever started"
+
+    w.stop_log()
+    stopped_at = time.monotonic()
+    qtbot.wait(300)                                        # the read is still in flight
+    assert rec.finished == []
+    source.release.set()
+
+    qtbot.waitUntil(lambda: bool(rec.finished), timeout=5_000)
+    took = rec.finished_at - stopped_at
+    assert took < 0.8, f"Stop answered {took:.2f} s after the read let go"
+    assert rec.finished == ["stopped"]
+    assert w.snapshot().rows <= 1                          # the in-flight row, and nothing after it
+
+
+def test_startup_failure_emits_finished(qtbot, worker, tmp_path):
+    """An instrument that refuses to connect is the log's ending, in words, and exactly one `finished`."""
+
+    def refuse(**kw):
+        raise DsoError("could not open COM6: no meter there")
+
+    w = worker(connect_fluke=refuse)
+    rec = Recorder(w)
+    w.start_log(definition(readings=(ReadingRef("fluke123", "A.main"),)), tmp_path / "logs")
+
+    qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+    assert len(rec.finished) == 1
+    assert rec.finished[0].startswith("failed")
+    assert "could not open COM6: no meter there" in rec.finished[0]
+    assert log_files(tmp_path / "logs") == []               # nothing started, so nothing is left behind
+    snap = w.snapshot()
+    assert snap.finished == rec.finished[0]
+    assert any("no meter there" in notice for notice in snap.notices)
+
+
+# ---- Stop while the instruments are still being connected ----------------------------------------------
+
+
+class StalledConnect:
+    """A connect that blocks the way a real one does, and unwinds when its owner cancels it.
+
+    It hands a socket to `on_socket` (as the discovery status read and the `hello` do) and then waits to
+    be cancelled: the worker sets `cancel` and closes the socket it was given, and the connect raises
+    `DsoError("cancelled")` the way `check_cancel` does. Each `peer` is the other end of one of those
+    sockets: it sees the close."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.cancelled = threading.Event()
+        self.sockets: list[socket.socket] = []
+        self.peers: list[socket.socket] = []
+
+    def __call__(self, *args, **kwargs):
+        cancel, on_socket = kwargs["cancel"], kwargs["on_socket"]
+        assert cancel is not None and on_socket is not None, "this connect is not cancellable"
+        sock, peer = socket.socketpair()
+        peer.settimeout(5.0)
+        self.sockets.append(sock)
+        self.peers.append(peer)
+        on_socket(sock)
+        self.entered.set()
+        deadline = time.monotonic() + 10.0
+        while not cancel.is_set():
+            if time.monotonic() > deadline:
+                raise AssertionError("the log never cancelled this connect")
+            time.sleep(0.005)
+        self.cancelled.set()
+        raise DsoError("cancelled")
+
+    def peers_closed(self) -> bool:
+        """Every socket this connect handed over is shut down: its other end reads nothing."""
+        for peer in self.peers:
+            try:
+                if peer.recv(1) != b"":
+                    return False
+            except OSError:
+                return False
+        return True
+
+
+def stalled(monkeypatch, where: str) -> StalledConnect:
+    """Block a real connect at `where`, with the socket it opened there tracked by its owner.
+
+    "discovery" is the status read that looks for a service; "hello" is the connect that queues for the
+    instrument, which needs a service to have been found - so that one is answered with an endpoint of
+    this test's, never by starting a service process."""
+    stall = StalledConnect()
+    from freescope.service import launch
+
+    if where == "discovery":
+        monkeypatch.setattr(launch, "ensure_service", stall)
+    elif where == "hello":
+        from freescope.instruments.fluke import remote
+        from freescope.service.client import RemoteTransport
+        from freescope.service.endpoint import Endpoint
+
+        monkeypatch.setattr(launch, "ensure_service",
+                            lambda *a, **k: Endpoint(port=1, token="x", pid=os.getpid()))
+        monkeypatch.setattr(RemoteTransport, "connect", stall)
+        monkeypatch.setattr(remote.ServiceFlukeLink, "connect", stall)
+    else:
+        raise ValueError(where)
+    return stall
+
+
+@pytest.fixture
+def meter_registry(tmp_path, monkeypatch):
+    """An instrument list with the bench's meter in it: a real Fluke connect needs its port."""
+    from freescope.instruments.registry import instruments_path
+    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
+        {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("instrument", ["hantek", "fluke123"])
+@pytest.mark.parametrize("where", ["discovery", "hello"])
+def test_stop_during_startup(qtbot, monkeypatch, tmp_path, meter_registry, instrument, where):
+    """Stop arrives while the instruments are still being connected: the log ends within a second, with
+    nothing written and every socket of that connect closed, no service started and no port opened."""
+    stall = stalled(monkeypatch, where)
+    opened = []
+    from freescope.transport import VisaTransport
+    monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, *a, **k: opened.append(a)))
+
+    w = LogWorker()                                        # the real connectors: this test is about them
+    w.start()
+    try:
+        rec = Recorder(w)
+        readings = (ReadingRef("hantek", "ch1.freq"),) if instrument == "hantek" \
+            else (ReadingRef("fluke123", "A.main"),)
+        w.start_log(definition(readings=readings), tmp_path / "logs")
+        assert stall.entered.wait(10.0), f"the {instrument} connect never reached {where}"
+
+        started_at = time.monotonic()
+        w.stop_log()
+        qtbot.waitUntil(lambda: bool(rec.finished), timeout=1_000)
+        assert rec.finished_at - started_at < 1.0
+        assert rec.finished == ["stopped"]
+        assert stall.cancelled.is_set()
+        assert stall.peers_closed(), "a socket of the cancelled connect was left open"
+        assert log_files(tmp_path / "logs") == []
+        assert not opened, "a cancelled connect fell through to opening USB directly"
+    finally:
+        assert w.shutdown(5.0)
+
+
+def test_stop_during_startup_never_opens_a_port(qtbot, monkeypatch, tmp_path, meter_registry):
+    """A cancelled meter connect never reaches a serial port: a meter's session always ends through its
+    client, so nothing here may have opened COM6 at 1200 baud."""
+    stall = stalled(monkeypatch, "discovery")
+    ports = []
+    import serial
+    monkeypatch.setattr(serial, "Serial", lambda *a, **k: ports.append(a))
+
+    w = LogWorker()
+    w.start()
+    try:
+        rec = Recorder(w)
+        w.start_log(definition(readings=(ReadingRef("fluke123", "A.main"),)), tmp_path / "logs")
+        assert stall.entered.wait(10.0)
+        w.stop_log()
+        qtbot.waitUntil(lambda: bool(rec.finished), timeout=1_000)
+        assert rec.finished == ["stopped"]
+        assert ports == []
+    finally:
+        assert w.shutdown(5.0)
+
+
+# ---- deliveries to the GUI stay bounded -----------------------------------------------------------------
+
+
+def test_pending_data_stays_bounded(qtbot, tmp_path):
+    """Rows and warnings faster than the GUI drains them: the worker keeps the latest row and at most
+    100 notices, and counts what it dropped instead of holding it."""
+    source = FakeSource("hantek", "dso2d15", failing="the scope is held by someone else")
+    w = LogWorker(connect_hantek=connector(source)).start()
+    try:
+        rec = Recorder(w)
+        w.start_log(definition(readings=many_readings()), tmp_path / "logs")
+        qtbot.waitUntil(lambda: w.snapshot() is not None and w.snapshot().rows >= 8, timeout=15_000)
+
+        snap = w.snapshot()
+        assert len(snap.notices) <= 100
+        assert snap.dropped + len(snap.notices) == snap.notice_events
+        assert snap.dropped > 0, "nothing was dropped: the queue is not bounded"
+        assert snap.row is not None and snap.row["row"] == snap.rows - 1
+        assert len(rec.wakeups) <= 1, "a wake-up was queued for every row instead of one in total"
+    finally:
+        w.stop_log()
+        assert w.shutdown(5.0)
+
+
+@pytest.mark.parametrize("stall_s", [1.0, 10.0])
+def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
+    """A GUI that answers nothing for a second, or ten: at most one wake-up is ever queued, the pending
+    data stays one row plus 100 notices, and when the view comes back it shows the newest row and how
+    many notices it missed."""
+    config = DeskConfig(path=tmp_path / "cfg.json")
+    config.logs_dir = tmp_path / "logs"
+    library = Library(tmp_path / "captures")
+    source = FakeSource("hantek", "dso2d15", failing="no signal")
+    w = LogWorker(connect_hantek=connector(source)).start()
+    try:
+        rec = Recorder(w)
+        tab = LogTab(library, config, w)
+        tab.set_instruments([("hantek", "dso2d15")])
+        for ref in many_readings():
+            tab.reading_checks[str(ref)].setChecked(True)
+        tab.interval_spin.setValue(0.2)
+        tab.name_edit.setText("Stalled")
+        tab.start_button.click()
+
+        time.sleep(stall_s)                                # the GUI thread answers nothing at all
+        assert len(rec.wakeups) <= 1, f"{len(rec.wakeups)} wake-ups queued during a {stall_s} s stall"
+        snap = w.snapshot()
+        assert len(snap.notices) <= 100
+
+        w.stop_log()                                       # the view comes back to a log that has finished
+        qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+        rows = w.snapshot().rows
+        qtbot.waitUntil(lambda: tab.row_count() >= rows, timeout=10_000)
+        assert tab.latest_row() == rows - 1                # the newest row, not the one it missed
+        assert tab.rows_label.text() == f"{rows} rows"
+        if w.snapshot().dropped:                           # what it missed is said, not silently dropped
+            assert any("more" in line for line in tab.notice_lines())
+    finally:
+        w.stop_log()
+        assert w.shutdown(5.0)
+
+
+def test_notices_capped(qtbot, tmp_path):
+    """The tab's own list stops at 500 notices and says where the rest are: the log's journal keeps them.
+    (The worker's much smaller cap - 100 notices handed over at a time - is `test_pending_data_stays_bounded`.)"""
+    config = DeskConfig(path=tmp_path / "cfg.json")
+    library = Library(tmp_path / "captures")
+
+    class Talkative(QObject):
+        """A worker whose log said far more than the view can hold."""
+
+        finished = Signal(str)
+        pending = Signal()
+
+        def is_logging(self) -> bool:
+            return True
+
+        def drain(self) -> None:
+            pass
+
+        def snapshot(self):
+            return type("Snap", (), {
+                "rows": 600, "row": {"row": 599, "time": "2026-12-02T04:23:43.000+00:00",
+                                     "elapsed_s": 120.0, "values": {"hantek.ch1.freq": 1.0}},
+                "notices": [f"row {n}: no reading" for n in range(600)],
+                "dropped": 0, "elapsed_s": 120.0, "finished": None, "notice_events": 600})()
+
+    tab = LogTab(library, config, Talkative())
+    tab.set_instruments([("hantek", "dso2d15")])
+    tab.drain()
+    lines = tab.notice_lines()
+    assert len(lines) <= 500
+    assert any("journal" in line for line in lines)
+
+
+# ---- the window, a running log, and closing ------------------------------------------------------------
+
+
+class StubLogWorker(QObject):
+    """A log worker the window can close over: its Stop is answered when the test says so."""
+
+    finished = Signal(str)
+    pending = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+        self._logging = False
+
+    def start_log(self, definition, folder) -> None:
+        self.calls.append("start_log")
+        self._logging = True
+
+    def stop_log(self) -> None:
+        self.calls.append("stop_log")
+
+    def is_logging(self) -> bool:
+        return self._logging
+
+    def snapshot(self):
+        """Nothing to show: this stub never runs a log, it only answers Stop and close."""
+        from freescope.desk.log_worker import LogState
+
+        return LogState(rows=0, row=None, notices=(), dropped=0, notice_events=0, elapsed_s=0.0,
+                        finished=None)
+
+    def drain(self) -> None:
+        pass
+
+    def shutdown(self, timeout_s: float = 10.0) -> bool:
+        self.calls.append("shutdown")
+        return True
+
+
+@pytest.fixture
+def window(qtbot, tmp_path):
+    """The main window over stub workers, plus a `LogWorker` stub the test can drive."""
+    from freescope.desk.window import MainWindow
+    from .test_fluke_panel import StubFlukeWorker
+    from .test_window import StubWorker
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=StubFlukeWorker)
+    qtbot.addWidget(win)
+    stub = StubLogWorker()
+    win.log_worker = stub
+    win.log_tab.use_worker(stub)
+    return win, stub
+
+
+def test_close_while_logging_asks_and_waits_for_finish(qtbot, tmp_path, monkeypatch, window):
+    """Closing the window while a log runs asks once, stops the log, and stays open - hidden - until the
+    log has finished: writer finalized, connections closed - before it closes."""
+    asked = []
+
+    def question(parent, title, text, buttons, default):
+        asked.append((title, text))
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    quits: list[bool] = []
+    monkeypatch.setattr(QApplication.instance(), "quit", lambda: quits.append(True))
+
+    win, stub = window
+    stub.start_log(definition(), tmp_path / "logs")
+    win.show()
+    win.close()
+
+    assert len(asked) == 1 and "log is running" in asked[0][1]
+    assert stub.calls == ["start_log", "stop_log"]
+    assert not win.isVisible()                             # hidden, and still open: it waits for the log
+    assert "shutdown" not in stub.calls
+
+    stub._logging = False
+    stub.finished.emit("stopped")
+    qtbot.wait(1_500)                                      # the close retry timer's turn (a second)
+    assert "shutdown" in stub.calls, "it closed the window before the log's thread was stopped"
+    assert not win._close_timer.isActive()
+    assert quits == [True], "the hidden window closed but the program would keep running"
+    assert len(asked) == 1                                 # asked once: a retry is not a new request
+
+
+def test_close_while_logging_keeps_running_when_answered_no(qtbot, tmp_path, monkeypatch, window):
+    """"Keep running" is the default answer: the window stays open and the log keeps logging."""
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
+    win, stub = window
+    stub.start_log(definition(), tmp_path / "logs")
+    win.show()
+    win.close()
+    assert win.isVisible()
+    assert stub.calls == ["start_log"]

@@ -1,6 +1,7 @@
 """FreeScope's Library tab: browse, rename, annotate, open and delete captures; list report folders."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from datetime import datetime
@@ -13,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFi
                                QVBoxLayout, QWidget)
 
 from .config import DeskConfig
-from .library import CaptureRecord, Library, group_mark
+from .library import CaptureRecord, Library, group_mark, is_log_group
 from .listing import CaptureLister
 from .quantities import eng, points, short_channel_label
 from .swatch import channels_icon
@@ -22,6 +23,8 @@ CAPTURE_HEADERS = ("Time", "Name", "Points", "Channels", "Panel timebase", "Anal
 NAME_COL, NOTES_COL = 1, 7
 GROUP_COL = CAPTURE_HEADERS.index("Group")
 CHANNELS_COL = CAPTURE_HEADERS.index("Channels")
+LOG_HEADERS = ("Time", "Name", "Rows", "Instruments", "Stopped")
+LOG_PATH_COL = 0
 SORT_ROLE = Qt.UserRole + 1
 NAME_MAX = 420                              # px: the Name column fits its longest name up to this width
 GREY = QBrush(QColor(140, 140, 140))
@@ -66,6 +69,24 @@ def report_time(folder_name: str) -> str:
 
 def report_label(folder_name: str) -> str:
     return folder_name[16:] if report_time(folder_name) else folder_name
+
+
+def log_time_label(started: object) -> str:
+    """A log sidecar's `started` as the Library shows it: '2026-11-18T09:30:15+00:00' ->
+    '2026-11-18 09:30:15' ('' when the sidecar does not say)."""
+    try:
+        return datetime.fromisoformat(str(started)).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return ""
+
+
+def log_instruments(instruments: object, readings: list[str]) -> str:
+    """Which instruments a log is about, for its Library row: the instruments its sidecar recorded, and
+    if it recorded none (a log written from a definition alone), the instruments its readings name."""
+    if isinstance(instruments, dict) and instruments:
+        return ", ".join(sorted(str(ident) for ident in instruments))
+    named = {ref.partition(":")[0] for ref in readings if ":" in ref}
+    return ", ".join(sorted(named))
 
 
 class _Item(QTableWidgetItem):
@@ -178,6 +199,18 @@ class LibraryTab(QWidget):
         self.reports_table.horizontalHeader().setStretchLastSection(True)
         self.reports_table.verticalHeader().hide()
         self.reports_table.cellDoubleClicked.connect(self._open_report)
+        # Every log in the log folder, whoever wrote it: the Log tab, `freescope-cli log`, a TrendPlot
+        # download. Its sidecar is what says it is a log, and a log that never reached a row is still one.
+        self.logs_table = QTableWidget(0, len(LOG_HEADERS))
+        self.logs_table.setHorizontalHeaderLabels(LOG_HEADERS)
+        self.logs_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.logs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.logs_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.logs_table.horizontalHeader().setStretchLastSection(True)
+        self.logs_table.verticalHeader().hide()
+        self.logs_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.logs_table.customContextMenuRequested.connect(self._log_menu)
+        self.logs_table.cellDoubleClicked.connect(lambda _r, _c: self.show_selected_log())
 
         self.analyse_button = QPushButton("Analyse")
         self.analyse_button.setToolTip("Open the selected capture in the Analyse tab (double-click)")
@@ -216,6 +249,8 @@ class LibraryTab(QWidget):
         lay.addWidget(self.empty_label)
         lay.addWidget(self.captures_table, 3)
         lay.addLayout(buttons)
+        lay.addWidget(QLabel("Logs (double-click to show the log in its folder)"))
+        lay.addWidget(self.logs_table, 2)
         lay.addWidget(QLabel("Reports (double-click to open the folder)"))
         lay.addWidget(self.reports_table, 2)
         lay.addWidget(self.folders_label)
@@ -224,10 +259,12 @@ class LibraryTab(QWidget):
 
     # ---- listing -------------------------------------------------------------------------------
     def refresh(self) -> None:
-        """Reports and folders now; the captures when the background listing arrives."""
+        """Reports, logs and folders now; the captures when the background listing arrives."""
         self.lister.refresh()
         self._fill_reports()
-        self.folders_label.setText(f"Captures: {self.library.dir}    Reports: {self.config.reports_dir}")
+        self._fill_logs()
+        self.folders_label.setText(f"Captures: {self.library.dir}    Logs: {self.config.logs_dir}    "
+                                   f"Reports: {self.config.reports_dir}")
 
     def apply_theme(self, dark: bool) -> None:
         """The channel swatches in the theme's trace colours."""
@@ -245,6 +282,10 @@ class LibraryTab(QWidget):
         group = getattr(rec, "group", None)
         if group is None:
             return ""
+        if is_log_group(group):
+            # A waveform a log saved: its own files are the log's three, and there is no run manifest.
+            return (f"Waveform logged with {group.get('id')}: that log's CSV, sidecar and journal are in "
+                    f"{self.config.logs_dir}")
         manifest = self.lister.group_notes.get(str(group.get("id")))
         if manifest is None:
             return f"Capture all {group.get('started', '')} - its outcome was not written"
@@ -342,6 +383,77 @@ class LibraryTab(QWidget):
                 it = QTableWidgetItem(text)
                 it.setData(Qt.UserRole, str(p))
                 t.setItem(r, c, it)
+
+    def _fill_logs(self) -> None:
+        """Every log in the configured log folder, newest first - written by the Log tab, by
+        `freescope-cli log` or by a TrendPlot download. A log's sidecar is its own account of itself, and
+        it is a few hundred bytes, so this reads it here rather than through the capture listing; a log
+        that never reached a row is listed too, because the person who stopped it wants to see that it is
+        there."""
+        found: list[tuple[str, dict, Path]] = []
+        try:
+            sidecars = list(Path(self.config.logs_dir).glob("*.json"))
+        except (OSError, TypeError):                        # a logs folder that cannot be looked in
+            sidecars = []
+        for sidecar in sidecars:
+            try:
+                data = json.loads(sidecar.read_bytes().decode("utf-8"))
+            except (OSError, ValueError):
+                continue                                    # half written, or not a log's sidecar at all
+            if not isinstance(data, dict) or "started" not in data or "rows" not in data:
+                continue
+            found.append((str(data.get("started") or ""), data, sidecar))
+        found.sort(key=lambda entry: entry[0], reverse=True)
+        t = self.logs_table
+        t.setRowCount(len(found))
+        for r, (_started, data, sidecar) in enumerate(found):
+            csv = sidecar.with_suffix(".csv")
+            instruments = data.get("instruments")
+            readings = (data.get("definition") or {}).get("readings")
+            refs = [str(ref) for ref in readings] if isinstance(readings, list) else []
+            note = f"{csv.name}\n{data.get('rows', 0)} rows"
+            if refs:
+                note += f"\n{', '.join(refs)}"
+            if data.get("kind"):
+                note += f"\n{data['kind']} downloaded from the meter"
+            cells = (log_time_label(data.get("started")), str(data.get("name") or sidecar.stem),
+                     str(data.get("rows") or 0), log_instruments(instruments, refs),
+                     str(data.get("stop_reason") or "running"))
+            for c, text in enumerate(cells):
+                it = QTableWidgetItem(text)
+                it.setData(Qt.UserRole, str(csv))
+                if c in (0, 1):
+                    it.setToolTip(note)
+                if data.get("stop_reason") is None:
+                    it.setForeground(GREY)                  # still being written: the Log tab is logging it
+                t.setItem(r, c, it)
+        for c in range(len(LOG_HEADERS) - 1):
+            t.resizeColumnToContents(c)
+
+    def selected_log(self) -> str | None:
+        """The CSV of the log the person has selected (None: nothing selected)."""
+        sel = self.logs_table.selectedItems()
+        if not sel:
+            return None
+        item = self.logs_table.item(sel[0].row(), LOG_PATH_COL)
+        return None if item is None else str(item.data(Qt.UserRole))
+
+    def show_selected_log(self) -> None:
+        path = self.selected_log()
+        if path is None:
+            return
+        try:
+            subprocess.Popen(["explorer", "/select,", path])        # Windows: the folder, file selected
+        except OSError as e:
+            self.message.emit(f"Could not open the folder: {e}")
+
+    def _log_menu(self, pos) -> None:
+        if self.logs_table.itemAt(pos) is None:
+            return
+        m = QMenu(self)
+        action = m.addAction("Show in folder")
+        action.triggered.connect(self.show_selected_log)
+        m.exec(self.logs_table.viewport().mapToGlobal(pos))
 
     def on_capture_saved(self, _rec=None) -> None:
         self.refresh()

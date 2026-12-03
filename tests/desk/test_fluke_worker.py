@@ -39,7 +39,8 @@ FLUKE, FLUKE2 = test_slots.FLUKE, test_slots.FLUKE2
 
 METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig` has its slots
 SIGNALS = ("busy", "failed", "identity", "settings", "setup_block", "readings", "clock", "captured",
-           "capture_skipped", "capture_failed", "screenshot_saved", "setup_saved", "done", "released")
+           "capture_skipped", "capture_failed", "screenshot_saved", "setup_saved", "done", "released",
+           "trend_log_saved", "trend_log_notice")
 
 
 @pytest.fixture(autouse=True)
@@ -69,6 +70,7 @@ class Driver(QObject):
     save_setup = Signal(str)
     load_setup = Signal(str)
     save_screenshot = Signal(str)
+    save_trend_log = Signal(str, str)
     sync_clock = Signal()
     ask_release = Signal()
     override = Signal()
@@ -79,8 +81,8 @@ class Driver(QObject):
     def __init__(self, w: FlukeWorker):
         super().__init__()
         for name in ("refresh", "read_setup", "run_action", "store_setup", "recall_setup", "save_setup",
-                     "load_setup", "save_screenshot", "sync_clock", "ask_release", "override",
-                     "poll_readings", "stop_polling", "set_keypad"):
+                     "load_setup", "save_screenshot", "save_trend_log", "sync_clock", "ask_release",
+                     "override", "poll_readings", "stop_polling", "set_keypad"):
             getattr(self, name).connect(getattr(w, name))
         self.capture.connect(w.capture)
 
@@ -128,6 +130,10 @@ class Recorder(QObject):
     def _on_done(self, v): self.events.append(("done", (v,)))
     @Slot()
     def _on_released(self): self.events.append(("released", ()))
+    @Slot(str)
+    def _on_trend_log_saved(self, v): self.events.append(("trend_log_saved", (v,)))
+    @Slot(str)
+    def _on_trend_log_notice(self, v): self.events.append(("trend_log_notice", (v,)))
 
 
 class StubMeter:
@@ -475,6 +481,52 @@ def test_worker_runs_the_panel_actions(qtbot, workers, tmp_path):
     until(qtbot, lambda: len(rec.args("failed")) == 1, timeout=5000)
     assert "close" in rec.args("failed")[0][0]
     assert meter.calls[-1] == "clock"
+
+
+def test_worker_saves_a_trendplot_recording_as_a_log(qtbot, workers, tmp_path, monkeypatch):
+    """"Download recording": the worker downloads the meter's TrendPlot and saves it as a log in the folder
+    it is given, then says where it went - so the Library can list it - and passes on what the meter's clock
+    has to say about the times."""
+    from freescope.desk import fluke_worker as fw
+
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    out = tmp_path / "logs"
+    seen: dict = {}
+
+    def fake_save(m, channels, folder, **kw):
+        seen.update(meter=m, channels=channels, folder=folder, notice=callable(kw.get("on_notice")))
+        kw["on_notice"]("the meter clock is off by 3 minutes; times are the meter's")
+        return out / "2026-11-18_093000_TrendPlot.csv"
+
+    monkeypatch.setattr(fw, "save_trend_log", fake_save)
+    drv.save_trend_log.emit("AB", str(out))
+    until(qtbot, lambda: rec.args("trend_log_saved"), timeout=10000)
+    assert seen["meter"] is meter and seen["channels"] == "AB" and seen["folder"] == out
+    assert seen["notice"], "the download was asked for without a way to report the meter's clock"
+    assert rec.args("trend_log_saved") == [(str(out / "2026-11-18_093000_TrendPlot.csv"),)]
+    assert "meter clock is off" in rec.args("trend_log_notice")[0][0]
+    assert rec.args("done") == [("save_trend_log",)]
+    assert rec.args("failed") == []
+
+
+def test_worker_says_when_the_meter_has_no_recording(qtbot, workers, tmp_path, monkeypatch):
+    """A meter that has nothing to give (TrendPlot off) is a failure the panel hears, and no log is claimed."""
+    from freescope.desk import fluke_worker as fw
+
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+
+    def refuse(m, channels, folder, **kw):
+        raise FlukeRejected("TR", 1, 258, "the meter has no TrendPlot recording")
+
+    monkeypatch.setattr(fw, "save_trend_log", refuse)
+    drv.save_trend_log.emit("A", str(tmp_path / "logs"))
+    until(qtbot, lambda: rec.args("failed"), timeout=10000)
+    assert "TrendPlot" in rec.args("failed")[0][0]
+    assert rec.args("trend_log_saved") == []
 
 
 def test_poll_readings_repeats_until_stopped(qtbot, workers):

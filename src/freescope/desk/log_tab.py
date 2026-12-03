@@ -1,0 +1,397 @@
+"""The Log tab: what to log, how often, when to stop, and what the log has said so far.
+
+The tab owns no thread and talks to no instrument: it builds a `LogDefinition` and hands it to
+`LogWorker`, then shows what the worker's `snapshot()` holds. That split is what keeps it honest under
+pressure - the worker keeps one row and a hundred notices however long this window is busy, so a stalled
+GUI costs the log nothing and the view never has to catch up on anything it cannot show.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
+                               QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
+                               QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from ..datalog.definition import LogDefinition, ReadingRef
+from ..instruments.models import MODELS
+from .config import DeskConfig
+from .library import Library
+from .log_worker import LogWorker
+
+log = logging.getLogger("freescope.desk")
+
+MIN_INTERVAL_S = 0.2
+MAX_INTERVAL_S = 3600.0
+MAX_VIEW_ROWS = 200                   # the rows the tab keeps: the log's own CSV has every one of them
+MAX_VIEW_NOTICES = 500                # the notices the tab keeps: the log's journal has the rest
+DRAIN_MS = 100                        # at most ten looks at the log a second, however fast its rows are
+STOP_MANUAL, STOP_DURATION, STOP_ROWS, STOP_BOTH = range(4)
+STOP_CHOICES = ("Manual (until Stop)", "For a duration", "For a number of rows",
+                "Duration or rows, whichever comes first")
+NO_WAVEFORM = "no waveforms"
+
+
+class LogTab(QWidget):
+    """The log's controls, its rows and its notices."""
+
+    message = Signal(str)
+    log_finished = Signal(str)            # this tab's log ended: the Library and the listing should look again
+
+    def __init__(self, library: Library, config: DeskConfig, worker: LogWorker,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.library, self.config = library, config
+        self.worker = None                            # set by use_worker, below
+        self.reading_checks: dict[str, QCheckBox] = {}
+        self._instruments: list[tuple[str, str]] = []
+        self._rows = 0
+        self._latest_row: int | None = None
+        self._notices: list[str] = []
+        self._notices_seen = 0
+        self._last_drain_ms: float | None = None
+        self._drain_timer = QTimer(self)           # the next look, when this one was too soon
+        self._drain_timer.setSingleShot(True)
+        self._drain_timer.timeout.connect(self.drain)
+
+        # ---- what to log ------------------------------------------------------------------------------
+        self.name_edit = QLineEdit("Bench log")
+        self.name_edit.setPlaceholderText("The log's name, as it appears in the log folder")
+        self.picker = QWidget()
+        self._picker_layout = QGridLayout(self.picker)
+        self._picker_layout.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.picker)
+        scroll.setMaximumHeight(220)
+        self.picker_box = QGroupBox("Readings (from the instruments the service knows)")
+        picker_row = QHBoxLayout(self.picker_box)
+        picker_row.addWidget(scroll)
+
+        self.interval_spin = QDoubleSpinBox()
+        self.interval_spin.setRange(MIN_INTERVAL_S, MAX_INTERVAL_S)
+        self.interval_spin.setDecimals(2)
+        self.interval_spin.setSingleStep(0.5)
+        self.interval_spin.setValue(1.0)
+        self.interval_spin.setSuffix(" s")
+        self.interval_spin.setToolTip(f"Every row, at least {MIN_INTERVAL_S} s apart")
+        self.stop_combo = QComboBox()
+        self.stop_combo.addItems(STOP_CHOICES)
+        self.duration_spin = QDoubleSpinBox()
+        self.duration_spin.setRange(0.1, 86_400.0)
+        self.duration_spin.setDecimals(1)
+        self.duration_spin.setValue(60.0)
+        self.duration_spin.setSuffix(" s")
+        self.rows_spin = QSpinBox()
+        self.rows_spin.setRange(1, 10_000_000)
+        self.rows_spin.setValue(100)
+        self.rows_spin.setSuffix(" rows")
+        self.waveform_spin = QSpinBox()
+        self.waveform_spin.setRange(0, 1_000_000)
+        self.waveform_spin.setValue(0)
+        self.waveform_spin.setSpecialValueText(NO_WAVEFORM)
+        self.waveform_spin.setToolTip("Capture a waveform every N rows, into the Library")
+
+        cadence = QGridLayout()
+        cadence.addWidget(QLabel("Every"), 0, 0)
+        cadence.addWidget(self.interval_spin, 0, 1)
+        cadence.addWidget(QLabel("Stop"), 1, 0)
+        cadence.addWidget(self.stop_combo, 1, 1)
+        cadence.addWidget(QLabel("for"), 2, 0)
+        cadence.addWidget(self.duration_spin, 2, 1)
+        cadence.addWidget(QLabel("or after"), 3, 0)
+        cadence.addWidget(self.rows_spin, 3, 1)
+        cadence.addWidget(QLabel("Waveforms"), 4, 0)
+        cadence.addWidget(self.waveform_spin, 4, 1)
+        cadence.setColumnStretch(1, 1)
+
+        self.start_button = QPushButton("Start")
+        self.start_button.clicked.connect(self._on_start)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.clicked.connect(self._on_stop)
+        self.stop_button.setEnabled(False)
+        self.save_preset_button = QPushButton("Save preset…")
+        self.save_preset_button.clicked.connect(self._save_preset)
+        self.load_preset_button = QPushButton("Load preset…")
+        self.load_preset_button.clicked.connect(self._load_preset)
+        self.stop_combo.currentIndexChanged.connect(self._paint_stop_fields)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Name"))
+        controls.addWidget(self.name_edit, 1)
+        controls.addWidget(self.save_preset_button)
+        controls.addWidget(self.load_preset_button)
+        controls.addLayout(cadence)
+        controls.addWidget(self.start_button)
+        controls.addWidget(self.stop_button)
+
+        # ---- what the log says -------------------------------------------------------------------------
+        self.rows_label = QLabel("0 rows")
+        self.elapsed_label = QLabel("0.0 s")
+        self.table = QTableWidget(0, 2)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.notice_view = QPlainTextEdit()
+        self.notice_view.setReadOnly(True)
+        self.notice_view.setLineWrapMode(QPlainTextEdit.NoWrap)
+
+        status = QHBoxLayout()
+        status.addWidget(self.rows_label)
+        status.addWidget(self.elapsed_label)
+        status.addStretch(1)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(controls)
+        lay.addWidget(self.picker_box)
+        lay.addLayout(status)
+        lay.addWidget(self.table, 3)
+        lay.addWidget(QLabel("Notices"))
+        lay.addWidget(self.notice_view, 2)
+        self.use_worker(worker)                       # before any painting: that asks if a log is running
+        self._paint_stop_fields()
+        self._paint_running()
+
+    def use_worker(self, worker) -> None:
+        """Listen to a log worker - this one, or another one in its place. Connections are made here and
+        nowhere else, so anything that swaps a worker out (a test, or a window rebuilding its log) rewires
+        the tab's whole view in one call rather than leaving the old worker half-heard."""
+        if getattr(self, "worker", None) is not None:
+            self.worker.pending.disconnect(self._on_pending)
+            self.worker.finished.disconnect(self._on_finished)
+        self.worker = worker
+        self.worker.pending.connect(self._on_pending)
+        self.worker.finished.connect(self._on_finished)
+
+    # ---- what can be logged ------------------------------------------------------------------------------
+
+    def set_instruments(self, instruments: list[tuple[str, str]]) -> None:
+        """The instruments to offer readings for, as (id, model): what the service says it has. Every
+        reading comes from `MODELS[model].readings`, so the tab can only ask for what a model has."""
+        if instruments == self._instruments:
+            return
+        self._instruments = list(instruments)
+        checked = {key: box.isChecked() for key, box in self.reading_checks.items()}
+        while self._picker_layout.count():
+            item = self._picker_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self.reading_checks = {}
+        for column, (ident, model) in enumerate(self._instruments):
+            description = MODELS.get(model)
+            if description is None:
+                continue
+            self._picker_layout.addWidget(QLabel(f"{description.display_name} ({ident})"), 0, column)
+            for row, reading in enumerate(description.readings, start=1):
+                key = f"{ident}:{reading}"
+                box = QCheckBox(reading)
+                box.setChecked(checked.get(key, False))
+                self._picker_layout.addWidget(box, row, column)
+                self.reading_checks[key] = box
+        self._paint_picker()
+
+    def selected_readings(self) -> list[ReadingRef]:
+        refs = []
+        for key, box in self.reading_checks.items():
+            if box.isChecked():
+                try:
+                    refs.append(ReadingRef.parse(key))
+                except ValueError:
+                    log.warning("log: %r is not a reading", key)
+        return refs
+
+    # ---- starting and stopping ---------------------------------------------------------------------------
+
+    def definition(self) -> LogDefinition:
+        """What the controls say, as a definition. Raises ValueError in the words the status bar shows."""
+        refs = self.selected_readings()
+        if not refs:
+            raise ValueError("tick at least one reading to log")
+        choice = self.stop_combo.currentIndex()
+        duration_s = self.duration_spin.value() if choice in (STOP_DURATION, STOP_BOTH) else None
+        max_rows = self.rows_spin.value() if choice in (STOP_ROWS, STOP_BOTH) else None
+        every = self.waveform_spin.value() or None
+        return LogDefinition(name=self.name_edit.text().strip() or "log", readings=tuple(refs),
+                             interval_s=self.interval_spin.value(), duration_s=duration_s,
+                             max_rows=max_rows, waveform_every=every)
+
+    def _on_start(self) -> None:
+        try:
+            definition = self.definition()
+        except ValueError as e:
+            self._say(f"Log: {e}")
+            return
+        folder = Path(self.config.logs_dir)
+        try:
+            self.worker.start_log(definition, folder)
+        except Exception as e:                        # noqa: BLE001 - the tab says so, it does not stack
+            self._say(f"Log could not start: {e}")
+            return
+        self._notices, self._notices_seen = [], 0
+        self.notice_view.clear()
+        self._rows, self._latest_row = 0, None
+        self._fill_rows([])
+        self._say(f"Logging to {folder}")
+        self._paint_running()
+
+    def _on_stop(self) -> None:
+        self.worker.stop_log()
+
+    def _on_finished(self, reason: str) -> None:
+        self.drain()
+        self._say(f"Log finished: {reason}")
+        self._paint_running()
+        # The log is on disk now, sidecar and all: whoever lists logs or captures should hear, whoever
+        # their worker happens to be (a window that swapped its worker out still gets this).
+        self.log_finished.emit(str(reason))
+
+    def _paint_running(self) -> None:
+        running = self.worker.is_logging()
+        self.start_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
+        for widget in (self.name_edit, self.interval_spin, self.stop_combo, self.duration_spin,
+                       self.rows_spin, self.waveform_spin, self.load_preset_button):
+            widget.setEnabled(not running)
+        self._paint_picker()
+        self._paint_stop_fields()
+
+    def _paint_picker(self) -> None:
+        for box in self.reading_checks.values():
+            box.setEnabled(not self.worker.is_logging())
+
+    def _paint_stop_fields(self) -> None:
+        choice = self.stop_combo.currentIndex()
+        running = self.worker.is_logging()
+        self.duration_spin.setEnabled(not running and choice in (STOP_DURATION, STOP_BOTH))
+        self.rows_spin.setEnabled(not running and choice in (STOP_ROWS, STOP_BOTH))
+
+    # ---- what the log says -------------------------------------------------------------------------------
+
+    def _on_pending(self) -> None:
+        """The worker has something new. Look at it at most ten times a second: a fast log is not a
+        reason to repaint, and a window that is busy is not a reason to queue a look for every row."""
+        if self._drain_timer.isActive():
+            return                                    # one look is already on its way
+        now = time.monotonic()
+        if self._last_drain_ms is not None:
+            left_ms = DRAIN_MS - (now - self._last_drain_ms) * 1000.0
+            if left_ms > 0:
+                self._drain_timer.start(int(left_ms) + 1)   # this look waits; the worker keeps nothing more
+                return
+        self.drain()
+
+    def drain(self) -> None:
+        """Take what the worker holds and show it: the newest row, and the notices since the last look."""
+        self._last_drain_ms = time.monotonic()
+        snap = self.worker.snapshot()
+        if snap is None:
+            return
+        self.worker.drain()
+        self._rows = snap.rows
+        self.rows_label.setText(f"{snap.rows} rows")
+        self.elapsed_label.setText(f"{snap.elapsed_s:.1f} s")
+        if snap.row is not None and snap.row["row"] != self._latest_row:
+            self._latest_row = snap.row["row"]
+            self._add_row(snap.row)
+        if snap.notices:
+            self._notices.extend(snap.notices)
+            self._notices_seen += len(snap.notices)
+            del self._notices[:-MAX_VIEW_NOTICES]
+            self._paint_notices(snap.dropped)
+        if snap.finished is not None:
+            self._paint_running()
+
+    def _columns(self) -> list[str]:
+        snap = self.worker.snapshot()
+        return list(snap.row["values"]) if snap is not None and snap.row is not None else []
+
+    def _fill_rows(self, _rows: list) -> None:
+        self.table.clearContents()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(2)
+        self.table.setHorizontalHeaderLabels(("Row", "Time"))
+
+    def _add_row(self, row: dict) -> None:
+        columns = list(row["values"])
+        if self.table.columnCount() < 2 + len(columns):
+            self.table.setColumnCount(2 + len(columns))
+            labels = ["Row", "Time", *columns]
+            self.table.setHorizontalHeaderLabels(labels)
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        cells = [str(row["row"]), row["time"][11:], *[
+            "" if value is None else f"{value:g}" for value in row["values"].values()]]
+        for c, text in enumerate(cells):
+            self.table.setItem(r, c, QTableWidgetItem(text))
+        if self.table.rowCount() > MAX_VIEW_ROWS:       # the CSV keeps every row; the view keeps the last
+            self.table.removeRow(0)
+
+    def _paint_notices(self, dropped: int) -> None:
+        """The notices the tab still holds, and a line saying how many it never saw: the log's journal has
+        every one of them, which is why the view is allowed to forget."""
+        lines = list(self._notices)
+        missed = max(dropped, self._notices_seen - len(lines))
+        if missed:
+            lines = lines[-(MAX_VIEW_NOTICES - 1):]
+            lines.insert(0, f"… {missed} more (older notices are in the log's journal)")
+        self.notice_view.setPlainText("\n".join(lines))
+
+    def notice_lines(self) -> list[str]:
+        return self.notice_view.toPlainText().splitlines()
+
+    def row_count(self) -> int:
+        return self._rows
+
+    def latest_row(self) -> int | None:
+        return self._latest_row
+
+    # ---- presets -----------------------------------------------------------------------------------------
+
+    def _save_preset(self) -> None:
+        path, _f = QFileDialog.getSaveFileName(self, "Save log preset", str(Path.home()),
+                                               "Log preset (*.json)")
+        if not path:
+            return
+        try:
+            self.definition().save_preset(path)
+        except (ValueError, OSError) as e:
+            self._say(f"Could not save the preset: {e}")
+            return
+        self._say(f"Log preset saved: {path}")
+
+    def _load_preset(self) -> None:
+        path, _f = QFileDialog.getOpenFileName(self, "Load log preset", str(Path.home()),
+                                               "Log preset (*.json)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_bytes().decode("utf-8"))
+            definition = LogDefinition.from_json(data)
+        except (OSError, ValueError) as e:
+            self._say(f"Could not load the preset: {e}")
+            return
+        self.name_edit.setText(definition.name)
+        self.interval_spin.setValue(definition.interval_s)
+        self.duration_spin.setValue(definition.duration_s or 60.0)
+        self.rows_spin.setValue(definition.max_rows or 100)
+        self.waveform_spin.setValue(definition.waveform_every or 0)
+        wanted = {str(ref) for ref in definition.readings}
+        for key, box in self.reading_checks.items():
+            box.setChecked(key in wanted)
+        choice = STOP_BOTH if (definition.duration_s is not None and definition.max_rows is not None) else (
+            STOP_DURATION if definition.duration_s is not None else
+            STOP_ROWS if definition.max_rows is not None else STOP_MANUAL)
+        self.stop_combo.setCurrentIndex(choice)
+        self._paint_stop_fields()
+        missing = wanted - set(self.reading_checks)
+        self._say(f"Loaded preset {definition.name}"
+                  + (f"; tick these when their instrument is connected: {', '.join(sorted(missing))}"
+                     if missing else ""))
+
+    def _say(self, text: str) -> None:
+        log.info("log tab: %s", text)
+        self.message.emit(text)

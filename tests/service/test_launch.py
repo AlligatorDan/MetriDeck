@@ -293,6 +293,152 @@ def test_status_command_prints_every_instrument(spawn_env, capsys):
     assert {"usb", "resource", "holder", "waiting", "clients"} <= set(status)
 
 
+# ---- cancelling an open (the Log tab's Stop during startup) -------------------------------------------
+
+
+@pytest.fixture
+def no_service_and_no_usb(tmp_path, monkeypatch):
+    """Neither of the two things a failing `Scope.open` might fall back to: starting a service, or
+    opening USB itself. Both are recorded, so a test can see which one it did."""
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    started: list = []
+    opened: list = []
+    monkeypatch.setattr(launch, "start_service", lambda *a, **k: started.append(k))
+    monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, *a, **k: opened.append(a)))
+    return type("Refused", (), {"started": started, "opened": opened})
+
+
+def test_open_passes_cancel_and_sockets_to_the_service(tmp_path, monkeypatch, no_service_and_no_usb):
+    """`cancel` and `on_socket` travel to `ensure_service` and to the `hello`, so another thread can end
+    a connect that is blocked - the discovery read or a `hello` queued for the scope."""
+    import threading
+
+    from freescope.service.client import RemoteTransport
+
+    cancel, seen_sockets = threading.Event(), []
+    on_socket = seen_sockets.append
+    seen: list[dict] = []
+    ep = Endpoint(port=1, token="x", pid=os.getpid())
+
+    def ensure(*a, **k):
+        seen.append(k)
+        return ep
+
+    def connect(endpoint, **k):
+        seen.append(k)
+        raise DsoError("nope")                        # nothing to connect to: the open ends here
+
+    monkeypatch.setattr(launch, "ensure_service", ensure)
+    monkeypatch.setattr(RemoteTransport, "connect", connect)
+    with pytest.raises(DsoError):
+        Scope.open(cancel=cancel, on_socket=on_socket)
+    assert all(k.get("cancel") is cancel and k.get("on_socket") is on_socket for k in seen)
+    assert no_service_and_no_usb.opened == []
+
+
+def test_open_cancelled_is_cancelled_and_never_a_direct_open(tmp_path, monkeypatch, no_service_and_no_usb):
+    """Cancelled while looking for the service: the answer is `cancelled`, not "no service", so no service
+    is started and USB is never opened directly on cancellation's account."""
+    import threading
+
+    cancel = threading.Event()
+
+    def find(*a, **k):
+        assert k["cancel"] is cancel, "the discovery read is not cancellable"
+        cancel.set()                                   # cancelled while it was looking
+        raise DsoError("cancelled")                    # what `check_cancel` raises
+
+    monkeypatch.setattr(launch, "find_service", find)
+    with pytest.raises(DsoError) as e:
+        Scope.open(cancel=cancel, on_socket=lambda s: None)
+    assert str(e.value) == "cancelled"
+    assert no_service_and_no_usb.started == [] and no_service_and_no_usb.opened == []
+
+
+def test_open_cancelled_during_hello_never_opens_usb(tmp_path, monkeypatch, no_service_and_no_usb):
+    """Cancelled while the `hello` was queued for the scope: no retry, and no falling back to USB."""
+    import threading
+
+    from freescope.service.client import RemoteTransport
+
+    cancel = threading.Event()
+    cancel.set()
+    monkeypatch.setattr(launch, "ensure_service", lambda *a, **k: Endpoint(port=1, token="x",
+                                                                          pid=os.getpid()))
+    tries: list[int] = []
+
+    def connect(endpoint, **k):
+        tries.append(1)
+        launch.check_cancel(k["cancel"])               # as a cancelled `hello` does
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(RemoteTransport, "connect", connect)
+    with pytest.raises(DsoError) as e:
+        Scope.open(cancel=cancel, on_socket=lambda s: None)
+    assert str(e.value) == "cancelled"
+    assert len(tries) == 1 and no_service_and_no_usb.opened == []
+
+
+def test_open_cancelled_during_a_lost_connection_never_retries(tmp_path, monkeypatch,
+                                                               no_service_and_no_usb):
+    """The lost-connection retry is not taken once the caller has cancelled, and never ends at USB."""
+    import threading
+
+    from freescope.service.client import RemoteTransport
+
+    cancel = threading.Event()
+    monkeypatch.setattr(launch, "ensure_service", lambda *a, **k: Endpoint(port=1, token="x",
+                                                                          pid=os.getpid()))
+    tries: list[int] = []
+
+    def connect(endpoint, **k):
+        tries.append(1)
+        cancel.set()                                   # cancelled during this hello
+        raise DsoError("lost connection to the scope service")
+
+    monkeypatch.setattr(RemoteTransport, "connect", connect)
+    with pytest.raises(DsoError) as e:
+        Scope.open(cancel=cancel, on_socket=lambda s: None)
+    assert str(e.value) == "cancelled", "a cancelled open says what it is, not what it lost"
+    assert len(tries) == 1, "a cancelled open retried, and then fell through to USB"
+    assert no_service_and_no_usb.opened == []
+
+
+def test_direct_open_ignores_cancel(tmp_path, monkeypatch, no_service_and_no_usb):
+    """A direct open is one that never asks the service, so it has nothing to cancel: `cancel` and
+    `on_socket` are simply ignored."""
+    import threading
+
+    transport = FakeTransport()
+    cancel = threading.Event()
+    cancel.set()
+    monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, *a, **k: transport))
+    s = Scope.open(direct=True, cancel=cancel, on_socket=lambda sock: None)
+    try:
+        assert s.transport is transport and not s.through_service
+    finally:
+        s.close()
+
+
+def test_open_without_cancel_is_unchanged(tmp_path, monkeypatch, no_service_and_no_usb):
+    """An open that was not given a cancel token asks for no extra arguments: the service call is exactly
+    what it was before a Log tab could stop it."""
+    from freescope.service.client import RemoteTransport
+
+    seen: list[dict] = []
+    monkeypatch.setattr(launch, "ensure_service", lambda *a, **k: Endpoint(port=1, token="x",
+                                                                          pid=os.getpid()))
+
+    def connect(endpoint, **k):
+        seen.append(k)
+        raise DsoError("nope")
+
+    monkeypatch.setattr(RemoteTransport, "connect", connect)
+    with pytest.raises(DsoError):
+        Scope.open()
+    assert "cancel" not in seen[0] and "on_socket" not in seen[0]
+
+
 def test_real_service_takes_its_instruments_from_the_registry(tmp_path, monkeypatch):
     """Without --fake. No port is opened and no USB: nothing uses an instrument here."""
     import threading

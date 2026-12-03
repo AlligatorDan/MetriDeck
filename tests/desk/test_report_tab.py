@@ -48,7 +48,7 @@ def rig(qtbot, tmp_path):
 
 
 def test_tab_installed(rig):
-    assert rig.win.tabs.widget(2) is rig.tab and rig.win.tabs.tabText(2) == "Report"
+    assert rig.win.tabs.widget(3) is rig.tab and rig.win.tabs.tabText(3) == "Report"
 
 
 def test_sections_default_and_remembered(rig, qtbot, tmp_path):
@@ -80,7 +80,7 @@ def test_current_capture_prechecked_on_first_show(rig):
     a = rig.save("a")
     rig.win.current_record = a
     rig.save("b")
-    rig.win.tabs.setCurrentIndex(2)
+    rig.win.tabs.setCurrentIndex(3)
     rig.win.lister.wait()
     rig.win.show()
     rig.win.lister.wait()
@@ -96,13 +96,13 @@ def test_current_capture_prechecked_when_window_was_shown_on_another_tab(rig):
     rig.win.lister.wait()
     rec = rig.save("a")
     rig.win.current_record = rec
-    rig.win.tabs.setCurrentIndex(2)
+    rig.win.tabs.setCurrentIndex(3)
     rig.win.lister.wait()
     assert [r.npz for r in rig.tab._checked()] == [rec.npz]
     rig.tab.capture_list.item(0).setCheckState(Qt.Unchecked)
     rig.win.tabs.setCurrentIndex(0)
     rig.win.lister.wait()
-    rig.win.tabs.setCurrentIndex(2)                                 # same current capture: the user's choice stays
+    rig.win.tabs.setCurrentIndex(3)                                 # same current capture: the user's choice stays
     rig.win.lister.wait()
     assert rig.tab._checked() == []
 
@@ -240,7 +240,7 @@ def test_current_capture_prechecked_when_the_listing_arrives_after_the_switch(ri
     monkeypatch.setattr(rig.win.library, "list_captures", slow)
     rig.win.lister.refresh()
     rig.qtbot.waitUntil(entered.is_set)
-    rig.win.tabs.setCurrentIndex(2)                                 # nothing listed yet for this switch
+    rig.win.tabs.setCurrentIndex(3)                                 # nothing listed yet for this switch
     assert rig.tab.capture_list.count() == 1                        # the old list; the new one is in flight
     gate.set()
     rig.win.lister.wait()

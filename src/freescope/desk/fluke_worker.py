@@ -11,10 +11,12 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, SignalInstance, Slot
 
+from ..datalog.trend import save_trend_log
 from ..errors import DsoError, FlukeRejected, Preempted, ScopeBusy
 from ..instruments.fluke import Fluke123
 from ..instruments.fluke.setup_map_123 import active_channels
@@ -150,6 +152,8 @@ class FlukeWorker(QObject):
     capture_failed = Signal(object, str)     # the tag, and what the meter said when it refused the capture
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
+    trend_log_saved = Signal(str)            # the CSV of a TrendPlot recording saved as a log
+    trend_log_notice = Signal(str)           # what the meter's clock has to say about that log's times
     done = Signal(str)                       # one action the panel asked for is finished
     released = Signal()                      # a meter taken by override() was let go again
 
@@ -646,6 +650,18 @@ class FlukeWorker(QObject):
         def act() -> None:
             self._emit(self.screenshot_saved, str(self._ensure().save_screenshot(path)))
         self._run(act, name="save_screenshot")
+
+    @Slot(str, str)
+    def save_trend_log(self, channels: str, folder: str) -> None:
+        """Download the meter's TrendPlot and save it as a log in `folder` - the desk's log folder, which is
+        what the Library lists. The meter keeps its own clock, and what that means for the times in the file
+        is said as a notice of its own, on the way: a person reading the log later needs to know whose times
+        these are. A meter with no recording refuses, and that refusal is the panel's to show."""
+        def act() -> None:
+            path = save_trend_log(self._ensure(), str(channels), Path(folder),
+                                  on_notice=lambda text: self._emit(self.trend_log_notice, str(text)))
+            self._emit(self.trend_log_saved, str(path))
+        self._run(act, name="save_trend_log")
 
     @Slot()
     def sync_clock(self) -> None:

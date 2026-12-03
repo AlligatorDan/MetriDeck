@@ -62,6 +62,8 @@ class StubFlukeWorker(QObject):
     capture_failed = Signal(object, str)
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
+    trend_log_saved = Signal(str)             # the CSV of a TrendPlot recording downloaded to the logs folder
+    trend_log_notice = Signal(str)            # what the meter's clock has to say about it
     done = Signal(str)
     released = Signal()
 
@@ -74,6 +76,7 @@ class StubFlukeWorker(QObject):
             self.instrument_id = instrument
             self.config = InstrumentConfig(instrument, "fluke123", None)
         self.calls: list[str] = []
+        self.trend_requests: list[tuple[str, str]] = []
         self.identity_text = "FLUKE ELECTRONIC INTERNATIONAL;FLUKE 123;0001;V02.04"
         self.settings_values = {"Input": "A DC coupled", "Timebase": "1 ms/div"}
         self.readings_values = {"A.main": 1.5, "A.sub": 0.25, "B.main": None, "B.sub": None}
@@ -134,6 +137,11 @@ class StubFlukeWorker(QObject):
     def save_screenshot(self, path: str) -> None:
         self.calls.append(f"save_screenshot {path}")
 
+    @Slot(str, str)
+    def save_trend_log(self, channels: str, folder: str) -> None:
+        self.calls.append("save_trend_log")
+        self.trend_requests.append((channels, folder))
+
     @Slot()
     def sync_clock(self) -> None:
         self.calls.append("sync_clock")
@@ -170,9 +178,9 @@ def library(tmp_path) -> Library:
 
 
 def build(qtbot, library: Library, worker: StubFlukeWorker | None = None,
-          config: InstrumentConfig = FLUKE) -> tuple[FlukePanel, StubFlukeWorker]:
+          config: InstrumentConfig = FLUKE, logs_dir=None) -> tuple[FlukePanel, StubFlukeWorker]:
     worker = StubFlukeWorker(config.id) if worker is None else worker
-    panel = FlukePanel(config, library, worker)
+    panel = FlukePanel(config, library, worker, logs_dir=logs_dir)
     qtbot.addWidget(panel)
     return panel, worker
 
@@ -299,6 +307,45 @@ def test_capture_saved_once_and_the_panel_can_capture_again(qtbot, library):
     panel.capture_ab_button.click()
     until(qtbot, lambda: len(saved) == 2)
     assert len(library.list_captures()) == 2
+
+
+# ---- the TrendPlot recording -------------------------------------------------------------------------
+
+
+def test_the_recording_button_follows_what_the_meter_says(qtbot, library, tmp_path):
+    """"Download recording" is offered only while the meter says TrendPlot is on: with it off there is no
+    recording in the meter to ask for."""
+    panel, worker = build(qtbot, library, logs_dir=tmp_path / "logs")
+    assert not panel.trend_log_button.isEnabled()            # nothing read from the meter yet
+    assert "TrendPlot" in panel.trend_log_button.toolTip()
+    worker.settings.emit({"TrendPlot": "on", "A": "on", "B": "on"})
+    assert panel.trend_log_button.isEnabled()
+    worker.settings.emit({"TrendPlot": "off", "A": "on", "B": "on"})
+    assert not panel.trend_log_button.isEnabled()
+    assert "TrendPlot is off" in panel.trend_log_button.toolTip()
+
+
+def test_download_recording_asks_for_the_inputs_that_are_on(qtbot, library, tmp_path):
+    """The panel asks its own worker to save the meter's TrendPlot as a log, for the inputs the meter has
+    on, into the logs folder it was given."""
+    panel, worker = build(qtbot, library, logs_dir=tmp_path / "logs")
+    worker.settings.emit({"TrendPlot": "on", "A": "on", "B": "off"})
+    panel.trend_log_button.click()
+    assert worker.calls[-1] == "save_trend_log"
+    assert worker.trend_requests == [("A", str(tmp_path / "logs"))]
+
+
+def test_download_recording_tells_the_person_where_it_went(qtbot, library, tmp_path):
+    """The saved log's path, and anything the meter's clock has to say about its times, come back to the
+    panel, which stays ready for the next download."""
+    panel, worker = build(qtbot, library, logs_dir=tmp_path / "logs")
+    worker.settings.emit({"TrendPlot": "on", "A": "on", "B": "on"})
+    path = tmp_path / "logs" / "2026-11-18_093000_TrendPlot.csv"
+    worker.trend_log_notice.emit("the meter clock is off by 3 minutes; times are the meter's")
+    worker.trend_log_saved.emit(str(path))
+    until(qtbot, lambda: any(str(path) in line for line in panel.messages))
+    assert any("meter clock is off" in line for line in panel.messages)
+    assert panel.trend_log_button.isEnabled()               # ready for the next download
 
 
 def test_the_panel_is_quiet_while_a_transfer_runs(qtbot, library):

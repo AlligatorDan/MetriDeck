@@ -1,4 +1,5 @@
 """Library tab (Qt offscreen)."""
+import json
 import os
 
 import pytest
@@ -51,7 +52,7 @@ def test_lists_captures_and_reports(rig):
     rig.tab.refresh()
     rig.win.lister.wait()
     t = rig.tab.captures_table
-    assert t.rowCount() == 2 and rig.win.tabs.widget(3) is rig.tab
+    assert t.rowCount() == 2 and rig.win.tabs.widget(4) is rig.tab
     names = {t.item(r, 1).text() for r in range(2)}
     assert names == {"alpha", "beta"}
     row = next(r for r in range(2) if t.item(r, 1).text() == "alpha")
@@ -111,7 +112,7 @@ def test_open_external_npz(rig, monkeypatch, qtbot):
     with qtbot.waitSignal(rig.win.library_tab.open_requested, timeout=10000):
         rig.tab.open_button.click()
     assert rig.win.current_record.npz == ext.npz
-    assert rig.win.tabs.currentIndex() == 1
+    assert rig.win.tabs.currentIndex() == 2
     assert rig.win.analyse_tab._rec.npz == ext.npz
 
 
@@ -416,3 +417,86 @@ def test_pickers_show_a_b(rig):
     texts = {report_tab.capture_list.item(i).data(Qt.UserRole).name: report_tab.capture_list.item(i).text()
              for i in range(report_tab.capture_list.count())}
     assert "A, B" in texts["meter"] and "CH1, CH2" in texts["scope"]
+
+
+# ---- the logs of the Log tab, the CLI and a TrendPlot download ----------------------------------------
+
+
+def write_log(folder, name: str, rows: int, *, started=None, kind: str | None = None,
+              stop_reason: str = "stopped"):
+    """One log on disk, exactly as `CsvLogWriter` leaves it: the CSV, its sidecar and its journal."""
+    from datetime import datetime
+
+    from freescope.datalog.definition import LogDefinition, ReadingRef
+    from freescope.datalog.writer import CsvLogWriter
+
+    started = started or datetime(2026, 11, 18, 9, 30, 15)
+    definition = LogDefinition(name=name, readings=(ReadingRef("hantek", "ch1.freq"),), interval_s=1.0)
+    writer = CsvLogWriter(folder, definition, {}, started=started, units={"hantek": {"ch1.freq": "Hz"}})
+    ref = ReadingRef("hantek", "ch1.freq")
+    for n in range(rows):
+        writer.commit_row(started, float(n), {ref: 1.0})
+    writer.close(stop_reason)
+    if kind:                                    # a TrendPlot download says what it is
+        sidecar = writer.sidecar_path
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        data["kind"] = kind
+        sidecar.write_text(json.dumps(data), encoding="utf-8")
+    return writer.csv_path
+
+
+def test_library_lists_gui_and_cli_logs(rig):
+    """Every log in the logs folder is listed, whoever wrote it - the desk's Log tab, the CLI, a TrendPlot
+    download - and a log that never reached a row is listed too."""
+    gui = write_log(rig.cfg.logs_dir, "GUI log", 3)
+    write_log(rig.cfg.logs_dir, "CLI log", 5)
+    write_log(rig.cfg.logs_dir, "TrendPlot", 0, kind="trendplot")
+    rig.tab.refresh()
+
+    t = rig.tab.logs_table
+    by_name = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    assert set(by_name) == {"GUI log", "CLI log", "TrendPlot"}
+    assert t.item(by_name["GUI log"], 2).text() == "3"
+    assert t.item(by_name["CLI log"], 2).text() == "5"
+    assert t.item(by_name["TrendPlot"], 2).text() == "0"        # no rows, still a log
+    assert t.item(by_name["GUI log"], 0).text().startswith("2026-11-18 09:30")
+    assert t.item(by_name["GUI log"], 0).data(Qt.UserRole) == str(gui)
+    assert "hantek" in t.item(by_name["GUI log"], 3).text()
+
+
+def test_logs_follow_the_configured_logs_folder(rig):
+    """The folder is the desk's `logs_dir`, so a CLI that was pointed at another one is listed as well."""
+    elsewhere = rig.tmp / "my logs"
+    write_log(elsewhere, "Elsewhere log", 2)
+    rig.cfg.logs_dir = elsewhere
+    rig.tab.refresh()
+    t = rig.tab.logs_table
+    assert [t.item(r, 1).text() for r in range(t.rowCount())] == ["Elsewhere log"]
+
+
+def test_a_finished_log_is_listed_without_waiting_for_the_next_refresh(rig, qtbot):
+    """The Log tab's log finishing is a refresh of its own: the person who started it sees it land."""
+    from .test_log_tab import StubLogWorker
+
+    stub = StubLogWorker()
+    rig.win.log_worker = stub
+    rig.win.log_tab.use_worker(stub)
+    rig.tab.refresh()                                # the log folder, as it stands, is empty
+    write_log(rig.cfg.logs_dir, "Just finished", 4)
+    assert rig.tab.logs_table.rowCount() == 0
+    stub.finished.emit("stopped")
+    qtbot.waitUntil(lambda: rig.tab.logs_table.rowCount() == 1, timeout=5_000)
+
+
+def test_a_log_waveform_says_which_log_it_came_from(rig):
+    """A waveform a log saved belongs to that log's group, which has no bench manifest of its own: its
+    Group column names the log, not a Capture all."""
+    stem = "2026-11-18_093015_Bench log"
+    rig.win.library.save_capture(make_capture(), name="Bench log row 2 hantek", settings={},
+                                 group={"id": stem, "started": "2026-11-18T09:30:15",
+                                        "instruments": ["hantek"]})
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    t = rig.tab.captures_table
+    assert t.item(0, lt.GROUP_COL).text() == f"Log {stem}"
+    assert stem in t.item(0, lt.GROUP_COL).toolTip()
