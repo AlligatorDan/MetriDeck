@@ -230,6 +230,7 @@ class _Outcome:
     over: bool = False
     interrupted: BaseException | None = None
     done_at: float | None = None        # monotonic time the worker's own `finally` ran
+    cut: bool = False                   # its connections were cut off under it
 
     @property
     def running(self) -> bool:
@@ -312,7 +313,8 @@ class _Guard:
         if out.done_at is not None and out.done_at > deadline:
             out.over = True                 # it did finish, but after its deadline: still an overrun
         if out.over:
-            self.problems.append(f"{what} was still running {budget_s:g} s later and had to be cut off")
+            self.problems.append(f"{what} overran its {budget_s:g} s deadline"
+                                 + (" and its connections had to be cut off" if out.cut else ""))
         if out.interrupted is not None:
             self.interrupt = self.interrupt or out.interrupted
         return out
@@ -329,6 +331,7 @@ class _Guard:
             self._wait(out, _STOP_JOIN_S)
         if out.running:
             self.tell(f"{what} has not stopped: cutting its connections off")
+            out.cut = bool(aborts)
             for client in aborts:
                 self.cut(client, what)
             self._wait(out, _STOP_JOIN_S)
@@ -698,9 +701,11 @@ def _by_hand_words(saved: dict[str, str], keys: tuple[str, ...]) -> str:
     depth/deviation header holds whichever modulation type is selected - the snapshot keeps one value per
     type - so each type is selected, written and read back in turn, and the saved type is selected last.
 
-    The memory depth and the run state come last, after the recovery capture of docs/hardware-notes.md
-    section 8. Every waveform transfer this test starts is a 4K frame - `Scope.measure` reads 4000 points -
-    so a 4K capture is the one that reads out a transfer it left unfinished."""
+    The memory depth and the run state come last and are read back first: a difference means a measurement
+    was cut off mid-transfer, and writing either in front of that unfinished transfer is the jam of
+    docs/hardware-notes.md section 8. So the text points to that section's attended procedure - read an
+    outstanding tail out without a run-cycle, or recover a jam at the interrupted transfer's own depth, which
+    is 4000 for every transfer this test starts - and gates both writes on a normal frame coming back."""
     def raw(cmd: str) -> str:
         return f'freescope-cli raw "{cmd}"'
 
@@ -710,8 +715,9 @@ def _by_hand_words(saved: dict[str, str], keys: tuple[str, ...]) -> str:
         header, _, kind = key.partition("@")
         if key in ACQUISITION_KEYS or header == MODE_TYPE_KEY or header not in keys:
             continue                    # the modulation type and the acquisition keys go in their own places
-        if kind:
+        if kind:                        # the bank the next value lands in: confirmed before it is written
             steps.append(raw(_write_cmd(MODE_TYPE_KEY, kind)))
+            steps.append(f"{raw(_query_cmd(MODE_TYPE_KEY))} (expect {kind}; stop here if it is not)")
         steps.append(raw(_write_cmd(header, value)))
         steps.append(f"{raw(_query_cmd(header))} (expect {value})")
     if mode is not None:
@@ -722,12 +728,18 @@ def _by_hand_words(saved: dict[str, str], keys: tuple[str, ...]) -> str:
     acquisition = [key for key in ACQUISITION_KEYS if key in saved and key in keys]
     if acquisition:
         expect = ", ".join(f"{key} {saved[key]}" for key in acquisition)
-        text += ("; then, only if the depth or run state differs from what was saved (" + expect + "): first "
-                 "`freescope-cli capture --points 4k` and let it finish - every transfer this test started is "
-                 "4K, and that capture reads out one left unfinished (docs/hardware-notes.md section 8; if it "
-                 "only ever gets NoTrigger, the scope is jammed and section 8's recovery comes first). Only "
-                 "after that, " + "; ".join(f"{raw(_write_cmd(key, saved[key]))} then {raw(_query_cmd(key))}"
-                                            for key in acquisition))
+        text += ("; then read the memory depth and run state back with "
+                 + " and ".join(raw(_query_cmd(key)) for key in acquisition)
+                 + f" (saved: {expect}). If they match, nothing more is needed. If not, a measurement was cut "
+                 "off mid-transfer, and the scope may still have the rest of that 4K frame on its wire (every "
+                 "transfer this test starts is 4K: `Scope.measure` reads 4000 points). Do NOT write the depth "
+                 "or run state, and do not start a capture, before working through docs/hardware-notes.md "
+                 "section 8 (\"Abandoned deep transfers and depth settling\") at the bench: read the "
+                 "outstanding tail out without a run-cycle if one is there; if the scope answers only empty "
+                 "packets it is jammed, and section 8's recovery is the interrupted transfer's own depth (4000) "
+                 "and a run-cycle. Only once a normal frame comes back, "
+                 + "; ".join(f"{raw(_write_cmd(key, saved[key]))} then {raw(_query_cmd(key))}"
+                             for key in acquisition))
     return text
 
 
@@ -867,7 +879,7 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
     same deadlines as the rest of the test. The generator and the measurement panel are written back and read
     back; the depth and the run state are only read back - a finished `measure` restores them itself, and
     writing them in front of a transfer an aborted one left unfinished is the jam of docs/hardware-notes.md
-    section 8 - so a difference there is a failure naming the 4K recovery capture to run first. A restore
+    section 8 - so a difference there is a failure pointing to that section's procedure first. A restore
     starts on a fresh strict connection whenever any of this test's scope connections was cut off.
     The meter is only read.
     """
