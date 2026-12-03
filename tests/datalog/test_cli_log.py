@@ -551,10 +551,37 @@ def test_cli_log_waveforms_join_the_library(service, tmp_path, monkeypatch):
     assert meta["client"] == "freescope-cli log"
     assert meta["group"]["id"] == csv_path.stem
     assert meta["group"]["instruments"] == ["hantek"]
+    assert meta["group"]["log"] == str(csv_path)      # where this log really is, not where logs usually go
     assert meta["settings"]["CH1 scale"]
     assert sidecar["counts"]["waveforms"] == 1
     saved = [e for e in events if e["kind"] == "waveform"]
     assert [e["npz"] for e in saved] == [npzs[0].name]
+
+
+def test_a_waveform_of_a_log_written_elsewhere_says_where_that_log_is(service, tmp_path, monkeypatch):
+    """`--out D:\logs` is the log's folder; the captures folder is still where the Library keeps captures.
+    A row in the Library says which log a waveform came from, so it has to carry that log's own path: two
+    runs that started in the same second, one from the CLI to its own folder and one from the desk to the
+    configured one, share a stem and are not the same log."""
+    elsewhere, captures = tmp_path / "cli-logs", tmp_path / "captures"
+    config = tmp_path / "freescope.json"
+    config.write_text(json.dumps({"logs_dir": str(tmp_path / "usual-logs"),
+                                  "captures_dir": str(captures)}), encoding="utf-8")
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+
+    r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "3", "--waveform-every", "2",
+                "--name", "Elsewhere", "--out", str(elsewhere))
+    assert r.exit_code == 0, r.stderr
+
+    npzs = sorted(captures.glob("*.npz"))
+    assert len(npzs) == 1, npzs
+    assert not (tmp_path / "usual-logs").exists()          # nothing went to the configured folder
+    csvs = sorted(elsewhere.glob("*.csv"))
+    assert len(csvs) == 1, csvs
+    meta = json.loads(npzs[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["group"]["id"] == csvs[0].stem
+    assert Path(meta["group"]["log"]).parent == elsewhere
+    assert Path(meta["group"]["log"]).name == csvs[0].name
 
 
 def test_a_waveform_that_lost_its_metadata_is_said_out_loud(service, tmp_path, monkeypatch):

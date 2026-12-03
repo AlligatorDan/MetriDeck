@@ -2,6 +2,7 @@
 import json
 import os
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -480,6 +481,59 @@ def test_logs_are_listed_by_when_they_happened(rig):
     assert t.item(second, 0).data(Qt.UserRole) == str(earlier)
     assert lt.log_sort_key("2026-11-18T10:00:00+05:00") < lt.log_sort_key("2026-11-18T09:00:00-05:00")
     assert legacy.name.startswith("2026-11-18_093015")      # its bare face, read as this machine's clock
+
+
+def test_a_logged_waveform_names_the_folder_its_log_is_really_in(rig):
+    """`freescope-cli log --out D:\logs` writes the log where it was told, while the waveforms it saved still
+    land in the captures folder: the row's tooltip has to name the folder that log is actually in, not the
+    folder this desk happens to be configured with. The log's own path is saved with the capture, so the row
+    still says where its log is on a machine that has no idea where the CLI put it."""
+    elsewhere = rig.tmp / "cli-logs"
+    elsewhere.mkdir()
+    log_csv = elsewhere / "2026-11-18_093015_Bench log.csv"
+    group = {"id": "2026-11-18_093015_Bench log", "started": "2026-11-18T09:30:15+00:00",
+             "instruments": ["hantek"], "log": str(log_csv)}
+    rig.win.library.save_capture(make_capture(), name="wave", settings={}, group=group)
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    note = t.item(0, lt.GROUP_COL).toolTip()
+    assert "2026-11-18_093015_Bench log" in note, note
+    assert str(elsewhere) in note, note
+    assert str(rig.cfg.logs_dir) not in note, note
+
+
+def test_a_logged_waveform_from_an_older_desk_is_still_listed(rig):
+    """A capture saved before the log's path was written beside it: the row is still a logged waveform, and
+    the best it can say is the folder this desk keeps its logs in - which is where those logs are."""
+    group = {"id": "2026-11-18_093015_Bench log", "started": "2026-11-18T09:30:15+00:00",
+             "instruments": ["hantek"]}
+    rig.win.library.save_capture(make_capture(), name="wave", settings={}, group=group)
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    note = t.item(0, lt.GROUP_COL).toolTip()
+    assert "Waveform logged with" in note and str(rig.cfg.logs_dir) in note, note
+
+
+def test_two_logs_that_share_a_stem_in_two_folders_are_not_one_group():
+    """A log's group id is its file stem, and two runs - the CLI writing to `D:\logs`, the desk writing to
+    its own folder - can claim the same stem for logs that started in the same second. Their waveforms are
+    not one run's, and the listing that keeps a group's rows together must not interleave them. A record
+    written before the log's path was kept still groups by its stem, as it always did."""
+    def row(stem, log=None):
+        group = {"id": stem, "started": "2026-11-18T09:30:15+00:00", "instruments": ["hantek"]}
+        if log is not None:
+            group["log"] = log
+        return SimpleNamespace(group=group, created_epoch_seconds=1.0)
+
+    stem = "2026-11-18_093015_Bench log"
+    desk, cli = row(stem, f"C:/logs/desk/{stem}.csv"), row(stem, f"D:/logs/{stem}.csv")
+    assert lt._group_key(desk) != lt._group_key(cli)
+    old_desk, old_cli = row(stem), row(stem)
+    assert lt._group_key(old_desk) == lt._group_key(old_cli)                 # nothing to tell them apart
 
 
 def test_library_lists_gui_and_cli_logs(rig):

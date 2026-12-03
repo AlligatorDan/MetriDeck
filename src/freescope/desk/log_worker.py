@@ -347,7 +347,8 @@ class LogWorker(QObject):
         if self.library is None:
             return None
         group = {"id": writer.csv_path.stem, "started": writer.started.isoformat(timespec="seconds"),
-                 "instruments": [ref.instrument for ref in definition.readings]}
+                 "instruments": [ref.instrument for ref in definition.readings],
+                 "log": str(writer.csv_path)}
 
         def save(capture, settings, instrument: str, row: int):
             """One waveform, in the Library as part of this log's group; the runner notes the file, and the

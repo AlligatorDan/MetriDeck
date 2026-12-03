@@ -143,10 +143,31 @@ class _Item(QTableWidgetItem):
         return super().__lt__(other)
 
 
+def _log_csv(group: dict | None) -> str:
+    """The log a logged waveform came from, as its capture was saved with it: the CSV's full path, or "" for
+    a capture saved before the path was kept. `--out` can put a log anywhere, and two logs that started in
+    the same second in two folders share a stem, so the stem alone is neither where the log is nor which
+    log it was."""
+    if group is None:
+        return ""
+    path = group.get("log")
+    return path if isinstance(path, str) else ""
+
+
+def _log_folder(group: dict | None, default: Path) -> Path:
+    """Where that log's three files are: the folder its own path names, falling back to the folder this desk
+    keeps logs in for a capture written before that path was saved."""
+    csv = _log_csv(group)
+    return Path(csv).parent if csv else Path(default)
+
+
 def _group_key(rec: CaptureRecord) -> tuple:
     """The default order for a row: a Capture all's members keep each other, at the instant the run started,
-    and inside a group they stay in the order of their own captures. Every row gets the same shape of key,
-    or the table cannot compare a grouped row with an ordinary one."""
+    and inside a group they stay in the order of their own captures. A log's members are keyed by that log's
+    own file rather than its stem, because two logs that started in the same second in different folders
+    share a stem without being one log; a capture saved before the path was kept falls back to the stem, as
+    it always did. Every row gets the same shape of key, or the table cannot compare a grouped row with an
+    ordinary one."""
     own = rec.created_epoch_seconds
     group = getattr(rec, "group", None)
     if group is None:
@@ -155,7 +176,7 @@ def _group_key(rec: CaptureRecord) -> tuple:
         started = datetime.fromisoformat(str(group.get("started"))).timestamp()
     except (TypeError, ValueError, OSError, OverflowError):
         started = own
-    return (started, str(group.get("id") or ""), own)
+    return (started, _log_csv(group) or str(group.get("id") or ""), own)
 
 
 class FoldersDialog(QDialog):
@@ -327,9 +348,12 @@ class LibraryTab(QWidget):
         if group is None:
             return ""
         if is_log_group(group):
-            # A waveform a log saved: its own files are the log's three, and there is no run manifest.
+            # A waveform a log saved: its own files are the log's three, and there is no run manifest. The
+            # log's path came with the capture, so the row says where that log is - a log written with
+            # `--out`, or on another machine, is not in the folder this desk happens to use.
+            where = _log_folder(group, self.config.logs_dir)
             return (f"Waveform logged with {group.get('id')}: that log's CSV, sidecar and journal are in "
-                    f"{self.config.logs_dir}")
+                    f"{where}")
         manifest = self.lister.group_notes.get(str(group.get("id")))
         if manifest is None:
             return f"Capture all {group.get('started', '')} - its outcome was not written"

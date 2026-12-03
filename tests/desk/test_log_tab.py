@@ -281,6 +281,8 @@ def test_waveforms_land_in_the_log_group(qtbot, worker, tmp_path):
     assert records, "no waveform was saved"
     stem = log_files(tmp_path / "logs")[0].stem
     assert all(rec.group is not None and rec.group["id"] == stem for rec in records)
+    # and the group says which file that log is: the Library can name the log's folder without guessing it
+    assert all(Path(rec.group["log"]).name == f"{stem}.csv" for rec in records)
 
 
 def test_a_waveform_that_lost_its_metadata_is_a_notice_and_not_a_success(qtbot, worker, tmp_path, monkeypatch):

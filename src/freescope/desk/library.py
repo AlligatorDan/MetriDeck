@@ -107,7 +107,9 @@ class CaptureRecord:
     client: str
     analyses: list[dict] = field(default_factory=list)
     error: str | None = None
-    group: dict | None = None    # the Capture all this is part of: {"id", "started", "instruments"}
+    group: dict | None = None    # whose this capture is part of: a Capture all's {"id", "started",
+                                 # "instruments"}, or a log's - the same shape, plus "log": the CSV that log
+                                 # was written to, wherever `--out` or `logs_dir` put it
     warning: str | None = None
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
 
@@ -250,8 +252,10 @@ class Library:
                      client: str = "FreeScope", group: dict | None = None,
                      captures_dir: Path | None = None) -> CaptureRecord:
         """Writes the record, with `group` if it is one instrument's part of a Capture all: the id of the
-        bench run, when it started and which instruments were in it. The run's outcome is written separately,
-        once, by `write_group_manifest`: this record is never rewritten to say what happened to the others."""
+        bench run, when it started and which instruments were in it. A log groups the waveforms it saved the
+        same way, and adds the CSV it wrote them beside, so the Library can say which log a capture came from
+        and where that log is. The run's outcome is written separately, once, by `write_group_manifest`: this
+        record is never rewritten to say what happened to the others."""
         target_dir = self.dir if captures_dir is None else Path(captures_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{cap.timestamp:%Y-%m-%d_%H%M%S}_{safe_name(name)}"
