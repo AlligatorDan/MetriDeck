@@ -1177,6 +1177,21 @@ def test_hw_trend_download_clock_offset(meter_entry: InstrumentConfig, logs_dir:
         tell(f"meter clock was {previous.isoformat()}, set to {ahead.isoformat(timespec='seconds')} "
              f"(the PC's plus {_CLOCK_AHEAD_S:g} s)")
 
+        # `ahead` was fixed before the write, and the write lands seconds later (waiting for the hold, opening an
+        # idle port, reading the old clock): on the bench on 2026-12-03 the meter ended 16.4 s ahead, not 20. So
+        # the export is checked against the offset the meter actually has, read back here, not the one intended.
+        def read_offset() -> float:
+            before = datetime.now()
+            reading = meter.clock()
+            after = datetime.now()
+            return (reading - (before + (after - before) / 2)).total_seconds()
+
+        actual = guard.phase(read_offset, "reading the meter clock back", _SYNC_JOIN_S, aborts=(meter,)).check()
+        tell(f"the meter's clock reads {actual:+.1f} s from the PC's")
+        assert actual >= _CLOCK_AHEAD_S / 2, (
+            f"the meter's clock is only {actual:+.1f} s from the PC's after being set {_CLOCK_AHEAD_S:g} s ahead: "
+            "the offset is too small for the download to show it was corrected")
+
         seen: dict[str, Any] = {}
 
         class _RecordingMeter:
@@ -1212,10 +1227,10 @@ def test_hw_trend_download_clock_offset(meter_entry: InstrumentConfig, logs_dir:
         assert meta["kind"] == "trendplot", meta
         assert meta["time_source"] == "pc", (
             f"the log kept the meter's own times ({meta['meter_minus_pc_s']:.1f} s off), but the clock "
-            f"was only {_CLOCK_AHEAD_S:g} s out")
-        assert abs(meta["meter_minus_pc_s"] - _CLOCK_AHEAD_S) <= _CLOCK_TOLERANCE_S, (
-            f"the sidecar says the clocks were {meta['meter_minus_pc_s']:.1f} s apart, expected about "
-            f"{_CLOCK_AHEAD_S:g} s")
+            f"was only {actual:.1f} s out")
+        assert abs(meta["meter_minus_pc_s"] - actual) <= _CLOCK_TOLERANCE_S, (
+            f"the sidecar says the clocks were {meta['meter_minus_pc_s']:.1f} s apart, but the meter's clock "
+            f"read {actual:.1f} s from the PC's just before the download")
 
         shift = timedelta(seconds=meta["meter_minus_pc_s"])
         expected = _expected_trend_rows(records, ("A", "B"))
