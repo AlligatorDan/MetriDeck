@@ -804,6 +804,97 @@ def test_a_lost_reply_to_the_hold_release_ends_the_log(tmp_path, rig, never_the_
             transport.close()
 
 
+@pytest.mark.parametrize("stop_too", [False, True], ids=["nothing else", "a Stop at the same moment"])
+def test_a_lost_reply_to_the_first_hold_ends_the_log_before_any_row(tmp_path, rig, never_the_real_service,
+                                                                   stop_too):
+    """Startup's own work was answered and the connection went in the reply to giving the hold back, which
+    the client swallows: nothing startup raised says the session is over, and the only thing that knows is
+    the transport it worked through. Writing a blank first row for an instrument this run can never reach
+    again - and with Stop pressed at that same moment, ending as `stopped` with nothing in the journal at
+    all - is the failure here. Startup asks the transport what it recorded, on every way out of the hold,
+    and stops asking the service anything."""
+    from freescope.datalog.sources import HantekSource
+    from freescope.scope import Scope
+
+    class GoneOnTheRelease(HantekSource):
+        """The connection goes between the startup snapshot and the release that follows it. What this source
+        is asked after that is the witness that startup stopped rather than tried the row."""
+
+        def __init__(self, scope) -> None:
+            super().__init__(scope)
+            self.reads = 0
+
+        def snapshot(self) -> dict[str, str]:
+            settings = super().snapshot()
+            transport._sock.close()              # what the service idle-stopping at this moment looks like
+            if stop_too:
+                runner.stop()                    # the person pressed Stop as this hold was being given back
+            return settings
+
+        def read(self, readings: list[str]):
+            self.reads += 1
+            return super().read(readings)
+
+    transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    try:
+        source = GoneOnTheRelease(Scope(transport))
+        definition = make_definition((REF_HZ,), max_rows=3)
+        writer = CsvLogWriter(tmp_path, definition, {"hantek": source}, started=datetime.now().astimezone(),
+                              units={"hantek": {"ch1.freq": "Hz"}})
+
+        runner = LogRunner(definition, {"hantek": source}, writer)
+        reason = runner.run()
+        assert reason == "failed: lost connection to hantek", reason
+
+        assert source.reads == 0, "startup asked the service for a row after the connection went"
+        assert csv_rows(writer) == [], "a row was written for an instrument this run can never reach again"
+        meta = sidecar(writer)
+        assert meta["stop_reason"] == reason and meta["rows"] == 0
+        errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+        assert [(e["row"], e.get("instrument")) for e in errors] == [(None, "hantek")]
+        assert "the log cannot reach it again" in errors[0]["reason"]
+    finally:
+        with contextlib.suppress(Exception):
+            transport.close()
+
+
+@pytest.mark.parametrize("stop_too", [False, True], ids=["nothing else", "a Stop at the same moment"])
+def test_a_startup_deadline_that_dropped_the_connection_ends_the_log(tmp_path, stop_too):
+    """The Fluke client gives every meter operation a budget: when the service does not finish one it started,
+    the client drops the socket to stay in step with it and raises `ScopeTimeout`. Startup's own handler sees
+    an instrument that did not answer, which is that instrument's blank cells, and goes on to the next row -
+    an hour of them, for a meter that is not coming back. The transport knows the session ended, and startup
+    has to ask it before it asks the service anything else."""
+    from freescope.errors import ScopeTimeout
+
+    clock = RunClock()
+    definition = make_definition((REF_MAIN,), max_rows=3)
+    sources = make_sources(clock)
+    meter = sources["fluke123"]
+    why = "the FreeScope service did not finish fluke_exchange within 8 s of starting it"
+
+    def drop_the_socket() -> None:
+        """The client's own order of events: the socket goes, then the caller is handed its budget's error."""
+        meter.lost = why
+        if stop_too:
+            runner.stop()
+        raise ScopeTimeout(why)
+
+    meter.after["identity"] = drop_the_socket          # the startup hold's second ask is the one that fails
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    reason = runner.run()
+    assert reason == "failed: lost connection to fluke123", reason
+
+    assert meter.asked["read"] == 0, f"the run asked the meter anyway: {meter.asked}"
+    assert csv_rows(writer) == [], "rows were written for a connection this run knows is gone"
+    meta = sidecar(writer)
+    assert meta["stop_reason"] == reason and meta["rows"] == 0
+    errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+    assert [(e["row"], e.get("instrument")) for e in errors] == [(None, "fluke123")]
+    assert why in errors[0]["reason"] and "the log cannot reach it again" in errors[0]["reason"]
+
+
 def test_a_row_that_ends_with_its_connection_gone_ends_the_log(tmp_path):
     """A row can be answered and its connection still be finished: the service did not finish an operation
     it had started within its budget, and the client had to drop the socket to stay in step with it. The
@@ -815,7 +906,14 @@ def test_a_row_that_ends_with_its_connection_gone_ends_the_log(tmp_path):
     sources = make_sources(clock)
     why = "the FreeScope service did not finish fluke_exchange within 8 s of starting it"
     meter = sources["fluke123"]
-    meter.after["snapshot"] = lambda: setattr(meter, "lost", why)     # gone part-way through the row
+    def gone_at_the_end_of_the_row() -> None:
+        """The startup snapshot is call 1: this is the one of the row being read, after its readings came
+        back. Startup has its own look for a connection that went, and a row that ends with one gone is what
+        this test is about."""
+        if meter.asked["snapshot"] >= 2:
+            meter.lost = why
+
+    meter.after["snapshot"] = gone_at_the_end_of_the_row     # gone part-way through the row
 
     writer, runner = make_log(tmp_path, definition, sources, clock=clock)
     reason = runner.run()

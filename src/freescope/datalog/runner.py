@@ -163,10 +163,10 @@ class LogRunner:
                     self._startup()
                 if self._lost:
                     # the connection went before or during startup: no later row of this run can reach the
-                    # service again (ruling L11), so the log ends here instead of blanking its way to a
-                    # limit. A Stop that arrived at the same moment is still the person's ending; the
-                    # journal says why the instruments were never read either way.
-                    reason = "stopped" if self.stop_event.is_set() else self._lost_ending()
+                    # service again (ruling L11), so this is the log's ending whatever else is happening -
+                    # a Stop that arrives at the same moment is a coincidence, not a reason, and an ending
+                    # the run reached by reaching nothing would be the run's own.
+                    reason = self._lost_ending()
                 elif not self.stop_event.is_set():
                     reason = self._rows()
             except KeyboardInterrupt as e:            # Ctrl-C: the log is closed, and the signal travels
@@ -259,13 +259,15 @@ class LogRunner:
     # ---- a connection that is not coming back -----------------------------------------------------------------
 
     def _note_gone_sessions(self) -> None:
-        """What this row's traffic learned about the connections it works through.
+        """What the hold that just unwound learned about the connections it works through.
 
         A row can be answered and its connection still be finished: the reply to giving the hold back never
         came, or the service did not finish an operation it had started and the client had to drop the
-        socket to stay in step with it. Nothing in this run can ask the service again (ruling L11), so the
-        log ends on the row that found it, rather than waiting for the next cadence to trip over the closed
-        socket - or reaching its row limit first and calling that a finished log."""
+        socket to stay in step with it. The same is true of the startup hold, which raises nothing at all
+        when its release goes unanswered. Nothing in this run can ask the service again (ruling L11), so the
+        log ends on the row that found it - or before its first row, when startup found it - rather than
+        waiting for the next cadence to trip over the closed socket, or reaching its row limit first and
+        calling that a finished log."""
         for instrument in self._columns:
             if instrument in self._lost:
                 continue
@@ -298,35 +300,47 @@ class LogRunner:
         it goes to the writer at once: a run that never reaches a row still says what the instruments were.
 
         One instrument not answering and the connection this log works through going are not the same thing:
-        the first is that instrument's blank cells, the second ends the run (ruling L11)."""
-        for instrument, refs in self._columns.items():
+        the first is that instrument's blank cells, the second ends the run (ruling L11). The second is not
+        always something this method raised: the reply to giving the hold back can be what went, and a meter
+        operation that ran out its budget drops the socket while handing the caller an instrument's timeout.
+        So every way out of an instrument's hold ends by asking that instrument's transport what it recorded,
+        before another instrument is held or a row is written - the run cannot ask the service again. What the
+        instrument itself said is only worth a line of its own when the connection it works through did not
+        go: the loss says the same thing, and says what follows from it."""
+        for instrument in self._columns:
             if self.stop_event.is_set():              # a Stop is never followed by another instrument's work
                 return
-            source = self.sources.get(instrument)
-            if source is None:
-                self._notice("error", {"row": None, "instrument": instrument,
-                                       "reason": "this instrument is not in the run"})
-                continue
-            try:
-                with source.hold(self.row_wait_s):
-                    if self.stop_event.is_set():
-                        return
-                    identity = source.identity()
-                    if self.stop_event.is_set():
-                        return
-                    snapshot = source.snapshot()
-            except Exception as e:                    # noqa: BLE001 - a missing instrument starts out blank
-                log.info("log: %s was not there at startup: %s", instrument, e)
-                if isinstance(e, ServiceGone):
-                    # the service, not the instrument: this run is over, and the journal says which
-                    # instrument it lost before anything else can take the ending
-                    self._lost[instrument] = _why(e)
-                    self._lost_note()
-                else:
-                    self._notice("error", {"row": None, "instrument": instrument, "reason": _why(e)})
-                continue
-            self._describe(instrument, snapshot)
-            self._record_metadata(instrument, identity, snapshot)
+            why = self._startup_one(instrument)
+            self._note_gone_sessions()                # what this hold learned about the connection
+            if self._lost:
+                self._lost_note()                     # the journal says which instrument it lost, at once
+                return
+            if why is not None:
+                self._notice("error", {"row": None, "instrument": instrument, "reason": why})
+
+    def _startup_one(self, instrument: str) -> str | None:
+        """One instrument's startup hold: its identity and its starting settings, kept as the log's record.
+        Returns why it was not there, or None when it answered."""
+        source = self.sources.get(instrument)
+        if source is None:
+            return "this instrument is not in the run"
+        try:
+            with source.hold(self.row_wait_s):
+                if self.stop_event.is_set():
+                    return None
+                identity = source.identity()
+                if self.stop_event.is_set():
+                    return None
+                snapshot = source.snapshot()
+        except Exception as e:                        # noqa: BLE001 - a missing instrument starts out blank
+            log.info("log: %s was not there at startup: %s", instrument, e)
+            if isinstance(e, ServiceGone):
+                self._lost[instrument] = _why(e)      # the service, not the instrument: this run is over
+                return None
+            return _why(e)
+        self._describe(instrument, snapshot)
+        self._record_metadata(instrument, identity, snapshot)
+        return None
 
     def _describe(self, instrument: str, snapshot: dict[str, str]) -> None:
         """What this instrument's settings were, as the baseline the next look at it is compared against."""
