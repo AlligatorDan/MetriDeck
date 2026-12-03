@@ -321,3 +321,34 @@ def test_panel_restore_is_skipped_with_the_depth_restore():
     g.write(":MEASure:ENABle ON")
     assert g.recover(restore_panel=False) == []
     assert fake.state["MEAS:ENAB"] is True
+
+
+def test_a_dropped_panel_restore_write_is_retried_before_it_is_claimed():
+    """The scope ignores a setting write now and then, which is why every other write in this library is
+    read back and retried. The panel restore is the one write that matters most - the next holder meets
+    whatever it left - so it is retried too, and only counted as restored once the scope agrees."""
+    fake = FakeTransport()
+    fake.state["MEAS:ENAB"] = False
+    g = TransferGuard(fake)
+    g.write(":MEASure:ENABle ON")                     # borrowed from off
+    fake.drop_writes = 1                              # the first OFF write is ignored
+    assert g.recover() == ["restored measurement panel off"]
+    assert fake.state["MEAS:ENAB"] is False
+
+
+def test_a_panel_that_never_takes_the_restore_is_reported_as_not_restored(caplog):
+    """Saying "restored" when the scope is still on is worse than saying nothing: the service log is where
+    a stuck panel is diagnosed. Out of retries, the recovery reports the failure and leaves the panel alone
+    rather than writing forever."""
+    import logging
+
+    fake = FakeTransport()
+    fake.state["MEAS:ENAB"] = False
+    g = TransferGuard(fake)
+    g.write(":MEASure:ENABle ON")
+    fake.drop_writes = 10                             # every OFF write is ignored
+    with caplog.at_level(logging.WARNING, logger="freescope.service"):
+        assert g.recover() == []
+    assert fake.state["MEAS:ENAB"] is True
+    said = [r.getMessage() for r in caplog.records if "measurement panel" in r.getMessage()]
+    assert said and "could not restore" in said[0], said

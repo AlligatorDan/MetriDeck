@@ -171,11 +171,23 @@ class TransferGuard:
                 except (DsoError, ValueError) as e:
                     _log.warning("could not restore depth: %s", e)
             if restore_panel and self.baseline_panel is not None:
+                # The panel is what the next holder meets, so this write is read back and retried like the
+                # depth one: the scope drops a setting write now and then, and "restored" is only said once
+                # the scope agrees. Out of retries it is reported as a failure, not as an action.
                 try:
                     want = "ON" if self.baseline_panel else "OFF"
                     if self._panel() != self.baseline_panel:
-                        self.inner.write(f":MEASure:ENABle {want}")
-                        actions.append(f"restored measurement panel {want.lower()}")
+                        restored = False
+                        for _ in range(_DEPTH_RETRIES):
+                            self.inner.write(f":MEASure:ENABle {want}")
+                            if self._panel() == self.baseline_panel:
+                                restored = True
+                                break
+                        if restored:
+                            actions.append(f"restored measurement panel {want.lower()}")
+                        else:
+                            _log.warning("could not restore measurement panel %s (still at %s)",
+                                         want.lower(), "on" if self._panel() else "off")
                 except (DsoError, ValueError) as e:
                     _log.warning("could not restore the measurement panel: %s", e)
         finally:

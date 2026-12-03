@@ -1213,10 +1213,15 @@ class Scope:
                 out[name] = v
             return out
         was_enabled = _to_bool(self.transport.query(":MEASure:ENABle?"))
-        if not was_enabled:
-            self._apply(":MEASure:ENABle", True, _to_bool, "measure enable")
         failing: BaseException | None = None        # what the read itself ended on, if anything
         try:
+            # Borrowing the panel is inside the region that gives it back, not before it. An interrupt that
+            # lands after the enable reached the scope and before the acquisition started - with the
+            # connection still working, which is the ordinary case for a Ctrl-C that arrives this early -
+            # would otherwise leave the panel on and the holder already out of the door: the service sees a
+            # clean release and discards the panel state it had saved.
+            if not was_enabled:
+                self._apply(":MEASure:ENABle", True, _to_bool, "measure enable")
             frame, _fresh = self._acquire(timeout_s)     # new frame exists; also tells us about clipping
             clipped = frame.channel(channel).clipped
             out = {}

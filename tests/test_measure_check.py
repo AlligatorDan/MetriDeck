@@ -77,6 +77,34 @@ class _CtrlCMidRead(FakeTransport):
         return super().query(cmd)
 
 
+class _CtrlCAtEnableReadback(FakeTransport):
+    """The connection as it is when Ctrl-C lands *between* borrowing the panel and reading from it: the
+    enable write reached the scope, and the socket is still perfectly usable afterwards. Nothing is dropped
+    here - only an interrupt in the one moment the measurement had not put under its own cleanup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.enable_queries = 0
+
+    def query(self, cmd: str) -> str:
+        if "ENAB" in cmd.upper():
+            self.enable_queries += 1
+            if self.enable_queries == 3:      # what, the write, and the readback that confirms it
+                raise KeyboardInterrupt     # lands here: the panel is on, the read never started
+        return super().query(cmd)
+
+
+def test_ctrl_c_between_borrowing_the_panel_and_reading_leaves_it_off():
+    """The panel is borrowed before the acquisition starts, so it has to be inside the same cleanup as the
+    acquisition: an interrupt that lands after the enable worked and before the read began still puts it
+    back, over a connection that is working fine."""
+    transport = _CtrlCAtEnableReadback()
+    transport.state["MEAS:ENAB"] = False
+    with pytest.raises(KeyboardInterrupt):
+        Scope(transport).measure(1, "freq")
+    assert transport.state["MEAS:ENAB"] is False, transport.log
+
+
 def test_ctrl_c_in_a_read_is_what_measure_raises():
     """Ctrl-C in an item query, with the panel borrowed from off: `measure` raises the interrupt, not the
     `DsoError` of a panel restore the dead connection cannot carry. The panel is left on for the service
