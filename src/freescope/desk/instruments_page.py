@@ -8,6 +8,7 @@ has to be closed when the window closes.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
@@ -152,15 +153,19 @@ class InstrumentsPage(QWidget):
     capture_saved = Signal(object)          # whatever the visible page saved
     group_finished = Signal(object)         # Capture all manifest was written
     message = Signal(str)
+    trend_log_saved = Signal(str)           # a meter's TrendPlot, saved as a log: the Library lists it
     selected = Signal(str)
     add_requested = Signal()
 
     def __init__(self, capture_tab, library, make_fluke_worker: Callable[[InstrumentConfig], object],
-                 parent: QWidget | None = None) -> None:
+                 logs_dir: Path | str | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.capture_tab = capture_tab
         self.library = library
         self._make_worker = make_fluke_worker
+        # the folder a meter panel downloads a TrendPlot recording into: the desk's log folder, the same one
+        # the Log tab writes and the Library lists
+        self._logs_dir = logs_dir
         self.panels: dict[str, QWidget] = {HANTEK.id: capture_tab}
         self._configs: dict[str, InstrumentConfig] = {}
         self._selected = HANTEK.id
@@ -326,7 +331,11 @@ class InstrumentsPage(QWidget):
         return MODELS[model].connection == "serial"
 
     def _add_panel(self, config: InstrumentConfig) -> None:
-        panel = FlukePanel(config, self.library, self._make_worker(config))
+        worker = self._make_worker(config)
+        panel = FlukePanel(config, self.library, worker, logs_dir=self._logs_dir)
+        # a TrendPlot downloaded from this meter is a log like any other: whoever lists logs should hear
+        if hasattr(worker, "trend_log_saved"):
+            worker.trend_log_saved.connect(self.trend_log_saved)
         panel.capture_saved.connect(self.capture_saved)
         panel.message.connect(self.message)
         # a lane shows what its own panel shows, so it follows what that panel reads and saves

@@ -732,6 +732,41 @@ def test_request_past_its_deadline_drops_the_connection(monkeypatch, sent):
             transport._request({"op": "x"})
 
 
+def test_a_deadline_that_dropped_the_connection_says_the_session_is_over(monkeypatch):
+    """The caller is handed the timeout its own budget means - that is what a budget is for. What it cannot
+    see from that exception is that the socket went with it, so whoever works through this connection, a
+    log for one, needs to be able to tell that asking again is not on the table. An instrument that did not
+    answer over a connection that is still there is the other case, and stays that one's failure."""
+    monkeypatch.setattr(client_module, "_MIN_SOCKET_TIMEOUT_S", 20.0)
+
+    def script(sock, done):
+        send_msg(sock, {"started": True})
+
+    with scripted_service(script) as transport:
+        assert transport.lost is None
+        request = Bg(lambda: transport._request({"op": "fluke_exchange"}, deadline_s=0.4))
+        with pytest.raises(ScopeTimeout, match="did not finish fluke_exchange within 0.4 s"):
+            request.get(5)
+        assert transport.lost and "fluke_exchange" in transport.lost
+
+
+def test_a_connection_that_is_still_there_is_not_reported_lost():
+    """A meter that did not answer, over a connection that is fine: the service answered, so this is one
+    transaction's failure and the connection goes on being used."""
+
+    def script(sock, done):
+        send_msg(sock, {"started": True})
+        send_msg(sock, {"ok": False, "error": "ScopeTimeout", "message": "the meter did not answer the IS"})
+        recv_msg(sock)                                  # the next request, on the same live connection
+        send_msg(sock, {"ok": True})
+
+    with scripted_service(script) as transport:
+        with pytest.raises(ScopeTimeout, match="did not answer"):
+            transport._request({"op": "fluke_exchange"}, deadline_s=5.0)
+        assert transport.lost is None
+        assert transport._request({"op": "x"})[0] == {"ok": True}
+
+
 def frame(header: dict, payload: bytes = b"") -> bytes:
     """One frame as it goes over the wire."""
     ours, theirs = socket.socketpair()

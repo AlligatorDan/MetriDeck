@@ -8,6 +8,7 @@ them - exactly as `CaptureTab` does for the scope.
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QAction
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QGridLayout, QHB
                                QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+from ..instruments.fluke.setup_map_123 import active_channels
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig
 from . import colours
@@ -104,16 +106,21 @@ class FlukePanel(QWidget):
     _ask_save_setup = Signal(str)
     _ask_load_setup = Signal(str)
     _ask_screenshot = Signal(str)
+    _ask_save_trend_log = Signal(str, str)    # channels, folder: the meter's TrendPlot as a log
     _ask_sync_clock = Signal()
     _ask_keypad = Signal(bool)
     _to_ask_release = Signal()
     _to_override = Signal()
 
-    def __init__(self, config: InstrumentConfig, library: Library, worker, parent: QWidget | None = None):
+    def __init__(self, config: InstrumentConfig, library: Library, worker,
+                 logs_dir: Path | str | None = None, parent: QWidget | None = None):
         super().__init__(parent)
         self.config = config
         self.library = library
         self.worker = worker
+        # where a TrendPlot recording is downloaded to: the desk's log folder, which is what the Library
+        # lists. None (a panel built without one) simply has nowhere to save to, and says so.
+        self.logs_dir = Path(logs_dir) if logs_dir is not None else None
         self.instrument_id = config.id
         self.display = MODELS[config.model].display_name
         self.messages: list[str] = []
@@ -135,6 +142,7 @@ class FlukePanel(QWidget):
         self._request = 0
         self._keypad_locked = False
         self._raw_dialog = None
+        self._can_download_recording = False    # this panel's worker can save a TrendPlot as a log
         self._save_pool = QThreadPool(self)         # one thread: saves finish in capture order
         self._save_pool.setMaxThreadCount(1)
 
@@ -174,6 +182,10 @@ class FlukePanel(QWidget):
         self.force_trigger_button = self._action_button("Force trigger", "force_trigger")
         self.screenshot_button = QPushButton("Screenshot…")
         self.screenshot_button.clicked.connect(self._screenshot_to_file)
+        # The meter's TrendPlot, downloaded as a log: it belongs with the captures, and it is offered only
+        # while the meter says a recording is running (ruling L8: its times are the meter's own).
+        self.trend_log_button = QPushButton("Download recording")
+        self.trend_log_button.clicked.connect(self.download_recording)
         self.clock_button = QPushButton("Sync clock")
         self.clock_button.clicked.connect(self.sync_clock)
         self.keypad_button = QPushButton("Lock keypad")
@@ -217,6 +229,7 @@ class FlukePanel(QWidget):
         capture.addWidget(self.capture_b_button, 0, 1)
         capture.addWidget(self.capture_ab_button, 0, 2)
         capture.addWidget(self.minmax_check, 1, 0, 1, 3)
+        capture.addWidget(self.trend_log_button, 2, 0, 1, 3)
         controls.addLayout(capture)
         actions = QGridLayout()
         actions.addWidget(self.auto_set_button, 0, 0)
@@ -263,6 +276,15 @@ class FlukePanel(QWidget):
             self.worker.capture_failed.connect(self._on_capture_failed)
         if hasattr(self.worker, "done"):
             self.worker.done.connect(self._on_worker_done)
+        # a TrendPlot download is a worker job like any other: its path and anything the meter's clock has
+        # to say about its times come back here, and it asks through this panel's own worker
+        if hasattr(self.worker, "save_trend_log"):
+            self._ask_save_trend_log.connect(self.worker.save_trend_log)
+            self._can_download_recording = True
+        for signal, slot in (("trend_log_saved", self._on_trend_log_saved),
+                             ("trend_log_notice", self._tell)):
+            if hasattr(self.worker, signal):
+                getattr(self.worker, signal).connect(slot)
         # a worker with `capture_failed` answers a Capture all request itself, by its tag: a bare `failed`
         # is then something else the meter was doing, and never that request's answer
         self._tagged_failures = hasattr(self.worker, "capture_failed")
@@ -370,6 +392,27 @@ class FlukePanel(QWidget):
 
     def read_setup(self) -> None:
         self._ask_read_setup.emit()
+
+    def download_recording(self) -> None:
+        """Ask for the meter's TrendPlot as a log: the inputs the meter itself says are on, into the log
+        folder the Library lists. The download is the worker's - a recording of a day is a long transfer,
+        and this window stays answerable while it runs - and its answer comes back as a message."""
+        if self._recording_off_reason() is not None:
+            return
+        self._ask_save_trend_log.emit(active_channels(self._settings) or "AB", str(self.logs_dir))
+
+    def _recording_off_reason(self) -> str | None:
+        """Why "Download recording" would have nothing to download: no log folder to put one in, a meter
+        that has not been read yet, or a meter that says it is recording nothing."""
+        if not self._can_download_recording:
+            return "This panel cannot ask its meter for a recording"
+        if self.logs_dir is None:
+            return "No log folder is set: there would be nowhere to save the recording"
+        if self._settings.get("TrendPlot") is None:
+            return "Read the meter first (Refresh): its settings say whether a TrendPlot is running"
+        if self._settings.get("TrendPlot", "").strip().lower() != "on":
+            return "TrendPlot is off on the meter: it is recording nothing to download"
+        return None
 
     def _input_on(self, letter: str) -> bool | None:
         val = self._settings.get(letter, "").strip().lower()
@@ -657,6 +700,13 @@ class FlukePanel(QWidget):
         self._tell(f"{self.display}: its meter was let go again")
 
     @Slot(str)
+    def _on_trend_log_saved(self, path: str) -> None:
+        """The recording is a log now: say where it went, and stay ready for the next download. The Library
+        hears about it from the same signal (the window connects it), so the person who asked sees it land."""
+        self._tell(f"{self.display}: TrendPlot recording saved as a log: {path}")
+        self._paint_controls()
+
+    @Slot(str)
     def _on_worker_done(self, name: str) -> None:
         if name == "override":
             self._failure = None
@@ -758,6 +808,7 @@ class FlukePanel(QWidget):
             (self.arm_button, "Arm one single-shot capture"),
             (self.force_trigger_button, "Trigger now, whether the signal is ready or not"),
             (self.screenshot_button, "Save a PNG of the meter's screen"),
+            (self.trend_log_button, "Download the meter's TrendPlot recording as a log in the log folder"),
             (self.clock_button, "Set the meter's clock to this PC's time"),
             (self.sync_clock_button, "Set the meter's clock to this PC's time"),
             (self.keypad_button, "Lock or unlock the meter's front-panel buttons"),
@@ -780,6 +831,10 @@ class FlukePanel(QWidget):
                 if off_why is not None:
                     button.setEnabled(False)
                     button.setToolTip(off_why)
+            why = self._recording_off_reason()
+            if why is not None:                 # a recording the meter is not making is not worth asking for
+                self.trend_log_button.setEnabled(False)
+                self.trend_log_button.setToolTip(why)
         self.refresh_button.setEnabled(True)
         self.refresh_button.setToolTip("Read the meter again (this is how a meter panel retries)")
 

@@ -13,7 +13,7 @@ import threading
 from collections.abc import Callable
 from typing import Literal
 
-from ...errors import DsoError, ScopeBusy
+from ...errors import DsoError, ScopeBusy, ServiceGone
 from ...service import launch
 from ...service.client import RemoteTransport
 from ...service.endpoint import Endpoint
@@ -68,7 +68,7 @@ class ServiceFlukeLink(FlukeLink):
         # scope's, and hand this program the scope's lock.
         status = launch.fetch_status(ep, protocol=2, cancel=cancel, on_socket=on_socket)
         if status is None:
-            raise DsoError("lost connection to the scope service: it did not answer")
+            raise ServiceGone("lost connection to the scope service: it did not answer")
         if status.get("protocol", 1) < 2:
             raise DsoError(_OLD_SERVICE)
         transport = RemoteTransport.connect(
@@ -109,6 +109,16 @@ class ServiceFlukeLink(FlukeLink):
 
     def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
         return self.transport.hold(wait_s=wait_s)
+
+    @property
+    def service_lost(self) -> str | None:
+        """Why this connection to the service stopped working, or None while it works: a request that ran
+        out of its budget drops the connection, and this link is of no further use either way.
+
+        Named for what it is, and not `lost`: a `SerialLink` says `lost` about its baud rate - a meter whose
+        speed the host can no longer confirm - which is a thing to fix by opening the meter again, not a
+        connection a log must stop working over."""
+        return self.transport.lost
 
     def ask_release(self) -> bool:
         """Ask the meter's holder to let go. True when it listens for release requests."""

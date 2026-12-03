@@ -13,6 +13,7 @@ import contextlib
 import csv
 import errno
 import functools
+import json
 import logging
 import os
 import sys
@@ -24,6 +25,7 @@ from pathlib import Path
 import click
 import numpy as np
 
+from .datalog.trend import save_trend_log
 from .errors import DsoError, FlukeRejected, ProtocolError
 from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
@@ -36,6 +38,13 @@ log = logging.getLogger(__name__)
 
 _MODEL = "fluke123"                             # the registry's model id
 _NO_FLUKE = "no Fluke configured: freescope-cli instruments add fluke123 COMx"
+# ... and the same situation as a log sees it (L12). The plain download's advice offers `--port`, and a log
+# refuses exactly that a moment later: its meter has to be one the service reaches, which means one in the
+# instrument list. Someone following the offered route would be refused by the command they were typing, so
+# the log is told what actually works - register the meter - and where the port route does still belong.
+_NO_FLUKE_LOG = (f"{_NO_FLUKE}. A log is written through the FreeScope service, which reaches the meters in the "
+                 f"instrument list: register the meter, then leave --port out. A plain `trend download A --csv` "
+                 f"is the command that opens --port itself. --fake uses a simulated meter instead.")
 _SWITCH_ON_IS_DIRECT = "switching on needs --direct --port COMx (the service cannot reach a meter that is off)"
 _ITEMS = tuple(dict.fromkeys(name.split(".")[1] for name in READING_FIELDS))
 _CHANNELS = {"a": "A", "b": "B", "1": "A", "2": "B", "ch1": "A", "ch2": "B"}
@@ -202,10 +211,11 @@ def _command_name(ctx: click.Context) -> str:
     return " ".join(["freescope-cli", *reversed(names)])
 
 
-def _connect(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
+def _connect(ctx: click.Context, config: InstrumentConfig, *, share: bool = False) -> Fluke123:
     """The configured meter `config` through the service, queueing for it if another program has it. The
     service refuses if it has that id on another port than `config` says (it has not reloaded the registry): a
-    command meant for one meter never reaches another."""
+    command meant for one meter never reaches another. `share` is for a program that wants the meter one
+    command at a time (a log), rather than for the length of its own session."""
     instrument = config.id
     noticed = []
 
@@ -217,7 +227,7 @@ def _connect(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
                    f"meter ({instrument})…" if holder else f"waiting for the meter ({instrument})…", err=True)
 
     return Fluke123.connect(instrument, name=_command_name(ctx), wait_s=ctx.obj["wait_scope"], on_wait=on_wait,
-                            expect_port=config.port)
+                            expect_port=config.port, share=share)
 
 
 def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
@@ -243,9 +253,13 @@ def _configured_meters() -> list[InstrumentConfig]:
     return [config for config in load_instruments() if config.model == _MODEL]
 
 
-def _service_instrument(ctx: click.Context) -> InstrumentConfig | None:
+def _service_instrument(ctx: click.Context, *, for_log: bool = False) -> InstrumentConfig | None:
     """The configured meter the `fluke` group reaches through the service, or None if it is to open the serial
-    port itself: with --direct, or with a port no configured meter is on."""
+    port itself: with --direct, or with a port no configured meter is on.
+
+    `for_log` is set by the caller that is opening the meter to write a log (L12). Only the advice differs:
+    with nothing registered, the plain command is pointed at `--port`, which it does take, while a log would
+    be sent to a route its own opener refuses a line later."""
     if ctx.obj["fluke_direct"]:
         return None
     port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
@@ -262,6 +276,8 @@ def _service_instrument(ctx: click.Context) -> InstrumentConfig | None:
     if named:
         return selected
     if not meters:
+        if for_log:
+            raise click.UsageError(_NO_FLUKE_LOG, ctx)
         raise click.UsageError(f"{_NO_FLUKE} (or give --port, or set {_PORT_ENV}, to open a serial port "
                                "directly; --fake uses a simulated meter instead)", ctx)
     if len(meters) > 1:
@@ -278,6 +294,38 @@ def _open(ctx: click.Context) -> Fluke123:
     if instrument is not None:
         return _connect(ctx, instrument)
     return Fluke123.connect(direct=True, port=_direct_port(ctx))
+
+
+def _log_meter(ctx: click.Context) -> Fluke123:
+    """The meter of a `fluke` command that writes a log (ruling L12): through the service, on a port the
+    instrument list knows, and shared.
+
+    Every log producer reaches its instrument through the service - the live log with `--direct` refused for
+    it (L9) and the desk's with the USB fallback refused as well (L10) - because the service is what shares
+    one meter between programs and what knows which port a meter's id belongs to. A port this command opened
+    itself would be a meter the service cannot see anyone using, and the log's own files would say a meter
+    was recorded while another program was reading it. `--fake` is untouched: a simulated meter has no port.
+
+    Shared because the export wants the meter only for its download: it holds it for that one acquisition and
+    gives it back before writing three files, which for a day of TrendPlot is longer than the download."""
+    if ctx.obj["fluke_fake"]:
+        named = ctx.obj["instrument_name"] is not None       # -i says which meter this recording is filed under
+        ctx.obj["fluke_log_instrument"] = ctx.obj["instrument"].id if named else _MODEL
+        return Fluke123.open(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
+    if ctx.obj["fluke_direct"]:
+        raise click.UsageError("a log is written through the FreeScope service, which shares the meter with "
+                               "every other program: leave out --direct. A plain `trend download A --csv` "
+                               "still opens --port itself", ctx)
+    instrument = _service_instrument(ctx, for_log=True)
+    if instrument is None:
+        raise click.UsageError(f"a log is written through the FreeScope service, which reaches the meters in "
+                               f"the instrument list, and {ctx.obj['fluke_port']} is not one of them: add it "
+                               f"with `freescope-cli instruments add fluke123 {ctx.obj['fluke_port']}`, or "
+                               f"leave --port out", ctx)
+    # left on the context because the log needs it: its columns and its sidecar name the meter this
+    # recording came from, and two Fluke 123s on one bench are two different meters
+    ctx.obj["fluke_log_instrument"] = instrument.id
+    return _connect(ctx, instrument, share=True)
 
 
 def _switch_on(ctx: click.Context) -> None:
@@ -316,9 +364,11 @@ def _exit_codes(ctx: click.Context) -> Iterator[None]:
         ctx.exit(2)
 
 
-def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None):
+def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None, log_option: str | None = None):
     """Open the meter, run, close; map errors to exit codes without tracebacks. `check(arguments)` runs first,
-    before the meter is opened, and refuses with a ValueError."""
+    before the meter is opened, and refuses with a ValueError. `log_option` names the option that makes this
+    command write a log: with it given, the meter is opened the way every log opens its instrument (L12), and
+    that is decided before anything is opened either."""
     def decorate(fn):
         @functools.wraps(fn)
         @click.pass_context
@@ -326,7 +376,8 @@ def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None):
             with _exit_codes(ctx):
                 if check is not None:
                     check(kwargs)
-                with _open(ctx) as meter:           # closed before any handler above runs
+                opens_a_log = log_option is not None and kwargs.get(log_option)
+                with (_log_meter(ctx) if opens_a_log else _open(ctx)) as meter:   # closed before any handler
                     fn(ctx, meter, *args, **kwargs)
         return wrapper
 
@@ -486,13 +537,61 @@ def trend():
     """TrendPlot: download a record or read its statistics."""
 
 
+def _check_trend_download(arguments: dict) -> None:
+    """What to download, decided before the meter is opened: one command makes one export, and Plan 1's
+    `--csv` still means one input's plain CSV."""
+    channel, log_channels = arguments["channel"], arguments["log_channels"]
+    csv_path, out_dir = arguments["csv_path"], arguments["out_dir"]
+    if csv_path and log_channels:
+        raise ValueError("--csv and --log are two ways to export the same record: choose one")
+    if out_dir and not log_channels:
+        raise ValueError("--out is where --log writes: add --log A|B|AB")
+    if channel is None and log_channels is None:
+        raise ValueError("nothing to download: give a channel (A or B), or --log A|B|AB for the log")
+    if channel and log_channels and channel.upper() != log_channels.upper():
+        raise ValueError(f"--log {log_channels} is not the channel given ({channel}): give one of them, not two")
+
+
+def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_dir: str | None) -> None:
+    """`trend download --log`: the recording as a log in the Library's log folder, and what the meter's clock
+    means for its times."""
+    from .desk.config import DeskConfig        # the log folder, as `capture` takes its captures folder
+
+    folder = Path(out_dir) if out_dir else DeskConfig.load().logs_dir
+    notices: list[str] = []
+    csv_path = save_trend_log(meter, channels, folder, instrument=ctx.obj["fluke_log_instrument"],
+                              on_notice=notices.append)
+    sidecar = csv_path.with_suffix(".json")
+    journal = csv_path.with_suffix(".events.jsonl")
+    meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    grids = ", ".join(f"{channel} every {format_eng(entry['step_s'], 's')}, in {entry['unit']}"
+                      for channel, entry in meta["channels"].items())
+    data = {"log": str(csv_path), "sidecar": str(sidecar), "journal": str(journal), "channels": channels,
+            "rows": meta["rows"], "time_source": meta["time_source"], "meter_minus_pc_s": meta["meter_minus_pc_s"]}
+    lines = [f"TrendPlot {' and '.join(channels)}: logged {meta['rows']} rows, {grids}",
+             f"  saved {csv_path}", f"  and {sidecar}", f"  and {journal}"]
+    if meta["time_source"] == "pc":
+        lines.append("  times are this computer's clock")
+    _emit(ctx, data, "\n".join(lines + notices))
+
+
 @trend.command()
-@click.argument("channel", type=click.Choice(("A", "B"), case_sensitive=False), metavar="A|B")
+@click.argument("channel", type=click.Choice(("A", "B"), case_sensitive=False), metavar="[A|B]",
+                required=False, default=None)
 @click.option("--csv", "csv_path", type=click.Path(dir_okay=False),
               help="Save as CSV: time_s from the first pair, min and max (empty where there is no value).")
-@_meter_command
-def download(ctx, meter: Fluke123, channel, csv_path):
-    """Download the TrendPlot record of input A or B."""
+@click.option("--log", "log_channels", type=click.Choice(("A", "B", "AB"), case_sensitive=False),
+              metavar="A|B|AB", help="Save the recording as a log (a CSV, its JSON sidecar and its journal): "
+                                     "one row per sample time, both inputs side by side, each with its own "
+                                     "min and max.")
+@click.option("--out", "out_dir", type=click.Path(file_okay=False),
+              help="Where --log writes (default: the log folder, so the Library lists it).")
+@_meter_command(check=_check_trend_download, log_option="log_channels")
+def download(ctx, meter: Fluke123, channel, csv_path, log_channels, out_dir):
+    """Download the TrendPlot record of input A or B (--log AB takes both, as one log)."""
+    if log_channels:
+        _log_trend_download(ctx, meter, log_channels.upper(), out_dir)
+        return
     record = meter.trend(channel)
     pairs = len(record.minimum)
     missing = int((np.isnan(record.minimum) | np.isnan(record.maximum)).sum())

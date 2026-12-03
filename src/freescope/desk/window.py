@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication,
                                QPushButton, QScrollArea, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
 from ..instruments.models import MODELS
-from ..instruments.registry import HANTEK
+from ..instruments.registry import HANTEK, load_instruments
 from ..qt_gc import collect_garbage_on_gui_thread  # noqa: F401 - re-exported (moved to freescope.qt_gc)
 from ..service.theme import apply_dark, apply_light
 from . import colours
@@ -30,6 +30,8 @@ from .instruments_page import BENCH, InstrumentsPage
 from .library import CaptureRecord, Library
 from .library_tab import LibraryTab
 from .listing import CaptureLister
+from .log_tab import LogTab
+from .log_worker import LogWorker
 from .report import app_version
 from .report_tab import ReportTab
 from .status import StatusView
@@ -37,10 +39,13 @@ from .status import StatusView
 # the worker reconnects (auto-starting the service, or making it reopen USB) on the next action
 _RECOVERABLE = (st.SERVICE_DOWN, st.SCOPE_DOWN)
 CLOSE_DURING_CAPTURE = "A capture is in progress — close anyway? It will be discarded."
+CLOSE_DURING_LOG = ("A log is running. Close anyway? Yes stops the log and closes once its files are "
+                    "written; No keeps this window open and the log running.")
 CLOSE_RETRY_MS = 1000                 # a meter thread that will not stop: the window asks it again this often
+LOG_SHUTDOWN_S = 2.0                  # one try at stopping the log's thread; the retry timer tries again
 MESSAGE_MS = 15000
 HISTORY = 200                           # messages kept for View > Messages
-TABS = ("Capture", "Analyse", "Report", "Library")
+TABS = ("Capture", "Log", "Analyse", "Report", "Library")
 # the bench status shows the worst of its instruments: one instrument in trouble is worth looking at
 WORSE = {"green": 0, "amber": 1, "red": 2}
 
@@ -190,7 +195,9 @@ class MainWindow(QMainWindow):
         self._capturing = False
         self._cancelling = False
         self._close_asked = False               # the close question, and the scope shutdown, happen once
+        self._close_answers = None              # what was said about a running log and a running capture
         self._close_waiting = False             # a meter thread has not stopped: the window waits for it
+        self._log_stopping = False              # ... and so does a log the person asked to stop by closing
         self._close_timer = QTimer(self)        # ... and asks it again on this timer
         self._close_timer.setInterval(CLOSE_RETRY_MS)
         self._close_timer.setSingleShot(True)
@@ -212,20 +219,33 @@ class MainWindow(QMainWindow):
                                       self.register_settings_control)
         # The Capture tab is the instrument list on the left and the page of the instrument it shows: the
         # Hantek's page is today's CaptureTab, unchanged, and every meter in the instrument list gets its own.
-        self.instruments_page = InstrumentsPage(self.capture_tab, self.library, self._make_fluke_worker)
+        self.instruments_page = InstrumentsPage(self.capture_tab, self.library, self._make_fluke_worker,
+                                                logs_dir=config.logs_dir)
         self.tabs.removeTab(0)
         self.tabs.insertTab(0, self.instruments_page, TABS[0])
-        self.analyse_tab = AnalyseTab(self.library, lambda: self.current_record, self.lister)
+        # The Log tab is the desk's own log: its worker runs the log on a thread of its own, and saves any
+        # waveforms it takes into this window's Library.
+        self.log_worker = LogWorker(library=self.library)
+        self.log_tab = LogTab(self.library, config, self.log_worker)
         self.tabs.removeTab(1)
-        self.tabs.insertTab(1, self.analyse_tab, TABS[1])
-        self.report_tab = ReportTab(self.library, config, lambda: self.current_record, self.lister)
+        self.tabs.insertTab(1, self.log_tab, TABS[1])
+        self.analyse_tab = AnalyseTab(self.library, lambda: self.current_record, self.lister)
         self.tabs.removeTab(2)
-        self.tabs.insertTab(2, self.report_tab, TABS[2])
-        self.library_tab = LibraryTab(self.library, config, self.lister)
+        self.tabs.insertTab(2, self.analyse_tab, TABS[2])
+        self.report_tab = ReportTab(self.library, config, lambda: self.current_record, self.lister)
         self.tabs.removeTab(3)
-        self.tabs.insertTab(3, self.library_tab, TABS[3])
-        for page in (self.capture_tab, self.analyse_tab, self.report_tab, self.library_tab):
+        self.tabs.insertTab(3, self.report_tab, TABS[3])
+        self.library_tab = LibraryTab(self.library, config, self.lister)
+        self.tabs.removeTab(4)
+        self.tabs.insertTab(4, self.library_tab, TABS[4])
+        for page in (self.capture_tab, self.log_tab, self.analyse_tab, self.report_tab, self.library_tab):
             _fit_page(page)
+        self.log_tab.message.connect(self.show_message)
+        # a finished log is news twice over: its three files in the logs folder, and any waveforms it
+        # saved. Heard from the tab, not the worker: a window that swapped its worker for another still
+        # refreshes, because the tab is what the worker is wired to.
+        self.log_tab.log_finished.connect(lambda _reason: self.library_tab.refresh())
+        self.log_tab.log_finished.connect(lambda _reason: self.lister.refresh())
         self.analyse_tab.record_updated.connect(self._on_record_updated)
         self.analyse_tab.record_updated.connect(lambda _r: self.report_tab.refresh())    # analysis counts
         self.library_tab.record_updated.connect(self._on_record_updated)
@@ -244,6 +264,9 @@ class MainWindow(QMainWindow):
         self.instruments_page.capture_saved.connect(self.report_tab.on_capture_saved)
         self.instruments_page.group_finished.connect(lambda _manifest: self.lister.refresh())
         self.instruments_page.message.connect(self.show_message)
+        # a TrendPlot recording downloaded from a meter is a log like any other: the Library lists it as
+        # soon as it lands (the panel itself says where it went, through its own message)
+        self.instruments_page.trend_log_saved.connect(lambda _path: self.library_tab.refresh())
         self.instruments_page.selected.connect(lambda _ident: self._on_instrument_changed())
         # The "+ Add instrument…" row: the dialog writes the instrument list and tells a running service
         # about it, and the page follows what it changed - a new meter gets a panel, a removed one loses it.
@@ -584,8 +607,21 @@ class MainWindow(QMainWindow):
         The instrument list's dots and the meter panels come from this, not from the Hantek's `StatusView`."""
         self._service_status = status
         self.instruments_page.set_status(status, self._me_pid)
+        self.log_tab.set_instruments(self._log_instruments())
         if not self._capturing:
             self._paint_status_bar()
+
+    def _log_instruments(self) -> list[tuple[str, str]]:
+        """What the Log tab offers readings for, as (id, model): every instrument the service names, or the
+        instrument list while no service has answered. The worker resolves a log's instruments the same way,
+        so the picker can only ever ask for what a log could open."""
+        instruments = (self._service_status or {}).get("instruments") or {}
+        if instruments:
+            return [(ident, str(slot.get("model") or "")) for ident, slot in sorted(instruments.items())]
+        try:
+            return [(config.id, config.model) for config in load_instruments()]
+        except Exception:                                 # noqa: BLE001 - an unreadable list offers nothing
+            return []
 
     # ---- the instrument being shown ---------------------------------------------------------
     def _hantek_visible(self) -> bool:
@@ -757,20 +793,56 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _ask_close_questions(self) -> dict[str, bool]:
+        """What the person says about closing over a log, and over a capture - both questions in one go,
+        before anything is stopped or hidden. Answering one can then never leave the window hidden and
+        waiting on a log the other answer has just stopped; and a question is never asked a second time
+        while the close it belongs to is still under way. Empty when nothing is running to ask about."""
+        Btn = QMessageBox.StandardButton
+        answers: dict[str, bool] = {}
+        if self.log_worker.is_logging():
+            answers["log"] = QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_LOG,
+                                                  Btn.Yes | Btn.No, Btn.No) == Btn.Yes
+        if self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress():
+            answers["capture"] = QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE,
+                                                      Btn.Yes | Btn.No, Btn.No) == Btn.Yes
+        return answers
+
     def closeEvent(self, event) -> None:
+        if not self._close_asked and not self._log_stopping and self._close_answers is None:
+            self._close_answers = self._ask_close_questions()
+        if self._close_answers and False in self._close_answers.values():
+            # "No" to either: nothing has been stopped and nothing hidden, so the next close asks again and
+            # finds everything - the log, the capture, this window - exactly as it was.
+            self._close_answers = None
+            event.ignore()
+            return
+        if self._close_answers.get("log") and not self._log_stopping and self.log_worker.is_logging():
+            # Stop first: the log finalizes its own files and lets go of its instruments, and nothing else
+            # in the window is shut down while that is still happening.
+            self.log_worker.stop_log()
+            self._log_stopping = True
+        if self._log_stopping and (self.log_worker.is_logging()
+                                   or not self.log_worker.shutdown(LOG_SHUTDOWN_S)):
+            # The log's thread has not finished writing, or will not stop. Its saves and its instrument
+            # session are still live, so nothing is drained yet: the window hides itself, stays open, and
+            # asks it again a second later, exactly as it does for a stubborn meter thread.
+            self.hide()
+            event.ignore()
+            self._close_timer.start()
+            if not self._close_waiting:
+                self._close_waiting = True
+                self.show_message("A log is still writing. FreeScope closes as soon as it is finished.")
+            return
+        self._log_stopping = False
         if not self._close_asked:
-            if self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress():
-                Btn = QMessageBox.StandardButton
-                if QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE, Btn.Yes | Btn.No,
-                                        Btn.No) != Btn.Yes:
-                    event.ignore()
-                    return
             try:
                 self.config.window["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
                 self.config.save()
             except OSError:
                 pass
             self.worker.shutdown()              # first: no capture can arrive after the saves are drained
+            self.log_worker.shutdown()          # a log that already ended leaves no thread behind
             self._close_asked = True            # asked once: a retry is not a new request to close
         if not self.instruments_page.stop_workers():
             # A meter thread is still talking to its meter. Its saves must not be drained while a capture

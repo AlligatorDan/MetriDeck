@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 
 import numpy as np
 
@@ -13,6 +13,7 @@ def test_demo_isolation_and_sample(tmp_path, monkeypatch):
     cfg = demo.configure(tmp_path / "demo")
     assert cfg.captures_dir == tmp_path / "demo" / "captures"
     assert cfg.reports_dir == tmp_path / "demo" / "reports"
+    assert cfg.logs_dir == tmp_path / "demo" / "logs"
     assert cfg.path == tmp_path / "demo" / "desk.json"
     import os
     assert os.environ["FREESCOPE_SERVICE_DIR"] == str(tmp_path / "demo" / "service")
@@ -38,6 +39,39 @@ def test_demo_has_its_own_instrument_list(tmp_path, monkeypatch):
         assert Path(demo.registry_path()) == tmp_path / "demo" / "instruments.json"
     assert load_instruments() == [demo.HANTEK_ENTRY]
     assert (tmp_path / "owner" / "instruments.json").read_text(encoding="utf-8") == "{}"
+
+
+def test_demo_logs_redirected(tmp_path, monkeypatch, qtbot):
+    """A log written while the demo runs lands in the demo's own logs folder: the demo writes its desk
+    config down, so a `DeskConfig.load()` in this process - the one a window does on its own - takes the
+    demo's folders, and a child process started from the demo inherits the same environment and reads the
+    same file. (A command started in a terminal of its own has its own environment: that one is not
+    redirected, and the demo does not claim it is.)"""
+    from PySide6.QtCore import Qt
+
+    import os
+
+    from freescope.desk.config import DeskConfig
+    from freescope.desk.window import MainWindow
+    from .test_fluke_panel import StubFlukeWorker
+    from .test_library_tab import write_log
+    from .test_window import StubWorker
+
+    monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
+    with demo.session() as cfg:
+        assert cfg.logs_dir == tmp_path / "demo" / "logs"
+        assert DeskConfig.load().logs_dir == cfg.logs_dir   # what this process reads, window or CLI
+        assert os.environ["FREESCOPE_DESK_CONFIG"] == str(tmp_path / "demo" / "desk.json")  # ... and a child's
+        write_log(cfg.logs_dir, "Demo log", 2)
+        win = MainWindow(cfg, StubWorker(), make_fluke_worker=StubFlukeWorker)
+        qtbot.addWidget(win)
+        try:
+            table = win.library_tab.logs_table
+            assert [table.item(r, 1).text() for r in range(table.rowCount())] == ["Demo log"]
+            assert table.item(0, 0).data(Qt.UserRole).startswith(str(tmp_path / "demo" / "logs"))
+        finally:
+            win.close()
+    assert (tmp_path / "demo" / "logs").is_dir()
 
 
 def test_demo_captures_the_simulated_meter(tmp_path, monkeypatch, qtbot):

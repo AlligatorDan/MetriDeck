@@ -23,6 +23,9 @@ TMP_PREFIX = ".capture-tmp-"
 # one Capture all (a Capture across every instrument): its folder, and what an id of one may look like
 GROUPS_DIR = "groups"
 _GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
+# a log's own group id: the stem `datalog.writer.reserve_stem` claims for a log's three files - the instant
+# it started, then its name (never empty), then "_2", "_3", ... when that name was already taken
+_LOG_STEM = re.compile(r"\d{4}-\d{2}-\d{2}_\d{6}_.+\Z")
 
 
 def _normalize_manifest(data: object) -> dict | None:
@@ -48,11 +51,33 @@ def _normalize_manifest(data: object) -> dict | None:
     return out
 
 
+def is_log_group(group: dict | None) -> bool:
+    """A group that is a log's, not a Capture all's: a log groups the waveforms it saved under its own
+    file stem ("2026-11-18_093015_Bench log"), which is never the hex id a bench run is named by. A log
+    writes no manifest of its own, so this is how the Library knows what such a row came from.
+
+    It takes an id of that shape to say so: a capture whose group is missing, empty or damaged belongs to
+    no log, and neither does one whose group names something nobody wrote. The shape is the log writer's
+    own (`datalog.writer.reserve_stem`, which `TrendPlot` uses too): the instant the log started, then its
+    name, then "_2", "_3", ... if that name was taken. A bench run's hex id is asked about first and stays
+    a bench run's, which is what the manifest lookup beside it depends on."""
+    if group is None:
+        return False
+    ident = group.get("id")
+    if not isinstance(ident, str) or not ident.strip():
+        return False
+    if _GROUP_ID.match(ident):
+        return False                                    # a bench run's id, whatever else it looks like
+    return _LOG_STEM.match(ident) is not None
+
+
 def group_mark(group: dict | None) -> str:
     """A capture's Capture all in a few words: the instant the run started ("" if it belongs to no run).
     The full outcome of the run is its manifest, not this."""
     if group is None:
         return ""
+    if is_log_group(group):
+        return f"Log {group['id']}"
     started = str(group.get("started") or "")
     return f"Capture all {started[11:16]}" if len(started) >= 16 else "Capture all"
 # Windows device names: "CON", "con.txt", "COM1.npz" ... open the device, never a file
@@ -82,7 +107,9 @@ class CaptureRecord:
     client: str
     analyses: list[dict] = field(default_factory=list)
     error: str | None = None
-    group: dict | None = None    # the Capture all this is part of: {"id", "started", "instruments"}
+    group: dict | None = None    # whose this capture is part of: a Capture all's {"id", "started",
+                                 # "instruments"}, or a log's - the same shape, plus "log": the CSV that log
+                                 # was written to, wherever `--out` or `logs_dir` put it
     warning: str | None = None
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
 
@@ -225,8 +252,10 @@ class Library:
                      client: str = "FreeScope", group: dict | None = None,
                      captures_dir: Path | None = None) -> CaptureRecord:
         """Writes the record, with `group` if it is one instrument's part of a Capture all: the id of the
-        bench run, when it started and which instruments were in it. The run's outcome is written separately,
-        once, by `write_group_manifest`: this record is never rewritten to say what happened to the others."""
+        bench run, when it started and which instruments were in it. A log groups the waveforms it saved the
+        same way, and adds the CSV it wrote them beside, so the Library can say which log a capture came from
+        and where that log is. The run's outcome is written separately, once, by `write_group_manifest`: this
+        record is never rewritten to say what happened to the others."""
         target_dir = self.dir if captures_dir is None else Path(captures_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{cap.timestamp:%Y-%m-%d_%H%M%S}_{safe_name(name)}"

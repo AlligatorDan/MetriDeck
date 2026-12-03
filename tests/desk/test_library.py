@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -18,16 +19,18 @@ def test_config_defaults_and_roundtrip(tmp_config, monkeypatch):
     assert cfg.theme == "dark"
     assert cfg.captures_dir == Path("X:/Redirected/Documents") / "FreeScope" / "captures"
     assert cfg.reports_dir == Path("X:/Redirected/Documents") / "FreeScope" / "reports"
+    assert cfg.logs_dir == Path("X:/Redirected/Documents") / "FreeScope" / "logs"
     assert cfg.report_sections == {} and cfg.window == {}
     cfg.theme = "light"
     cfg.captures_dir = Path("D:/caps")
+    cfg.logs_dir = Path("D:/logs")
     cfg.report_sections = {"stats": False}
     cfg.window = {"geometry": "abc"}
     cfg.save()
     raw = json.loads(tmp_config.read_text(encoding="utf-8"))
     assert raw["captures_dir"] == str(Path("D:/caps")) and raw["theme"] == "light"
     again = DeskConfig.load()
-    assert again.captures_dir == Path("D:/caps")
+    assert again.captures_dir == Path("D:/caps") and again.logs_dir == Path("D:/logs")
     assert (again.theme, again.report_sections, again.window) == ("light", {"stats": False}, {"geometry": "abc"})
 
 
@@ -512,3 +515,47 @@ def test_grouped_save_sidecar_failure_keeps_npz_and_warns(tmp_path, monkeypatch)
     assert rec.warning and "sidecar" in rec.warning.lower()
     recs = lib.list_captures()
     assert len(recs) == 1 and recs[0].npz == rec.npz and recs[0].error is None
+
+
+def test_a_group_without_an_id_is_not_labelled_a_log():
+    """The "not a bench's hex id" heuristic needs an id to look at. A legacy or damaged capture whose group
+    is missing, empty or the wrong shape belongs to no log, and is never shown as "Log None"; a real log
+    stem still is one, and a bench run's hex id still is not."""
+    assert library.is_log_group(None) is False
+    for damaged in ({}, {"id": None}, {"id": ""}, {"id": "   "}, {"id": 42},
+                    {"started": "2026-11-18T09:30:00"}):
+        assert library.is_log_group(damaged) is False, damaged
+        assert library.group_mark(damaged) != "Log None", damaged
+    assert library.group_mark(None) == ""
+    assert library.group_mark({"id": None}) == "Capture all"
+
+    stem = "2026-11-18_093015_Bench log"
+    assert library.is_log_group({"id": stem}) is True
+    assert library.group_mark({"id": stem}) == f"Log {stem}"
+    assert library.is_log_group(GROUP) is False
+    assert library.group_mark(GROUP) == "Capture all 09:30"
+
+
+def test_only_the_stem_a_log_names_its_files_by_is_labelled_a_log(tmp_path):
+    """A group is a log's when its id has the shape the log writer gives its files - the instant the log
+    started, then its name - so a stray word in a capture's group is not shown as a log, and a bench run's
+    hex id stays a bench run's whatever it looks like."""
+    from freescope.datalog.writer import reserve_stem
+
+    for stray in ("oops", "log", "capture", "???", "2026-11-18", "2026-11-18_0930", "2026-11-18_093015",
+                  "093015_Bench log", "2026-11-18_093015_", "2026-1-18_093015_Bench log",
+                  "2026-11-18 09:30:15 Bench log", "ffff_000000_deadbeef"):
+        assert library.is_log_group({"id": stray}) is False, stray
+        assert library.group_mark({"id": stray}) != f"Log {stray}", stray
+
+    # What the log writer really names its files by - and the "_2" it falls back to when that name is taken -
+    # is a log's. `TrendPlot` claims its stems the same way, so they are covered by these two.
+    started = datetime(2026, 11, 18, 9, 30, 15)
+    first, handle = reserve_stem(tmp_path, started, "Bench log")
+    handle.close()
+    second, handle2 = reserve_stem(tmp_path, started, "Bench log")
+    handle2.close()
+    assert (first, second) == ("2026-11-18_093015_Bench log", "2026-11-18_093015_Bench log_2")
+    for stem in (first, second):
+        assert library.is_log_group({"id": stem}) is True, stem
+        assert library.group_mark({"id": stem}) == f"Log {stem}", stem

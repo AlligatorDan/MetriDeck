@@ -419,6 +419,83 @@ Evidence: `tools/probe7_results.json`, `probe7_log.txt`, plus an index-syntax ch
   read CH2's stored level (1.6 V), not the 0 V it showed for CH1. The library journals a mode's levels whenever
   its source changes, so restore puts back the level that belongs to the restored source.
 
+## 12. What a logged measurement costs and does to the scope (measured 2026-12-03)
+
+Measured on the bench through the running scope service, 10 reads each, every read inside its own `hold()`
+exactly as the log runner holds one instrument for one row. Nothing else was waiting for the scope, so the
+wait for the lock was about 0 s and the numbers below are the instrument's own cost. **They are per-read,
+not per-row:** a logged row also snapshots the instrument's settings inside the same hold - a `QS` block for
+the Fluke, a dozen channel/timebase/trigger queries for the Hantek - so a row is slower than the row of this
+table, and the runner's own row time is what to set the cadence from. Conditions: scope running at
+**5 ms/div**, CH1 and CH2 on, 4K frame, CH1 on the 1 kHz probe-compensation output (it read 1000.0 Hz).
+
+| read | min | median | max |
+|---|---|---|---|
+| `HantekSource.read(["ch1.freq"])` | 3.71 s | 4.32 s | 4.80 s |
+| `FlukeSource.read(["A.main"])` | 0.31 s | 0.33 s | 0.36 s |
+
+**What the scope does while a `measure` runs.** `Scope.measure` (section 1) is not a passive query:
+
+- If `:MEASure:ENABle` was **off** it turns it on, which **brings up the measurement panel on the scope's
+  screen**, and switches it off again afterwards. A panel that was already on is left on, so whether the
+  screen changes depends on how the scope was set.
+- It then takes a **fresh frame**. On a **running** scope that means a run-cycle (`:RUNning OFF`/`ON`,
+  section 2) and a 4K frame read back, which is also how clipping is detected; a **stopped** scope hands
+  over its frozen frame with no run-cycle, and `measure` does not restart it.
+- Only then come the item queries, one `:MEASure:CHANnel<n>:ITEM? <item>` per item, **0.7–0.9 s each**
+  (General command behaviour).
+
+So the cost of a Hantek row is dominated by the fresh frame, and it **depends on the timebase: slower
+timebases cost more**. While a log of a Hantek reading runs on a running scope, the acquisition restarts for
+every row, and the measurement panel is toggled each time unless it was already on. The Fluke's 0.3 s is one
+`QM` query at 1200 baud (F2), with no acquisition involved.
+
+**What to ask for.** A log's `--every` is a requested cadence, so set it to at least 1.5 × the row time you
+measured. From the reads above that is roughly **7.5 s** for a Hantek frequency at 5 ms/div, and roughly
+**every 0.5 s** for a Fluke-only log - both are **starting estimates**: the row's settings snapshot is not in
+those numbers, and at 0.5 s a meter row can still start late. Asking for faster rows is not an error - the
+runner never starts two rows less than half an interval apart - but the rows come late, and a row that
+starts more than **half an interval** after it was due is journaled once as a `delay` and counted in the
+sidecar.
+
+**Bench runs of `tests/hardware/test_logging_hw.py` (2026-12-03):** `test_hw_log_hantek_and_fluke`
+(`feat/logging` at `e8c6875`) **passed** in 92 s (`-m "hardware and not trend"`). Bench: scope running at
+5 ms/div with CH1 on the 1 kHz probe-compensation output; generator set by the test to a 1.3 kHz sine at
+0.2 V into meter input A; meter at 500 µs/div, 200 mV/div on A, TrendPlot off, on the owner's external
+supply. The meter's A reading before the log was 0.1135 V. The scope's measurement panel was already on, so
+the log did not change the screen.
+
+- **Turns, measured by the test's calibration (three of each):** the Hantek waited 0.00–0.02 s for its turn
+  and held it 7.45–8.28 s per row; the meter waited 0.00 s and held it 1.16–1.17 s. A row took 9.45 s, so the
+  test asked for rows every 14.18 s for 30 s. A Hantek row costs about twice the bare read in the table
+  above (4.3 s), because of the settings snapshot taken in the same hold.
+- **The log:** 3 rows (2.12 expected from the interval; the first row is at 0 s). The Hantek was read in
+  3 of 3 rows at 1000.0 Hz, the meter in 3 of 3. The log held the scope for 4 turns of 3.75, 8.95, 7.52 and
+  7.33 s. Stop reason `duration`; no journal events (no `delay`, no failed reading).
+- **A second connection during the log:** the probe waited 4.19 s for its turn, less than one 8.28 s log
+  turn, then measured in 4.20 s and read 1000.0 Hz. The log neither starved it nor lost a row to it.
+- **Restore:** the test's connection reported its saved settings back and read back that way, and a
+  read of the generator after the test gave the owner's settings (off, ramp, 1 MHz, 0.8 V).
+- **TrendPlot download with the meter's clock 20 s off:** `test_hw_trend_download_clock_offset` **passed**
+  in 15 s on its rerun (`-m "hardware and trend"`, TrendPlot running with A and B on; the test as changed
+  in `0b7aacd`, the rest at `e8c6875`). It calls the exporter, `save_trend_log()`, directly on a shared
+  service client opened on the registered port, not the `fluke trend download --log` command; the command's
+  routing is covered by the offline tests. The meter's clock, set to the PC's plus 20 s, read back +18.1 s
+  from the PC's. The download rebuilt 241 rows from the meter's grids
+  (A: 240 pairs every 2 s from 07:01:42; B: 240 pairs every 2 s from 07:01:40), took the PC's times, and
+  measured the meter 17.2 s ahead, within the 2 s the meter's whole-second clock allows. The clock was then
+  set back: it read 2.1 s behind the PC's, which the test accepts as back.
+- **Setting the meter's clock lands late.** The test's first run failed: it fixed the target time before
+  the write, and the write landed seconds later (waiting for its turn, reopening the idle port, reading the
+  old clock), so the first export measured the meter 16.4 s ahead, not 20. That run took no separate readback of the
+  clock, but the rerun's readback (+18.1 s against +17.2 s exported) shows the export follows the clock the
+  meter has; the test now checks it against the offset read back from the meter. The same lag leaves `clock --sync` about 2 s slow: `sync_clock()`
+  takes the PC's time before `WD` and `WT` go out, and the meter keeps whole seconds. Follow-up for the
+  driver: take the time just before `WT`, or wait for the next whole second and send that one.
+- **Bench note:** the first attempt read `OL` on A at every generator level because A's zero marker sat too
+  low on the screen. Once the owner moved the marker up, A read 0.362 V rms for a 1 V sine.
+
+
 # Fluke 123 ScopeMeter
 
 Observed on one Fluke 123 with firmware `V02.04` on 2026-11-29, over the optical serial cable (COM6). Input A was on the DSO2D15's generator output and input B on its 5 V / 1 kHz probe-compensation reference. Other meters, models and firmware versions may behave differently. The recorded replies and the conditions of each run are in [`sim_data/123`](../src/freescope/instruments/fluke/sim_data/123/) (`manifest.json`; recorder: `tools/record_fluke123.py`); the simulated meter and the codec tests use them. The command reference is Fluke's [Remote control and programming reference for the Fluke 123](https://assets.fluke.com/manuals/123_____rmeng0000.pdf).
@@ -562,6 +639,7 @@ How the service shares meters (usage: [README, Several instruments](../README.md
 - **Verified on the bench:**
   - `tests/hardware/test_service_fluke_hw.py` (`test_hw_two_instruments_at_once`) **passed** on 2026-12-01 (31 s, PSU connected): with the Hantek's generator driving Hantek CH2 and Fluke input A at 1.3 kHz, the service held both instruments concurrently (`Hantek CH2` peak 1301.5 Hz, `Fluke A` peak 1302.2 Hz, 5 ms trace) and idle-closed the meter slot after 30 s back to 1200 baud.
   - `tests/hardware/test_desk_fluke_hw.py`: on the initial bench run (`4f1a4d4`), both `test_hw_capture_all_one_record_per_instrument` and `test_hw_fluke_panel_capture_ab` **passed** (36.72 s; `A` 1301.9 Hz vs 1300 Hz generator, `B` 1000.0 Hz). On the re-run after the `QS`-in-hold capture change (`13f6663`), `test_hw_capture_all_one_record_per_instrument` **passed** (capturing `Hantek DSO2D15` and `Fluke 123` together in one group), while `test_hw_fluke_panel_capture_ab` was **skipped** by its `_need_timebase` bench guard because the meter had been left on a faster timebase (2 ms trace at 500 kSa/s) during the walk-through rather than 0.5 ms/div.
+  - `tests/hardware/test_logging_hw.py` **passed** on 2026-12-03: a 30 s Hantek + Fluke 123 log through the service with a second connection taking its turn during it, and a TrendPlot export of both grids as a log (`save_trend_log()` on a shared service client, the exporter behind `trend download --log`) with the meter's clock set 20 s off; both instruments through the service, not `--direct`; see [section 12](#12-what-a-logged-measurement-costs-and-does-to-the-scope-measured-2026-12-03).
 - **Not yet run on hardware:**
   - Re-running `test_hw_fluke_panel_capture_ab` at 0.5 ms/div against the final Plan 3 changes (including zero-marker position scaling, `QS`-in-hold input selection, and wave A/B fixes).
   - The remaining service and multi-instrument behaviours have no separate hardware tests and have run only against the simulator and in-process fake service: two physical meters held concurrently, service-mediated **Ask to release** / **Override** / preemption on a real meter, `PS` / `RI` / `DS` / `GD` executed through a service slot, live `instruments scan` and hot-reload (`instruments add` / `remove`) against a running service, and TrendPlot captures through the service or GUI (`test_hw_trend_download` uses `--direct` / `Fluke123.open`).

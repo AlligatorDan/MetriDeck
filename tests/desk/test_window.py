@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
+from PySide6.QtCore import QObject, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
@@ -108,10 +108,11 @@ def test_theme_switch_saved(made):
     assert QApplication.instance().palette().color(QPalette.Window).lightness() < 80
 
 
-def test_tabs_in_order(made):
+def test_tab_order_with_log(made):
     win, *_ = made
     names = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-    assert names == ["Capture", "Analyse", "Report", "Library"]
+    assert names == ["Capture", "Log", "Analyse", "Report", "Library"]
+    assert win.log_tab is win.tabs.widget(1)
 
 
 def test_it_starts_on_the_hantek_page(made):
@@ -164,6 +165,44 @@ def test_fluke_capture_enters_the_library(made, qtbot):
                    for i in range(combo.count()))
 
     qtbot.waitUntil(in_analyse, timeout=10000)             # Analyse hears about it through the shared listing
+
+
+def test_fluke_panel_trend_download_lists_log(qtbot, tmp_path):
+    """A TrendPlot recording downloaded from a meter is a log like any other: it is written into the desk's
+    log folder and the Library lists it as soon as the meter's worker says it landed."""
+    from .test_library_tab import write_log
+
+    class DownloadingFluke(StubFlukeWorker):
+        """The meter's worker answers a download the way `FlukeWorker` does: a log in the folder it was
+        given, then `trend_log_saved` with its CSV."""
+
+        @Slot(str, str)
+        def save_trend_log(self, channels: str, folder: str) -> None:
+            self.calls.append("save_trend_log")
+            self.trend_requests.append((channels, folder))
+            csv = write_log(folder, "TrendPlot", 3, kind="trendplot")
+            self.trend_log_notice.emit("the meter clock is off by 3 minutes; times are the meter's")
+            self.trend_log_saved.emit(str(csv))
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=DownloadingFluke)
+    qtbot.addWidget(win)
+    try:
+        add_meters(win, FLUKE)
+        win.instruments_page.select(FLUKE.id)
+        panel = win.instruments_page.panels[FLUKE.id]
+        assert panel.logs_dir == cfg.logs_dir                 # the panel was given the desk's log folder
+        panel.worker.settings.emit({"TrendPlot": "on", "A": "on", "B": "off"})
+        panel.trend_log_button.click()
+        table = win.library_tab.logs_table
+        qtbot.waitUntil(lambda: [table.item(r, 1).text() for r in range(table.rowCount())] == ["TrendPlot"],
+                        timeout=5000)
+        assert table.item(0, 2).text() == "3"                 # the rows the download wrote
+        assert table.item(0, 0).data(Qt.UserRole) == str(cfg.logs_dir / "2026-11-18_093015_TrendPlot.csv")
+        assert any("meter clock is off" in line for line in panel.messages)
+    finally:
+        win.close()
+        apply_dark(QApplication.instance())
 
 
 def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
@@ -700,6 +739,55 @@ def test_close_saves_a_capture_posted_before_it(made, qtbot):
     t.join()                                             # queued to the GUI thread, not delivered yet
     win.close()
     assert len(list(win.library.dir.glob("*.npz"))) == 1 and list(win.library.dir.glob("*.json"))
+
+
+def test_close_asks_about_the_log_and_the_capture_before_it_stops_anything(made, monkeypatch, qtbot):
+    """A log and a capture are both running, and the person agrees to stop the log but will not close over
+    the capture: nothing has been stopped and nothing hidden, and the log is still logging. And the retry
+    that follows an accepted close asks nothing a second time."""
+    from freescope.desk.window import CLOSE_DURING_CAPTURE, CLOSE_DURING_LOG
+
+    from .test_log_tab import StubLogWorker
+
+    win, w, cfg = made
+    stub = StubLogWorker()
+    win.log_worker = stub
+    win.log_tab.use_worker(stub)
+    stub.start_log(None, cfg.path.parent)                # the stub's own "a log is running"
+    stub.calls.clear()
+    win.show()
+    w.status_changed.emit(GREEN)
+    win.capture_tab.capture_button.click()               # ... and a capture in progress
+    assert win.capture_tab.capture_in_progress()
+
+    answers = iter([QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No])
+    asked: list[str] = []
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a: asked.append(a[2]) or next(answers))
+    win.close()
+
+    assert asked == [CLOSE_DURING_LOG, CLOSE_DURING_CAPTURE]
+    assert stub.calls == [], "the log was stopped on an answer that ended in closing nothing"
+    assert stub.is_logging(), "the log was stopped, or its worker closed, over a declined close"
+    assert win.isVisible(), "the window hid itself while the person was still saying no"
+    assert not win._close_timer.isActive()
+    assert "shutdown" not in w.calls
+
+    # Asked again, and answered yes to both: the log is stopped, and the waiting that follows asks nothing
+    # more - the window is hidden, the retry timer tries the close, and no third question appears.
+    asked.clear()
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a: asked.append(a[2]) or QMessageBox.StandardButton.Yes)
+    win.close()
+    assert asked == [CLOSE_DURING_LOG, CLOSE_DURING_CAPTURE]
+    assert stub.calls == ["stop_log"]
+    assert not win.isVisible() and win._close_timer.isActive()
+
+    stub._logging = False
+    stub.finished.emit("stopped")
+    qtbot.wait(1_500)                                    # the retry's turn
+    assert asked == [CLOSE_DURING_LOG, CLOSE_DURING_CAPTURE], "a retry asked the person again"
+    assert "shutdown" in stub.calls and "shutdown" in w.calls
 
 
 def test_close_during_a_capture_asks_first(made, monkeypatch):

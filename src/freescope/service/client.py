@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from typing import Callable, Iterator
 
-from ..errors import DsoError, Preempted, ScopeTimeout
+from ..errors import DsoError, Preempted, ScopeTimeout, ServiceGone
 from .endpoint import Endpoint
 from .protocol import check_cancel, raise_for, recv_msg, register_socket, send_msg
 
@@ -52,6 +52,7 @@ class RemoteTransport:
         self._override_held = False             # override() left us holding; release() lets go
         self._preempted: Preempted | None = None
         self._closed = False
+        self._lost: str | None = None             # why a request had to give this connection up
         self._last_activity = float("-inf")
         self.client_id: int | None = None
         self.protocol = 1                       # what the hello negotiated
@@ -79,7 +80,7 @@ class RemoteTransport:
             sock = socket.create_connection(("127.0.0.1", ep.port), timeout=5)
         except OSError as e:
             check_cancel(cancel)
-            raise DsoError(f"lost connection to the scope service: {e}") from e
+            raise ServiceGone(f"lost connection to the scope service: {e}") from e
         register_socket(sock, cancel, on_socket)
         self = cls(sock, timeout_ms, on_wait, queues=share or kind == "gui")
         self._ep = ep
@@ -106,8 +107,23 @@ class RemoteTransport:
         return self
 
     # ---- wire ------------------------------------------------------------------------
-    def _drop_socket(self) -> None:
+    @property
+    def lost(self) -> str | None:
+        """Why this connection stopped working, or None while it is usable.
+
+        A request that had to give the socket up - the service went away, or it did not finish an operation
+        it had started within its budget - leaves the caller holding an error that says nothing about the
+        connection: the timeout is the instrument's, and the socket is gone with it. Whoever works through
+        this connection - a log, for one - has to be able to tell that from an instrument that did not
+        answer while the connection was still there, because asking again is not that caller's to decide."""
+        return self._lost
+
+    def _drop_socket(self, why: str | None = None) -> None:
+        """Close the link. `why`: the request that had to give it up - kept as `lost`, so a connection that
+        went is not mistaken for one that was closed on purpose."""
         self._closed = True
+        if why is not None and self._lost is None:
+            self._lost = why
         try:
             self._sock.close()
         except OSError:
@@ -143,7 +159,7 @@ class RemoteTransport:
             if self._preempted is not None:
                 raise self._preempted
             if self._closed or (self._closing and not allow_closing):
-                raise DsoError("lost connection to the scope service: connection closed")
+                raise ServiceGone("lost connection to the scope service: connection closed")
             self._in_flight += 1
         try:
             with self._lock:
@@ -177,12 +193,16 @@ class RemoteTransport:
                             deadline = time.monotonic() + deadline_s
                 except BaseException as e:
                     # the socket is out of step with the service (a late reply would be read as the next one)
-                    self._drop_socket()
                     if started and isinstance(e, socket.timeout):
-                        raise ScopeTimeout(f"the FreeScope service did not finish {header['op']} within "
-                                           f"{deadline_s:g} s of starting it") from e
+                        why = (f"the FreeScope service did not finish {header['op']} within "
+                               f"{deadline_s:g} s of starting it")
+                        self._drop_socket(why)      # the caller's error is the budget; the connection went too
+                        raise ScopeTimeout(why) from e
                     if isinstance(e, (OSError, ValueError)):   # ConnectionError and socket.timeout are OSErrors
-                        raise DsoError(f"lost connection to the scope service: {e}") from e
+                        why = f"lost connection to the scope service: {e}"
+                        self._drop_socket(why)
+                        raise ServiceGone(why) from e
+                    self._drop_socket()             # interrupted: nothing the connection itself ended on
                     raise
             try:
                 raise_for(reply)
@@ -370,7 +390,7 @@ class RemoteTransport:
         try:
             sock = socket.create_connection(("127.0.0.1", self._ep.port), timeout=5)
         except OSError as e:
-            raise DsoError(f"lost connection to the scope service: {e}") from e
+            raise ServiceGone(f"lost connection to the scope service: {e}") from e
         header = {"op": "subscribe", "token": self._ep.token, "client_id": client_id}
         if self.protocol >= 2:
             header["protocol"] = self.protocol      # a meter's events only reach protocol-2 subscriptions
@@ -381,7 +401,7 @@ class RemoteTransport:
             sock.settimeout(None)
         except OSError as e:
             sock.close()
-            raise DsoError(f"lost connection to the scope service: {e}") from e
+            raise ServiceGone(f"lost connection to the scope service: {e}") from e
         except BaseException:
             sock.close()
             raise

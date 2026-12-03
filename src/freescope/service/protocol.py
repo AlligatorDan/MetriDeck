@@ -35,6 +35,18 @@ def check_cancel(cancel: threading.Event | None) -> None:
         raise DsoError("cancelled")
 
 
+def is_cancelled(e: BaseException) -> bool:
+    """True for the error `check_cancel` raises, wherever in the connect it came from. A caller that has
+    to decide whether to fall back asks the words, not its own token: the token may well not be set yet on
+    the thread that is answering, and a cancelled connect is never a reason to try another way in."""
+    if not isinstance(e, DsoError):
+        return False
+    try:
+        return str(e) == "cancelled"
+    except Exception:                                        # a failure with no words to ask for
+        return False
+
+
 def register_socket(sock: socket.socket, cancel: threading.Event | None,
                     on_socket: Callable[[socket.socket], None] | None) -> None:
     """Give a socket opened during a connect to its owner, who may close it from another thread to end a

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import logging
 import math
+import socket
 import sys
+import threading
 import time
 import functools
 from contextlib import contextmanager, nullcontext
@@ -261,6 +263,14 @@ class Acquire(_Group):
     @property
     def count(self) -> int:
         return int(_to_float(self._q(":ACQuire:COUNt?")))
+
+    @property
+    def depth(self) -> int:
+        """The acquisition memory depth in points per channel - a read of `:ACQuire:POINts?`.
+
+        Read-only here: `Scope.capture()` is what chooses the depth, and it checks the unit accepted
+        the change, so there is no plain setter to offer."""
+        return self._scope._depth()
 
     def set(self, *, type: str | None = None, count: int | None = None) -> dict:
         if type is not None:
@@ -686,16 +696,36 @@ class Scope:
     def open(cls, resource: str | None = None, *, fake: bool = False, strict: bool = False,
              timeout_ms: int = 3000, direct: bool = False, kind: str = "client", name: str | None = None,
              share: bool = False, wait_s: float | None = None,
-             on_wait: Callable[[dict | None], None] | None = None) -> "Scope":
+             on_wait: Callable[[dict | None], None] | None = None,
+             cancel: threading.Event | None = None,
+             on_socket: Callable[[socket.socket], None] | None = None,
+             service_only: bool = False) -> "Scope":
         """Open the scope. By default through the scope service (started on demand), which lets several
         programs take turns; `direct=True` opens USB itself (refused while the service has clients);
-        `fake=True` uses the simulator."""
+        `fake=True` uses the simulator.
+
+        `cancel` and `on_socket` are those of `RemoteTransport.connect`: another thread ends a connect that
+        is blocked - on the discovery read, on starting the service, or on a `hello` queued for the scope -
+        by setting `cancel` and closing every socket `on_socket` was given. A cancelled open raises
+        `DsoError("cancelled")`, and cancellation is never a reason to fall back: neither to opening USB
+        directly nor to trying the service again. So the token is looked at again at the top of the retry,
+        before the service is looked for a second time, and once more immediately before a fallback open -
+        the moment between saying what is about to happen and doing it. A `direct` open asks the service
+        nothing, so it ignores both.
+
+        `service_only=True` is for a program that has no business holding the scope itself - a log, which
+        is written row by row while other clients take their turns. There is no fallback to USB for it at
+        all: a service it cannot reach is the open's ending, in words, and it is still never a fallback on
+        cancellation's account."""
         if fake:
             from .fake import FakeTransport
             t: Transport = FakeTransport()
             t.timeout_ms = timeout_ms
             return cls(t, strict=strict)
         from .service import launch
+        from .service.protocol import check_cancel, is_cancelled
+        if service_only and direct:
+            raise ValueError("service_only and direct are opposite ways to open the scope")
         if direct:
             ep = launch.find_service()
             status = launch.fetch_status(ep) if ep is not None else None
@@ -705,17 +735,36 @@ class Scope:
                 raise ScopeBusy(f"scope in use through the service by {c['name']} (PID {c['pid']})", holder=c)
             return cls(VisaTransport.open(resource, timeout_ms), strict=strict)
         from .service.client import RemoteTransport
+        watched = {} if cancel is None and on_socket is None else {"cancel": cancel, "on_socket": on_socket}
         for attempt in range(2):
+            if attempt:
+                # The top of the retry, before the service is looked for again: finding it is not what
+                # notices a Stop, and neither a second discovery nor the `hello` behind it belongs after
+                # one.
+                check_cancel(cancel)
             try:
-                ep = launch.ensure_service()
+                ep = launch.ensure_service(**watched)
             except (DsoError, OSError) as e:      # OSError: e.g. the service dir can't be created
+                if is_cancelled(e):               # cancelled says so itself: no fallback on that account
+                    raise
+                check_cancel(cancel)              # cancelled is not "no service": never open USB for it
+                if service_only:                  # a log does not take the scope for itself: the service's
+                    raise DsoError(f"no scope service: {e}") from e
                 log.warning("scope service unavailable (%s); opening USB directly", e)
+                # The last look, immediately before the fallback: what the warning says and what the next
+                # statement does are two different moments, and a Stop that lands between them - the person
+                # pressing Stop while the open is still explaining itself - ends the open rather than
+                # taking the scope off the service's hands.
+                check_cancel(cancel)
                 return cls(VisaTransport.open(resource, timeout_ms), strict=strict)
             try:
                 t = RemoteTransport.connect(ep, name=name or Path(sys.argv[0]).stem or "python", kind=kind,
                                             share=share, resource=resource, wait_s=wait_s,
-                                            timeout_ms=timeout_ms, on_wait=on_wait)
+                                            timeout_ms=timeout_ms, on_wait=on_wait, **watched)
             except DsoError as e:
+                if is_cancelled(e):               # the same: an ended connect is not a lost connection
+                    raise
+                check_cancel(cancel)              # the same: a cancelled `hello` is not a lost connection
                 # the service may have idle-stopped between finding it and the hello: find/start it once more
                 if attempt == 0 and str(e).startswith("lost connection to the scope service"):
                     continue
@@ -1164,9 +1213,15 @@ class Scope:
                 out[name] = v
             return out
         was_enabled = _to_bool(self.transport.query(":MEASure:ENABle?"))
-        if not was_enabled:
-            self._apply(":MEASure:ENABle", True, _to_bool, "measure enable")
+        failing: BaseException | None = None        # what the read itself ended on, if anything
         try:
+            # Borrowing the panel is inside the region that gives it back, not before it. An interrupt that
+            # lands after the enable reached the scope and before the acquisition started - with the
+            # connection still working, which is the ordinary case for a Ctrl-C that arrives this early -
+            # would otherwise leave the panel on and the holder already out of the door: the service sees a
+            # clean release and discards the panel state it had saved.
+            if not was_enabled:
+                self._apply(":MEASure:ENABle", True, _to_bool, "measure enable")
             frame, _fresh = self._acquire(timeout_s)     # new frame exists; also tells us about clipping
             clipped = frame.channel(channel).clipped
             out = {}
@@ -1186,9 +1241,22 @@ class Scope:
                 else:
                     out[name] = v
             return out
+        except BaseException as e:                # noqa: BLE001 - remembered, and handed straight back
+            failing = e
+            raise
         finally:
             if not was_enabled:
-                self._apply(":MEASure:ENABle", False, _to_bool, "measure enable")
+                try:
+                    self._apply(":MEASure:ENABle", False, _to_bool, "measure enable")
+                except BaseException as e:        # noqa: BLE001 - a panel that cannot be put back
+                    if failing is None:
+                        raise                     # nothing else was going wrong: this is the failure
+                    # Ctrl-C is the usual reason here: the service client drops its socket when a request
+                    # is interrupted, because a late reply would be read as the next one, so the restore
+                    # has no connection to go over. It must not take the interrupt with it - that is what
+                    # the caller (and a log, which ends on it) needs to hear. The service puts the panel
+                    # back when that client's session ends; see `service.guard`.
+                    log.warning("could not turn the measurement panel back off: %s", e)
 
     @_held
     def check(self, channel: int, item: str, low: float, high: float, computed: bool = False,

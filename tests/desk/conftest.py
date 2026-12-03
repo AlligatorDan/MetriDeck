@@ -108,9 +108,10 @@ def _track_workers():
     """Record every worker thread started in the session (checked after each test by `_no_leaked_workers`)."""
     pytest.importorskip("PySide6")
     from freescope.desk.fluke_worker import FlukeWorker
+    from freescope.desk.log_worker import LogWorker
     from freescope.desk.worker import ScopeWorker
 
-    reals = {cls: cls.start for cls in (ScopeWorker, FlukeWorker)}
+    reals = {cls: cls.start for cls in (ScopeWorker, FlukeWorker, LogWorker)}
     for cls, real in reals.items():
         def start(self, real=real):
             _WORKERS.add(self)

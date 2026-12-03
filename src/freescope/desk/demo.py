@@ -1,4 +1,4 @@
-﻿"""Isolated first-run demonstration data and controls."""
+"""Isolated first-run demonstration data and controls."""
 from __future__ import annotations
 
 import json
@@ -46,6 +46,13 @@ def configure(root: Path, *, endpoint_dir: Path | None = None) -> DeskConfig:
     cfg = DeskConfig.load(root / "desk.json")
     cfg.captures_dir = root / "captures"
     cfg.reports_dir = root / "reports"
+    cfg.logs_dir = root / "logs"
+    # Write it down, so the folders are the demo's for anything that reads the config later rather than
+    # being handed this object: the `DeskConfig.load()` a window does on its own in this process, and a
+    # child process started from the demo, which inherits its environment (`FREESCOPE_DESK_CONFIG`
+    # included). A command started in a terminal of its own is not part of that: it has its own
+    # environment, and it reads whatever config its own environment points at.
+    cfg.save()
     return cfg
 
 

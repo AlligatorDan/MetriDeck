@@ -1,0 +1,425 @@
+"""A TrendPlot recording saved as a log: a wide CSV, a sidecar, a journal, and the meter clock said honestly.
+
+The meter keeps its own TrendPlot per input, and each input has its own step and its own first-pair time, so
+a download of A and B is two grids. The CSV has one row per distinct sample time across them; a channel with
+no sample at that time leaves its cells empty, as does a pair the meter has no value for.
+
+Times are the meter's own unless its clock agrees with this computer's to within a minute, and then they are
+moved onto this computer's clock. The sidecar always says which of the two a row is (`time_source`), how far
+apart the clocks were (`meter_minus_pc_s`), and each channel's own `meter_start` and `step_s`, so a reader can
+redo the arithmetic. A record whose stamp the meter could not read has no clock reference at all: its rows come
+after the timed ones, timed from their own first sample with the time column left empty, and the sidecar marks
+that channel `"times": "relative"`.
+
+One `meter.hold()` covers the whole download - both records, the statistics, the meter's clock and this
+computer's clock read right after it - so no other program's command comes between them. The clock is read
+**last**, so the clock reference is never older than any statistic: a TrendPlot that ran across midnight, or a
+download that did, is put in time the way it happened, with each statistic's raw seconds since midnight kept
+beside the date the meter's clock gave.
+
+The rows are the trend's own (min and max per input, each with its unit), not a log definition's readings, so
+this writes its own CSV; what it shares with the rest of logging is how a log is named (`reserve_stem`), the
+atomic sidecar write, the journal line shape (`event_line`), the sidecar's envelope (`definition`, `counts`,
+`recent` - `definition` is null because a download asked for no readings list) and the three files every log
+has (ruling L8): a trend log's journal holds what the download had to say, today only that its times are the
+meter's."""
+from __future__ import annotations
+
+import contextlib
+import math
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+
+from ..instruments.fluke.f123 import Fluke123, TrendRecord
+from .writer import COUNT_KEYS, RECENT_LIMIT, LogWriteError, event_line, reserve_stem, write_json_atomic
+
+_INSTRUMENT = "fluke123"                  # the id a lone Fluke 123's log columns are named by
+_MODEL = "fluke123"                       # what the instrument list calls this model, whichever meter it was
+_SYNC_TOLERANCE_S = 60.0                  # further off than this and the meter's times are kept as they are
+_STAT_ITEMS = ("max", "avg", "min")       # each with its `<item>_time`: seconds since midnight on the meter
+
+
+def _counts(said: list[tuple[str, dict]]) -> dict:
+    """The sidecar's `counts`, in the keys every log's sidecar uses: what a download can have to count is what
+    its journal recorded, and today that is nothing (a clock that disagrees is a notice, which is not counted)."""
+    counts = {key: 0 for key in COUNT_KEYS.values()}
+    for kind, _event in said:
+        key = COUNT_KEYS.get(kind)
+        if key is not None:
+            counts[key] += 1
+    return counts
+
+
+def _recent(said: list[tuple[str, dict]]) -> dict:
+    """The sidecar's `recent` tail: the same events the journal holds, oldest first, bounded the way a live
+    log's is. The journal is the complete history; the sidecar is what a reader wants without opening it."""
+    tail: dict[str, list[dict]] = {}
+    for kind, event in said:
+        tail.setdefault(kind, []).append(dict(event))
+    return {kind: events[-RECENT_LIMIT:] for kind, events in tail.items()}
+
+
+def _face(when: datetime) -> datetime:
+    """The wall time an instant reads on its own clock, without the offset that says which instant it is.
+    The meter's clock has no offset of its own, so the difference between the two clocks is a difference of
+    faces - and a face is what the meter's own fields in the sidecar keep."""
+    return when.replace(tzinfo=None)
+
+
+def _aware(when: datetime) -> datetime:
+    """This computer's clock as an instant. A naive reading is taken to be this machine's local wall time,
+    which is what `datetime.now()` means; the answer carries the offset that wall time really had, so adding
+    to it cannot walk across a clock change unnoticed."""
+    return when if when.tzinfo is not None else when.astimezone()
+
+
+def _repeats(reading: datetime) -> bool:
+    """True when this computer's clock reads the wall time `reading` twice - the hour a fall-back hands back.
+
+    `datetime.now()` says nothing about which time round it is and the two are an hour apart, so a log anchored
+    on that reading cannot say when it happened. Only the platform's own conversion knows the difference: the
+    answer it gives for the two readings of one face has two different offsets, and the face comes back
+    unchanged. An hour the clock skips gives two different faces back, which is a different thing, and the
+    tolerance on the two clocks already covers it.
+
+    The two readings are asked for by fold, not taken from the reading it was handed: `datetime.now()` marks the
+    second time round with `fold` 1 itself, and a face compared only with itself finds one offset and looks like
+    an ordinary hour - an hour away from when it was."""
+    if reading.tzinfo is not None:
+        return False
+    first, second = reading.replace(fold=0).astimezone(), reading.replace(fold=1).astimezone()
+    return (first.utcoffset() != second.utcoffset()
+            and _face(first) == _face(second) == reading.replace(fold=0))
+
+
+def _instant(meter_when: datetime, anchor: datetime, meter_now: datetime) -> datetime:
+    """A time on the meter's face as an instant, from the one aware reading taken with that face.
+
+    The adding is done with the anchor seen from UTC, where an hour is always 3,600 seconds, and only then
+    put back into the anchor's zone, which is where it gets the offset that instant really had. Both steps
+    matter: adding to a zone-aware time moves its wall clock, not its instant, and moving naive wall times and
+    then asking a zone what offset they had is what turns two samples 120 seconds apart on the meter into
+    instants 3,720 seconds apart on a day whose wall time repeats an hour."""
+    utc = anchor.astimezone(timezone.utc)
+    return (utc + (meter_when - meter_now)).astimezone(anchor.tzinfo)
+
+
+def _iso(when: datetime) -> str:
+    """A time as the CSV writes it: an instant with the offset it had. A naive one - a wall time the meter
+    reported and nothing tied it to an instant - is written without an offset, because any offset here would be
+    this computer's zone, which is exactly the claim the meter never made."""
+    return when.isoformat(timespec="milliseconds")
+
+
+def _cell(value: float | None) -> str:
+    """A sample as a CSV cell: empty where the meter has no value (it NaNs the pairs it never filled)."""
+    if value is None:
+        return ""
+    number = float(value)
+    return "" if math.isnan(number) else repr(number)
+
+
+def _duration(seconds: float) -> str:
+    """1234 s as "20 min 34 s", and 10 days as "10 d 0 h 0 min 0 s": how far off the meter's clock is, in
+    words long enough for a meter whose clock was never set."""
+    days, rest = divmod(abs(int(round(seconds))), 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    parts = [f"{days} d"] if days else []
+    parts += [f"{hours} h"] if hours or days else []
+    parts += [f"{minutes} min"] if minutes or hours or days else []
+    parts.append(f"{seconds} s")
+    return " ".join(parts)
+
+
+def _clock_reason(meter_minus_pc_s: float, pc_repeats: bool) -> str | None:
+    """Why a download's times have to stay the meter's, or None when they can be put on this computer's
+    timeline. The two clocks being further apart than `_SYNC_TOLERANCE_S` is the usual reason; the other is
+    this computer's own reading falling in the hour its clock change repeats, which leaves the anchor an hour
+    short of an answer even while the two faces agree exactly."""
+    if pc_repeats:
+        return "this computer's clock was in the hour its own clock change repeats"
+    if abs(meter_minus_pc_s) > _SYNC_TOLERANCE_S:
+        return f"the meter clock is off by {_duration(meter_minus_pc_s)}"
+    return None
+
+
+def _channels(channels: str) -> tuple[str, ...]:
+    if not isinstance(channels, str) or channels.upper() not in ("A", "B", "AB"):
+        raise ValueError(f'channels must be "A", "B" or "AB", not {channels!r}')
+    return tuple(channels.upper())
+
+
+def _stat_names(channels: tuple[str, ...]) -> list[str]:
+    """The statistics of the inputs being downloaded: `A.max` and the moment it happened, `A.max_time`."""
+    return [f"{channel}.{item}" + suffix for channel in channels for item in _STAT_ITEMS
+            for suffix in ("", "_time")]
+
+
+def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], datetime]):
+    """The records, the statistics, the clock and what the meter says it is, under one hold, in the order
+    that keeps the clock reference from being older than anything it puts in time: the identity, the records,
+    the statistics, the meter's clock, this computer's.
+
+    `pc_now` runs inside the hold, straight after the meter's clock: the pair that decides whether the whole
+    log's times can be moved is read with the meter already held, so nothing the meter did in between can
+    make the two clocks look further (or nearer) apart than they were.
+
+    The identity is asked here rather than where the sidecar wants it because a client of the service asks
+    only when something asks it, and that is after the download: by then the meter has been handed back,
+    another program may hold it for a minute, and the log's files are already begun.
+
+    The last value says whether this computer's reading falls in the hour its own clock change repeats: that
+    is decided by the reading itself, so it is decided here, where the reading is taken."""
+    with meter.hold():
+        identity = str(getattr(meter, "identity", ""))
+        records: dict[str, TrendRecord] = {channel: meter.trend(channel) for channel in channels}
+        statistics = meter.readings(_stat_names(channels))
+        meter_now = meter.clock()
+        reading = pc_now()
+        pc_at_clock = _aware(reading)
+        pc_repeats = _repeats(reading)
+    return records, statistics, meter_now, pc_at_clock, identity, pc_repeats
+
+
+def _row_groups(records: dict[str, TrendRecord], channels: tuple[str, ...]) -> list[tuple[bool, list[str]]]:
+    """The grids the rows are built on, in the order they are written, each as `(dated, channels)`.
+
+    The channels that have a clock reference share one grid, because their samples can be placed on one
+    timeline. A channel with no clock reference cannot be placed on it, nor on another channel's: two records
+    whose first-pair times the meter would not say are not known to have been sampled at the same instants,
+    so each gets its own group, timed from its own first pair."""
+    timed = [channel for channel in channels if records[channel].meter_start is not None]
+    groups: list[tuple[bool, list[str]]] = [(True, timed)] if timed else []
+    return groups + [(False, [channel]) for channel in channels if records[channel].meter_start is None]
+
+
+def _row_lines(records: dict[str, TrendRecord], channels: tuple[str, ...], meter_now: datetime,
+               anchor: datetime, synced: bool) -> list[str]:
+    """One line per distinct sample time, oldest first.
+
+    Within a group (`_row_groups`) a channel's sample is its own first pair plus `pair x step`, and two
+    channels share a row when their samples land on the same instant. Only the first group has a time: the
+    rows of a channel with no clock reference leave the time column empty and count `elapsed_s` from their own
+    first sample.
+
+    A synced download puts each sample's meter-face time on this computer's timeline (`_instant`); an unsynced
+    one writes the face as the meter said it, with `elapsed_s` - which does not depend on either clock -
+    carrying the spacing that can be trusted."""
+    groups = _row_groups(records, channels)
+    timed = [channel for channel in channels if records[channel].meter_start is not None]
+    origin = min(records[channel].meter_start for channel in timed) if timed else None
+
+    rows: dict[tuple[int, int], list] = {}
+    for group, (dated, group_channels) in enumerate(groups):
+        for channel in group_channels:
+            record = records[channel]
+            for pair, (low, high) in enumerate(zip(record.minimum, record.maximum)):
+                offset = timedelta(seconds=pair * record.step_s)
+                if dated:
+                    meter_when = record.meter_start + offset
+                    elapsed = (offset + (record.meter_start - origin)).total_seconds()
+                else:
+                    meter_when, elapsed = None, offset.total_seconds()
+                row = rows.setdefault((group, round(elapsed * 1e6)), [elapsed, meter_when, {}])
+                row[2][channel] = (low, high)
+
+    lines = []
+    for (_, _), (elapsed, meter_when, cells) in sorted(rows.items()):
+        when = None if meter_when is None else (_instant(meter_when, anchor, meter_now) if synced
+                                                else meter_when)
+        cells_in_order = [value for channel in channels for value in cells.get(channel, (None, None))]
+        lines.append(",".join(["" if when is None else _iso(when), repr(float(elapsed)),
+                               *(_cell(value) for value in cells_in_order)]) + "\n")
+    return lines
+
+
+def _date_verified(record: TrendRecord, meter_when: datetime | None) -> bool:
+    """Whether the record itself says this statistic's date, rather than the clock read inferring it.
+
+    A statistic is only seconds since midnight, so the date comes from the one-midnight rule: an event later
+    in the day than the clock read's own time of day happened before the midnight it has passed. The record's
+    own span is the only thing in the download that could confirm a date, and it confirms one only when the
+    span leaves a single date whose time of day falls inside it. A record that never reaches that time of day
+    confirms nothing, and neither does one that runs November 30th through December 3rd: it meets 09:00 on
+    all four of those days, and naming one of them is the clock read's guess in the record's clothes."""
+    if meter_when is None or record.meter_start is None or record.meter_stamp is None:
+        return False
+    start, stop, time_of_day = record.meter_start, record.meter_stamp, meter_when.timetz()
+    if not start <= meter_when <= stop:
+        return False
+    # the dates that meet this time of day are one run of days: the first of them and the last of them say how
+    # many there were, without walking the span a legacy record could make long
+    first = (start.date() if datetime.combine(start.date(), time_of_day) >= start
+             else start.date() + timedelta(days=1))
+    last = (stop.date() if datetime.combine(stop.date(), time_of_day) <= stop
+            else stop.date() - timedelta(days=1))
+    return (last - first).days == 0
+
+
+def _stat_block(statistics: dict[str, float | None], records: dict[str, TrendRecord], meter_now: datetime,
+                anchor: datetime, synced: bool) -> dict[str, dict]:
+    """The meter's statistics as instants - or, where the clocks do not agree, as the meter's own wall times,
+    which is what the rows do. The meter gives only seconds since midnight, so the date comes from the clock
+    read (see `_date_verified`), and the raw seconds stay beside what was made of them."""
+    seconds_of_day = meter_now.hour * 3600 + meter_now.minute * 60 + meter_now.second
+    midnight = meter_now - timedelta(seconds=seconds_of_day)
+    out: dict[str, dict] = {}
+    for channel in records:
+        record = records[channel]
+        entry: dict[str, dict] = {}
+        for item in _STAT_ITEMS:
+            raw = statistics.get(f"{channel}.{item}_time")
+            meter_when = None
+            if raw is not None:
+                meter_when = midnight + timedelta(seconds=float(raw))
+                if float(raw) > seconds_of_day:
+                    meter_when -= timedelta(days=1)
+            entry[item] = {"value": statistics.get(f"{channel}.{item}"),
+                           "meter_seconds_since_midnight": None if raw is None else float(raw),
+                           "time": None if meter_when is None else
+                           _iso(_instant(meter_when, anchor, meter_now) if synced else meter_when),
+                           "date_verified": _date_verified(record, meter_when)}
+        out[channel] = entry
+    return out
+
+
+def _write_line(file, text: str) -> None:
+    """A whole line to an unbuffered binary file: a raw write can stop short, so keep going and say when the
+    rest will not fit."""
+    data = text.encode("utf-8")
+    left = memoryview(data)
+    while left:
+        written = file.write(left)
+        if not written:
+            raise OSError(f"the disk took no more bytes: {len(data) - len(left)} of {len(data)}")
+        left = left[written:]
+
+
+def _take_back(created: list[Path]) -> None:
+    """A download that did not finish leaves no log behind, and takes back only what this call made:
+    `reserve_stem` granted this stem because none of the three files existed, so any of them that the folder
+    holds afterwards is ours - a sidecar published a moment before an interrupt included. Every handle this
+    call opened is closed before this runs, because Windows will not delete a file it still has open. A file
+    that will not go is not worth a second error: the one that stopped the download is the one worth
+    reporting."""
+    for path in reversed(created):                   # the sidecar and journal before the CSV they are named with
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: str = _INSTRUMENT,
+                   name: str = "TrendPlot",
+                   pc_now: Callable[[], datetime] = datetime.now,
+                   on_notice: Callable[[str], None] | None = None) -> Path:
+    """Download the TrendPlot of `"A"`, `"B"` or `"AB"` and save it as a log in `folder`; returns the CSV's
+    path, with the sidecar and the journal beside it under the same stem.
+
+    `instrument` is the id this recording is filed under. The instrument list can hold two Fluke 123s
+    (`fluke123` and `fluke123-2`), and a log whose columns name the wrong one can no longer be traced back to
+    the meter it was taken off; its model stays `fluke123` whichever of them it was.
+
+    `pc_now` is this computer's clock, read straight after the meter's so the two can be compared. `on_notice`
+    is called with what the caller should tell the person using it: today either that the meter's clock is too
+    far from this computer's for its times to be moved onto ours, or that this computer's own reading fell in
+    the hour its clock change repeats. The same words go in the log's journal, which
+    is how a log written by a program with nobody watching keeps its history (ruling L8), and in the sidecar's
+    `recent` tail: one envelope for every log in the folder, whatever wrote it.
+
+    Writing the three files is one boundary: a failure or a Ctrl-C part-way through closes every handle it
+    opened, takes back what this call created and re-raises the failure that started it - a close that fails
+    afterwards is not allowed to replace that one - so a half log is never left in the log folder for the
+    Library to list."""
+    wanted = _channels(channels)
+    started = _aware(pc_now())
+    records, statistics, meter_now, pc_at_clock, identity, pc_repeats = _download(meter, wanted, pc_now)
+
+    # the two clocks compared as faces: the meter's clock is a wall clock with no zone of its own, and the
+    # anchor below is what turns its face back into an instant
+    meter_minus_pc_s = (meter_now - _face(pc_at_clock)).total_seconds()
+    reason = _clock_reason(meter_minus_pc_s, pc_repeats)
+    synced = reason is None
+    notice = None if reason is None else f"{reason}; times are the meter's"
+
+    header = ["time", "elapsed_s"]
+    for channel in wanted:
+        unit = records[channel].unit
+        header += [f"{instrument}.{channel}.min [{unit}]", f"{instrument}.{channel}.max [{unit}]"]
+    lines = _row_lines(records, wanted, meter_now, pc_at_clock, synced)
+
+    folder = Path(folder)
+    stem, csv_file = reserve_stem(folder, started, name)      # this call created the CSV, and holds it open
+    csv_path = folder / f"{stem}.csv"
+    journal_path = folder / f"{stem}.events.jsonl"
+    sidecar_path = folder / f"{stem}.json"
+    created = [csv_path]
+    journal_file = None
+    failed: BaseException | None = None               # what went wrong before the files were closed
+    said: list[tuple[str, dict]] = []                 # what the journal holds, which the sidecar repeats
+    try:
+        try:
+            journal_file = open(journal_path, "xb", buffering=0)
+            created.append(journal_path)              # a log's journal, empty when there is nothing to say
+            if notice is not None:
+                event = {"instrument": instrument, "reason": notice}
+                said.append(("notice", event))
+                _write_line(journal_file, event_line("notice", event))
+            journal_file.flush()
+            _write_line(csv_file, ",".join(header) + "\n")
+            for line in lines:
+                _write_line(csv_file, line)
+            csv_file.flush()
+        except BaseException as e:                    # a Ctrl-C or a full disk: known before the closes run
+            failed = e
+            raise
+        finally:
+            # both files are closed before anything is deleted: Windows will not remove a file it has open, and
+            # each close is attempted even if an earlier one failed. A close that fails while the download is
+            # already failing is noise - the first failure is what the caller hears, unchanged. A close that
+            # fails on its own is the failure, and is reported like any other write failure. That holds for a
+            # Ctrl-C during a close as well: the other file is still closed before it is let through.
+            close_failure: BaseException | None = None
+            for file in (journal_file, csv_file):
+                if file is None:
+                    continue
+                try:
+                    file.close()
+                except BaseException as e:
+                    if close_failure is None:
+                        close_failure = e
+            if failed is None and close_failure is not None:
+                raise close_failure
+        meta = {"format": 1, "kind": "trendplot", "name": name,
+                "definition": None,               # a download asks for no readings list: the recording is it
+                "started": started.isoformat(), "stopped": _aware(pc_now()).isoformat(),
+                "stop_reason": "downloaded", "rows": len(lines),
+                "counts": _counts(said), "recent": _recent(said),
+                "instruments": {instrument: {"model": _MODEL,
+                                             "identity": identity,
+                                             "settings_at_start": {}}},
+                "channels": {channel: {"unit": records[channel].unit, "step_s": records[channel].step_s,
+                                       "pairs": len(records[channel].minimum),
+                                       "meter_start": None if records[channel].meter_start is None
+                                       else records[channel].meter_start.isoformat(),
+                                       "meter_stamp": None if records[channel].meter_stamp is None
+                                       else records[channel].meter_stamp.isoformat(),
+                                       **({} if records[channel].meter_start is not None else {"times": "relative"})}
+                             for channel in wanted},
+                "time_source": "pc" if synced else "meter", "time_reason": reason,
+                "meter_minus_pc_s": meter_minus_pc_s,
+                "meter_clock": meter_now.isoformat(),
+                "stats": _stat_block(statistics, records, meter_now, pc_at_clock, synced),
+                "journal": journal_path.name}
+        # the sidecar is claimed before it is written, which is what makes it safe to take back (see `_take_back`)
+        created.append(sidecar_path)
+        write_json_atomic(sidecar_path, meta)
+    except BaseException as e:
+        _take_back(created)
+        if isinstance(e, OSError):
+            raise LogWriteError(f"writing the TrendPlot log {stem} in {folder}: {e}") from e
+        raise
+
+    if notice is not None and on_notice is not None:
+        on_notice(notice)
+    return csv_path
