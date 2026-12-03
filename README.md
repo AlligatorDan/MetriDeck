@@ -537,6 +537,8 @@ freescope-cli --json log --read fluke123:A.main --every 5 --rows 20    # one JSO
 
 The definition — readings, cadence, stop conditions — is checked before any instrument is opened, so a reading an instrument does not have, or an interval under 0.2 s, is refused while nothing on the bench has been touched.
 
+**When an instrument goes missing.** An instrument that is busy, unplugged or not answering costs only its own cells: they stay empty, the reason goes in the journal, and the log keeps its cadence and its other instruments. The scope service is a different case. A log works through one connection to the service and does not pick that connection back up: if the service stops — an idle stop, a restart, or a crash — the log writes the row it was on, ends with `failed: lost connection to <instrument>` as its reason (the desktop says the same word, and `freescope-cli log` exits with 2), and closes its three files. Start a new log once the service is back; the files of the one that ended are complete as far as they go.
+
 **One log is three files** in the log folder, all named `<YYYY-mm-dd_HHMMSS>_<name>` (then `_2`, `_3`, … if that name is taken):
 
 - **`…csv`** — `time` (ISO 8601 with the PC's UTC offset) and `elapsed_s`, then one column per reading, named `<instrument>.<reading>` plus its unit when the instrument states one (`hantek.ch1.freq [Hz]`; a Fluke reading other than a time has no unit to state). A missing value is an empty cell. A row is written whole or not at all.

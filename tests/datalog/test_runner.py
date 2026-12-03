@@ -623,6 +623,82 @@ def test_held_instrument_does_not_stall_others(tmp_path, rig, held, never_the_re
         assert rig.port.opens == 0                                 # the held meter's port was never opened
 
 
+# ---- the service the log works through going away (I2) -------------------------------------------------------
+
+def test_a_lost_service_ends_the_log_instead_of_blanking_it(tmp_path, rig, never_the_real_service):
+    """Ruling L11: a log never picks the service back up by itself. When the connection it works through
+    dies, the log ends then and there and says which instrument it lost. Running on with that instrument's
+    cells empty, to its row limit, and calling the result a finished log, is the failure this rules out."""
+    from freescope.datalog.sources import HantekSource
+    from freescope.scope import Scope
+
+    transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    try:
+        source = HantekSource(Scope(transport))
+        definition = make_definition((REF_HZ,), max_rows=6)
+        writer = CsvLogWriter(tmp_path, definition, {"hantek": source}, started=datetime.now().astimezone(),
+                              units={"hantek": {"ch1.freq": "Hz"}})
+        seen: list[int] = []
+
+        def lose_the_service(row: dict) -> None:
+            if len(seen) == 1:
+                rig.service.stop()          # the service goes away mid-log, as an idle stop or a crash would
+            seen.append(row["row"])
+
+        runner = LogRunner(definition, {"hantek": source}, writer, on_row=lose_the_service)
+        reason = runner.run()
+        assert reason == "failed: lost connection to hantek", reason
+
+        rows = csv_rows(writer)
+        assert [row["hantek.ch1.freq"] != "" for row in rows] == [True, True, False]
+        meta = sidecar(writer)
+        assert meta["stop_reason"] == reason and meta["rows"] == 3
+        assert meta["counts"]["errors"] == 2
+        errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+        assert [(e["row"], e.get("reading")) for e in errors] == [(2, "hantek.ch1.freq"), (None, None)]
+        assert errors[-1]["instrument"] == "hantek" and "lost connection" in errors[-1]["reason"]
+    finally:
+        with contextlib.suppress(Exception):
+            transport.close()
+
+
+def test_a_meter_that_goes_quiet_mid_log_only_blanks_its_cells(tmp_path, rig, never_the_real_service):
+    """The other half of the same rule: the service is up and the meter is not. That is one instrument's
+    fault, so the log keeps going - the meter's cells go empty with what the service said, and the log
+    ends at its row limit, not as a lost connection."""
+    from freescope.datalog.sources import FlukeSource
+
+    meter = Fluke123.connect("fluke123", name="log", share=True)
+    seen: list[int] = []
+    try:
+        source = FlukeSource(meter, "fluke123")
+        definition = make_definition((REF_MAIN,), max_rows=3)
+        writer = CsvLogWriter(tmp_path, definition, {"fluke123": source}, started=datetime.now().astimezone(),
+                              units={"fluke123": {"A.main": None}})
+
+        def unplug_the_meter(row: dict) -> None:
+            seen.append(row["row"])
+            if len(seen) == 1:
+                rig.port.meter_baud = 2400      # unplugged, as far as the host can tell
+
+        runner = LogRunner(definition, {"fluke123": source}, writer, on_row=unplug_the_meter)
+        assert runner.run() == "rows"
+
+        rows = csv_rows(writer)
+        assert rows[0]["fluke123.A.main"] != ""
+        assert all(row["fluke123.A.main"] == "" for row in rows[1:])
+        meta = sidecar(writer)
+        assert meta["stop_reason"] == "rows" and meta["rows"] == 3
+        errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+        assert [(e["row"], e["reading"]) for e in errors if e["row"] is not None] == [
+            (1, "fluke123.A.main"), (2, "fluke123.A.main")]
+        assert not [e for e in errors if e["row"] is None]      # nothing here ended the log
+    finally:
+        rig.port.meter_baud = 1200
+        with contextlib.suppress(Exception):
+            meter.close()
+
+
 # ---- Ctrl-C in the middle of a real Hantek read (I1) ---------------------------------------------------------
 
 @pytest.mark.parametrize("panel_first", [False, True])

@@ -67,6 +67,14 @@ class ScopeBusy(DsoError):
         super().__init__(message)
 
 
+class ServiceGone(DsoError):
+    """This program's connection to the scope service is gone, and cannot be used again.
+
+    Getting a new one is the caller's decision: a program working through the service on a schedule - a
+    log, for one - ends saying which instrument it lost rather than running on with those instruments'
+    readings missing."""
+
+
 class Preempted(DsoError):
     """This client's hold on the scope was taken over; `by` describes the new holder when known."""
 

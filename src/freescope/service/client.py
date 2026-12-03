@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from typing import Callable, Iterator
 
-from ..errors import DsoError, Preempted, ScopeTimeout
+from ..errors import DsoError, Preempted, ScopeTimeout, ServiceGone
 from .endpoint import Endpoint
 from .protocol import check_cancel, raise_for, recv_msg, register_socket, send_msg
 
@@ -79,7 +79,7 @@ class RemoteTransport:
             sock = socket.create_connection(("127.0.0.1", ep.port), timeout=5)
         except OSError as e:
             check_cancel(cancel)
-            raise DsoError(f"lost connection to the scope service: {e}") from e
+            raise ServiceGone(f"lost connection to the scope service: {e}") from e
         register_socket(sock, cancel, on_socket)
         self = cls(sock, timeout_ms, on_wait, queues=share or kind == "gui")
         self._ep = ep
@@ -143,7 +143,7 @@ class RemoteTransport:
             if self._preempted is not None:
                 raise self._preempted
             if self._closed or (self._closing and not allow_closing):
-                raise DsoError("lost connection to the scope service: connection closed")
+                raise ServiceGone("lost connection to the scope service: connection closed")
             self._in_flight += 1
         try:
             with self._lock:
@@ -182,7 +182,7 @@ class RemoteTransport:
                         raise ScopeTimeout(f"the FreeScope service did not finish {header['op']} within "
                                            f"{deadline_s:g} s of starting it") from e
                     if isinstance(e, (OSError, ValueError)):   # ConnectionError and socket.timeout are OSErrors
-                        raise DsoError(f"lost connection to the scope service: {e}") from e
+                        raise ServiceGone(f"lost connection to the scope service: {e}") from e
                     raise
             try:
                 raise_for(reply)
@@ -370,7 +370,7 @@ class RemoteTransport:
         try:
             sock = socket.create_connection(("127.0.0.1", self._ep.port), timeout=5)
         except OSError as e:
-            raise DsoError(f"lost connection to the scope service: {e}") from e
+            raise ServiceGone(f"lost connection to the scope service: {e}") from e
         header = {"op": "subscribe", "token": self._ep.token, "client_id": client_id}
         if self.protocol >= 2:
             header["protocol"] = self.protocol      # a meter's events only reach protocol-2 subscriptions
@@ -381,7 +381,7 @@ class RemoteTransport:
             sock.settimeout(None)
         except OSError as e:
             sock.close()
-            raise DsoError(f"lost connection to the scope service: {e}") from e
+            raise ServiceGone(f"lost connection to the scope service: {e}") from e
         except BaseException:
             sock.close()
             raise

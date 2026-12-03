@@ -13,7 +13,7 @@ import threading
 from collections.abc import Callable
 from typing import Literal
 
-from ...errors import DsoError, ScopeBusy
+from ...errors import DsoError, ScopeBusy, ServiceGone
 from ...service import launch
 from ...service.client import RemoteTransport
 from ...service.endpoint import Endpoint
@@ -68,7 +68,7 @@ class ServiceFlukeLink(FlukeLink):
         # scope's, and hand this program the scope's lock.
         status = launch.fetch_status(ep, protocol=2, cancel=cancel, on_socket=on_socket)
         if status is None:
-            raise DsoError("lost connection to the scope service: it did not answer")
+            raise ServiceGone("lost connection to the scope service: it did not answer")
         if status.get("protocol", 1) < 2:
             raise DsoError(_OLD_SERVICE)
         transport = RemoteTransport.connect(

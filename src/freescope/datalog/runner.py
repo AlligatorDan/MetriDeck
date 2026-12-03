@@ -35,7 +35,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping
 
-from ..errors import ScopeBusy
+from ..errors import ScopeBusy, ServiceGone
 from .definition import LogDefinition, ReadingRef
 from .sources import Source
 from .writer import CsvLogWriter, LogWriteError
@@ -118,6 +118,10 @@ class LogRunner:
         # what each instrument last said, and whether the sidecar has it yet
         self._settings: dict[str, dict[str, str]] = {}
         self._described: set[str] = set()
+        # an instrument whose connection to the service died: instrument -> what it said. The log cannot
+        # reach it again (ruling L11: a log does not pick the service back up by itself), so this ends the
+        # run after the row that lost it.
+        self._lost: dict[str, str] = {}
         # the events staged for the row being built, and the identity/settings its commit may publish
         self._events: list[tuple[str, dict]] = []
         self._metadata: list[tuple[str, object, dict[str, str]]] = []
@@ -217,6 +221,13 @@ class LogRunner:
             if self.on_row is not None:
                 self.on_row(row_info)
             self._deliver(events)
+            if self._lost:
+                # an instrument whose connection to the service went: its row is in the files, and this is
+                # where the log ends. Asking the service again is the person's to decide, not the run's.
+                instrument, why = next(iter(self._lost.items()))
+                self._notice("error", {"row": None, "instrument": instrument,
+                                       "reason": f"{why}; the log cannot reach it again"})
+                return f"failed: lost connection to {instrument}"
             self._save_waveforms(rows - 1, rows)
 
     # ---- what the instruments say once ----------------------------------------------------------------------
@@ -291,6 +302,10 @@ class LogRunner:
                     readings = source.read([ref.reading for ref in refs])
             except Exception as e:                    # noqa: BLE001 - one instrument's turn never stops the row
                 self._stage_unavailable(row, refs, _why(e))
+                if isinstance(e, ServiceGone):
+                    # the service this log works through is gone, not the instrument: no later row of this
+                    # run can reach it, and blanking its cells to the end of the log would say otherwise
+                    self._lost[instrument] = _why(e)
                 continue
             # the read worked, so this attempt is the one that may describe the instrument and move its
             # settings on; a row that fails earlier leaves neither in the log

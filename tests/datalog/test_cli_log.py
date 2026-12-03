@@ -348,6 +348,32 @@ def test_cli_log_a_failure_before_the_run_still_closes_the_log(service, tmp_path
     assert service.clients() == []
 
 
+def test_cli_log_a_service_that_goes_away_mid_run_is_a_failed_log(service, tmp_path):
+    """Ruling L11 through the command line: the service dies under a running log, and the command ends
+    saying which instrument it lost, with the error exit code every other failure of the command has. It
+    does not run on blanking that instrument to its row limit and call the result a finished log."""
+    out = tmp_path / "logs"
+    results: list = []
+    thread = threading.Thread(target=lambda: results.append(
+        run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--duration", "10", "--out", str(out))),
+        daemon=True)                # a backstop for the interpreter; --duration bounds the log itself
+    thread.start()
+    try:
+        _wait_until(lambda: any(len(p.read_text(encoding="utf-8").splitlines()) >= 2 for p in out.glob("*.csv")),
+                    "the log never wrote a row")
+        service.stop()                          # the service goes away under the running log
+        thread.join(20)
+    finally:
+        service.stop()                          # idempotent: the fixture's teardown can repeat it
+    assert not thread.is_alive(), "the log was still running 20 s after its service went away"
+    assert results and results[0].exit_code == 2, results[0].stderr if results else "the log never ran"
+    assert "failed: lost connection to hantek" in results[0].stderr, results[0].stderr
+
+    _, sidecar, events = log_files(out)
+    assert sidecar["stop_reason"] == "failed: lost connection to hantek" and sidecar["rows"] >= 1
+    assert [e["instrument"] for e in events if e["kind"] == "error" and e["row"] is None] == ["hantek"]
+
+
 def test_cli_log_fake_needs_no_service(configured, tmp_path):
     """`--fake` logs from the simulated instruments of its own: no service, no port, no hardware."""
     out = tmp_path / "logs"

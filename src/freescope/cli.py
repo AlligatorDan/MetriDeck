@@ -994,6 +994,11 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
     if reason.startswith("write error:"):
         click.echo(f"error: {reason} ({rows_done} rows written)", err=True)
         ctx.exit(2)
+    if reason.startswith("failed:"):
+        # a log that lost an instrument is not a log that finished: the reason says what it lost, and the
+        # exit code says it did not end well (ruling L11: it does not pick the service back up by itself)
+        click.echo(f"error: {reason} ({rows_done} rows written)", err=True)
+        ctx.exit(2)
     click.echo(f"{reason}: {rows_done} rows in {writer.csv_path}", err=True)
     if interrupted:
         ctx.exit(0)                                       # Ctrl-C ends a log the way it ends `watch`

@@ -7,6 +7,7 @@ import re
 from typing import Protocol
 
 from .. import hardware as hw
+from ..errors import ServiceGone
 from ..instruments.fluke.f123 import Fluke123
 from ..instruments.fluke.setup_map_123 import active_channels, decode_settings
 from ..scope import Scope
@@ -88,6 +89,8 @@ class HantekSource:
             try:
                 values = self._scope.measure(channel, *(_split_hantek(n)[1] for n in names),
                                              invalid="none")
+            except ServiceGone:                # the service is gone: not one channel's reading to lose
+                raise
             except Exception as e:               # noqa: BLE001 - only this channel's cells go empty
                 for name in names:
                     out[name] = (None, str(e))
