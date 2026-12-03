@@ -446,6 +446,42 @@ def write_log(folder, name: str, rows: int, *, started=None, kind: str | None = 
     return writer.csv_path
 
 
+@pytest.mark.parametrize("started,shown", [
+    ("2026-11-18T09:30:15", "2026-11-18 09:30:15"),          # an older sidecar: a bare wall time
+    ("2026-11-18T09:30:15-05:00", "2026-11-18 09:30:15"),    # today's: the same face, and which offset it had
+    ("2026-11-18T14:30:15+00:00", "2026-11-18 14:30:15"),
+    ("not a time", ""),
+])
+def test_the_library_still_reads_a_start_time_that_never_said_its_offset(started, shown):
+    """Logs written before the writers started saying which offset their wall time had are still listed, and
+    still show the face they recorded: what changed is that two of them can now be put in order."""
+    assert lt.log_time_label(started) == shown
+
+
+def test_logs_are_listed_by_when_they_happened(rig):
+    """`10:00+05:00` happened five hours before `09:00-05:00`, whatever the two faces say - so the listing
+    compares instants, not the sidecar's text. A sidecar that never gave an offset is read as this machine's
+    own clock, which is the only claim a bare face ever made, and one that gives no readable time at all is
+    left to sort last instead of stopping the listing."""
+    later = write_log(rig.cfg.logs_dir, "Earlier face, later instant", 2,
+                      started=datetime.fromisoformat("2026-11-18T09:00:00-05:00"))
+    earlier = write_log(rig.cfg.logs_dir, "Later face, earlier instant", 2,
+                        started=datetime.fromisoformat("2026-11-18T10:00:00+05:00"))
+    legacy = write_log(rig.cfg.logs_dir, "Never said", 2, started=datetime(2026, 11, 18, 9, 30, 15))
+    rig.tab.refresh()
+
+    t = rig.tab.logs_table
+    listed = [t.item(r, 1).text() for r in range(t.rowCount())]
+    assert set(listed) == {"Earlier face, later instant", "Later face, earlier instant", "Never said"}
+    # the two that said: the one whose face reads earlier is the one that happened later
+    first, second = listed.index("Earlier face, later instant"), listed.index("Later face, earlier instant")
+    assert first < second
+    assert t.item(first, 0).data(Qt.UserRole) == str(later)
+    assert t.item(second, 0).data(Qt.UserRole) == str(earlier)
+    assert lt.log_sort_key("2026-11-18T10:00:00+05:00") < lt.log_sort_key("2026-11-18T09:00:00-05:00")
+    assert legacy.name.startswith("2026-11-18_093015")      # its bare face, read as this machine's clock
+
+
 def test_library_lists_gui_and_cli_logs(rig):
     """Every log in the logs folder is listed, whoever wrote it - the desk's Log tab, the CLI, a TrendPlot
     download - and a log that never reached a row is listed too."""

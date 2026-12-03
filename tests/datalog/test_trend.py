@@ -15,6 +15,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
@@ -334,8 +335,9 @@ def test_keeps_meter_time_when_unsynced(tmp_path):
     path = save(meter, tmp_path, "A", pc_now=START, notices=told)
 
     rows = table(path)
-    assert [datetime.fromisoformat(row[0]) for row in rows[1:]] == [
-        local(START), local(START + timedelta(seconds=1))]
+    times = [datetime.fromisoformat(row[0]) for row in rows[1:]]
+    assert times == [START, START + timedelta(seconds=1)]      # the meter's own faces, and nothing else
+    assert all(when.tzinfo is None for when in times)          # no offset made up from this computer
     meta = sidecar(path)
     assert meta["time_source"] == "meter" and meta["meter_minus_pc_s"] == 1234.0
     assert told == ["the meter clock is off by 20 min 34 s; times are the meter's"]
@@ -634,6 +636,170 @@ def test_ctrl_c_during_a_close_does_not_replace_the_first_failure(tmp_path, monk
     assert list(tmp_path.iterdir()) == []
 
 
+# ---- the clock across a DST change ---------------------------------------------------------------------------
+
+try:
+    NEW_YORK = ZoneInfo("America/New_York")            # a zone with both changes, for the two tests below
+except Exception:  # noqa: BLE001 - a machine with no tz database cannot run them
+    NEW_YORK = None
+
+FALL_BACK = datetime(2026, 11, 1, 1, 0)                # 02:00 EDT becomes 01:00 EST: an hour happens twice
+SPRING = datetime(2026, 3, 8, 2, 0)                    # 02:00 EST is skipped: an hour never happens
+
+
+@pytest.mark.skipif(NEW_YORK is None, reason="needs the tz database to name a zone that changes clock")
+def test_a_record_across_the_hour_that_happens_twice(tmp_path):
+    """A meter that does not change its own clock keeps counting while this computer's wall time goes back an
+    hour, so the two faces can read the same while their instants are an hour apart. The reconstruction is
+    anchored to the PC's own aware reading and moved by what the meter's face says the samples were apart, so
+    the rows are instants 120 s apart - not 3,720, which is what putting each face in this machine's zone
+    makes of them."""
+    a = record("A", step_s=120.0, meter_start=datetime(2026, 11, 1, 1, 59), minimum=[1.0, 2.0],
+               maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), datetime(2026, 11, 1, 2, 1))     # the meter's face, still counting
+    pc = datetime(2026, 11, 1, 2, 1, tzinfo=NEW_YORK)                     # 02:01 EST: the second 02:01
+
+    path = save(meter, tmp_path, "A", pc_now=pc)
+
+    times = [datetime.fromisoformat(row[0]) for row in table(path)[1:]]
+    assert [t.utcoffset() for t in times] == [timedelta(hours=-5), timedelta(hours=-5)]
+    assert (times[1] - times[0]).total_seconds() == 120.0
+    assert [row[1] for row in table(path)[1:]] == ["0.0", "120.0"]        # the meter's own spacing, kept
+    assert sidecar(path)["time_source"] == "pc"                           # the faces did agree
+
+
+@pytest.mark.skipif(NEW_YORK is None, reason="needs the tz database to name a zone that changes clock")
+def test_a_record_that_reaches_the_hour_that_never_happened_is_the_meter_s(tmp_path):
+    """The hour this computer skipped is a wall time the meter may well report - and then its face and this
+    computer's are an hour apart, which the sync rule refuses to invent a bridge over. The rows keep the
+    meter's own times, with no offset bolted onto them, and say so: `elapsed_s` is the part that is true."""
+    a = record("A", step_s=120.0, meter_start=datetime(2026, 3, 8, 1, 59), minimum=[1.0, 2.0],
+               maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), datetime(2026, 3, 8, 2, 1))      # 02:01 on the meter's face
+    pc = datetime(2026, 3, 8, 3, 1, tzinfo=NEW_YORK)                      # this computer jumped to 03:01
+    told: list[str] = []
+
+    path = save(meter, tmp_path, "A", pc_now=pc, notices=told)
+
+    assert [row[0] for row in table(path)[1:]] == ["2026-03-08T01:59:00.000", "2026-03-08T02:01:00.000"]
+    assert [row[1] for row in table(path)[1:]] == ["0.0", "120.0"]
+    meta = sidecar(path)
+    assert meta["time_source"] == "meter" and meta["meter_minus_pc_s"] == -3600.0
+    assert told == ["the meter clock is off by 1 h 0 min 0 s; times are the meter's"]
+
+
+def test_an_unsynced_time_carries_no_offset_the_meter_never_reported(tmp_path):
+    """A row whose time is the meter's own is written as the meter says it: an offset belongs to a zone, and
+    the meter was never asked which one it thinks it is in. `time_source: "meter"` and the notice say whose
+    wall clock these faces came from."""
+    a = record("A", step_s=1.0, meter_start=START, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), START + timedelta(minutes=20, seconds=34))
+
+    path = save(meter, tmp_path, "A", pc_now=START)
+
+    assert [row[0] for row in table(path)[1:]] == [f"{START.isoformat()}.000",
+                                                   f"{(START + timedelta(seconds=1)).isoformat()}.000"]
+    assert not datetime.fromisoformat(table(path)[1][0]).tzinfo
+
+
+def test_a_stat_date_the_record_never_reached_is_marked_as_inferred(tmp_path):
+    """A statistic is only seconds since midnight, so its date comes from the clock read: the plan's
+    one-midnight rule. A record that spans midnight can confirm that rule for the times of day it actually
+    covers, and says nothing about the rest - so the sidecar keeps the raw seconds and says which of the two
+    it is, rather than leaving a date that might be a day off looking as sure as one the rows prove."""
+    a = record("A", step_s=3600.0, meter_start=datetime(2026, 11, 29, 23, 0),
+               minimum=[1.0, 2.0, 3.0], maximum=[2.0, 3.0, 4.0])          # 23:00 to 01:00, over midnight
+    meter = FakeMeter({"A": a}, stats(A_max=3.0, A_max_time=84600.0,      # 23:30: inside the record
+                                      A_min=1.0, A_min_time=72000.0),     # 20:00: the record never says when
+                        datetime(2026, 11, 30, 2, 0))
+
+    meta = sidecar(save(meter, tmp_path, "A", pc_now=datetime(2026, 11, 30, 2, 0)))
+
+    assert meta["stats"]["A"]["max"]["meter_seconds_since_midnight"] == 84600.0
+    assert meta["stats"]["A"]["max"]["date_verified"] is True
+    assert meta["stats"]["A"]["min"]["meter_seconds_since_midnight"] == 72000.0
+    assert meta["stats"]["A"]["min"]["date_verified"] is False
+    assert datetime.fromisoformat(meta["stats"]["A"]["max"]["time"]) == local(datetime(2026, 11, 29, 23, 30))
+
+
+def a_repeated_pc_face() -> datetime | None:
+    """A wall time this computer's own clock reads twice - the hour a fall-back hands back - or None when this
+    machine's clock never changes. `datetime.now()` reads that hour twice without saying which time round it
+    is, which is what the test below is about. An hour the clock skips is a different thing: its two readings
+    come back as different faces, and the test named for the hour that never happened covers that one."""
+    for day in range(1, 366):
+        for hour in range(24):
+            face = datetime(2026, 1, 1) + timedelta(days=day - 1, hours=hour, minutes=30)
+            first, second = face.astimezone(), face.replace(fold=1).astimezone()
+            if (first.utcoffset() != second.utcoffset()
+                    and first.replace(tzinfo=None) == second.replace(tzinfo=None) == face):
+                return face
+    return None
+
+
+REPEATED_PC_FACE = a_repeated_pc_face()
+
+
+@pytest.mark.skipif(REPEATED_PC_FACE is None, reason="this machine's clock never repeats an hour")
+def test_a_pc_reading_in_the_hour_its_own_clock_repeats_keeps_the_meter_s_times(tmp_path):
+    """The hour this computer's clock change hands back is one reading of its own wall clock that cannot be
+    tied to one instant: `datetime.now()` says 01:30 twice in a night and does not say which time round. The
+    meter's face and this computer's agree exactly, so nothing else here can tell the two apart either, and an
+    hour is far too much to pick by guesswork: the rows keep the meter's own times and say so, with
+    `elapsed_s` - which neither clock has to be believed for - carrying the spacing."""
+    a = record("A", step_s=120.0, meter_start=REPEATED_PC_FACE, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), REPEATED_PC_FACE)          # the two faces read the same
+    told: list[str] = []
+
+    path = save(meter, tmp_path, "A", pc_now=REPEATED_PC_FACE, notices=told)
+
+    assert [row[0] for row in table(path)[1:]] == [
+        f"{REPEATED_PC_FACE.isoformat()}.000", f"{(REPEATED_PC_FACE + timedelta(seconds=120)).isoformat()}.000"]
+    assert [row[1] for row in table(path)[1:]] == ["0.0", "120.0"]
+    meta = sidecar(path)
+    assert meta["time_source"] == "meter" and meta["meter_minus_pc_s"] == 0.0
+    assert meta["time_reason"] == "this computer's clock was in the hour its own clock change repeats"
+    assert told == ["this computer's clock was in the hour its own clock change repeats; times are the meter's"]
+
+
+def test_a_log_says_whose_clock_its_times_came_from(tmp_path):
+    """`time_source` on its own leaves a reader guessing when the two clocks agreed but the times are still
+    the meter's: the sidecar says why in the same words the notice uses, and the journal keeps that line."""
+    a = record("A", step_s=1.0, meter_start=START, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    off = FakeMeter({"A": a}, stats(), START + timedelta(minutes=20, seconds=34))
+
+    meta = sidecar(save(off, tmp_path, "A", pc_now=START))
+
+    assert meta["time_reason"] == "the meter clock is off by 20 min 34 s"
+
+
+def test_a_log_says_when_its_times_are_the_computer_s(tmp_path):
+    """The ordinary case is worth saying too: a reader comparing this log with a capture should not have to
+    work out from `meter_minus_pc_s` whose timeline the times sit on."""
+    a = record("A", step_s=1.0, meter_start=START, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(), START + timedelta(seconds=10))
+
+    meta = sidecar(save(meter, tmp_path, "A", pc_now=START))
+
+    assert meta["time_source"] == "pc" and meta["time_reason"] is None
+
+
+def test_a_log_says_when_it_started_as_an_instant(tmp_path):
+    """A log's own start and stop are this computer's instants, offset and all, as the live writer writes
+    them: two logs in one folder are compared by when they happened, and a bare wall time is not comparable
+    once this computer's clock changes. The meter's own fields - the first pair's time, a statistic's time
+    when the clocks disagree - stay the meter's naive faces, which is what they are."""
+    a = record("A", step_s=1.0, meter_start=START, minimum=[1.0, 2.0], maximum=[2.0, 3.0])
+    meter = FakeMeter({"A": a}, stats(A_max=1.0, A_max_time=3600.0), START + timedelta(minutes=20, seconds=34))
+
+    meta = sidecar(save(meter, tmp_path, "A", pc_now=START))
+
+    assert datetime.fromisoformat(meta["started"]) == local(START)
+    assert datetime.fromisoformat(meta["stopped"]).tzinfo is not None
+    assert meta["channels"]["A"]["meter_start"] == START.isoformat()      # the meter's face, unchanged
+    assert not datetime.fromisoformat(meta["stats"]["A"]["max"]["time"]).tzinfo
+
+
 # ---- the statistics -----------------------------------------------------------------------------------------
 
 def test_stats_across_midnight(tmp_path):
@@ -678,7 +844,9 @@ def test_a_statistic_the_meter_does_not_show(tmp_path):
     meta = sidecar(save(meter, tmp_path, "A"))
 
     assert meta["stats"]["A"]["max"]["value"] == 1.0
-    assert meta["stats"]["A"]["avg"] == {"value": None, "meter_seconds_since_midnight": None, "time": None}
+    assert meta["stats"]["A"]["max"]["date_verified"] is False     # 01:00 since midnight, a sample at 09:00
+    assert meta["stats"]["A"]["avg"] == {"value": None, "meter_seconds_since_midnight": None, "time": None,
+                                         "date_verified": False}   # nothing to verify, and nothing to infer
 
 
 # ---- the sidecar's shape (the format-1 envelope every log shares) ------------------------------------------

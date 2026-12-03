@@ -80,6 +80,20 @@ def log_time_label(started: object) -> str:
         return ""
 
 
+def log_sort_key(started: object) -> float:
+    """A log sidecar's `started` as the instant it means, which is what the Library lists logs by.
+
+    A sidecar written today says which offset its wall time had; an older one does not, and a bare face can
+    only be this machine's own clock. Text cannot order the two: `2026-11-18T10:00:00+05:00` is five hours
+    *before* `2026-11-18T09:00:00-05:00` and sorts after it. A sidecar whose time cannot be read at all sorts
+    last rather than taking the listing down with it."""
+    try:
+        when = datetime.fromisoformat(str(started))
+    except (TypeError, ValueError):
+        return 0.0
+    return (when if when.tzinfo is not None else when.astimezone()).timestamp()
+
+
 def log_sidecar(path: Path) -> dict | None:
     """One log's sidecar, read and checked over: None when it is not one the Library can list.
 
@@ -430,7 +444,7 @@ class LibraryTab(QWidget):
             if data is None:
                 continue                                    # not a log's sidecar, or not one we can list
             found.append((data["started"], data, sidecar))
-        found.sort(key=lambda entry: entry[0], reverse=True)
+        found.sort(key=lambda entry: log_sort_key(entry[0]), reverse=True)
         t = self.logs_table
         t.setRowCount(len(found))
         for r, (_started, data, sidecar) in enumerate(found):
