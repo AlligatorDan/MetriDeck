@@ -530,7 +530,7 @@ freescope-cli --json log --read fluke123:A.main --every 5 --rows 20    # one JSO
 | `--every S` | seconds between rows (default 1, or the preset's). It is a **requested** cadence: see the measured costs below |
 | `--duration 2h\|90m\|30s` | stop after this long; a row never starts after the deadline |
 | `--rows N` | stop after N rows (with `--duration`, whichever comes first) |
-| `--waveform-every N` | also capture a waveform every N rows, into the Library, filed under the log |
+| `--waveform-every N` | also capture a waveform every N rows, into the Library, filed under the log. One instrument supplies it: the **first instrument the log's readings name**, so a scope-plus-meter log captures the scope unless its meter reading is listed first. If that instrument cannot be had, that row's waveform is skipped and the journal says so |
 | `--name NAME` | the log's name, used in its file names (default `log`) |
 | `--out DIR` | where the log goes. Default: the log folder in the desk settings (`Documents\FreeScope\logs` unless you changed it) |
 | `--preset FILE` / `--save-preset FILE` | start from / write a saved definition; the options above override a preset |

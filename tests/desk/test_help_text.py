@@ -1,0 +1,103 @@
+"""What the in-app help and the README promise about logging.
+
+Prose, but prose a person acts on: a final review found sentences describing a different program from the
+one on screen - a button said to appear when it is only ever greyed out, a meter recording whose times are
+the PC's when its clock is synced said to be the meter's own, a log folder said to be fixed when `logs_dir`
+moves it, and a waveform whose supplying instrument nobody named. Each claim is checked here, in the
+sentence that has to carry it, so it cannot drift back out.
+"""
+from __future__ import annotations
+
+import importlib
+import re
+from pathlib import Path
+
+import pytest
+
+from freescope.desk.window import help_html
+
+README = Path(__file__).resolve().parents[2] / "README.md"
+
+
+@pytest.fixture(autouse=True)
+def no_instruments(monkeypatch):
+    """Nothing here opens anything: these tests read two files, and a test that started reaching for a COM
+    port or a VISA resource would be a test that stopped reading them."""
+
+    def refuse(what: str):
+        def blocked(*args, **kwargs):
+            raise AssertionError(f"test tried to use {what}: {args} {kwargs}")
+        return blocked
+
+    for module_name, attribute, what in (
+            ("pyvisa", "ResourceManager", "pyvisa: a USB/VISA scan or open"),
+            ("serial", "Serial", "pyserial: a COM port")):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        monkeypatch.setattr(module, attribute, refuse(what))
+
+
+def _plain(html: str) -> str:
+    """Help markup as plain text: tags and runs of whitespace gone, so a claim can be looked for whatever
+    it is wrapped in."""
+    return " ".join(re.sub(r"<[^>]+>", " ", html).split())
+
+
+def _bullet(*words: str) -> str:
+    """The help's entry about something - the whole list item, since that is the unit this help is written
+    in - as plain text. Every `words` must appear in it, so the entry being read is the one being asked
+    about: the meter's `Download recording` and the Log tab's are not the same claim."""
+    entries = [_plain(li) for li in re.findall(r"<li>(.*?)</li>", help_html(), flags=re.S)]
+    found = [li for li in entries if all(w in li for w in words)]
+    assert found, f"the help has no entry about {' + '.join(words)}"
+    return " ".join(found)
+
+
+def test_the_download_button_is_greyed_out_rather_than_gone():
+    """`Download recording` is always on the meter panel and disabled with the reason in its tooltip until
+    the meter says a recording is running. Saying it appears only then sends people looking for a button
+    that is sitting there greyed out at them."""
+    about = _bullet("Download recording", "TrendPlot")
+    assert re.search(r"greyed out|disabled", about), about
+    assert "appears when" not in about, about
+
+
+def test_a_downloaded_recording_says_whose_clock_its_times_are():
+    """A meter whose clock has been synced is one the desk knows the time of, and its recording is written
+    with times lined up with this PC; only an unsynced meter's recording keeps the meter's own face, and the
+    panel warns when that is the case. The help named one clock and no warning."""
+    about = _bullet("Download recording", "TrendPlot")
+    lowered = about.lower()
+    assert "sync" in lowered, about
+    assert "pc" in lowered, about
+    assert re.search(r"meter's own", about), about
+    assert re.search(r"warn|says", about), about
+
+
+def test_the_log_folder_the_help_names_is_a_default():
+    """`logs_dir` in the desk settings moves the log folder. The help tells people where their log is and
+    names the default as if it were the only place one can go."""
+    about = _bullet("three files")
+    assert "logs_dir" in about, about
+
+
+def test_the_readme_says_which_instrument_a_logged_waveform_comes_from():
+    """A log of a scope and a meter captures one instrument per waveform: the first one its readings name.
+    The option's own line has to say that, and what happens when that instrument cannot be had, or nobody
+    can tell afterwards which file is whose."""
+    rows = [line for line in README.read_text(encoding="utf-8").splitlines()
+            if line.startswith("| `--waveform-every")]
+    assert rows, "the README's option table has no --waveform-every row"
+    lowered = rows[0].lower()
+    assert re.search(r"first instrument", lowered), rows[0]
+    assert "reading" in lowered, rows[0]
+    assert "skip" in lowered or "note" in lowered, rows[0]
+
+
+def test_the_help_says_the_same_about_its_waveforms_field():
+    """The Log tab's `Waveforms` field is the same rule as the CLI's option, and says the same thing."""
+    about = _bullet("Waveforms")
+    assert re.search(r"first instrument", about.lower()), about
+    assert "reading" in about.lower(), about
