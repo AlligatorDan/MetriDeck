@@ -112,6 +112,19 @@ class _Refused(ProtocolError):
     """`identify_only`: something answered `ID` with a refusal."""
 
 
+def _block_parts(command: str) -> tuple[str, ...]:
+    """Which blocks the answer to this command holds, in the order it holds them. Only `QW` answers blocks,
+    and its modifier says how much of the trace is coming: `QW <n>` is administration then samples, `QW <n>,S`
+    the administration block alone and `QW <n>,V` the samples alone (190 reference p. 41)."""
+    name, _, argument = command.partition(" ")
+    modifier = argument.partition(",")[2].strip().upper() if name.upper() == "QW" else ""
+    if modifier == "S":
+        return ("administration",)
+    if modifier == "V":
+        return ("sample",)
+    return ("administration", "sample")
+
+
 class FlukeLink(Protocol):
     """Everything the meter model needs from a connection to a meter."""
 
@@ -177,6 +190,7 @@ class SerialLink:
         self._reply_kind: Reply | None = None
         self._reply_acked = False
         self._reply_started = False
+        self._reply_parts: tuple[str, ...] = ()     # the blocks a BLOCKS reply was asked for, in order
         self._settle_end: float | None = None       # when the meter may be spoken to again after an action
 
     def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
@@ -306,8 +320,9 @@ class SerialLink:
         return self._uncertain
 
     def close(self) -> None:
-        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged, and
-        `unrestored` says why.
+        """Leave the meter at the speed the port was opened at - 1200 baud, or the one speed of a meter that
+        has only that one - and close the port. A baud that cannot be restored is logged, and `unrestored`
+        says why.
 
         Ctrl-C does not cut this short: the restore starts again from wherever it was interrupted (the
         link's state says how far the meter got), the port is closed, and then the first Ctrl-C is raised.
@@ -325,7 +340,7 @@ class SerialLink:
                 break
             else:
                 self.unrestored = "interrupted too often"
-                log.warning("%s: interrupted too often to restore 1200 baud", self._who)
+                log.warning("%s: interrupted too often to restore %d baud", self._who, self._power_on_baud)
         finally:
             for _ in range(_HELD_INTERRUPTS + 1):
                 try:
@@ -340,22 +355,25 @@ class SerialLink:
             raise held
 
     def _restore_default_baud(self) -> None:
+        """Back to the speed the meter was opened at: 1200 for a meter that is moved to a transfer speed with
+        `PC`, and the profile's own speed for one that has only that speed and no `PC` to move it."""
         if self._uncertain:
             if not self._recovery_failed:           # one bounded recovery per failure
                 self._recover()
-        elif self._confirmed_baud not in (None, DEFAULT_BAUD):
-            self._set_baud(DEFAULT_BAUD)            # recovers if the PC is cut off or goes unanswered
+        elif self._confirmed_baud not in (None, self._power_on_baud):
+            self._set_baud(self._power_on_baud)     # recovers if the PC is cut off or goes unanswered
 
     def _restore_for_close(self) -> str | None:
-        """`close()`'s restore: None once the meter is known to be at 1200 baud (or was never moved from it),
-        else why that is not known. A meter that still answers gets one more try, after ESC: it may only have
-        refused a good `PC 1200`."""
+        """`close()`'s restore: None once the meter is known to be at the speed it was opened at (or was never
+        moved from it), else why that is not known. A meter that still answers gets one more try, after ESC: it
+        may only have refused a good `PC 1200`."""
         why, error = self._try_restore()
         if why is not None and not self._recovery_failed:       # (that flag: it does not answer at all)
             self._abort(_PAUSE_S)
             why, error = self._try_restore()
         if why is not None:
-            log.warning("%s: could not restore 1200 baud: %s", self._who, why, exc_info=error)
+            log.warning("%s: could not restore %d baud: %s", self._who, self._power_on_baud, why,
+                        exc_info=error)
         return why
 
     def _try_restore(self) -> tuple[str | None, Exception | None]:
@@ -365,9 +383,10 @@ class SerialLink:
             self._restore_default_baud()
         except Exception as e:  # noqa: BLE001 - the port is closed whatever went wrong
             failure = e
-        if not self._uncertain and self._confirmed_baud in (None, DEFAULT_BAUD):
+        if not self._uncertain and self._confirmed_baud in (None, self._power_on_baud):
             return None, None
-        return ("no reply proved the meter is at 1200 baud" if failure is None else str(failure)), failure
+        named = f"no reply proved the meter is at {self._power_on_baud} baud"
+        return (named if failure is None else str(failure)), failure
 
     def resync(self) -> None:
         """Find the speed the meter is at (after a reset or default setup), then go to the transfer baud. A
@@ -487,6 +506,7 @@ class SerialLink:
         if retry_unanswered is None:
             retry_unanswered = retry_rejected
         self._reply_kind, self._reply_acked, self._reply_started = reply, False, False
+        self._reply_parts = _block_parts(name) if reply is Reply.BLOCKS else ()
         settles = name.split(" ")[0] in _SETTLING_COMMANDS
         if settles:
             self._settle_end = None
@@ -687,30 +707,42 @@ class SerialLink:
         return line[:-1]
 
     def _read_blocks(self, deadline: float) -> bytes:
+        """The blocks of a `QW` reply, read in the order that request asked for. A block's header byte is
+        checked against the kind of block it is before a single byte of its length is waited for, because the
+        byte does not say how wide that length is: a 190 answers header byte 144 for an administration block
+        and for a sample block, at 2 bytes and at 4 (appendix F, ruling R6). A byte the expected kind never
+        carries is refused naming it, rather than read at the wrong width and looked for again later."""
         widths = waveform_framing(self.profile.framing)
+        parts = self._reply_parts
         out = bytearray()
-        for part in range(2):                     # administration and samples, or one of them
-            head = self._read(3, deadline)        # `#0` and the block's header byte, which says its kind
+        for index, kind in enumerate(parts):
+            head = self._read(3, deadline)        # `#0` and the block's header byte
             if head[:2] != b"#0":
                 raise ProtocolError("Fluke returned an invalid waveform block header")
-            kind = "sample" if part or head[2] not in widths.admin_headers else "administration"
+            headers = widths.admin_headers if kind == "administration" else widths.sample_headers
+            if head[2] not in headers:
+                other = "sample" if kind == "administration" else "administration"
+                if head[2] in (widths.sample_headers if other == "sample" else widths.admin_headers) \
+                        and len(parts) > 1 and not index:
+                    # The byte is one the other kind of block carries, and both were asked for: the meter has
+                    # answered with one block instead of two, which is what that reads as.
+                    raise ProtocolError(f"{self._who} sent only part of the waveform it was asked for: it "
+                                        f"started with its {other} block")
+                raise ProtocolError(f"Fluke waveform {kind} block header byte {head[2]} is not one framing "
+                                    f"{widths.name!r} returns for {'an' if kind[0] in 'aeiou' else 'a'} "
+                                    f"{kind} block")
             width = widths.admin_length_bytes if kind == "administration" else widths.sample_length_bytes
             field = self._read(width, deadline)
-            if (kind == "administration" and width != widths.sample_length_bytes
-                    and int.from_bytes(field, "big") != widths.admin_length):
-                # A header byte both kinds of block can carry - a 190 answers 144 for either - and not the
-                # administration block's fixed length: this is a sample block, whose length is wider, and what
-                # was read is its first bytes. `split_waveform` below checks the reading against the whole
-                # reply, so a block that only looked like an administration block cannot pass.
-                field += self._read(widths.sample_length_bytes - width, deadline)
-                kind = "sample"
-            body = self._read(int.from_bytes(field, "big") + 1, deadline)     # data and checksum
-            end = self._read(1, deadline)
-            out += head + field + body + end
-            if end != b",":
-                break
+            out += head + field
+            out += self._read(int.from_bytes(field, "big") + 1, deadline)     # data and checksum
+            separator = self._read(1, deadline)   # `,` before the next block, CR after the last one
+            if index + 1 < len(parts) and separator != b",":
+                raise ProtocolError(f"{self._who} sent only part of the waveform it was asked for: its "
+                                    f"{parts[index + 1]} block is missing")
+            out += separator
         payload = bytes(out)
-        split_waveform(payload, framing=self.profile.framing)     # headers, checksums, separators
+        # The same reading checked again whole: checksums, the separator and the terminator.
+        split_waveform(payload, framing=self.profile.framing, parts=parts)
         return payload
 
     def _read_setup(self, deadline: float) -> bytes:
@@ -853,9 +885,11 @@ class SerialLink:
             raise
 
     def _recover(self) -> None:
-        """The meter's speed is unknown: find it, and bring it back to 1200 baud. An ID that goes unanswered
-        is asked once more, after ESC (the meter now and then misses a command), before the next speed."""
-        speeds = (self._confirmed_baud, self._requested_baud, self._power_on_baud)
+        """The meter's speed is unknown: find it, and bring it back to the speed this session opened the port
+        at. An ID that goes unanswered is asked once more, after ESC (the meter now and then misses a command),
+        before the next speed. A meter with one speed is looked for at that speed and only that speed: it has
+        no `PC`, so nothing this link sent could have left it anywhere else."""
+        speeds = self._speeds_to_try((self._confirmed_baud, self._requested_baud, self._power_on_baud))
         for baud in dict.fromkeys(speed for speed in speeds if speed):
             for _ in range(2):
                 try:

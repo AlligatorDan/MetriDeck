@@ -41,8 +41,9 @@ A `<float>` is a 2-byte signed mantissa (most significant byte first) and a 1-by
 
 The sample block's fields: `<sample_format>` (1 byte: bit 7 signed, bits 6-4 the combination, bits
 2-0 the width of one value), then `<overload>`, `<underload>` and `<invalid>` at that width, then
-`<nbr_of_samples>` as 2 bytes, then that many samples (for `100` pairs, for `110` triplets), then
-the checksum byte: the sum of everything after the length.
+`<nbr_of_samples>` as 2 bytes, then that many steps - one sample for `000`, a min/max pair for `100`,
+a min/max/average triplet for `110`, and for `111` a pair, or a triplet when the request was for a
+TrendPlot trace (Appendix G, p. 76) - then the checksum byte: the sum of everything after the length.
 
 ## `qw10_scope.bin` - input A's scope trace (`QW 10`)
 
@@ -65,19 +66,22 @@ Administration: `trace_result` 2 (the TrendPlot bit), V against s, 8 x 10 divisi
 x_resolution 1 ms per step, `y_at_0` -0.4 V, `x_at_0` 0, stamped 2012-03-14 10:11:12.
 
 Samples: format `0xE2` - 16-bit signed `110` triplets, which page 41 says a Series II sends in
-TrendPlot mode ("min/max/average data in 16-bit values"). Markers as above. Count 3 triplets:
+TrendPlot mode ("min/max/average data in 16-bit values"). Markers as above. Count 3 steps, written
+in the order Appendix F names the combination and Appendix G's interpreter reads it: minimum,
+maximum, average (pp. 68, 76).
 
-| step | minimum | average | maximum |
+| step | minimum | maximum | average |
 |---|---|---|---|
-| 1 | -2000 (-2.0 V) | 500 (0.5 V) | 3000 (3.0 V) |
-| 2 | -1000 (-1.0 V) | 0 | 1000 (1.0 V) |
+| 1 | -2000 (-2.0 V) | 3000 (3.0 V) | 500 (0.5 V) |
+| 2 | -1000 (-1.0 V) | 1000 (1.0 V) | 0 |
 | 3 | -32768 (invalid) | -32768 (invalid) | -32768 (invalid) |
 
 Step 3 is the invalid marker: a step the meter has not filled.
 
-The order within a triplet is an **assumption to verify on hardware**. Appendix F names the combination
-"Min/Max/Average trace samples" (p. 68) and Appendix G's own comment calls such a trace "minimum, maximum,
-and average waveform points" (p. 70), while the note on `<nbr_of_samples>` in the same appendix counts
-"Min/Average/Max sample triplets" (p. 68). The profile names its step `min_avg_max`, so these fixtures put
-the average between the minimum and the maximum - the only order in which the middle value can lie between
-the other two.
+The order of the three values inside a step is not something FreeScope has to guess right: `trend()`
+takes a step's minimum and maximum as its smallest and largest value, and an average always lies
+between them, so the same numbers come out either way. The reference is not consistent about the
+order - Appendix F names the combination "Min/Max/Average trace samples" and Appendix G's own
+interpreter reads it that way (pp. 68, 76), while the note on `<nbr_of_samples>` in the same
+appendix counts "Min/Average/Max sample triplets" (p. 68). These fixtures write the first of the
+two, which is what the simulator sends as well.

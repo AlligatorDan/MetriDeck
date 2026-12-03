@@ -26,9 +26,9 @@ import numpy as np
 
 from ...errors import DsoError, FlukeRejected, ProtocolError
 from ...waveform import Capture, Trace
-from .codec import (Framing, WAVEFORM_FRAMINGS, SampleBlock, SetupNode, TraceAdmin, decode_admin, decode_epson,
-                    decode_samples, explain_error, parse_reading, parse_reading_table, parse_setup, png_bytes,
-                    sample_mask, setup_text, split_waveform, status_flags)
+from .codec import (Framing, WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
+                    decode_epson, decode_samples, explain_error, parse_reading, parse_reading_table, parse_setup,
+                    png_bytes, sample_mask, setup_text, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
 from .profiles import FlukeProfile
 from .setup_map_123 import decode_positions, decode_scales, decode_settings
@@ -93,6 +93,23 @@ class TrendRecord:
     minimum: np.ndarray             # float; NaN (at both ends) where the meter has no value
     maximum: np.ndarray
     meter_stamp: datetime | None = None     # the record's own stamp: the time of its newest pair
+
+
+@dataclass(frozen=True)
+class Reading:
+    """One reading as the meter answered it: its value, and what the meter says that value is.
+
+    `source` is the input the meter reports for it, which is the point for a model that names its readings by
+    display slot (a 190 Series II's R1-R4): FreeScope does not choose what is in a slot, the meter does. A
+    model that names its readings by input (a 123's "A.main") carries the same answer in its name. `unit` and
+    `valid` are what the model's slot table reports; a model with no slot table has neither to report, so they
+    are None and True."""
+
+    name: str
+    value: float | None
+    source: str
+    unit: str | None = None
+    valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -387,20 +404,66 @@ class FlukeScopeMeter:
         named = tuple(name for name in self.profile.reading_fields if name.endswith((".main", ".sub")))
         return named or tuple(self.profile.reading_fields)
 
+    def _slot_sources(self) -> dict[int, ReadingInfo]:
+        """What `QM` with no numbers says about every reading this meter has, by reading number: which input
+        is in each display slot, in what unit, and whether the meter has a valid value for it (190 reference
+        pp. 29-31)."""
+        return {info.number: info for info in parse_reading_table(self._line("QM"))}
+
     def reading_sources(self) -> dict[str, str]:
         """Which input each of this meter's readings reads, keyed by the profile's reading names.
 
         A model that names its readings by input (a 123's "A.main") is answered from the name, and nothing is
         sent. A model that names them by display slot (a 190 Series II's R1-R4) cannot be answered that way -
         the meter, not FreeScope, chooses what is in each slot - so its `QM` reply with no numbers is asked
-        for, which reports the source of every reading it has (190 reference pp. 29-31). A slot the meter does
-        not report is left out: there is no reading there to name."""
+        for. A slot the meter does not report is left out: there is no reading there to name.
+
+        `readings_with_sources()` is the same answer together with the values."""
         fields, inputs = self.profile.reading_fields, self.profile.inputs
         if all(name.partition(".")[0] in inputs for name in fields):
             return {name: name.partition(".")[0] for name in fields}
-        sources = {info.number: _READING_SOURCES.get(info.source, f"source {info.source}")
-                   for info in parse_reading_table(self._line("QM"))}
+        sources = {number: _READING_SOURCES.get(info.source, f"source {info.source}")
+                   for number, info in self._slot_sources().items()}
         return {name: sources[number] for name, number in fields.items() if number in sources}
+
+    def readings_with_sources(self) -> dict[str, Reading]:
+        """Every reading this meter has, each with the input the meter says it reads.
+
+        One acquisition, so a value and the source the meter gives it cannot come from two different states of
+        the meter: the readings are held, and for a model that names its readings by display slot its slot
+        table is asked for once and the values after it. A slot the meter does not report at all is left out;
+        one it reports and then refuses a value for comes back with no value and `valid=False`, as in
+        `readings()`. The statistics that exist only while TrendPlot runs are asked for only while it runs.
+
+        A model that names its readings by input (a 123) is not asked what it is reading: the name says so,
+        and its `QM <no>` reply carries neither unit nor validity flag."""
+        fields, inputs = self.profile.reading_fields, self.profile.inputs
+        by_input = all(name.partition(".")[0] in inputs for name in fields)
+        with self.hold():
+            if by_input:
+                every, plain = tuple(fields), self._main_and_sub()
+                names = every if len(plain) == len(every) or self.trend_active() else plain
+                table: dict[int, ReadingInfo] = {}
+            else:
+                names, table = tuple(fields), self._slot_sources()
+            readings: dict[str, Reading] = {}
+            for name in names:
+                info = None if by_input else table.get(fields[name])
+                if info is None and not by_input:
+                    continue                                    # the meter reports nothing in this slot
+                valid = True if by_input else info.valid
+                try:
+                    value = self.reading(name)
+                except FlukeRejected as e:
+                    if e.ack != _NOT_AVAILABLE:
+                        raise
+                    value, valid = None, False          # a slot the meter has, and no value in it just now
+                readings[name] = Reading(
+                    name, value,
+                    name.partition(".")[0] if by_input else _READING_SOURCES.get(info.source,
+                                                                                 f"source {info.source}"),
+                    None if by_input else info.unit, valid)
+        return readings
 
     def trend_active(self) -> bool:
         """True while TrendPlot is on, which is when the meter accepts its statistics.
@@ -412,8 +475,7 @@ class FlukeScopeMeter:
         function made has its TrendPlot flag set (p. 67)."""
         probe = self.profile.trend_probe
         if probe == "qw_admin":
-            admin, _ = self._waveform_part(self.profile.trend_trace[self.profile.inputs[0]], ",S")
-            return admin.is_trend
+            return self._admin_block(self.profile.trend_trace[self.profile.inputs[0]]).is_trend
         if probe != "qm13":
             raise self._not_supported(f"the {probe!r} TrendPlot probe")
         statistic = next((name for name in self.profile.reading_fields
@@ -446,6 +508,11 @@ class FlukeScopeMeter:
 
         While TrendPlot is on the meter still gives the present trace, but its min/max record is then the
         TrendPlot: use `trend()` for that.
+
+        A 190 Series II asks no question back: in every way of acquiring except `waveform options = normal`
+        with glitch detect off, and in Scoperecord mode as well, its scope trace number answers an 8-bit
+        min/max pair (p. 41). Those pairs are kept as the envelope, as if `minmax` had been asked for; what is
+        refused for that model is asking for a min/max record by number, which page 41 gives it none of.
         """
         inputs = self.profile.inputs
         wanted = "".join(letter for letter in inputs if letter in channels)
@@ -462,13 +529,18 @@ class FlukeScopeMeter:
                     raise ProtocolError("TrendPlot is on: use trend() to download the TrendPlot record, "
                                         "or capture without min/max for the present trace")
                 if block.triplets:
-                    # A 190 Series II in Scoperecord mode answers the same trace number with a
-                    # min/max/average trace (p. 41), which is not a trace FreeScope lays out as one.
+                    # A TrendPlot step is a min/max/average triplet (p. 41), which is not a trace FreeScope
+                    # lays out as one: it is a record, and `trend()` is the way to it.
                     raise ProtocolError(f"Fluke Channel {letter} came back as a min/max/average trace: "
                                         "use trend() for that record")
-                if block.minmax != minmax:
+                if block.minmax != minmax and not (block.minmax and self.profile.framing == "190"):
                     raise ProtocolError(f"Fluke Channel {letter} came back {'with' if block.minmax else 'without'} "
                                         "min/max pairs, which was not asked for")
+                # A 190 Series II answers its scope trace number with 8-bit min/max pairs in every scope
+                # configuration except `waveform options = normal` with glitch detect off, and in Scoperecord
+                # mode as well (p. 41). Those pairs are the same record a 123 min/max capture keeps, so they
+                # are kept here rather than refused - what is refused for a 190 is asking for a min/max
+                # record by number, which page 41 gives none.
                 channel = inputs.index(letter) + 1
                 traces[channel] = self._trace(letter, admin, block)
                 settings[f"Channel {channel} label"] = letter
@@ -516,53 +588,66 @@ class FlukeScopeMeter:
             # A step of a shape this FreeScope has no layout for is refused here, before the download, rather
             # than read as something else's step.
             raise self._not_supported(f"a {self.profile.trend_tuple} TrendPlot step")
-        admin, block = self._waveform(self.profile.trend_trace[channel])
+        admin, block = self._waveform(self.profile.trend_trace[channel], trend=True)
         if not admin.is_trend:
             raise ProtocolError("TrendPlot is not on")
         if not block.minmax or block.triplets != (width == 3):
             wanted = "min/max/average triplets" if width == 3 else "min/max pairs"
             raise ProtocolError(f"Fluke TrendPlot record does not hold {wanted}")
         steps = self._scaled(admin, block).reshape(-1, width)
-        steps[~sample_mask(block, trend=True).reshape(-1, width).all(axis=1)] = np.nan
-        # Pairs that hold no value keep their slots in the time grid, so the record spans up to the last
-        # filled slot, not as many slots as there are filled pairs.
+        usable = sample_mask(block, trend=True).reshape(-1, width).all(axis=1)
+        # A step's minimum and maximum are its smallest and largest value, whichever order the meter sends
+        # them in: the reference names the same format "Min/Max/Average" where it defines the format byte and
+        # "Min/Average/Max" where it explains the count (pp. 67-68), and an average always lies between the
+        # other two, so no step is read wrong by which of those two names the manual meant. The average of a
+        # triplet is not kept: a TrendRecord is a minimum and a maximum.
+        minimum = np.where(usable, steps.min(axis=1), np.nan)
+        maximum = np.where(usable, steps.max(axis=1), np.nan)
+        # Steps that hold no value keep their slots in the time grid, so the record spans up to the last
+        # step that is not the invalid marker, not as many slots as there are usable steps.
         populated = np.flatnonzero((block.values.reshape(-1, width) != block.invalid).all(axis=1))
-        filled = int(populated[-1]) + 1 if len(populated) else 0
-        start = admin.stamp - timedelta(seconds=filled * admin.x_resolution) if admin.stamp else None
-        # `trend_tuple` names the values of a step in the order they arrive: a 123 pair is (minimum, maximum),
-        # and a 190 Series II triplet is (minimum, average, maximum). The reference names the same format
-        # "Min/Max/Average" where it defines the format byte and "Min/Average/Max" where it explains the count
-        # (pp. 67-68), so which of the last two is the maximum is an **assumption to verify on hardware**. The
-        # average of a triplet is not kept: a TrendRecord is a minimum and a maximum.
+        last = int(populated[-1]) + 1 if len(populated) else 0
+        start = admin.stamp - timedelta(seconds=last * admin.x_resolution) if admin.stamp else None
         return TrendRecord(channel, admin.y_unit, admin.x_resolution, start,
-                           minimum=steps[:, 0].copy(), maximum=steps[:, width - 1].copy(),
-                           meter_stamp=admin.stamp)
+                           minimum=minimum, maximum=maximum, meter_stamp=admin.stamp)
 
-    def _waveform(self, number: int) -> tuple[TraceAdmin, SampleBlock]:
-        """`QW <number>`: a whole trace, administration and samples."""
-        admin, block = self._waveform_part(number, "")
-        if block is None:
+    def _waveform(self, number: int, *, trend: bool = False) -> tuple[TraceAdmin, SampleBlock]:
+        """`QW <number>`: a whole trace, administration and samples. `trend` says the trace asked for is a
+        TrendPlot record, which decides what the meter's `111` sample format holds (see `decode_samples`)."""
+        admin, block = self._waveform_part(number, "", trend=trend)
+        if admin is None or block is None:
             raise ProtocolError(f"Fluke returned only part of the waveform for QW {number}")
         return admin, block
 
-    def _waveform_part(self, number: int, part: str) -> tuple[TraceAdmin, SampleBlock | None]:
-        """`QW <number><part>`, where `part` is "" for both blocks, ",S" for the administration block alone
-        and ",V" for the samples alone (190 reference p. 41). The sample block is None when it was not asked
-        for; a caller that needs one takes `_waveform` instead."""
+    def _admin_block(self, number: int) -> TraceAdmin:
+        """`QW <number>,S`: the administration block of one trace, and no samples (190 reference p. 41). This
+        is how a Series II is asked whether a TrendPlot record exists before its samples are downloaded."""
+        admin, _ = self._waveform_part(number, ",S")
+        if admin is None:
+            raise ProtocolError(f"Fluke returned no administration block for QW {number},S")
+        return admin
+
+    def _waveform_part(self, number: int, part: str = "", *,
+                       trend: bool = False) -> tuple[TraceAdmin | None, SampleBlock | None]:
+        """`QW <number><part>`, where "" asks for both blocks, ",S" for the administration block alone and
+        ",V" for the samples alone (190 reference p. 41). Whichever was not asked for is None; a caller that
+        needs both takes `_waveform`."""
         if self.profile.framing not in WAVEFORM_FRAMINGS:
             raise self._not_supported(f"the {self.profile.framing!r} block framing")
+        parts = {",S": ("administration",), ",V": ("sample",)}.get(part, ("administration", "sample"))
         # A 123 that is busy re-acquiring refuses a good QW, then accepts it.
         payload = self._link.exchange(f"QW {number}{part}", Reply.BLOCKS, retry_rejected=True)
-        admin_data, sample_data = split_waveform(payload, framing=self.profile.framing)
-        if admin_data is None or (sample_data is None and part != ",S"):
-            raise ProtocolError(f"Fluke returned only part of the waveform for QW {number}{part}")
-        admin = decode_admin(admin_data, framing=self.profile.framing)
-        if not (admin.x_resolution > 0 and admin.y_resolution > 0):
-            raise ProtocolError(f"Fluke waveform resolution must be positive (x {admin.x_resolution:g}, "
-                                f"y {admin.y_resolution:g})")
-        if admin.x_unit != "s":
-            raise ProtocolError(f"Fluke waveform is not a time trace (its x unit is {admin.x_unit})")
-        return admin, decode_samples(sample_data) if sample_data is not None else None
+        admin_data, sample_data = split_waveform(payload, framing=self.profile.framing, parts=parts)
+        admin = decode_admin(admin_data, framing=self.profile.framing) if admin_data is not None else None
+        if admin is not None:
+            if not (admin.x_resolution > 0 and admin.y_resolution > 0):
+                raise ProtocolError(f"Fluke waveform resolution must be positive (x {admin.x_resolution:g}, "
+                                    f"y {admin.y_resolution:g})")
+            if admin.x_unit != "s":
+                raise ProtocolError(f"Fluke waveform is not a time trace (its x unit is {admin.x_unit})")
+        block = (decode_samples(sample_data, framing=self.profile.framing, trend=trend)
+                 if sample_data is not None else None)
+        return admin, block
 
     @staticmethod
     def _scaled(admin: TraceAdmin, block: SampleBlock) -> np.ndarray:

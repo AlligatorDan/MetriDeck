@@ -9,13 +9,15 @@ The owner's meter is a two-channel Series II; the four-channel one is the plan's
 """
 from __future__ import annotations
 
+import logging
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError
+from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke import profiles
 from freescope.instruments.fluke.codec import (
     decode_admin,
@@ -58,6 +60,30 @@ def epson_screen(bands: list[bytes]) -> bytes:
     body = b"".join(b"\x1b*\x04" + bytes([len(band) % 256, len(band) // 256]) + band + b"\r\n"
                     for band in bands)
     return f"{len(body)},".encode("ascii") + b"\x1b@" + body + b"\x0c\x1b@"
+
+
+def swap_step_tails(payload: bytes) -> bytes:
+    """A QW reply with the last two values of every sample step exchanged. A checksum is a sum and nothing
+    changes length, so the two replies differ only in the order of the values inside a step."""
+    out = bytearray(payload)
+    start = payload.index(b",") + 17       # `#0` header length format three markers count
+    for at in range(start, len(payload) - 2, 6):
+        out[at:at + 2], out[at + 2:at + 4] = payload[at + 2:at + 4], payload[at:at + 2]
+    return bytes(out)
+
+
+def samples_only(payload: bytes) -> bytes:
+    """The sample block of a two-block QW reply, as a `,V` reply answers it."""
+    return payload[payload.index(b",") + 1:]
+
+
+def sample_bytes(fmt: int, width: int, markers, count: int, values) -> bytes:
+    """A `<trace_samples>` body written out here, rather than by the codec that is tested against it: the
+    format byte, the three markers at the width of one value, the count of steps, then the values."""
+    def word(value: int) -> bytes:
+        return int(value).to_bytes(width, "big", signed=bool(fmt & 0x80))
+
+    return bytes([fmt]) + b"".join(map(word, markers)) + count.to_bytes(2, "big") + b"".join(map(word, values))
 
 
 # ---- the two profiles --------------------------------------------------------------------------------
@@ -158,6 +184,72 @@ def test_190_administration_only_reply():
     assert len(admin) == waveform_framing("190").admin_length
 
 
+# ---- the block headers, checked as they arrive over the link -------------------------------------------
+
+@pytest.mark.parametrize("admin_header, sample_header, named", [
+    (7, 129, "administration block header byte 7"),      # a byte no block of this framing carries
+    (129, 129, "started with its sample block"),         # the second block, come first
+    (144, 0, "sample block header byte 0"),              # an administration block where the samples belong
+    (144, 200, "sample block header byte 200"),
+])
+def test_a_wrong_block_header_is_refused_before_its_length_is_read(admin_header, sample_header, named):
+    """Ruling R6 through the serial reader, which is where it matters: the request says which kind of block
+    comes next, so a header byte that kind never carries is refused naming it. Guessed at the other kind's
+    length width instead - a 190's administration length is 2 bytes and its sample length 4 - the byte would
+    be noticed only after the wrong number of bytes had been waited for, and the complaint would be a reply
+    that does not add up or a meter that stopped responding, not the byte that is wrong."""
+    link = fake_link(model="fluke190")
+    link._port.replies["QW 10"] = rehang(SCOPE, admin_header, sample_header)
+    with pytest.raises(ProtocolError, match=named):
+        link.exchange("QW 10", Reply.BLOCKS)
+    assert [line for line in link._port.log if line.startswith("QW")] == ["QW 10"]      # one try, then named
+
+
+def test_an_unknown_sample_header_is_named_even_when_the_reply_is_cut_short_after_it():
+    """The shape that used to lose the byte: a bad sample header with too few bytes after it. Read at a guessed
+    width the reader waits for bytes that never arrive and reports a meter that stopped responding; read
+    against the kind of block the request asked for, the header byte is the complaint, before any of the body
+    is waited for."""
+    link = fake_link(model="fluke190")
+    link._port.replies["QW 10"] = rehang(SCOPE, 144, 200)[:SCOPE.index(b",") + 8]
+    with pytest.raises(ProtocolError, match="sample block header byte 200"):
+        link.exchange("QW 10", Reply.BLOCKS)
+
+
+def test_a_reply_that_omits_the_block_the_request_asked_for_is_refused():
+    """`QW <n>` asks for both blocks: an answer with one of them is refused, not read as a whole trace."""
+    link = fake_link(model="fluke190")
+    link._port.replies["QW 10"] = SCOPE[:SCOPE.index(b",")] + b"\r"
+    with pytest.raises(ProtocolError, match="only part of the waveform it was asked for"):
+        link.exchange("QW 10", Reply.BLOCKS)
+
+
+def test_the_modifier_says_which_single_block_is_coming():
+    """`,S` is answered by one administration block and `,V` by one sample block (p. 41), and the reader knows
+    which it is being sent: it reads that block at the width its kind of length field has, and refuses a header
+    byte the expected kind never carries.
+
+    Header byte 144 is the one byte a Series II answers for both kinds, so it cannot be what tells them apart:
+    a `QW <n>,V` answered with an administration block at 144 is caught when the block is decoded, not here."""
+    link = fake_link(model="fluke190")
+    port = link._port
+    admin_only, samples_only_reply = SCOPE[:SCOPE.index(b",")] + b"\r", samples_only(SCOPE)
+    port.replies["QW 11,S"] = admin_only
+    port.replies["QW 10,V"] = samples_only_reply
+    meter = FlukeScopeMeter(link)
+    admin = meter._admin_block(11)
+    assert (admin.y_unit, admin.x_unit) == ("V", "s") and not admin.is_trend
+    admin, block = meter._waveform_part(10, ",V")
+    assert admin is None and block.values.tolist() == [0, 1000, -1000, 5000, -5000]
+
+    port.replies["QW 11,S"] = samples_only_reply               # a sample block, asked for as administration
+    with pytest.raises(ProtocolError, match="administration block header byte 129"):
+        meter._admin_block(11)
+    port.replies["QW 10,V"] = admin_only[:2] + bytes([0]) + admin_only[3:]
+    with pytest.raises(ProtocolError, match="sample block header byte 0"):
+        meter._waveform_part(10, ",V")
+
+
 # ---- captures and TrendPlot through the simulated meter -----------------------------------------------
 
 def test_190_scope_block_decodes_through_serial_exchange():
@@ -203,9 +295,69 @@ def test_190_minmax_capture_is_refused():
     assert not any(line.startswith("QW") for line in port_of(meter).log)      # refused before sending
 
 
+def test_a_190_trace_that_arrives_as_min_max_pairs_is_kept():
+    """Ruling T2-b. Every way a Series II acquires except `waveform options = normal` with glitch detect off,
+    and ScopeRecord mode as well, answers its scope trace number with an 8-bit min/max pair (p. 41). That is
+    the same record a 123 min/max capture keeps, so it is kept rather than refused: what stays refused for a
+    190 is asking for a min/max record by number, which page 41 gives none."""
+    with meter_for("fluke190", acquisition="minmax") as meter:
+        capture, _ = meter.capture("A")
+
+    trace = capture.traces[1]
+    assert trace.envelope is not None                       # the envelope, as a 123 min/max capture keeps it
+    low, high = trace.envelope
+    assert low.tolist() == pytest.approx([0.010, 0.100, 0.200, 0.030])
+    assert high.tolist() == pytest.approx([0.060, 0.160, 0.240, 0.090])
+    assert trace.volts.tolist() == pytest.approx([0.035, 0.130, 0.220, 0.060])   # the midpoint of each step
+    assert trace.count == pytest.approx(1e-3)
+
+
+@pytest.mark.parametrize("trend, values", [
+    (False, (70, 70, 90, 90)),                              # a trace request: Min=Max
+    (True, (70, 70, 70, 90, 90, 90)),                       # a TrendPlot request: Min=Max=Ave
+])
+def test_the_111_sample_format_holds_what_the_request_asked_for(trend, values):
+    """Appendix G's own interpreter (p. 76) reads `111` - a step whose values are all equal - as `Min=Max` for
+    a trace and `Min=Max=Ave` for a TrendPlot record, so the request is what decides the width of a step."""
+    block = decode_samples(sample_bytes(0x71, 1, (255, 0, 254), 2, values), framing="190", trend=trend)
+    assert (block.minmax, block.triplets) == (True, trend)
+    assert block.values.tolist() == list(values)
+
+
+@pytest.mark.parametrize("framing, fmt, values, admitted", [
+    ("123", 0x01, (20, 30), True),                                 # one sample per step
+    ("123", 0x41, (20, 30, 40, 50), True),                         # a min/max pair
+    ("123", 0x61, (20, 30, 40), False),                            # a triplet: a Series II's TrendPlot step
+    ("123", 0x71, (20, 20, 30, 30), False),                        # Min=Max: a Series II's, ruling T2-b
+    ("123", 0x51, (20, 30, 40), False),                            # 101: no manual gives it a meaning
+    ("123", 0x11, (20, 30), False),                                # 001: neither does
+    ("123", 0x0A, (20, 30, 40, 50, 60, 70), False),                # bit 3: neither manual defines it
+    ("190", 0x01, (20, 30), True),                                  # a normal scope trace: 16-bit singles
+    ("190", 0x41, (20, 30, 40, 50), True),                          # p. 41: ScopeRecord and the rest
+    ("190", 0x61, (20, 30, 40, 50, 60, 70), True),                  # p. 41: TrendPlot triplets
+    ("190", 0x71, (20, 20, 30, 30), True),                          # Appendix G p. 76: Min=Max on a trace
+    ("190", 0x51, (20, 30, 40), False),                             # 101 and 001 are named by neither manual
+    ("190", 0x11, (20, 30), False),
+    ("190", 0x0A, (20, 30, 40, 50, 60, 70), False),                 # nor bit 3
+])
+def test_the_sample_formats_each_family_is_allowed_to_send(framing, fmt, values, admitted):
+    """Ruling T2-b both ways: a Series II's combinations are admitted for it, and admitting them does not widen
+    what a 123 accepts - whose format byte has bits 5 and 3 clear - nor what a Series II accepts, which stops
+    at the four combinations the two manuals name. Every body here counts 2 steps, so its value count says
+    which width the reader took."""
+    markers = (255, 0, 254) if framing == "190" else (238, 18, 0)
+    body = sample_bytes(fmt, 1, markers, 2, values)
+    if admitted:
+        assert decode_samples(body, framing=framing).values.tolist() == list(values)
+    else:
+        with pytest.raises(ProtocolError, match="unsupported waveform sample format"):
+            decode_samples(body, framing=framing)
+
+
 def test_190_trend_triplets_and_markers():
-    """`QW 11` of a Series II: 16-bit minimum/maximum/average triplets, with the invalid marker for a step
-    the meter has not filled."""
+    """`QW 11` of a Series II: 16-bit min/max/average triplets (p. 41), with the invalid marker for a step
+    the meter has not filled. The hand-encoded reply writes its steps as appendix F names them - minimum,
+    maximum, average - and `trend()` reads them by value, so the order inside a step changes nothing."""
     link = fake_link(model="fluke190", mode="trend")
     link._port.replies["QW 11"] = TREND
     with FlukeScopeMeter(link) as meter:
@@ -218,6 +370,36 @@ def test_190_trend_triplets_and_markers():
     assert record.step_s == pytest.approx(1e-3)
     assert record.meter_stamp == datetime(2012, 3, 14, 10, 11, 12)
     assert record.meter_start == datetime(2012, 3, 14, 10, 11, 11, 998000)   # two filled steps to the stamp
+
+
+def test_the_simulator_s_trend_record_is_read_by_value_not_by_place():
+    """Ruling T2-a, on the simulator's own reply rather than on a fixture: its steps are minimum, maximum,
+    average, and the largest value in the record is 3 V. Read by place instead of by value - the third value
+    of a step, as the other order the manual uses would put the maximum - this record's maximum would be the
+    averages: 0.5 V, 0.1 V and 0 V."""
+    with meter_for("fluke190", mode="trend") as meter:
+        record = meter.trend("A")
+
+    assert record.minimum[:3].tolist() == pytest.approx([-2.0, -1.0, -0.5])
+    assert record.maximum[:3].tolist() == pytest.approx([3.0, 1.0, 0.5])
+    assert np.nanmax(record.maximum) == pytest.approx(3.0)
+    assert np.isnan(record.minimum[3]) and np.isnan(record.maximum[3])       # the step it has not filled
+
+
+def test_a_trend_step_says_the_same_whatever_order_its_values_arrive_in():
+    """The one place the reference contradicts itself - "Min/Max/Average" where it defines the format byte and
+    Appendix G's interpreter reads it (pp. 68, 76), "Min/Average/Max" in the note on the count (p. 68) - cannot
+    change a number FreeScope reports. Here the last two values of every step are exchanged, which no checksum
+    can catch because a sum is a sum and nothing changes length; the minimum and maximum stay as they were,
+    because an average always lies between them."""
+    link = fake_link(model="fluke190", mode="trend")
+    link._port.replies["QW 11"] = swap_step_tails(TREND)
+    with FlukeScopeMeter(link) as meter:
+        record = meter.trend("A")
+
+    assert record.minimum[:2].tolist() == pytest.approx([-2.0, -1.0])
+    assert record.maximum[:2].tolist() == pytest.approx([3.0, 1.0])
+    assert np.isnan(record.minimum[2]) and np.isnan(record.maximum[2])
 
 
 def test_190_trend_plot_probe_reads_the_administration_block():
@@ -238,6 +420,9 @@ def test_190_trend_plot_record_refused_while_it_is_off():
 # ---- readings, named by display slot ------------------------------------------------------------------
 
 def test_190_readings_named_by_slot_with_the_source_the_meter_reports():
+    """Slots, not inputs: the meter says which input each of its four displays reads. That slots 3 and 4 of a
+    two-channel meter read A and B at all, let alone which input they read, is a bench assumption (ruling R5):
+    the 2012 reference's table marks measurements 1-4 available without saying a two-channel model has fewer."""
     with meter_for("fluke190-2ch") as meter:
         assert meter.reading("R3") == pytest.approx(3.0)
         assert meter.readings() == {"R1": pytest.approx(1.0), "R2": pytest.approx(2.0),
@@ -245,6 +430,60 @@ def test_190_readings_named_by_slot_with_the_source_the_meter_reports():
         assert meter.reading_sources() == {"R1": "A", "R2": "B", "R3": "A", "R4": "B"}
     assert [line for line in port_of(meter).log if line.startswith("QM")] == [
         "QM 31", "QM 11", "QM 21", "QM 31", "QM 41", "QM"]
+
+
+def test_one_acquisition_answers_a_value_with_the_input_the_meter_says_it_reads():
+    """A value and the meter's own source for it, from one acquisition: asked one after the other they could
+    be two different states of a meter that changes its displays by itself. `R3` of the two-channel meter is
+    the plan's test for this - the slot whose source only the meter can name."""
+    with meter_for("fluke190-2ch") as meter:
+        readings = meter.readings_with_sources()
+
+    assert readings["R3"].name == "R3"
+    assert readings["R3"].value == pytest.approx(3.0)
+    assert readings["R3"].source == "A"
+    assert readings["R3"].unit == "V" and readings["R3"].valid
+    assert {name: reading.source for name, reading in readings.items()} == {
+        "R1": "A", "R2": "B", "R3": "A", "R4": "B"}
+    assert [line for line in port_of(meter).log if line.startswith("QM")] == [
+        "QM", "QM 11", "QM 21", "QM 31", "QM 41"]          # the table once, then its values
+
+
+def test_a_slot_the_meter_does_not_report_is_left_out_of_the_acquisition():
+    """A display slot the meter says it has no reading for has no value to return either, so it is not in the
+    answer with a source and no number, or a number and no source."""
+    link = fake_link(model="fluke190-2ch")
+    link._port.replies["QM"] = b"11,1,1,1,2,0,1.0E+00,21,1,2,1,2,0,1.0E+00\r"
+    with FlukeScopeMeter(link) as meter:
+        readings = meter.readings_with_sources()
+    assert sorted(readings) == ["R1", "R2"]
+    assert [line for line in link._port.log if line.startswith("QM")] == ["QM", "QM 11", "QM 21"]
+
+
+def test_a_slot_the_meter_has_and_leaves_empty_keeps_its_source_and_loses_its_value():
+    """The other half of the bench case ruling R5 leaves open: a two-channel meter that has all four displays
+    but fills two of them. The table reports those slots and says they are not valid, and their `QM <no>` is
+    refused as not available - so the slot is still there, with the source the meter names for it and no value,
+    as `readings()` answers it."""
+    with meter_for("fluke190-2ch", unavailable=(31, 41)) as meter:
+        readings = meter.readings_with_sources()
+        assert meter.readings()["R3"] is None
+
+    assert sorted(readings) == ["R1", "R2", "R3", "R4"]
+    assert (readings["R3"].value, readings["R3"].source, readings["R3"].unit) == (None, "A", "V")
+    assert not readings["R3"].valid and not readings["R4"].valid
+    assert readings["R1"].value == pytest.approx(1.0) and readings["R1"].valid
+
+
+def test_a_model_that_names_its_readings_by_input_answers_them_from_the_name():
+    """The 123's reading names already say which input they read, so it is not asked what it is reading, and
+    its `QM <no>` reply has neither a unit nor a validity flag to report."""
+    link = fake_123_link(mode="scope")
+    with FlukeScopeMeter(link) as meter:
+        readings = meter.readings_with_sources()
+    assert readings["A.main"].source == "A" and readings["B.sub"].source == "B"
+    assert readings["A.main"].unit is None and readings["A.main"].valid
+    assert "QM" not in link._port.log
 
 
 def test_190_four_channel_reading_slots_read_the_four_inputs():
@@ -346,8 +585,11 @@ def test_a_fixed_baud_link_programs_a_setup_and_never_asks_for_a_speed():
     assert port.meter_baud == 1200
 
 
-def test_a_fixed_baud_meter_is_not_asked_for_a_screen_at_another_speed():
-    """The scan-style identify looks at one speed only when the meter has one speed."""
+def test_a_fixed_baud_meter_is_looked_for_at_one_speed_only():
+    """The scan-style identify opens the port once, at the meter's own speed, and asks `ID` there and nowhere
+    else. `timeout_s` is the scan's own budget (`registry.scan`'s 1.5 s), not a squeeze: what is being pinned
+    down is how many speeds are tried, and a 0.05 s budget proved to be a coin toss under a loaded suite,
+    because a 45-byte ID line is read a byte at a time."""
     opened: list[int] = []
 
     def opener(name: str, baud: int, **kwargs) -> FakeFluke190Port:
@@ -357,8 +599,81 @@ def test_a_fixed_baud_meter_is_not_asked_for_a_screen_at_another_speed():
         return port
 
     link = SerialLink("FAKE", profile=PROFILE_190_II, open_port=opener)
-    assert link.identify_only(0.05) == "Fluke-190-504;V01.02;2016-05-01;English"
+    assert link.identify_only(1.5) == "Fluke-190-504;V01.02;2016-05-01;English"
     assert opened == [1200]
+    assert [line for line in link._port.log if line.split(" ")[0] == "ID"] == ["ID"]
+
+
+class SpeedRecordingPort(FakeFluke190Port):
+    """The simulated Series II, noting every speed the link sets the host side of the port to. It is the only
+    way to see that a fixed-baud link never reaches for 1200: a meter that has one speed hears nothing at
+    another one, so its own log would stay empty whatever the link tried."""
+
+    def __init__(self, **port_kwargs):
+        self.speeds: list[int] = []
+        super().__init__(**port_kwargs)
+        self.speeds.clear()         # the port's own opening default is not the link's doing
+
+    def __setattr__(self, name: str, value) -> None:
+        if name == "baudrate":
+            self.speeds.append(value)
+        super().__setattr__(name, value)
+
+
+# A Series II at a speed that is not 1200. The 2012 reference gives no fixed rate for one - `PC` is "not used
+# with 190-series-II", which is why it is reached over USB - so the speed is the bench's own setting (ruling
+# T1-b). What must not vary is the link's behaviour: a meter with one speed is opened, looked for and left at
+# the profile's speed, and 1200 appears nowhere in that path.
+PROFILE_AT_9600 = replace(PROFILE_190_II, transfer_baud=9600)
+
+
+def test_a_fixed_baud_meter_that_went_silent_is_found_again_at_its_own_speed(monkeypatch):
+    """Ruling T1-b in the branch that used to reach for 1200: a resync that found nothing leaves the speed
+    uncertain, so `close()` has to recover. It looks for the meter at the profile's speed and only that speed -
+    a Series II has no `PC` to bring it back from anywhere else - and closes with the baud restored."""
+    opened: list[int] = []
+
+    def opener(name: str, baud: int, **kwargs) -> SpeedRecordingPort:
+        opened.append(baud)
+        return SpeedRecordingPort(meter_baud=9600)
+
+    link = SerialLink("FAKE", profile=PROFILE_AT_9600, open_port=opener)
+    link.open()
+    link.exchange("IS", Reply.LINE)
+    port = link._port
+
+    port.meter_baud = 2400                                  # unplugged, as far as the host can tell
+    with pytest.raises(ScopeTimeout):
+        link.resync()                                       # nothing answers: the speed is uncertain
+    port.meter_baud = 9600                                  # plugged in again
+
+    recoveries, recover = [], link._recover
+    monkeypatch.setattr(link, "_recover", lambda: recoveries.append(1) or recover())
+    link.close()
+
+    assert opened == [9600]                                 # opened once, at the profile's speed
+    assert recoveries == [1]                                # close() took the recovery branch
+    assert port.speeds and set(port.speeds) == {9600}        # and never set the port to another speed
+    assert [line for line in port.log if line.split(" ")[0] == "PC"] == []
+    assert link.unrestored is None and port.meter_baud == 9600
+
+
+def test_a_fixed_baud_meter_that_cannot_be_reached_is_reported_at_its_own_speed(caplog):
+    """The complaint names the speed the session opened the port at: a Series II that has gone silent is not
+    reported as a meter that failed to come back to 1200, a speed it was never at and has no way to change
+    to."""
+    link = SerialLink("FAKE", profile=PROFILE_AT_9600,
+                      open_port=lambda name, baud, **kwargs: SpeedRecordingPort(meter_baud=9600))
+    link.open()
+    link.exchange("IS", Reply.LINE)
+    link._port.meter_baud = 2400
+    with pytest.raises(ScopeTimeout):
+        link.resync()
+    with caplog.at_level(logging.WARNING, logger="freescope.instruments.fluke.link"):
+        link.close()
+
+    assert link.unrestored == "no reply proved the meter is at 9600 baud"
+    assert "9600 baud" in caplog.text and "1200" not in caplog.text
 
 
 # ---- setups, HOLD, and the rest of the profile's rules --------------------------------------------------

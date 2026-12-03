@@ -191,8 +191,9 @@ class SampleBlock:
 
 
 def _first_block_kind(payload: bytes, widths: WaveformFraming) -> str:
-    """Which kind of block a QW reply starts with, and so how wide its length field is. A header byte only
-    one kind can carry decides it on its own; one both kinds can (a 190 answers 144 for either) is the
+    """Which kind of block a QW reply starts with, and so how wide its length field is - only for a reader
+    that does not know which `QW` request the reply answers (see `split_waveform`'s `parts`). A header byte
+    only one kind can carry decides it on its own; one both kinds can (a 190 answers 144 for either) is the
     administration block when the length after it is the fixed length of an administration block, and the
     samples otherwise."""
     if len(payload) < 4:
@@ -224,7 +225,7 @@ def _read_block(read: Callable[[int], bytes], widths: WaveformFraming, kind: str
         raise ProtocolError("Fluke returned an invalid waveform block header")
     if head[2] not in headers:
         raise ProtocolError(f"Fluke waveform {kind} block header byte {head[2]} is not one framing "
-                            f"{widths.name!r} returns for a {kind} block")
+                            f"{widths.name!r} returns for {'an' if kind[0] in 'aeiou' else 'a'} {kind} block")
     width = widths.admin_length_bytes if kind == "administration" else widths.sample_length_bytes
     field = read(width)
     if len(field) != width:
@@ -238,28 +239,47 @@ def _read_block(read: Callable[[int], bytes], widths: WaveformFraming, kind: str
     return data[:-1]
 
 
-def split_waveform(payload: bytes, *, framing: Framing = "123") -> tuple[bytes | None, bytes | None]:
-    """(admin data, sample data) of a QW reply; the part that was not asked for (`,S` / `,V`) is None."""
+def split_waveform(payload: bytes, *, framing: Framing = "123",
+                   parts: tuple[str, ...] | None = None) -> tuple[bytes | None, bytes | None]:
+    """(administration data, sample data) of a QW reply; the part that was not asked for is None.
+
+    `parts` is the sequence of blocks the request asked for: `QW <n>` is answered with ("administration",
+    "sample"), `QW <n>,S` with ("administration",) and `QW <n>,V` with ("sample",) (190 reference p. 41).
+    A caller that sent the request passes it, and every header byte is then checked against the kind of
+    block that request calls for. When the request is not known - a reply read back from a file - the first
+    block's kind is inferred from the bytes (`_first_block_kind`) and a second block is the sample block.
+    """
     widths = waveform_framing(framing)
     stream = io.BytesIO(payload)
-    kind = _first_block_kind(payload, widths)
-    first = _read_block(stream.read, widths, kind)
+
+    def another() -> bool:
+        """Whether a `,` separates this block from the next one; the byte is left in place if it does not."""
+        at = stream.tell()
+        if stream.read(1) == b",":
+            return True
+        stream.seek(at)
+        return False
+
+    asked = tuple(parts) if parts is not None else (_first_block_kind(payload, widths),)
+    blocks: list[tuple[str, bytes]] = []
+    for index, kind in enumerate(asked):
+        blocks.append((kind, _read_block(stream.read, widths, kind)))
+        if index + 1 < len(asked):
+            if not another():
+                raise ProtocolError(f"Fluke waveform reply is missing its {asked[index + 1]} block")
+        elif another():
+            if parts is not None or kind != "administration":
+                raise ProtocolError("Fluke waveform reply has an invalid block header before the sample block")
+            blocks.append(("sample", _read_block(stream.read, widths, "sample")))
     end = stream.read(1)
-    if end == b",":
-        if kind != "administration":
-            raise ProtocolError("Fluke waveform reply has an invalid block header before the sample block")
-        admin, samples = first, _read_block(stream.read, widths, "sample")
-        end = stream.read(1)
-    elif kind == "administration":
-        admin, samples = first, None
-    else:
-        admin, samples = None, first
     if not end:
         raise ProtocolError("Fluke waveform reply is truncated: it is missing its terminator")
     if end != b"\r":
         raise ProtocolError("Fluke waveform reply is missing its separator or terminator")
     if stream.read(1):
         raise ProtocolError("Fluke waveform reply has trailing data")
+    admin = next((data for kind, data in blocks if kind == "administration"), None)
+    samples = next((data for kind, data in blocks if kind == "sample"), None)
     return admin, samples
 
 
@@ -330,23 +350,30 @@ def decode_admin(data: bytes, *, framing: Framing = "123") -> TraceAdmin:
     return decode(data, widths)
 
 
-def decode_samples(data: bytes) -> SampleBlock:
+def decode_samples(data: bytes, *, framing: Framing = "123", trend: bool = False) -> SampleBlock:
     """Format byte (bit 7 signed, bits 6-4 the sample combination, bits 2-0 the width of one value), the three
     markers, count, samples.
 
-    Bits 6-4 say what one step of the trace holds: `000` one sample (a 123 trace, and a 190 Series II's scope
-    trace with `waveform options = normal`, which the reference says is 16-bit), `100` a min/max pair, and
-    `110` a min/max/average triplet - what a 190 Series II sends for a TrendPlot record (pp. 41, 68). `111`,
-    which the 190 reference explains as the step's values being equal rather than as a number of values, is
-    refused: reading it either way is a guess that would shift the whole record. A 123's format byte has bits
-    5 and 3 clear, so this admits no byte the old rule admitted, except the 190's triplet."""
+    Bits 6-4 say what one step of the trace holds: `000` one sample, `100` a min/max pair, `110` a
+    min/max/average triplet and `111` a step whose values are all equal - a pair on a trace request and a
+    triplet on a TrendPlot one, which is how appendix G's own interpreter reads it (pp. 75-76: `MinMax.Samples
+    = 1` for "Min=Max=111", `= 2` for "Min=Max=Ave=111" when the query was a TrendPlot trace). The 190
+    reference names the combinations on p. 68. A 123's format byte has bits 5 and 3 clear, so only `000` and
+    `100` are admitted for that family: the 190's other combinations are not read as 123 samples, and bit 3,
+    which neither manual gives a meaning, is refused for both.
+
+    `trend` is the request's context, and it only decides what `111` means. A 190 scope trace is single 16-bit
+    values only with `waveform options = normal` and glitch detect off; every other scope configuration, and
+    ScopeRecord mode, answers the same trace number with an 8-bit min/max pair (p. 41) - the same shape a 123
+    min/max capture keeps."""
     fmt = data[0] if data else 0
     width, combination = fmt & 7, (fmt >> 4) & 0b111
+    allowed = {0b000, 0b100, 0b110, 0b111} if framing == "190" else {0b000, 0b100}
     start = 3 + 3 * width
-    if not width or fmt & 0x08 or combination not in (0, 0b100, 0b110) or len(data) < start:
+    if not width or fmt & 0x08 or combination not in allowed or len(data) < start:
         raise ProtocolError("Fluke returned an unsupported waveform sample format")
-    signed, triplets = bool(fmt & 0x80), combination == 0b110
-    minmax = combination != 0
+    triplets = combination == 0b110 or (combination == 0b111 and trend)
+    signed, minmax = bool(fmt & 0x80), combination != 0
     overload, underload, invalid = (int.from_bytes(data[i:i + width], "big", signed=signed)
                                     for i in range(1, start - 2, width))
     count = int.from_bytes(data[start - 2:start], "big")            # steps, not values

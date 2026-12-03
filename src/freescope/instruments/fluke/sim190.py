@@ -38,7 +38,9 @@ _SHAPES: dict[str, dict[str, Any]] = {
         "identity": "Fluke-190-502;V01.02;2016-05-01;English",
         "traces": (10, 20, 11, 21),
         "trend_traces": (11, 21),
-        "sources": (1, 2, 1, 2),                           # its reading slots 3 and 4 read A and B
+        "sources": (1, 2, 1, 2),                           # a bench assumption (ruling R5): the reference's
+        # table (p. 29) marks measurements 1-4 available without saying a two-channel model has fewer, so
+        # whether a Fluke-190-502 answers QM 31 and QM 41 at all, and with which input, is for the bench.
     },
 }
 
@@ -46,6 +48,7 @@ _READINGS = (11, 21, 31, 41)               # p. 29: Series II measurement readin
 _REGISTERS = range(1, 16)                  # pp. 26, 48: SS and RS
 _CLOCK = datetime(2012, 3, 14, 10, 11, 12)  # the meter's clock, and the stamp its waveform blocks carry
 _MARKERS = (14000, -14000, -32768)         # overload, underload, invalid in a 16-bit record
+_INVALID_STEP = (-32768, -32768, -32768)   # a TrendPlot step the meter has not filled yet
 
 
 # ---- the wire shapes of appendix F ---------------------------------------------------------------------
@@ -70,12 +73,14 @@ def _admin(trace_result: int, x_resolution: tuple[int, int], x_zero: tuple[int, 
     return body
 
 
-def _samples(fmt: int, values: tuple[int, ...], count: int) -> bytes:
-    """A `<trace_samples>` body: the format byte, the three markers, the count of steps, then the values."""
+def _samples(fmt: int, values: tuple[int, ...], count: int, *, width: int = 2,
+             markers: tuple[int, ...] = _MARKERS) -> bytes:
+    """A `<trace_samples>` body: the format byte, the three markers at the width of one value, the count of
+    steps - not of values, which is what appendix F counts - then the values."""
     def word(value: int) -> bytes:
-        return value.to_bytes(2, "big", signed=True)
+        return value.to_bytes(width, "big", signed=bool(fmt & 0x80))
 
-    return bytes([fmt]) + b"".join(map(word, _MARKERS)) + count.to_bytes(2, "big") \
+    return bytes([fmt]) + b"".join(map(word, markers)) + count.to_bytes(2, "big") \
         + b"".join(map(word, values))
 
 
@@ -86,17 +91,33 @@ def _block(header: int, body: bytes, length_bytes: int) -> bytes:
         + bytes([sum(body) & 0xff])
 
 
-def _scope_samples() -> bytes:
-    """A scope trace as `waveform options = normal`: 16-bit single values (p. 41)."""
-    values = tuple(index * 1000 - 2000 for index in range(8))              # -2.0 V to +5.0 V at 1 mV each
-    return _samples(0x82, values, len(values))
+def _scope_samples(acquisition: str) -> bytes:
+    """One scope trace of a Series II, in the format page 41 gives for how the meter is set.
+
+    `normal` is `waveform options = normal` with glitch detect off: single 16-bit values. `minmax` stands for
+    every other way a Series II acquires - Scoperecord mode, glitch detect on, an averaged or envelope
+    acquisition - and answers the same trace number with 8-bit min/max pairs. The marker numbers of an 8-bit
+    trace are the meter's own and the reference does not give them for a Series II; these are the shape a
+    recorded 123 min/max trace has (overload above every sample, underload below it, a third number for a
+    sample that is not there)."""
+    if acquisition == "normal":
+        values = tuple(index * 1000 - 2000 for index in range(8))          # -2.0 V to +5.0 V at 1 mV each
+        return _samples(0x82, values, len(values))
+    pairs = ((10, 60), (100, 160), (200, 240), (30, 90))                    # 8-bit counts, 1 mV each
+    return _samples(0x41, tuple(v for pair in pairs for v in pair), len(pairs), width=1,
+                    markers=(255, 0, 254))
 
 
 def _trend_samples() -> bytes:
-    """A TrendPlot record as min/max/average triplets, 16-bit (p. 41). The last step is the invalid marker:
-    a step the meter has not filled."""
-    values = (-2000, 3000, 500, -1000, 1000, 0, 0, 0, 0, -500, 500, 0)
-    return _samples(0xE2, values, len(values) // 3)
+    """A TrendPlot record: 16-bit min/max/average triplets (p. 41), in the order appendix F names them. The
+    last step is the invalid marker - a step the meter has not filled.
+
+    The order inside a step is what appendix F and appendix G's interpreter call it ("Min/Max/Average", and
+    `MinMax.Samples = 2` for "Min/Max/Ave=110"); the same appendix's note on the count calls the same step
+    "Min/Average/Max" (p. 68). It does not matter to what FreeScope reports: `trend()` takes each step's
+    minimum and maximum by value, and an average always lies between them."""
+    steps = ((-2000, 3000, 500), (-1000, 1000, 100), (-500, 500, 0), _INVALID_STEP)
+    return _samples(0xE2, tuple(value for step in steps for value in step), len(steps))
 
 
 def _setup_block() -> bytes:
@@ -125,17 +146,26 @@ class FakeFluke190Port(FakeFluke123Port):
 
     `channels=2` is the two-channel meter on the bench and `channels=4` the four-channel one (ruling R5): the
     two-channel meter has no trace for an input C or D and refuses its number, and the rest of its table is the
-    same. It has one speed: `PC` is acknowledged and ignored, as the reference says it is not used with a
-    Series II (p. 25), so the meter never moves off 1200 baud."""
+    same. `acquisition="minmax"` sets the meter to one of its other ways of acquiring - Scoperecord mode,
+    glitch detect on - in which its scope trace number answers an 8-bit min/max pair instead of a 16-bit
+    value (p. 41). `unavailable=(31, 41)` leaves those display slots in the `QM` table but empty: the meter has
+    the slot, reports no value for it, and refuses its `QM <no>` as not available. It has one speed: `PC` is
+    acknowledged and ignored, as the reference says it is not used with a Series II (p. 25), so the meter never
+    moves off 1200 baud."""
 
     def __init__(self, *, channels: int = 4, identity: str | None = None, meter_baud: int = 1200,
-                 mode: str = "scope", **port_kwargs: Any):
+                 mode: str = "scope", acquisition: str = "normal", unavailable: tuple[int, ...] = (),
+                 **port_kwargs: Any):
         if channels not in (2, 4):
             raise ValueError(f"a Fluke 190 Series II is simulated with 2 or 4 channels, not {channels!r}")
+        if acquisition not in ("normal", "minmax"):
+            raise ValueError(f"a simulated Series II acquires as 'normal' or 'minmax', not {acquisition!r}")
         super().__init__(meter_baud=meter_baud, mode=mode, **port_kwargs)
         shape = _SHAPES["fluke190" if channels == 4 else "fluke190-2ch"]
         self.channels = channels
         self.shape = shape
+        self.acquisition = acquisition
+        self.unavailable = tuple(unavailable)       # display slots the meter has and fills with nothing
         self.identity = identity or shape["identity"]       # a caller can name it something else: the profile
         self.setup = _setup_block()                         # checks that, and a 199C is not a Series II
         self.traces: tuple[int, ...] = shape["traces"]
@@ -216,26 +246,30 @@ class FakeFluke190Port(FakeFluke123Port):
         """`QM` with no numbers (Syntax 1, p. 29): `<no>,<valid>,<source>,<unit>,<type>,<pres>,<resol>` for
         each reading the meter has. The source is the point of the display slots: FreeScope names a reading R1
         to R4 and the meter says which input is in that slot."""
-        fields = [f"{number},1,{source},1,2,0,1.0E-3"               # valid, volt, rms, absolute, 1 mV
-                  for number, source in zip(_READINGS, self.sources)]
+        fields = [f"{number},{0 if number in self.unavailable else 1},{source},1,2,0,1.0E-3"
+                  for number, source in zip(_READINGS, self.sources)]   # volt, rms, absolute, 1 mV
         return ",".join(fields).encode("ascii") + b"\r"
 
     def _reading(self, argument: str) -> bytes:
         """`QM <no>` (Syntax 2, p. 30): the value of one reading. A number the Series II's table does not have
         is refused as an illegal command - 13, which is where the 123's TrendPlot statistics live, among them
-        - and so is a number that is not a number at all."""
+        - and so is a number that is not a number at all. A display slot the meter has and does not fill is
+        refused as not available, which is acknowledge 2, the answer FreeScope reads as "no value here"."""
         if not argument.isdigit() or int(argument) not in _READINGS:
             raise _Rejected(1, _ILLEGAL)
+        if int(argument) in self.unavailable:
+            raise _Rejected(2, 0)
         value = float(_READINGS.index(int(argument)) + 1)
         return f"{value:.1f}E+00\r".encode("ascii")
 
     def _waveform(self, argument: str) -> bytes:
         """`QW <trace>[,V|S]` (p. 41): both blocks, the administration block alone, or the samples alone.
 
-        A scope trace is 16-bit single values and a TrendPlot record is 16-bit min/max/average triplets, which
-        is what p. 41 says a Series II sends. While TrendPlot is off the TrendPlot trace numbers answer the
-        meter's present trace, with its TrendPlot flag clear: the reference does not say what a Series II
-        answers for a record it has not made, and the flag is all the caller reads."""
+        A scope trace is 16-bit single values when the meter acquires normally and an 8-bit min/max pair every
+        other time (p. 41); a TrendPlot record is 16-bit min/max/average triplets. While TrendPlot is off the
+        TrendPlot trace numbers answer the meter's present trace, with its TrendPlot flag clear: the reference
+        does not say what a Series II answers for a record it has not made, and the flag is all the caller
+        reads."""
         number, _, modifier = argument.partition(",")
         if not number.isdigit() or int(number) not in self.traces or modifier not in ("", "S", "s", "V", "v"):
             raise _Rejected(1, _ILLEGAL)
@@ -244,7 +278,7 @@ class FakeFluke190Port(FakeFluke123Port):
         admin = _admin(2 if trend else 1, (10, -5), (-2, -4))         # 200 us between samples
         if only == "S":
             return _block(144, admin, 2) + b"\r"
-        samples = _trend_samples() if trend else _scope_samples()
+        samples = _trend_samples() if trend else _scope_samples(self.acquisition)
         if only == "V":
             return _block(129, samples, 4) + b"\r"
         return _block(144, admin, 2) + b"," + _block(129, samples, 4) + b"\r"

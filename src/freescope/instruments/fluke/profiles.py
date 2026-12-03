@@ -139,6 +139,12 @@ PROFILE_190_II = FlukeProfile(
 # The same Series II with two inputs: the same framing, the same readings, the same rules, and two fewer
 # traces to ask for. Kept by `dataclasses.replace` so that a rule changed for one is changed for both, and the
 # difference between them is the difference on the front panel.
+#
+# Its four display slots are kept from the four-channel meter: a Series II has four reading displays whatever
+# its number of inputs, and the 2012 reference's own table (p. 29) marks measurements 1-4 as available in
+# scope, meter and TrendPlot modes without saying that a two-channel model has fewer. Whether a `Fluke-190-502`
+# really answers `QM 31` and `QM 41`, and which input it puts in those two slots, is left for the bench to say
+# (ruling R5); the simulator answers all four, with slots 3 and 4 reading A and B.
 PROFILE_190_II_2CH = replace(
     PROFILE_190_II,
     model_id="fluke190-2ch",
