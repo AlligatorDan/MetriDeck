@@ -111,9 +111,13 @@ class ServiceFlukeLink(FlukeLink):
         return self.transport.hold(wait_s=wait_s)
 
     @property
-    def lost(self) -> str | None:
+    def service_lost(self) -> str | None:
         """Why this connection to the service stopped working, or None while it works: a request that ran
-        out of its budget drops the connection, and this link is of no further use either way."""
+        out of its budget drops the connection, and this link is of no further use either way.
+
+        Named for what it is, and not `lost`: a `SerialLink` says `lost` about its baud rate - a meter whose
+        speed the host can no longer confirm - which is a thing to fix by opening the meter again, not a
+        connection a log must stop working over."""
         return self.transport.lost
 
     def ask_release(self) -> bool:

@@ -928,6 +928,40 @@ def test_a_row_that_ends_with_its_connection_gone_ends_the_log(tmp_path):
     assert why in errors[0]["reason"] and "the log cannot reach it again" in errors[0]["reason"]
 
 
+def test_a_local_meter_that_misremembers_its_baud_is_not_a_lost_connection(tmp_path):
+    """`SerialLink.lost` is that link's baud state: a failed recovery means host and meter may no longer agree,
+    and only a new session can be trusted. It is not a connection to the FreeScope service, and a meter on a
+    serial cable this program opened itself has no such connection to lose. Reading the one as the other ended
+    a healthy log with `failed: lost connection to fluke123` - and the reason the journal carried was the
+    literal `True`, which names nothing."""
+    from freescope.datalog.sources import FlukeSource
+    from freescope.instruments.fluke.sim123 import fake_link
+
+    meter = Fluke123(fake_link())
+    try:
+        # what a resync that found the meter but not its speed leaves behind; the path that sets it is in
+        # tests/fluke/test_link_recovery.py
+        meter._link._uncertain = True
+        assert meter._link.lost, "the link is not saying what a failed baud recovery says"
+
+        source = FlukeSource(meter, "fluke123")
+        assert source.lost is None, "the source called the meter's baud state a lost service connection"
+        definition = make_definition((REF_MAIN,), max_rows=2)
+        writer = CsvLogWriter(tmp_path, definition, {"fluke123": source}, started=datetime.now().astimezone(),
+                              units={"fluke123": {"A.main": None}})
+
+        runner = LogRunner(definition, {"fluke123": source}, writer)
+        assert runner.run() == "rows", "a baud the link is unsure of ended the log as a lost connection"
+
+        rows = csv_rows(writer)
+        assert len(rows) == 2 and all(row["fluke123.A.main"] != "" for row in rows)
+        assert sidecar(writer)["stop_reason"] == "rows"
+        assert not [e for e in journal_events(writer) if e["kind"] == "error" and e["row"] is None]
+    finally:
+        with contextlib.suppress(Exception):
+            meter.close()
+
+
 def test_a_meter_plugged_back_in_mid_log_is_read_again(tmp_path, rig, never_the_real_service):
     """The other half of the same rule, with the meter back on the cable before the log ends: one
     instrument going quiet and coming back is its own fault, not the log's connection. Its cells go empty

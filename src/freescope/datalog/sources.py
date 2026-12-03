@@ -59,8 +59,10 @@ class Source(Protocol):
 
     @property
     def lost(self) -> str | None:
-        """Why the connection this source works through stopped working, or None while it is usable. A
-        source that talks to its instrument itself has no connection of that kind to lose."""
+        """Why the connection to the FreeScope service stopped working, or None while it is usable. A source
+        that talks to its instrument itself has no connection of that kind to lose, and says so: an
+        instrument's own link having second thoughts about something - its baud rate, say - is that
+        instrument's business, not the log's connection."""
         ...
 
 
@@ -185,8 +187,13 @@ class FlukeSource:
     @property
     def lost(self) -> str | None:
         """Why the link to the scope service went, or None while it works - and None for a meter on a serial
-        port this program opened itself, which has no link of that kind to lose."""
-        return getattr(self._meter, "lost", None)
+        port this program opened itself, which has no link of that kind to lose.
+
+        The name matters here: `SerialLink.lost` is that link's baud state - a failed recovery, so host and
+        meter may no longer agree and only a new session can be trusted - and a meter reached over its own
+        cable has that while having no service connection at all. Only the service link's own reason,
+        `service_lost`, is a connection this log can never use again."""
+        return getattr(self._meter, "service_lost", None)
 
 
 def capture_available(meter: Fluke123) -> tuple[Capture, dict[str, str]]:
