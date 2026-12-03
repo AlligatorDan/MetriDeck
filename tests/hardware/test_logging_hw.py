@@ -86,7 +86,7 @@ from freescope.desk.config import DeskConfig
 from freescope.instruments.fluke import Fluke123
 from freescope.instruments.fluke.setup_map_123 import active_channels, decode_settings
 from freescope.instruments.registry import InstrumentConfig, load_instruments, normalize_port
-from freescope.scope import SNAPSHOT_KEYS, Scope
+from freescope.scope import SNAPSHOT_KEYS, Scope, _query_cmd, _write_cmd
 
 PORT = os.environ.get("FREESCOPE_FLUKE_PORT")
 
@@ -108,27 +108,34 @@ _CLOCK_TOLERANCE_S = 2.0      # the meter's clock is whole seconds, and the log 
 _CLOCK_CONFIRM_S = 5.0        # this close to the PC's time is how the restore is confirmed
 
 _WAIT_S = 20.0                # the longest any connection or hold waits for another program's turn
+_JOIN_SLICE_S = 0.5           # how a worker is waited for: slices, so Ctrl-C lands in the test, not in join
 _STOP_JOIN_S = 15.0           # a worker's grace after it has been asked to stop, and again after the cut
 _CLOSE_JOIN_S = 15.0          # one client's close
+_OPEN_JOIN_S = 45.0           # one client's hello, including the ones opened at the start
 _SETUP_JOIN_S = 60.0          # the guards, the snapshots and the settings this test changes
 _AWAIT_JOIN_S = 90.0          # waiting for meter input A to show the new generator signal
 _CALIBRATE_JOIN_S = 180.0     # three rows of both instruments, at what this bench costs
 _PROBE_START_S = 90.0         # waiting for the log to reach a row it is sampling in
 _DOWNLOAD_JOIN_S = 300.0      # a full TrendPlot of both inputs at 1200 baud
 _SYNC_JOIN_S = 45.0           # one clock write and one clock read
-_RESTORE_JOIN_S = 120.0       # one restore attempt: apply everything saved, and read it back
-_FRESH_OPEN_JOIN_S = 45.0     # the hello of a client opened for recovery
+_RESTORE_JOIN_S = 120.0       # one restore attempt: drain, apply everything saved, and read it back
 _LOG_START_JOIN_S = 120.0     # the log's own startup holds, before the row cadence applies
+_DRAIN_STALL_S = 10.0         # how long a waveform transfer may go quiet before it is taken as over
 
 GENERATOR_KEYS = tuple(key for key in SNAPSHOT_KEYS if key.startswith(":DDS"))
 # What a Hantek `measure` borrows while it works, and so what a log cut off in the middle of one can leave
 # behind: it turns `:MEASure:ENABle` on when the measurement panel was off, run-cycles the acquisition for a
 # fresh frame (`:RUNning`), and sets the memory depth for its read before putting it back
-# (`:ACQuire:POINts`). All three are read here and compared after the log, and the first two are library
-# settings, so `apply_settings` puts them back; the depth is read-only in the library (the service's own
-# guard restores that), so it is only verified, and a depth left behind is reported with the raw command that
-# sets it back.
+# (`:ACQuire:POINts`). All three are read here and compared after the log. The panel is an ordinary setting
+# and goes back on its own; the depth and the run state are the jam risk of docs/hardware-notes.md section
+# 8 - a run-cycle after a depth change while the old transfer is still going leaves the scope answering only
+# empty packets - so they are never written until this test has confirmed the old transfer is drained.
 MEASURE_KEYS = (":MEASure:ENABle", ":RUNning", ":ACQuire:POINts")
+ACQUISITION_KEYS = (":ACQuire:POINts", ":RUNning")
+# The snapshot keys for the modulation depth/deviation are per type (`...@AM`), while the instrument takes
+# the unsuffixed header under whichever type is selected: the recovery words have to say both.
+MODE_TYPE_KEY = ":DDS:MODE:TYPE"
+CONFIRMED = "confirmed"       # a clock restore's verified result; anything else is not one
 LOG_CLIENT = "freescope-log-hw-log"           # what the broker names the log's own scope client
 _TIME_UNITS_S = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 
@@ -209,13 +216,32 @@ def wait_s(request) -> float:
 
 @dataclass
 class _Outcome:
-    """How one bounded phase ended: what it returned or raised, whether the test stopped waiting for it, and
-    whether a Ctrl-C landed in the test's own thread while it waited."""
+    """One bounded phase: its worker, the signal only that worker's own `finally` sets, and how the test's
+    wait ended.
 
+    Nothing here asks `Thread.is_alive()`. On this bench's Python 3.10.11 a Ctrl-C inside `Thread.join` can
+    release the thread's state lock and mark the thread stopped while its target is still running
+    (`threading.py:1102-1127`), and a phase believed finished is a phase whose connections never get cut -
+    which is how a restore could race a live request. So "is it still going?" is asked of the worker itself."""
+
+    finished: threading.Event
+    worker: threading.Thread | None = None
     value: Any = None
     error: BaseException | None = None
     over: bool = False
     interrupted: BaseException | None = None
+
+    @property
+    def running(self) -> bool:
+        """Is this phase's target still going? True until it says it is done, whatever the bookkeeping says."""
+        return not self.finished.is_set()
+
+    @property
+    def verified(self) -> bool:
+        """Did it really finish, with a result to show? Not an error, not an interrupt, not an overrun, and
+        not the `None` a phase that never finished left behind."""
+        return (self.finished.is_set() and self.error is None and self.interrupted is None
+                and not self.over and self.value is not None)
 
     def check(self) -> Any:
         """The phase's value, or whatever ended it: its own failure first, then the interrupt the test felt.
@@ -230,15 +256,15 @@ class _Outcome:
 class _Guard:
     """Every service phase of a bench test, on a daemon thread of its own with a wall-clock deadline.
 
-    `wait_s` is a promise the broker keeps only while it is answering: `_request` has no client-side deadline
-    for a `hello`, an `acquire`, a shared request outside a hold, or a Fluke request before its `started`
-    frame. So once an instrument has been touched, no phase is left as a plain call: each one is joined with
-    a deadline, and one that runs out has its clients cut off with `abort()`, which wakes the blocked read and
-    unwinds the local hold. The same happens when a Ctrl-C lands in the test while it waits, so cancellation
-    is not a timeout-only path. A connection that has been cut is never used again: recovery opens a fresh
-    one, under its own deadline. A phase that ran out of time stays a problem even if its worker arrives
-    afterwards, and every client close gets the same treatment, so one blocked close cannot leave the others
-    open on the service."""
+    `wait_s` is a promise the broker keeps only while it is answering: `_request` puts no client-side deadline
+    on a `hello`, an `acquire`, a shared request outside a hold, or a Fluke request before its `started`
+    frame. So no service call here is left as a plain one: each runs on a worker the test waits for in
+    slices, and a worker that runs past its budget - or that a Ctrl-C interrupts - has its connections cut
+    under it with `abort()`, which wakes the blocked read and unwinds the local hold. A connection that has
+    been cut is never used again: recovery opens a fresh one, whose own `hello` is cancellable and whose
+    client is closed by whoever reaches it first. Overrun is recorded when the deadline passes, not decided
+    afterwards from whether the thread happens to look alive, and every client close gets the same
+    treatment, so one blocked close cannot leave the others open on the service."""
 
     def __init__(self, tell) -> None:
         self.tell = tell
@@ -248,57 +274,74 @@ class _Guard:
 
     # ---- one phase ---------------------------------------------------------------------------------------
 
-    def phase(self, target: Callable[[], Any], what: str, budget_s: float, *,
-              aborts: tuple[object, ...] = (), stop: Callable[[], None] | None = None) -> _Outcome:
-        out = _Outcome()
+    def spawn(self, target: Callable[[], Any], what: str) -> _Outcome:
+        """Start one phase on its own daemon thread. It reports done from its own `finally`, which is the
+        only thing anyone later asks about it."""
+        out = _Outcome(finished=threading.Event())
 
         def run() -> None:
             try:
                 out.value = target()
             except BaseException as e:  # noqa: BLE001 - the main thread reports it, after it has recovered
                 out.error = e
+            finally:
+                out.finished.set()
 
-        worker = threading.Thread(target=run, name=what, daemon=True)
-        worker.start()
+        out.worker = threading.Thread(target=run, name=what, daemon=True)
+        out.worker.start()
+        return out
+
+    def phase(self, target: Callable[[], Any], what: str, budget_s: float, *,
+              aborts: tuple[object, ...] = (), stop: Callable[[], None] | None = None) -> _Outcome:
+        """Run one phase and wait for it at most `budget_s` seconds, in slices: a Ctrl-C lands in this thread
+        and gets the same cancellation as a deadline, instead of landing inside `Thread.join`."""
+        out = self.spawn(target, what)
+        deadline = time.monotonic() + budget_s
         try:
-            worker.join(timeout=budget_s)
-        except BaseException as e:      # noqa: BLE001 - Ctrl-C lands in this thread, not in the worker
+            while not out.finished.wait(_JOIN_SLICE_S):
+                if time.monotonic() >= deadline:
+                    out.over = True         # decided at the deadline, whatever that worker does afterwards
+                    break
+        except BaseException as e:          # noqa: BLE001 - Ctrl-C lands here, not in the worker
             out.interrupted = e
-        self.cancel(worker, what, aborts=aborts, stop=stop, out=out)
+        if out.running:                     # overrun or interrupt: the target may still be at the bench
+            self.cancel(out, what, aborts=aborts, stop=stop)
         if out.over:
-            # a phase that missed its deadline is a failure on its own, and stays one even if its worker
-            # turns up afterwards: the instrument it was using is in a state nobody has looked at
             self.problems.append(f"{what} was still running {budget_s:g} s later and had to be cut off")
         if out.interrupted is not None:
             self.interrupt = self.interrupt or out.interrupted
         return out
 
-    def cancel(self, worker: threading.Thread, what: str, *, aborts: tuple[object, ...] = (),
-               stop: Callable[[], None] | None = None, out: _Outcome | None = None) -> _Outcome:
-        """Stop the worker, cut its connections off, and never wait long for either. Runs whatever ended the
-        wait - a deadline or an interrupt - and cannot itself be interrupted out of."""
-        out = out or _Outcome()
-        if worker.is_alive():
-            out.over = True                     # kept even if the worker finishes later
+    def cancel(self, out: _Outcome, what: str, *, aborts: tuple[object, ...] = (),
+               stop: Callable[[], None] | None = None) -> _Outcome:
+        """Stop the worker, cut its connections off, and never wait long for either. Judged by the worker's
+        own done signal, so an interrupt that leaves the thread looking finished cannot skip the abort."""
+        if out.running:
             self.tell(f"{what} is still running: asking it to stop")
             if stop is not None:
                 with contextlib.suppress(BaseException):
                     stop()
-            self._join(worker, _STOP_JOIN_S, out)
-        if worker.is_alive():
+            self._wait(out, _STOP_JOIN_S)
+        if out.running:
             self.tell(f"{what} has not stopped: cutting its connections off")
             for client in aborts:
                 self.cut(client, what)
-            self._join(worker, _STOP_JOIN_S, out)
-        if worker.is_alive():
-            self.tell(f"{what} is still running after being cut off")
+            self._wait(out, _STOP_JOIN_S)
+        if out.running:
+            self.tell(f"{what} is still running after being cut off; its connections stay cut")
+            out.over = True             # never finished: whoever asked keeps its failure, whatever it did next
         return out
 
     @staticmethod
-    def _join(worker: threading.Thread, seconds: float, out: _Outcome) -> None:
+    def _wait(out: _Outcome, seconds: float) -> None:
+        """Wait for a worker's own done signal in slices, and keep whatever interrupt arrives: a second
+        Ctrl-C must not skip the rest of the cleanup."""
+        deadline = time.monotonic() + seconds
         try:
-            worker.join(timeout=seconds)
-        except BaseException as e:      # noqa: BLE001 - a second Ctrl-C must not skip the rest of the cleanup
+            while not out.finished.wait(_JOIN_SLICE_S):
+                if time.monotonic() >= deadline:
+                    return
+        except BaseException as e:      # noqa: BLE001 - recorded here, re-raised once cleanup is done
             out.interrupted = out.interrupted or e
 
     # ---- connections -------------------------------------------------------------------------------------
@@ -331,19 +374,48 @@ class _Guard:
         """Can this connection still be used - is it open and never cut off?"""
         return client is not None and not (self._links(client) & self.aborted)
 
-    def open(self, open_client: Callable[[str], Any], name: str, budget_s: float = _FRESH_OPEN_JOIN_S):
-        """Open a client under the same deadline rule: a stalled service can hang a `hello` as happily as a
-        query. Returns the client, or None with the reason kept as a problem."""
+    def was_cut(self, client: object) -> bool:
+        """Was this connection - or the transport underneath it - cut off mid-request? A connection that was
+        is not the one to trust with putting an instrument back, even when the phase that was cut was a
+        different client's: the instrument itself is in a state nobody has looked at."""
+        return client is not None and bool(self._links(client) & self.aborted)
+
+    def open(self, open_client: Callable[..., Any], name: str, budget_s: float = _OPEN_JOIN_S):
+        """One client of the service, opened under a deadline with its socket cancellable, and handed to
+        whoever gets there first.
+
+        `Scope.open` and `Fluke123.connect` take `cancel` and `on_socket` for exactly this: another thread
+        sets `cancel` and closes every socket the connect has been given, and a `hello` waiting for the lock
+        ends as `DsoError("cancelled")` instead of falling back to USB. If the open comes back after the test
+        has given up on it, the opener closes it - who owns the client is decided under a lock, so it is
+        never left unclosed and never closed twice."""
         box: dict[str, Any] = {}
+        given_up = [False]
+        owner = threading.Lock()
+        cancel = threading.Event()
+        sockets: list[Any] = []
 
         def opened() -> None:
-            box["client"] = open_client(name)
+            client = open_client(name, cancel, sockets.append)
+            with owner:                       # the caller may already have walked away from this open
+                box["late" if given_up[0] else "client"] = client
 
         outcome = self.phase(opened, f"opening {name}", budget_s)
-        client = box.get("client")
+        with owner:
+            client = box.get("client")
+            if client is None:
+                given_up[0] = True            # from here the opener owns whatever turns up
         if client is None:
-            why = outcome.error or outcome.interrupted or "it never came back"
-            self.problems.append(f"could not open {name} to put the instruments back: {why}")
+            cancel.set()
+            for sock in sockets:              # a `hello` still queued is ended by its socket going away
+                with contextlib.suppress(OSError):
+                    sock.close()
+            self._wait(outcome, _CLOSE_JOIN_S)   # give a late client its chance to land and be closed
+            late = box.get("late")
+            if late is not None:
+                self.close(late, f"the late {name}")
+            self.problems.append(f"could not open {name}: "
+                                 f"{outcome.error or outcome.interrupted or 'it never came back'}")
         return client
 
     # ---- teardown ----------------------------------------------------------------------------------------
@@ -390,21 +462,44 @@ def _on_wait(tell, what: str, seen: list[dict] | None = None):
 
 
 def _open_scope(name: str, wait_s: float, tell, *, strict: bool = False,
-                seen: list[dict] | None = None) -> Scope:
+                seen: list[dict] | None = None, cancel: threading.Event | None = None,
+                on_socket: Callable[[Any], None] | None = None) -> Scope:
     """One shared client of the scope service, named so `freescope-cli status` says what is using the
     scope. `share=True` is what lets the log, the generator connection and the second connection take
     turns; `service_only=True` is how `freescope-cli log` opens (ruling L9): never a fallback to USB.
     `strict=True` is for the connection that changes the scope: a write the scope does not take is an error
-    there, not a warning in the log."""
+    there, not a warning in the log. `cancel`/`on_socket` are the library's own hooks for ending an open that
+    is waiting - for the lock or for an answer that never comes - from another thread."""
     return Scope.open(None, kind="client", share=True, service_only=True, strict=strict, name=name,
-                      wait_s=wait_s, on_wait=_on_wait(tell, "the scope", seen))
+                      wait_s=wait_s, on_wait=_on_wait(tell, "the scope", seen),
+                      cancel=cancel, on_socket=on_socket)
 
 
-def _connect_meter(entry: InstrumentConfig, name: str, wait_s: float, tell) -> Fluke123:
+def _connect_meter(entry: InstrumentConfig, name: str, wait_s: float, tell, *,
+                   cancel: threading.Event | None = None,
+                   on_socket: Callable[[Any], None] | None = None) -> Fluke123:
     """The meter as a log connects to it: through the service, shared, on the port the instrument list
     gives it (ruling L3). Closing it ends the session through the client, which leaves the meter at 1200."""
     return Fluke123.connect(entry.id, kind="client", share=True, name=name, wait_s=wait_s,
-                            on_wait=_on_wait(tell, f"the meter ({entry.id})"), expect_port=entry.port)
+                            on_wait=_on_wait(tell, f"the meter ({entry.id})"), expect_port=entry.port,
+                            cancel=cancel, on_socket=on_socket)
+
+
+def _scope_opener(wait_s: float, tell, *, strict: bool = False, seen: list[dict] | None = None):
+    """How the guard opens one scope client for this test: it names the client as the guard chose to name it
+    and makes its `hello` cancellable, so an open that never answers can be ended and its socket closed."""
+    def open_one(name: str, cancel: threading.Event, on_socket: Callable[[Any], None]) -> Scope:
+        return _open_scope(name, wait_s, tell, strict=strict, seen=seen, cancel=cancel, on_socket=on_socket)
+
+    return open_one
+
+
+def _meter_opener(entry: InstrumentConfig, wait_s: float, tell):
+    """The same for one meter connection, on the port the instrument list gives it."""
+    def open_one(name: str, cancel: threading.Event, on_socket: Callable[[Any], None]) -> Fluke123:
+        return _connect_meter(entry, name, wait_s, tell, cancel=cancel, on_socket=on_socket)
+
+    return open_one
 
 
 def _hold(scope: Scope):
@@ -500,15 +595,16 @@ def _timebase_per_div(settings: dict[str, str]) -> float | None:
 
 
 def _calibrate(sources: dict[str, Any], readings: dict[str, list[str]],
-               tell) -> tuple[float, float]:
+               tell) -> tuple[float, dict[str, float]]:
     """What a row costs on this bench, timed the way `LogRunner` takes one - each instrument held for its
     own turn while its settings, identity and readings are asked for.
 
-    Returns the slowest whole row, which sets the cadence, and the longest single instrument turn within
-    one hold, which is what the second connection can be made to wait behind: the meter's 0.3 s must not
-    widen the bound on the scope's queue."""
+    Returns the slowest whole row, which sets the cadence, and the longest turn of each instrument within one
+    hold, kept apart. The second connection's queue allowance is the Hantek's own turn: the log holds the
+    scope, so a slow meter turn must not widen the bound on the scope's queue, and a fast meter must not make
+    the Hantek bound look wider than the meter's turn."""
     rows: list[float] = []
-    turns: list[float] = []
+    turns: dict[str, list[float]] = {ident: [] for ident in sources}
     for _ in range(_ROW_TRIES):
         started = time.monotonic()
         for ident, source in sources.items():
@@ -519,11 +615,11 @@ def _calibrate(sources: dict[str, Any], readings: dict[str, list[str]],
                 source.identity()
                 source.read(readings[ident])
             released = time.monotonic()
-            turns.append(released - granted)
+            turns[ident].append(released - granted)
             tell(f"{ident}: waited {granted - queued:.2f} s for its turn, used it for "
                  f"{released - granted:.2f} s")
         rows.append(time.monotonic() - started)
-    return max(rows), max(turns)
+    return max(rows), {ident: max(seen) for ident, seen in turns.items()}
 
 
 def _read_csv(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
@@ -546,17 +642,68 @@ def _journal_kinds(journal_path: Path) -> dict[str, int]:
 
 # ---- putting the instruments back ---------------------------------------------------------------------
 
+def _drain_before_writes(scope: Scope) -> str | None:
+    """Finish the waveform transfer still on the scope's wire, the way `Scope._acquire` does before it dares
+    to change the memory depth: this client's own abandoned capture first, then one waveform query to see
+    whether anything else is going, and that read to the end if it is.
+
+    Returns None when the wire is confirmed idle, or why it is not. Until then nothing may write
+    `:ACQuire:POINts` or `:RUNning`: a run-cycle after a depth change with the old transfer unfinished is the
+    jam of docs/hardware-notes.md section 8, and a depth write on its own leaves that transfer's cursor
+    alive. The hold the caller has taken is what bounds this: the service will not hand the scope to anyone
+    else while it runs, and the phase's own deadline ends it if the drain cannot be finished."""
+    try:
+        scope._finish_unfinished(_DRAIN_STALL_S)
+        scope._transfer_idle = False            # look at the wire, not at this client's own last transfer
+        scope._finish_transfer_in_progress(_DRAIN_STALL_S)
+    except BaseException as e:  # noqa: BLE001 - reported as an unconfirmed drain, never raised out of teardown
+        return f"the transfer still on the scope's wire could not be finished ({type(e).__name__}: {e})"
+    return None
+
+
+def _restore_acquisition(scope: Scope, saved: dict[str, str]) -> None:
+    """The memory depth and the run state, put back the library's own way: `_set_depth` waits for the depth to
+    read back, and `running` is the verified setter. Depth first, run state last, and only ever after a
+    confirmed drain - that is the order docs/hardware-notes.md section 8 says is safe."""
+    want_depth = int(float(saved[":ACQuire:POINts"]))
+    if scope._depth() != want_depth:
+        scope._set_depth(want_depth)
+    scope.running = saved[":RUNning"].strip().upper() not in ("0", "OFF")
+
+
+def _left_alone_words(note: str) -> str:
+    """Why the depth and the run state were not touched."""
+    return (f"{note}, so :ACQuire:POINts and :RUNning were left as they are: writing either of them with that "
+            "transfer unfinished is how the scope ends up answering only empty packets")
+
+
 def _apply_and_confirm(scope: Scope, saved: dict[str, str], name: str, keys: tuple[str, ...],
-                       tell) -> dict[str, tuple[str, str | None]]:
-    """One restore attempt: the whole saved state applied, and the same keys read back, in one hold. Returns
-    what the scope still does not report as it did, which is empty when the restore is confirmed."""
+                       tell) -> str:
+    """One restore attempt, all of it inside one hold: the transfer on the wire finished, then the settings
+    that cannot cause a jam - the generator and the measurement panel - applied, and the memory depth and run
+    state only after a confirmed drain. Everything in `keys` is read back afterwards.
+
+    Returns CONFIRMED when the scope reports every one of them as it did before this test started, otherwise
+    what is still not right, in words."""
     with _hold(scope):
-        scope.apply_settings(saved)
+        drain_note = _drain_before_writes(scope)
+        safe = {key: value for key, value in saved.items() if key not in ACQUISITION_KEYS}
+        scope.apply_settings(safe)
+        deferred = "" if drain_note is None else _left_alone_words(drain_note)
+        if drain_note is None:
+            try:
+                _restore_acquisition(scope, saved)
+            except BaseException as e:  # noqa: BLE001 - those two settings stay unconfirmed, and say so
+                deferred = f"the memory depth and run state could not be put back ({type(e).__name__}: {e})"
         back = scope.settings(keys)
     wrong = _diff_settings(saved, back)
-    if not wrong:
-        tell(f"{name}: the saved settings are back and read back that way")
-    return wrong
+    parts = [_wrong_words(wrong)] if wrong else []
+    if deferred:
+        parts.append(deferred)
+    if parts:
+        return "; ".join(parts)
+    tell(f"{name}: the saved settings are back and read back that way")
+    return CONFIRMED
 
 
 def _stopped_words(outcome: _Outcome) -> str:
@@ -568,20 +715,71 @@ def _stopped_words(outcome: _Outcome) -> str:
     return "it was still running when its deadline ran out and had to be cut off"
 
 
-def _set_by_hand(saved: dict[str, str]) -> str:
-    """The settings this test changed, as commands that put them back by hand."""
-    return "; ".join(f'freescope-cli raw "{key} {value}"' for key, value in saved.items())
+def _unconfirmed_words(outcome: _Outcome, note: Any) -> str:
+    """What an attempt said about not confirming, or - if it never got to say anything - why not."""
+    if isinstance(note, str) and note != CONFIRMED:
+        return note
+    return _stopped_words(outcome)
 
 
-def _restore_scope_settings(scope: Scope | None, fresh_open: Callable[[str], Scope], saved: dict[str, str],
-                            keys: tuple[str, ...], name: str, guard: _Guard, tell) -> None:
-    """Put the scope's saved settings back and prove it, twice if need be, each attempt under its own
-    deadline: the test's own connection first (opened strict, so `apply_settings` raises rather than warns),
-    then a freshly opened one - which is the only choice once that connection has been cut off, and the right
-    one after an interrupt inside a service call has dropped the socket. Anything the second attempt does not
-    confirm is a failure naming every value to set by hand."""
+def _by_hand_words(saved: dict[str, str], keys: tuple[str, ...]) -> str:
+    """How to put the scope's settings back by hand, in the order it is safe to do it.
+
+    `freescope-cli raw` sends what it is given and answers `ok` without checking anything, and a CLI that
+    cannot reach the service opens the scope over USB itself, so this is for an operator standing at the bench
+    with the FreeScope service running. The modulation depth/deviation header holds whichever modulation type
+    is selected - the snapshot keeps those values per type - so each type is selected before its value is
+    written, and the saved mode is left selected at the end. The depth and the run state come last, and only
+    after a capture at the depth the scope is left at has read out whatever is still on its wire."""
+    headers: list[str] = []
+    for key in keys:
+        header = key.partition("@")[0]
+        if header not in headers:
+            headers.append(header)
+    read_back = "; ".join(f'freescope-cli raw "{_query_cmd(header)}"' for header in headers)
+
+    writes: list[str] = []
+    mode = saved.get(MODE_TYPE_KEY)
+    for key, value in saved.items():
+        header, _, kind = key.partition("@")
+        if key in ACQUISITION_KEYS or header == MODE_TYPE_KEY:
+            continue                    # the modulation type and the acquisition keys go in their own places
+        if kind:
+            writes.append(f'freescope-cli raw "{_write_cmd(MODE_TYPE_KEY, kind)}"')
+        writes.append(f'freescope-cli raw "{_write_cmd(header, value)}"')
+    if mode is not None:
+        writes.append(f'freescope-cli raw "{_write_cmd(MODE_TYPE_KEY, mode)}"')
+    for key in ACQUISITION_KEYS:
+        if key in saved:
+            writes.append(f'freescope-cli raw "{_write_cmd(key, saved[key])}"')
+
+    depth = saved.get(":ACQuire:POINts", "4000")
+    recovery = ('check the depth the scope is left at (freescope-cli raw ":ACQuire:POINts?") and take a '
+                f"capture at that depth (freescope-cli capture --points <that depth>, which was {depth}) and "
+                "let it finish: that is how the rest of a transfer still on the wire is read out, per "
+                "docs/hardware-notes.md section 8. Write the depth or the run state before that and the scope "
+                "can be left answering only empty packets")
+    return (f"read them back with {read_back}; then {recovery}; then put them back with "
+            f"{'; '.join(writes)}")
+
+
+def _restore_scope_settings(scope: Scope | None, fresh_open: Callable[..., Any], saved: dict[str, str],
+                            keys: tuple[str, ...], name: str, guard: _Guard, tell,
+                            scope_clients: tuple[object, ...] = ()) -> None:
+    """Put the scope's saved settings back and prove it, each attempt in one hold under its own deadline:
+    this test's own strict connection first, then a freshly opened one. A fresh connection is used straight
+    away when any of this test's scope connections was cut off - the client whose request was aborted
+    mid-flight is not the one to trust with the fix, and neither is any other client of that same scope,
+    because it is the instrument that is in a state nobody has looked at.
+
+    Only a completed attempt with an explicit CONFIRMED counts: an error, an interrupt, an overrun or a
+    missing result is retried on the fresh connection, and what that leaves unconfirmed is a failure naming
+    the readbacks, the recovery capture and the commands to do it by hand."""
     attempts: list[tuple[str, Scope]] = []
-    if guard.usable(scope):
+    if any(guard.was_cut(client) for client in scope_clients):
+        tell(f"{name}: a scope connection of this test was cut off, so the settings are put back on a fresh "
+             "strict one")
+    elif guard.usable(scope):
         attempts.append(("this test's connection", scope))
     else:
         tell(f"{name}: this test's own scope connection cannot be used (cut off, or never opened), so the "
@@ -589,34 +787,31 @@ def _restore_scope_settings(scope: Scope | None, fresh_open: Callable[[str], Sco
     for where, client in attempts:
         outcome = guard.phase(lambda: _apply_and_confirm(client, saved, where, keys, tell),
                               f"restoring the {name} on {where}", _RESTORE_JOIN_S, aborts=(client,))
-        wrong = outcome.value
-        if wrong == {}:
+        if outcome.verified and outcome.value == CONFIRMED:
             return
-        tell(f"the {name} is not confirmed back yet "
-             f"({_wrong_words(wrong) if wrong is not None else _stopped_words(outcome)})")
+        tell(f"the {name} is not confirmed back yet ({_unconfirmed_words(outcome, outcome.value)})")
     fresh = guard.open(fresh_open, "freescope-log-hw-scope-restore")
     if fresh is None:
-        guard.problems.append("THE SCOPE'S SETTINGS ARE UNCONFIRMED: they could not be put back on the test's "
-                              "own connection and no connection could be opened to do it. Set them by hand: "
-                              f"{_set_by_hand(saved)}")
+        guard.problems.append("THE SCOPE'S SETTINGS ARE UNCONFIRMED: they could not be put back on this test's "
+                              "connection and no connection could be opened to do it. "
+                              + _by_hand_words(saved, keys))
         return
     try:
         outcome = guard.phase(lambda: _apply_and_confirm(fresh, saved, "a fresh connection", keys, tell),
                               f"restoring the {name} on a fresh connection", _RESTORE_JOIN_S, aborts=(fresh,))
-        wrong = outcome.value
-        if wrong == {}:
+        if outcome.verified and outcome.value == CONFIRMED:
             return
-        detail = (_wrong_words(wrong) if wrong is not None else _stopped_words(outcome))
+        detail = _unconfirmed_words(outcome, outcome.value)
         guard.problems.append("THE SCOPE'S SETTINGS ARE UNCONFIRMED: they are not back as they were, and a "
-                              f"fresh connection could not confirm it either ({detail}). Set them by hand: "
-                              f"{_set_by_hand(saved)}")
+                              f"fresh connection could not confirm it either ({detail}). "
+                              + _by_hand_words(saved, keys))
     finally:
         guard.close(fresh, "the fresh scope restore connection")
 
 
-def _sync_and_confirm(meter: Fluke123, name: str, tell) -> str | None:
+def _sync_and_confirm(meter: Fluke123, name: str, tell) -> str:
     """`clock --sync` on one connection, then the meter's own clock read back: the meter keeps whole
-    seconds, so this close to the PC's is what a set clock looks like. None when it is confirmed."""
+    seconds, so this close to the PC's is what a set clock looks like. Returns CONFIRMED, or why it is not."""
     was = meter.sync_clock()
     back = meter.clock()
     off_s = (back - datetime.now()).total_seconds()
@@ -625,15 +820,28 @@ def _sync_and_confirm(meter: Fluke123, name: str, tell) -> str | None:
                 f"{off_s:+.1f} s from this computer's")
     tell(f"the meter's clock is back at the PC's: it had been {was.isoformat()}, it reads "
          f"{back.isoformat(timespec='seconds')} ({off_s:+.1f} s)")
-    return None
+    return CONFIRMED
 
 
-def _restore_meter_clock(meter: Fluke123 | None, fresh_open: Callable[[str], Fluke123], port: str,
+def _clock_by_hand(port: str) -> str:
+    """The command that sets the meter's clock at the bench, and the condition under which it is the right one
+    to run: through the service, which means the service has to be up and that port has to be the meter's
+    configured port. A port nothing is configured on makes the CLI open the serial port itself."""
+    return (f"run `freescope-cli fluke --port {port} clock --sync` with the FreeScope service running and "
+            f"{port} configured as this meter's port - that is what makes the command go through the service; "
+            f"{port} as an unconfigured port makes the CLI open the serial port itself")
+
+
+def _restore_meter_clock(meter: Fluke123 | None, fresh_open: Callable[..., Any], port: str,
                          guard: _Guard, tell) -> None:
-    """Set the meter's clock back to this computer's and prove it, twice if need be, each attempt under its
-    own deadline. The test's own connection first, then a fresh one - the only choice after that connection
-    has been cut off, and the right one after an interrupt inside a service RPC has dropped the socket. A
-    clock neither attempt can confirm is a failure with the command that fixes it by hand."""
+    """Set the meter's clock back to this computer's and prove it, each attempt under its own deadline: this
+    test's own connection first, then a freshly opened one - the only choice after that connection has been
+    cut off, and the right one after an interrupt inside a service RPC has dropped the socket.
+
+    Only a completed attempt with no error, no interruption and no overrun, that came back with an explicit
+    CONFIRMED, counts as the clock being back: a raised RPC error, a phase that never answered and a phase
+    that answered with nothing are all retried on the fresh client. A clock neither attempt confirms is a
+    failure naming the command that fixes it by hand."""
     attempts: list[tuple[str, Fluke123]] = []
     if guard.usable(meter):
         attempts.append(("this test's connection", meter))
@@ -643,26 +851,24 @@ def _restore_meter_clock(meter: Fluke123 | None, fresh_open: Callable[[str], Flu
     for where, client in attempts:
         outcome = guard.phase(lambda: _sync_and_confirm(client, where, tell),
                               f"setting the meter clock back on {where}", _SYNC_JOIN_S, aborts=(client,))
-        if outcome.value is None:
+        if outcome.verified and outcome.value == CONFIRMED:
             return
-        tell(f"the meter's clock is not back yet "
-             f"({outcome.value if outcome.value is not None else _stopped_words(outcome)})")
+        tell(f"the meter's clock is not back yet ({_unconfirmed_words(outcome, outcome.value)})")
     fresh = guard.open(fresh_open, "freescope-log-hw-clock")
     if fresh is None:
         guard.problems.append("THE METER'S CLOCK IS UNCONFIRMED: it could not be set back to this computer's "
-                              "and no connection could be opened to do it. Run "
-                              f"`freescope-cli fluke --port {port} clock --sync` on the bench")
+                              f"and no connection could be opened to do it. To fix it by hand, {_clock_by_hand(port)}")
         return
     try:
         outcome = guard.phase(lambda: _sync_and_confirm(fresh, "a fresh connection", tell),
                               "setting the meter clock back on a fresh connection", _SYNC_JOIN_S,
                               aborts=(fresh,))
-        if outcome.value is None:
+        if outcome.verified and outcome.value == CONFIRMED:
             return
-        detail = outcome.value if outcome.value is not None else _stopped_words(outcome)
+        detail = _unconfirmed_words(outcome, outcome.value)
         guard.problems.append("THE METER'S CLOCK IS UNCONFIRMED: it is not back at this computer's, and a "
-                              f"fresh connection could not confirm it either ({detail}). Run "
-                              f"`freescope-cli fluke --port {port} clock --sync` on the bench")
+                              f"fresh connection could not confirm it either ({detail}). To fix it by hand, "
+                              f"{_clock_by_hand(port)}")
     finally:
         guard.close(fresh, "the fresh clock restore connection")
 
@@ -690,7 +896,12 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
 
     Changes the Hantek's generator and everything `Scope.measure` borrows (`:MEASure:ENABle`, `:RUNning` and
     the depth it sets for its read), and puts all of that back and reads it back whatever happens, under the
-    same deadlines as the rest of the test. The meter is only read.
+    same deadlines as the rest of the test. The generator and the measurement panel go back on their own; the
+    depth and the run state only once the waveform transfer still on the wire has been confirmed finished,
+    because a depth change or run-cycle in front of that is the jam of docs/hardware-notes.md section 8, and
+    if it cannot be confirmed those two are reported unconfirmed with the recovery capture to do first. A
+    restore starts on a fresh strict connection whenever any of this test's scope connections was cut off.
+    The meter is only read.
     """
     guard = _Guard(tell)
     opened: list[tuple[Any, str]] = []
@@ -703,25 +914,39 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
         opened.append((client, what))
         return client
 
+    def open_client(factory: Callable[..., Any], name: str, what: str) -> Any:
+        """One client of the service, opened under the guard's deadline with its `hello` cancellable, and
+        registered the moment it opens. An open that never answers is the test's own failure, and the guard
+        has already kept why; whatever clients it did get are closed on the way out."""
+        client = guard.open(factory, name)
+        if client is None:
+            raise AssertionError(f"never got {what}")
+        return keep(client, what)
+
     try:
-        # these four opens are the only service calls not run through `guard`: nothing has been changed yet,
-        # so a service that hangs here costs a hung test, not an instrument left in a state nobody has seen
-        log_scope = keep(_open_scope(LOG_CLIENT, wait_s, tell), "the log's scope connection")
-        gen_scope = keep(_open_scope("freescope-log-hw-generator", wait_s, tell, strict=True),
-                         "the generator scope connection")
+        # the opens are guarded like everything else: a service that hangs on a `hello` has to end this test
+        # with whatever it had already opened closed, not hang it before teardown can start
+        log_scope = open_client(_scope_opener(wait_s, tell), LOG_CLIENT, "the log's scope connection")
+        gen_scope = open_client(_scope_opener(wait_s, tell, strict=True), "freescope-log-hw-generator",
+                                "the generator scope connection")
         probe_waits: list[dict] = []
-        probe_scope = keep(_open_scope("freescope-log-hw-probe", wait_s, tell, seen=probe_waits),
-                           "the probe's scope connection")
-        meter = keep(_connect_meter(meter_entry, LOG_CLIENT, wait_s, tell), "the meter connection")
+        probe_scope = open_client(_scope_opener(wait_s, tell, seen=probe_waits), "freescope-log-hw-probe",
+                                  "the probe's scope connection")
+        meter = open_client(_meter_opener(meter_entry, wait_s, tell), LOG_CLIENT, "the meter connection")
+        log_client_id = getattr(log_scope.transport, "client_id", None)
 
         def setup() -> dict[str, str]:
             """The guards, then the generator and what `measure` borrows snapshotted and changed in one hold:
             nothing can move them between the two. The snapshot is registered before the first write, so a
-            change that fails half-way still has everything it changed to undo."""
+            change that fails half-way still has everything it changed to undo. The stop flag is checked
+            again after the meter guard and before the first write: a phase that was told to stop while it was
+            queued for the meter must not go on to change the scope once it finally gets its turn."""
             _fluke_bench()._need_scope_mode(meter)
             with _hold(log_scope):
                 _need_running(log_scope)
                 _need_channel_on(log_scope, 1)
+            if setup_stopped.is_set():
+                raise AssertionError("the setup was stopped before it changed the scope")
             with _hold(gen_scope):
                 state = gen_scope.settings(GENERATOR_KEYS + MEASURE_KEYS)
                 saved.update(state)                         # from here the scope may have been changed
@@ -731,7 +956,9 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
                  + (" (measure turns it on while it works)" if panel.strip().upper() in ("0", "OFF") else ""))
             return state
 
-        guard.phase(setup, "the bench setup", _SETUP_JOIN_S, aborts=(log_scope, gen_scope)).check()
+        setup_stopped = threading.Event()
+        guard.phase(setup, "the bench setup", _SETUP_JOIN_S, stop=setup_stopped.set,
+                    aborts=(log_scope, gen_scope, meter)).check()
         time.sleep(_SETTLE_S)
         guard.phase(lambda: _need_meter_shows_A(meter, tell), "waiting for meter input A", _AWAIT_JOIN_S,
                     aborts=(meter,)).check()
@@ -739,11 +966,12 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
         sources: dict[str, Any] = {"hantek": HantekSource(log_scope),
                                    meter_entry.id: FlukeSource(meter, meter_entry.id)}
         readings = {"hantek": ["ch1.freq"], meter_entry.id: ["A.main"]}
-        row_s, turn_s = guard.phase(lambda: _calibrate(sources, readings, tell), "timing a row",
-                                    _CALIBRATE_JOIN_S, aborts=(log_scope, meter)).check()
+        row_s, turns_s = guard.phase(lambda: _calibrate(sources, readings, tell), "timing a row",
+                                     _CALIBRATE_JOIN_S, aborts=(log_scope, meter)).check()
+        turn_s = turns_s["hantek"]          # the scope's own turn: that is the queue the probe waits in
         interval_s = max(1.5 * row_s, _MIN_INTERVAL_S)
-        tell(f"row time {row_s:.2f} s (longest single turn {turn_s:.2f} s)"
-             f": rows every {interval_s:.2f} s for {_LOG_DURATION_S:g} s")
+        tell(f"row time {row_s:.2f} s (a Hantek turn {turn_s:.2f} s, a meter turn "
+             f"{turns_s[meter_entry.id]:.2f} s): rows every {interval_s:.2f} s for {_LOG_DURATION_S:g} s")
 
         definition = LogDefinition(
             name="bench log",
@@ -822,15 +1050,14 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
         def run_log() -> None:
             reason_box["reason"] = runner.run()
 
-        probe_worker = threading.Thread(target=guarded_probe, name="bench-log-probe", daemon=True)
-        probe_worker.start()
+        probe_outcome = guard.spawn(guarded_probe, "bench-log-probe")
         try:
             logged = guard.phase(run_log, "the log", _LOG_START_JOIN_S + _LOG_DURATION_S + 4 * interval_s,
                                  stop=runner.stop, aborts=(log_scope, meter))
         finally:
             log_over.set()
             log_ended_at = time.monotonic()
-            probe_outcome = guard.cancel(probe_worker, "the probe", aborts=(probe_scope,))
+            probe_outcome = guard.cancel(probe_outcome, "the probe", aborts=(probe_scope,))
         if probe_outcome.over:
             guard.problems.append("the probe was still measuring when the log ended and had to be cut off: "
                                   "it is still holding a request open on the service")
@@ -871,6 +1098,12 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
             f"the probe was never told by the service that the log holds the scope (it was told about: "
             f"{', '.join(sorted(holders)) or 'nobody'}), so its wait proved nothing about queueing behind "
             "the log")
+        if log_client_id is not None:
+            seen_ids = {holder.get("id") for holder in probe_waits}
+            assert log_client_id in seen_ids, (
+                f"the service named {LOG_CLIENT} as a holder but never named client {log_client_id}, the id it "
+                f"gave this log's own connection, so the queue this probe waited in cannot be pinned to this "
+                f"log (ids seen: {sorted(str(x) for x in seen_ids if x is not None)})")
         assert probe_result["finished_at"] <= log_ended_at, (
             "the second connection only measured after the log had ended, so it said nothing about "
             "taking its turn between rows")
@@ -901,8 +1134,9 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
         try:
             if saved:
                 _restore_scope_settings(
-                    gen_scope, lambda name: _open_scope(name, wait_s, tell, strict=True), saved,
-                    GENERATOR_KEYS + MEASURE_KEYS, "generator and measurement panel", guard, tell)
+                    gen_scope, _scope_opener(wait_s, tell, strict=True), saved,
+                    GENERATOR_KEYS + MEASURE_KEYS, "generator and measurement panel", guard, tell,
+                    scope_clients=(log_scope, gen_scope, probe_scope))
         finally:
             for client, what in reversed(opened):
                 guard.close(client, what)
@@ -933,7 +1167,11 @@ def test_hw_trend_download_clock_offset(meter_entry: InstrumentConfig, logs_dir:
     clock_armed = False
     failure: list[BaseException] = []
     try:
-        meter = _connect_meter(meter_entry, "freescope-log-hw-trend", wait_s, tell)
+        # opened under the guard like every other service call: a `hello` that never answers must end the test
+        # with a problem, not hang it with the meter half-connected
+        meter = guard.open(_meter_opener(meter_entry, wait_s, tell), "freescope-log-hw-trend")
+        if meter is None:
+            raise AssertionError("never got the meter connection")
 
         def ready() -> str:
             _fluke_bench()._need_trend_mode(meter)
@@ -1048,9 +1286,8 @@ def test_hw_trend_download_clock_offset(meter_entry: InstrumentConfig, logs_dir:
         # the clock goes back first, and the client is closed whatever that does
         try:
             if clock_armed:
-                _restore_meter_clock(
-                    meter, lambda name: _connect_meter(meter_entry, name, wait_s, tell), meter_entry.port,
-                    guard, tell)
+                _restore_meter_clock(meter, _meter_opener(meter_entry, wait_s, tell), meter_entry.port,
+                                     guard, tell)
         finally:
             if meter is not None:
                 guard.close(meter, "the meter connection")
