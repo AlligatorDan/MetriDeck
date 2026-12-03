@@ -201,7 +201,10 @@ class CsvLogWriter:
         self._damaged = False
         self._created: list[Path] = []               # only what this instance's own exclusive creates made
         self._stopped: str | None = None
-        self._stop_reason: str | None = None
+        # how the log ended, as its own files say it: None until `close`, then the runner's reason
+        # (`rows`, `stopped`, `interrupted`, `write error: …`) or `failed to start`. Whoever reports the log
+        # to a person reads this, so the window and the sidecar never give two different endings for one run.
+        self.stop_reason: str | None = None
         self._last_sidecar_s: float | None = None
         self._state = _State(instruments={instrument: {"model": getattr(source, "model", ""),
                                                        "identity": "", "settings_at_start": {}}
@@ -344,7 +347,7 @@ class CsvLogWriter:
                        for instrument, entry in state.instruments.items()}
         return {"format": 1, "name": self.definition.name, "definition": self.definition.to_json(),
                 "instruments": instruments, "started": self.started.isoformat(),
-                "stopped": self._stopped, "stop_reason": self._stop_reason, "rows": state.rows,
+                "stopped": self._stopped, "stop_reason": self.stop_reason, "rows": state.rows,
                 "counts": dict(state.counts),
                 "recent": {kind: [dict(event) for event in events]
                            for kind, events in state.recent.items()},
@@ -391,8 +394,8 @@ class CsvLogWriter:
         if self._closed:
             return
         self._closed = True
-        self._stop_reason = reason
         self._stopped = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.stop_reason = reason
         self._close_files()
         try:
             write_json_atomic(self.sidecar_path, self._sidecar_dict())

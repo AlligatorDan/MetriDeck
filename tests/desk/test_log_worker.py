@@ -936,11 +936,13 @@ def test_a_callback_that_raises_still_ends_the_log_once(qtbot, worker, bench, tm
 
     qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
     assert len(rec.finished) == 1, f"the view heard about this log {len(rec.finished)} times"
-    assert rec.finished[0].startswith("failed")
-    assert "ctrl-c" in rec.finished[0]
     assert bench.sources["hantek"].closed is True          # its instrument was let go
     sidecar = json.loads(log_files(tmp_path / "logs")[0].with_suffix(".json").read_text(encoding="utf-8"))
     assert sidecar["stop_reason"] is not None              # and its files were finalized
+    # and the view says the same thing the log says about itself: the runner closed it as interrupted, so
+    # "failed: KeyboardInterrupt" beside that sidecar would be one ending reported two different ways
+    assert rec.finished[0] == sidecar["stop_reason"] == "interrupted", rec.finished
+    assert "ctrl-c" in " ".join(w.snapshot().notices)       # the words are not lost: they are the log's notice
 
 
 def test_a_write_that_is_interrupted_still_ends_the_log_once(qtbot, worker, bench, tmp_path, monkeypatch):
@@ -959,13 +961,14 @@ def test_a_write_that_is_interrupted_still_ends_the_log_once(qtbot, worker, benc
 
     qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
     assert len(rec.finished) == 1, f"the view heard about this log {len(rec.finished)} times"
-    assert rec.finished[0].startswith("failed")
-    assert "ctrl-c while writing a row" in rec.finished[0]
     assert bench.sources["hantek"].closed is True
     csv = log_files(tmp_path / "logs")
     assert len(csv) == 1                                    # the log it started is on disk, finalized
     sidecar = json.loads(csv[0].with_suffix(".json").read_text(encoding="utf-8"))
     assert sidecar["stop_reason"] is not None
+    # the exact word the log ended with, not the kind of exception that happened to be on its way out: a
+    # Ctrl-C mid-write is an interrupted log in its sidecar and in the window alike
+    assert rec.finished[0] == sidecar["stop_reason"] == "interrupted", rec.finished
 
 
 def test_a_failure_that_cannot_be_described_still_ends_the_log_once(qtbot, worker, bench, tmp_path):
@@ -1015,6 +1018,25 @@ def test_a_failure_that_interrupts_its_own_description_is_still_a_failure(qtbot,
     assert w.snapshot().notices == ("InterruptingWhileDescribed",)     # the view is told in the same words
     said = [r.getMessage() for r in caplog.records if "could not start" in r.getMessage()]
     assert said == ["log: could not start: InterruptingWhileDescribed"], said
+
+
+def test_a_stop_that_arrives_with_a_startup_failure_is_still_a_failure(qtbot, worker, tmp_path):
+    """A Stop and an instrument that will not open can arrive in the same moment, and the log ends once. The
+    window must not use the Stop to explain a failure it did not cause: `stopped` means the person stopped
+    it, so a meter that was not there is a failure whatever else was happening at the time."""
+
+    def refuse(**kw):
+        w.stop_event.set()                        # a Stop that lands while this connect is failing
+        raise DsoError("could not open COM6: no meter there")
+
+    w = worker(connect_hantek=refuse)
+    rec = Recorder(w)
+    w.start_log(definition(), tmp_path / "logs")
+
+    qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+    assert rec.finished[0].startswith("failed"), rec.finished
+    assert "no meter there" in rec.finished[0], rec.finished
+    assert w.snapshot().finished == rec.finished[0]
 
 
 class BoundaryQueue(deque):

@@ -38,6 +38,7 @@ from ..instruments.fluke.f123 import Fluke123
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, load_instruments
 from ..scope import Scope
+from ..service.protocol import is_cancelled
 from .library import Library
 
 log = logging.getLogger("freescope.desk")
@@ -45,6 +46,8 @@ log = logging.getLogger("freescope.desk")
 CLIENT = "FreeScope log"            # what the service's status calls this client
 MAX_NOTICES = 100                   # the most a delivery may carry: the rest is counted, not kept
 WAVEFORM_NAME = "log row {row} {instrument}"
+_STARTUP_ENDING = "failed to start"  # the log's own ending for a run that never reached a row: not a reason
+                                     # to show instead of the failure that is being reported
 
 
 @dataclass(frozen=True)
@@ -250,6 +253,7 @@ class LogWorker(QObject):
         a report that cannot be written, must still leave the view told and the window no longer running."""
         definition, folder = self._definition, self._folder
         reason = "stopped"
+        writer: CsvLogWriter | None = None
         try:
             try:
                 if definition is None or folder is None:
@@ -275,7 +279,7 @@ class LogWorker(QObject):
                     # From here the writer owns open files, so it gets a cleanup owner at once: if anything
                     # between here and the run fails, the log is still finalized. `close` does nothing once the
                     # runner has closed the log itself, so it is never closed twice.
-                    stack.callback(writer.close, "failed to start")
+                    stack.callback(writer.close, _STARTUP_ENDING)
                     runner = LogRunner(definition, sources, writer,
                                        save_capture=self._save_waveform(definition, writer),
                                        on_row=self._on_row, on_notice=self._on_notice)
@@ -284,16 +288,32 @@ class LogWorker(QObject):
             except _Cancelled:
                 reason = "stopped"
             except BaseException as e:                # noqa: BLE001 - the log ends, and says why, in the view
-                # The reason is settled from what the exception *is* before any words are asked for it:
-                # describing a failure can raise something of its own - even a Ctrl-C - and a log that was
-                # never stopped must not be left saying "stopped" because its description went wrong. Then
-                # one safely formed message is used for the notice, the warning and the reason alike.
-                reason = "stopped" if self.stop_event.is_set() else f"failed: {type(e).__name__}"
-                words = _in_words(e)
-                if reason != "stopped":
-                    reason = f"failed: {words}"
+                # The reason is settled before anything is said about it, and never from the exception's own
+                # words until they have been asked for safely: describing a failure can raise something of its
+                # own - even a Ctrl-C - and a log that was never stopped must not be left saying "stopped"
+                # because its description went wrong on the way out.
+                #
+                # `stopped` is the word for a Stop and nothing else: this worker's own (above), or a connect's
+                # goodbye to one. A failure that happened to arrive while a Stop was already set is a failure.
+                #
+                # What the log recorded about itself outranks what the exception looks like from here: the
+                # runner closes the three files with its own reason first (a Ctrl-C ends a log as
+                # `interrupted`, a failed write as `write error: …`), and a window saying `failed:
+                # KeyboardInterrupt` beside a sidecar that says `interrupted` is one ending with two answers.
+                if _was_stopped(e):
+                    reason = "stopped"
+                elif writer is not None and writer.stop_reason not in (None, _STARTUP_ENDING):
+                    reason = writer.stop_reason       # what this log's own sidecar says it was
+                else:
+                    reason = f"failed: {type(e).__name__}"
+                words = _in_words(e)                  # asked once, safely: it can raise nothing itself
+                if reason.startswith("failed:"):
+                    reason = f"failed: {words}"       # one message, for the notice, the warning and the reason
                 self._notice(words)
-                log.warning("log: could not start: %s", words)
+                if writer is None:
+                    log.warning("log: could not start: %s", words)
+                else:
+                    log.warning("log: ended as %s: %s", reason, words)
         finally:
             self._finish(reason)                      # after the stack has unwound: closed, and told, once
 
@@ -437,6 +457,17 @@ class _SocketTracker:
 
     def __call__(self, sock: socket.socket) -> None:
         self._worker._track(self.window, sock)
+
+
+def _was_stopped(e: BaseException) -> bool:
+    """Whether this exception is a connect's `DsoError("cancelled")`: a Stop that reached the log while it
+    was opening its instruments, which is how the log ends as stopped rather than as a failure. The asking is
+    guarded because the rule is in the exception's words, and a failure that cannot be described must never be
+    mistaken for a Stop - that is how a log nobody stopped once ended up saying "stopped"."""
+    try:
+        return is_cancelled(e)
+    except BaseException:                             # noqa: BLE001 - a failure with no words to give
+        return False
 
 
 def _in_words(e: BaseException) -> str:
