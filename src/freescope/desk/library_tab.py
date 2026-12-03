@@ -86,12 +86,15 @@ def log_sort_key(started: object) -> float:
     A sidecar written today says which offset its wall time had; an older one does not, and a bare face can
     only be this machine's own clock. Text cannot order the two: `2026-11-18T10:00:00+05:00` is five hours
     *before* `2026-11-18T09:00:00-05:00` and sorts after it. A sidecar whose time cannot be read at all sorts
-    last rather than taking the listing down with it."""
+    last rather than taking the listing down with it - and a date this platform cannot place is unreadable
+    even when it parses: the clock conversion refuses year 1 and year 9999."""
     try:
         when = datetime.fromisoformat(str(started))
-    except (TypeError, ValueError):
+        # the conversion is guarded too, not just the parsing: a legacy sidecar can hold a face this
+        # computer's clock has no answer for, and one such file must not leave the folder with no logs in it
+        return (when if when.tzinfo is not None else when.astimezone()).timestamp()
+    except (OSError, OverflowError, TypeError, ValueError):
         return 0.0
-    return (when if when.tzinfo is not None else when.astimezone()).timestamp()
 
 
 def log_sidecar(path: Path) -> dict | None:

@@ -483,6 +483,29 @@ def test_logs_are_listed_by_when_they_happened(rig):
     assert legacy.name.startswith("2026-11-18_093015")      # its bare face, read as this machine's clock
 
 
+def test_one_impossible_date_does_not_take_the_log_listing_down(rig):
+    """A legacy sidecar can hold a date this platform cannot place: `9999-12-31T23:59:59` parses as a time,
+    and asking this machine's clock what offset that face had refuses it - year 1 the same way, at the other
+    end. One such file used to end the listing, so a folder with one old sidecar in it showed no logs at all.
+    An unusable time sorts last, as an unreadable one already did, and the logs beside it are still listed."""
+    write_log(rig.cfg.logs_dir, "Ordinary", 2, started=datetime(2026, 11, 18, 9, 30, 15))
+    for name, started in (("Far future", "9999-12-31T23:59:59"), ("Year one", "0001-01-01T00:00:00")):
+        path = write_log(rig.cfg.logs_dir, name, 2, started=datetime(2026, 11, 18, 9, 30, 15))
+        sidecar = path.with_suffix(".json")
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        data["started"] = started                       # as a sidecar from an older program left it
+        sidecar.write_text(json.dumps(data), encoding="utf-8")
+
+    assert lt.log_sort_key("9999-12-31T23:59:59") == lt.log_sort_key("not a time")
+    assert lt.log_sort_key("0001-01-01T00:00:00") == lt.log_sort_key("not a time")
+
+    rig.tab.refresh()
+    t = rig.tab.logs_table
+    listed = [t.item(r, 1).text() for r in range(t.rowCount())]
+    assert set(listed) == {"Ordinary", "Far future", "Year one"}, "one bad sidecar ended the whole listing"
+    assert listed[0] == "Ordinary", "the log with a date this machine cannot place sorted first"
+
+
 def test_a_logged_waveform_names_the_folder_its_log_is_really_in(rig):
     """`freescope-cli log --out D:\logs` writes the log where it was told, while the waveforms it saved still
     land in the captures folder: the row's tooltip has to name the folder that log is actually in, not the
