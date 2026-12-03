@@ -1,7 +1,7 @@
 """Library tab (Qt offscreen)."""
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -488,8 +488,14 @@ def test_one_impossible_date_does_not_take_the_log_listing_down(rig):
     """A legacy sidecar can hold a date this platform cannot place: `9999-12-31T23:59:59` parses as a time,
     and asking this machine's clock what offset that face had refuses it - year 1 the same way, at the other
     end. One such file used to end the listing, so a folder with one old sidecar in it showed no logs at all.
-    An unusable time sorts last, as an unreadable one already did, and the logs beside it are still listed."""
+    An unusable time sorts last, as an unreadable one already did, and the logs beside it are still listed.
+
+    "Last" has to mean last, though. A log from before this machine's clock counts from zero has a negative
+    instant, and a fallback of zero - the epoch - put every unreadable date ahead of it: a 1969 recording
+    listed below a sidecar holding a date no clock can mean."""
     write_log(rig.cfg.logs_dir, "Ordinary", 2, started=datetime(2026, 11, 18, 9, 30, 15))
+    write_log(rig.cfg.logs_dir, "Before the epoch", 2,
+              started=datetime(1969, 12, 31, 0, 0, tzinfo=timezone.utc))
     for name, started in (("Far future", "9999-12-31T23:59:59"), ("Year one", "0001-01-01T00:00:00")):
         path = write_log(rig.cfg.logs_dir, name, 2, started=datetime(2026, 11, 18, 9, 30, 15))
         sidecar = path.with_suffix(".json")
@@ -499,12 +505,18 @@ def test_one_impossible_date_does_not_take_the_log_listing_down(rig):
 
     assert lt.log_sort_key("9999-12-31T23:59:59") == lt.log_sort_key("not a time")
     assert lt.log_sort_key("0001-01-01T00:00:00") == lt.log_sort_key("not a time")
+    epoch = lt.log_sort_key("1969-12-31T00:00:00+00:00")
+    assert epoch < lt.log_sort_key("2026-11-18T09:30:15"), "a pre-epoch instant did not sort before this one"
+    assert lt.log_sort_key("not a time") < epoch, "an unreadable date sorted ahead of a valid one"
 
     rig.tab.refresh()
     t = rig.tab.logs_table
     listed = [t.item(r, 1).text() for r in range(t.rowCount())]
-    assert set(listed) == {"Ordinary", "Far future", "Year one"}, "one bad sidecar ended the whole listing"
+    assert set(listed) == {"Ordinary", "Before the epoch", "Far future", "Year one"}, \
+        "one bad sidecar ended the whole listing"
     assert listed[0] == "Ordinary", "the log with a date this machine cannot place sorted first"
+    assert listed[1] == "Before the epoch", "a recording from before this clock counts from zero sorted last"
+    assert set(listed[2:]) == {"Far future", "Year one"}
 
 
 def test_a_logged_waveform_names_the_folder_its_log_is_really_in(rig):
