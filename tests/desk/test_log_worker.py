@@ -740,12 +740,14 @@ def test_a_finished_connects_callback_owns_nothing_while_another_opens(qtbot, tm
         assert saved["scope"] is not saved["meter"], \
             "both connects were handed the same callback: neither knows whose sockets it names"
     finally:
-        meter.go.set()
-        w.stop_log()
-        assert w.shutdown(5.0)
-        if straggler is not None:                   # its client would close it; here the test is the client
-            straggler.sock.close()
-            straggler.peer.close()
+        try:
+            meter.go.set()
+            w.stop_log()
+            assert w.shutdown(5.0)
+        finally:
+            if straggler is not None:               # its client would close it; here the test is the client
+                straggler.sock.close()
+                straggler.peer.close()
 
 
 class BlockedService:
@@ -1108,12 +1110,16 @@ def test_a_notice_published_at_the_looks_boundary_still_wakes_the_view(qtbot, tm
         qtbot.waitUntil(lambda: any("boundary" in n for n in w.take().notices), timeout=5_000)
     finally:
         release.set()                                       # a look held at the copy is let go ...
-        for helper in helpers:                              # ... and both helpers are seen to finish
-            helper.join(10.0)
-            assert not helper.is_alive(), f"{helper.name} was still running after the test"
         source.release.set()
-        w.stop_log()
+        stuck = []
+        for helper in helpers:                              # ... and every started helper is waited for
+            if helper.ident is not None:
+                helper.join(10.0)
+                if helper.is_alive():
+                    stuck.append(helper.name)
+        w.stop_log()                                        # the worker is shut down whatever they did
         assert w.shutdown(5.0)
+        assert not stuck, f"helpers still running after the test: {stuck}"
 
 
 def test_a_snapshot_never_consumes_what_the_view_has_not_taken(qtbot, worker, tmp_path):

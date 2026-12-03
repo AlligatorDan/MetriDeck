@@ -12,7 +12,6 @@ import contextlib
 import importlib
 import json
 import os
-import re
 import socket
 import threading
 import time
@@ -31,7 +30,7 @@ from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
 from freescope.desk.log_tab import MAX_VIEW_NOTICES, STOP_ROWS, LogTab  # noqa: E402
-from freescope.desk.log_worker import MAX_NOTICES, LogState, LogWorker  # noqa: E402
+from freescope.desk.log_worker import MAX_NOTICES, LogState, LogWorker, notice_text  # noqa: E402
 from freescope.errors import DsoError  # noqa: E402
 from freescope.instruments.models import MODELS  # noqa: E402
 
@@ -72,10 +71,11 @@ class FakeSource:
     log published, without asking the worker or guessing from timing."""
 
     def __init__(self, ident: str, model: str, *, failing: str | None = None,
-                 gated: bool = False) -> None:
+                 gated: bool = False, park_at: int | None = None) -> None:
         self.id = ident                                    # noqa: A003 - the Source protocol's name
         self.model = model
         self.failing = failing
+        self.park_at = park_at                             # this read (1-based) closes the gate itself
         self.entered = threading.Event()                   # a read has started
         self.release = threading.Event()                   # ... and may finish
         if not gated:
@@ -97,9 +97,11 @@ class FakeSource:
     def read(self, readings):
         self.reads += 1
         self.entered.set()
+        if self.reads == self.park_at:
+            self.release.clear()                           # the source stops here, whatever the clock says
         if not self.release.is_set():
             self.parks += 1                                # this read is the one the gate is holding
-            if not self.release.wait(10.0):
+            if not self.release.wait(60.0):
                 raise AssertionError("the test never let this read finish")
         self.answered += 1
         if self.failing is not None:
@@ -496,8 +498,17 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
     config.logs_dir = tmp_path / "logs"
     library = Library(tmp_path / "captures")
     readings = len(MODELS["dso2d15"].readings)
-    source = FakeSource("hantek", "dso2d15", failing="no signal", gated=True)
+    # The source lets nine rows through and then stands still at its tenth read, by itself: the log stays
+    # live and can never run on to its row limit, however late the GUI thread comes back. Nine rows of
+    # failed readings overflow the worker's queue several times over.
+    park_at = 10
+    source = FakeSource("hantek", "dso2d15", failing="no signal", gated=True, park_at=park_at)
     w = LogWorker(connect_hantek=connector(source)).start()
+    # Every notice the runner hands the worker, in order - its readings' warnings and any "late" notes a
+    # slow machine adds alike. This is what the log published, recorded before the queue under test.
+    said: list[str] = []
+    hand_on = w._on_notice
+    w._on_notice = lambda kind, event: (said.append(notice_text(kind, event)), hand_on(kind, event))
     try:
         sent: list[int] = []                        # every wake-up, counted as the worker sends it
         w.pending.connect(lambda: sent.append(len(sent)), Qt.DirectConnection)
@@ -507,38 +518,34 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
             tab.reading_checks[str(ref)].setChecked(True)
         tab.interval_spin.setValue(0.2)                                # the fastest the tab allows
         tab.stop_combo.setCurrentIndex(STOP_ROWS)                      # "For a number of rows"
-        tab.rows_spin.setValue(70)                                     # ... enough to outlast a 10 s stall
+        tab.rows_spin.setValue(70)                                     # ... the end the log reaches later
         tab.name_edit.setText("Stalled")
         tab.start_button.click()
 
         await_witness(lambda: source.parks == 1, "the log's first read to reach its gate")
         woke_before = len(sent)             # wake accounting is armed before that read is let through
-        source.release.set()                # reads answer as they come: the log runs on its own from here
+        source.release.set()                # reads answer as they come, until the source stops itself
         time.sleep(stall_s)                     # the GUI thread answers nothing at all, for at least this long
-        # ... and for as much longer as a slow machine needs to publish enough to overflow the queue: a
-        # milestone the source counts itself, waited for without letting Qt run, never a throughput guess.
-        overflow_rows = max(2, MAX_NOTICES // readings + 1)
-        await_witness(lambda: source.answered >= overflow_rows,
-                      f"the log to publish the {overflow_rows} rows that overflow its queue")
-
-        parks_before = source.parks             # the log stays alive, but its next read waits at the gate:
-        source.release.clear()                  # it counts that itself, so no timing is being assumed here
-        await_witness(lambda: source.parks > parks_before, "the log's next read to reach its gate")
+        # ... and for as much longer as it takes the source to stand at its own gate: a witness the source
+        # leaves itself, waited for without letting Qt run, never a guess at how much a second gets done.
+        await_witness(lambda: source.parks == 2, f"the log's read {park_at} to stand at its gate", 60.0)
         woke = len(sent) - woke_before          # the whole window nobody drained: first read to parked read
         assert woke >= 1, f"the log published through a {stall_s} s stall and the view was woken not once"
         assert woke <= 1, f"{woke} wake-ups queued during a {stall_s} s stall"
         rows_published = source.answered                      # reads that got through, and said their say
-        published = rows_published * readings                 # one notice per reading per failed row
-        assert published > MAX_NOTICES, (
-            f"only {published} notices in {stall_s} s: the queue never overflowed")
+        assert rows_published == park_at - 1
+        published = len(said)
+        assert published >= rows_published * readings        # one warning per reading per row, at least
+        assert published > MAX_NOTICES, f"only {published} notices: the queue never overflowed"
 
         stalled = w.snapshot()                        # what the worker held while nobody looked
         assert stalled.finished is None, "the log ended during the stall: nothing is live to check"
-        assert rows_published >= 2, f"only {rows_published} rows ran in {stall_s} s: the test proves nothing"
         assert stalled.rows == rows_published, f"the log ran {stalled.rows} rows, the source {rows_published}"
-        assert stalled.notice_events == published, "the log did not say what the source published"
+        assert stalled.notice_events == published, "the log did not say what the runner published"
         assert len(stalled.notices) <= MAX_NOTICES
         assert stalled.dropped == stalled.notice_events - len(stalled.notices)
+        assert list(stalled.notices) == said[-len(stalled.notices):], \
+            "the worker did not keep the newest of what the runner published"
 
         # The view comes back on its own - the worker's wake-up, the tab's timer, one look at a time - and
         # while the log still runs its panel accounts for every notice the source has published.
@@ -555,13 +562,8 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
         # the source stands at its gate.
         assert len(shown) == len(stalled.notices), "the view is not showing the whole tail the worker held"
         assert len(shown) <= MAX_VIEW_NOTICES
-        assert shown == list(stalled.notices)[-len(shown):], \
-            "the panel's lines are not the notices the log published last and the worker kept"
-        rows_shown = [int(re.search(r"row (\d+) ", line).group(1)) for line in shown]
-        assert rows_shown == sorted(rows_shown), "the panel's notices are not in the order they were said"
-        assert rows_shown[-1] == rows_published - 1, "the newest published row is not on the panel"
-        assert rows_shown[0] == (published - len(shown)) // readings, \
-            "the panel's lines are not the tail of what the log published during the stall"
+        assert shown == said[-len(shown):], \
+            "the panel's lines are not, in order, the last notices the log published"
         assert any("more" in line for line in tab.notice_lines())  # the missed ones are said out loud
 
         # Then the log ends by itself, on its row limit, and the panel still accounts for all of it.
@@ -573,8 +575,10 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
         assert tab.latest_row() == final.rows - 1                  # the newest row, not the one it missed
         assert len(tab.held_notices()) <= MAX_VIEW_NOTICES         # the list is bounded, and says the rest
         shown, printed = _shown(tab), _printed_missed(tab)
-        assert len(shown) + printed == final.notice_events, \
-            f"the panel accounts for {len(shown) + printed} of the {final.notice_events} this log said"
+        assert final.notice_events == len(said), "the log did not say what the runner published"
+        assert len(shown) + printed == len(said), \
+            f"the panel accounts for {len(shown) + printed} of the {len(said)} this log said"
+        assert shown == said[-len(shown):], "the panel's lines are not the last the log published"
         assert len(shown) == MAX_VIEW_NOTICES - 1      # the list is full, and its summary line takes a slot
     finally:
         source.release.set()
