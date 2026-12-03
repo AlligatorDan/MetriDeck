@@ -48,7 +48,8 @@ _NO_FLUKE_LOG = (f"{_NO_FLUKE}. A log is written through the FreeScope service, 
 _SWITCH_ON_IS_DIRECT = "switching on needs --direct --port COMx (the service cannot reach a meter that is off)"
 _ITEMS = tuple(dict.fromkeys(name.split(".")[1] for name in READING_FIELDS))
 _CHANNELS = {"a": "A", "b": "B", "1": "A", "2": "B", "ch1": "A", "ch2": "B"}
-_B_WAVEFORMS = ("QW 21", "QW 20")
+# Which QW refusal can mean "this input is off", and whether that fallback is allowed at all, comes from the
+# meter's profile: see `_off_input` and `_off_waveforms`.
 _NOT_AVAILABLE = 2                              # the acknowledge for what the meter's present state has not
 _PORT_ENV = "FREESCOPE_FLUKE_PORT"
 _FAKE_MODE_ENV = "FREESCOPE_FLUKE_FAKE_MODE"
@@ -819,24 +820,44 @@ def _reading_line(name: str, value: float | None, equals: str) -> str:
     return f"{channel} {item}{equals}{'--' if value is None else format(value, '.9g')}"
 
 
-def _b_is_off(meter: Fluke123) -> bool:
-    """The manual: B has readings only while it is on, so a refused B reading is the evidence that it is off."""
+def _off_input(meter: Fluke123) -> str | None:
+    """The input this command may drop when it is off: its second input, and only for a model whose profile
+    allows that fallback (`b_off_fallback`). None means the meter's refusal stands."""
+    profile = meter.profile
+    return profile.inputs[1] if profile.b_off_fallback and len(profile.inputs) > 1 else None
+
+
+def _off_waveforms(meter: Fluke123, letter: str) -> tuple[str, ...]:
+    """The QW commands whose refusal can be the evidence that `letter` is off: its present trace and its
+    min/max record, from the profile."""
+    profile = meter.profile
+    return tuple(f"QW {traces[letter]}" for traces in (profile.normal_trace, profile.minmax_trace)
+                 if letter in traces)
+
+
+def _input_is_off(meter: Fluke123, letter: str) -> bool:
+    """The manual: an input has readings only while it is on, so a refused reading of it is the evidence that
+    it is off."""
     try:
-        meter.reading("B.main")
+        meter.reading(f"{letter}.main")
     except FlukeRejected as e:
         return e.ack == _NOT_AVAILABLE
     return False
 
 
 def _capture_inputs(meter: Fluke123) -> Capture:
-    """A and B, or A alone if B is off. Any other refusal or failure is the caller's."""
+    """The meter's first two inputs, or the first alone if the second is off. Any other refusal or failure is
+    the caller's."""
+    inputs = meter.profile.inputs
     try:
-        return meter.capture("AB")[0]
+        return meter.capture("".join(inputs[:2]))[0]
     except FlukeRejected as e:
-        if not (e.command in _B_WAVEFORMS and e.ack == _NOT_AVAILABLE and _b_is_off(meter)):
+        letter = _off_input(meter)
+        if (letter is None or e.command not in _off_waveforms(meter, letter)
+                or e.ack != _NOT_AVAILABLE or not _input_is_off(meter, letter)):
             raise
-    captured = meter.capture("A")[0]
-    click.echo("B not captured: channel B is off", err=True)
+    captured = meter.capture(inputs[0])[0]
+    click.echo(f"{letter} not captured: channel {letter} is off", err=True)
     return captured
 
 

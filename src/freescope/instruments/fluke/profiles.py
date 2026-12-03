@@ -79,3 +79,15 @@ PROFILE_123 = FlukeProfile(
     has_cv=True,
     screen_text_in_setup=True,
 )
+
+
+# Every model this FreeScope can drive, by the id the instrument list and a service hello reply use: adding a
+# profile here is enough for the service path to reach it (`remote.py` resolves a link's profile from this, and
+# the meter layer reads that profile), before any model-specific class exists for it.
+PROFILES: dict[str, FlukeProfile] = {PROFILE_123.model_id: PROFILE_123}
+
+
+def profile_for(model_id: str | None) -> FlukeProfile | None:
+    """The profile of the model id a service hello reply names, or None when this FreeScope has no profile for
+    it: the meter is then asked what it is, rather than driven on a guess."""
+    return PROFILES.get(model_id) if model_id else None

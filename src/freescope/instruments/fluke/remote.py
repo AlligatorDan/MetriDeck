@@ -20,6 +20,7 @@ from ...service.endpoint import Endpoint
 from ...service.protocol import FLUKE_COMMAND, check_cancel
 from ..registry import HANTEK, normalize_port
 from .link import FlukeLink, Reply, worst_case_s
+from .profiles import profile_for
 
 # Each budget is the link's own worst case for what the service does for that request (`worst_case_s` has the
 # arithmetic). `attempts`: the commands that may each last their reply deadline and then drain. `sessions`: the
@@ -44,7 +45,9 @@ def exchange_budget_s(reply: Reply, timeout_s: float | None = None) -> float:
 
 class ServiceFlukeLink(FlukeLink):
     """One connection to one meter of the service. `model` is the model the service has configured, from the
-    hello reply: the meter layer picks its profile from it, so nothing is asked of the meter to find out.
+    hello reply, and `profile` the profile of that model in `profiles.PROFILES` (None when this FreeScope has
+    no profile for it): the meter layer drives the meter from that profile, so nothing is asked of the meter to
+    find out which model it is.
 
     A request that is interrupted, or runs out of its budget, drops the connection: the service finishes the
     transaction by itself, and this link is of no further use."""
@@ -52,6 +55,7 @@ class ServiceFlukeLink(FlukeLink):
     def __init__(self, transport: RemoteTransport, model: str):
         self.transport = transport
         self.model = model
+        self.profile = profile_for(model)
         self._identity: str | None = None
 
     @classmethod

@@ -45,20 +45,21 @@ Framing = Literal["123", "190"]      # the `#0` block framing of a model family 
 @dataclass(frozen=True)
 class WaveformFraming:
     """How one model family frames the `#0` blocks of a QW reply: which header bytes mark an administration
-    block and which a sample block, the fixed length of the administration data, and how many bytes the
-    length of each kind of block occupies. A header byte in both sets means the family writes one width."""
+    block and which a sample block, the fixed length of the administration data, how many bytes the length of
+    each kind of block occupies, and which field layout `decode_admin` reads the administration data with."""
 
     admin_headers: tuple[int, ...]
     sample_headers: tuple[int, ...]
     admin_length: int
     admin_length_bytes: int
     sample_length_bytes: int
+    admin_layout: str
 
 
 WAVEFORM_FRAMINGS: dict[Framing, WaveformFraming] = {
     # the Fluke 123 reference, appendix C: both blocks carry a 2-byte length, and the administration is 31
     "123": WaveformFraming(admin_headers=(0, 128), sample_headers=(1, 128, 129), admin_length=31,
-                           admin_length_bytes=2, sample_length_bytes=2),
+                           admin_length_bytes=2, sample_length_bytes=2, admin_layout="123"),
 }
 
 
@@ -200,15 +201,31 @@ def _stamp(raw: bytes) -> datetime | None:
         return None
 
 
-def decode_admin(data: bytes, *, framing: Framing = "123") -> TraceAdmin:
-    """The administration block of a QW reply, read as `framing` writes it: the field offsets below are the
-    Fluke 123 reference's appendix C, and another family's administration layout is a different decode."""
-    if len(data) != waveform_framing(framing).admin_length:
+def _decode_admin_123(data: bytes, widths: WaveformFraming) -> TraceAdmin:
+    """One model family's administration block, at the field offsets of the Fluke 123 reference's appendix C."""
+    if len(data) != widths.admin_length:
         raise ProtocolError(f"Fluke waveform administration block has the wrong length ({len(data)} bytes)")
     y_zero, x_zero, y_resolution, x_resolution = (_decimal(data[i:i + 3]) for i in (5, 8, 11, 14))
     y_unit, x_unit = (UNIT_CODES.get(code, f"unit {code}") for code in data[3:5])
     return TraceAdmin(data[0], data[1], bool(data[2] & 0x80), y_unit, x_unit,
                       y_zero, x_zero, y_resolution, x_resolution, _stamp(data[17:]))
+
+
+# Which decoder reads a framing's administration data: `WaveformFraming.admin_layout` chooses it, so a family
+# that frames its blocks like the 123 but numbers its fields differently gets its own decoder, and a family no
+# decoder is written for is refused rather than read with the 123's offsets.
+ADMIN_LAYOUTS: dict[str, Callable[[bytes, WaveformFraming], TraceAdmin]] = {"123": _decode_admin_123}
+
+
+def decode_admin(data: bytes, *, framing: Framing = "123") -> TraceAdmin:
+    """The administration block of a QW reply, read as `framing` writes it."""
+    widths = waveform_framing(framing)
+    try:
+        decode = ADMIN_LAYOUTS[widths.admin_layout]
+    except KeyError:
+        raise ProtocolError(f"the {widths.admin_layout!r} waveform administration layout is not yet supported "
+                            "by this FreeScope") from None
+    return decode(data, widths)
 
 
 def decode_samples(data: bytes) -> SampleBlock:

@@ -26,8 +26,8 @@ import numpy as np
 
 from ...errors import DsoError, FlukeRejected, ProtocolError
 from ...waveform import Capture, Trace
-from .codec import (SampleBlock, SetupNode, TraceAdmin, decode_admin, decode_epson, decode_samples,
-                    explain_error, parse_reading, parse_setup, png_bytes, sample_mask, setup_text,
+from .codec import (Framing, WAVEFORM_FRAMINGS, SampleBlock, SetupNode, TraceAdmin, decode_admin, decode_epson,
+                    decode_samples, explain_error, parse_reading, parse_setup, png_bytes, sample_mask, setup_text,
                     split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
 from .profiles import FlukeProfile
@@ -42,6 +42,26 @@ _REMOTE, _TRIGGERED, _ON = 16, 4096, 8192
 
 _SETUP_SUFFIX = ".fluke-setup.json"
 _SETUP_FORMAT = 1
+
+# What one TrendPlot step holds, as `FlukeProfile.trend_tuple` names it: the samples per step. A step this
+# FreeScope cannot lay out into minimum and maximum is refused by name rather than read as a pair.
+_TREND_TUPLES: dict[str, int] = {"minmax": 2, "min_avg_max": 3}
+
+
+@dataclass(frozen=True)
+class SetupMap:
+    """The decoders that read one model family's setup nodes: the volt scales and trace positions to keep with
+    a capture, and the settings a `settings()` call answers with."""
+
+    scales: Callable[[bytes], dict[int, float]]
+    positions: Callable[[bytes], dict[int, float]]
+    settings: Callable[[bytes], dict[str, str]]
+
+
+# Which map reads a family's setup nodes, by the framing `FlukeProfile.framing` names for it. Only the 123
+# family's is decoded from the bench (`setup_map_123`); a family with no map keeps its setup as it came, and is
+# told so when its settings are asked for.
+_SETUP_MAPS: dict[Framing, SetupMap] = {"123": SetupMap(decode_scales, decode_positions, decode_settings)}
 
 
 @dataclass(frozen=True)
@@ -105,40 +125,43 @@ def _write_whole(path: Path, data: bytes) -> None:
 
 
 class FlukeScopeMeter:
-    """A ScopeMeter of `PROFILE`'s model at the end of an open link. Not thread safe.
+    """A ScopeMeter at the end of an open link, driven by its profile. Not thread safe.
 
-    A subclass says only which profile it is (and, if it wants its module's own `SerialLink` name, which link
-    to open): everything else is here, read from the profile.
+    A subclass says only which model it is by default (its `PROFILE`, `MODEL` and the instrument `connect`
+    looks for when it is not told) and which link opens a port to it: everything else is here, read from the
+    profile. A link that already knows the model it reached - one through the FreeScope service, or a serial
+    port opened for a profile - is driven by *that* profile, so a model registered in `profiles.PROFILES` needs
+    no subclass to be read.
     """
 
     PROFILE: FlukeProfile           # each model's class names its own; see profiles.py
-    MODEL = ""                      # what the meter is called, taken from its profile
-
-    _BY_MODEL: dict[str, type[FlukeScopeMeter]] = {}
-
-    def __init_subclass__(cls, **kwargs: object) -> None:
-        """Name a model's class after its profile, and remember it by the profile's id: a link through the
-        service says which model it reached without asking the meter, and this is where that answer finds
-        its class."""
-        super().__init_subclass__(**kwargs)
-        profile = getattr(cls, "PROFILE", None)
-        if profile is None:
-            return
-        cls.MODEL = profile.display_name
-        FlukeScopeMeter._BY_MODEL[profile.model_id] = cls
+    MODEL = ""                      # what this class's model is called, for a caller that has no meter yet
 
     def __init__(self, link: FlukeLink):
         self._link = link
-        # A link through the FreeScope service says which model it is: the service only opens a port whose
-        # ID passed. Reading the identity there would queue for the meter, so it waits until it is wanted.
-        if getattr(link, "model", None) != self.profile.model_id:
-            if not self.profile.id_match(self.identity):
-                raise ProtocolError(f"The meter identifies as {self.identity!r}, not as a {self.MODEL}")
+        # The link's own profile wins over this class's: through the service it is the model the hello reply
+        # named, looked up in profiles.PROFILES, which is how a model with no class of its own is driven.
+        # A link that names no model (a port opened here, a simulated meter) is asked what it is, and the
+        # answer must name this one; reading the identity through the service would queue for the meter, so
+        # a link that does name one is believed.
+        self._profile = getattr(link, "profile", None) or type(self).PROFILE
+        if getattr(link, "model", None) != self._profile.model_id and not self._profile.id_match(self.identity):
+            raise ProtocolError(f"The meter identifies as {self.identity!r}, not as a {self.display_name}")
 
     @property
     def profile(self) -> FlukeProfile:
         """The model this meter drives: every number and rule below comes from it."""
-        return type(self).PROFILE
+        return self._profile
+
+    @property
+    def display_name(self) -> str:
+        """What this meter is called in a sentence, a saved setup file and an error."""
+        return self._profile.display_name
+
+    def _not_supported(self, what: str) -> ProtocolError:
+        """The answer when this FreeScope has the rule for a feature but not this model's variant of it: named
+        by what is missing and which meter wanted it, rather than quietly doing another model's thing."""
+        return ProtocolError(f"{what} is not yet supported for {self.display_name}")
 
     @cached_property
     def identity(self) -> str:
@@ -177,8 +200,10 @@ class FlukeScopeMeter:
         the registry, or was told a port); the service refuses the connection if it has the meter on another.
         `cancel` and `on_socket` are as for `RemoteTransport.connect`.
 
-        Through the service the model of the slot, which its hello reply carries, chooses the profile: nothing
-        is sent to the meter to find out, and no lock is taken."""
+        `instrument` defaults to this class's own model id, which is why a model's class gives `connect` its own
+        default (see `f123.Fluke123`): that is the id Plans 1-4 call it with. Through the service the model of
+        the slot, which its hello reply carries, chooses the profile: nothing is sent to the meter to find out,
+        and no lock is taken."""
         instrument = instrument if instrument is not None else cls.PROFILE.model_id
         if fake:
             return cls.open(None, fake=True, fake_mode=fake_mode)
@@ -204,18 +229,11 @@ class FlukeScopeMeter:
                     continue
                 raise
             try:
-                return cls._for_link(link)(link)
+                return cls(link)
             except BaseException:
                 link.close()                # never keep the meter locked for a link nobody gets
                 raise
         raise AssertionError("unreachable")
-
-    @classmethod
-    def _for_link(cls, link: FlukeLink) -> type[FlukeScopeMeter]:
-        """The class to drive `link` with, which is the one for the model the service named in its hello
-        reply. A model this FreeScope has no class for keeps this class, whose own identity check then decides
-        whether the meter behind the link is the one that was asked for."""
-        return FlukeScopeMeter._BY_MODEL.get(link.model, cls)
 
     @classmethod
     def open(cls, port: str | None, *, fake: bool = False, fake_mode: str = "scope") -> FlukeScopeMeter:
@@ -309,7 +327,9 @@ class FlukeScopeMeter:
     # ---- identity and status ----------------------------------------------------------------------
 
     def interface_version(self) -> str:
-        return self._line("CV")
+        """The remote interface version (CV). A model whose profile says it has no `CV` is not asked at all:
+        the answer is "" and nothing is sent."""
+        return "" if not self.profile.has_cv else self._line("CV")
 
     def status(self) -> MeterStatus:
         word = self._word("IS")
@@ -356,12 +376,15 @@ class FlukeScopeMeter:
     def trend_active(self) -> bool:
         """True while TrendPlot is on, which is when the meter accepts its statistics.
 
-        `PROFILE.trend_probe` is how a model says so; this is the "qm13" answer, the first statistic that
-        only exists while TrendPlot runs (QM 13 on the 123)."""
+        `PROFILE.trend_probe` is how a model says so. "qm13" asks the first statistic that only exists while
+        TrendPlot runs (QM 13 on the 123) and reads a refusal as the recording being off. The other answer -
+        what a downloaded trace's administration block says - belongs to the model that needs it."""
+        if self.profile.trend_probe != "qm13":
+            raise self._not_supported(f"the {self.profile.trend_probe!r} TrendPlot probe")
         probe = next((name for name in self.profile.reading_fields
                       if not name.endswith((".main", ".sub"))), None)
         if probe is None:
-            raise ProtocolError(f"{self.MODEL} has no TrendPlot statistics to ask for")
+            raise ProtocolError(f"{self.display_name} has no TrendPlot statistics to ask for")
         try:
             self.reading(probe)
         except FlukeRejected as e:
@@ -390,12 +413,12 @@ class FlukeScopeMeter:
         """
         inputs = self.profile.inputs
         if channels not in (*inputs, "".join(inputs)):
-            choices = ", ".join(map(repr, (*inputs, "".join(inputs))))
-            raise ValueError(f"channels must be one of {choices}, not {channels!r}")
+            quoted = ", ".join(f'"{letter}"' for letter in inputs)
+            raise ValueError(f'channels must be {quoted} or "{"".join(inputs)}", not {channels!r}')
         traces: dict[int, Trace] = {}
         with self.hold():                       # the status and both traces, with nothing in between
             triggered = self.status().triggered
-            settings = {"Instrument": self.MODEL, "Fluke identity": self.identity}
+            settings = {"Instrument": self.display_name, "Fluke identity": self.identity}
             for letter in channels:
                 admin, block = self._waveform(self._trace_number(letter, minmax))
                 if admin.is_trend:
@@ -417,45 +440,56 @@ class FlukeScopeMeter:
             joined = " and ".join(inputs)
             raise ProtocolError(f"Fluke inputs {joined} came back with different timebases (was the meter's "
                                 "setup changed during the transfer?). Try again.")
-        scales = decode_scales(raw_setup)
-        positions = decode_positions(raw_setup)
-        for channel, trace in traces.items():
-            if trace.unit == "V" and channel in scales:
-                settings[f":CHANnel{channel}:SCALe"] = f"{scales[channel]:g}"
-            if channel in positions:
-                settings[f":CHANnel{channel}:POSition"] = f"{positions[channel]:g}"
-        settings.update(decode_settings(raw_setup))
+        # The scales, positions and settings kept with a capture come from the map of the model's family; a
+        # family with no map here keeps its capture without them rather than with the 123's words.
+        setup_map = _SETUP_MAPS.get(self.profile.framing)
+        if setup_map is not None:
+            scales = setup_map.scales(raw_setup)
+            positions = setup_map.positions(raw_setup)
+            for channel, trace in traces.items():
+                if trace.unit == "V" and channel in scales:
+                    settings[f":CHANnel{channel}:SCALe"] = f"{scales[channel]:g}"
+                if channel in positions:
+                    settings[f":CHANnel{channel}:POSition"] = f"{positions[channel]:g}"
+            settings.update(setup_map.settings(raw_setup))
         return Capture(traces, triggered, fresh=None), settings
 
     def _trace_number(self, letter: str, minmax: bool) -> int:
         """The QW number of one input's present trace, or of its min/max record."""
         numbers = self.profile.minmax_trace if minmax else self.profile.normal_trace
         if letter not in numbers:
-            raise ValueError(f"{'min/max' if minmax else 'normal'} capture is not available on {self.MODEL} "
+            raise ValueError(f"{'min/max' if minmax else 'normal'} capture is not available on {self.display_name} "
                              f"for input {letter!r}")
         return numbers[letter]
 
     def trend(self, channel: str) -> TrendRecord:
         """The TrendPlot record of one input, while TrendPlot is on."""
         if channel not in self.profile.inputs:
-            choices = ", ".join(map(repr, self.profile.inputs))
-            raise ValueError(f"channel must be one of {choices}, not {channel!r}")
+            quoted = " or ".join(f'"{letter}"' for letter in self.profile.inputs)
+            raise ValueError(f'channel must be {quoted}, not {channel!r}')
+        width = _TREND_TUPLES.get(self.profile.trend_tuple, 0)
+        if width != 2:
+            # A step of three (minimum, average, maximum) is a different record to lay out into a minimum and a
+            # maximum. It is refused here, before the download, rather than read as a pair of two.
+            raise self._not_supported(f"a {self.profile.trend_tuple} TrendPlot step")
         admin, block = self._waveform(self.profile.trend_trace[channel])
         if not admin.is_trend:
             raise ProtocolError("TrendPlot is not on")
         if not block.minmax:
             raise ProtocolError("Fluke TrendPlot record does not hold min/max pairs")
-        pairs = self._scaled(admin, block).reshape(-1, 2)
-        pairs[~sample_mask(block, trend=True).reshape(-1, 2).all(axis=1)] = np.nan
+        pairs = self._scaled(admin, block).reshape(-1, width)
+        pairs[~sample_mask(block, trend=True).reshape(-1, width).all(axis=1)] = np.nan
         # Pairs that hold no value keep their slots in the time grid, so the record spans up to the last
         # filled slot, not as many slots as there are filled pairs.
-        populated = np.flatnonzero((block.values.reshape(-1, 2) != block.invalid).all(axis=1))
+        populated = np.flatnonzero((block.values.reshape(-1, width) != block.invalid).all(axis=1))
         filled = int(populated[-1]) + 1 if len(populated) else 0
         start = admin.stamp - timedelta(seconds=filled * admin.x_resolution) if admin.stamp else None
         return TrendRecord(channel, admin.y_unit, admin.x_resolution, start,
                            minimum=pairs[:, 0].copy(), maximum=pairs[:, 1].copy(), meter_stamp=admin.stamp)
 
     def _waveform(self, number: int) -> tuple[TraceAdmin, SampleBlock]:
+        if self.profile.framing not in WAVEFORM_FRAMINGS:
+            raise self._not_supported(f"the {self.profile.framing!r} block framing")
         # A 123 that is busy re-acquiring refuses a good QW, then accepts it.
         payload = self._link.exchange(f"QW {number}", Reply.BLOCKS, retry_rejected=True)
         admin_data, sample_data = split_waveform(payload, framing=self.profile.framing)
@@ -526,12 +560,19 @@ class FlukeScopeMeter:
                                         "meter's error word could not be read to say why it refused)") from e
             raise
         nodes = parse_setup(raw)
-        return SetupBlock(raw, nodes, setup_text(nodes))
+        # `screen_text_in_setup`: a model whose setup does not carry the readable words of the screen gets an
+        # empty text rather than words read out of another model's node.
+        text = setup_text(nodes) if self.profile.screen_text_in_setup else ""
+        return SetupBlock(raw, nodes, text)
 
     def settings(self) -> dict[str, str]:
-        """The present settings that the bench session decoded (setup_map_123); a code never seen
-        on the bench shows as "unknown (0x..)"."""
-        return decode_settings(self.setup().raw)
+        """The present settings this FreeScope decodes for the model's family (for the 123, those the bench
+        session decoded in `setup_map_123`); a code never seen on the bench shows as "unknown (0x..)". A family
+        with no map here is refused by name, not answered with another family's words."""
+        setup_map = _SETUP_MAPS.get(self.profile.framing)
+        if setup_map is None:
+            raise self._not_supported(f"the setup settings of framing {self.profile.framing!r}")
+        return setup_map.settings(self.setup().raw)
 
     def save_setup(self, path: str | Path) -> Path:
         """Save the present setup to a file, adding ".fluke-setup.json" to a name without it, and
@@ -542,10 +583,11 @@ class FlukeScopeMeter:
             path = path.with_name(path.name + _SETUP_SUFFIX)
         _check_destination(path)
         block = self.setup()
-        saved = {"format": _SETUP_FORMAT, "model": self.MODEL, "firmware": self.firmware,
+        setup_map = _SETUP_MAPS.get(self.profile.framing)
+        saved = {"format": _SETUP_FORMAT, "model": self.display_name, "firmware": self.firmware,
                  "saved": datetime.now().isoformat(timespec="seconds"), "text": block.text,
-                 "settings": decode_settings(block.raw), "raw_hex": block.raw.hex(),
-                 "sha256": hashlib.sha256(block.raw).hexdigest()}
+                 "settings": {} if setup_map is None else setup_map.settings(block.raw),
+                 "raw_hex": block.raw.hex(), "sha256": hashlib.sha256(block.raw).hexdigest()}
         _write_whole(path, json.dumps(saved, indent=2, ensure_ascii=False).encode("utf-8"))
         return path
 
@@ -569,8 +611,8 @@ class FlukeScopeMeter:
         version, model, firmware = (saved.get(key) for key in ("format", "model", "firmware"))
         if type(version) is not int or version != _SETUP_FORMAT:        # True and 1.0 equal 1
             raise refuse(f"unknown setup file format {version!r} (this FreeScope reads {_SETUP_FORMAT})")
-        if model != self.MODEL:
-            raise refuse(f"it is for a {model!r}, and the connected meter is a {self.MODEL}")
+        if model != self.display_name:
+            raise refuse(f"it is for a {model!r}, and the connected meter is a {self.display_name}")
         if not self.firmware or firmware != self.firmware:
             raise refuse(f"it was saved with firmware {firmware!r}, and the connected meter has "
                          f"{self.firmware!r}; they must be the same")
