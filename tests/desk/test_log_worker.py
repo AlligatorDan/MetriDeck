@@ -726,6 +726,7 @@ def test_a_finished_connects_callback_owns_nothing_while_another_opens(qtbot, tm
         yield FakeSource("fluke123", "fluke123")
 
     w = LogWorker(connect_hantek=scope_connect, connect_fluke=meter_connect).start()
+    straggler: WatchedSocket | None = None
     try:
         w.start_log(definition(readings=(ReadingRef("hantek", "ch1.freq"),
                                         ReadingRef("fluke123", "A.main"))), tmp_path / "logs")
@@ -742,6 +743,9 @@ def test_a_finished_connects_callback_owns_nothing_while_another_opens(qtbot, tm
         meter.go.set()
         w.stop_log()
         assert w.shutdown(5.0)
+        if straggler is not None:                   # its client would close it; here the test is the client
+            straggler.sock.close()
+            straggler.peer.close()
 
 
 class BlockedService:
@@ -1071,6 +1075,8 @@ def test_a_notice_published_at_the_looks_boundary_still_wakes_the_view(qtbot, tm
     thread, because a wake-up the GUI has not gotten round to answering is still a wake-up sent."""
     source = FakeSource("hantek", "dso2d15", failing="no signal")
     w = LogWorker(connect_hantek=connector(source)).start()
+    entered, release = threading.Event(), threading.Event()    # the gate the look is held at
+    helpers: list[threading.Thread] = []                       # the look, and the publisher at its boundary
     try:
         sent: list[int] = []
         w.pending.connect(lambda: sent.append(len(sent)), Qt.DirectConnection)
@@ -1082,14 +1088,16 @@ def test_a_notice_published_at_the_looks_boundary_still_wakes_the_view(qtbot, tm
         source.release.clear()                    # ... and the producer's next read says so by standing still
         qtbot.waitUntil(lambda: source.parks > parks_before, timeout=15_000)
 
-        entered, release = threading.Event(), threading.Event()
         w._notices = BoundaryQueue(entered, release, w._notices)
         w._lock = WitnessLock()
 
         taken: list = []
-        threading.Thread(target=lambda: taken.append(w.take()), daemon=True).start()
+        helpers.append(threading.Thread(target=lambda: taken.append(w.take()), daemon=True))
+        helpers[-1].start()
         assert entered.wait(10.0), "the look never reached the notices it copies"
-        threading.Thread(target=w._notice, args=("published at the boundary",), daemon=True).start()
+        helpers.append(threading.Thread(target=w._notice, args=("published at the boundary",),
+                                        daemon=True))
+        helpers[-1].start()
         assert w._lock.any_waiting.wait(10.0), "the publication never reached the look's boundary"
         seen = len(sent)
         release.set()                                       # the look copies, clears the flag, lets go
@@ -1099,6 +1107,10 @@ def test_a_notice_published_at_the_looks_boundary_still_wakes_the_view(qtbot, tm
         qtbot.waitUntil(lambda: len(sent) > seen, timeout=5_000)
         qtbot.waitUntil(lambda: any("boundary" in n for n in w.take().notices), timeout=5_000)
     finally:
+        release.set()                                       # a look held at the copy is let go ...
+        for helper in helpers:                              # ... and both helpers are seen to finish
+            helper.join(10.0)
+            assert not helper.is_alive(), f"{helper.name} was still running after the test"
         source.release.set()
         w.stop_log()
         assert w.shutdown(5.0)

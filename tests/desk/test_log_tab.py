@@ -514,14 +514,19 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
         await_witness(lambda: source.parks == 1, "the log's first read to reach its gate")
         woke_before = len(sent)             # wake accounting is armed before that read is let through
         source.release.set()                # reads answer as they come: the log runs on its own from here
-        time.sleep(stall_s)                                        # the GUI thread answers nothing at all
-        woke = len(sent) - woke_before
-        assert woke >= 1, f"the log published for {stall_s} s and the view was woken not once"
-        assert woke <= 1, f"{woke} wake-ups queued during a {stall_s} s stall"
+        time.sleep(stall_s)                     # the GUI thread answers nothing at all, for at least this long
+        # ... and for as much longer as a slow machine needs to publish enough to overflow the queue: a
+        # milestone the source counts itself, waited for without letting Qt run, never a throughput guess.
+        overflow_rows = max(2, MAX_NOTICES // readings + 1)
+        await_witness(lambda: source.answered >= overflow_rows,
+                      f"the log to publish the {overflow_rows} rows that overflow its queue")
 
         parks_before = source.parks             # the log stays alive, but its next read waits at the gate:
         source.release.clear()                  # it counts that itself, so no timing is being assumed here
         await_witness(lambda: source.parks > parks_before, "the log's next read to reach its gate")
+        woke = len(sent) - woke_before          # the whole window nobody drained: first read to parked read
+        assert woke >= 1, f"the log published through a {stall_s} s stall and the view was woken not once"
+        assert woke <= 1, f"{woke} wake-ups queued during a {stall_s} s stall"
         rows_published = source.answered                      # reads that got through, and said their say
         published = rows_published * readings                 # one notice per reading per failed row
         assert published > MAX_NOTICES, (
