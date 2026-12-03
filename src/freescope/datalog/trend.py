@@ -236,11 +236,22 @@ def _date_verified(record: TrendRecord, meter_when: datetime | None) -> bool:
 
     A statistic is only seconds since midnight, so the date comes from the one-midnight rule: an event later
     in the day than the clock read's own time of day happened before the midnight it has passed. The record's
-    own span is the only thing in the download that could confirm a date, and a record that never reaches that
-    time of day confirms nothing."""
+    own span is the only thing in the download that could confirm a date, and it confirms one only when the
+    span leaves a single date whose time of day falls inside it. A record that never reaches that time of day
+    confirms nothing, and neither does one that runs November 30th through December 3rd: it meets 09:00 on
+    all four of those days, and naming one of them is the clock read's guess in the record's clothes."""
     if meter_when is None or record.meter_start is None or record.meter_stamp is None:
         return False
-    return record.meter_start <= meter_when <= record.meter_stamp
+    start, stop, time_of_day = record.meter_start, record.meter_stamp, meter_when.timetz()
+    if not start <= meter_when <= stop:
+        return False
+    # the dates that meet this time of day are one run of days: the first of them and the last of them say how
+    # many there were, without walking the span a legacy record could make long
+    first = (start.date() if datetime.combine(start.date(), time_of_day) >= start
+             else start.date() + timedelta(days=1))
+    last = (stop.date() if datetime.combine(stop.date(), time_of_day) <= stop
+            else stop.date() - timedelta(days=1))
+    return (last - first).days == 0
 
 
 def _stat_block(statistics: dict[str, float | None], records: dict[str, TrendRecord], meter_now: datetime,

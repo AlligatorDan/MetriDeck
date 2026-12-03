@@ -740,6 +740,23 @@ def a_repeated_pc_face() -> datetime | None:
 REPEATED_PC_FACE = a_repeated_pc_face()
 
 
+def test_a_stat_time_the_record_meets_on_several_days_certs_no_date(tmp_path):
+    """The record's own span confirms a statistic's date only when it leaves one date whose time of day
+    falls inside it. A record that runs November 30th through December 3rd meets 09:00 on all four of those
+    days, and the sidecar marked the one the clock read happened to infer as verified - a date a day, or
+    three, off, presented as one the rows prove."""
+    a = record("A", step_s=3600.0, meter_start=datetime(2026, 11, 30, 0, 0),
+               minimum=[1.0] * 96, maximum=[2.0] * 96)      # 96 hourly pairs: Nov 30 00:00 to Dec 3 23:00
+    meter = FakeMeter({"A": a}, stats(A_max=3.0, A_max_time=32400.0),   # 09:00: met on every one of them
+                      datetime(2026, 12, 3, 23, 30))
+
+    meta = sidecar(save(meter, tmp_path, "A", pc_now=datetime(2026, 12, 3, 23, 30)))
+
+    assert meta["stats"]["A"]["max"]["meter_seconds_since_midnight"] == 32400.0
+    assert meta["stats"]["A"]["max"]["date_verified"] is False, \
+        "a date the record meets four times was marked as one the record proves"
+
+
 @pytest.mark.skipif(REPEATED_PC_FACE is None, reason="this machine's clock never repeats an hour")
 def test_a_pc_reading_in_the_hour_its_own_clock_repeats_keeps_the_meter_s_times(tmp_path):
     """The hour this computer's clock change hands back is one reading of its own wall clock that cannot be
