@@ -52,7 +52,7 @@ class LogTab(QWidget):
         self._rows = 0
         self._latest_row: int | None = None
         self._notices: list[str] = []
-        self._notices_seen = 0
+        self._notices_total = 0                    # notices this log has published, shown or not
         self._last_drain_ms: float | None = None
         self._drain_timer = QTimer(self)           # the next look, when this one was too soon
         self._drain_timer.setSingleShot(True)
@@ -231,7 +231,7 @@ class LogTab(QWidget):
         except Exception as e:                        # noqa: BLE001 - the tab says so, it does not stack
             self._say(f"Log could not start: {e}")
             return
-        self._notices, self._notices_seen = [], 0
+        self._notices, self._notices_total = [], 0
         self.notice_view.clear()
         self._rows, self._latest_row = 0, None
         self._fill_rows([])
@@ -285,24 +285,28 @@ class LogTab(QWidget):
         self.drain()
 
     def drain(self) -> None:
-        """Take what the worker holds and show it: the newest row, and the notices since the last look."""
+        """Take what the worker holds and show it: the newest row, and the notices since the last look.
+
+        One locked `take()` does both halves - the data and the worker's wake-up flag - so a row or notice
+        that arrives while this is running wakes the view again instead of being cleared away with the
+        flag, and the notices it hands over are only the ones this view has not seen, so no notice is ever
+        added to the list twice."""
         self._last_drain_ms = time.monotonic()
-        snap = self.worker.snapshot()
-        if snap is None:
+        state = self.worker.take()
+        if state is None:
             return
-        self.worker.drain()
-        self._rows = snap.rows
-        self.rows_label.setText(f"{snap.rows} rows")
-        self.elapsed_label.setText(f"{snap.elapsed_s:.1f} s")
-        if snap.row is not None and snap.row["row"] != self._latest_row:
-            self._latest_row = snap.row["row"]
-            self._add_row(snap.row)
-        if snap.notices:
-            self._notices.extend(snap.notices)
-            self._notices_seen += len(snap.notices)
-            del self._notices[:-MAX_VIEW_NOTICES]
-            self._paint_notices(snap.dropped)
-        if snap.finished is not None:
+        self._rows = state.rows
+        self.rows_label.setText(f"{state.rows} rows")
+        self.elapsed_label.setText(f"{state.elapsed_s:.1f} s")
+        if state.row is not None and state.row["row"] != self._latest_row:
+            self._latest_row = state.row["row"]
+            self._add_row(state.row)
+        if state.notices:
+            self._notices.extend(state.notices)
+            del self._notices[:-MAX_VIEW_NOTICES]       # the view's own tail: the journal keeps the rest
+            self._notices_total = state.notice_events   # everything this log has said, shown or not
+            self._paint_notices()
+        if state.finished is not None:
             self._paint_running()
 
     def _columns(self) -> list[str]:
@@ -330,11 +334,13 @@ class LogTab(QWidget):
         if self.table.rowCount() > MAX_VIEW_ROWS:       # the CSV keeps every row; the view keeps the last
             self.table.removeRow(0)
 
-    def _paint_notices(self, dropped: int) -> None:
-        """The notices the tab still holds, and a line saying how many it never saw: the log's journal has
-        every one of them, which is why the view is allowed to forget."""
+    def _paint_notices(self) -> None:
+        """The notices this tab still holds, and a line saying how many it never got to see: the log's
+        journal has every one of them, which is why the view is allowed to forget. That count is exact -
+        everything this log said, minus what this list is still holding - so it covers both the notices the
+        worker's queue dropped before they ever reached the view and the ones this list let go of itself."""
         lines = list(self._notices)
-        missed = max(dropped, self._notices_seen - len(lines))
+        missed = self.notices_missed()
         if missed:
             lines = lines[-(MAX_VIEW_NOTICES - 1):]
             lines.insert(0, f"… {missed} more (older notices are in the log's journal)")
@@ -342,6 +348,15 @@ class LogTab(QWidget):
 
     def notice_lines(self) -> list[str]:
         return self.notice_view.toPlainText().splitlines()
+
+    def held_notices(self) -> list[str]:
+        """The notices this tab is still holding, oldest first (the "more" line is not one of them)."""
+        return list(self._notices)
+
+    def notices_missed(self) -> int:
+        """How many of this log's notices the view is not showing - dropped on the way over, or let go of
+        by the list itself. `notices_missed() + len(held_notices())` is everything the log has published."""
+        return max(0, self._notices_total - len(self._notices))
 
     def row_count(self) -> int:
         return self._rows

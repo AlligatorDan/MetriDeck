@@ -51,8 +51,16 @@ def _normalize_manifest(data: object) -> dict | None:
 def is_log_group(group: dict | None) -> bool:
     """A group that is a log's, not a Capture all's: a log groups the waveforms it saved under its own
     file stem ("2026-11-18_093015_Bench log"), which is never the hex id a bench run is named by. A log
-    writes no manifest of its own, so this is how the Library knows what such a row came from."""
-    return group is not None and _GROUP_ID.match(str(group.get("id") or "")) is None
+    writes no manifest of its own, so this is how the Library knows what such a row came from.
+
+    It takes an id to say so: a capture whose group is missing, empty or damaged belongs to no log, and
+    should not be labelled as one."""
+    if group is None:
+        return False
+    ident = group.get("id")
+    if not isinstance(ident, str) or not ident.strip():
+        return False
+    return _GROUP_ID.match(ident) is None
 
 
 def group_mark(group: dict | None) -> str:
@@ -61,7 +69,7 @@ def group_mark(group: dict | None) -> str:
     if group is None:
         return ""
     if is_log_group(group):
-        return f"Log {group.get('id')}"
+        return f"Log {group['id']}"
     started = str(group.get("started") or "")
     return f"Capture all {started[11:16]}" if len(started) >= 16 else "Capture all"
 # Windows device names: "CON", "con.txt", "COM1.npz" ... open the device, never a file

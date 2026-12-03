@@ -698,7 +698,8 @@ class Scope:
              share: bool = False, wait_s: float | None = None,
              on_wait: Callable[[dict | None], None] | None = None,
              cancel: threading.Event | None = None,
-             on_socket: Callable[[socket.socket], None] | None = None) -> "Scope":
+             on_socket: Callable[[socket.socket], None] | None = None,
+             service_only: bool = False) -> "Scope":
         """Open the scope. By default through the scope service (started on demand), which lets several
         programs take turns; `direct=True` opens USB itself (refused while the service has clients);
         `fake=True` uses the simulator.
@@ -708,14 +709,21 @@ class Scope:
         by setting `cancel` and closing every socket `on_socket` was given. A cancelled open raises
         `DsoError("cancelled")`, and cancellation is never a reason to fall back: neither to opening USB
         directly nor to trying the service again. A `direct` open asks the service nothing, so it ignores
-        both."""
+        both.
+
+        `service_only=True` is for a program that has no business holding the scope itself - a log, which
+        is written row by row while other clients take their turns. There is no fallback to USB for it at
+        all: a service it cannot reach is the open's ending, in words, and it is still never a fallback on
+        cancellation's account."""
         if fake:
             from .fake import FakeTransport
             t: Transport = FakeTransport()
             t.timeout_ms = timeout_ms
             return cls(t, strict=strict)
         from .service import launch
-        from .service.protocol import check_cancel
+        from .service.protocol import check_cancel, is_cancelled
+        if service_only and direct:
+            raise ValueError("service_only and direct are opposite ways to open the scope")
         if direct:
             ep = launch.find_service()
             status = launch.fetch_status(ep) if ep is not None else None
@@ -730,14 +738,24 @@ class Scope:
             try:
                 ep = launch.ensure_service(**watched)
             except (DsoError, OSError) as e:      # OSError: e.g. the service dir can't be created
+                if is_cancelled(e):               # cancelled says so itself: no fallback on that account
+                    raise
                 check_cancel(cancel)              # cancelled is not "no service": never open USB for it
+                if service_only:                  # a log does not take the scope for itself: the service's
+                    raise DsoError(f"no scope service: {e}") from e
                 log.warning("scope service unavailable (%s); opening USB directly", e)
                 return cls(VisaTransport.open(resource, timeout_ms), strict=strict)
+            if attempt:
+                # Entering the retry: the token is looked at again here, because finding the service again
+                # is not what notices a Stop - and a `hello` must not be queued behind one.
+                check_cancel(cancel)
             try:
                 t = RemoteTransport.connect(ep, name=name or Path(sys.argv[0]).stem or "python", kind=kind,
                                             share=share, resource=resource, wait_s=wait_s,
                                             timeout_ms=timeout_ms, on_wait=on_wait, **watched)
             except DsoError as e:
+                if is_cancelled(e):               # the same: an ended connect is not a lost connection
+                    raise
                 check_cancel(cancel)              # the same: a cancelled `hello` is not a lost connection
                 # the service may have idle-stopped between finding it and the hello: find/start it once more
                 if attempt == 0 and str(e).startswith("lost connection to the scope service"):

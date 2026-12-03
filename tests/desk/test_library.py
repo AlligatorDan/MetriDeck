@@ -514,3 +514,22 @@ def test_grouped_save_sidecar_failure_keeps_npz_and_warns(tmp_path, monkeypatch)
     assert rec.warning and "sidecar" in rec.warning.lower()
     recs = lib.list_captures()
     assert len(recs) == 1 and recs[0].npz == rec.npz and recs[0].error is None
+
+
+def test_a_group_without_an_id_is_not_labelled_a_log():
+    """The "not a bench's hex id" heuristic needs an id to look at. A legacy or damaged capture whose group
+    is missing, empty or the wrong shape belongs to no log, and is never shown as "Log None"; a real log
+    stem still is one, and a bench run's hex id still is not."""
+    assert library.is_log_group(None) is False
+    for damaged in ({}, {"id": None}, {"id": ""}, {"id": "   "}, {"id": 42},
+                    {"started": "2026-11-18T09:30:00"}):
+        assert library.is_log_group(damaged) is False, damaged
+        assert library.group_mark(damaged) != "Log None", damaged
+    assert library.group_mark(None) == ""
+    assert library.group_mark({"id": None}) == "Capture all"
+
+    stem = "2026-11-18_093015_Bench log"
+    assert library.is_log_group({"id": stem}) is True
+    assert library.group_mark({"id": stem}) == f"Log {stem}"
+    assert library.is_log_group(GROUP) is False
+    assert library.group_mark(GROUP) == "Capture all 09:30"

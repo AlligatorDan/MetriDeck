@@ -23,14 +23,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import QObject, Signal  # noqa: E402
+from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
-from freescope.desk.log_tab import LogTab  # noqa: E402
-from freescope.desk.log_worker import LogWorker  # noqa: E402
+from freescope.desk.log_tab import MAX_VIEW_NOTICES, STOP_ROWS, LogTab  # noqa: E402
+from freescope.desk.log_worker import MAX_NOTICES, LogWorker  # noqa: E402
 from freescope.errors import DsoError  # noqa: E402
 from freescope.instruments.models import MODELS  # noqa: E402
 
@@ -158,14 +158,17 @@ def many_readings(count: int = 20) -> tuple[ReadingRef, ...]:
 
 
 class Recorder:
-    """What a worker said, and when. Connected straight, so it counts what the worker thread emitted."""
+    """What a worker said, and when.
+
+    Connected with an explicit direct connection, so this counts what the worker thread *emitted* - not what
+    the GUI got round to answering - which is the only way a stalled GUI can be measured at all."""
 
     def __init__(self, worker: LogWorker) -> None:
         self.finished: list[str] = []
         self.finished_at: float | None = None
         self.wakeups: list[float] = []
-        worker.finished.connect(self._finished)
-        worker.pending.connect(self._wakeup)
+        worker.finished.connect(self._finished, Qt.DirectConnection)
+        worker.pending.connect(self._wakeup, Qt.DirectConnection)
 
     def _finished(self, reason: str) -> None:
         self.finished_at = time.monotonic()
@@ -277,7 +280,7 @@ def test_stop_during_long_interval(qtbot, worker, bench, tmp_path):
     assert w.snapshot().rows <= 1                          # the in-flight row, and nothing after it
 
 
-def test_startup_failure_emits_finished(qtbot, worker, tmp_path):
+def test_startup_failure_emits_finished(qtbot, worker, meter_registry, tmp_path):
     """An instrument that refuses to connect is the log's ending, in words, and exactly one `finished`."""
 
     def refuse(**kw):
@@ -456,9 +459,13 @@ def test_pending_data_stays_bounded(qtbot, tmp_path):
 
 @pytest.mark.parametrize("stall_s", [1.0, 10.0])
 def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
-    """A GUI that answers nothing for a second, or ten: at most one wake-up is ever queued, the pending
-    data stays one row plus 100 notices, and when the view comes back it shows the newest row and how
-    many notices it missed."""
+    """A GUI that answers nothing for a second, or for ten, with a log outrunning its queue the whole time.
+
+    The log is already running - the source has answered a read - before the GUI thread stops answering
+    anything, and it ends on its own row limit, never on a Stop: so what the view shows when it comes back is
+    ordinary delivery, not a closing drain. At most one wake-up is ever queued; what the worker holds is one
+    row plus `MAX_NOTICES` notices and the count of everything else; and the view ends up showing the newest
+    row and the exact number of notices it missed."""
     config = DeskConfig(path=tmp_path / "cfg.json")
     config.logs_dir = tmp_path / "logs"
     library = Library(tmp_path / "captures")
@@ -468,25 +475,69 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
         rec = Recorder(w)
         tab = LogTab(library, config, w)
         tab.set_instruments([("hantek", "dso2d15")])
-        for ref in many_readings():
+        for ref in many_readings(len(MODELS["dso2d15"].readings)):     # every reading the scope has
             tab.reading_checks[str(ref)].setChecked(True)
-        tab.interval_spin.setValue(0.2)
+        tab.interval_spin.setValue(0.2)                                # the fastest the tab allows
+        tab.stop_combo.setCurrentIndex(STOP_ROWS)                      # "For a number of rows"
+        tab.rows_spin.setValue(70)                                     # ... enough to outlast a 10 s stall
         tab.name_edit.setText("Stalled")
         tab.start_button.click()
 
-        time.sleep(stall_s)                                # the GUI thread answers nothing at all
+        assert source.entered.wait(15.0), "the log never started reading"   # ready, and the GUI is still ours
+        time.sleep(stall_s)                                        # the GUI thread answers nothing at all
         assert len(rec.wakeups) <= 1, f"{len(rec.wakeups)} wake-ups queued during a {stall_s} s stall"
-        snap = w.snapshot()
-        assert len(snap.notices) <= 100
 
-        w.stop_log()                                       # the view comes back to a log that has finished
-        qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
-        rows = w.snapshot().rows
-        qtbot.waitUntil(lambda: tab.row_count() >= rows, timeout=10_000)
-        assert tab.latest_row() == rows - 1                # the newest row, not the one it missed
-        assert tab.rows_label.text() == f"{rows} rows"
-        if w.snapshot().dropped:                           # what it missed is said, not silently dropped
-            assert any("more" in line for line in tab.notice_lines())
+        stalled = w.snapshot()                                     # what the worker held while nobody looked
+        assert stalled.rows >= 2, f"only {stalled.rows} rows ran in {stall_s} s: the test proves nothing"
+        assert stalled.notice_events > MAX_NOTICES, (
+            f"only {stalled.notice_events} notices in {stall_s} s: the queue never overflowed")
+        assert len(stalled.notices) <= MAX_NOTICES
+        assert stalled.dropped == stalled.notice_events - len(stalled.notices)
+
+        # The view comes back on its own - the worker's wake-up, the tab's timer, one look - and shows the
+        # newest row it was given while the log is still running.
+        qtbot.waitUntil(lambda: tab.row_count() >= stalled.rows, timeout=10_000)
+        assert tab.latest_row() >= stalled.rows - 1                # that row, or a newer one: still logging
+        assert tab.rows_label.text() == f"{tab.row_count()} rows"
+        assert tab.notices_missed() > 0, "the view says it missed nothing"
+
+        # Then the log ends by itself, and the view's totals are exactly the log's: what it holds plus what
+        # it says it missed is every notice the log published.
+        qtbot.waitUntil(lambda: w.snapshot().finished == "rows", timeout=30_000)
+        final = w.snapshot()
+        assert final.rows == 70 and final.notice_events == 70 * len(MODELS["dso2d15"].readings)
+        qtbot.waitUntil(lambda: tab.row_count() == final.rows, timeout=10_000)
+        assert tab.latest_row() == final.rows - 1                  # the newest row, not the one it missed
+        assert tab.held_notices() == tab.held_notices()[-MAX_VIEW_NOTICES:]
+        assert tab.notices_missed() + len(tab.held_notices()) == final.notice_events
+        assert any("more" in line for line in tab.notice_lines())  # the missed ones are said out loud
+    finally:
+        w.stop_log()
+        assert w.shutdown(5.0)
+
+
+def test_repeated_drains_never_repeat_a_notice(qtbot, tmp_path):
+    """Looking again must not add the log's notices a second time. The view's list is what the log said, and
+    the "more" line counts only what it never got: five notices looked at four times are still five."""
+    config = DeskConfig(path=tmp_path / "cfg.json")
+    config.logs_dir = tmp_path / "logs"
+    library = Library(tmp_path / "captures")
+    source = FakeSource("hantek", "dso2d15", failing="no signal")
+    w = LogWorker(connect_hantek=connector(source)).start()
+    try:
+        tab = LogTab(library, config, w)
+        w.start_log(definition(max_rows=5), tmp_path / "logs")      # one reading: one notice per row
+        qtbot.waitUntil(lambda: w.snapshot().finished is not None, timeout=15_000)
+        total = w.snapshot().notice_events
+        assert total == 5, f"this log said {total} notices, not one per row"
+
+        for _ in range(4):
+            tab.drain()
+        shown = [line for line in tab.notice_lines() if "more (" not in line]
+        assert len(shown) == 5, f"the view listed {len(shown)} lines for {total} notices: a drain repeated them"
+        assert tab.held_notices() == shown
+        assert tab.notices_missed() == 0
+        assert "more (" not in "\n".join(tab.notice_lines())
     finally:
         w.stop_log()
         assert w.shutdown(5.0)
@@ -516,6 +567,10 @@ def test_notices_capped(qtbot, tmp_path):
                                      "elapsed_s": 120.0, "values": {"hantek.ch1.freq": 1.0}},
                 "notices": [f"row {n}: no reading" for n in range(600)],
                 "dropped": 0, "elapsed_s": 120.0, "finished": None, "notice_events": 600})()
+
+        def take(self):
+            """The one look: this stub's whole tail, once."""
+            return self.snapshot()
 
     tab = LogTab(library, config, Talkative())
     tab.set_instruments([("hantek", "dso2d15")])
@@ -555,6 +610,10 @@ class StubLogWorker(QObject):
 
         return LogState(rows=0, row=None, notices=(), dropped=0, notice_events=0, elapsed_s=0.0,
                         finished=None)
+
+    def take(self):
+        """The one look at that nothing."""
+        return self.snapshot()
 
     def drain(self) -> None:
         pass

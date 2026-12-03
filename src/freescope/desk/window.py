@@ -195,6 +195,7 @@ class MainWindow(QMainWindow):
         self._capturing = False
         self._cancelling = False
         self._close_asked = False               # the close question, and the scope shutdown, happen once
+        self._close_answers = None              # what was said about a running log and a running capture
         self._close_waiting = False             # a meter thread has not stopped: the window waits for it
         self._log_stopping = False              # ... and so does a log the person asked to stop by closing
         self._close_timer = QTimer(self)        # ... and asks it again on this timer
@@ -792,13 +793,31 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _ask_close_questions(self) -> dict[str, bool]:
+        """What the person says about closing over a log, and over a capture - both questions in one go,
+        before anything is stopped or hidden. Answering one can then never leave the window hidden and
+        waiting on a log the other answer has just stopped; and a question is never asked a second time
+        while the close it belongs to is still under way. Empty when nothing is running to ask about."""
+        Btn = QMessageBox.StandardButton
+        answers: dict[str, bool] = {}
+        if self.log_worker.is_logging():
+            answers["log"] = QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_LOG,
+                                                  Btn.Yes | Btn.No, Btn.No) == Btn.Yes
+        if self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress():
+            answers["capture"] = QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE,
+                                                      Btn.Yes | Btn.No, Btn.No) == Btn.Yes
+        return answers
+
     def closeEvent(self, event) -> None:
-        if not self._close_asked and not self._log_stopping and self.log_worker.is_logging():
-            Btn = QMessageBox.StandardButton
-            if QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_LOG, Btn.Yes | Btn.No,
-                                    Btn.No) != Btn.Yes:
-                event.ignore()
-                return
+        if not self._close_asked and not self._log_stopping and self._close_answers is None:
+            self._close_answers = self._ask_close_questions()
+        if self._close_answers and False in self._close_answers.values():
+            # "No" to either: nothing has been stopped and nothing hidden, so the next close asks again and
+            # finds everything - the log, the capture, this window - exactly as it was.
+            self._close_answers = None
+            event.ignore()
+            return
+        if self._close_answers.get("log") and not self._log_stopping and self.log_worker.is_logging():
             # Stop first: the log finalizes its own files and lets go of its instruments, and nothing else
             # in the window is shut down while that is still happening.
             self.log_worker.stop_log()
@@ -817,12 +836,6 @@ class MainWindow(QMainWindow):
             return
         self._log_stopping = False
         if not self._close_asked:
-            if self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress():
-                Btn = QMessageBox.StandardButton
-                if QMessageBox.question(self, "Close FreeScope", CLOSE_DURING_CAPTURE, Btn.Yes | Btn.No,
-                                        Btn.No) != Btn.Yes:
-                    event.ignore()
-                    return
             try:
                 self.config.window["geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
                 self.config.save()

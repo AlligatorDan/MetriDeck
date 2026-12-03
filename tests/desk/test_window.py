@@ -741,6 +741,55 @@ def test_close_saves_a_capture_posted_before_it(made, qtbot):
     assert len(list(win.library.dir.glob("*.npz"))) == 1 and list(win.library.dir.glob("*.json"))
 
 
+def test_close_asks_about_the_log_and_the_capture_before_it_stops_anything(made, monkeypatch, qtbot):
+    """A log and a capture are both running, and the person agrees to stop the log but will not close over
+    the capture: nothing has been stopped and nothing hidden, and the log is still logging. And the retry
+    that follows an accepted close asks nothing a second time."""
+    from freescope.desk.window import CLOSE_DURING_CAPTURE, CLOSE_DURING_LOG
+
+    from .test_log_tab import StubLogWorker
+
+    win, w, cfg = made
+    stub = StubLogWorker()
+    win.log_worker = stub
+    win.log_tab.use_worker(stub)
+    stub.start_log(None, cfg.path.parent)                # the stub's own "a log is running"
+    stub.calls.clear()
+    win.show()
+    w.status_changed.emit(GREEN)
+    win.capture_tab.capture_button.click()               # ... and a capture in progress
+    assert win.capture_tab.capture_in_progress()
+
+    answers = iter([QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No])
+    asked: list[str] = []
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a: asked.append(a[2]) or next(answers))
+    win.close()
+
+    assert asked == [CLOSE_DURING_LOG, CLOSE_DURING_CAPTURE]
+    assert stub.calls == [], "the log was stopped on an answer that ended in closing nothing"
+    assert stub.is_logging(), "the log was stopped, or its worker closed, over a declined close"
+    assert win.isVisible(), "the window hid itself while the person was still saying no"
+    assert not win._close_timer.isActive()
+    assert "shutdown" not in w.calls
+
+    # Asked again, and answered yes to both: the log is stopped, and the waiting that follows asks nothing
+    # more - the window is hidden, the retry timer tries the close, and no third question appears.
+    asked.clear()
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a: asked.append(a[2]) or QMessageBox.StandardButton.Yes)
+    win.close()
+    assert asked == [CLOSE_DURING_LOG, CLOSE_DURING_CAPTURE]
+    assert stub.calls == ["stop_log"]
+    assert not win.isVisible() and win._close_timer.isActive()
+
+    stub._logging = False
+    stub.finished.emit("stopped")
+    qtbot.wait(1_500)                                    # the retry's turn
+    assert asked == [CLOSE_DURING_LOG, CLOSE_DURING_CAPTURE], "a retry asked the person again"
+    assert "shutdown" in stub.calls and "shutdown" in w.calls
+
+
 def test_close_during_a_capture_asks_first(made, monkeypatch):
     win, w, cfg = made
     win.show()

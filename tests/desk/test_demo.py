@@ -42,9 +42,14 @@ def test_demo_has_its_own_instrument_list(tmp_path, monkeypatch):
 
 
 def test_demo_logs_redirected(tmp_path, monkeypatch, qtbot):
-    """A log written while the demo runs lands in the demo's own logs folder: the Log tab and the CLI both
-    take that folder from the desk config the demo sets up, and the Library lists the log from there."""
+    """A log written while the demo runs lands in the demo's own logs folder: the demo writes its desk
+    config down, so a `DeskConfig.load()` in this process - the one a window does on its own - takes the
+    demo's folders, and a child process started from the demo inherits the same environment and reads the
+    same file. (A command started in a terminal of its own has its own environment: that one is not
+    redirected, and the demo does not claim it is.)"""
     from PySide6.QtCore import Qt
+
+    import os
 
     from freescope.desk.config import DeskConfig
     from freescope.desk.window import MainWindow
@@ -55,7 +60,8 @@ def test_demo_logs_redirected(tmp_path, monkeypatch, qtbot):
     monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
     with demo.session() as cfg:
         assert cfg.logs_dir == tmp_path / "demo" / "logs"
-        assert DeskConfig.load().logs_dir == cfg.logs_dir       # what the Log tab and the CLI both read
+        assert DeskConfig.load().logs_dir == cfg.logs_dir   # what this process reads, window or CLI
+        assert os.environ["FREESCOPE_DESK_CONFIG"] == str(tmp_path / "demo" / "desk.json")  # ... and a child's
         write_log(cfg.logs_dir, "Demo log", 2)
         win = MainWindow(cfg, StubWorker(), make_fluke_worker=StubFlukeWorker)
         qtbot.addWidget(win)

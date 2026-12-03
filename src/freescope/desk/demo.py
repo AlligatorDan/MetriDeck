@@ -48,9 +48,10 @@ def configure(root: Path, *, endpoint_dir: Path | None = None) -> DeskConfig:
     cfg.reports_dir = root / "reports"
     cfg.logs_dir = root / "logs"
     # Write it down, so the folders are the demo's for anything that reads the config later rather than
-    # being handed this object: the `DeskConfig.load()` a window does on its own, and above all a
-    # `freescope-cli log` run in a terminal while the demo is up, which reads FREESCOPE_DESK_CONFIG and
-    # would otherwise log straight into the owner's own Documents folder.
+    # being handed this object: the `DeskConfig.load()` a window does on its own in this process, and a
+    # child process started from the demo, which inherits its environment (`FREESCOPE_DESK_CONFIG`
+    # included). A command started in a terminal of its own is not part of that: it has its own
+    # environment, and it reads whatever config its own environment points at.
     cfg.save()
     return cfg
 

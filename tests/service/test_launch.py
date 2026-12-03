@@ -404,6 +404,99 @@ def test_open_cancelled_during_a_lost_connection_never_retries(tmp_path, monkeyp
     assert no_service_and_no_usb.opened == []
 
 
+def test_open_cancelled_without_the_token_never_opens_usb(tmp_path, monkeypatch, no_service_and_no_usb):
+    """An explicit `cancelled` out of the discovery read ends the open on its own words. The caller's token
+    was never set on this thread, and a cancelled connect is never a reason to take USB for itself."""
+    import threading
+
+    def find(*a, **k):
+        raise DsoError("cancelled")                                # what `check_cancel` raises
+
+    monkeypatch.setattr(launch, "find_service", find)
+    with pytest.raises(DsoError) as e:
+        Scope.open(cancel=threading.Event(), on_socket=lambda s: None)   # the token itself stays unset
+    assert str(e.value) == "cancelled"
+    assert no_service_and_no_usb.opened == [] and no_service_and_no_usb.started == []
+
+
+def test_open_a_cancelled_hello_never_opens_usb_without_the_token(tmp_path, monkeypatch,
+                                                                  no_service_and_no_usb):
+    """The same at the `hello`: the words say the connect was ended on purpose, so there is no retry and no
+    falling back to USB, whatever the caller's token says."""
+    import threading
+
+    from freescope.service.client import RemoteTransport
+
+    monkeypatch.setattr(launch, "ensure_service",
+                        lambda *a, **k: Endpoint(port=1, token="x", pid=os.getpid()))
+
+    def connect(endpoint, **k):
+        raise DsoError("cancelled")
+
+    monkeypatch.setattr(RemoteTransport, "connect", connect)
+    with pytest.raises(DsoError) as e:
+        Scope.open(cancel=threading.Event(), on_socket=lambda s: None)
+    assert str(e.value) == "cancelled"
+    assert no_service_and_no_usb.opened == []
+
+
+def test_a_service_only_open_refuses_rather_than_opening_usb(tmp_path, monkeypatch, no_service_and_no_usb):
+    """A log has no business holding the scope itself: `service_only=True` is for it, and a service it
+    cannot reach is the open's ending, in words, with USB never opened. A plain open keeps its fallback."""
+
+    def ensure(*a, **k):
+        raise DsoError("the scope service would not start")
+
+    monkeypatch.setattr(launch, "ensure_service", ensure)
+    with pytest.raises(DsoError) as e:
+        Scope.open(service_only=True)
+    assert "would not start" in str(e.value)
+    assert no_service_and_no_usb.opened == []
+    Scope.open()                                                   # the legacy caller: the fallback stays
+    assert len(no_service_and_no_usb.opened) == 1
+
+
+def test_service_only_and_direct_are_opposite_ways_to_open():
+    """Asking to be opened without the service and only through it at once is a bug in the caller."""
+    with pytest.raises(ValueError):
+        Scope.open(service_only=True, direct=True)
+
+
+def test_a_stop_between_a_lost_hello_and_the_retry_ends_the_open(tmp_path, monkeypatch,
+                                                                 no_service_and_no_usb):
+    """The token is looked at again as the retry queues its `hello`. A Stop that lands after the failed
+    `hello` - even one that lands while the reason for it is being weighed up, or during the retry's own
+    look for the service - ends the open instead of queueing a second `hello` behind it."""
+    import threading
+
+    from freescope.service.client import RemoteTransport
+
+    cancel = threading.Event()
+    ensures: list[int] = []
+
+    def ensure(*a, **k):
+        ensures.append(len(ensures) + 1)
+        if len(ensures) > 1:
+            cancel.set()                        # the Stop landed as the retry was getting under way
+        return Endpoint(port=1, token="x", pid=os.getpid())
+
+    tries: list[int] = []
+
+    def connect(endpoint, **k):
+        tries.append(len(tries) + 1)
+        if len(tries) == 1:
+            raise DsoError("lost connection to the scope service")     # the service idle-stopped
+        raise AssertionError("a `hello` was queued after the Stop")
+
+    monkeypatch.setattr(launch, "ensure_service", ensure)
+    monkeypatch.setattr(RemoteTransport, "connect", connect)
+    with pytest.raises(DsoError) as e:
+        Scope.open(cancel=cancel, on_socket=lambda s: None)
+    assert str(e.value) == "cancelled"
+    assert len(ensures) == 2 and len(tries) == 1, "a second `hello` was queued after the Stop"
+    assert no_service_and_no_usb.opened == []
+
+
 def test_direct_open_ignores_cancel(tmp_path, monkeypatch, no_service_and_no_usb):
     """A direct open is one that never asks the service, so it has nothing to cancel: `cancel` and
     `on_socket` are simply ignored."""

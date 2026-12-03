@@ -35,6 +35,7 @@ from ..datalog.sources import FlukeSource, HantekSource
 from ..datalog.writer import CsvLogWriter
 from ..errors import DsoError
 from ..instruments.fluke.f123 import Fluke123
+from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, load_instruments
 from ..scope import Scope
 from .library import Library
@@ -53,8 +54,9 @@ class LogState:
     rows: int
     row: dict | None                # the newest committed row: {"row", "time", "elapsed_s", "values"}
     notices: tuple[str, ...]        # oldest first, at most MAX_NOTICES of them
-    dropped: int                    # notices this log published that the view never saw
-    notice_events: int              # notices published in all: `dropped` + the ones handed over
+    dropped: int                    # notices that fell out of the queue since the view last looked
+    notice_events: int              # notices this log has published in all: what the view missed is this
+                                    # minus what it is holding
     elapsed_s: float
     finished: str | None            # why the log ended (None while it runs)
 
@@ -62,8 +64,13 @@ class LogState:
 @contextlib.contextmanager
 def open_hantek(*, ident: str, port: str | None, kind: str, share: bool, name: str,
                 cancel: threading.Event | None, on_socket: Callable[[socket.socket], None] | None):
-    """The scope, as a shared client: the log takes it for one row at a time and gives it back."""
-    scope = Scope.open(kind=kind, share=share, name=name, cancel=cancel, on_socket=on_socket)
+    """The scope, as a shared client: the log takes it for one row at a time and gives it back.
+
+    `service_only`: a log never holds the scope for itself. A service it cannot reach is the log's ending,
+    said in words - not a reason to open USB outside the service, where the row-by-row sharing that lets
+    everyone else use the scope stops working."""
+    scope = Scope.open(kind=kind, share=share, name=name, cancel=cancel, on_socket=on_socket,
+                       service_only=True)
     try:
         yield HantekSource(scope, ident)
     finally:
@@ -99,6 +106,7 @@ class LogWorker(QObject):
         # the log's one stop token: the connects cancel on it and the runner stops on it
         self.stop_event = threading.Event()
         self._sockets: list[socket.socket] = []
+        self._connecting = False                   # a connector is still opening its instrument
         self._socket_lock = threading.Lock()
         # what the view has not taken yet, all under `_lock`: one row, and a bounded tail of notices
         self._lock = threading.Lock()
@@ -164,64 +172,110 @@ class LogWorker(QObject):
 
     def stop_log(self) -> None:
         """End the log. Safe from any thread and at any moment: it sets the stop token and closes the
-        sockets of a connect that has not finished, which is how a blocked `hello` notices."""
+        sockets of a connect that has not finished, which is how a blocked `hello` notices. An instrument
+        that is already connected is not touched: its own client ends that session."""
         self.stop_event.set()
         with self._socket_lock:
             socks, self._sockets = self._sockets, []
         for sock in socks:
-            for step in (lambda s=sock: s.shutdown(socket.SHUT_RDWR), lambda s=sock: s.close()):
-                try:
-                    step()
-                except OSError:
-                    pass
+            self._close(sock)
+
+    @staticmethod
+    def _close(sock: socket.socket) -> None:
+        """One socket, ended: shut down so a blocked read wakes, then closed."""
+        for step in (lambda: sock.shutdown(socket.SHUT_RDWR), lambda: sock.close()):
+            try:
+                step()
+            except OSError:
+                pass
 
     def _track(self, sock: socket.socket) -> None:
-        """Every socket of a connect, so `stop_log()` can end one that is still in progress."""
+        """A socket of a connect that has not returned yet: `stop_log()`'s to close, because that connect
+        is blocked on it. A socket handed over after that belongs to the instrument's own client and is
+        left alone, and one handed over after a Stop is closed here, under the same lock `stop_log()` took
+        the list under - so a Stop and a registration can never pass each other by."""
         with self._socket_lock:
+            if self.stop_event.is_set():
+                self._close(sock)
+                return
+            if not self._connecting:
+                return
             self._sockets.append(sock)
+
+    @contextlib.contextmanager
+    def _tracking(self):
+        """The window in which a connect's sockets are the worker's to close: while its instrument is still
+        being opened. Nothing is left in the list on the way out, so neither a later Stop nor the next log
+        finds a socket of a connect that has already handed over its instrument."""
+        with self._socket_lock:
+            self._connecting = True
+            self._sockets = []
+        try:
+            yield
+        finally:
+            with self._socket_lock:
+                self._connecting = False
+                self._sockets = []
+
+    def _open(self, stack: contextlib.ExitStack, connector: Callable, **kw):
+        """One instrument, opened for the log and put on its cleanup stack.
+
+        Its sockets are the worker's to close only while the connect is running: once the source is handed
+        over, the connection belongs to that instrument's client, and a Stop lets the read in flight finish
+        and the client say its own goodbye rather than shutting the connection down under it."""
+        with self._tracking():
+            return stack.enter_context(connector(**kw))
 
     # ---- the run -----------------------------------------------------------------------------------------
 
     @Slot()
     def _run_log(self) -> None:
-        """The log, on this thread: open, run, close, report. One `finished`, whatever happened."""
+        """The log, on this thread: open, run, close, report. One `finished`, whatever happened.
+
+        The completion is a `finally`, and the reason is settled before anything is said about it: a
+        callback that raises past the runner (a Ctrl-C of its own, which no `except Exception` catches), or
+        a report that cannot be written, must still leave the view told and the window no longer running."""
         definition, folder = self._definition, self._folder
         reason = "stopped"
-        if definition is None or folder is None:
-            self._finish("failed to start")
-            return
         try:
-            with contextlib.ExitStack() as stack:
-                sources = {}
-                for ident, (model, port) in self._instruments(definition).items():
+            try:
+                if definition is None or folder is None:
+                    raise DsoError("this log was never given a definition and a folder")
+                with contextlib.ExitStack() as stack:
+                    sources = {}
+                    # Each instrument's sockets are the worker's to close only while its connect is running:
+                    # `_startup` tracks them for that while and hands them back to the client afterwards, so
+                    # a Stop during a row lets the read finish and the client say its own goodbye.
+                    for ident, (model, port) in self._instruments(definition).items():
+                        if self.stop_event.is_set():
+                            break                       # a Stop is never followed by another instrument's work
+                        connector = self._connect.get(model)
+                        if connector is None:
+                            raise DsoError(f"{ident} is a {model}: the Log tab cannot log it")
+                        sources[ident] = self._open(
+                            stack, connector, ident=ident, port=port, kind="gui", share=True, name=CLIENT,
+                            cancel=self.stop_event, on_socket=self._track)
                     if self.stop_event.is_set():
-                        break                       # a Stop is never followed by another instrument's work
-                    connector = self._connect.get(model)
-                    if connector is None:
-                        raise DsoError(f"{ident} is a {model}: the Log tab cannot log it")
-                    sources[ident] = stack.enter_context(connector(
-                        ident=ident, port=port, kind="gui", share=True, name=CLIENT,
-                        cancel=self.stop_event, on_socket=self._track))
-                if self.stop_event.is_set():
-                    raise _Cancelled()
-                units = header_units(definition, sources)      # the models' tables: no instrument traffic
-                writer = CsvLogWriter(folder, definition, sources, started=pc_now(), units=units)
-                # From here the writer owns open files, so it gets a cleanup owner at once: if anything
-                # between here and the run fails, the log is still finalized. `close` does nothing once the
-                # runner has closed the log itself, so it is never closed twice.
-                stack.callback(writer.close, "failed to start")
-                runner = LogRunner(definition, sources, writer,
-                                   save_capture=self._save_waveform(definition, writer),
-                                   on_row=self._on_row, on_notice=self._on_notice)
-                runner.stop_event = self.stop_event      # the same token the connects cancelled on
-                reason = runner.run()
-        except _Cancelled:
-            reason = "stopped"
-        except Exception as e:                    # noqa: BLE001 - the log ends, and says why, in the view
-            reason = "stopped" if self.stop_event.is_set() else f"failed: {e}"
-            self._notice(str(e) or type(e).__name__)
-            log.warning("log: could not start: %s", e)
-        self._finish(reason)
+                        raise _Cancelled()
+                    units = header_units(definition, sources)      # the models' tables: no instrument traffic
+                    writer = CsvLogWriter(folder, definition, sources, started=pc_now(), units=units)
+                    # From here the writer owns open files, so it gets a cleanup owner at once: if anything
+                    # between here and the run fails, the log is still finalized. `close` does nothing once the
+                    # runner has closed the log itself, so it is never closed twice.
+                    stack.callback(writer.close, "failed to start")
+                    runner = LogRunner(definition, sources, writer,
+                                       save_capture=self._save_waveform(definition, writer),
+                                       on_row=self._on_row, on_notice=self._on_notice)
+                    runner.stop_event = self.stop_event      # the same token the connects cancelled on
+                    reason = runner.run()
+            except _Cancelled:
+                reason = "stopped"
+            except BaseException as e:                # noqa: BLE001 - the log ends, and says why, in the view
+                reason = "stopped" if self.stop_event.is_set() else f"failed: {_in_words(e)}"
+                self._notice(_in_words(e))
+                log.warning("log: could not start: %s", _in_words(e))
+        finally:
+            self._finish(reason)                      # after the stack has unwound: closed, and told, once
 
     def _finish(self, reason: str) -> None:
         """The log is over: its connections are closed (the `ExitStack` unwound), so say so, once."""
@@ -231,25 +285,37 @@ class LogWorker(QObject):
         self.finished.emit(reason)
 
     def _instruments(self, definition: LogDefinition) -> dict[str, tuple[str, str | None]]:
-        """Every instrument the readings name, as its model and the port the instrument list has for it."""
+        """Every instrument the readings name, as the instrument list says it is - the rule
+        `freescope-cli log` uses. The scope is always there and never in the file. A meter is reached
+        through the service on the port it is configured on, so an instrument that is not in the list - or
+        is in it without a serial port, or is not one this log can read - is a clear refusal, never a
+        `hello` the service cannot check the port of (ruling L3)."""
         try:
-            registry = {config.id: (config.model, config.port) for config in load_instruments()}
+            configured = {config.id: config for config in load_instruments()}
         except Exception as e:                    # noqa: BLE001 - an unreadable list names no meters
             log.warning("log: the instrument list could not be read: %s", e)
-            registry = {}
+            configured = {}
         wanted: dict[str, tuple[str, str | None]] = {}
         for ref in definition.readings:
-            if ref.instrument in wanted:
+            ident = ref.instrument
+            if ident in wanted:
                 continue
-            model, port = registry.get(ref.instrument, (None, None))
-            if model is None:
-                model = ref.instrument if ref.instrument in self._connect else (
-                    HANTEK.model if ref.instrument == HANTEK.id else None)
-                port = port or (HANTEK.port if ref.instrument == HANTEK.id else None)
-            if model is None:
-                raise DsoError(f"{ref.instrument} is not in the instrument list: "
-                               f"freescope-cli instruments add")
-            wanted[ref.instrument] = (model, port)
+            if ident == HANTEK.id:
+                wanted[ident] = (HANTEK.model, HANTEK.port)      # always there, never in the file
+                continue
+            config = configured.get(ident)
+            if config is None:
+                model = ident if ident in MODELS and MODELS[ident].addable else "<model>"
+                raise DsoError(f"no instrument named {ident!r} "
+                               f"(configured: {', '.join(configured) or 'none'}); "
+                               f"freescope-cli instruments add {model} COMx")
+            if config.model not in self._connect:
+                shown = MODELS[config.model].display_name if config.model in MODELS else config.model
+                raise DsoError(f"the log cannot read {ident} ({shown}): only the Hantek and a Fluke 123")
+            if not config.port:
+                raise DsoError(f"{ident} has no serial port in the instrument list: freescope-cli "
+                               f"instruments add {config.model} COMx")
+            wanted[ident] = (config.model, config.port)
         return wanted
 
     # ---- what the log says, and how it reaches the view ----------------------------------------------------
@@ -301,13 +367,32 @@ class LogWorker(QObject):
         self.pending.emit()
 
     def drain(self) -> None:
-        """The view has taken what was there: another wake-up may now be sent."""
+        """The view has taken what was there: another wake-up may now be sent. `take()` does this itself,
+        in the same locked operation that hands the data over, so a view should call that instead."""
         with self._lock:
             self._wake = False
 
+    def take(self) -> LogState | None:
+        """What the view has not seen yet: the newest row, the notices since the last look, and how many
+        fell out of the queue between looks. The notices and that count are consumed, and the wake flag is
+        cleared in the same locked operation - so a row or notice that arrives while the view is looking
+        still gets its own wake-up instead of being cleared away with the flag. None before a log has
+        started."""
+        if self._definition is None:
+            return None
+        with self._lock:
+            state = LogState(rows=self._rows, row=self._row, notices=tuple(self._notices),
+                             dropped=self._dropped, notice_events=self._notice_events,
+                             elapsed_s=self._elapsed_s, finished=self._finished)
+            self._notices.clear()
+            self._dropped = 0
+            self._wake = False
+        return state
+
     def snapshot(self) -> LogState | None:
-        """What the view shows, taken under the lock: at most one row and `MAX_NOTICES` notices, however
-        long the view has been away. None before a log has started."""
+        """What the view shows, taken under the lock and *without consuming anything*: a diagnostic look,
+        or a test asking how far a log has got. At most one row and `MAX_NOTICES` notices, however long
+        the view has been away. None before a log has started."""
         if self._definition is None:
             return None
         with self._lock:
@@ -318,6 +403,15 @@ class LogWorker(QObject):
 
 class _Cancelled(Exception):
     """The Stop arrived before the log could open its instruments: it is not a failure."""
+
+
+def _in_words(e: BaseException) -> str:
+    """A failure in the words the Log tab shows. Some failures cannot be asked for their text; their kind
+    is the next best thing, and a log that cannot be described still has to end and say so."""
+    try:
+        return str(e) or type(e).__name__
+    except Exception:                                   # noqa: BLE001 - a failure with no words to give
+        return type(e).__name__
 
 
 def notice_text(kind: str, event: dict) -> str:

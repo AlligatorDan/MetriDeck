@@ -887,12 +887,13 @@ def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
 def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
     """One instrument of the log, opened for it and closed when the log ends. It is a shared client: the
     log holds it for one row at a time and gives it back, so other programs keep their turns. A log is
-    always a service client (`--direct` is refused for it, ruling L9), and a meter always connects on the
-    port the instrument list gives it, so its session ends through the service (ruling L3)."""
+    always a service client (`--direct` is refused for it, ruling L9, and `service_only` rules out the USB
+    fallback as well), and a meter always connects on the port the instrument list gives it, so its session
+    ends through the service (ruling L3)."""
     o = ctx.obj
     if ident == HANTEK.id:
         scope = Scope.open(o["resource"], fake=o["fake"], strict=o["strict"],
-                           timeout_ms=int(o["timeout"] * 1000), kind="client", share=True,
+                           timeout_ms=int(o["timeout"] * 1000), kind="client", share=True, service_only=True,
                            name=_LOG_CLIENT, wait_s=o["wait_scope"], on_wait=_waiting_notice("scope"))
         try:
             yield HantekSource(scope, ident)

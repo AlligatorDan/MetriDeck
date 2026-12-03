@@ -427,6 +427,29 @@ def test_cli_log_direct_is_refused(service, tmp_path, refused_opens, ref):
     assert service.clients() == [] and service.bench.asked == [] and service.hantek.log == []
 
 
+def test_a_cli_log_that_cannot_reach_the_service_never_opens_usb(configured, tmp_path, monkeypatch):
+    """The other half of ruling L9: a log is a shared client, so it holds the scope for one row at a time and
+    gives it back. A service it cannot reach is therefore the run's ending, in words - never a scope taken
+    directly on USB, which is where that sharing stops working and another program's session is cut."""
+    from freescope.errors import DsoError
+    from freescope.transport import VisaTransport
+
+    def ensure(*args, **kwargs):
+        raise DsoError("the scope service would not start")
+
+    opened: list[str] = []
+    monkeypatch.setattr(launch, "ensure_service", ensure)
+    monkeypatch.setattr(VisaTransport, "open",
+                        classmethod(lambda cls, *a, **k: opened.append(str(a))))
+
+    out = tmp_path / "logs"
+    r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "1", "--out", str(out))
+    assert r.exit_code == 2, r.stdout + r.stderr
+    assert "would not start" in r.stderr, r.stderr
+    assert opened == [], "the CLI log opened the scope on USB instead of refusing"
+    assert not out.exists(), list(out.iterdir()) if out.exists() else out
+
+
 # ---- what reaches stdout --------------------------------------------------------------------------------------
 
 def test_cli_log_json_stdout_only_json(service, tmp_path):

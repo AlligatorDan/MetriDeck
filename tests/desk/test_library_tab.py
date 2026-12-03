@@ -1,6 +1,7 @@
 """Library tab (Qt offscreen)."""
 import json
 import os
+from datetime import datetime
 
 import pytest
 
@@ -462,6 +463,40 @@ def test_library_lists_gui_and_cli_logs(rig):
     assert t.item(by_name["GUI log"], 0).text().startswith("2026-11-18 09:30")
     assert t.item(by_name["GUI log"], 0).data(Qt.UserRole) == str(gui)
     assert "hantek" in t.item(by_name["GUI log"], 3).text()
+
+
+@pytest.mark.parametrize("damage", [
+    {"definition": "not a definition"},              # truthy, and there is no `.get` to ask it for readings
+    {"definition": {"readings": "ch1.freq"}},        # a definition whose readings are not a list
+    {"instruments": ["hantek"]},                     # recorded as a list, not a table
+    {"rows": "three"},
+    {"started": None},
+    {"stop_reason": 3},
+])
+def test_a_damaged_sidecar_does_not_take_the_log_list_down_with_it(rig, damage):
+    """A sidecar with a part of it in the wrong shape is left out of the Logs table rather than rendered:
+    one half-written, edited or old-fashioned file must not leave the listing empty (or raise) for every
+    good log beside it - a runner's log, a zero-row log and a TrendPlot download all still listed."""
+    good = write_log(rig.cfg.logs_dir, "Good log", 3, started=datetime(2026, 11, 18, 9, 30, 15))
+    write_log(rig.cfg.logs_dir, "Zero rows", 0, started=datetime(2026, 11, 18, 9, 31, 15))
+    trend = write_log(rig.cfg.logs_dir, "TrendPlot", 0, kind="trendplot",
+                      started=datetime(2026, 11, 18, 9, 32, 15))
+    broken = write_log(rig.cfg.logs_dir, "Broken log", 2, started=datetime(2026, 11, 18, 9, 33, 15))
+    sidecar = broken.with_suffix(".json")
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    data.update(damage)
+    sidecar.write_text(json.dumps(data), encoding="utf-8")
+
+    rig.tab.refresh()                                # and the listing survives it
+    t = rig.tab.logs_table
+    by_name = {t.item(r, 1).text(): r for r in range(t.rowCount())}
+    assert set(by_name) == {"TrendPlot", "Zero rows", "Good log"}
+    assert [t.item(r, 1).text() for r in range(t.rowCount())] == ["TrendPlot", "Zero rows", "Good log"]
+    assert t.item(by_name["Good log"], 2).text() == "3"
+    assert t.item(by_name["Zero rows"], 2).text() == "0"
+    assert t.item(by_name["Good log"], 0).data(Qt.UserRole) == str(good)
+    assert t.item(by_name["TrendPlot"], 0).data(Qt.UserRole) == str(trend)
+    assert t.item(by_name["Good log"], 4).text() == "stopped"
 
 
 def test_logs_follow_the_configured_logs_folder(rig):

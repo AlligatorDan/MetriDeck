@@ -80,6 +80,36 @@ def log_time_label(started: object) -> str:
         return ""
 
 
+def log_sidecar(path: Path) -> dict | None:
+    """One log's sidecar, read and checked over: None when it is not one the Library can list.
+
+    A sidecar is a log's own account of itself, written by the writer - but a half-written file, one edited
+    by hand, or one left by an older program can have any part of it in the wrong shape. Listing that here
+    would take every other log in the folder down with it, so the parts this table reads are checked before
+    the log is listed. A sidecar that does not add up is left out: its CSV and its journal are still on disk
+    for the person to look at, and the Log tab's own listing is not the place to explain why."""
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        return None                                   # half written, or not a log's sidecar at all
+    if not isinstance(data, dict):
+        return None
+    rows = data.get("rows")
+    if not isinstance(data.get("started"), str):
+        return None
+    if not isinstance(rows, int) or isinstance(rows, bool):
+        return None
+    for key in ("definition", "instruments"):          # the two parts rendered into cells and tooltips
+        if data.get(key) is not None and not isinstance(data[key], dict):
+            return None
+    if not isinstance((data.get("definition") or {}).get("readings", []), list):
+        return None
+    for key in ("name", "kind", "stop_reason"):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            return None
+    return data
+
+
 def log_instruments(instruments: object, readings: list[str]) -> str:
     """Which instruments a log is about, for its Library row: the instruments its sidecar recorded, and
     if it recorded none (a log written from a definition alone), the instruments its readings name."""
@@ -396,13 +426,10 @@ class LibraryTab(QWidget):
         except (OSError, TypeError):                        # a logs folder that cannot be looked in
             sidecars = []
         for sidecar in sidecars:
-            try:
-                data = json.loads(sidecar.read_bytes().decode("utf-8"))
-            except (OSError, ValueError):
-                continue                                    # half written, or not a log's sidecar at all
-            if not isinstance(data, dict) or "started" not in data or "rows" not in data:
-                continue
-            found.append((str(data.get("started") or ""), data, sidecar))
+            data = log_sidecar(sidecar)
+            if data is None:
+                continue                                    # not a log's sidecar, or not one we can list
+            found.append((data["started"], data, sidecar))
         found.sort(key=lambda entry: entry[0], reverse=True)
         t = self.logs_table
         t.setRowCount(len(found))
