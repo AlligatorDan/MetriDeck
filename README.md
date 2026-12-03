@@ -30,12 +30,13 @@ You can explore FreeScope, the CLI, and the `pytest` plugin using the built-in s
 
    If Windows cannot find `freescope`, run `python -m freescope.desk --demo`.
 
-   The **Demo** window runs its own simulated scope service — with a simulated Fluke 123 in the instrument list too — and stores settings, captures, and reports in a separate folder (`%LOCALAPPDATA%\FreeScope Demo`), leaving your normal library and USB devices untouched.
+   The **Demo** window runs its own simulated scope service — with a simulated Fluke 123 in the instrument list too — and stores settings, captures, reports and logs in a separate folder (`%LOCALAPPDATA%\FreeScope Demo`), leaving your normal library and USB devices untouched.
 
 3. Complete the walkthrough:
    - In **Capture**, click **Capture** to save a simulated waveform.
    - In the instrument list on the left of **Capture**, click the **Fluke 123** row and try **Capture A+B** on the simulated meter, then **All instruments** and **Capture all** to capture the scope and the meter together.
    - Click **Open glitch sample** in the Demo toolbar.
+   - Open **Log**, tick a reading or two (for example the simulated meter's `A.main`), set **Every** to `1 s`, set **Stop** to **For a number of rows** with `20 rows`, and click **Start**: the rows arrive under the controls, and the finished log appears in the **Library** tab's Logs list.
    - In **Analyse → Find events**, choose **Pulses**, set **Narrower than** to `20u`, and click **Run**. Click the found 10 µs event row to jump straight to the pulse on the plot.
    - Open **Report**, select **Demo glitch**, and click **Export** to create an Excel workbook (`.xlsx`) with charts and linked CSV files.
 
@@ -132,9 +133,10 @@ with Scope.open() as scope:                 # Scope.open(fake=True) = simulator
 
 ## FreeScope overview
 
-FreeScope has four tabs:
+FreeScope has five tabs:
 
 - **Capture:** configure channels, timebase, trigger, and generator, then click **Capture** (up to 8M points on one channel, with progress and **Cancel**) or **Live**. Every capture is saved to the library automatically. In **Live**, use **Save current frame** to save the displayed waveform while Live continues. Scope setup is read once at start (about 5 s on the real scope) and again after another program uses the scope; **Read settings** reads on demand. An instrument list on the left switches the page between an **All instruments** bench view, the scope, one page per configured meter, and **+ Add instrument…** (see [Several instruments](#several-instruments)).
+- **Log:** tick the readings to record, set how often and when to stop, and press **Start**; the rows and everything the log has to complain about appear under it, and the files land in the log folder (see [Logging readings](#logging-readings)).
 - **Analyse:** pick a capture and channel, then run **Measurements**, **Statistics**, **Find events** (pulses, gaps, runts, outside limits, period outliers), or **Spectrum** (THD uses the strongest spectral peak as its fundamental). Click any event row to jump to that event on the waveform. Results are saved with the capture. Meter captures keep their own units and A/B channel labels, and min/max captures draw as a band around the midpoint.
 - **Report:** tick captures and sections and export an Excel report folder: `<name>.xlsx` with **Summary** and **Chart data** sheets, plus CSV files of the traces and events. Your section choices are remembered. **Add whole group** ticks every capture of a Capture all run at once; per-channel CSV headers name the trace's unit (`time_s,volts` for a scope trace, `time_s,value_A` for a meter measured in amps).
 - **Library:** browse captures, edit names and notes in place, delete to the Recycle Bin (after confirmation), open external `.npz` files into Analyse, open exported report folders, or change storage folders. The **Group** column marks captures taken together by **Capture all**.
@@ -143,7 +145,7 @@ Beneath each waveform plot, the cursor readout tracks the draggable **A** and **
 
 The status bar shows the scope state: **green** = free, **amber** = in use by another program (**Ask to release** asks politely; **Override** asks first and takes the scope immediately), **red** = service stopped or scope disconnected (press **Capture** after reconnecting USB to resume). Scope settings are greyed out while a `share=True` script is connected.
 
-- **Data folders:** `Documents\FreeScope\captures` and `Documents\FreeScope\reports` (follows OneDrive redirection).
+- **Data folders:** `Documents\FreeScope\captures`, `Documents\FreeScope\reports` and `Documents\FreeScope\logs` (follows OneDrive redirection).
 - **Settings:** `%APPDATA%\freescope\freescope.json`. Switch Dark/Light theme under **View → Theme**.
 - **Concurrent edits and cloud sync:** FreeScope coordinates edits and deletions for each capture across instances in the same Windows session. If an operation reports a locked capture, let the other instance finish and retry. OneDrive and similar services synchronize files independently of FreeScope — edit captures from one computer at a time and let both the `.npz` file and its `.json` sidecar finish syncing before editing on another machine.
 
@@ -313,6 +315,7 @@ Every command accepts `--json` (before the subcommand, e.g. `freescope-cli --jso
 | `... --from rec.npz` | run `find`, `spectrum`, or `stats` on a saved capture without the scope |
 | `freescope-cli check ch1 freq 990..1010 [--computed] [--enable]` | pass/fail |
 | `freescope-cli watch ch1 freq vpp --every 0.5` | live readout (Ctrl-C to stop) |
+| `freescope-cli log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m` | log readings from one or more instruments into the log folder (see [Logging readings](#logging-readings)) |
 | `freescope-cli raw ":TIMebase:SCALe?"` | send any SCPI command (see firmware hazards below) |
 
 `--enable` turns a channel on for that one command and then restores it. `set` and `gen` leave their changes in place; `measure`, `capture` and `check` don't change the scope.
@@ -346,6 +349,7 @@ freescope-cli fluke capture AB --csv ab.csv --npz ab.npz     # present traces
 freescope-cli fluke capture A --minmax --csv minmax.csv      # min/max record (TrendPlot off)
 
 freescope-cli fluke trend download A --csv trend-a.csv       # the meter's TrendPlot (TrendPlot on)
+freescope-cli fluke trend download --log AB                  # the same recording as a log (see Logging readings)
 freescope-cli fluke trend stats
 
 freescope-cli fluke screen meter.png          # screenshot, about 20 s
@@ -504,6 +508,62 @@ def test_both(instrument):
 ```
 
 A meter is connected when first asked for and held until the run ends. Unlike the scope's, **a meter's settings are not restored** after a test. As with the scope, if another client takes a meter over, the run stops as interrupted. `--freescope-wait-scope S` applies to meters too, `--freescope-fake` gives a simulated meter without the service, and `--freescope-direct` affects only the scope.
+
+---
+
+## Logging readings
+
+`freescope-cli log` records readings into a CSV, one row at a time, from one or more instruments at once, until it runs out of time or rows or you press Ctrl-C. Which instruments it opens is decided by the `--read` arguments, not by `-i`. Each instrument is held for the length of one row and given straight back, so FreeScope, another CLI or a script keeps its turns with it; an instrument that cannot be reached leaves its own cells empty and says why, and the row is written anyway. A log always goes through the scope service, so `--direct` is refused for it.
+
+```powershell
+freescope-cli log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m
+freescope-cli log --read fluke123:A.main --every 0.5 --rows 500 --name "Bench warm-up"
+freescope-cli log --read hantek:ch1.freq --read hantek:ch2.vpp --every 2 --waveform-every 60
+freescope-cli log --save-preset bench.json                 # writes the definition, opens no instrument
+freescope-cli log --preset bench.json --duration 2h        # start a saved definition again
+freescope-cli --json log --read fluke123:A.main --every 5 --rows 20    # one JSON line per row, on stdout
+```
+
+| option | what it does |
+| --- | --- |
+| `--read INSTR:READING` | one reading to log (`hantek:ch1.freq`, `fluke123:A.main`); repeat it for more. The Hantek's readings are its measurement items; a Fluke 123's are its main/sub readings and statistics |
+| `--every S` | seconds between rows (default 1, or the preset's). It is a **requested** cadence: see the measured costs below |
+| `--duration 2h\|90m\|30s` | stop after this long; a row never starts after the deadline |
+| `--rows N` | stop after N rows (with `--duration`, whichever comes first) |
+| `--waveform-every N` | also capture a waveform every N rows, into the Library, filed under the log |
+| `--name NAME` | the log's name, used in its file names (default `log`) |
+| `--out DIR` | where the log goes (default: the log folder, so the Library lists it) |
+| `--preset FILE` / `--save-preset FILE` | start from / write a saved definition; the options above override a preset |
+
+The definition — readings, cadence, stop conditions — is checked before any instrument is opened, so a reading an instrument does not have, or an interval under 0.2 s, is refused while nothing on the bench has been touched.
+
+**One log is three files** in the log folder, all named `<YYYY-mm-dd_HHMMSS>_<name>` (then `_2`, `_3`, … if that name is taken):
+
+- **`…csv`** — `time` (ISO 8601 with the PC's UTC offset) and `elapsed_s`, then one column per reading, named `<instrument>.<reading>` plus its unit when the instrument states one (`hantek.ch1.freq [Hz]`; a Fluke reading other than a time has no unit to state). A missing value is an empty cell. A row is written whole or not at all.
+- **`…json`** — the sidecar: the definition, each instrument's identity, model and settings at the start, when it started and stopped and why, how many rows it wrote, counts of the errors, settings changes, delays and waveforms, the last events of each kind, and the journal's name. Rewritten atomically about once a second and at the end.
+- **`…events.jsonl`** — the journal: every error, settings change, delay and waveform as one JSON line, the complete history on disk.
+
+The **Library** tab lists logs (time, name, rows, instruments, why it stopped) under its captures; double-click one to open its folder. `--out` inside the log folder, or no `--out` at all, is what puts a log there.
+
+**In the desktop app**, the **Log** tab does the same: tick readings from the instruments the service knows, set **Every**, the **Stop** condition (manual, a duration, a number of rows, or either) and **Waveforms** every N rows, then **Start** / **Stop**. **Save preset…** and **Load preset…** are the same files the CLI's `--preset` uses. The tab shows the latest row and the notices, and keeps up however slow the rest of the window is — the log itself runs in its own worker, and the full history is in the files. Closing the window while a log runs asks first and waits for the row in flight.
+
+**A meter's TrendPlot** can be exported the same way, without logging anything live:
+
+```powershell
+freescope-cli fluke trend download --log AB          # both inputs as one log, in the log folder
+freescope-cli fluke trend download --log AB --out D:\logs
+```
+
+That writes the same three files: one row per sample time, each input's min and max with its unit, and a sidecar that says the step and first sample time of each grid. The times come from the meter's own clock unless that agrees with the PC's to within a minute, in which case they are moved onto the PC's clock; the sidecar always says which it used (`time_source`) and how far apart the clocks were (`meter_minus_pc_s`), so the arithmetic can be redone. Set the meter's clock first with `freescope-cli fluke clock --sync`.
+
+**What a row costs, measured on the bench (2026-12-03, through the service, 10 reads each, scope at 5 ms/div with both channels on, 4K frame):**
+
+| reading | min | median | max |
+| --- | --- | --- | --- |
+| `hantek:ch1.freq` | 3.71 s | 4.32 s | 4.80 s |
+| `fluke123:A.main` | 0.31 s | 0.33 s | 0.36 s |
+
+A Hantek measurement is that slow because `measure` runs real acquisitions: it restarts the acquisition, reads a frame to check for clipping, then asks one `:MEASure:CHANnel<n>:ITEM?` per item (about 0.7–0.9 s each). Slower timebases cost more, and while a Hantek log runs the scope's acquisition restarts for every row. So ask for an interval of at least 1.5 × the row time you measured — about **7.5 s** for a Hantek frequency at 5 ms/div — while a Fluke-only log can run about **every 0.5 s**. Asking for faster rows does not break anything: the rows simply come late, and each lateness is recorded in the journal and the sidecar's `delays` count. See [hardware notes](docs/hardware-notes.md) for what the scope does while a log runs.
 
 ---
 
