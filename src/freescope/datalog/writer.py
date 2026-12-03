@@ -191,6 +191,11 @@ class CsvLogWriter:
         self.units: dict[str, dict[str, str | None]] = {instrument: dict(by_reading)
                                                         for instrument, by_reading in (units or {}).items()}
         folder = Path(folder)
+        # The log goes where it was told: a relative `--out run-output` is a folder under wherever the
+        # command was run from, and that is what the person asked for. The absolute folder is kept beside it
+        # for what is saved *about* this log - the path written with the waveforms it captured - because that
+        # is read back later, from somewhere else, with no idea what directory the name was relative to.
+        self.folder: Path = folder if folder.is_absolute() else Path.cwd() / folder
         self._stem: str | None = None
         self._csv = None
         self._journal = None
@@ -228,6 +233,14 @@ class CsvLogWriter:
             raise
 
     # ---- paths and the header ---------------------------------------------------------------------------
+
+    @property
+    def absolute_csv_path(self) -> Path:
+        """This log's CSV as an absolute path. `csv_path` is as the folder was asked for, which `--out
+        run-output` makes relative; anything saved *about* this log - the path beside the waveforms it wrote
+        - has to be this one, or two logs of that name from two folders are one log and neither of them is
+        where it is."""
+        return self.folder / f"{self._stem}.csv"
 
     def _header_line(self) -> str:
         columns = ["time", "elapsed_s"]

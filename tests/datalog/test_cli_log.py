@@ -584,6 +584,36 @@ def test_a_waveform_of_a_log_written_elsewhere_says_where_that_log_is(service, t
     assert Path(meta["group"]["log"]).name == csvs[0].name
 
 
+def test_a_relative_out_path_names_the_log_it_was_written_as(service, tmp_path, monkeypatch):
+    """`--out run-output` is a folder under wherever the command happened to be run from, and the path saved
+    with the waveforms has to say which run wrote them: two logs of the same name, from two folders, share a
+    stem without being one log. The saved path is absolute - taken while the program still knew the directory
+    its folder name was relative to, which is the only moment that does."""
+    captures = tmp_path / "captures"
+    config = tmp_path / "freescope.json"
+    config.write_text(json.dumps({"logs_dir": str(tmp_path / "usual-logs"),
+                                  "captures_dir": str(captures)}), encoding="utf-8")
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+
+    desks = []
+    for name in ("one", "two"):
+        desk = tmp_path / name
+        desk.mkdir()
+        monkeypatch.chdir(desk)                          # the working directory the relative name means
+        r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "2", "--waveform-every", "2",
+                    "--name", "Relative", "--out", "run-output")
+        assert r.exit_code == 0, r.stderr
+        desks.append(desk)
+
+    csvs = [sorted((desk / "run-output").glob("*.csv")) for desk in desks]
+    assert [len(found) for found in csvs] == [1, 1], csvs
+    npzs = sorted(captures.glob("*.npz"))
+    assert len(npzs) == 2, npzs
+    saved = {json.loads(npz.with_suffix(".json").read_text(encoding="utf-8"))["group"]["log"]
+             for npz in npzs}
+    assert saved == {str(found[0]) for found in csvs}, saved
+
+
 def test_a_waveform_that_lost_its_metadata_is_said_out_loud(service, tmp_path, monkeypatch):
     """`--waveform-every` with the Library's metadata write failing and its folder otherwise writable: the
     NPZ is kept (it is the part worth recovering), and the log has to say what is missing rather than note an

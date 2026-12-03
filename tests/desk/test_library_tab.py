@@ -2,6 +2,7 @@
 import json
 import os
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -539,6 +540,23 @@ def test_a_logged_waveform_from_an_older_desk_is_still_listed(rig):
     t = rig.tab.captures_table
     note = t.item(0, lt.GROUP_COL).toolTip()
     assert "Waveform logged with" in note and str(rig.cfg.logs_dir) in note, note
+
+
+def test_a_logged_waveform_whose_log_was_named_relative_is_still_read(rig):
+    """Captures saved before the path beside them was made absolute carry a folder name relative to a working
+    directory nobody remembers standing in. Making the new ones absolute must not stop the Library reading
+    the old ones: the row is still a logged waveform, and it says the folder the file names, which is the
+    only place it has."""
+    group = {"id": "2026-11-18_093015_Bench log", "started": "2026-11-18T09:30:15+00:00",
+             "instruments": ["hantek"],
+             "log": str(Path("run-output") / "2026-11-18_093015_Bench log.csv")}
+    rig.win.library.save_capture(make_capture(), name="wave", settings={}, group=group)
+    rig.tab.refresh()
+    rig.win.lister.wait()
+
+    t = rig.tab.captures_table
+    note = t.item(0, lt.GROUP_COL).toolTip()
+    assert "Waveform logged with" in note and "run-output" in note, note
 
 
 def test_two_logs_that_share_a_stem_in_two_folders_are_not_one_group():

@@ -974,7 +974,7 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
         # produced a row - and two logs that started in the same second, in two different folders, are not
         # mistaken for one another.
         group = {"id": writer.csv_path.stem, "started": started.isoformat(timespec="seconds"),
-                 "instruments": list(sources), "log": str(writer.csv_path)}
+                 "instruments": list(sources), "log": str(writer.absolute_csv_path)}
         rows_done = 0
 
         def save_waveform(capture, instrument_settings, instrument, row) -> Waveform:
