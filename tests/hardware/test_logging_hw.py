@@ -1181,9 +1181,12 @@ def test_hw_trend_download_clock_offset(meter_entry: InstrumentConfig, logs_dir:
         # idle port, reading the old clock): on the bench on 2026-12-03 the meter ended 16.4 s ahead, not 20. So
         # the export is checked against the offset the meter actually has, read back here, not the one intended.
         def read_offset() -> float:
-            before = datetime.now()
-            reading = meter.clock()
-            after = datetime.now()
+            # the meter is taken first, so that time spent queueing behind another client is not inside the
+            # bracket: it would move the midpoint and read as clock offset
+            with meter.hold():
+                before = datetime.now()
+                reading = meter.clock()
+                after = datetime.now()
             return (reading - (before + (after - before) / 2)).total_seconds()
 
         actual = guard.phase(read_offset, "reading the meter clock back", _SYNC_JOIN_S, aborts=(meter,)).check()
