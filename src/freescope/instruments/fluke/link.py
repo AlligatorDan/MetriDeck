@@ -12,7 +12,8 @@ from collections.abc import Callable
 from typing import Any, Literal, NoReturn, Protocol
 
 from ...errors import DsoError, FlukeRejected, ProtocolError, ScopeTimeout
-from .codec import ACK_TEXT, explain_error, parse_setup, split_waveform
+from .codec import ACK_TEXT, block_length_bytes, explain_error, parse_setup, split_waveform
+from .profiles import PROFILE_123, FlukeProfile
 
 log = logging.getLogger(__name__)
 
@@ -155,15 +156,16 @@ def _explain(command: str, ack: int, word: int | None) -> str:
 
 
 class SerialLink:
-    """A `FlukeLink` over the optical serial cable. Not thread safe."""
+    """A `FlukeLink` over the optical serial cable, for a meter of `profile`'s model. Not thread safe."""
 
-    def __init__(self, port: str, *, transfer_baud: int = TRANSFER_BAUD,
+    def __init__(self, port: str, *, profile: FlukeProfile = PROFILE_123, transfer_baud: int | None = None,
                  open_port: Callable[..., Any] | None = None):
         self.port = port
+        self.profile = profile
         self.identity = ""
         self.firmware = ""
         self.unrestored: str | None = None          # why `close()` could not confirm the meter at 1200 baud
-        self._transfer_baud = transfer_baud
+        self._transfer_baud = profile.transfer_baud if transfer_baud is None else transfer_baud
         self._open_port = open_port or _open_serial
         self._port: Any = None
         self._confirmed_baud: int | None = None     # the last speed a reply proved
@@ -180,6 +182,11 @@ class SerialLink:
     def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
         """Nothing to take: a direct link has no broker, and the port is this program's alone."""
         return contextlib.nullcontext()
+
+    @property
+    def _who(self) -> str:
+        """This meter, as its errors and this link's logs name it: "Fluke 123 on COM6"."""
+        return f"{self.profile.display_name} on {self.port}"
 
     # ---- session ----------------------------------------------------------------------------------
 
@@ -243,8 +250,8 @@ class SerialLink:
         transfer speed."""
         identity = self._find()
         fields = [field.strip() for field in identity.split(";")]
-        if fields[0].upper() != "FLUKE 123":
-            raise ProtocolError(f"{self.port} does not identify as a Fluke 123")
+        if not self.profile.id_match(identity):
+            raise ProtocolError(f"{self.port} does not identify as a {self.profile.display_name}")
         self.identity = identity
         self.firmware = fields[1] if len(fields) > 1 else ""
         if self._confirmed_baud != self._transfer_baud:
@@ -264,7 +271,7 @@ class SerialLink:
         try:
             self._transact("SO", b"SO\r", Reply.ACK)
         except ScopeTimeout as e:
-            raise ScopeTimeout(f"Fluke 123 on {self.port} did not answer SO. A meter that is off switches on "
+            raise ScopeTimeout(f"{self._who} did not answer SO. A meter that is off switches on "
                                "only while it is on its power adapter (the cable's port must also be at 1200 "
                                "baud, which is where a meter that is off listens).") from e
         time.sleep(_SETTLE_S)
@@ -295,7 +302,7 @@ class SerialLink:
                 break
             else:
                 self.unrestored = "interrupted too often"
-                log.warning("Fluke 123 on %s: interrupted too often to restore 1200 baud", self.port)
+                log.warning("%s: interrupted too often to restore 1200 baud", self._who)
         finally:
             for _ in range(_HELD_INTERRUPTS + 1):
                 try:
@@ -304,7 +311,7 @@ class SerialLink:
                     held = held or e
                     continue
                 except OSError as e:
-                    log.warning("Fluke 123: closing %s failed: %s", self.port, e)
+                    log.warning("%s: closing %s failed: %s", self.profile.display_name, self.port, e)
                 break
         if held is not None:
             raise held
@@ -325,7 +332,7 @@ class SerialLink:
             self._abort(_PAUSE_S)
             why, error = self._try_restore()
         if why is not None:
-            log.warning("Fluke 123 on %s: could not restore 1200 baud: %s", self.port, why, exc_info=error)
+            log.warning("%s: could not restore 1200 baud: %s", self._who, why, exc_info=error)
         return why
 
     def _try_restore(self) -> tuple[str | None, Exception | None]:
@@ -352,7 +359,7 @@ class SerialLink:
                 failure = e
         else:
             self._uncertain = True              # the host's speed has been changed and nothing proved it
-            raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at any baud rate: {failure}") from failure
+            raise ScopeTimeout(f"{self._who} does not answer at any baud rate: {failure}") from failure
         if self._confirmed_baud != self._transfer_baud:
             self._set_baud(self._transfer_baud)
 
@@ -443,7 +450,7 @@ class SerialLink:
         try:
             self.resync()
         except Exception as e:                  # the failure being handled is the one to report
-            log.warning("Fluke 123 on %s: resync failed: %s", self.port, e)
+            log.warning("%s: resync failed: %s", self._who, e)
 
     def _transact(self, name: str, wire: bytes, reply: Reply, timeout_s: float | None = None,
                   retry_rejected: bool = False, retry_unanswered: bool | None = None) -> bytes:
@@ -514,7 +521,7 @@ class SerialLink:
 
     def _send(self, wire: bytes, deadline: float, settles: bool = False) -> int:
         if self._port.in_waiting:
-            log.debug("Fluke 123 on %s: dropping %d stray bytes", self.port, self._port.in_waiting)
+            log.debug("%s: dropping %d stray bytes", self._who, self._port.in_waiting)
             self._port.reset_input_buffer()
         command = _XON + wire
         for i in range(len(command)):
@@ -579,7 +586,7 @@ class SerialLink:
                     break
             hold(self._port.reset_input_buffer)
         except Exception as e:
-            log.warning("Fluke 123 on %s: abort failed: %s", self.port, e)
+            log.warning("%s: abort failed: %s", self._who, e)
         if held:
             raise held[0]
 
@@ -604,13 +611,13 @@ class SerialLink:
             try:
                 word = int(self._transact("ST", b"ST\r", Reply.LINE))
             except (DsoError, OSError, ValueError) as e:
-                log.warning("Fluke 123 on %s: could not read the error word: %s", self.port, e)
+                log.warning("%s: could not read the error word: %s", self._who, e)
         raise FlukeRejected(name, ack, word, _explain(name, ack, word))
 
     # ---- replies ----------------------------------------------------------------------------------
 
     def _silent(self) -> ScopeTimeout:
-        return ScopeTimeout(f"Fluke 123 on {self.port} stopped responding")
+        return ScopeTimeout(f"{self._who} stopped responding")
 
     def _wait(self, deadline: float, limit_s: float | None = None) -> None:
         """Set the port's timeout for the next read: `limit_s`, but never past the deadline."""
@@ -640,7 +647,7 @@ class SerialLink:
         if not ack:
             raise self._silent()
         if len(ack) != 2 or not ack[:1].isdigit() or ack[1:] != b"\r":
-            raise ProtocolError(f"Fluke 123 on {self.port} sent an invalid acknowledge {ack!r}")
+            raise ProtocolError(f"{self._who} sent an invalid acknowledge {ack!r}")
         return int(ack[:1])
 
     def _read_line(self, deadline: float) -> bytes:
@@ -650,23 +657,25 @@ class SerialLink:
         if not line:
             raise self._silent()
         if not line.endswith(b"\r"):
-            raise ProtocolError(f"Fluke 123 on {self.port} sent an incomplete line")
+            raise ProtocolError(f"{self._who} sent an incomplete line")
         time.sleep(_PAUSE_S)
         return line[:-1]
 
     def _read_blocks(self, deadline: float) -> bytes:
+        framing = self.profile.framing
         out = bytearray()
         for _ in range(2):                      # administration and samples, or one of them
-            head = self._read(5, deadline)
+            head = self._read(3, deadline)      # `#0` and the block's header byte, which says its kind
             if head[:2] != b"#0":
                 raise ProtocolError("Fluke returned an invalid waveform block header")
-            body = self._read(int.from_bytes(head[3:], "big") + 1, deadline)       # data and checksum
+            field = self._read(block_length_bytes(head[2], framing), deadline)
+            body = self._read(int.from_bytes(field, "big") + 1, deadline)       # data and checksum
             end = self._read(1, deadline)
-            out += head + body + end
+            out += head + field + body + end
             if end != b",":
                 break
         payload = bytes(out)
-        split_waveform(payload)                 # headers, checksums, separators
+        split_waveform(payload, framing=framing)        # headers, checksums, separators
         return payload
 
     def _read_setup(self, deadline: float) -> bytes:
@@ -693,7 +702,7 @@ class SerialLink:
             try:
                 data = self._read(size, deadline, limit_s)
             except ScopeTimeout as e:
-                raise ProtocolError(f"Fluke 123 on {self.port}: screen transfer incomplete "
+                raise ProtocolError(f"{self._who}: screen transfer incomplete "
                                     f"({len(out)} bytes arrived)") from e
             out.extend(data)
             return data
@@ -750,7 +759,7 @@ class SerialLink:
             except (ProtocolError, ScopeTimeout) as e:
                 failure = e
         named = ", ".join(map(str, speeds[:-1])) + f" or {speeds[-1]}"
-        raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at {named} baud: {failure}") from failure
+        raise ScopeTimeout(f"{self._who} does not answer at {named} baud: {failure}") from failure
 
     def _switch_baud(self, baud: int) -> None:
         self._requested_baud = baud
@@ -786,7 +795,7 @@ class SerialLink:
             except (ScopeTimeout, ProtocolError) as e:
                 failure = e
             self._abort(_PAUSE_S)
-        raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer properly at {self._port.baudrate} baud "
+        raise ScopeTimeout(f"{self._who} does not answer properly at {self._port.baudrate} baud "
                            f"after the speed change: {failure}") from failure
 
     def _set_baud(self, baud: int) -> None:
@@ -811,7 +820,7 @@ class SerialLink:
                     try:
                         self._switch_baud(DEFAULT_BAUD)
                     except (DsoError, OSError) as e:
-                        log.warning("Fluke 123 on %s: could not confirm the meter at 1200 baud: %s", self.port, e)
+                        log.warning("%s: could not confirm the meter at 1200 baud: %s", self._who, e)
                 return
-        log.warning("Fluke 123 on %s: the meter does not answer; it may not be at 1200 baud", self.port)
+        log.warning("%s: the meter does not answer; it may not be at 1200 baud", self._who)
         self._recovery_failed = True

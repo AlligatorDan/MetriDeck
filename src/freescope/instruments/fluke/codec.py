@@ -14,6 +14,7 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 import numpy as np
 
@@ -37,9 +38,46 @@ UNIT_CODES = {1: "V", 2: "A", 3: "Ω", 5: "F", 7: "s", 10: "Hz", 11: "°", 12: "
               15: "dBm50", 16: "dBm600", 17: "dBV", 18: "dBA"}
 
 _NO_READING = 9.9e37
-_ADMIN_HEADERS = (0, 128)
-_SAMPLE_HEADERS = (1, 128, 129)
-_ADMIN_LENGTH = 31
+
+Framing = Literal["123", "190"]      # the `#0` block framing of a model family (`FlukeProfile.framing`)
+
+
+@dataclass(frozen=True)
+class WaveformFraming:
+    """How one model family frames the `#0` blocks of a QW reply: which header bytes mark an administration
+    block and which a sample block, the fixed length of the administration data, and how many bytes the
+    length of each kind of block occupies. A header byte in both sets means the family writes one width."""
+
+    admin_headers: tuple[int, ...]
+    sample_headers: tuple[int, ...]
+    admin_length: int
+    admin_length_bytes: int
+    sample_length_bytes: int
+
+
+WAVEFORM_FRAMINGS: dict[Framing, WaveformFraming] = {
+    # the Fluke 123 reference, appendix C: both blocks carry a 2-byte length, and the administration is 31
+    "123": WaveformFraming(admin_headers=(0, 128), sample_headers=(1, 128, 129), admin_length=31,
+                           admin_length_bytes=2, sample_length_bytes=2),
+}
+
+
+def waveform_framing(framing: Framing) -> WaveformFraming:
+    """The block framing of a model family. A family this codec cannot frame yet is refused rather than read
+    with another family's headers and widths."""
+    try:
+        return WAVEFORM_FRAMINGS[framing]
+    except KeyError:
+        raise ProtocolError(f"Fluke waveform framing {framing!r} is not known to this FreeScope") from None
+
+
+def block_length_bytes(header: int, framing: Framing = "123") -> int:
+    """How many bytes the length of a block whose header byte is `header` occupies. A QW reply begins with
+    its administration block, so a header byte that belongs to both kinds is read as one of them."""
+    widths = waveform_framing(framing)
+    if header in widths.admin_headers:
+        return widths.admin_length_bytes
+    return widths.sample_length_bytes if header in widths.sample_headers else widths.admin_length_bytes
 
 
 def explain_error(word: int) -> str:
@@ -100,14 +138,18 @@ class SampleBlock:
     values: np.ndarray         # int64; for min/max, interleaved min, max
 
 
-def _read_block(read: Callable[[int], bytes], headers: tuple[int, ...]) -> bytes:
-    """One `#0 header length(2) data checksum` block; returns the data."""
-    header = read(5)
-    if len(header) < 5 and b"#0".startswith(header[:2]):
+def _read_block(read: Callable[[int], bytes], framing: Framing, headers: tuple[int, ...]) -> bytes:
+    """One `#0 header length(n) data checksum` block; returns the data."""
+    head = read(3)
+    if len(head) < 3 and b"#0".startswith(head[:2]):
         raise ProtocolError("Fluke waveform reply is truncated in a block header")
-    if len(header) != 5 or header[:2] != b"#0" or header[2] not in headers:
+    if len(head) != 3 or head[:2] != b"#0" or head[2] not in headers:
         raise ProtocolError("Fluke returned an invalid waveform block header")
-    length = int.from_bytes(header[3:5], "big")
+    width = block_length_bytes(head[2], framing)
+    field = read(width)
+    if len(field) != width:
+        raise ProtocolError("Fluke waveform reply is truncated in a block header")
+    length = int.from_bytes(field, "big")
     data = read(length + 1)
     if len(data) != length + 1:
         raise ProtocolError("Fluke returned a truncated waveform block")
@@ -116,19 +158,21 @@ def _read_block(read: Callable[[int], bytes], headers: tuple[int, ...]) -> bytes
     return data[:-1]
 
 
-def split_waveform(payload: bytes) -> tuple[bytes | None, bytes | None]:
+def split_waveform(payload: bytes, *, framing: Framing = "123") -> tuple[bytes | None, bytes | None]:
     """(admin data, sample data) of a QW reply; the part that was not asked for (`,S` / `,V`) is None."""
+    widths = waveform_framing(framing)
     stream = io.BytesIO(payload)
-    first = _read_block(stream.read, _ADMIN_HEADERS + _SAMPLE_HEADERS)
+    first = _read_block(stream.read, framing, widths.admin_headers + widths.sample_headers)
     kind = payload[2]
     end = stream.read(1)
     if end == b",":
-        if kind not in _ADMIN_HEADERS:
+        if kind not in widths.admin_headers:
             raise ProtocolError("Fluke waveform reply has an invalid block header before the sample block")
-        admin, samples = first, _read_block(stream.read, _SAMPLE_HEADERS)
+        admin, samples = first, _read_block(stream.read, framing, widths.sample_headers)
         end = stream.read(1)
-    # A lone block with header 128 may be either part; only the administration block has a fixed length.
-    elif kind == 0 or (kind == 128 and len(first) == _ADMIN_LENGTH):
+    # A lone block whose header could be either part is the administration block only at its fixed length.
+    elif kind in widths.admin_headers and (kind not in widths.sample_headers
+                                           or len(first) == widths.admin_length):
         admin, samples = first, None
     else:
         admin, samples = None, first
@@ -156,8 +200,10 @@ def _stamp(raw: bytes) -> datetime | None:
         return None
 
 
-def decode_admin(data: bytes) -> TraceAdmin:
-    if len(data) != _ADMIN_LENGTH:
+def decode_admin(data: bytes, *, framing: Framing = "123") -> TraceAdmin:
+    """The administration block of a QW reply, read as `framing` writes it: the field offsets below are the
+    Fluke 123 reference's appendix C, and another family's administration layout is a different decode."""
+    if len(data) != waveform_framing(framing).admin_length:
         raise ProtocolError(f"Fluke waveform administration block has the wrong length ({len(data)} bytes)")
     y_zero, x_zero, y_resolution, x_resolution = (_decimal(data[i:i + 3]) for i in (5, 8, 11, 14))
     y_unit, x_unit = (UNIT_CODES.get(code, f"unit {code}") for code in data[3:5])

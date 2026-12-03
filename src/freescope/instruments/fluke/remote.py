@@ -43,7 +43,8 @@ def exchange_budget_s(reply: Reply, timeout_s: float | None = None) -> float:
 
 
 class ServiceFlukeLink(FlukeLink):
-    """One connection to one meter of the service. `model` is the model the service has configured.
+    """One connection to one meter of the service. `model` is the model the service has configured, from the
+    hello reply: the meter layer picks its profile from it, so nothing is asked of the meter to find out.
 
     A request that is interrupted, or runs out of its budget, drops the connection: the service finishes the
     transaction by itself, and this link is of no further use."""
