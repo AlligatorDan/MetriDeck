@@ -422,9 +422,12 @@ Evidence: `tools/probe7_results.json`, `probe7_log.txt`, plus an index-syntax ch
 ## 12. What a logged measurement costs and does to the scope (measured 2026-12-03)
 
 Measured on the bench through the running scope service, 10 reads each, every read inside its own `hold()`
-exactly as the log runner does one row. Nothing else was waiting for the scope, so the wait for the lock was
-about 0 s and the numbers below are the instrument's own cost. Conditions: scope running at **5 ms/div**,
-CH1 and CH2 on, 4K frame, CH1 on the 1 kHz probe-compensation output (it read 1000.0 Hz).
+exactly as the log runner holds one instrument for one row. Nothing else was waiting for the scope, so the
+wait for the lock was about 0 s and the numbers below are the instrument's own cost. **They are per-read,
+not per-row:** a logged row also snapshots the instrument's settings inside the same hold - a `QS` block for
+the Fluke, a dozen channel/timebase/trigger queries for the Hantek - so a row is slower than the row of this
+table, and the runner's own row time is what to set the cadence from. Conditions: scope running at
+**5 ms/div**, CH1 and CH2 on, 4K frame, CH1 on the 1 kHz probe-compensation output (it read 1000.0 Hz).
 
 | read | min | median | max |
 |---|---|---|---|
@@ -433,26 +436,34 @@ CH1 and CH2 on, 4K frame, CH1 on the 1 kHz probe-compensation output (it read 10
 
 **What the scope does while a `measure` runs.** `Scope.measure` (section 1) is not a passive query:
 
-- It turns `:MEASure:ENABle` on if it was off, which **brings up the measurement panel on the scope's screen**,
-  and it switches it back off again afterwards.
-- It then **forces a fresh acquisition**: a running scope is run-cycled (`:RUNning OFF`/`ON`, section 2) and a
-  4K frame is read back, which is also how clipping is detected.
+- If `:MEASure:ENABle` was **off** it turns it on, which **brings up the measurement panel on the scope's
+  screen**, and switches it off again afterwards. A panel that was already on is left on, so whether the
+  screen changes depends on how the scope was set.
+- It then takes a **fresh frame**. On a **running** scope that means a run-cycle (`:RUNning OFF`/`ON`,
+  section 2) and a 4K frame read back, which is also how clipping is detected; a **stopped** scope hands
+  over its frozen frame with no run-cycle, and `measure` does not restart it.
 - Only then come the item queries, one `:MEASure:CHANnel<n>:ITEM? <item>` per item, **0.7–0.9 s each**
   (General command behaviour).
 
-So the per-row cost is dominated by the fresh frame, and it **depends on the timebase: slower timebases cost
-more**. While a log of a Hantek reading runs, the scope's acquisition restarts for every row and the
-measurement panel is toggled each time. The Fluke's 0.3 s is one `QM` query at 1200 baud (F2), with no
-acquisition involved.
+So the cost of a Hantek row is dominated by the fresh frame, and it **depends on the timebase: slower
+timebases cost more**. While a log of a Hantek reading runs on a running scope, the acquisition restarts for
+every row, and the measurement panel is toggled each time unless it was already on. The Fluke's 0.3 s is one
+`QM` query at 1200 baud (F2), with no acquisition involved.
 
 **What to ask for.** A log's `--every` is a requested cadence, so set it to at least 1.5 × the row time you
-measured: about **7.5 s** for a Hantek frequency at 5 ms/div. A Fluke-only log can run about **every 0.5 s**.
-Asking for faster rows is not an error - the runner never starts two rows less than half an interval apart -
-but the rows come late and each lateness is journaled.
+measured. From the reads above that is roughly **7.5 s** for a Hantek frequency at 5 ms/div, and roughly
+**every 0.5 s** for a Fluke-only log - both are **starting estimates**: the row's settings snapshot is not in
+those numbers, and at 0.5 s a meter row can still start late. Asking for faster rows is not an error - the
+runner never starts two rows less than half an interval apart - but the rows come late, and a row that
+starts more than **half an interval** after it was due is journaled once as a `delay` and counted in the
+sidecar.
 
 **Bench run of `tests/hardware/test_logging_hw.py` — TO FILL IN (the controller runs it):** date, which of
-the two tests passed or skipped, the row time the test measured, the interval and row count it settled on,
-the second connection's queue delay and its own measure time, and the TrendPlot clock-offset result.
+the two tests passed or skipped, the per-instrument wait and turn times the test measured and the interval
+and row count it settled on, the probe's queue delay against the log's turns in front of it and its own
+measure time and frequency, and the TrendPlot clock-offset result. Note too what the two restores reported:
+the generator readback ("the generator settings are back … and read back that way") and the clock readback
+("the meter's clock is back at the PC's: …").
 
 
 # Fluke 123 ScopeMeter

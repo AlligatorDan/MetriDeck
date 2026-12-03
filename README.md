@@ -519,7 +519,7 @@ A meter is connected when first asked for and held until the run ends. Unlike th
 freescope-cli log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m
 freescope-cli log --read fluke123:A.main --every 0.5 --rows 500 --name "Bench warm-up"
 freescope-cli log --read hantek:ch1.freq --read hantek:ch2.vpp --every 2 --waveform-every 60
-freescope-cli log --save-preset bench.json                 # writes the definition, opens no instrument
+freescope-cli log --read fluke123:A.main --every 5 --save-preset bench.json   # writes the definition, opens nothing
 freescope-cli log --preset bench.json --duration 2h        # start a saved definition again
 freescope-cli --json log --read fluke123:A.main --every 5 --rows 20    # one JSON line per row, on stdout
 ```
@@ -532,7 +532,7 @@ freescope-cli --json log --read fluke123:A.main --every 5 --rows 20    # one JSO
 | `--rows N` | stop after N rows (with `--duration`, whichever comes first) |
 | `--waveform-every N` | also capture a waveform every N rows, into the Library, filed under the log |
 | `--name NAME` | the log's name, used in its file names (default `log`) |
-| `--out DIR` | where the log goes (default: the log folder, so the Library lists it) |
+| `--out DIR` | where the log goes. Default: the log folder in the desk settings (`Documents\FreeScope\logs` unless you changed it) |
 | `--preset FILE` / `--save-preset FILE` | start from / write a saved definition; the options above override a preset |
 
 The definition — readings, cadence, stop conditions — is checked before any instrument is opened, so a reading an instrument does not have, or an interval under 0.2 s, is refused while nothing on the bench has been touched.
@@ -543,7 +543,7 @@ The definition — readings, cadence, stop conditions — is checked before any 
 - **`…json`** — the sidecar: the definition, each instrument's identity, model and settings at the start, when it started and stopped and why, how many rows it wrote, counts of the errors, settings changes, delays and waveforms, the last events of each kind, and the journal's name. Rewritten atomically about once a second and at the end.
 - **`…events.jsonl`** — the journal: every error, settings change, delay and waveform as one JSON line, the complete history on disk.
 
-The **Library** tab lists logs (time, name, rows, instruments, why it stopped) under its captures; double-click one to open its folder. `--out` inside the log folder, or no `--out` at all, is what puts a log there.
+The **Library** tab lists logs (time, name, rows, instruments, why it stopped) under its captures; double-click one to open its folder. It only lists what is in the log folder it was given (the desk setting's `logs_dir`, `Documents\FreeScope\logs` by default), which is what no `--out` at all gives you; a log written with `--out` somewhere else is on disk but not in that list.
 
 **In the desktop app**, the **Log** tab does the same: tick readings from the instruments the service knows, set **Every**, the **Stop** condition (manual, a duration, a number of rows, or either) and **Waveforms** every N rows, then **Start** / **Stop**. **Save preset…** and **Load preset…** are the same files the CLI's `--preset` uses. The tab shows the latest row and the notices, and keeps up however slow the rest of the window is — the log itself runs in its own worker, and the full history is in the files. Closing the window while a log runs asks first and waits for the row in flight.
 
@@ -556,14 +556,16 @@ freescope-cli fluke trend download --log AB --out D:\logs
 
 That writes the same three files: one row per sample time, each input's min and max with its unit, and a sidecar that says the step and first sample time of each grid. The times come from the meter's own clock unless that agrees with the PC's to within a minute, in which case they are moved onto the PC's clock; the sidecar always says which it used (`time_source`) and how far apart the clocks were (`meter_minus_pc_s`), so the arithmetic can be redone. Set the meter's clock first with `freescope-cli fluke clock --sync`.
 
-**What a row costs, measured on the bench (2026-12-03, through the service, 10 reads each, scope at 5 ms/div with both channels on, 4K frame):**
+**What one read costs, measured on the bench (2026-12-03, through the service, 10 reads each, each inside its own `hold()`, scope at 5 ms/div with both channels on, 4K frame).** These are single reads, not whole rows: a logged row also takes the instrument's settings snapshot — a `QS` block for the Fluke — so a row costs more than these numbers say.
 
-| reading | min | median | max |
+| read | min | median | max |
 | --- | --- | --- | --- |
 | `hantek:ch1.freq` | 3.71 s | 4.32 s | 4.80 s |
 | `fluke123:A.main` | 0.31 s | 0.33 s | 0.36 s |
 
-A Hantek measurement is that slow because `measure` runs real acquisitions: it restarts the acquisition, reads a frame to check for clipping, then asks one `:MEASure:CHANnel<n>:ITEM?` per item (about 0.7–0.9 s each). Slower timebases cost more, and while a Hantek log runs the scope's acquisition restarts for every row. So ask for an interval of at least 1.5 × the row time you measured — about **7.5 s** for a Hantek frequency at 5 ms/div — while a Fluke-only log can run about **every 0.5 s**. Asking for faster rows does not break anything: the rows simply come late, and each lateness is recorded in the journal and the sidecar's `delays` count. See [hardware notes](docs/hardware-notes.md) for what the scope does while a log runs.
+A Hantek measurement is that slow because `measure` works on a live acquisition. If the measurement panel was off it turns `:MEASure:ENABle` on, which brings the panel onto the scope's screen, and switches it off again afterwards (a panel that was already on is left on). Then it takes a fresh frame: on a **running** scope that means run-cycling it and reading a 4K frame back, which is also how clipping is spotted; a stopped scope hands over its frozen frame instead, without the run-cycle. Only then come the item queries, one `:MEASure:CHANnel<n>:ITEM?` per item, about 0.7–0.9 s each. Slower timebases cost more, and a log of a Hantek reading repeats all of this for every row.
+
+So start from an interval of at least 1.5 × the row time you measured: roughly **7.5 s** for a Hantek frequency at 5 ms/div, and roughly **every 0.5 s** for a Fluke-only log. Both are starting estimates, not limits — time your own row and set the interval from it; at 0.5 s a meter row can still run late, because the `QS` snapshot is part of it. Asking for faster rows is not an error: the runner never starts two rows less than half an interval apart, so the rows simply come late, and each row that starts more than **half an interval** after it was due is written once to the journal as a `delay` and counted in the sidecar. See [hardware notes](docs/hardware-notes.md) for what the scope does while a log runs.
 
 ---
 
