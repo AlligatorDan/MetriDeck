@@ -99,6 +99,9 @@ class LogTab(QWidget):
         self.library, self.config = library, config
         self.worker = None                            # set by use_worker, below
         self.reading_checks: dict[str, QCheckBox] = {}
+        # the order the readings are logged in, which the picker does not decide: a preset's first reading
+        # is the instrument a mixed log takes its waveforms from, and it survives the picker being rebuilt
+        self._reading_order: list[str] = []
         self._instruments: list[tuple[str, str]] = []
         self._rows = 0
         self._latest_row: int | None = None
@@ -243,12 +246,18 @@ class LogTab(QWidget):
                 box.setChecked(checked.get(key, False))
                 self._picker_layout.addWidget(box, row, column)
                 self.reading_checks[key] = box
+        self._reading_order = [key for key in self._reading_order if key in self.reading_checks] + [
+            key for key in self.reading_checks if key not in self._reading_order]
         self._paint_picker()
 
     def selected_readings(self) -> list[ReadingRef]:
+        """What is ticked, in the order the log's columns will be. That order is not cosmetic: a mixed
+        log's periodic waveforms come from its first instrument, so it comes from the preset that was
+        loaded, not from the order the instruments happened to be found in."""
         refs = []
-        for key, box in self.reading_checks.items():
-            if box.isChecked():
+        for key in self._reading_order:
+            box = self.reading_checks.get(key)
+            if box is not None and box.isChecked():
                 try:
                     refs.append(ReadingRef.parse(key))
                 except ValueError:
@@ -466,6 +475,11 @@ class LogTab(QWidget):
         self.rows_spin.setValue(definition.max_rows or 100)
         self.waveform_spin.setValue(definition.waveform_every or 0)
         wanted = {str(ref) for ref in definition.readings}
+        # a preset's reading order is part of what it says: the first instrument of a mixed log is the one
+        # its periodic waveforms come from. The picker is built in the order the instruments were found, so
+        # the order is taken from the file and kept here, rather than left to the picker.
+        self._reading_order = [str(ref) for ref in definition.readings] + [
+            key for key in self._reading_order if key not in wanted]
         for key, box in self.reading_checks.items():
             box.setChecked(key in wanted)
         choice = STOP_BOTH if (definition.duration_s is not None and definition.max_rows is not None) else (

@@ -991,6 +991,45 @@ def test_a_preset_the_desk_can_show_still_loads_in_one_click(qtbot, monkeypatch,
     assert any("Ordinary" in line for line in said), said
 
 
+def test_a_meter_first_preset_is_still_meter_first_when_it_starts(qtbot, monkeypatch, tmp_path):
+    """The first instrument in a mixed log is the one its periodic waveforms come from, so the order a
+    preset lists its readings in is not how the file happened to be written: it says which instrument the
+    log captures. The picker is built in the order the instruments were found, and the desk used to take
+    the columns from the picker - a meter-first preset came out of Start logging the scope's waveforms."""
+    tab = preset_tab(tmp_path, instruments=(("hantek", "dso2d15"), ("fluke123", "fluke123")))
+    preset = LogDefinition(name="Meter first", readings=(ReadingRef("fluke123", "A.main"),
+                                                         ReadingRef("hantek", "ch1.freq")),
+                           interval_s=1.0, duration_s=60.0, waveform_every=10)
+
+    load_preset(tab, monkeypatch, preset, tmp_path)
+
+    assert [str(ref) for ref in tab.selected_readings()] == ["fluke123:A.main", "hantek:ch1.freq"], \
+        "Start took the columns in the picker's order, not the preset's"
+    assert tab.definition() == preset
+
+    out = tmp_path / "again.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *args, **kwargs: (str(out), "Log preset (*.json)")))
+    tab.save_preset_button.click()
+    assert LogDefinition.from_json(json.loads(out.read_bytes().decode("utf-8"))) == preset, \
+        "Save preset wrote the picker's order back over the preset's"
+
+
+def test_a_preset_order_survives_the_instruments_being_listed_again(qtbot, monkeypatch, tmp_path):
+    """The desk re-lists the instruments while the person is sitting on the tab, and the new list can come
+    back in another order. The log they loaded is the same log: what was ticked stays ticked, and it stays
+    in the order the preset gave it, with a reading that only just appeared at the end."""
+    tab = preset_tab(tmp_path, instruments=(("hantek", "dso2d15"), ("fluke123", "fluke123")))
+    preset = LogDefinition(name="Meter first", readings=(ReadingRef("fluke123", "A.main"),
+                                                         ReadingRef("hantek", "ch1.freq")),
+                           interval_s=1.0, duration_s=60.0, waveform_every=10)
+    load_preset(tab, monkeypatch, preset, tmp_path)
+
+    tab.set_instruments([("fluke123", "fluke123"), ("hantek", "dso2d15")])
+
+    assert [str(ref) for ref in tab.selected_readings()] == ["fluke123:A.main", "hantek:ch1.freq"]
+
+
 def test_the_refusal_names_what_the_fields_actually_hold(qtbot, tmp_path):
     """The check and the spin boxes are two ways of saying the same limits, so they are made of the same
     numbers: a refusal that named a limit the field did not have would be as misleading as the clamp was."""
