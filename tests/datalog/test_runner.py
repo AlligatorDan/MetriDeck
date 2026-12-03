@@ -1079,32 +1079,80 @@ def test_a_writer_that_refuses_writes_ends_the_run(tmp_path, monkeypatch):
 
 
 def test_row_events_are_published_only_with_the_row(tmp_path, monkeypatch):
-    """`on_row` and `on_notice` hear a row's events after it is committed; a row that fails says nothing."""
+    """`on_row` and `on_notice` hear a row's events after it is committed; a row that fails says nothing,
+    even one that had events staged. It fails inside the real writer - the disk runs out as its CSV line
+    is written - so what is checked is the rollback: the staged event reaches none of the callbacks, the
+    journal, the sidecar's counts or its `recent` tail."""
     clock = RunClock()
     clock.row_work_s = INTERVAL / 5
     definition = make_definition(max_rows=3)
     sources = make_sources(clock)
-    sources["fluke123"].empty[1] = {"A.main": "no reading"}
+    sources["fluke123"].empty[1] = {"A.main": "no reading"}              # row 1: committed
+    sources["hantek"].empty[2] = {"ch1.freq": "no valid measurement"}    # staged on the row that fails
     seen_rows: list = []
     seen_notices: list = []
     writer, runner = make_log(tmp_path, definition, sources, clock=clock,
                               on_row=seen_rows.append,
                               on_notice=lambda kind, event: seen_notices.append((kind, event)))
-    real_commit = writer.commit_row
-    calls = iter(range(100))
+    real_line = writer_module._write_line
+    csv_lines = iter(range(100))
 
-    def flaky(*args, **kwargs):
-        if next(calls) == 2:
-            raise LogWriteError("row 3 did not fit")
-        return real_commit(*args, **kwargs)
+    def out_of_space(file, line):
+        """The journal's lines are JSON; the CSV's line is not: this fails on the third row's CSV line,
+        after `commit_row` has written that row's journal events and before it publishes anything."""
+        if not line.startswith("{") and next(csv_lines) == 2:
+            raise OSError(28, "No space left on device")
+        return real_line(file, line)
 
-    monkeypatch.setattr(writer, "commit_row", flaky)
-    assert runner.run() == "write error: row 3 did not fit"
+    monkeypatch.setattr(writer_module, "_write_line", out_of_space)
+    reason = runner.run()
+    assert reason.startswith("write error: writing row 3 to "), reason
 
     assert [row["row"] for row in seen_rows] == [0, 1]
-    assert seen_rows[0]["values"][REF_MAIN] == 1.0 and seen_rows[0]["values"][REF_HZ] == 1.0
     assert seen_rows[1]["values"][REF_MAIN] is None
     assert seen_notices == [("error", {"row": 1, "reading": "fluke123.A.main", "reason": "no reading"})]
+    assert [(e["row"], e["reading"]) for e in journal_events(writer) if e["kind"] == "error"] == [
+        (1, "fluke123.A.main")]
+
+    meta = sidecar(writer)
+    assert meta["rows"] == 2 and meta["counts"]["errors"] == 1
+    assert [e["row"] for e in meta["recent"]["error"]] == [1]
+
+
+def test_a_sidecar_that_cannot_be_replaced_still_lets_the_committed_row_through(tmp_path, monkeypatch):
+    """The row and its events reach whoever is watching before the periodic sidecar rewrite is attempted.
+    A Library refresh reading the sidecar can, for a few milliseconds, deny the writer replacing it
+    (Windows: "Access is denied"); that ends the run as a write error, but the row already in the CSV and
+    the journal is not hidden from the command line's stream or the Log tab."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition(max_rows=5)
+    sources = make_sources(clock)
+    sources["fluke123"].empty[0] = {"A.main": "no reading"}
+    seen_rows: list = []
+    seen_notices: list = []
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock, on_row=seen_rows.append,
+                              on_notice=lambda kind, event: seen_notices.append((kind, event)))
+    real_write = writer_module.write_json_atomic
+    writes = iter(range(100))
+
+    def refused(path, obj):
+        """The first periodic sidecar rewrite - the one after row 0 - meets a reader holding the file."""
+        if next(writes) == 0:
+            raise PermissionError(5, "Access is denied", str(path))
+        real_write(path, obj)
+
+    monkeypatch.setattr(writer_module, "write_json_atomic", refused)
+    reason = runner.run()
+    assert reason.startswith("write error: writing the sidecar "), reason
+
+    assert [row["row"] for row in seen_rows] == [0]        # the row it had already committed was told
+    assert seen_notices == [("error", {"row": 0, "reading": "fluke123.A.main", "reason": "no reading"})]
+    assert len(csv_rows(writer)) == 1
+    assert [(e["row"], e["reading"]) for e in journal_events(writer) if e["kind"] == "error"] == [
+        (0, "fluke123.A.main")]
+    meta = sidecar(writer)                                # the closing write still records how it ended
+    assert meta["rows"] == 1 and meta["stop_reason"] == reason
 
 
 # ---- the log is closed whatever ends the run -----------------------------------------------------------------

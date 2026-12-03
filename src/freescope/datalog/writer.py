@@ -37,6 +37,39 @@ class LogWriteError(OSError):
     """A write to the log's files failed; the row it belongs to was not committed."""
 
 
+_REPLACE_TRIES = 5              # of the replacement, when a reader of the file is what refuses it
+_REPLACE_WAIT_S = 0.02          # doubling between the tries: 0.02, 0.04, 0.08, 0.16 s
+
+
+def _refused_because_open(e: OSError) -> bool:
+    """Windows' two ways of saying "something is reading that file right now"."""
+    return isinstance(e, PermissionError) and getattr(e, "winerror", None) in (5, 32)
+
+
+def _replace(src: str, dst: Path) -> None:
+    """`os.replace`, trying again while a reader of `dst` is what refuses it.
+
+    A sidecar is replaced, not rewritten, and on Windows a file that some reader has open cannot be
+    replaced while it is: `[WinError 5] Access is denied`. The Library listing a log folder reads every
+    sidecar in it, so an ordinary refresh collides with the log writing one, and a log that called that a
+    failed write would end because someone looked at it. Measured on the owner's host (2026-12-03): a
+    plain read handle refuses `os.replace`, and a reader opened with `FILE_SHARE_DELETE` does not fix it -
+    `MoveFileEx` still refuses it while any handle is open - whereas replacing once the reader has let go,
+    or moving the open file aside first, works. So the writer waits for the read, which lasts
+    milliseconds. A refusal that outlasts the tries is something else - a read-only folder, the file held
+    by a process that is not going to let go - and is raised as it always was."""
+    delay = _REPLACE_WAIT_S
+    for attempt in range(_REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as e:
+            if not _refused_because_open(e) or attempt == _REPLACE_TRIES - 1:
+                raise
+        time.sleep(delay)
+        delay *= 2
+
+
 def write_json_atomic(path: str | Path, obj: Any) -> None:
     """JSON to a temp file beside `path`, then `os.replace`: readers see the old file or the new one."""
     path = Path(path)
@@ -45,7 +78,7 @@ def write_json_atomic(path: str | Path, obj: Any) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(obj, fh, ensure_ascii=False)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)

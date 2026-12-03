@@ -217,10 +217,13 @@ class LogRunner:
             rows = self.writer.commit_row(when, started_at - first, values)
             events, self._events = self._events, []
             self._publish_metadata()                  # what this row learned, now that it is committed
-            self.writer.write_sidecar()               # the writer's throttle says how often
             if self.on_row is not None:
                 self.on_row(row_info)
             self._deliver(events)
+            # the periodic sidecar rewrite comes last: whoever is watching this run hears a committed row
+            # before anything that can go wrong writing the sidecar (a Library reader holding the file on
+            # Windows is the real case) can end the run
+            self.writer.write_sidecar()
             if self._lost:
                 # an instrument whose connection to the service went: its row is in the files, and this is
                 # where the log ends. Asking the service again is the person's to decide, not the run's.

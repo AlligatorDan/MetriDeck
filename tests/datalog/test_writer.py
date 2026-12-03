@@ -570,6 +570,59 @@ def test_the_sidecar_throttle_follows_the_clock_it_is_given(tmp_path):
         w.close("stopped")
 
 
+# ---- a reader of the sidecar colliding with the writer (I3) -------------------------------------------
+
+def test_a_sidecar_replaced_while_a_reader_holds_it_is_written_anyway(tmp_path, monkeypatch):
+    """A Library listing reads a sidecar while a live log rewrites it, and on Windows that read denies the
+    replacement for as long as it lasts: `[WinError 5] Access is denied`. A few milliseconds of bad timing
+    is not a broken log, so the writer waits for the read to finish and tries again."""
+    attempts: list[str] = []
+    real_replace = os.replace
+
+    def refused_while_held(src, dst):
+        attempts.append(str(dst))
+        if len(attempts) < 3:
+            error = PermissionError(5, "Access is denied", str(dst))
+            error.winerror = 5                        # as Windows reports the file being read
+            raise error
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(writer_module.os, "replace", refused_while_held)
+    path = tmp_path / "2026-11-29_090000_log.json"
+    writer_module.write_json_atomic(path, {"rows": 1})
+
+    assert json.loads(path.read_text(encoding="utf-8"))["rows"] == 1
+    assert len(attempts) == 3                        # refused twice, written on the third: the log lived
+    assert not list(tmp_path.glob("*.tmp"))          # and nothing of the attempts is left behind
+
+
+@pytest.mark.skipif(os.name != "nt", reason="refusing to replace an open file is Windows' own rule")
+def test_a_refusal_that_outlasts_the_tries_is_still_the_writer_failure_it_was(tmp_path, monkeypatch):
+    """The retry is bounded, and a refusal that does not go away is the write error it always was: the run
+    ends, and the last sidecar that was written is what readers see."""
+    attempts = 0
+    real_replace = os.replace
+
+    def counting(src, dst):
+        nonlocal attempts
+        attempts += 1
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(writer_module.os, "replace", counting)
+    path = tmp_path / "2026-11-29_090000_log.json"
+    writer_module.write_json_atomic(path, {"rows": 1})
+    attempts = 0
+
+    with path.open("rb"):                        # an ordinary read handle: the refusal, for real
+        with pytest.raises(PermissionError) as caught:
+            writer_module.write_json_atomic(path, {"rows": 2})
+
+    assert caught.value.winerror in (5, 32), caught.value
+    assert 1 < attempts <= 10, f"the writer tried {attempts} times before giving up"
+    assert json.loads(path.read_text(encoding="utf-8"))["rows"] == 1     # the sidecar it could not replace
+    assert not list(tmp_path.glob("*.tmp"))
+
+
 # ---- a failed final sidecar -------------------------------------------------------------------------------
 
 def test_final_sidecar_failure_keeps_previous(tmp_path, monkeypatch):
