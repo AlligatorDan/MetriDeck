@@ -38,6 +38,13 @@ log = logging.getLogger(__name__)
 
 _MODEL = "fluke123"                             # the registry's model id
 _NO_FLUKE = "no Fluke configured: freescope-cli instruments add fluke123 COMx"
+# ... and the same situation as a log sees it (L12). The plain download's advice offers `--port`, and a log
+# refuses exactly that a moment later: its meter has to be one the service reaches, which means one in the
+# instrument list. Someone following the offered route would be refused by the command they were typing, so
+# the log is told what actually works - register the meter - and where the port route does still belong.
+_NO_FLUKE_LOG = (f"{_NO_FLUKE}. A log is written through the FreeScope service, which reaches the meters in the "
+                 f"instrument list: register the meter, then leave --port out. A plain `trend download A --csv` "
+                 f"is the command that opens --port itself. --fake uses a simulated meter instead.")
 _SWITCH_ON_IS_DIRECT = "switching on needs --direct --port COMx (the service cannot reach a meter that is off)"
 _ITEMS = tuple(dict.fromkeys(name.split(".")[1] for name in READING_FIELDS))
 _CHANNELS = {"a": "A", "b": "B", "1": "A", "2": "B", "ch1": "A", "ch2": "B"}
@@ -246,9 +253,13 @@ def _configured_meters() -> list[InstrumentConfig]:
     return [config for config in load_instruments() if config.model == _MODEL]
 
 
-def _service_instrument(ctx: click.Context) -> InstrumentConfig | None:
+def _service_instrument(ctx: click.Context, *, for_log: bool = False) -> InstrumentConfig | None:
     """The configured meter the `fluke` group reaches through the service, or None if it is to open the serial
-    port itself: with --direct, or with a port no configured meter is on."""
+    port itself: with --direct, or with a port no configured meter is on.
+
+    `for_log` is set by the caller that is opening the meter to write a log (L12). Only the advice differs:
+    with nothing registered, the plain command is pointed at `--port`, which it does take, while a log would
+    be sent to a route its own opener refuses a line later."""
     if ctx.obj["fluke_direct"]:
         return None
     port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
@@ -265,6 +276,8 @@ def _service_instrument(ctx: click.Context) -> InstrumentConfig | None:
     if named:
         return selected
     if not meters:
+        if for_log:
+            raise click.UsageError(_NO_FLUKE_LOG, ctx)
         raise click.UsageError(f"{_NO_FLUKE} (or give --port, or set {_PORT_ENV}, to open a serial port "
                                "directly; --fake uses a simulated meter instead)", ctx)
     if len(meters) > 1:
@@ -303,7 +316,7 @@ def _log_meter(ctx: click.Context) -> Fluke123:
         raise click.UsageError("a log is written through the FreeScope service, which shares the meter with "
                                "every other program: leave out --direct. A plain `trend download A --csv` "
                                "still opens --port itself", ctx)
-    instrument = _service_instrument(ctx)
+    instrument = _service_instrument(ctx, for_log=True)
     if instrument is None:
         raise click.UsageError(f"a log is written through the FreeScope service, which reaches the meters in "
                                f"the instrument list, and {ctx.obj['fluke_port']} is not one of them: add it "

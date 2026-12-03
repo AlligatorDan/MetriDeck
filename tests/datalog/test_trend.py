@@ -1150,6 +1150,27 @@ def test_a_trend_log_refuses_a_meter_it_may_not_open(tmp_path, no_meter_opened, 
     assert not logs.exists()
 
 
+def test_a_trend_log_with_no_meter_registered_says_register_one(tmp_path, no_meter_opened):
+    """The advice for "no Fluke configured" has to fit the command that asked. With nothing in the instrument
+    list, the shared message offers `--port`: a plain `trend download A`, and its `--csv`, take that and open
+    the cable themselves, exactly as Plan 1 always did. A `--log` refuses that very port a moment later, so the
+    person who followed the advice was refused by the command they were typing. A log is told how to register
+    the meter; the plain download keeps the advice it has always had."""
+    r = run_fluke("trend", "download", "--log", "AB", "--out", str(tmp_path / "logs"))
+
+    assert r.exit_code == 2, r.output
+    assert "instruments add fluke123" in r.stderr, r.stderr
+    assert "to open a serial port directly" not in r.stderr, r.stderr
+    assert no_meter_opened == [], f"the command asked for {no_meter_opened}"
+    assert not (tmp_path / "logs").exists()
+
+    for args in (["trend", "download", "A"],
+                 ["trend", "download", "A", "--csv", str(tmp_path / "t.csv")]):
+        r = run_fluke(*args)
+        assert r.exit_code == 2, r.output
+        assert "to open a serial port directly" in r.stderr, r.stderr
+
+
 def test_a_plain_trend_download_still_opens_the_port_it_is_given(tmp_path, no_meter_opened):
     """The refusal is only for `--log`: Plan 1's plain `trend download`, and its `--csv`, still reach the
     port they are given and open it themselves, as they always did."""
