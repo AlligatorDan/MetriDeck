@@ -423,6 +423,9 @@ class CsvLogWriter:
         self._close_files()
         try:
             write_json_atomic(self.sidecar_path, self._sidecar_dict(reason))
+            # recorded inside the protected region: a signal on this very line comes after the replacement,
+            # and the handler below asks the sidecar, which by then says this ending
+            self.stop_reason = reason
         except OSError as e:
             if error is not None:
                 raise error from e
@@ -434,7 +437,6 @@ class CsvLogWriter:
             # reported as; the signal is not swallowed on the way out.
             self.stop_reason = self._published_ending()
             raise
-        self.stop_reason = reason
 
     def _published_ending(self) -> str | None:
         """What the sidecar on disk says about how the run ended: None when it says nothing, and None when it

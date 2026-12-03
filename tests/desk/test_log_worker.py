@@ -1039,6 +1039,49 @@ def test_a_log_whose_ending_reached_the_disk_reports_that_ending(qtbot, worker, 
         "the log line claimed an ending had not been published when it had"
 
 
+def test_a_published_failure_is_reported_as_published_when_an_interrupt_follows_it(qtbot, tmp_path,
+                                                                                    monkeypatch, caplog):
+    """The scope service goes away mid-log, so the run ends as L11 says - `failed: lost connection to
+    hantek` - and that ending reaches the sidecar. Ctrl-C then lands just after the replacement. The window
+    used to take the published reason, see that it starts with `failed:`, and swap in the interruption's own
+    words, so the window said one failure and the sidecar and journal another. The published ending is what
+    the window says; the interruption is said in the notice and the warning."""
+    from freescope.datalog import writer as writer_module
+    from freescope.errors import ServiceGone
+
+    class GoneSource(FakeSource):
+        def read(self, readings):
+            self.reads += 1
+            if self.reads >= 2:
+                raise ServiceGone("the scope service closed the connection")
+            return {name: (1.5, None) for name in readings}
+
+    real_atomic = writer_module.write_json_atomic
+
+    def interrupted_after_the_write(path, data):
+        real_atomic(path, data)
+        if isinstance(data, dict) and data.get("stop_reason") is not None:
+            raise KeyboardInterrupt("ctrl-c after the replacement")
+
+    monkeypatch.setattr(writer_module, "write_json_atomic", interrupted_after_the_write)
+    w = LogWorker(connect_hantek=connector(GoneSource("hantek", "dso2d15"))).start()
+    try:
+        rec = Recorder(w)
+        with caplog.at_level(logging.WARNING, logger="freescope.desk"):
+            w.start_log(definition(max_rows=5), tmp_path / "logs")
+            qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+    finally:
+        w.shutdown()
+    csv = log_files(tmp_path / "logs")
+    assert len(csv) == 1
+    sidecar = json.loads(csv[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["stop_reason"] == "failed: lost connection to hantek", sidecar["stop_reason"]
+    assert rec.finished == ["failed: lost connection to hantek"], \
+        f"the window disagreed with the log's own sidecar: {rec.finished}"
+    said = [r.getMessage() for r in caplog.records if "ended as" in r.getMessage()]
+    assert said == ["log: ended as failed: lost connection to hantek: ctrl-c after the replacement"], said
+
+
 def test_a_failure_that_cannot_be_described_still_ends_the_log_once(qtbot, worker, bench, tmp_path):
     """A failure whose text cannot be formed is reported by its kind, and the log still finishes, once:
     the completion does not depend on the reporting having worked."""

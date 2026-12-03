@@ -300,14 +300,18 @@ class LogWorker(QObject):
                 # runner closes the three files with its own reason first (a Ctrl-C ends a log as
                 # `interrupted`, a failed write as `write error: …`), and a window saying `failed:
                 # KeyboardInterrupt` beside a sidecar that says `interrupted` is one ending with two answers.
+                described = False                     # True once the reason is this exception's own words
                 if _was_stopped(e):
                     reason = "stopped"
                 elif writer is not None and writer.stop_reason not in (None, _STARTUP_ENDING):
-                    reason = writer.stop_reason       # what this log's own sidecar says it was
+                    # what this log's own sidecar says it was - kept as published even when it is itself a
+                    # failure (`failed: lost connection to …`): the exception is said in the notice instead
+                    reason = writer.stop_reason
                 else:
                     reason = f"failed: {type(e).__name__}"
+                    described = True
                 words = _in_words(e)                  # asked once, safely: it can raise nothing itself
-                if reason.startswith("failed:"):
+                if described:
                     reason = f"failed: {words}"       # one message, for the notice, the warning and the reason
                 self._notice(words)
                 if writer is None:

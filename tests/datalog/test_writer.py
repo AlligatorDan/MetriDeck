@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -241,13 +242,24 @@ def test_a_folder_spelled_against_another_drive_is_resolved_where_that_drive_is(
     on drive D. The folder is spelled out in full when the log is opened, the one moment that knows.
 
     Drive Z: stands in for another drive: no test may write to a drive of this machine that is not its own,
-    and what is being checked here is the name, which resolves whether or not the drive is there."""
+    and what is being checked here is the name, which resolves whether or not the drive is there. Nothing is
+    created there either way: the first filesystem step is stubbed to record the folder it was given and
+    refuse, so a machine that does have a Z: is not written to."""
     monkeypatch.chdir(tmp_path)
+    asked: list[Path] = []
 
-    with pytest.raises(LogWriteError) as refused:
+    def record_and_refuse(folder, started, name):
+        asked.append(Path(folder))
+        raise OSError(2, "stubbed: nothing is created on another drive")
+
+    monkeypatch.setattr(writer_module, "reserve_stem", record_and_refuse)
+    with pytest.raises(LogWriteError):
         make_writer("Z:run-output")
 
-    assert "Z:\\run-output" in str(refused.value), f"the writer never resolved the folder: {refused.value}"
+    assert len(asked) == 1, asked
+    folder = asked[0]
+    assert folder.is_absolute(), f"the writer never resolved the folder: {folder}"
+    assert folder.drive.upper() == "Z:" and folder.name == "run-output", folder
 
 
 def test_a_relative_folder_is_resolved_to_the_directory_it_was_asked_in(tmp_path, monkeypatch):
@@ -736,6 +748,37 @@ def test_an_interrupt_after_the_final_replacement_counts_the_ending_as_published
     assert on_disk["stop_reason"] == "rows", "the replacement did not land, and this test lost its meaning"
     assert w.stop_reason == "rows", "the ending was published, and the writer said it was not"
     assert w.ending == "rows"
+
+
+def test_an_interrupt_at_the_line_that_records_the_ending_still_counts_it_as_published(tmp_path, monkeypatch):
+    """The write returned - the new sidecar, ending and all, is on disk - and the signal lands on the very
+    next step, the one that records `stop_reason`. That step was outside the region that asks the sidecar
+    what it published, so the writer said nothing was published while its own sidecar said `rows`. The trap
+    below raises on the first attempt to record an ending, which is exactly that step."""
+    tripped: list[str] = []
+
+    class Trap:
+        def __get__(self, obj, owner):
+            return self if obj is None else obj.__dict__.get("_trapped_stop_reason")
+
+        def __set__(self, obj, value):
+            if value is not None and not tripped:
+                tripped.append(value)
+                raise KeyboardInterrupt("ctrl-c recording the ending")
+            obj.__dict__["_trapped_stop_reason"] = value
+
+    monkeypatch.setattr(writer_module.CsvLogWriter, "stop_reason", Trap(), raising=False)
+    w = make_writer(tmp_path)
+    w.commit_row(ROW1_TIME, 5.0, ROW1)
+    w.write_sidecar(force=True)
+
+    with pytest.raises(KeyboardInterrupt):
+        w.close("rows")
+
+    assert tripped == ["rows"], "the trap never fired, and this test lost its meaning"
+    on_disk = json.loads(w.sidecar_path.read_text(encoding="utf-8"))
+    assert on_disk["stop_reason"] == "rows"
+    assert w.stop_reason == "rows", "the ending was published, and the writer said it was not"
 
 
 # ---- one sidecar shape for every log in the folder ---------------------------------------------------------
