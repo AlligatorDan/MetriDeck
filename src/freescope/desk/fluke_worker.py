@@ -17,10 +17,11 @@ from typing import Callable
 from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, SignalInstance, Slot
 
 from ..datalog.trend import save_trend_log
-from ..errors import DsoError, FlukeRejected, Preempted, ScopeBusy
+from ..errors import DsoError, FlukeRejected, Preempted, ProtocolError, ScopeBusy
 from ..instruments.fluke import Fluke123
 from ..instruments.fluke.setup_map_123 import active_channels
-from ..instruments.registry import InstrumentConfig, load_instruments, normalize_port
+from ..instruments.models import MODELS
+from ..instruments.registry import InstrumentConfig, find_instrument, normalize_port
 from .worker import Cancelled, ScopeWorker, is_outage
 
 log = logging.getLogger("freescope.desk")
@@ -41,8 +42,24 @@ _RECORD_ONLY_KEYS = frozenset({
 
 def _panel_settings(settings: dict) -> dict[str, str]:
     """Extract the meter's decoded settings from a capture's combined settings dict."""
-    return {str(k): str(v) for k, v in settings.items()
-            if k not in _RECORD_ONLY_KEYS and not str(k).startswith(":")}
+    return {str(k): str(v) for k, v in settings.items() if not _record_only_key(k)}
+
+
+def _record_only_key(key: object) -> bool:
+    """A capture-settings key the live panel's Settings table never shows: the meter's name and identity,
+    its clock and sampling, and the label of any input - a four-input meter labels four of them."""
+    name = str(key)
+    return (name in _RECORD_ONLY_KEYS or name.startswith(":")
+            or (name.startswith("Channel ") and name.endswith(" label")))
+
+
+def display_held(meter) -> bool | None:
+    """Whether the meter says its own display is held, or None when it did not answer the question. A
+    refused or garbled status word is advisory, exactly as the CLI's `_note_held` says: it claims nothing."""
+    try:
+        return bool(meter.status().display_held)
+    except ProtocolError:
+        return None
 
 
 def _waveform_input(command: str) -> str | None:
@@ -146,6 +163,7 @@ class FlukeWorker(QObject):
     settings = Signal(dict)                  # the meter's settings, as its panel shows them
     setup_block = Signal(object)             # the raw setup block (Plan 1 `SetupBlock`)
     readings = Signal(dict)
+    held = Signal(bool)                      # the meter's own display HOLD, as its status word says it
     clock = Signal(object)                   # the meter's own clock, as a datetime
     captured = Signal(object, dict, object)  # Capture, the settings at that moment, the caller's tag
     capture_skipped = Signal(object, str)    # the tag, and why the meter was not free in time
@@ -170,10 +188,19 @@ class FlukeWorker(QObject):
             raw_port = port if port is not None else instrument.port
         else:
             self.instrument_id = str(instrument)
-            raw_port = port if port is not None else self._lookup_port(self.instrument_id)
+            # the same lookup every entry point uses: the instrument list first, and the running service's
+            # report for a model the list cannot hold (a Fluke 190 is one of those)
+            found = find_instrument(self.instrument_id)
+            if port is None and found is not None:
+                raw_port = found.port
             self.config = InstrumentConfig(
-                self.instrument_id, "fluke123", normalize_port(raw_port) if raw_port else None)
+                self.instrument_id,
+                found.model if found is not None and found.id == self.instrument_id else "fluke123",
+                normalize_port(raw_port) if raw_port else None)
         self._expect_port: str | None = normalize_port(raw_port) if raw_port else None
+        # what this meter is, from the model list: it decides whether a refresh asks for the 123's decoded
+        # setup at all (a Series II refuses that question), and which inputs a Capture all means here
+        self.model = MODELS[self.config.model]
         self.qthread: QThread | None = None
         self._ctrl_thread: QThread | None = None
         self._ctrl = _FlukeControl(self)
@@ -201,10 +228,10 @@ class FlukeWorker(QObject):
 
     @staticmethod
     def _lookup_port(instrument_id: str) -> str | None:
-        for config in load_instruments():
-            if config.id == instrument_id:
-                return config.port
-        return None
+        """The port of this instrument: the instrument list first, then the running service's report, which
+        is the only place a model the list refuses to hold - a Fluke 190 - has its id and port written down."""
+        found = find_instrument(instrument_id)
+        return found.port if found is not None else None
 
     # ---- thread ----------------------------------------------------------------------
     def start(self) -> "FlukeWorker":
@@ -542,13 +569,21 @@ class FlukeWorker(QObject):
     def refresh(self) -> None:
         """Read what the panel shows: what meter this is, its settings, its numbers and its own clock. The
         clock belongs here too: without it the panel's clock label stays "not read yet" on a meter that is
-        answering perfectly, and its "Sync meter clock" bar never appears."""
+        answering perfectly, and its "Sync meter clock" bar never appears.
+
+        A meter whose model decodes no setup - a Fluke 190 Series II - is not asked for one: it refuses that
+        question, and a refusal here would take the identity, the readings and the clock down with it."""
         def act() -> None:
             meter = self._ensure()
             self._emit(self.identity, meter.identity)
-            self._emit(self.settings, meter.settings())
+            if self.model.decodable_setup:
+                self._emit(self.settings, meter.settings())
             self._emit(self.readings, meter.readings())
             self._emit(self.clock, meter.clock())
+            if getattr(getattr(meter, "profile", None), "has_hold", False):
+                held = display_held(meter)
+                if held is not None:        # a status that refused says nothing: the panel keeps what it knew
+                    self._emit(self.held, held)
         self._run(act, name="refresh")
 
     @Slot()
@@ -575,14 +610,18 @@ class FlukeWorker(QObject):
                 with meter.hold(wait_s=wait_s):
                     selected = channels
                     if not selected or selected == "auto":
-                        live_settings = meter.settings()
-                        panel_live = _panel_settings(live_settings)
-                        if panel_live:
-                            self._emit(self.settings, panel_live)
-                        selected = active_channels(live_settings)
-                        if not selected:
-                            self._emit(self.capture_skipped, tag, "inputs A and B are off on the meter")
-                            return
+                        if not self.model.decodable_setup:
+                            # no setup to read the inputs from: this meter's own inputs, all of them
+                            selected = "".join(self.model.channels)
+                        else:
+                            live_settings = meter.settings()
+                            panel_live = _panel_settings(live_settings)
+                            if panel_live:
+                                self._emit(self.settings, panel_live)
+                            selected = active_channels(live_settings)
+                            if not selected:
+                                self._emit(self.capture_skipped, tag, "inputs A and B are off on the meter")
+                                return
                     capture, settings = meter.capture(selected, minmax=bool(minmax))
             except ScopeBusy as e:
                 self._emit(self.capture_skipped, tag, _explain(e))

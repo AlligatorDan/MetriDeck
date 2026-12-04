@@ -36,7 +36,7 @@ from ..datalog.writer import CsvLogWriter
 from ..errors import DsoError
 from ..instruments.fluke.f123 import Fluke123
 from ..instruments.models import MODELS
-from ..instruments.registry import HANTEK, load_instruments
+from ..instruments.registry import HANTEK, find_instrument, load_instruments
 from ..scope import Scope
 from ..service.protocol import is_cancelled
 from .library import Library
@@ -266,7 +266,7 @@ class LogWorker(QObject):
                     for ident, (model, port) in self._instruments(definition).items():
                         if self.stop_event.is_set():
                             break                       # a Stop is never followed by another instrument's work
-                        connector = self._connect.get(model)
+                        connector = self._connector(model)
                         if connector is None:
                             raise DsoError(f"{ident} is a {model}: the Log tab cannot log it")
                         sources[ident] = self._open(
@@ -333,11 +333,13 @@ class LogWorker(QObject):
         self.finished.emit(reason)
 
     def _instruments(self, definition: LogDefinition) -> dict[str, tuple[str, str | None]]:
-        """Every instrument the readings name, as the instrument list says it is - the rule
-        `freescope-cli log` uses. The scope is always there and never in the file. A meter is reached
-        through the service on the port it is configured on, so an instrument that is not in the list - or
-        is in it without a serial port, or is not one this log can read - is a clear refusal, never a
-        `hello` the service cannot check the port of (ruling L3)."""
+        """Every instrument the readings name, as the instrument list says it is, or as the running service
+        reports it when the list cannot name it - the rule `freescope-cli log` uses, and the same lookup every
+        entry point uses. The scope is always there and never in the file. A meter is reached through the
+        service on the port it is configured on, so an instrument that neither the list nor the service has -
+        or has without a serial port, or is not one this log can read - is a clear refusal, never a `hello`
+        the service cannot check the port of (ruling L3). Nothing is written back: a meter the list refuses to
+        hold (a Fluke 190 is `addable=False`) stays out of it."""
         try:
             configured = {config.id: config for config in load_instruments()}
         except Exception as e:                    # noqa: BLE001 - an unreadable list names no meters
@@ -351,20 +353,30 @@ class LogWorker(QObject):
             if ident == HANTEK.id:
                 wanted[ident] = (HANTEK.model, HANTEK.port)      # always there, never in the file
                 continue
-            config = configured.get(ident)
+            config = configured.get(ident) or find_instrument(ident, configs=list(configured.values()))
             if config is None:
                 model = ident if ident in MODELS and MODELS[ident].addable else "<model>"
                 raise DsoError(f"no instrument named {ident!r} "
                                f"(configured: {', '.join(configured) or 'none'}); "
                                f"freescope-cli instruments add {model} COMx")
-            if config.model not in self._connect:
+            if self._connector(config.model) is None:
                 shown = MODELS[config.model].display_name if config.model in MODELS else config.model
-                raise DsoError(f"the log cannot read {ident} ({shown}): only the Hantek and a Fluke 123")
+                raise DsoError(f"the log cannot read {ident} ({shown}): only the Hantek and a Fluke ScopeMeter")
             if not config.port:
                 raise DsoError(f"{ident} has no serial port in the instrument list: freescope-cli "
                                f"instruments add {config.model} COMx")
             wanted[ident] = (config.model, config.port)
         return wanted
+
+    def _connector(self, model: str) -> Callable | None:
+        """How this log opens that instrument. Every Fluke ScopeMeter goes through the service the same way -
+        it is the meter's own profile, not the model name, that decides the commands it answers - so a 190
+        Series II is opened on the 123's door. A model with no door here is None."""
+        if model in self._connect:
+            return self._connect[model]
+        if model in MODELS and MODELS[model].connection == "serial":
+            return self._connect["fluke123"]
+        return None
 
     # ---- what the log says, and how it reaches the view ----------------------------------------------------
 
