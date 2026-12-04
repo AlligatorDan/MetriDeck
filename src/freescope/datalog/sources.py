@@ -9,6 +9,7 @@ from typing import Protocol
 from .. import hardware as hw
 from ..errors import ServiceGone
 from ..instruments.fluke.f123 import Fluke123
+from ..instruments.fluke.scopemeter import FlukeScopeMeter
 from ..instruments.fluke.setup_map_123 import active_channels, decode_settings
 from ..scope import Scope
 from ..waveform import Capture
@@ -196,10 +197,18 @@ class FlukeSource:
         return getattr(self._meter, "service_lost", None)
 
 
-def capture_available(meter: Fluke123) -> tuple[Capture, dict[str, str]]:
+def capture_available(meter: FlukeScopeMeter) -> tuple[Capture, dict[str, str]]:
     """Capture exactly the inputs the meter itself says are on: read its QS once and capture "A",
     "B" or "AB" as its decoded settings show (the same rule the Log tab's Fluke panel uses), so an
-    A-only log still saves its waveforms. Raises ValueError when both inputs are off."""
+    A-only log still saves its waveforms. Raises ValueError when both inputs are off.
+
+    That way of choosing - decoding a setup and dropping an input that is off - is the 123's, and only a
+    profile that allows it (`b_off_fallback`) is answered that way. A model that does not, a Fluke 190 Series
+    II, is asked for every input its profile has and its refusal stands as it is: nothing here can read a
+    190's setup well enough to know which of its inputs is off, and guessing would hide what the meter said."""
+    profile = meter.profile
+    if not profile.b_off_fallback:
+        return meter.capture("".join(profile.inputs))
     channels = active_channels(decode_settings(meter.setup().raw))
     if not channels:
         raise ValueError("inputs A and B are off on the meter: there is no waveform to capture")

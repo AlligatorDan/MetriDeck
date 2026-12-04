@@ -118,7 +118,8 @@ def test_profile_123_matches_plan_1_values():
     assert {field.name for field in dataclasses.fields(FlukeProfile)} == {
         "model_id", "display_name", "id_match", "inputs", "normal_trace", "minmax_trace", "trend_trace",
         "reading_fields", "framing", "trend_tuple", "screen", "baud", "transfer_baud", "qs_registers",
-        "store_registers", "recall_holds", "trend_probe", "b_off_fallback", "has_cv", "screen_text_in_setup"}
+        "store_registers", "recall_holds", "has_hold", "trend_probe", "b_off_fallback", "has_cv",
+        "screen_text_in_setup", "id_model_in_setup"}
     assert profiles.PROFILES[PROFILE_123.model_id] is PROFILE_123
 
     assert (profile.model_id, profile.display_name) == ("fluke123", "Fluke 123")
@@ -136,6 +137,9 @@ def test_profile_123_matches_plan_1_values():
     assert profile.qs_registers == range(1, 11) and profile.store_registers == range(1, 11)
     assert (profile.recall_holds, profile.trend_probe, profile.b_off_fallback) == (False, "qm13", True)
     assert (profile.has_cv, profile.screen_text_in_setup) == (True, True)
+    # Task 3a: a 123 has no HOLD to freeze or to read, and its `ID` field is its model name, which the saved
+    # setup file's `model` already says
+    assert (profile.has_hold, profile.id_model_in_setup) == (False, False)
 
     assert profile.id_match("FLUKE 123;V02.04;1995-01-12;English")
     assert profile.id_match(" fluke 123 ;V02.04")                # the field is compared trimmed and upper

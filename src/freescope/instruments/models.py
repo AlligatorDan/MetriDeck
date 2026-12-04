@@ -38,4 +38,23 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         readings=tuple(READING_FIELDS),
         actions=frozenset({"capture", "measure", "watch", "fluke", "log"}),
         has_generator=False, decodable_setup=True, addable=True),
+    # The Fluke 190 Series II, both shapes of it (ruling R5). Never addable: it is reached through a service
+    # slot or a port named on the command line, and a scan that hears a 190 leaves it alone. Its trace numbers,
+    # reading slots and the rules that differ from a 123's are the profile's (`profiles.PROFILES`);
+    # `tests/fluke/test_190_layers.py` keeps this description and that profile agreeing.
+    ModelDescription(
+        id="fluke190", display_name="Fluke 190 Series II", connection="serial",
+        channels=("A", "B", "C", "D"),
+        captures=frozenset({"normal", "trend"}),           # p. 41 gives its scope traces no min/max record
+        readings=("R1", "R2", "R3", "R4"),                 # four display slots, not a pair of fields per input
+        # the 123's commands, and `freeze` for the meter's own HOLD; a Series II answers no `CV`
+        actions=frozenset({"capture", "measure", "watch", "fluke", "log", "freeze"}),
+        has_generator=False, decodable_setup=False, addable=False),
+    ModelDescription(
+        id="fluke190-2ch", display_name="Fluke 190 Series II (2 channels)", connection="serial",
+        channels=("A", "B"),
+        captures=frozenset({"normal", "trend"}),
+        readings=("R1", "R2", "R3", "R4"),                 # four displays whatever its number of inputs (p. 29)
+        actions=frozenset({"capture", "measure", "watch", "fluke", "log", "freeze"}),
+        has_generator=False, decodable_setup=False, addable=False),
 )}

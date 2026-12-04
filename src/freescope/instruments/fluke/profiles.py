@@ -62,10 +62,17 @@ class FlukeProfile:
     qs_registers: range | None        # the registers `QS` reads; None: `QS` reads the active setup only
     store_registers: range            # the registers `SS` and `RS` use
     recall_holds: bool                # does `RS` leave the meter's display held (frozen) until `AT`?
+    has_hold: bool                    # does it have an acquisition HOLD the interface can set and read: `HO`
+                                      # freezes the display, IS bit 8 says whether it is held, `AT` runs it
+                                      # again. A meter without one is never asked `HO` and never shown as held.
     trend_probe: Literal["qm13", "qw_admin"]            # how this model says whether TrendPlot is on
     b_off_fallback: bool              # may an input that is off be reported as "no trace" rather than an error
     has_cv: bool                      # does it answer `CV` (interface version)?
     screen_text_in_setup: bool        # does its setup carry the readable words of the screen?
+    id_model_in_setup: bool           # does a saved setup file record the model field of the meter's own `ID`
+                                      # reply, and refuse to send a block whose field differs? For a family
+                                      # whose members differ from each other (a 190 Series II: `FLUKE 190-104`
+                                      # against `Fluke-190-504`), whose profile name cannot tell them apart.
 
 
 PROFILE_123 = FlukeProfile(
@@ -91,10 +98,14 @@ PROFILE_123 = FlukeProfile(
     qs_registers=range(1, 11),                     # as Plan 1 allows: the bench never showed more
     store_registers=range(1, 11),
     recall_holds=False,
+    has_hold=False,                                # its command table has no `HO`, and its `IS` table names no
+                                                   # bit 8: a 123's display is not something this program freezes
     trend_probe="qm13",                            # QM 13 is refused while TrendPlot is off
     b_off_fallback=True,
     has_cv=True,
     screen_text_in_setup=True,
+    id_model_in_setup=False,                       # its `ID` field is its model name, which the saved `model`
+                                                   # already says; Plans 1-4's files carry no other field
 )
 
 
@@ -128,11 +139,16 @@ PROFILE_190_II = FlukeProfile(
                                                             # read back only by RS
     store_registers=range(1, 16),                           # pp. 26, 48: SS and RS use 1-15 (some setups 1-30)
     recall_holds=True,                                      # p. 48: after RS the meter is in HOLD until AT or HO
+    has_hold=True,                                          # p. 21: HO freezes the display; p. 23: IS bit 8 says
+                                                            # it is held, and AT runs it again
     trend_probe="qw_admin",                                 # no QM 13 in the 190's table: the downloaded record's
                                                             # trace_result says whether TrendPlot made it
     b_off_fallback=False,
     has_cv=False,                                           # no CV in the 190 reference: never asked
     screen_text_in_setup=False,                             # its setup nodes carry no readable screen words here
+    id_model_in_setup=True,                                 # the members of the family differ (p. 5: `Fluke-190-
+                                                            # 502', `Fluke-190-504'), and one profile name covers
+                                                            # them: the meter's own words say which it was
 )
 
 

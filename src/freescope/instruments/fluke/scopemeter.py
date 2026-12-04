@@ -39,6 +39,11 @@ _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does no
 
 # IS status bits
 _REMOTE, _TRIGGERED, _ON = 16, 4096, 8192
+_HOLD = 256                    # IS bit 8: the 190 family's "Instrument in HOLD" (190 reference p. 23)
+
+# What a caller says when a meter's display is held: every value it answers may be one it froze rather than
+# one it is measuring now. One sentence, said the same way by the CLI, the panel and a log row.
+HELD_MESSAGE = "the meter display is held (frozen) — Arm or press HOLD/RUN to continue"
 
 _SETUP_SUFFIX = ".fluke-setup.json"
 _SETUP_FORMAT = 1
@@ -101,11 +106,19 @@ _SETUP_MAPS: dict[Framing, SetupMap] = {"123": SetupMap(decode_scales, decode_po
 
 @dataclass(frozen=True)
 class MeterStatus:
+    """What the meter's `IS` word says, in words this program's caller can act on.
+
+    `display_held` is the acquisition HOLD of a model that has one (`FlukeProfile.has_hold`: IS bit 8, 190
+    reference p. 23): its display, its readings and its traces are frozen where they are, so a value read now
+    may be an old one. It is not the FreeScope meter lock (`hold()`), which is about other programs. A model
+    with no HOLD is always False, whatever its status word's bit 8 means for it."""
+
     word: int                  # the IS reply as sent
     flags: list[str]           # the names of its documented bits
     triggered: bool
     on: bool
     remote: bool
+    display_held: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +168,13 @@ class SetupBlock:
     raw: bytes                      # the whole QS reply: `#0`, the nodes, the final CR
     nodes: list[SetupNode]
     text: str                       # the readable words of the closing node
+
+
+def _id_model_field(field: str) -> str:
+    """A meter's own model field, in the one spelling a comparison can use. The `ID` reply writes a Series II
+    both ways - `FLUKE 190-104` and `Fluke-190-504` (190 reference p. 5) - and a saved file keeps whichever it
+    heard, so hyphen and space are the same separator and the case is the meter's own."""
+    return " ".join(field.replace("-", " ").upper().split())
 
 
 def _check_destination(path: Path) -> None:
@@ -224,6 +244,13 @@ class FlukeScopeMeter:
     @cached_property
     def identity(self) -> str:
         return self._link.identity
+
+    @cached_property
+    def id_model(self) -> str:
+        """The first field of the `ID` reply: what the meter calls itself, `FLUKE 190-104` or `Fluke-190-504`.
+        A family whose members differ from each other is saved and re-checked by that, because the profile's
+        name covers them all (`FlukeProfile.id_model_in_setup`)."""
+        return self.identity.split(";")[0].strip()
 
     @cached_property
     def firmware(self) -> str:
@@ -393,7 +420,10 @@ class FlukeScopeMeter:
         word = self._word("IS")
         return MeterStatus(word, status_flags(word, framing=self.profile.framing),
                            triggered=bool(word & _TRIGGERED),
-                           on=bool(word & _ON), remote=bool(word & _REMOTE))
+                           on=bool(word & _ON), remote=bool(word & _REMOTE),
+                           # bit 8 is only the frozen display for a model whose status table says so: a 123
+                           # gives that bit no name at all, and is never shown as held
+                           display_held=self.profile.has_hold and bool(word & _HOLD))
 
     def error_word(self) -> tuple[int, str]:
         """The ST error word and its meaning. Reading it clears it on the meter."""
@@ -806,12 +836,17 @@ class FlukeScopeMeter:
                  "saved": datetime.now().isoformat(timespec="seconds"), "text": block.text,
                  "settings": {} if setup_map is None else setup_map.settings(block.raw),
                  "raw_hex": block.raw.hex(), "sha256": hashlib.sha256(block.raw).hexdigest()}
+        if self.profile.id_model_in_setup:
+            # which member of the family this came from. The profile's name covers them all, and a block made
+            # for one can crash another, so the meter's own words are kept with it.
+            saved["id_model"] = self.id_model
         _write_whole(path, json.dumps(saved, indent=2, ensure_ascii=False).encode("utf-8"))
         return path
 
     def load_setup(self, path: str | Path) -> None:
         """Give the meter the setup in a file from `save_setup`, byte for byte. `ValueError`, with
-        nothing sent, unless the file is unchanged and from this model and firmware."""
+        nothing sent, unless the file is unchanged and from this model and firmware - and, for a family whose
+        members differ from each other, from a meter that identifies as the same member."""
         self._link.program_setup(self._read_setup_file(Path(path)))
 
     def _read_setup_file(self, path: Path) -> bytes:
@@ -834,6 +869,16 @@ class FlukeScopeMeter:
         if not self.firmware or firmware != self.firmware:
             raise refuse(f"it was saved with firmware {firmware!r}, and the connected meter has "
                          f"{self.firmware!r}; they must be the same")
+        if self.profile.id_model_in_setup:
+            # A family whose members differ from each other: `model` and `firmware` can be the same on two of
+            # them, and a block written for one is not known to be safe on another.
+            saved_model = saved.get("id_model")
+            if not isinstance(saved_model, str) or not saved_model.strip():
+                raise refuse("it does not say which meter it was saved from: its id_model is missing or "
+                             "unreadable")
+            if _id_model_field(saved_model) != _id_model_field(self.id_model):
+                raise refuse(f"its id_model is {saved_model!r} and this meter's is {self.id_model!r}: a setup "
+                             "block may only go back to a meter that identifies the same way")
         try:
             raw = bytes.fromhex(saved.get("raw_hex"))
         except (TypeError, ValueError) as e:
@@ -858,8 +903,19 @@ class FlukeScopeMeter:
         self._link.settle_command("RI")
 
     def arm(self) -> None:
-        """Arm the trigger for a single shot."""
+        """Arm the trigger for a single shot (AT). For a model with a HOLD state this is also what brings a
+        frozen display back to running: it is the way out of `freeze()` and of a `recall_setup()` that left
+        the meter held (190 reference p. 21, p. 48)."""
         self._do("AT")
+
+    def freeze(self) -> None:
+        """Freeze the meter's display (HO): it stops sampling its inputs and stops updating its measurements,
+        so every reading, trace and screenshot taken afterwards is the one that was on screen (190 reference
+        p. 21). Only a model that has a HOLD state is asked for it; `arm()`, or the front panel's RUN, starts
+        it again. While a meter is held `status().display_held` is True, and a caller says `HELD_MESSAGE`."""
+        if not self.profile.has_hold:
+            raise ProtocolError(f"{self.display_name} has no HOLD: it cannot be frozen from here")
+        self._do("HO")
 
     def force_trigger(self) -> None:
         self._do("TA")
@@ -882,6 +938,9 @@ class FlukeScopeMeter:
         self._do(f"SS {self._register(register, self.profile.store_registers)}")
 
     def recall_setup(self, register: int) -> None:
+        """Recall a setup this model stores (RS). On a model whose recall leaves the display held
+        (`recall_holds`: a Series II, 190 reference p. 48) the meter is left frozen on what came back with the
+        setup, and this returns normally: `status().display_held` says so and `arm()` runs it again."""
         self._do(f"RS {self._register(register, self.profile.store_registers)}")
 
     @staticmethod

@@ -1,0 +1,415 @@
+"""The Fluke 190 Series II through the meter layer and the model table (Task 3a).
+
+What differs between a 190 and a 123 is decided by its profile, so what is tested here is that no rule of the
+123 is applied to a 190: its models in `MODELS`, the acquisition HOLD (`HO`, IS bit 8, `AT`), a setup file that
+records which meter of the family it came from, and a capture whose refusal stands instead of becoming the
+123's "input B is off" fallback.
+
+Nothing here touches a serial port, a real meter, the user's instrument registry or a real FreeScope service:
+the meters are `sim190.fake_link`, the registry is the empty one `tests/fluke/conftest.py` points every test
+here at, and the one service test runs a `ScopeService` of its own, in this process, on a simulated 190, and
+stops it again."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from freescope.datalog.sources import capture_available
+from freescope.errors import FlukeRejected, ProtocolError
+from freescope.instruments.fluke import Fluke123
+from freescope.instruments.fluke.link import SerialLink
+from freescope.instruments.fluke.profiles import PROFILE_190_II, PROFILE_190_II_2CH
+from freescope.instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
+from freescope.instruments.fluke.sim190 import FakeFluke190Port, fake_link
+from freescope.instruments.models import MODELS
+from freescope.instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, scan
+
+FLUKE123 = MODELS["fluke123"]
+# A method that falls over on a 123 rule instead of answering or refusing is what this file is for: a missing
+# reading slot, an input the model does not have, a register it does not store.
+_CRASHES = (KeyError, IndexError, AttributeError, TypeError, NameError, StopIteration)
+
+
+def port_of(meter) -> FakeFluke190Port:
+    """The simulated meter behind a link, as `test_f123` reaches its own."""
+    return meter._link._port
+
+
+def meter_for(model: str = "fluke190", **port_kwargs) -> FlukeScopeMeter:
+    return FlukeScopeMeter(fake_link(model=model, **port_kwargs))
+
+
+class SimClock:
+    """Simulated time, as in `test_link.py`: a settle time passes at once."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+
+@pytest.fixture
+def sim_time(monkeypatch):
+    clock = SimClock()
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    return clock
+
+
+# ---- the model table -----------------------------------------------------------------------------------
+
+def test_models_describe_both_series_ii_shapes():
+    four = MODELS["fluke190"]
+    assert (four.id, four.display_name, four.connection) == ("fluke190", "Fluke 190 Series II", "serial")
+    assert four.channels == ("A", "B", "C", "D")
+    assert four.captures == frozenset({"normal", "trend"})         # no min/max record to ask for (p. 41)
+    assert four.readings == ("R1", "R2", "R3", "R4")               # the four display slots (p. 29)
+    assert four.actions == FLUKE123.actions | {"freeze"}           # the 123's, and HOLD
+    assert (four.has_generator, four.decodable_setup, four.addable) == (False, False, False)
+
+    two = MODELS["fluke190-2ch"]
+    assert (two.id, two.display_name, two.connection) == ("fluke190-2ch", "Fluke 190 Series II (2 channels)",
+                                                          "serial")
+    assert two.channels == ("A", "B")
+    assert two.readings == ("R1", "R2", "R3", "R4")                # four slots, whatever the inputs (R5)
+    assert two.captures == frozenset({"normal", "trend"})
+    assert (two.has_generator, two.decodable_setup, two.addable) == (False, False, False)
+
+
+@pytest.mark.parametrize("model_id, profile", [("fluke190", PROFILE_190_II),
+                                               ("fluke190-2ch", PROFILE_190_II_2CH)])
+def test_a_190_model_agrees_with_the_profile_that_drives_it(model_id, profile):
+    """`MODELS` and `profiles.PROFILES` say the same thing about the one meter, or a log, a panel and a
+    capture disagree about what it has."""
+    model = MODELS[model_id]
+    assert (model.id, model.display_name) == (profile.model_id, profile.display_name)
+    assert model.channels == profile.inputs
+    assert model.readings == tuple(profile.reading_fields)
+    assert model.captures == frozenset(
+        {"normal"}
+        | ({"minmax"} if profile.minmax_trace else set())
+        | ({"trend"} if profile.trend_trace else set()))
+
+
+@pytest.mark.parametrize("profile", [PROFILE_190_II, PROFILE_190_II_2CH])
+def test_both_series_ii_profiles_have_a_hold_and_name_their_meter(profile):
+    """Where the two rules of this slice come from: the HOLD of p. 21 and its IS bit 8 of p. 23, and the model
+    field of the `ID` reply, which tells a `FLUKE 190-104` from a `Fluke-190-504` (p. 5) when the profile's own
+    name covers both."""
+    assert (profile.has_hold, profile.id_model_in_setup) == (True, True)
+    assert profile.recall_holds is True                     # RS leaves it held (p. 48)
+    assert profile.qs_registers is None                     # and a stored setup comes back only through RS
+
+
+def test_190_cannot_be_added_to_the_instrument_registry(tmp_path):
+    """It is reached through a service slot or a named port, never added: its identity is not one the scan
+    or the adder offers, so a 190 on a COM port stays as it is."""
+    path = tmp_path / "instruments.json"
+    for model in ("fluke190", "fluke190-2ch"):
+        with pytest.raises(ValueError, match="choose from fluke123"):
+            add_instrument(model, "COM9", path=path)
+    assert load_instruments(path) == [HANTEK]
+
+
+def test_a_scan_that_finds_a_190_reports_nothing():
+    """A 190 answering a scanned port is logged, not added: `MODELS[...].addable` is False for it, and the
+    scan only ever reports what it could add."""
+    port = FakeFluke190Port(channels=2)
+
+    def open_port(name, baud, *, timeout, write_timeout):
+        port.is_open, port.baudrate, port.timeout, port.write_timeout = True, baud, timeout, write_timeout
+        return port
+
+    assert scan(list_ports=lambda: ["COM9"], open_port=open_port) == []
+    assert port.log[0] == "ID"                                  # it was asked, and recognised as a 190
+
+
+# ---- every public method on a 190 ----------------------------------------------------------------------
+
+def _public_calls(meter: FlukeScopeMeter, tmp_path: Path) -> list[tuple[str, object]]:
+    """Every public method of the meter layer, with the arguments a caller of this model would give it.
+    `power_off` is left out on purpose: it switches the simulated meter off, so nothing after it could be
+    read, and `test_f123.py` already covers it for the family."""
+    inputs = "".join(meter.profile.inputs)
+    return [
+        ("interface_version", meter.interface_version),
+        ("status", meter.status),
+        ("error_word", meter.error_word),
+        ("reading", lambda: meter.reading("R1")),
+        ("readings", meter.readings),
+        ("reading_sources", meter.reading_sources),
+        ("readings_with_sources", meter.readings_with_sources),
+        ("trend_active", meter.trend_active),
+        ("capture", lambda: meter.capture(inputs)),
+        ("trend", lambda: meter.trend("A")),
+        ("screenshot", meter.screenshot),
+        ("save_screenshot", lambda: meter.save_screenshot(tmp_path / "screen")),
+        ("setup", meter.setup),
+        ("setup of a register", lambda: meter.setup(1)),
+        ("settings", meter.settings),
+        ("save_setup", lambda: meter.save_setup(tmp_path / "setup")),
+        ("load_setup", lambda: meter.load_setup(meter.save_setup(tmp_path / "setup2"))),
+        ("freeze", meter.freeze),
+        ("auto_set", meter.auto_set),
+        ("default_setup", meter.default_setup),
+        ("reset", meter.reset),
+        ("arm", meter.arm),
+        ("force_trigger", meter.force_trigger),
+        ("clear_memory", meter.clear_memory),
+        ("keypad", lambda: (meter.keypad(True), meter.keypad(False))),
+        ("store_setup", lambda: meter.store_setup(2)),
+        ("recall_setup", lambda: meter.recall_setup(2)),
+        ("clock", meter.clock),
+        ("sync_clock", meter.sync_clock),
+        ("ask_release", meter.ask_release),
+        ("override", meter.override),
+        ("release", meter.release),
+        ("hold", lambda: meter.hold().__enter__()),      # a port opened here: nothing to take, nothing to give
+    ]
+
+
+@pytest.mark.parametrize("model", ["fluke190", "fluke190-2ch"])
+def test_every_method_runs_on_190_profile(model, tmp_path, sim_time):
+    """Each public method answers, or refuses with a sentence that says why. None of them may break because
+    the meter is not a 123: no missing reading slot, no input the model has no trace for, no register it
+    never stores."""
+    meter = meter_for(model)
+    refused: dict[str, str] = {}
+    for name, call in _public_calls(meter, tmp_path):
+        try:
+            call()
+        except _CRASHES as e:
+            pytest.fail(f"{model}.{name}() broke on a 190 instead of answering or refusing: "
+                        f"{type(e).__name__}: {e}")
+        except (FlukeRejected, ProtocolError, ValueError) as e:
+            assert str(e).strip(), f"{model}.{name}() refused without saying why"
+            refused[name] = str(e)
+    # The refusals the profile itself decides, each naming what is missing rather than an index.
+    assert "reads only its present setup" in refused["setup of a register"]
+    assert "not yet supported" in refused["settings"]
+    assert "TrendPlot is not on" in refused["trend"]
+    # `TA` and `CM` are the meter's own refusals, not ours: the 190 reference documents both for the family
+    # (pp. 16, 55) and the simulator has them on none of its table, so the bench may well answer them.
+    assert refused["force_trigger"].startswith("Fluke") and refused["clear_memory"].startswith("Fluke")
+    assert set(refused) == {"setup of a register", "settings", "trend", "force_trigger", "clear_memory"}
+
+
+# ---- the acquisition HOLD ------------------------------------------------------------------------------
+
+def test_hold_state_visible_and_cleared(sim_time):
+    """`RS` leaves a Series II held and returns normally, `status()` says so, and `HO` and `AT` set and clear
+    it (190 reference p. 21, p. 23 bit 8, p. 48)."""
+    meter = meter_for("fluke190")
+    assert meter.status().display_held is False
+
+    meter.store_setup(3)
+    meter.recall_setup(3)                       # p. 48: recalled, and held for analysis
+    assert meter.status().display_held is True
+    assert "Instrument in HOLD" in meter.status().flags
+
+    meter.arm()                                 # AT: running again
+    assert meter.status().display_held is False
+
+    meter.freeze()                              # HO: held without recalling anything
+    assert meter.status().display_held is True
+    meter.arm()
+    assert meter.status().display_held is False
+
+    log = port_of(meter).log
+    assert [line for line in log if line in ("SS 3", "RS 3", "AT", "HO")] == [
+        "SS 3", "RS 3", "AT", "HO", "AT"]
+
+
+def test_a_two_channel_series_ii_holds_the_same_way(sim_time):
+    meter = meter_for("fluke190-2ch")
+    meter.freeze()
+    assert meter.status().display_held is True
+    assert "HO" in port_of(meter).log
+
+
+def test_a_123_is_never_held_and_cannot_be_frozen(sim_time):
+    """A 123 has no `HO` and no name for IS bit 8: it is never shown as held, and freezing it is refused in
+    words rather than by sending a command its manual does not have."""
+    with Fluke123.open(None, fake=True) as meter:
+        assert meter.status().display_held is False
+        with pytest.raises(ProtocolError, match="Fluke 123 has no HOLD"):
+            meter.freeze()
+    assert "HO" not in port_of(meter).log
+
+
+def test_the_held_display_is_explained_once_for_every_layer():
+    """The words the CLI, the panel and a log row all show while the meter is held (slices 3b and 3c)."""
+    assert HELD_MESSAGE == "the meter display is held (frozen) — Arm or press HOLD/RUN to continue"
+
+
+# ---- setup files ---------------------------------------------------------------------------------------
+
+def contents(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_a_190_setup_file_records_its_id_model(tmp_path):
+    """The family's members differ (a `FLUKE 190-104` is not a `Fluke-190-504`), so a saved block carries the
+    model field of the meter's own `ID` reply, which `model` and `firmware` cannot say."""
+    with meter_for("fluke190") as meter:
+        path = meter.save_setup(tmp_path / "bench")
+    saved = contents(path)
+    assert saved["id_model"] == "Fluke-190-504"
+    assert saved["model"] == "Fluke 190 Series II"
+    assert saved["firmware"] == "V01.02"
+    assert saved["settings"] == {}                       # no setup map for this family: nothing decoded
+
+
+def test_a_190_setup_file_from_another_meter_of_the_family_is_refused(tmp_path, sim_time):
+    """Same profile, same firmware, a different meter: the block is not sent."""
+    with meter_for("fluke190") as meter:
+        path = meter.save_setup(tmp_path / "bench")
+    other = meter_for("fluke190", identity="FLUKE 190-104;V01.02;2016-05-01;English")
+    assert other.firmware == "V01.02"                    # the firmware check alone would let it through
+    with pytest.raises(ValueError, match="id_model"):
+        other.load_setup(path)
+    assert "PS" not in port_of(other).log
+
+
+def test_a_190_setup_file_without_an_id_model_is_refused(tmp_path, sim_time):
+    """A file that does not say which meter of the family it came from is not sent to one, and the same block
+    with its field intact is."""
+    with meter_for("fluke190") as meter:
+        path = meter.save_setup(tmp_path / "bench")
+        saved = contents(path)
+        del saved["id_model"]
+        nameless = tmp_path / "nameless.fluke-setup.json"
+        nameless.write_text(json.dumps(saved), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="id_model"):
+            meter.load_setup(nameless)
+        assert "PS" not in port_of(meter).log
+
+        meter.load_setup(path)                           # unchanged, it goes back
+        assert "PS" in port_of(meter).log
+
+
+def test_a_123_setup_file_needs_no_id_model_and_saves_nothing_extra(tmp_path, sim_time):
+    """Plans 1-4's files stay loadable: a 123's `ID` field is its model name, so its files never carried
+    `id_model` and still do not, and loading one is unchanged."""
+    with Fluke123.open(None, fake=True) as meter:
+        path = meter.save_setup(tmp_path / "bench")
+        assert "id_model" not in contents(path)
+        meter.load_setup(path)
+        assert "PS" in port_of(meter).log
+
+
+def test_a_190_is_asked_only_for_its_present_setup(sim_time):
+    """`qs_registers=None`: a stored setup comes back only through `RS`, so asking for one is refused before
+    anything is sent."""
+    for model in ("fluke190", "fluke190-2ch"):
+        meter = meter_for(model)
+        with pytest.raises(ValueError, match="reads only its present setup"):
+            meter.setup(4)
+        assert port_of(meter).log == ["ID"]               # nothing sent, not even a QS
+
+
+# ---- captures ------------------------------------------------------------------------------------------
+
+def test_190_capture_error_surfaces_without_fallback(sim_time):
+    """The 123's "input B is off, capture A alone" fallback is its profile's (`b_off_fallback`). A 190 whose
+    input refuses has its refusal raised as it is, and no 123 setup decoding is done for it."""
+    meter = meter_for("fluke190-2ch")
+    port = port_of(meter)
+    port.traces = (10, 11)                    # input B is off: its trace number is refused by the meter
+    with pytest.raises(FlukeRejected) as e:
+        capture_available(meter)
+    assert e.value.command == "QW 20"
+    assert "A and B are off" not in str(e.value)
+    assert "QS" not in port.log                          # no 123 settings decoded to choose the inputs
+
+
+def test_190_capture_takes_every_input_the_profile_has(sim_time):
+    with meter_for("fluke190-2ch") as meter:
+        capture, settings = capture_available(meter)
+    assert sorted(capture.traces) == [1, 2]
+    assert settings["Channel 1 label"] == "A" and settings["Channel 2 label"] == "B"
+
+
+# ---- what the profile already decides (verified here, from Tasks 1-2) -----------------------------------
+
+def test_190_readings_default_to_every_display_slot(sim_time):
+    """A 190's slots all hold a reading, so `readings()` asks for all of them and never for a 123
+    statistic that a Series II has none of."""
+    for model, fields in (("fluke190", PROFILE_190_II), ("fluke190-2ch", PROFILE_190_II_2CH)):
+        for mode in ("scope", "trend"):
+            with meter_for(model, mode=mode) as meter:
+                assert set(meter.readings()) == set(fields.reading_fields)
+                assert "QS" not in port_of(meter).log    # no TrendPlot probe needed for a 190's readings
+
+
+def test_190_trend_active_uses_its_own_probe(sim_time):
+    with meter_for("fluke190") as meter:
+        assert meter.trend_active() is False
+        assert port_of(meter).log[-1] == "QW 11,S"       # the administration block, not QM 13
+    with meter_for("fluke190", mode="trend") as meter:
+        assert meter.trend_active() is True
+
+
+# ---- through the service --------------------------------------------------------------------------------
+
+FLUKE190 = InstrumentConfig("fluke190", "fluke190", "COM6")
+
+
+@pytest.fixture
+def service_with_held_190(monkeypatch):
+    """A FreeScope service of this test's own, in this process, with one simulated 190 slot left in HOLD. It
+    publishes in the service folder `conftest.py` gives every test here, and is stopped again at teardown; a
+    test that ever looked for a service of its own instead is refused, so none can start the user's. Its
+    `opens` list says when the slot opened the serial port, which is only ever for a command."""
+    from freescope.fake import FakeTransport
+    from freescope.service import launch
+    from freescope.service.server import ScopeService
+
+    def refuse_start(*args, **kwargs):
+        raise AssertionError("a test tried to start a FreeScope service of its own")
+
+    monkeypatch.setattr(launch, "start_service", refuse_start)
+
+    port = FakeFluke190Port(channels=4)
+    port.in_hold = True                       # the meter on the bench was left frozen
+    opens: list[str] = []
+
+    def open_link(config: InstrumentConfig) -> SerialLink:
+        opens.append(config.port)
+        link = SerialLink(config.port, profile=PROFILE_190_II, open_port=lambda *a, **k: port)
+        link.open()
+        return link
+
+    service = ScopeService(lambda resource, ms: FakeTransport(), instruments=[FLUKE190],
+                           open_fluke_link=open_link, idle_s=None)
+    service.start()
+    try:
+        yield service, port, opens
+    finally:
+        service.stop()
+
+
+def test_connect_to_a_held_190_takes_no_lock_and_sends_nothing(service_with_held_190):
+    """The slot's hello names the model, so connecting to a 190 asks the meter nothing, opens its port not at
+    all and takes no lock: a meter frozen on the bench is connected to without disturbing it or waiting for
+    it, and its held display is what the connection says."""
+    service, port, opens = service_with_held_190
+    meter = FlukeScopeMeter.connect(instrument="fluke190", name="3a", share=True)
+    try:
+        assert port.log == []                             # not even an ID to find out what it is
+        assert opens == []                                # the port stays shut until a command runs
+        assert service.status_v2()["instruments"]["fluke190"]["holder"] is None
+        assert meter.profile is PROFILE_190_II            # the hello's model chose the profile
+        assert meter.status().display_held is True        # and the frozen display is what it says
+        assert opens == ["COM6"]                          # only this command opened it
+    finally:
+        meter.close()
+    assert port.log == ["ID", "IS"]                       # what opening it and the one command both cost

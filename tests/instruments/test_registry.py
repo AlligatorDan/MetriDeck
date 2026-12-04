@@ -235,7 +235,8 @@ def test_start_service_passes_absolute_registry(tmp_path, monkeypatch):
 
 
 def test_models_describe_fluke_and_hantek():
-    assert set(MODELS) == {"dso2d15", "fluke123"}
+    # the 190 Series II models are here so a service slot or a named port can be driven, and are never addable
+    assert set(MODELS) == {"dso2d15", "fluke123", "fluke190", "fluke190-2ch"}
     scope, meter = MODELS["dso2d15"], MODELS["fluke123"]
 
     assert (scope.id, scope.display_name, scope.connection) == ("dso2d15", "Hantek DSO2D15", "usb")
