@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +20,7 @@ import pytest
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke import profiles
 from freescope.instruments.fluke.codec import (
+    ReadingInfo,
     decode_admin,
     decode_samples,
     parse_reading_table,
@@ -29,7 +30,7 @@ from freescope.instruments.fluke.codec import (
 )
 from freescope.instruments.fluke.link import Reply, SerialLink
 from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+from freescope.instruments.fluke.scopemeter import FlukeScopeMeter, Reading, _table_change
 from freescope.instruments.fluke.sim123 import fake_link as fake_123_link
 from freescope.instruments.fluke.sim190 import FakeFluke190Port, fake_link
 
@@ -418,6 +419,20 @@ def test_a_trend_step_with_one_unusable_value_keeps_its_other_two():
     assert np.isnan(record.minimum[2]) and np.isnan(record.maximum[2])
 
 
+def test_a_last_trend_step_with_one_marker_still_ends_the_time_grid():
+    """A step that gives a minimum and maximum is a filled step for the time grid too: a record whose last step
+    has a marker in one of its three values starts where the same record with that step whole starts, not one
+    interval later (re-review r2)."""
+    starts = []
+    for last in ((1000, 2000, 1500), (1000, 2000, -32768)):
+        with meter_for("fluke190", mode="trend", trend_steps=((-2000, 3000, 500), last)) as meter:
+            record = meter.trend("A")
+        assert record.maximum[1] == pytest.approx(2.0)
+        starts.append(record.meter_start)
+    assert starts[0] is not None and starts[0] == starts[1]
+    assert starts[0] == record.meter_stamp - timedelta(seconds=2 * record.step_s)
+
+
 def test_190_trend_plot_probe_reads_the_administration_block():
     """`trend_probe="qw_admin"`: TrendPlot is on when the downloaded record says it is (no QM 13)."""
     with meter_for("fluke190", mode="scope") as meter:
@@ -513,6 +528,23 @@ def test_a_reading_that_carries_the_no_reading_number_is_not_valid():
     with FlukeScopeMeter(link) as meter:
         bare = meter.readings_with_sources()["A.main"]
     assert bare.value is None and not bare.valid and bare.source == "A"
+
+
+def test_a_reading_made_without_a_value_is_never_valid():
+    """The invariant holds for a Reading however it is made, not only on the paths that acquire one."""
+    assert not Reading("R1", None, "A", "V").valid
+    assert not Reading("R1", None, "A", "V", valid=True).valid
+    assert Reading("R1", 1.0, "A", "V").valid
+
+
+def test_a_slot_whose_unit_alone_changes_is_named_by_what_changed():
+    """A slot that keeps its source but changes another field between the two tables still says what moved,
+    rather than "A then A" (re-review r2)."""
+    before = ReadingInfo(11, True, 1, "V", 2, 0, 1e-3)
+    said = _table_change({11: before}, {11: replace(before, unit="A")})
+    assert said == "slot 11: unit V then A"
+    said = _table_change({11: before}, {11: replace(before, source=2, characteristic=4)})
+    assert said == "slot 11: A then B, characteristic 2 then 4"
 
 
 def test_a_slot_the_meter_does_not_report_is_left_out_of_the_acquisition():

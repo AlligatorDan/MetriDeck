@@ -61,10 +61,25 @@ def _slot_words(info: ReadingInfo | None) -> str:
     return source if info.valid else f"{source}, empty"
 
 
+def _slot_difference(before: ReadingInfo | None, after: ReadingInfo | None) -> str:
+    """How one display slot differs between two `QM` tables: its source and whether it is filled in words, and
+    any other field of the table that moved (unit, characteristic, presentation, resolution) by name, so a
+    change that keeps the source still says what changed."""
+    words = f"{_slot_words(before)} then {_slot_words(after)}"
+    if before is None or after is None:
+        return words
+    others = [f"{field} {getattr(before, field)} then {getattr(after, field)}"
+              for field in ("unit", "characteristic", "presentation", "resolution")
+              if getattr(before, field) != getattr(after, field)]
+    if _slot_words(before) == _slot_words(after):
+        return ", ".join(others)
+    return ", ".join([words, *others])
+
+
 def _table_change(before: dict[int, ReadingInfo], after: dict[int, ReadingInfo]) -> str:
     """What the two `QM` slot tables of one acquisition disagree about: the slots they describe differently,
-    as the meter's own reading numbers and sources."""
-    return ", ".join(f"slot {number}: {_slot_words(before.get(number))} then {_slot_words(after.get(number))}"
+    as the meter's own reading numbers, sources and whichever other field moved."""
+    return "; ".join(f"slot {number}: {_slot_difference(before.get(number), after.get(number))}"
                      for number in sorted(set(before) | set(after)) if before.get(number) != after.get(number))
 
 
@@ -126,6 +141,11 @@ class Reading:
     source: str
     unit: str | None = None
     valid: bool = True
+
+    def __post_init__(self) -> None:
+        # the invariant holds however a Reading is made: no value is never a valid one
+        if self.value is None and self.valid:
+            object.__setattr__(self, "valid", False)
 
 
 @dataclass(frozen=True)
@@ -652,8 +672,12 @@ class FlukeScopeMeter:
             minimum = np.where(filled, steps[:, 0], np.nan)
             maximum = np.where(filled, steps[:, 1], np.nan)
         # Steps that hold no value keep their slots in the time grid, so the record spans up to the last
-        # step that is not the invalid marker, not as many slots as there are usable steps.
-        populated = np.flatnonzero((block.values.reshape(-1, width) != block.invalid).all(axis=1))
+        # step that is not the invalid marker, not as many slots as there are usable steps. A Series II step
+        # with a value in it counts as filled even when another of its three values is the marker, as it does
+        # for its minimum and maximum above; a 123 pair counts only when whole, as it always has.
+        not_marker = block.values.reshape(-1, width) != block.invalid
+        filled_steps = not_marker.any(axis=1) if self.profile.trend_tuple == "min_avg_max" else not_marker.all(axis=1)
+        populated = np.flatnonzero(filled_steps)
         last = int(populated[-1]) + 1 if len(populated) else 0
         start = admin.stamp - timedelta(seconds=last * admin.x_resolution) if admin.stamp else None
         return TrendRecord(channel, admin.y_unit, admin.x_resolution, start,
