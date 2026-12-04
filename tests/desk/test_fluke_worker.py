@@ -25,7 +25,7 @@ from freescope.desk.worker import ScopeWorker  # noqa: E402
 from freescope.errors import DsoError, FlukeRejected  # noqa: E402
 from freescope.fake import FakeTransport  # noqa: E402
 from freescope.instruments.fluke import Fluke123  # noqa: E402
-from freescope.instruments.registry import HANTEK, instruments_path  # noqa: E402
+from freescope.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
 from freescope.service.endpoint import read_endpoint, service_dir  # noqa: E402
 from freescope.waveform import Capture  # noqa: E402
 
@@ -270,6 +270,25 @@ def workers():
 def until(qtbot, pred, timeout: int = 5000) -> None:
     """qtbot.waitUntil for predicates that return any truthy value."""
     qtbot.waitUntil(lambda: bool(pred()), timeout=timeout)
+
+
+# ---- what a worker knows about its meter before it connects --------------------------------------
+
+def test_an_id_with_a_port_needs_no_instrument_list(qtbot):
+    """`FlukeWorker(id, port=...)` keeps the port it was handed and asks nothing of the instrument list or
+    of a service - this is how a meter named on the command line is opened. (At ef9464e the port was set
+    only on the lookup path, so this constructor died on an unbound local.)"""
+    worker = FlukeWorker("fluke123-x", port="COM9")
+    assert worker.config == InstrumentConfig("fluke123-x", "fluke123", "COM9")
+    assert worker._expect_port == "COM9"
+
+
+def test_an_id_neither_the_list_nor_a_service_has_still_builds(qtbot):
+    """Neither the instrument list nor a running service knows this id: the worker still builds, with no
+    port and the 123 as its model, and leaves the refusal to say in its own words."""
+    worker = FlukeWorker("nosuchmeter")
+    assert worker.config == InstrumentConfig("nosuchmeter", "fluke123", None)
+    assert worker._expect_port is None
 
 
 # ---- what it connects to ----------------------------------------------------------------------

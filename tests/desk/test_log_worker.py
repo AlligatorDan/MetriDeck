@@ -881,6 +881,31 @@ def test_a_registered_meter_is_connected_on_the_port_the_list_gives_it(qtbot, wo
     assert bench.calls["fluke123"]["port"] == "COM9"
 
 
+def test_a_desk_test_asks_only_its_own_service_folder_what_a_service_has(tmp_path, monkeypatch):
+    """Isolation, pinned. The Log tab's `find_instrument` fallback asks a running service what it has, and
+    "running" means an endpoint file in `FREESCOPE_SERVICE_DIR`. For every desk test that folder is the
+    private one of `tests/desk/conftest.py`: the endpoint found here is the one this test wrote, so the
+    owner's own service is never asked and never answers."""
+    from freescope.instruments import registry
+    from freescope.service import endpoint as endpoints, launch
+
+    private = tmp_path / "service"
+    assert Path(os.environ["FREESCOPE_SERVICE_DIR"]) == private
+
+    asked: list = []
+
+    def fake_fetch_status(ep, timeout_s, *, protocol=None):
+        asked.append(ep)
+        return {"instruments": {"fluke190": {"model": "fluke190", "port": "FAKE190"}}}
+
+    monkeypatch.setattr(launch, "fetch_status", fake_fetch_status)
+    endpoints.write_endpoint(endpoints.Endpoint(port=17_777, token="test-only", pid=os.getpid()), private)
+
+    reported = registry.service_reported()
+    assert [ep.port for ep in asked] == [17_777]          # this test's endpoint, and no other
+    assert reported["fluke190"].port == "FAKE190"         # what a service of the test's own would report
+
+
 # ---- the log never takes the scope for itself ------------------------------------------------------------
 
 

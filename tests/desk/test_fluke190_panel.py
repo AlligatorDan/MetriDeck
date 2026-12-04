@@ -39,8 +39,6 @@ from fluke.test_190_layers import no_meter_pauses  # noqa: E402
 from .test_fluke_panel import StubFlukeWorker, until  # noqa: E402
 from .test_instruments_page import StubCaptureTab  # noqa: E402
 
-openpyxl = pytest.importorskip("openpyxl")
-
 FLUKE123 = InstrumentConfig("fluke123", "fluke123", "COM6")
 FLUKE190 = InstrumentConfig("fluke190", "fluke190", "FAKE190")
 FLUKE190_2CH = InstrumentConfig("fluke190-2ch", "fluke190-2ch", "FAKE190")
@@ -135,7 +133,7 @@ def test_190_panel_hides_minmax_and_shows_four_inputs(qtbot, library):
     panel is exactly as it is today - A, B and A+B, Min/Max shown, five reading rows by input."""
     panel, _ = build_panel(qtbot, library, FLUKE190)
     assert capture_labels(panel) == {"A", "B", "C", "D", "A+B+C+D"}
-    assert panel.capture_abcd_button.text() == "Capture A+B+C+D"
+    assert panel.capture_buttons["A+B+C+D"].text() == "Capture A+B+C+D"
     assert panel.minmax_check.isHidden()
     assert reading_rows(panel) == ["R1", "R2", "R3", "R4"]
 
@@ -143,6 +141,10 @@ def test_190_panel_hides_minmax_and_shows_four_inputs(qtbot, library):
     assert capture_labels(panel123) == {"A", "B", "A+B"}
     assert not panel123.minmax_check.isHidden()
     assert reading_rows(panel123) == ["Main", "Sub", "Maximum", "Average", "Minimum"]
+    # the three names the 123's buttons have always had are those same buttons
+    assert panel123.capture_a_button is panel123.capture_buttons["A"]
+    assert panel123.capture_b_button is panel123.capture_buttons["B"]
+    assert panel123.capture_ab_button is panel123.capture_buttons["A+B"]
 
 
 def test_two_channel_190_panel_shows_only_inputs_a_and_b(qtbot, library):
@@ -173,8 +175,8 @@ def test_190_panel_shows_no_decoded_settings(qtbot, library):
 
 def test_panel_shows_hold_and_clears_it_after_arm(qtbot, library, held_190_service):
     """The GUI half of `test_hold_state_visible_and_cleared`: a real worker on a service whose
-    simulated 190 is frozen shows `HELD_MESSAGE` after a Refresh, and Arm (`AT`) followed by a
-    Refresh clears it."""
+    simulated 190 is frozen shows `HELD_MESSAGE` after a Refresh, and Arm (`AT`) clears it with no
+    further click - the message follows the meter, not the person's mouse."""
     service, port = held_190_service
     worker = FlukeWorker(FLUKE190).start()
     panel = FlukePanel(FLUKE190, library, worker)
@@ -185,10 +187,9 @@ def test_panel_shows_hold_and_clears_it_after_arm(qtbot, library, held_190_servi
         assert panel.held_label.text() == HELD_MESSAGE
         assert port.in_hold is True
 
-        panel.arm_button.click()                                    # AT: the meter runs again
-        until(qtbot, lambda: port.in_hold is False, timeout=10000)
-        panel.refresh_button.click()
-        until(qtbot, lambda: panel.held_label.isHidden(), timeout=10000)
+        panel.arm_button.click()                            # AT: the meter runs again, and the message
+        until(qtbot, lambda: panel.held_label.isHidden(), timeout=10000)   # goes with it, unprompted
+        assert port.in_hold is False
 
         assert service.status_v2()["instruments"]["fluke190"]["state"] in ("open", "closed")
     finally:
@@ -227,6 +228,41 @@ def test_a_status_that_refuses_shows_no_hold(qtbot, library, held_190_service, m
         panel.shutdown()
 
 
+def test_a_refused_status_withdraws_an_earlier_hold_claim(qtbot, library, held_190_service, monkeypatch):
+    """Advisory both ways. A refresh that read a HOLD shows the message; the next refresh's refused status
+    word hides it rather than keeping a claim it can no longer check. Nothing crashes, and that refresh's
+    readings still arrive - and the refusal changed nothing on the meter itself."""
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    from freescope.errors import ProtocolError
+
+    _service, port = held_190_service
+    real = FlukeScopeMeter.status
+    refusing = [False]
+
+    def maybe_flaky(self):
+        if refusing[0]:
+            raise ProtocolError("simulated: the status word did not answer")
+        return real(self)
+
+    monkeypatch.setattr(FlukeScopeMeter, "status", maybe_flaky)
+    worker = FlukeWorker(FLUKE190).start()
+    panel = FlukePanel(FLUKE190, library, worker)
+    qtbot.addWidget(panel)
+    try:
+        panel.refresh_button.click()
+        until(qtbot, lambda: not panel.held_label.isHidden(), timeout=10000)   # held, and said
+
+        refusing[0] = True
+        panel.refresh_button.click()
+        until(qtbot, lambda: panel.held_label.isHidden(), timeout=10000)       # unknown: say nothing
+        assert port.in_hold is True
+        assert panel.reading_values().get("R1") not in (None, "")
+    finally:
+        monkeypatch.setattr(FlukeScopeMeter, "status", real)
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
 # ---- the Capture tab reaches the service's 190 ----------------------------------------------------
 
 def test_the_capture_tab_lists_the_190_the_service_reports(qtbot, fake_190_service, library):
@@ -248,8 +284,8 @@ def test_the_capture_tab_lists_the_190_the_service_reports(qtbot, fake_190_servi
     qtbot.addWidget(page)
     try:
         page.set_status(fake_190_service.status_v2(), os.getpid())   # what the window's status poll hands it
-        page.reload()
-        assert "fluke123" in page.panels and "fluke190" in page.panels
+        until(qtbot, lambda: "fluke190" in page.panels, timeout=20000)   # the page's own scheduled refresh
+        assert "fluke123" in page.panels
         labels = page.instrument_list.labels()
         assert "Fluke 190 Series II · FAKE190" in labels
         assert "Fluke 123 · FAKE" in labels                       # the 123 slot, as today
@@ -259,7 +295,8 @@ def test_the_capture_tab_lists_the_190_the_service_reports(qtbot, fake_190_servi
         panel = page.panels["fluke190"]
         assert panel.config == FLUKE190
         panel.capture_buttons["A+B+C+D"].click()
-        until(qtbot, library.list_captures, timeout=30000)
+        # capture and save both finished: the panel owes the Library nothing more
+        until(qtbot, lambda: library.list_captures() and not panel.capture_in_progress(), timeout=30000)
         records = library.list_captures()
         assert len(records) == 1                                  # entered the Library once
         record = records[0]
@@ -315,6 +352,7 @@ def test_report_renders_four_channel_headings(tmp_path):
     """The Report half of `test_four_input_capture_roundtrip`: a four-input Fluke capture gets four
     channel headings - A, B, C and D - not CH1-CH4; a 123 capture renders exactly as today (its
     A/B headings are pinned in `test_report.py`)."""
+    openpyxl = pytest.importorskip("openpyxl")
     lib = Library(tmp_path / "caps")
     record = lib.save_capture(_four_channel_capture(), name="190 ABCD", settings=dict(METER190_SETTINGS))
     out = report.export_report([record], name="series ii", sections=report.selection({}),

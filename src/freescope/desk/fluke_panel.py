@@ -199,6 +199,7 @@ class FlukePanel(QWidget):
             self._add_capture_button(letter, letter)
         self._combo_label = "+".join(self._inputs)
         self._add_capture_button(self._combo_label, "".join(self._inputs))
+        self._name_123_buttons()
         self.minmax_check = QCheckBox("Min/Max (deep)")
         self.minmax_check.setToolTip("Ask for the min/max record as well, the meter's deepest capture")
         if "minmax" not in self.model.captures:     # a meter with no min/max record has nothing to ask for
@@ -363,11 +364,18 @@ class FlukePanel(QWidget):
 
     def _add_capture_button(self, label: str, letters: str) -> None:
         """One capture button, named for the inputs it takes ("A", "A+B+C+D") and kept under that label
-        in `capture_buttons`; the 123's three keep the attribute names they have always had."""
+        in `capture_buttons`, which is how this panel reaches them."""
         button = self._capture_button(label)
         self.capture_buttons[label] = button
         self._capture_channels[label] = letters
-        setattr(self, f"capture_{label.replace('+', '').lower()}_button", button)
+
+    def _name_123_buttons(self) -> None:
+        """The three attribute names the Fluke 123's capture buttons have always had, for the code and the
+        tests that reach a 123 panel by name. They are the same buttons `capture_buttons` holds; a meter with
+        a different shape has no button of one of those names to give, and gets None."""
+        self.capture_a_button = self.capture_buttons.get("A")
+        self.capture_b_button = self.capture_buttons.get("B")
+        self.capture_ab_button = self.capture_buttons.get("A+B")
 
     def _action_button(self, label: str, action: str) -> QPushButton:
         button = QPushButton(label)

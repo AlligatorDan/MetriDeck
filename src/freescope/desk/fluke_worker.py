@@ -187,15 +187,15 @@ class FlukeWorker(QObject):
             self.instrument_id = instrument.id
             raw_port = port if port is not None else instrument.port
         else:
+            # the port this worker may work on: the one it was handed, otherwise the one the instrument list
+            # (or, for a model the list cannot hold - a Fluke 190 is one - the running service's report) has
+            # for it, otherwise none. A port handed over means no lookup: that is how a meter named on the
+            # command line is opened, and asking a service about it would be a question nobody asked.
             self.instrument_id = str(instrument)
-            # the same lookup every entry point uses: the instrument list first, and the running service's
-            # report for a model the list cannot hold (a Fluke 190 is one of those)
-            found = find_instrument(self.instrument_id)
-            if port is None and found is not None:
-                raw_port = found.port
+            found = None if port is not None else find_instrument(self.instrument_id)
+            raw_port = port if port is not None else (found.port if found is not None else None)
             self.config = InstrumentConfig(
-                self.instrument_id,
-                found.model if found is not None and found.id == self.instrument_id else "fluke123",
+                self.instrument_id, found.model if found is not None else "fluke123",
                 normalize_port(raw_port) if raw_port else None)
         self._expect_port: str | None = normalize_port(raw_port) if raw_port else None
         # what this meter is, from the model list: it decides whether a refresh asks for the 123's decoded
@@ -225,13 +225,6 @@ class FlukeWorker(QObject):
         self._overridden_wait = False
         self._override_timer: QTimer | None = None
         self._poll_timer: QTimer | None = None
-
-    @staticmethod
-    def _lookup_port(instrument_id: str) -> str | None:
-        """The port of this instrument: the instrument list first, then the running service's report, which
-        is the only place a model the list refuses to hold - a Fluke 190 - has its id and port written down."""
-        found = find_instrument(instrument_id)
-        return found.port if found is not None else None
 
     # ---- thread ----------------------------------------------------------------------
     def start(self) -> "FlukeWorker":
@@ -580,11 +573,19 @@ class FlukeWorker(QObject):
                 self._emit(self.settings, meter.settings())
             self._emit(self.readings, meter.readings())
             self._emit(self.clock, meter.clock())
-            if getattr(getattr(meter, "profile", None), "has_hold", False):
-                held = display_held(meter)
-                if held is not None:        # a status that refused says nothing: the panel keeps what it knew
-                    self._emit(self.held, held)
+            self._note_held(meter)
         self._run(act, name="refresh")
+
+    def _note_held(self, meter) -> None:
+        """Say what this meter says about its own display HOLD - and only for a meter that has a HOLD at all,
+        which a 123 does not, so a 123's Refresh and Arm send nothing it did not send before.
+
+        A refused or garbled status word withdraws the claim rather than keeping it: the panel hides its HOLD
+        message, because a message it can no longer check is a message the person at the meter may act on.
+        A lost or timed-out connection is not advisory and is left to the caller's own error handling."""
+        if not getattr(getattr(meter, "profile", None), "has_hold", False):
+            return                                    # a meter with no HOLD has nothing to say about one
+        self._emit(self.held, display_held(meter) is True)
 
     @Slot()
     def read_setup(self) -> None:
@@ -648,7 +649,12 @@ class FlukeWorker(QObject):
             return
 
         def act() -> None:
-            getattr(self._ensure(), name)()
+            meter = self._ensure()
+            getattr(meter, name)()
+            if name == "arm":
+                # Arm (`AT`) is what ends the meter's own HOLD. The panel's HOLD message follows the meter,
+                # so the person who armed it does not have to press Refresh to be told the truth.
+                self._note_held(meter)
         self._run(act, name=name)
 
     @Slot(bool)
