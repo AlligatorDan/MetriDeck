@@ -770,7 +770,8 @@ def test_the_two_channel_190_captures_ab_and_refuses_c_before_any_meter(fake_flu
 
     refused = run_cli("-i", "fluke190-2ch", "fluke", "capture", "C")
     assert refused.exit_code == 2
-    assert "'C'" in refused.stderr and "A" in refused.stderr and "B" in refused.stderr
+    assert "'C'" in refused.stderr
+    assert "its inputs are A, B" in refused.stderr       # the error body itself names this meter's inputs
     assert opened == []                                   # not one meter opened: nothing reached the wire
 
     out = tmp_path / "ab.csv"
@@ -794,21 +795,209 @@ def test_the_cli_says_when_the_meter_display_is_held(service_with_held_190, tmp_
     `arm` (AT) they do not say it again. A 123 never reports a held display, so this belongs to the 190."""
     status = run_cli("-i", "fluke190", "fluke", "status")
     assert status.exit_code == 0, status.output
-    assert HELD_MESSAGE in status.stderr
+    assert status.stderr.count(HELD_MESSAGE) == 1         # said once, not once per status word
     assert "Instrument in HOLD" in status.stdout          # the status itself, on stdout as it was
 
     readings = run_cli("-i", "fluke190", "fluke", "readings")
     assert readings.exit_code == 0, readings.output
-    assert HELD_MESSAGE in readings.stderr
+    assert readings.stderr.count(HELD_MESSAGE) == 1
     assert dict(line.split() for line in readings.stdout.splitlines() if line.strip()) == {
         "R1": "1", "R2": "2", "R3": "3", "R4": "4"}
 
     captured = run_cli("-i", "fluke190", "fluke", "capture", "A", "--csv", str(tmp_path / "held.csv"))
     assert captured.exit_code == 0, captured.output
-    assert HELD_MESSAGE in captured.stderr
+    assert captured.stderr.count(HELD_MESSAGE) == 1
 
     assert run_cli("-i", "fluke190", "fluke", "arm").exit_code == 0
     after = run_cli("-i", "fluke190", "fluke", "status")
     assert after.exit_code == 0, after.output
     assert HELD_MESSAGE not in after.stderr
     assert "Instrument in HOLD" not in after.stdout
+
+
+# ---- fix round 1 (review r0): measure/watch, --fake, advisory HOLD, unchanged 123 help ----------------------
+
+def watching_links(monkeypatch) -> list:
+    """Every simulated meter a service opened during the test: a spy on `sim190.fake_link` that must be
+    patched before the service starts, because the service asks for the link factory when it builds."""
+    from freescope.instruments.fluke import sim190
+
+    opened: list = []
+    real = sim190.fake_link
+
+    def watching(*args, **kwargs):
+        link = real(*args, **kwargs)
+        opened.append(link._port)
+        return link
+
+    monkeypatch.setattr(sim190, "fake_link", watching)
+    return opened
+
+
+def test_measure_and_watch_on_a_190_point_at_its_reading_slots(fake_fluke_service, monkeypatch):
+    """T3b-c: a Series II's readings are its display slots R1-R4, which no channel-and-item spelling can
+    name, so `measure` and `watch` refuse on the arguments - before a meter is opened - and say where the
+    slots are read: `fluke readings` once, `log --read` repeatedly. A 123 keeps its measure and watch."""
+    opened = watching_links(monkeypatch)
+    fake_fluke_service("1")
+
+    for refused in (run_cli("-i", "fluke190", "measure", "C", "R1"),
+                    run_cli("-i", "fluke190", "watch", "A", "main")):
+        assert refused.exit_code == 2
+        assert "R1" in refused.stderr and "R4" in refused.stderr
+        assert "fluke readings" in refused.stderr and "log --read" in refused.stderr
+    assert opened == []                                   # refused in the arguments: nothing reached a wire
+
+    ok = run_cli("--fake", "-i", "fluke123", "measure", "A", "main")   # the 123's measure, unchanged
+    assert ok.exit_code == 0, ok.output
+    assert "A main" in ok.stdout
+
+
+def test_fake_beside_a_named_190_is_refused_before_any_meter(fake_fluke_service, tmp_path):
+    """`--fake` is this program's own simulated Fluke 123, so beside `-i fluke190` it is a contradiction,
+    not a 190: refused before any meter opens, on the `fluke` group and on the root `capture` alike. The
+    service's simulated 190 is reached by leaving `--fake` out."""
+    fake_fluke_service("1")
+
+    group = run_cli("-i", "fluke190", "fluke", "--fake", "capture", "C")
+    assert group.exit_code == 2
+    assert "--fake" in group.stderr and "Fluke 123" in group.stderr
+    assert "leave --fake out" in group.stderr
+
+    npz = tmp_path / "root.npz"
+    root = run_cli("--fake", "-i", "fluke190", "capture", "--npz", str(npz))
+    assert root.exit_code == 2
+    assert "--fake" in root.stderr and "leave --fake out" in root.stderr
+    assert not npz.exists()                               # no 123 capture saved under the 190's name
+
+    out = tmp_path / "a.csv"
+    ok = run_cli("--fake", "fluke", "capture", "A", "--csv", str(out))   # `--fake` alone, unchanged
+    assert ok.exit_code == 0, ok.output
+    assert out.exists()
+
+
+def broken_first_status(monkeypatch) -> list:
+    """The first `status()` of any meter raises, as a refused, garbled or silent status word does at the
+    link; every later one answers as usual. Returns the list that counts the calls."""
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    real = FlukeScopeMeter.status
+    asked: list = []
+
+    def flaky(self):
+        asked.append(True)
+        if len(asked) == 1:
+            raise ProtocolError("simulated: the status word did not answer")
+        return real(self)
+
+    monkeypatch.setattr(FlukeScopeMeter, "status", flaky)
+    return asked
+
+
+def test_a_190_that_cannot_answer_its_status_still_gives_its_readings(fake_fluke_service, monkeypatch):
+    """The HOLD note is advisory: when the status read fails the command says nothing about HOLD and gets
+    on with what it was asked - the readings, and the error handling of the readings themselves untouched."""
+    fake_fluke_service("1")
+    asked = broken_first_status(monkeypatch)              # the one status read this command makes
+
+    result = run_cli("-i", "fluke190", "fluke", "readings")
+    assert result.exit_code == 0, result.output
+    assert len(asked) == 1
+    assert HELD_MESSAGE not in result.stderr              # no HOLD claim from a status that failed
+    assert dict(line.split() for line in result.stdout.splitlines() if line.strip()) == {
+        "R1": "1", "R2": "2", "R3": "3", "R4": "4"}
+
+
+def test_a_190_whose_hold_check_fails_still_captures(fake_fluke_service, monkeypatch, tmp_path):
+    """Same for a capture: the HOLD check's status read is the one that fails, and the capture goes on,
+    asks the meter its own questions, and saves its file."""
+    fake_fluke_service("1")
+    asked = broken_first_status(monkeypatch)              # the HOLD check; capture's own status is fine
+
+    out = tmp_path / "a.csv"
+    result = run_cli("-i", "fluke190", "fluke", "capture", "A", "--csv", str(out))
+    assert result.exit_code == 0, result.output
+    assert asked and HELD_MESSAGE not in result.stderr
+    assert out.exists() and csv_rows(out)[0][:2] == ["A time_s", "A [V]"]
+
+
+CAPTURE_HELP = """Usage: main fluke capture [OPTIONS] [A|B|AB]
+
+  Download the present trace of input A (default), B or both.
+
+Options:
+  --minmax    Download the min/max record (not while TrendPlot is on).
+  --csv FILE  Save samples as CSV.
+  --npz FILE  Save capture as NumPy .npz.
+  --help      Show this message and exit.
+"""
+
+READINGS_HELP = """Usage: main fluke readings [OPTIONS] [NAMES]...
+
+  The meter's displayed readings (-- where it has none).
+
+  NAMES are A or B, a dot, and main, sub, max, avg, min, max_time, avg_time or
+  min_time, for example A.main. The default is each input's main and sub
+  reading, plus the statistics while TrendPlot is on.
+
+Options:
+  --help  Show this message and exit.
+"""
+
+TREND_DOWNLOAD_HELP = """Usage: main fluke trend download [OPTIONS] [A|B]
+
+  Download the TrendPlot record of input A or B (--log AB takes both, as one
+  log).
+
+Options:
+  --csv FILE       Save as CSV: time_s from the first pair, min and max (empty
+                   where there is no value).
+  --log A|B|AB     Save the recording as a log (a CSV, its JSON sidecar and its
+                   journal): one row per sample time, both inputs side by side,
+                   each with its own min and max.
+  --out DIRECTORY  Where --log writes (default: the log folder, so the Library
+                   lists it).
+  --help           Show this message and exit.
+"""
+
+
+def completion(command_path, param_name, incomplete="") -> list[str]:
+    """What the shell offers for a parameter's own type - what a `click.Choice` offered, and what these
+    arguments must offer again now that their checking moved into callbacks."""
+    command = cli_main.commands[command_path[0]]
+    for part in command_path[1:]:
+        command = command.commands[part]
+    param = next(p for p in command.params if p.name == param_name)
+    return [item.value for item in param.type.shell_complete(None, param, incomplete)]
+
+
+def test_the_123_help_and_completion_of_the_changed_commands_are_unchanged(monkeypatch):
+    """The 123's CLI is byte-identical, help and completion included: these three commands' help is the
+    text it was at 58ff2f9, and their arguments still complete to the 123's A, B and AB."""
+    monkeypatch.setenv("COLUMNS", "80")                   # the width Click wrapped the old help at
+    for args, expected in ((["fluke", "capture"], CAPTURE_HELP),
+                           (["fluke", "readings"], READINGS_HELP),
+                           (["fluke", "trend", "download"], TREND_DOWNLOAD_HELP)):
+        result = run_cli(*args, "--help")
+        assert result.exit_code == 0
+        assert result.output == expected, args
+
+    assert completion(("fluke", "capture"), "inputs") == ["A", "B", "AB"]
+    assert completion(("fluke", "trend", "download"), "channel") == ["A", "B"]
+    assert completion(("fluke", "trend", "download"), "log_channels") == ["A", "B", "AB"]
+    assert completion(("fluke", "capture"), "inputs", "a") == ["A", "AB"]   # filtered as a Choice filtered
+    assert completion(("fluke", "capture"), "inputs", "b") == ["B"]
+
+
+def test_a_190_input_error_names_the_inputs_it_has_or_the_combination_rule(fake_fluke_service):
+    """Two different refusals: a letter this model has no input for, which says what it does have (the 2ch
+    meter's story is tested beside its own slot); and a real letter spelled wrongly - twice, or out of
+    order - which says inputs are given once each, in order."""
+    fake_fluke_service("1")
+
+    for wrong in ("BA", "AA", "BCA"):                     # real letters, spelled wrong
+        combination = run_cli("-i", "fluke190", "fluke", "capture", wrong)
+        assert combination.exit_code == 2, wrong
+        assert "once" in combination.stderr and "order" in combination.stderr
+
+    assert run_cli("-i", "fluke190", "fluke", "capture", "AC").exit_code == 0   # a subset, in order
