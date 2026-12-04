@@ -270,11 +270,16 @@ def _service_instrument(ctx: click.Context, *, for_log: bool = False) -> Instrum
         raise click.UsageError(f"-i must name a Fluke for the fluke commands, not {selected.id!r}", ctx)
     meters = _configured_meters()
     if port:
-        on_port = next((c for c in meters if c.port == normalize_port(port)), None)
-        if named and (on_port is None or on_port.id != selected.id):     # never guess which meter was meant
+        wanted = normalize_port(port)
+        if named:
+            # `--port` beside `-i` is a cross-check of one instrument, and a service-reported instrument has
+            # a port too - in the service's report rather than the instrument list, which is where `selected`
+            # came from. Only the registry's 123s are searched when no `-i` was given, as they always were.
+            if selected.port and normalize_port(selected.port) == wanted:
+                return selected
             raise click.UsageError(f"-i {selected.id} is on {selected.port}, but --port says {port}: leave one "
                                    f"of them out, or add --direct to open {port} itself", ctx)
-        return on_port
+        return next((c for c in meters if c.port == wanted), None)
     if named:
         return selected
     if not meters:

@@ -255,3 +255,37 @@ def test_models_describe_fluke_and_hantek():
 
     with pytest.raises(AttributeError):
         scope.addable = True                               # frozen
+
+
+# ---- what a running service reports (registry.service_reported) ----------------------------------------------
+
+def _one_service(monkeypatch, status) -> None:
+    """A live endpoint and a status of the test's choosing: only the payload's shape is under test."""
+    monkeypatch.setattr(registry, "read_endpoint", lambda *a: Endpoint(port=1, token="t", pid=os.getpid()))
+    monkeypatch.setattr(registry, "process_alive", lambda pid: True)
+    monkeypatch.setattr(launch, "fetch_status", lambda ep, timeout_s=1.0, **kw: status)
+
+
+@pytest.mark.parametrize("status", [None, [], "no instruments here", {}, {"instruments": None},
+                                    {"instruments": ["fluke123"]}, {"instruments": "fluke123"},
+                                    {"instruments": {"fluke123": None, "bench": ["not", "an", "entry"]}},
+                                    {"instruments": {"bench": {"model": 190, "port": "COM9"}}}])
+def test_service_reported_takes_nothing_from_a_status_it_cannot_read(monkeypatch, status):
+    """The payload is another program's bytes. Anything that is not an instrument list is no instruments at
+    all, and nothing about a strange shape is ever an exception at the CLI: the instrument list alone decides."""
+    _one_service(monkeypatch, status)
+    assert registry.service_reported(configured=[]) == {}
+
+
+def test_service_reported_keeps_the_entries_it_can_read(monkeypatch):
+    """One entry that is not an entry skips only itself; `port` may be absent (the caller refuses a meter with
+    no port), and the instrument list the caller passes is not overwritten by what the service says."""
+    _one_service(monkeypatch, {"instruments": {
+        "bench190": {"model": "fluke190", "port": "COM9"},     # a service slot the registry cannot hold
+        "fluke123": {"model": "fluke123"},                     # no port: kept, and the caller decides
+        "broken": "not an entry",
+        7: {"model": "fluke123", "port": "COM8"},              # an id that is not a name
+    }})
+    reported = registry.service_reported(configured=[InstrumentConfig("fluke123-2", "fluke123", "COM6")])
+    assert reported == {"bench190": InstrumentConfig("bench190", "fluke190", "COM9"),
+                        "fluke123": InstrumentConfig("fluke123", "fluke123", None)}

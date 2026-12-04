@@ -25,6 +25,7 @@ from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
 from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, ReadingRef,
                       Waveform, header_units)
+from .datalog.definition import validate as validate_log_definition
 from .datalog.runner import pc_now
 from .errors import CheckFailed, DsoError, NoTrigger
 from .instruments.fluke import Fluke123
@@ -899,13 +900,41 @@ def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
     return wanted
 
 
+_FAKE_LOG_METER = "fluke123"            # the meter `--fake` builds one of, in this program
+
+
+def _log_check_instruments(ctx: click.Context, definition: LogDefinition,
+                           instruments: dict[str, InstrumentConfig]) -> None:
+    """What the resolved instruments say about the definition, checked before any of them is opened.
+
+    Each reading is checked against the model its instrument resolved to (`datalog.definition.validate`), which
+    is how an instrument only the service names is checked at all: the instrument list cannot tell a `bench190`
+    served as a Fluke 190 from a name made up on the command line, and guessing from the id's spelling checks
+    it against the wrong model.
+
+    And `--fake` is refused for a meter it does not simulate. That flag opens this program's own simulated
+    meter, which is a Fluke 123, while a simulated 190 is a slot of the service: the reading would be asked of
+    a 123 that has no such slot to answer from, and the log would fill with blanks."""
+    validate_log_definition(definition, models={ident: config.model for ident, config in instruments.items()})
+    if not ctx.obj["fake"]:
+        return
+    for ident, config in instruments.items():
+        if ident == HANTEK.id or config.model == _FAKE_LOG_METER:
+            continue
+        shown = MODELS[config.model].display_name if config.model in MODELS else config.model
+        raise click.UsageError(f"--fake logs from this program's own simulated Fluke 123, which has no reading "
+                               f"of {ident} ({shown}): leave --fake out to log the {shown} the service itself "
+                               f"simulates", ctx)
+
+
 @contextlib.contextmanager
 def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
     """One instrument of the log, opened for it and closed when the log ends. It is a shared client: the
     log holds it for one row at a time and gives it back, so other programs keep their turns. A log is
     always a service client (`--direct` is refused for it, ruling L9, and `service_only` rules out the USB
-    fallback as well), and a meter always connects on the port the instrument list gives it, so its session
-    ends through the service (ruling L3)."""
+    fallback as well), and a meter always connects on the port its instrument was resolved from - the
+    instrument list, or the running service's report when the list does not name it (`_log_instruments`) -
+    so its session ends through the service (ruling L3)."""
     o = ctx.obj
     if ident == HANTEK.id:
         scope = Scope.open(o["resource"], fake=o["fake"], strict=o["strict"],
@@ -977,9 +1006,11 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
     settings = DeskConfig.load()
     folder = out_dir if out_dir is not None else settings.logs_dir
     started = pc_now()
+    instruments = _log_instruments(definition)      # the service is asked about these names once, for all of
+    _log_check_instruments(ctx, definition, instruments)    # and nothing is opened until they all check out
     with contextlib.ExitStack() as stack:
         sources = {}
-        for ident, config in _log_instruments(definition).items():
+        for ident, config in instruments.items():
             sources[ident] = stack.enter_context(_log_source(ctx, ident, config))
         units = header_units(definition, sources)      # from the models' tables: no instrument traffic
         writer = CsvLogWriter(folder, definition, sources, started=started, units=units)

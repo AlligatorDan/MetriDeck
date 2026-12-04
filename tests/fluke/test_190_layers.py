@@ -23,6 +23,7 @@ from click.testing import CliRunner
 from freescope.cli import main as cli_main
 from freescope.datalog.sources import capture_available
 from freescope.errors import FlukeRejected, ProtocolError
+from freescope.instruments import registry
 from freescope.instruments.fluke import Fluke123
 from freescope.instruments.fluke import link as link_module
 from freescope.instruments.fluke.link import SerialLink
@@ -472,7 +473,8 @@ def fake_fluke_service(monkeypatch):
     """A fake FreeScope service of this test's own, with the instrument arguments `freescope-service --fake`
     gives one (`service.app._instruments`), publishing its endpoint in the service folder `conftest.py` points
     every test here at. `make("1")` puts `FREESCOPE_FAKE_FLUKE190` in the environment first and `make(None)`
-    leaves it out; one runs at a time, because they all publish in that one folder. Each is stopped at
+    leaves it out; `extra=` adds slots the environment variable cannot describe, an id of its own beside the
+    model it is served as. One runs at a time, because they all publish in that one folder. Each is stopped at
     teardown, and a test that looked for a service of its own instead is refused, so none can reach the user's.
     The desk config is redirected as well: `freescope-cli log` names a folder for its files."""
     from freescope.desk import config as desk_config
@@ -493,13 +495,22 @@ def fake_fluke_service(monkeypatch):
 
     started: list = []
 
-    def make(shape: str | None) -> object:
+    def make(shape: str | None, extra: tuple[InstrumentConfig, ...] = ()) -> object:
         if shape is None:
             monkeypatch.delenv(_FAKE190_ENV, raising=False)
         else:
             monkeypatch.setenv(_FAKE190_ENV, shape)
+        arguments = service_app._instruments(fake=True)
+        if extra:
+            # a slot under an id of its own, which is what a service's instrument list can hold and the
+            # registry never can: the 190 fake answers it because the fake is chosen by the slot's model
+            arguments["instruments"] = [*arguments["instruments"], *extra]
+            served = arguments["open_fluke_link"]
+            arguments["open_fluke_link"] = lambda config: (
+                fake_link(model=config.model) if config.model in ("fluke190", "fluke190-2ch")
+                else served(config))
         service = ScopeService(lambda resource, ms: FakeTransport(), idle_s=None, endpoint_dir=service_dir(),
-                               **service_app._instruments(fake=True))
+                               **arguments)
         service.start()
         started.append(service)
         return service
@@ -622,11 +633,80 @@ def test_the_log_reads_a_reading_of_the_simulated_190(fake_fluke_service, tmp_pa
 def test_the_simulated_190_never_reaches_the_instrument_registry(fake_fluke_service):
     """It is served, never saved: `addable` is False, and no entry point that finds it writes it either, so
     the instrument list a restart reads stays exactly what it was."""
-    registry = Path(os.environ["FREESCOPE_INSTRUMENTS"])
+    registry_file = Path(os.environ["FREESCOPE_INSTRUMENTS"])
     add_instrument("fluke123", "COM6")
-    before = registry.read_bytes()
+    before = registry_file.read_bytes()
     fake_fluke_service("1")
     assert run_cli("-i", "fluke190", "fluke", "readings").exit_code == 0
     assert run_cli("-i", "fluke190", "fluke", "status").exit_code == 0
-    assert registry.read_bytes() == before
+    assert registry_file.read_bytes() == before
     assert [config.id for config in load_instruments()] == ["hantek", "fluke123"]
+
+
+# ---- fix round 1: --port beside -i, readings checked against the resolved model, and --fake -------------------
+
+def test_the_cli_takes_the_port_of_the_instrument_it_was_named(fake_fluke_service):
+    """`--port` beside `-i` is a cross-check, and a service-reported instrument has a port too - in the
+    service's report rather than the instrument list. It matches, so the command runs; a port that does not
+    match the named instrument is the same contradiction it always was, said in both its words."""
+    fake_fluke_service("1")
+    result = run_cli("-i", "fluke190", "fluke", "--port", "fake190", "readings")
+    assert result.exit_code == 0, result.output
+    assert dict(line.split() for line in result.stdout.splitlines() if line.strip()) == {
+        "R1": "1", "R2": "2", "R3": "3", "R4": "4"}
+
+    result = run_cli("-i", "fluke190", "fluke", "--port", "FAKE", "readings")
+    assert result.exit_code == 2
+    assert "-i fluke190 is on FAKE190, but --port says FAKE" in result.stderr
+
+
+def test_a_log_reading_is_checked_against_the_model_the_service_reports(fake_fluke_service, tmp_path):
+    """A service slot's id need not spell its model. Its readings are then checked against the model the
+    service says it is: not skipped because the instrument list does not name the id, and not guessed from
+    how the id is spelled."""
+    fake_fluke_service(None, extra=(InstrumentConfig("bench190", "fluke190", "FAKE190"),))
+    out = tmp_path / "logs"
+    result = run_cli("log", "--read", "bench190:R1", "--rows", "2", "--out", str(out))
+    assert result.exit_code == 0, result.output
+    rows = list(out.glob("*.csv"))[0].read_text(encoding="utf-8").splitlines()
+    assert "bench190.R1" in rows[0], rows[0]
+    assert [float(row.rsplit(",", 1)[1]) for row in rows[1:]] == [1.0, 1.0]
+
+    refused = tmp_path / "refused"
+    result = run_cli("log", "--read", "bench190:A.main", "--rows", "2", "--out", str(refused))
+    assert result.exit_code == 2
+    assert "'A.main' is not a reading of fluke190" in result.stderr
+    assert not refused.exists()               # refused before the folder, let alone an instrument, was made
+
+
+def test_a_log_asks_the_running_service_once_for_all_the_instruments_it_must_name(fake_fluke_service,
+                                                                                 tmp_path, monkeypatch):
+    """Readings of two instruments the instrument list does not name: one status snapshot of the service that
+    is already running, not one per id."""
+    fake_fluke_service("1", extra=(InstrumentConfig("bench190", "fluke190", "FAKE190B"),))
+    asked: list = []
+    resolve = registry.service_reported
+
+    def counted(*args, **kwargs):
+        asked.append(1)
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "service_reported", counted)
+    result = run_cli("log", "--read", "fluke190:R1", "--read", "bench190:R2", "--rows", "1",
+                     "--out", str(tmp_path / "logs"))
+    assert result.exit_code == 0, result.output
+    assert len(asked) == 1, asked
+
+
+def test_a_fake_log_refuses_a_meter_it_only_simulates_as_a_123(fake_fluke_service, tmp_path):
+    """`--fake` opens this program's own simulated meter, and that one is a 123: it has no R1 to log. The
+    refusal is before any instrument is opened, and says how to reach the service's simulated 190 instead."""
+    fake_fluke_service("1")
+    out = tmp_path / "logs"
+    result = run_cli("--fake", "log", "--read", "fluke190:R1", "--rows", "2", "--out", str(out))
+    assert result.exit_code == 2
+    assert "fluke190" in result.stderr and "--fake" in result.stderr
+    assert not out.exists()
+
+    ok = run_cli("--fake", "log", "--read", "fluke123:A.main", "--rows", "1", "--out", str(out))
+    assert ok.exit_code == 0, ok.output       # the 123 that flag really does simulate, unchanged

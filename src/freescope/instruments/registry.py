@@ -144,11 +144,19 @@ def service_reported(*, configured: Iterable[InstrumentConfig] | None = None) ->
     if ep is None or not process_alive(ep.pid):
         return {}
     status = launch.fetch_status(ep, _SERVICE_ANSWER_S, protocol=2)
+    # a status is another program's bytes. Anything that is not an instrument list reports nothing at all, and
+    # one entry that is not an entry skips only itself: a command line never sees an exception from here.
+    entries = status.get("instruments") if isinstance(status, dict) else None
+    if not isinstance(entries, dict):
+        return {}
     reported: dict[str, InstrumentConfig] = {}
-    for ident, entry in (status or {}).get("instruments", {}).items():
-        if ident in known or not isinstance(entry, dict) or not isinstance(entry.get("model"), str):
+    for ident, entry in entries.items():
+        if not isinstance(ident, str) or ident in known:
             continue                                # the registry already says what it says
-        reported[ident] = InstrumentConfig(ident, entry["model"], entry.get("port"))
+        if not isinstance(entry, dict) or not isinstance(entry.get("model"), str):
+            continue
+        port = entry.get("port")
+        reported[ident] = InstrumentConfig(ident, entry["model"], port if isinstance(port, str) else None)
     return reported
 
 
