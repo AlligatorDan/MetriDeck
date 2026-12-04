@@ -53,6 +53,21 @@ _READING_SOURCES = {1: "A", 2: "B", 3: "C", 4: "D", 5: "External",
                     12: "A over B (or M)", 21: "B over A"}
 
 
+def _slot_words(info: ReadingInfo | None) -> str:
+    """One display slot of a `QM` table, in words, for the refusal that compares two of those tables."""
+    if info is None:
+        return "no reading"
+    source = _READING_SOURCES.get(info.source, f"source {info.source}")
+    return source if info.valid else f"{source}, empty"
+
+
+def _table_change(before: dict[int, ReadingInfo], after: dict[int, ReadingInfo]) -> str:
+    """What the two `QM` slot tables of one acquisition disagree about: the slots they describe differently,
+    as the meter's own reading numbers and sources."""
+    return ", ".join(f"slot {number}: {_slot_words(before.get(number))} then {_slot_words(after.get(number))}"
+                     for number in sorted(set(before) | set(after)) if before.get(number) != after.get(number))
+
+
 @dataclass(frozen=True)
 class SetupMap:
     """The decoders that read one model family's setup nodes: the volt scales and trace positions to keep with
@@ -101,9 +116,10 @@ class Reading:
 
     `source` is the input the meter reports for it, which is the point for a model that names its readings by
     display slot (a 190 Series II's R1-R4): FreeScope does not choose what is in a slot, the meter does. A
-    model that names its readings by input (a 123's "A.main") carries the same answer in its name. `unit` and
-    `valid` are what the model's slot table reports; a model with no slot table has neither to report, so they
-    are None and True."""
+    model that names its readings by input (a 123's "A.main") carries the same answer in its name. `unit` is
+    what the model's slot table reports; a model with no slot table has none to report, so it is None. `valid`
+    is about the value: False whenever there is none, whether the meter marked the slot invalid in its table,
+    refused the command, or answered it with its no-reading number."""
 
     name: str
     value: float | None
@@ -430,40 +446,62 @@ class FlukeScopeMeter:
         """Every reading this meter has, each with the input the meter says it reads.
 
         One acquisition, so a value and the source the meter gives it cannot come from two different states of
-        the meter: the readings are held, and for a model that names its readings by display slot its slot
-        table is asked for once and the values after it. A slot the meter does not report at all is left out;
-        one it reports and then refuses a value for comes back with no value and `valid=False`, as in
-        `readings()`. The statistics that exist only while TrendPlot runs are asked for only while it runs.
+        the meter. A model that names its readings by display slot (a 190 Series II) is asked three times,
+        because no Fluke query answers a value and its source together: `QM` for the slot table, `QM <no>` for
+        the values, and `QM` for the slot table again (ruling T2-c). If the two tables disagree the meter moved
+        its displays while the values were being read, and the whole acquisition is taken again; a second
+        disagreement is refused, because every source in the answer would be a guess about which table it
+        belongs to. A slot the meter does not report at all is left out; one it reports and then refuses a
+        value for, or answers with its no-reading number, comes back with no value and `valid=False`. The
+        statistics that exist only while TrendPlot runs are asked for only while it runs.
 
         A model that names its readings by input (a 123) is not asked what it is reading: the name says so,
         and its `QM <no>` reply carries neither unit nor validity flag."""
         fields, inputs = self.profile.reading_fields, self.profile.inputs
         by_input = all(name.partition(".")[0] in inputs for name in fields)
-        with self.hold():
-            if by_input:
-                every, plain = tuple(fields), self._main_and_sub()
-                names = every if len(plain) == len(every) or self.trend_active() else plain
-                table: dict[int, ReadingInfo] = {}
-            else:
-                names, table = tuple(fields), self._slot_sources()
-            readings: dict[str, Reading] = {}
-            for name in names:
-                info = None if by_input else table.get(fields[name])
-                if info is None and not by_input:
-                    continue                                    # the meter reports nothing in this slot
-                valid = True if by_input else info.valid
-                try:
-                    value = self.reading(name)
-                except FlukeRejected as e:
-                    if e.ack != _NOT_AVAILABLE:
-                        raise
-                    value, valid = None, False          # a slot the meter has, and no value in it just now
-                readings[name] = Reading(
-                    name, value,
-                    name.partition(".")[0] if by_input else _READING_SOURCES.get(info.source,
-                                                                                 f"source {info.source}"),
-                    None if by_input else info.unit, valid)
-        return readings
+        for attempt in (1, 2):
+            with self.hold():
+                if by_input:
+                    every, plain = tuple(fields), self._main_and_sub()
+                    names = every if len(plain) == len(every) or self.trend_active() else plain
+                    return {name: self._reading_as_named(name) for name in names}
+                before = self._slot_sources()
+                readings: dict[str, Reading] = {}
+                for name in fields:
+                    info = before.get(fields[name])
+                    if info is not None:
+                        readings[name] = self._reading_in_slot(name, info)   # the meter reports nothing here otherwise
+                after = self._slot_sources()
+            if before == after:
+                return readings
+            if attempt == 1:
+                log.info("%s: its display slots changed while its readings were being read; taking them again",
+                         self.display_name)
+        raise ProtocolError(f"{self.display_name}'s readings changed while they were being read "
+                            f"({_table_change(before, after)}); its acquisition was not reported")
+
+    def _reading_as_named(self, name: str) -> Reading:
+        """One reading of a model that names its readings by input: the name is the source, its `QM <no>` reply
+        has neither a unit nor a validity flag, so `valid` says only whether a value came with it."""
+        value = self._reading_value(name)
+        return Reading(name, value, name.partition(".")[0], None, value is not None)
+
+    def _reading_in_slot(self, name: str, info: ReadingInfo) -> Reading:
+        """One reading of a model that names them by display slot, with what the meter's own `QM` table says
+        that slot holds."""
+        value = self._reading_value(name)
+        return Reading(name, value, _READING_SOURCES.get(info.source, f"source {info.source}"), info.unit,
+                       info.valid and value is not None)
+
+    def _reading_value(self, name: str) -> float | None:
+        """A reading's value, None when the meter has none - which includes refusing it as not available, the
+        answer `readings()` turns into None as well."""
+        try:
+            return self.reading(name)
+        except FlukeRejected as e:
+            if e.ack != _NOT_AVAILABLE:
+                raise
+            return None
 
     def trend_active(self) -> bool:
         """True while TrendPlot is on, which is when the meter accepts its statistics.
@@ -595,14 +633,24 @@ class FlukeScopeMeter:
             wanted = "min/max/average triplets" if width == 3 else "min/max pairs"
             raise ProtocolError(f"Fluke TrendPlot record does not hold {wanted}")
         steps = self._scaled(admin, block).reshape(-1, width)
-        usable = sample_mask(block, trend=True).reshape(-1, width).all(axis=1)
-        # A step's minimum and maximum are its smallest and largest value, whichever order the meter sends
-        # them in: the reference names the same format "Min/Max/Average" where it defines the format byte and
-        # "Min/Average/Max" where it explains the count (pp. 67-68), and an average always lies between the
-        # other two, so no step is read wrong by which of those two names the manual meant. The average of a
-        # triplet is not kept: a TrendRecord is a minimum and a maximum.
-        minimum = np.where(usable, steps.min(axis=1), np.nan)
-        maximum = np.where(usable, steps.max(axis=1), np.nan)
+        usable = sample_mask(block, trend=True).reshape(-1, width)
+        if self.profile.trend_tuple == "min_avg_max":
+            # A Series II's step is three values whose order the reference names two ways - "Min/Max/Average"
+            # where it defines the format byte and "Min/Average/Max" in the note on the count (pp. 67-68) - so
+            # its minimum and maximum are its smallest and largest usable value, whichever place they arrive in,
+            # and an average always lies between the two. A marker inside a step costs that value and not the
+            # step: only a step with nothing usable in it is read as no value. The average is not kept: a
+            # TrendRecord is a minimum and a maximum.
+            any_value = usable.any(axis=1)
+            minimum = np.where(any_value, np.min(np.where(usable, steps, np.inf), axis=1), np.nan)
+            maximum = np.where(any_value, np.max(np.where(usable, steps, -np.inf), axis=1), np.nan)
+        else:
+            # A 123's step is a pair, and its manual states it as one: the first value is the minimum and the
+            # second the maximum, read by place, and one marker makes both ends NaN. That is how Plans 1-4 read
+            # a 123 record and how the recorded ones read, so nothing about an accepted 123 reply changes here.
+            filled = usable.all(axis=1)
+            minimum = np.where(filled, steps[:, 0], np.nan)
+            maximum = np.where(filled, steps[:, 1], np.nan)
         # Steps that hold no value keep their slots in the time grid, so the record spans up to the last
         # step that is not the invalid marker, not as many slots as there are usable steps.
         populated = np.flatnonzero((block.values.reshape(-1, width) != block.invalid).all(axis=1))

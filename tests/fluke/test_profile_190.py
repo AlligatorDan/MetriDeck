@@ -402,6 +402,22 @@ def test_a_trend_step_says_the_same_whatever_order_its_values_arrive_in():
     assert np.isnan(record.minimum[2]) and np.isnan(record.maximum[2])
 
 
+def test_a_trend_step_with_one_unusable_value_keeps_its_other_two():
+    """A Series II's step is three values and the reference never says which of them a marker lands on, so a
+    marker inside a step cannot throw the whole step away: the minimum and maximum are taken over the values in
+    it that are usable, and only a step with nothing usable in it is read as no value at all. A 123's pair
+    keeps its own rule - one marker makes both ends NaN - because that is how the recorded 123 replies read."""
+    steps = ((-2000, 3000, -32768),        # its average is the invalid marker
+             (14000, 1000, 500),           # its minimum is the overload marker
+             (-32768, -32768, -32768))     # nothing usable in it at all
+    with meter_for("fluke190", mode="trend", trend_steps=steps) as meter:
+        record = meter.trend("A")
+
+    assert record.minimum[:2].tolist() == pytest.approx([-2.0, 0.5])
+    assert record.maximum[:2].tolist() == pytest.approx([3.0, 1.0])
+    assert np.isnan(record.minimum[2]) and np.isnan(record.maximum[2])
+
+
 def test_190_trend_plot_probe_reads_the_administration_block():
     """`trend_probe="qw_admin"`: TrendPlot is on when the downloaded record says it is (no QM 13)."""
     with meter_for("fluke190", mode="scope") as meter:
@@ -446,7 +462,57 @@ def test_one_acquisition_answers_a_value_with_the_input_the_meter_says_it_reads(
     assert {name: reading.source for name, reading in readings.items()} == {
         "R1": "A", "R2": "B", "R3": "A", "R4": "B"}
     assert [line for line in port_of(meter).log if line.startswith("QM")] == [
-        "QM", "QM 11", "QM 21", "QM 31", "QM 41"]          # the table once, then its values
+        "QM", "QM 11", "QM 21", "QM 31", "QM 41", "QM"]     # the table, its values, the table again
+
+
+def test_a_meter_that_moves_its_displays_once_is_acquired_again_from_the_new_table():
+    """Ruling T2-c: no single Fluke query answers a value and its source together, so the values are bracketed
+    by the slot table on both sides. A meter that changes its displays in between cannot be labelled from the
+    table on one side of the change, so it is asked again - and the second time both tables agree, which is the
+    answer FreeScope reports."""
+    link = fake_link(model="fluke190-2ch", table_changes=1)
+    with FlukeScopeMeter(link) as meter:
+        readings = meter.readings_with_sources()
+
+    assert {name: reading.source for name, reading in readings.items()} == {
+        "R1": "B", "R2": "A", "R3": "B", "R4": "A"}         # the rotated table, not the one before the change
+    assert readings["R1"].value == pytest.approx(1.0)      # the values themselves are the meter's own numbers
+    asked = [line for line in link._port.log if line.startswith("QM")]
+    assert asked == ["QM", "QM 11", "QM 21", "QM 31", "QM 41", "QM",     # the first pass, which disagreed
+                     "QM", "QM 11", "QM 21", "QM 31", "QM 41", "QM"]     # and the retry that agreed
+
+
+def test_a_meter_that_keeps_moving_its_displays_is_refused_by_name():
+    """One retry is enough for a meter that settles; a meter whose two tables never agree cannot be reported at
+    all, because every value in the answer would be labelled from a table that no longer describes it."""
+    link = fake_link(model="fluke190-2ch", table_changes=3)
+    with FlukeScopeMeter(link) as meter:
+        with pytest.raises(ProtocolError) as raised:
+            meter.readings_with_sources()
+    said = str(raised.value)
+    assert "changed while they were being read" in said
+    assert "slot 11: A then B" in said and "slot 21: B then A" in said    # it says what moved
+    assert [line for line in link._port.log if line.startswith("QM")].count("QM") == 4   # two passes, no third
+
+
+def test_a_reading_that_carries_the_no_reading_number_is_not_valid():
+    """`valid` is about the value, not only about whether the meter answered the command. A slot the table
+    calls valid, whose `QM <no>` the meter answers with 9.9E+37 - the number a Fluke sends when it has no
+    reading - has no value, so it is not valid either, on a Series II or on a 123."""
+    link = fake_link(model="fluke190-2ch")
+    link._port.replies["QM 31"] = b"9.9E+37\r"
+    with FlukeScopeMeter(link) as meter:
+        readings = meter.readings_with_sources()
+    assert readings["R3"].value is None and not readings["R3"].valid
+    assert readings["R3"].source == "A" and readings["R3"].unit == "V"
+    assert readings["R1"].value == pytest.approx(1.0) and readings["R1"].valid
+
+    number = profiles.PROFILE_123.reading_fields["A.main"]
+    link = fake_123_link(mode="scope")
+    link._port.replies[f"QM {number}"] = b"9.9E+37\r"
+    with FlukeScopeMeter(link) as meter:
+        bare = meter.readings_with_sources()["A.main"]
+    assert bare.value is None and not bare.valid and bare.source == "A"
 
 
 def test_a_slot_the_meter_does_not_report_is_left_out_of_the_acquisition():
@@ -457,7 +523,7 @@ def test_a_slot_the_meter_does_not_report_is_left_out_of_the_acquisition():
     with FlukeScopeMeter(link) as meter:
         readings = meter.readings_with_sources()
     assert sorted(readings) == ["R1", "R2"]
-    assert [line for line in link._port.log if line.startswith("QM")] == ["QM", "QM 11", "QM 21"]
+    assert [line for line in link._port.log if line.startswith("QM")] == ["QM", "QM 11", "QM 21", "QM"]
 
 
 def test_a_slot_the_meter_has_and_leaves_empty_keeps_its_source_and_loses_its_value():

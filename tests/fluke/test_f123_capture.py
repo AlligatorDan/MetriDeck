@@ -314,6 +314,17 @@ def test_trend_pair_with_one_marker_is_nan_both_ends(trend_meter):
     assert record.step_s == 0.5
 
 
+def test_trend_reads_a_pair_by_place_as_the_123_always_did(trend_meter):
+    # A 123's step is a pair in a stated order, so it is read by place: the first value is the minimum and the
+    # second the maximum, and a pair the meter filled the other way round is reported that way round too.
+    # Plans 1-4 read it so, and the recorded fixtures never contradict it; the order-free rule is only for the
+    # Series II's triplet, whose order the 2012 reference does give two ways.
+    port_of(trend_meter).replies["QW 10"] = qw_reply([40, 10, 60, 70], **TREND)
+    record = trend_meter.trend("A")
+    np.testing.assert_allclose(record.minimum, [-1.1, -0.9])
+    np.testing.assert_allclose(record.maximum, [-1.4, -0.8])
+
+
 def test_trend_start_counts_the_unfilled_slots_between_filled_ones(trend_meter):
     # pairs 0, 1 and 3 hold no value (invalid) but keep their slots in the time grid; 2 and 4 are filled
     counts = [255, 255, 255, 255, 10, 20, 255, 255, 30, 40]
