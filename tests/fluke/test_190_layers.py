@@ -1176,6 +1176,35 @@ def test_a_fluke_source_names_the_meter_it_was_given(sim_time):
         assert value == pytest.approx(0.361) and reason is None
 
 
+def test_a_190_log_source_reports_each_slot_s_input_and_unit(sim_time):
+    """I5: a Series II log reads its display slots through the bracketed `readings_with_sources()`, so the log
+    can say which input and unit each slot showed. The values and their reasons are exactly what they were; the
+    source also hands the runner each slot's reported source and unit, for its journal."""
+    for model in ("fluke190", "fluke190-2ch"):
+        with meter_for(model) as meter:
+            source = FlukeSource(meter, "bench190")
+            port = port_of(meter)
+            before = len(port.log)
+            assert source.read(["R1", "R2"]) == {"R1": (1.0, None), "R2": (2.0, None)}
+            assert source.slot_sources() == {"R1": ("A", "V"), "R2": ("B", "V")}
+            # the bracketed acquisition, not the scalar one: the slot table, every slot value, the table again
+            assert [line for line in port.log[before:] if line.startswith("QM")] == [
+                "QM", "QM 11", "QM 21", "QM 31", "QM 41", "QM"]
+
+
+def test_a_123_log_source_keeps_its_exact_commands_and_reports_no_slots(sim_time):
+    """The 123 keeps exactly its present commands: a log read of one sends its scalar `QM <no>`, never the
+    Series II's bracketed slot table, and it reports no slot sources for the runner to journal."""
+    with Fluke123(sim123.fake_link()) as meter:
+        source = FlukeSource(meter, "fluke123")
+        port = port_of(meter)
+        before = len(port.log)
+        values = source.read(["A.main"])
+        assert values["A.main"] == (pytest.approx(0.361), None)
+        assert [line for line in port.log[before:] if line.startswith("QM")] == ["QM 11"]
+        assert source.slot_sources() == {}
+
+
 def test_190_log_snapshot_detects_setup_change(sim_time):
     """A Series II's setup is not decoded, so its log snapshot is the one thing that says whether it changed:
     the sha256 of the raw `QS` reply, with no decoded settings and no setup text beside it. A 123's snapshot

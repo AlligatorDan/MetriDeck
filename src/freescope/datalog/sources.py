@@ -177,6 +177,9 @@ class FlukeSource:
         # log that called it a 123 would say something untrue of the meter its rows came from.
         self.model = meter.profile.model_id
         self._meter = meter
+        # the source and unit each display slot showed on the last read, for the log to journal: filled only
+        # for a model that reads its slots bracketed (a Series II), and empty for one that names them by input.
+        self._slot_sources: dict[str, tuple[str, str | None]] = {}
 
     def identity(self) -> str:
         return self._meter.identity
@@ -202,13 +205,26 @@ class FlukeSource:
         `_FROZEN_NOTE` beside it: the number is the meter's own answer, and the log says that it may be one
         the meter froze rather than one it is measuring now. The value itself is still recorded.
 
+        A model that names its readings by display slot (a 190 Series II's R1-R4) is read through
+        `readings_with_sources()`, bracketed by the meter's `QM` source table, so the log can say which input
+        and unit each slot showed - the values and their reasons are otherwise exactly as they are here, and the
+        source keeps each slot's reported source and unit for the log to journal (`slot_sources()`). A model
+        that names them by input (a 123) is read exactly as it always was, by name, and reports no slots.
+
         A model with no HOLD (`has_hold`: no `HO`, and its status table names no frozen display) is never
         asked, so a Fluke 123's log sends exactly the commands it always sent. The status read is advisory,
         as the CLI's and the panel's are: a status word the meter refuses or garbles adds no note, and the
         readings are taken as they were. A lost connection, a timeout or a taken-over hold is not advisory -
         it ends the read, and the row, exactly as it does today."""
         held = self._display_held()
-        values = self._meter.readings(readings)
+        if self._meter.reads_slots:
+            got = self._meter.readings_with_sources()
+            self._slot_sources = {name: (got[name].source, got[name].unit)
+                                  for name in readings if name in got}
+            values = {name: (got[name].value if name in got else None) for name in readings}
+        else:
+            self._slot_sources = {}
+            values = self._meter.readings(readings)
         out: dict[str, tuple[float | None, str | None]] = {}
         for name, value in values.items():
             if value is None:
@@ -216,6 +232,11 @@ class FlukeSource:
             else:
                 out[name] = (value, _FROZEN_NOTE if held else None)
         return out
+
+    def slot_sources(self) -> dict[str, tuple[str, str | None]]:
+        """The input and unit each display slot showed on the last `read`, by reading name, for the log to
+        journal. Empty for a model that names its readings by input, which has no slot table to report."""
+        return dict(self._slot_sources)
 
     def _display_held(self) -> bool:
         """True while this meter's display is held (frozen), and False for a model that has no HOLD to look

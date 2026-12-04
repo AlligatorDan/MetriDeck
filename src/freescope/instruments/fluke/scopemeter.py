@@ -481,7 +481,17 @@ class FlukeScopeMeter:
         """What `QM` with no numbers says about every reading this meter has, by reading number: which input
         is in each display slot, in what unit, and whether the meter has a valid value for it (190 reference
         pp. 29-31)."""
-        return {info.number: info for info in parse_reading_table(self._line("QM"))}
+        return {info.number: info for info in parse_reading_table(self._line("QM"), framing=self.profile.framing)}
+
+    @property
+    def reads_slots(self) -> bool:
+        """Whether this model names its readings by display slot rather than by input, which decides how a log
+        reads them: a model that names them by slot (a 190 Series II's R1-R4) cannot say what is in a slot from
+        its name, so its values come bracketed by the `QM` source table (`readings_with_sources()`), while a
+        model that names them by input (a 123's "A.main") is read by name, exactly as it always was. Decided by
+        the profile's reading names and inputs, never by a model name."""
+        fields, inputs = self.profile.reading_fields, self.profile.inputs
+        return not all(name.partition(".")[0] in inputs for name in fields)
 
     def reading_sources(self) -> dict[str, str]:
         """Which input each of this meter's readings reads, keyed by the profile's reading names.

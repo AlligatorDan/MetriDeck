@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping
 
-from ..errors import ScopeBusy, ServiceGone
+from ..errors import Preempted, ScopeBusy, ServiceGone
 from .definition import LogDefinition, ReadingRef
 from .sources import Source
 from .writer import CsvLogWriter, LogWriteError
@@ -136,11 +136,18 @@ class LogRunner:
         # reach it again (ruling L11: a log does not pick the service back up by itself), so this ends the
         # run after the row that lost it.
         self._lost: dict[str, str] = {}
+        # ... and which of those lost it because another program took the instrument over (ruling F-b): the
+        # client latches `Preempted` and re-raises it on every later request, so this connection is finished
+        # the same way a dropped socket is, but the ending says it was taken over, with the reason it gave.
+        self._taken_over: set[str] = set()
         # ... and which of those the journal has already been told about
         self._lost_noticed: set[str] = set()
         # the events staged for the row being built, and the identity/settings its commit may publish
         self._events: list[tuple[str, dict]] = []
         self._metadata: list[tuple[str, object, dict[str, str]]] = []
+        # the source and unit each display slot last reported, by instrument and reading: a slot the log has
+        # not seen yet, or one that moved, gets a `slot_source` journal line (I5).
+        self._slot_sources: dict[str, dict[str, tuple[str, str | None]]] = {}
         # the definition's readings, by instrument, in the definition's order
         self._columns: dict[str, list[ReadingRef]] = {}
         for ref in definition.readings:
@@ -286,9 +293,15 @@ class LogRunner:
                                    "reason": f"{why}; the log cannot reach it again"})
 
     def _lost_ending(self) -> str:
-        """The ending of a run whose service went, in the words the sidecar, the CLI and the Library all carry."""
+        """The ending of a run whose service went, in the words the sidecar, the CLI and the Library all carry.
+
+        A connection that was taken over ends the run the same way a dropped one does - nothing later can ask
+        it again - but names the take-over and the reason the client latched, because that is what happened."""
         self._lost_note()
-        return f"failed: lost connection to {next(iter(self._lost))}"
+        instrument = next(iter(self._lost))
+        if instrument in self._taken_over:
+            return f"failed: {instrument} was taken over: {self._lost[instrument]}"
+        return f"failed: lost connection to {instrument}"
 
     # ---- what the instruments say once ----------------------------------------------------------------------
 
@@ -337,6 +350,10 @@ class LogRunner:
             if isinstance(e, ServiceGone):
                 self._lost[instrument] = _why(e)      # the service, not the instrument: this run is over
                 return None
+            if isinstance(e, Preempted):
+                self._lost[instrument] = _why(e)      # taken over: the client re-raises it forever (F-b)
+                self._taken_over.add(instrument)
+                return None
             return _why(e)
         self._describe(instrument, snapshot)
         self._record_metadata(instrument, identity, snapshot)
@@ -381,12 +398,22 @@ class LogRunner:
                     previous = dict(self._settings.get(instrument, {}))
                     changed = [] if describing else _changed_keys(previous, snapshot)
                     readings = source.read([ref.reading for ref in refs])
+                    # what each slot showed in the acquisition just read, if this source reports that (a Series
+                    # II does; a 123 and the Hantek do not). Read under the same hold, so it belongs to this row.
+                    report = getattr(source, "slot_sources", None)
+                    slots = report() if report is not None else None
             except Exception as e:                    # noqa: BLE001 - one instrument's turn never stops the row
                 self._stage_unavailable(row, refs, _why(e))
                 if isinstance(e, ServiceGone):
                     # the service this log works through is gone, not the instrument: no later row of this
                     # run can reach it, and blanking its cells to the end of the log would say otherwise
                     self._lost[instrument] = _why(e)
+                elif isinstance(e, Preempted):
+                    # taken over: the client latches it and re-raises on every later request, so this run can
+                    # never read this instrument again (ruling F-b, L11 extended). Its row is blank, and the
+                    # run ends after it, naming the take-over.
+                    self._lost[instrument] = _why(e)
+                    self._taken_over.add(instrument)
                 continue
             # the read worked, so this attempt is the one that may describe the instrument and move its
             # settings on; a row that fails earlier leaves neither in the log
@@ -394,6 +421,8 @@ class LogRunner:
                 self._stage("settings_change", {"row": row, "instrument": instrument,
                                                 "before": {key: previous.get(key) for key in changed},
                                                 "after": {key: snapshot.get(key) for key in changed}})
+            if slots:
+                self._stage_slot_sources(row, instrument, slots)
             if describing:
                 self._describe(instrument, snapshot)
                 # an instrument startup never reached is described by this row, so its identity and
@@ -419,6 +448,19 @@ class LogRunner:
         """One instrument had no turn in this row: an empty cell and a reason for each of its readings."""
         for ref in refs:
             self._stage("error", {"row": row, "reading": ref.column, "reason": reason})
+
+    def _stage_slot_sources(self, row: int, instrument: str,
+                            slots: Mapping[str, tuple[str, str | None]]) -> None:
+        """Journal each display slot's reported input and unit (I5): on the first row it is read, and again
+        whenever either changes. A slot that reads the same as the row before it adds nothing."""
+        seen = self._slot_sources.setdefault(instrument, {})
+        for reading, source_unit in slots.items():
+            if seen.get(reading) == source_unit:
+                continue
+            seen[reading] = source_unit
+            source, unit = source_unit
+            self._stage("slot_source", {"row": row, "instrument": instrument, "reading": reading,
+                                        "source": source, "unit": unit})
 
     # ---- waveforms ------------------------------------------------------------------------------------------
 
@@ -447,6 +489,10 @@ class LogRunner:
                     # one waveform lost is this row's; the connection going is the log's, and a scheduled
                     # capture is as good a place as any to find out: nothing else in this row asked for it
                     self._lost[instrument] = _why(e)
+                elif isinstance(e, Preempted):
+                    # taken over for good: no later row or waveform can reach it (ruling F-b)
+                    self._lost[instrument] = _why(e)
+                    self._taken_over.add(instrument)
                 return
             try:
                 saved = self.save_capture(capture, settings, instrument, row)

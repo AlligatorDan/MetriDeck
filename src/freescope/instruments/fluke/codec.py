@@ -45,6 +45,22 @@ STATUS_BITS_190 = {1: "Maintenance mode", 2: "Charging", 4: "Recording", 8: "Aut
 UNIT_CODES = {1: "V", 2: "A", 3: "Ω", 5: "F", 7: "s", 10: "Hz", 11: "°", 12: "°C", 13: "°F", 14: "%",
               15: "dBm50", 16: "dBm600", 17: "dBV", 18: "dBA"}
 
+# The 190-series-II unit table (reference p. 30 for `QM`, p. 66 for the waveform administration block, which
+# agree on the numbers). It keeps every code the 123 names - a shared code keeps the 123's word, so a Series II
+# unit 1 is still `V` - and adds the codes the 123's table has no number for, in the reference's own words. A
+# code the reference does not list keeps the decoder's `unit N` fallback.
+UNIT_CODES_190 = {**UNIT_CODES, 0: "None", 4: "Watt", 6: "Kelvin", 8: "hours", 9: "days",
+                  19: "dBWatt", 20: "VAR", 21: "VA"}
+
+# Which unit table a framing's family reads, chosen by `FlukeProfile.framing`, never by a model name.
+_UNIT_CODES_BY_FRAMING: dict[Framing, dict[int, str]] = {"123": UNIT_CODES, "190": UNIT_CODES_190}
+
+
+def unit_codes(framing: Framing) -> dict[int, str]:
+    """The unit table of a model family, by its framing."""
+    return _UNIT_CODES_BY_FRAMING[framing]
+
+
 _NO_READING = 9.9e37
 
 Framing = Literal["123", "190"]      # the `#0` block framing of a model family (`FlukeProfile.framing`)
@@ -133,14 +149,18 @@ class ReadingInfo:
     resolution: float            # <float>: the least significant digit
 
 
-def parse_reading_table(text: str) -> list[ReadingInfo]:
+def parse_reading_table(text: str, *, framing: Framing = "123") -> list[ReadingInfo]:
     """A `QM` reply with no numbers: `<no>,<valid>,<source>,<unit>,<type>,<pres>,<resol>` for each reading, the
     readings separated by commas (190 reference p. 29). Its shape is checked before any number is read: a reply
     that is not a whole number of these seven fields is refused, because a table read one field out of step
-    would report one reading's source as another's."""
+    would report one reading's source as another's.
+
+    The unit number is named by `framing`'s family table: a Series II names units the 123's table has no number
+    for (code 4 is watt, not `unit 4`), and a code neither names keeps the `unit N` fallback."""
     fields = [field.strip() for field in text.split(",")]
     if not text.strip() or len(fields) % 7:
         raise ProtocolError(f"Fluke returned a reading table that is not a whole number of readings: {text!r}")
+    codes = unit_codes(framing)
     readings: list[ReadingInfo] = []
     for part in (fields[i:i + 7] for i in range(0, len(fields), 7)):
         try:
@@ -148,7 +168,7 @@ def parse_reading_table(text: str) -> list[ReadingInfo]:
             resolution = float(part[6])
         except ValueError:
             raise ProtocolError(f"Fluke returned a reading table it cannot read: {text!r}") from None
-        readings.append(ReadingInfo(number, bool(valid), source, UNIT_CODES.get(unit, f"unit {unit}"),
+        readings.append(ReadingInfo(number, bool(valid), source, codes.get(unit, f"unit {unit}"),
                                     characteristic, presentation, resolution))
     return readings
 
@@ -325,7 +345,7 @@ def _decode_admin_190(data: bytes, widths: WaveformFraming) -> TraceAdmin:
         raise ProtocolError(f"Fluke waveform administration block has the wrong length ({len(data)} bytes)")
     result = data[0]
     y_zero, x_zero, y_resolution, x_resolution = (_decimal(data[i:i + 3]) for i in (15, 18, 21, 24))
-    y_unit, x_unit = (UNIT_CODES.get(code, f"unit {code}") for code in data[1:3])
+    y_unit, x_unit = (UNIT_CODES_190.get(code, f"unit {code}") for code in data[1:3])
     return TraceAdmin(3 if result & 0x04 else 1,                     # envelope flag, else a normal trace
                       2 if result & 0x02 else 1,                     # TrendPlot flag, else an acquisition
                       None, y_unit, x_unit,

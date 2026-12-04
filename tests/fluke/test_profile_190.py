@@ -673,6 +673,30 @@ def test_the_reading_table_is_the_meter_s_own_words():
         parse_reading_table("")
 
 
+def test_a_series_ii_unit_code_the_123_lacks_decodes_to_its_name():
+    """M1: a Series II's `QM` slot table names units the 123's table has no number for. Chosen by the meter's
+    framing, code 4 is `Watt` (reference p. 30), where the 123's decoder, reading the same field, still says
+    `unit 4`. A shared code keeps the 123's word, and a code the reference does not list keeps the fallback."""
+    for code, name in [(4, "Watt"), (6, "Kelvin"), (8, "hours"), (9, "days"), (19, "dBWatt"),
+                       (20, "VAR"), (21, "VA"), (0, "None"), (1, "V"), (2, "A"), (14, "%")]:
+        assert parse_reading_table(f"11,1,1,{code},2,0,1.0E-3", framing="190")[0].unit == name
+    # a code the reference does not list is still `unit N`
+    assert parse_reading_table("11,1,1,22,2,0,1.0E-3", framing="190")[0].unit == "unit 22"
+    # the 123's table is unchanged: code 4 is not in it, and its own codes keep their words
+    assert parse_reading_table("11,1,1,4,2,0,1.0E-3")[0].unit == "unit 4"
+    assert parse_reading_table("11,1,1,1,2,0,1.0E-3")[0].unit == "V"
+
+
+def test_a_series_ii_waveform_unit_the_123_lacks_decodes_to_its_name():
+    """The same table for a Series II waveform administration block (reference p. 66): its y and x unit byte 4
+    is `Watt`, read through the 190 framing."""
+    admin, _ = split_waveform(SCOPE, framing="190")
+    with_unit = bytearray(admin)
+    with_unit[1], with_unit[2] = 4, 4        # y_unit, x_unit (the 190 layout: codes at data[1:3])
+    decoded = decode_admin(bytes(with_unit), framing="190")
+    assert (decoded.y_unit, decoded.x_unit) == ("Watt", "Watt")
+
+
 # ---- commands the Series II does not answer -----------------------------------------------------------
 
 def test_190_unsupported_commands_refused():
