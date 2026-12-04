@@ -133,10 +133,17 @@ def test_a_scan_that_finds_a_190_reports_nothing():
 
 # ---- every public method on a 190 ----------------------------------------------------------------------
 
+def _hold_a_turn(meter: FlukeScopeMeter) -> None:
+    """`hold()` from one end to the other. On a port opened here there is nothing to take, and on the service
+    one there is: both sides of the context manager run either way."""
+    with meter.hold():
+        pass
+
+
 def _public_calls(meter: FlukeScopeMeter, tmp_path: Path) -> list[tuple[str, object]]:
-    """Every public method of the meter layer, with the arguments a caller of this model would give it.
-    `power_off` is left out on purpose: it switches the simulated meter off, so nothing after it could be
-    read, and `test_f123.py` already covers it for the family."""
+    """Every public method of the meter layer, with the arguments a caller of this model would give it, except
+    `power_off`: GD switches the simulated meter off, so nothing after it could be read. It runs last, on a
+    meter of its own, below."""
     inputs = "".join(meter.profile.inputs)
     return [
         ("interface_version", meter.interface_version),
@@ -171,8 +178,22 @@ def _public_calls(meter: FlukeScopeMeter, tmp_path: Path) -> list[tuple[str, obj
         ("ask_release", meter.ask_release),
         ("override", meter.override),
         ("release", meter.release),
-        ("hold", lambda: meter.hold().__enter__()),      # a port opened here: nothing to take, nothing to give
+        ("abort", meter.abort),                 # nothing to cut on a port opened here; the service one has
+        ("hold", lambda: _hold_a_turn(meter)),
     ]
+
+
+def _refusals_of(model: str, calls, refused: dict[str, str]) -> None:
+    """Run each named call, keeping the ones that refuse and failing on the ones that break."""
+    for name, call in calls:
+        try:
+            call()
+        except _CRASHES as e:
+            pytest.fail(f"{model}.{name}() broke on a 190 instead of answering or refusing: "
+                        f"{type(e).__name__}: {e}")
+        except (FlukeRejected, ProtocolError, ValueError) as e:
+            assert str(e).strip(), f"{model}.{name}() refused without saying why"
+            refused[name] = str(e)
 
 
 @pytest.mark.parametrize("model", ["fluke190", "fluke190-2ch"])
@@ -182,23 +203,21 @@ def test_every_method_runs_on_190_profile(model, tmp_path, sim_time):
     never stores."""
     meter = meter_for(model)
     refused: dict[str, str] = {}
-    for name, call in _public_calls(meter, tmp_path):
-        try:
-            call()
-        except _CRASHES as e:
-            pytest.fail(f"{model}.{name}() broke on a 190 instead of answering or refusing: "
-                        f"{type(e).__name__}: {e}")
-        except (FlukeRejected, ProtocolError, ValueError) as e:
-            assert str(e).strip(), f"{model}.{name}() refused without saying why"
-            refused[name] = str(e)
+    _refusals_of(model, _public_calls(meter, tmp_path), refused)
+    # `power_off` last and on a fresh fake, because it works by switching the meter off: this simulated Series
+    # II has no `GD` on its table, so the meter's own explained refusal is what comes back.
+    _refusals_of(model, [("power_off", meter_for(model).power_off)], refused)
     # The refusals the profile itself decides, each naming what is missing rather than an index.
     assert "reads only its present setup" in refused["setup of a register"]
     assert "not yet supported" in refused["settings"]
     assert "TrendPlot is not on" in refused["trend"]
-    # `TA` and `CM` are the meter's own refusals, not ours: the 190 reference documents both for the family
-    # (pp. 16, 55) and the simulator has them on none of its table, so the bench may well answer them.
-    assert refused["force_trigger"].startswith("Fluke") and refused["clear_memory"].startswith("Fluke")
-    assert set(refused) == {"setup of a register", "settings", "trend", "force_trigger", "clear_memory"}
+    # `TA`, `CM` and `GD` are the meter's own refusals, not ours: the 190 reference documents all three for the
+    # family (pp. 16, 18, 55) and the simulator has them on none of its table, so the bench may well answer
+    # them. Either way they answer or refuse in words.
+    for name in ("force_trigger", "clear_memory", "power_off"):
+        assert refused[name].startswith("Fluke"), f"{name}: {refused[name]}"
+    assert set(refused) == {"setup of a register", "settings", "trend", "force_trigger", "clear_memory",
+                            "power_off"}
 
 
 # ---- the acquisition HOLD ------------------------------------------------------------------------------
@@ -235,13 +254,20 @@ def test_a_two_channel_series_ii_holds_the_same_way(sim_time):
 
 
 def test_a_123_is_never_held_and_cannot_be_frozen(sim_time):
-    """A 123 has no `HO` and no name for IS bit 8: it is never shown as held, and freezing it is refused in
-    words rather than by sending a command its manual does not have."""
+    """A 123 has no `HO` and no name for IS bit 8: it is never shown as held even when its status word has
+    that bit set, and freezing it is refused in words rather than by sending a command its manual does not
+    have."""
     with Fluke123.open(None, fake=True) as meter:
         assert meter.status().display_held is False
+        port = port_of(meter)
+        port.replies["IS"] = b"13672\r"               # the recorded 123 word, plus bit 8 as a Series II sets it
+        held = meter.status()
+        assert held.word == 13672
+        assert held.display_held is False             # the profile's `has_hold` decides, not the bit alone
+        assert "Instrument in HOLD" not in held.flags  # and a 123's own words give that bit no name
         with pytest.raises(ProtocolError, match="Fluke 123 has no HOLD"):
             meter.freeze()
-    assert "HO" not in port_of(meter).log
+    assert "HO" not in port.log
 
 
 def test_the_held_display_is_explained_once_for_every_layer():
@@ -251,24 +277,32 @@ def test_the_held_display_is_explained_once_for_every_layer():
 
 # ---- setup files ---------------------------------------------------------------------------------------
 
+# Every Series II identity in this file is one of this program's own simulators' - `sim190._SHAPES`, or an
+# `identity=` handed to `FakeFluke190Port` - never a recorded reply: no Series II has been read on hardware,
+# so which spelling of its type number its `ID` reply carries is an assumption, as
+# `profiles._series_190_ii_is` says. `Fluke-190-504` and `FLUKE 190-104` are simulated examples chosen only to
+# be two different members of the family, which is all the check here needs.
+
 def contents(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def test_a_190_setup_file_records_its_id_model(tmp_path):
-    """The family's members differ (a `FLUKE 190-104` is not a `Fluke-190-504`), so a saved block carries the
-    model field of the meter's own `ID` reply, which `model` and `firmware` cannot say."""
+    """The family's members differ, so a saved block carries the model field of the meter's own `ID` reply,
+    which `model` and `firmware` cannot say. What is stored is exactly what the meter sent, first field
+    verbatim."""
     with meter_for("fluke190") as meter:
         path = meter.save_setup(tmp_path / "bench")
     saved = contents(path)
-    assert saved["id_model"] == "Fluke-190-504"
+    assert saved["id_model"] == "Fluke-190-504"          # this simulator's own identity, unchanged
     assert saved["model"] == "Fluke 190 Series II"
     assert saved["firmware"] == "V01.02"
     assert saved["settings"] == {}                       # no setup map for this family: nothing decoded
 
 
 def test_a_190_setup_file_from_another_meter_of_the_family_is_refused(tmp_path, sim_time):
-    """Same profile, same firmware, a different meter: the block is not sent."""
+    """Same profile, same firmware, a different meter: the block is not sent. The two identities are simulated
+    (see the note above); the point is that they differ in the model field and nowhere else."""
     with meter_for("fluke190") as meter:
         path = meter.save_setup(tmp_path / "bench")
     other = meter_for("fluke190", identity="FLUKE 190-104;V01.02;2016-05-01;English")

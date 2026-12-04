@@ -71,8 +71,9 @@ class FlukeProfile:
     screen_text_in_setup: bool        # does its setup carry the readable words of the screen?
     id_model_in_setup: bool           # does a saved setup file record the model field of the meter's own `ID`
                                       # reply, and refuse to send a block whose field differs? For a family
-                                      # whose members differ from each other (a 190 Series II: `FLUKE 190-104`
-                                      # against `Fluke-190-504`), whose profile name cannot tell them apart.
+                                      # whose members differ from each other - a 190 Series II, whose profile
+                                      # name covers them all while its type numbers do not. Which spelling of
+                                      # those numbers a meter sends is `id_match`'s standing assumption.
 
 
 PROFILE_123 = FlukeProfile(
@@ -146,9 +147,11 @@ PROFILE_190_II = FlukeProfile(
     b_off_fallback=False,
     has_cv=False,                                           # no CV in the 190 reference: never asked
     screen_text_in_setup=False,                             # its setup nodes carry no readable screen words here
-    id_model_in_setup=True,                                 # the members of the family differ (p. 5: `Fluke-190-
-                                                            # 502', `Fluke-190-504'), and one profile name covers
-                                                            # them: the meter's own words say which it was
+    id_model_in_setup=True,                                 # p. 5 names the members `Fluke-190-502' and
+                                                            # `Fluke-190-504' and this one profile covers them:
+                                                            # the meter's own `ID' field says which meter a
+                                                            # block came from, however it spells the number
+                                                            # (`_series_190_ii_is` keeps that open)
 )
 
 

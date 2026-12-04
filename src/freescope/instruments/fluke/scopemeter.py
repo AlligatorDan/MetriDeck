@@ -171,9 +171,14 @@ class SetupBlock:
 
 
 def _id_model_field(field: str) -> str:
-    """A meter's own model field, in the one spelling a comparison can use. The `ID` reply writes a Series II
-    both ways - `FLUKE 190-104` and `Fluke-190-504` (190 reference p. 5) - and a saved file keeps whichever it
-    heard, so hyphen and space are the same separator and the case is the meter's own."""
+    """A meter's own model field, in the one spelling a comparison can use: case aside, and with hyphen and
+    space taken as the same separator.
+
+    **Which spelling a Series II puts on the wire is not verified on hardware.** The 2012 reference writes its
+    type numbers in prose (`Fluke-190-502', `Fluke-190-504', p. 5) and never prints a Series II `ID` reply,
+    which is why `profiles._series_190_ii_is` accepts either shape as an assumption to check on the bench.
+    This comparison is deliberately as forgiving as that identity check, so the first real `ID` reply settles
+    the spelling without anything here having to change."""
     return " ".join(field.replace("-", " ").upper().split())
 
 
@@ -247,9 +252,9 @@ class FlukeScopeMeter:
 
     @cached_property
     def id_model(self) -> str:
-        """The first field of the `ID` reply: what the meter calls itself, `FLUKE 190-104` or `Fluke-190-504`.
-        A family whose members differ from each other is saved and re-checked by that, because the profile's
-        name covers them all (`FlukeProfile.id_model_in_setup`)."""
+        """The first field of the `ID` reply: what the meter calls itself, `Fluke-190-504` for the simulated
+        one here. A family whose members differ from each other is saved and re-checked by that, because the
+        profile's name covers them all (`FlukeProfile.id_model_in_setup`)."""
         return self.identity.split(";")[0].strip()
 
     @cached_property
