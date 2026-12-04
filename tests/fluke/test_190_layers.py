@@ -1055,6 +1055,23 @@ def setup_block_with(port: FakeFluke190Port, node_id: int, data: bytes) -> bytes
     return bytes(out) + b"\r"
 
 
+def test_a_fluke_source_takes_its_units_from_the_profile_not_the_model_name():
+    """The unit a log labels a Fluke column with is the profile's to state: a profile that names a unit for a
+    reading gets it, whatever its model id, and one that names none claims none."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from freescope.instruments.fluke.profiles import PROFILE_123
+
+    stated = SimpleNamespace(profile=replace(PROFILE_190_II, reading_units={"R1": "V"}))
+    assert FlukeSource(stated, "bench190").units(["R1", "R2"]) == {"R1": "V", "R2": None}
+    unstated = SimpleNamespace(profile=replace(PROFILE_123, reading_units={}))
+    assert FlukeSource(unstated, "fluke123").units(["A.max_time"]) == {"A.max_time": None}
+    assert FlukeSource(SimpleNamespace(profile=PROFILE_123), "fluke123").units(
+        ["A.main", "A.max_time", "B.avg_time", "B.min_time"]) == {
+        "A.main": None, "A.max_time": "s", "B.avg_time": "s", "B.min_time": "s"}
+
+
 def journal_events(path: Path) -> list[dict]:
     """What a log's journal holds, as the events the sidecar repeats."""
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]

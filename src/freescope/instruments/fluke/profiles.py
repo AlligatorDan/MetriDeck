@@ -50,6 +50,8 @@ class FlukeProfile:
     minmax_trace: dict[str, int]      # ... and of its min/max record (empty: min/max capture refused)
     trend_trace: dict[str, int]       # ... and of its TrendPlot record
     reading_fields: dict[str, int]    # reading name -> QM number
+    reading_units: dict[str, str]     # reading name -> the unit it is always in; a reading not named here states
+                                      # none (a Series II slot's unit is its `QM` table's to say, at the meter)
 
     framing: Framing                  # the `#0` block framing of a QW/QS/QP reply: sample-block header and
                                       # length width, and the administration layout (`link.py`, `codec.py`)
@@ -89,6 +91,8 @@ PROFILE_123 = FlukeProfile(
                     for channel, first in (("A", 11), ("B", 21))
                     for i, name in enumerate(("main", "sub", "max", "avg", "min", "max_time", "avg_time",
                                               "min_time"))},
+    reading_units={f"{channel}.{name}": "s"        # seconds since midnight on the meter's clock
+                   for channel in ("A", "B") for name in ("max_time", "avg_time", "min_time")},
 
     framing="123",
     trend_tuple="minmax",
@@ -127,6 +131,7 @@ PROFILE_190_II = FlukeProfile(
     reading_fields={"R1": 11, "R2": 21, "R3": 31, "R4": 41},  # pp. 29-31: Series II measurement readings 1-4,
                                                               # named here by display slot: which input each slot
                                                               # reads is the meter's to say (`QM` with no numbers)
+    reading_units={},                                       # ... and so is the unit each slot is in
 
     framing="190",                                          # appendix F: 2-byte admin length, 4-byte sample length
     trend_tuple="min_avg_max",                              # p. 68: a TrendPlot step is a 16-bit triplet

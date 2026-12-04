@@ -53,7 +53,9 @@ class Source(Protocol):
         ...
 
     def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
-        """Each named reading as (value, reason); value None carries the reason it is missing."""
+        """Each named reading as (value, reason); value None carries the reason it is missing. A present value
+        may carry a note too - what the instrument said about that answer (a Fluke whose display is held: the
+        value may be frozen) - and the log journals it beside the value it keeps."""
         ...
 
     def snapshot(self) -> dict[str, str]:
@@ -186,12 +188,12 @@ class FlukeSource:
         """The unit of each named reading, from the model's own tables and with no traffic of its own, which
         is how a log may ask for its column labels before it has held anything (ruling L5).
 
-        A Fluke 123's `*_time` statistics are seconds since midnight on its clock, and it claims no unit for
-        its other readings: unchanged for it. A Series II's readings are its display slots R1-R4, and the unit
-        of a slot is whatever its `QM` slot table says the meter is measuring in - and asking that table is
-        instrument traffic, so no unit is claimed for them here."""
-        by_input_and_item = self.model == "fluke123"
-        return {name: "s" if by_input_and_item and name.endswith("_time") else None for name in readings}
+        The units are the profile's `reading_units`: a Fluke 123's `*_time` statistics are seconds since
+        midnight on its clock, and it claims no unit for its other readings - unchanged for it. A Series II's
+        readings are its display slots R1-R4, and the unit of a slot is whatever its `QM` slot table says the
+        meter is measuring in - and asking that table is instrument traffic, so its profile states none."""
+        stated = self._meter.profile.reading_units
+        return {name: stated.get(name) for name in readings}
 
     def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
         """Each named reading as (value, reason).

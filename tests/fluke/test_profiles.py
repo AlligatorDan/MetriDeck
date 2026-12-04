@@ -117,7 +117,7 @@ def test_profile_123_matches_plan_1_values():
     assert isinstance(profile, FlukeProfile)
     assert {field.name for field in dataclasses.fields(FlukeProfile)} == {
         "model_id", "display_name", "id_match", "inputs", "normal_trace", "minmax_trace", "trend_trace",
-        "reading_fields", "framing", "trend_tuple", "screen", "baud", "transfer_baud", "qs_registers",
+        "reading_fields", "reading_units", "framing", "trend_tuple", "screen", "baud", "transfer_baud", "qs_registers",
         "store_registers", "recall_holds", "has_hold", "trend_probe", "b_off_fallback", "has_cv",
         "screen_text_in_setup", "id_model_in_setup"}
     assert profiles.PROFILES[PROFILE_123.model_id] is PROFILE_123
@@ -131,6 +131,9 @@ def test_profile_123_matches_plan_1_values():
         (f"{channel}.{suffix}", first + i)
         for channel, first in (("A", 11), ("B", 21))
         for i, suffix in enumerate(READING_SUFFIXES)]
+    assert profile.reading_units == {f"{channel}.{suffix}": "s"  # a log's column unit: its clock's seconds
+                                     for channel in ("A", "B") for suffix in READING_SUFFIXES
+                                     if suffix.endswith("_time")}
     assert (profile.framing, profile.trend_tuple) == ("123", "minmax")
     assert profile.screen == (0, 240, 240)                       # QP format, then width and height
     assert (profile.baud, profile.transfer_baud) == ("switch", 19200)

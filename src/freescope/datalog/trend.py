@@ -374,7 +374,8 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     afterwards is not allowed to replace that one - so a half log is never left in the log folder for the
     Library to list."""
     profile = _profile(meter)
-    instrument = instrument or profile.model_id
+    if instrument is None:
+        instrument = profile.model_id
     wanted = _channels(channels, profile.inputs)
     started = _aware(pc_now())
     records, statistics, meter_now, pc_at_clock, identity, pc_repeats = _download(meter, wanted, pc_now,
