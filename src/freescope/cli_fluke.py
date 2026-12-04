@@ -790,6 +790,23 @@ def download(ctx, meter: Fluke123, channel, csv_path, log_channels, out_dir):
     _emit(ctx, data, "\n".join(lines))
 
 
+def _trend_statistics(meter: Fluke123) -> tuple[str, ...]:
+    """The TrendPlot statistics of the meter this command reached: the maximum, average and minimum of each
+    input and the moments they happened, which is what the 123's reading table names.
+
+    Only the names this meter's own reading table has are asked for, so a model that names its readings by
+    display slot (a Fluke 190 Series II's R1 to R4) is never handed the 123's statistic names - it has never
+    answered those, and its refusal through them would say nothing about it. What it has instead is named."""
+    names = tuple(name for name in _TREND_STATISTICS if name in meter.profile.reading_fields)
+    if names:
+        return names
+    slots = tuple(meter.profile.reading_fields)
+    joined = f"{', '.join(slots[:-1])} and {slots[-1]}" if len(slots) > 2 else " and ".join(slots)
+    raise ProtocolError(f"{meter.display_name} has no TrendPlot statistics to read: its readings are {joined}, "
+                        f"and which input each of those slots reads is the meter's to say; for those, "
+                        f"freescope-cli fluke readings")
+
+
 @trend.command()
 @_meter_command
 def stats(ctx, meter: Fluke123):
@@ -797,7 +814,7 @@ def stats(ctx, meter: Fluke123):
     seconds since midnight on the meter's clock)."""
     if not meter.trend_active():
         raise ProtocolError("TrendPlot is not on")
-    _show_readings(ctx, meter.readings(_TREND_STATISTICS))
+    _show_readings(ctx, meter.readings(_trend_statistics(meter)))
 
 
 # ---- screen --------------------------------------------------------------------------------------------

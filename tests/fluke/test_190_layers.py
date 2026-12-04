@@ -13,6 +13,7 @@ runs `freescope-cli` in this process against one of those services, with its des
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import time
@@ -22,11 +23,14 @@ import pytest
 from click.testing import CliRunner
 
 from freescope.cli import main as cli_main
-from freescope.datalog.sources import capture_available
+from freescope.datalog.sources import FlukeSource, capture_available
+from freescope.datalog.trend import save_trend_log
 from freescope.errors import FlukeRejected, Preempted, ProtocolError, ScopeTimeout, ServiceGone
 from freescope.instruments import registry
-from freescope.instruments.fluke import Fluke123
+from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke import link as link_module
+from freescope.instruments.fluke import sim190
+from freescope.instruments.fluke.codec import parse_setup
 from freescope.instruments.fluke.link import SerialLink
 from freescope.instruments.fluke.profiles import PROFILE_190_II, PROFILE_190_II_2CH
 from freescope.instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
@@ -497,19 +501,21 @@ def fake_fluke_service(monkeypatch):
 
     started: list = []
 
-    def make(shape: str | None, extra: tuple[InstrumentConfig, ...] = ()) -> object:
+    def make(shape: str | None, extra: tuple[InstrumentConfig, ...] = (), *, mode: str = "scope") -> object:
         if shape is None:
             monkeypatch.delenv(_FAKE190_ENV, raising=False)
         else:
             monkeypatch.setenv(_FAKE190_ENV, shape)
         arguments = service_app._instruments(fake=True)
-        if extra:
+        if extra or mode != "scope":
             # a slot under an id of its own, which is what a service's instrument list can hold and the
-            # registry never can: the 190 fake answers it because the fake is chosen by the slot's model
+            # registry never can: the 190 fake answers it because the fake is chosen by the slot's model.
+            # `mode` is what that simulated Series II is doing: "trend" gives its TrendPlot traces a record
+            # to download, which the slot's default "scope" mode has none of.
             arguments["instruments"] = [*arguments["instruments"], *extra]
             served = arguments["open_fluke_link"]
             arguments["open_fluke_link"] = lambda config: (
-                fake_link(model=config.model) if config.model in ("fluke190", "fluke190-2ch")
+                fake_link(model=config.model, mode=mode) if config.model in ("fluke190", "fluke190-2ch")
                 else served(config))
         service = ScopeService(lambda resource, ms: FakeTransport(), idle_s=None, endpoint_dir=service_dir(),
                                **arguments)
@@ -817,20 +823,19 @@ def test_the_cli_says_when_the_meter_display_is_held(service_with_held_190, tmp_
 
 # ---- fix round 1 (review r0): measure/watch, --fake, advisory HOLD, unchanged 123 help ----------------------
 
-def watching_links(monkeypatch) -> list:
-    """Every simulated meter a service opened during the test: a spy on `sim190.fake_link` that must be
-    patched before the service starts, because the service asks for the link factory when it builds."""
-    from freescope.instruments.fluke import sim190
-
+def watching_links(monkeypatch, module=sim190) -> list:
+    """Every simulated meter a service opened during the test: a spy on `sim190.fake_link` (or on
+    `sim123.fake_link`) that must be patched before the service starts, because the service asks for the link
+    factory when it builds."""
     opened: list = []
-    real = sim190.fake_link
+    real = module.fake_link
 
     def watching(*args, **kwargs):
         link = real(*args, **kwargs)
         opened.append(link._port)
         return link
 
-    monkeypatch.setattr(sim190, "fake_link", watching)
+    monkeypatch.setattr(module, "fake_link", watching)
     return opened
 
 
@@ -1022,3 +1027,262 @@ def test_a_190_input_error_names_the_inputs_it_has_or_the_combination_rule(fake_
         assert "once" in combination.stderr and "order" in combination.stderr
 
     assert run_cli("-i", "fluke190", "fluke", "capture", "AC").exit_code == 0   # a subset, in order
+
+
+# ---- logging and the TrendPlot export follow the meter (slice 3c) -----------------------------------------
+
+FROZEN_NOTE = "display held: value may be frozen"      # the plan's words for a held Series II's logged value
+TREND_HEADER_123 = ["time", "elapsed_s", "fluke123.A.min [V]", "fluke123.A.max [V]",
+                    "fluke123.B.min [V]", "fluke123.B.max [V]"]
+
+
+def trend_header_190(inputs: str, instrument: str = "fluke190") -> list[str]:
+    """The export's columns for a Series II: the recording it has, which is a minimum and a maximum per
+    step, each named by the instrument that made it. Its reading table has no statistic, so no statistic
+    column is written - empty or otherwise."""
+    return ["time", "elapsed_s", *[f"{instrument}.{letter}.{stat} [V]"
+                                   for letter in inputs for stat in ("min", "max")]]
+
+
+def setup_block_with(port: FakeFluke190Port, node_id: int, data: bytes) -> bytes:
+    """The simulated Series II's setup block with one node's data replaced and its checksums fixed: the setup
+    change a 190 log can only see as bytes, because no Series II setup node is decoded here."""
+    out = bytearray(b"#0")
+    for node in parse_setup(port.setup):
+        payload = data if node.id == node_id else node.data
+        out += bytes([0xA0 if node.last else 0x20, node.id]) + len(payload).to_bytes(2, "big")
+        out += payload + bytes([sum(payload) & 0xff])
+    return bytes(out) + b"\r"
+
+
+def journal_events(path: Path) -> list[dict]:
+    """What a log's journal holds, as the events the sidecar repeats."""
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_a_fluke_source_names_the_meter_it_was_given(sim_time):
+    """A log's source says which meter it is, and what unit each reading has, from that meter's own profile
+    rather than the 123's table. A Series II's readings are its display slots: their unit is what its `QM` slot
+    table says, and a log reads its column units with no traffic at all (ruling L5), so no unit is claimed for
+    them. A 123's model and units are what they always were, whatever id it is logged under."""
+    for model in ("fluke190", "fluke190-2ch"):
+        with meter_for(model) as meter:
+            source = FlukeSource(meter, "bench190")
+            assert source.model == model
+            assert source.units(["R1", "R4"]) == {"R1": None, "R4": None}
+            assert source.read(["R1", "R2"]) == {"R1": (1.0, None), "R2": (2.0, None)}
+
+    with Fluke123(sim123.fake_link()) as meter:
+        source = FlukeSource(meter, "fluke123-2")
+        assert source.model == "fluke123"
+        assert source.units(["A.main", "A.max_time"]) == {"A.main": None, "A.max_time": "s"}
+        value, reason = source.read(["A.main"])["A.main"]
+        assert value == pytest.approx(0.361) and reason is None
+
+
+def test_190_log_snapshot_detects_setup_change(sim_time):
+    """A Series II's setup is not decoded, so its log snapshot is the one thing that says whether it changed:
+    the sha256 of the raw `QS` reply, with no decoded settings and no setup text beside it. A 123's snapshot
+    carries its settings, its text and every raw node, exactly as it did."""
+    with meter_for("fluke190") as meter:
+        source = FlukeSource(meter, "fluke190")
+        before = source.snapshot()
+        assert before == {"setup sha256": hashlib.sha256(meter.setup().raw).hexdigest()}
+
+        port = port_of(meter)
+        port.setup = setup_block_with(port, 130, b"SCOPE 2.0V 100us")      # one byte, in a node nothing maps
+        after = source.snapshot()
+        assert list(after) == ["setup sha256"]
+        assert after["setup sha256"] == hashlib.sha256(meter.setup().raw).hexdigest()
+        assert after != before
+
+    with meter_for("fluke190-2ch") as meter:
+        snap = FlukeSource(meter, "fluke190-2ch").snapshot()
+        assert list(snap) == ["setup sha256"] and "setup text" not in snap
+
+    with Fluke123(sim123.fake_link()) as meter:
+        snap = FlukeSource(meter, "fluke123").snapshot()
+        assert snap["setup text"] and snap["A"] == "on" and snap["setup node 120"] == "0000"
+        assert "setup sha256" not in snap
+
+
+def test_190_trend_export_columns(tmp_path):
+    """A Series II's TrendPlot is exported per input with the instrument id in front of every column: A to D
+    on the four-channel meter and A/B only on the two-channel one (R5). The 123's pairs keep their
+    `instrument.channel.min [unit]` columns, and its refusals keep their words."""
+    with meter_for("fluke190", mode="trend") as meter:
+        path = save_trend_log(meter, "ABCD", tmp_path)
+
+    rows = csv_rows(path)
+    assert rows[0] == trend_header_190("ABCD")
+    assert len(rows) - 1 == 4                                   # three filled steps and the one not filled
+    assert all(len(row) == len(rows[0]) for row in rows)
+    # the fake's steps are (-2,3,0.5), (-1,1,0.1), (-0.5,0.5,0) V and one it never filled
+    assert [row[2] for row in rows[1:]] == ["-2.0", "-1.0", "-0.5", ""]
+    assert [row[3] for row in rows[1:]] == ["3.0", "1.0", "0.5", ""]
+    meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert list(meta["channels"]) == ["A", "B", "C", "D"]
+    assert meta["instruments"]["fluke190"]["model"] == "fluke190"
+    assert meta["stats"] == {}                                  # no statistic this profile provides
+
+    two_ch = tmp_path / "2ch"
+    with meter_for("fluke190-2ch", mode="trend") as meter:
+        path = save_trend_log(meter, "AB", two_ch)
+        assert csv_rows(path)[0] == trend_header_190("AB", instrument="fluke190-2ch")
+        with pytest.raises(ValueError, match='channels must be "A", "B" or "AB", not'):
+            save_trend_log(meter, "ABC", two_ch)                # no input C to download
+
+    with meter_for("fluke190", mode="trend") as meter:
+        subset = tmp_path / "ac"
+        path = save_trend_log(meter, "AC", subset)
+    assert csv_rows(path)[0] == trend_header_190("AC")          # a subset, in the meter's order
+
+
+def test_a_123_trend_log_export_is_unchanged(monkeypatch, tmp_path):
+    """The 123's TrendPlot log is byte for byte what it was: the same columns, the same statistic names and
+    values in its sidecar, and its meter still named `fluke123` there. Only a Series II's export differs."""
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    result = run_cli("--fake", "fluke", "trend", "download", "--log", "AB", "--out", str(tmp_path))
+    assert result.exit_code == 0, result.output
+
+    csv_path = sorted(tmp_path.glob("*.csv"))[0]
+    rows = csv_rows(csv_path)
+    assert rows[0] == TREND_HEADER_123
+    assert len(rows) - 1 >= 240
+    meta = json.loads(csv_path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["instruments"]["fluke123"]["model"] == "fluke123"
+    assert list(meta["stats"]["A"]) == ["max", "avg", "min"]
+    assert meta["stats"]["B"]["max"]["value"] == pytest.approx(4.947)
+
+
+def test_cli_trend_download_logs_the_simulated_190(fake_fluke_service, tmp_path):
+    """`freescope-cli -i fluke190 fluke trend download --log ABCD` reaches the service's simulated Series II
+    and exports it: the arguments follow its four inputs, and the log's columns name the slot it came from,
+    instead of the command refusing through the 123's channel names."""
+    fake_fluke_service("1", mode="trend")
+    logs = tmp_path / "logs"
+
+    result = run_cli("--json", "-i", "fluke190", "fluke", "trend", "download", "--log", "ABCD",
+                     "--out", str(logs))
+    assert result.exit_code == 0, result.output
+
+    data = json.loads(result.stdout)
+    assert data["channels"] == "ABCD"
+    csv_path = Path(data["log"])
+    assert csv_rows(csv_path)[0] == trend_header_190("ABCD")
+    assert json.loads(csv_path.with_suffix(".json").read_text(encoding="utf-8"))["instruments"] == {
+        "fluke190": {"model": "fluke190", "identity": "Fluke-190-504;V01.02;2016-05-01;English",
+                     "settings_at_start": {}}}
+
+
+def test_the_service_190_slot_records_no_trend_by_default(fake_fluke_service, tmp_path):
+    """What the export says when the simulated Series II has made no record: the service's 190 slot is built
+    in its `scope` mode, so the command refuses the way it refuses on a meter whose TrendPlot is off, and the
+    test fixture's `mode="trend"` is what gives the download above something to export."""
+    fake_fluke_service("1")
+    refused = run_cli("-i", "fluke190", "fluke", "trend", "download", "--log", "ABCD",
+                      "--out", str(tmp_path / "refused"))
+    assert refused.exit_code != 0
+    assert "TrendPlot is not on" in refused.stderr
+    assert not (tmp_path / "refused").exists()
+
+
+def test_trend_stats_of_a_190_say_it_has_none(fake_fluke_service):
+    """A Series II's reading table has no per-input statistics to read, so `trend stats` says that, and names
+    the readings it does have, instead of refusing with the 123's statistic names."""
+    fake_fluke_service("1", mode="trend")
+    result = run_cli("-i", "fluke190", "fluke", "trend", "stats")
+    assert result.exit_code != 0
+    assert "no TrendPlot statistics" in result.stderr
+    assert "R1, R2, R3 and R4" in result.stderr and "fluke readings" in result.stderr
+    assert "unknown reading" not in result.stderr
+
+
+def test_a_123_trend_stats_are_unchanged(fake_fluke_service, monkeypatch):
+    """The same command on a 123 still answers its six statistics per input: the 190's refusal is not a rule
+    that reached back into the 123's path."""
+    fake_fluke_service("1")
+    refused = run_cli("-i", "fluke123", "fluke", "trend", "stats")
+    assert refused.exit_code != 0                               # the slot's 123 is not trend-recording
+    assert "TrendPlot is not on" in refused.stderr
+
+    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    ok = run_cli("--fake", "fluke", "trend", "stats")
+    assert ok.exit_code == 0, ok.output
+    assert [line.split()[0] for line in ok.stdout.splitlines() if line.strip()] == [
+        f"{channel}.{item}" for channel in "AB" for item in ("max", "avg", "min", "max_time", "avg_time",
+                                                             "min_time")]
+    assert all("--" not in line for line in ok.stdout.splitlines())
+
+
+def test_a_held_190s_log_row_carries_the_frozen_note(fake_fluke_service, tmp_path):
+    """The log-row part of the brief's `test_hold_state_visible_and_cleared`: while the Series II's display is
+    held, every value the log records is recorded with the note that it may be a frozen one, and the value is
+    still there. Once `arm` (AT) has run the meter again the note is gone."""
+    service = fake_fluke_service("1")
+    held_meter = FlukeScopeMeter.connect(instrument="fluke190", name="3c", share=True)
+    try:
+        held_meter.freeze()                         # HO: the meter on the bench is left frozen
+    finally:
+        held_meter.close()
+    assert service.status_v2()["instruments"]["fluke190"]["holder"] is None
+    assert HELD_MESSAGE in run_cli("-i", "fluke190", "fluke", "status").stderr
+
+    held = tmp_path / "held"
+    result = run_cli("log", "--read", "fluke190:R1", "--rows", "2", "--out", str(held))
+    assert result.exit_code == 0, result.output
+    rows = csv_rows(sorted(held.glob("*.csv"))[0])
+    assert [float(row[-1]) for row in rows[1:]] == [1.0, 1.0]   # the value is recorded, held or not
+    events = journal_events(sorted(held.glob("*.events.jsonl"))[0])
+    notes = [event for event in events if event["kind"] == "error"]
+    assert [event["reading"] for event in notes] == ["fluke190.R1", "fluke190.R1"]
+    assert all(event["reason"] == FROZEN_NOTE for event in notes)
+    sidecar = json.loads(sorted(held.glob("*.json"))[0].read_text(encoding="utf-8"))
+    assert [event["reason"] for event in sidecar["recent"]["error"]] == [FROZEN_NOTE, FROZEN_NOTE]
+    assert FROZEN_NOTE in result.stderr
+
+    running = FlukeScopeMeter.connect(instrument="fluke190", name="3c", share=True)
+    try:
+        running.arm()                               # AT: running again, so nothing is frozen
+    finally:
+        running.close()
+    armed = tmp_path / "armed"
+    after = run_cli("log", "--read", "fluke190:R1", "--rows", "1", "--out", str(armed))
+    assert after.exit_code == 0, after.output
+    assert [float(row[-1]) for row in csv_rows(sorted(armed.glob("*.csv"))[0])[1:]] == [1.0]
+    assert not [event for event in journal_events(sorted(armed.glob("*.events.jsonl"))[0])
+                if event["kind"] == "error"]
+    assert FROZEN_NOTE not in after.stderr
+
+
+def test_a_190_whose_status_refuses_is_logged_without_a_note(fake_fluke_service, monkeypatch, tmp_path):
+    """The frozen-value check is advisory, as the CLI's and the panel's are: a status word that is refused or
+    garbled adds no note, and the row is logged as it was."""
+    fake_fluke_service("1")
+    asked = broken_first_status(monkeypatch)
+
+    out = tmp_path / "logs"
+    result = run_cli("log", "--read", "fluke190:R1", "--rows", "1", "--out", str(out))
+    assert result.exit_code == 0, result.output
+    assert len(asked) == 1
+    assert [float(row[-1]) for row in csv_rows(sorted(out.glob("*.csv"))[0])[1:]] == [1.0]
+    assert not [event for event in journal_events(sorted(out.glob("*.events.jsonl"))[0])
+                if event["kind"] == "error"]
+    assert FROZEN_NOTE not in result.stderr
+
+
+def test_a_123_log_asks_its_meter_no_status_question(fake_fluke_service, monkeypatch, tmp_path):
+    """A 123 has no acquisition HOLD to look for, so a log of one sends exactly the commands it always sent:
+    the link's own one `IS`, then the setup and the reading of each row - never one status word per row."""
+    opened = watching_links(monkeypatch, sim123)
+    fake_fluke_service(None)
+
+    out = tmp_path / "logs"
+    result = run_cli("log", "--read", "fluke123:A.main", "--rows", "2", "--out", str(out))
+    assert result.exit_code == 0, result.output
+    assert [float(row[-1]) for row in csv_rows(sorted(out.glob("*.csv"))[0])[1:]] == [0.361, 0.361]
+    assert opened, "the log never opened the simulated 123"
+    assert [port.log for port in opened] == [["ID", "PC 19200", "IS",           # the service opening its slot
+                                              "QS",                             # the startup snapshot
+                                              "QS", "QM 11",                    # row 0
+                                              "QS", "QM 11"]]                   # row 1

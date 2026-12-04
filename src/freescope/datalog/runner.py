@@ -406,6 +406,12 @@ class LogRunner:
                 if value is None:
                     self._stage("error", {"row": row, "reading": ref.column,
                                           "reason": reason or "no reading"})
+                elif reason:
+                    # the instrument answered this cell and said something about the answer with it - a Fluke
+                    # whose display is held may be answering a frozen value. The number is in the row; what the
+                    # instrument said about it belongs in the journal and the sidecar beside it, the same way a
+                    # missing value's reason is recorded.
+                    self._stage("error", {"row": row, "reading": ref.column, "reason": reason})
                 values[ref] = value
         return values
 
