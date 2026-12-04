@@ -9,7 +9,9 @@ moved onto this computer's clock. The sidecar always says which of the two a row
 apart the clocks were (`meter_minus_pc_s`), and each channel's own `meter_start` and `step_s`, so a reader can
 redo the arithmetic. A record whose stamp the meter could not read has no clock reference at all: its rows come
 after the timed ones, timed from their own first sample with the time column left empty, and the sidecar marks
-that channel `"times": "relative"`.
+that channel `"times": "relative"`. A model whose reference does not relate a record's stamp to its sample grid
+(a Fluke 190 Series II, profile `trend_stamp_is_end` False) has no such reference either: every one of its
+channels is relative, and the sidecar's `time_note` says in one sentence why no absolute times are available.
 
 One `meter.hold()` covers the whole download - both records, the statistics, the meter's clock and this
 computer's clock read right after it - so no other program's command comes between them. The clock is read
@@ -153,6 +155,16 @@ def _clock_reason(meter_minus_pc_s: float, pc_repeats: bool) -> str | None:
     if abs(meter_minus_pc_s) > _SYNC_TOLERANCE_S:
         return f"the meter clock is off by {_duration(meter_minus_pc_s)}"
     return None
+
+
+def _no_absolute_times(profile: FlukeProfile) -> str:
+    """One sentence, for the journal, the sidecar's `time_note` and the caller's notice, on why this log has
+    no absolute times at all: the meter's own reference does not say where a TrendPlot record's stamp sits on
+    its sample grid (review I4 - the 2012 Series II reference, p. 67, defines the stamp's fields but never
+    that relation, while the stamp-minus-steps rule was measured on a 123 bench). The export will not invent
+    a first-step date the meter never claimed, so it times each input from its own first step."""
+    return (f"{profile.display_name} does not say how a TrendPlot record's time stamp relates to its sample "
+            f"grid, so this log invents no absolute dates: times are relative to each input's first step")
 
 
 def _input_combinations(inputs: tuple[str, ...]) -> frozenset[str]:
@@ -386,7 +398,14 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     meter_minus_pc_s = (meter_now - _face(pc_at_clock)).total_seconds()
     reason = _clock_reason(meter_minus_pc_s, pc_repeats)
     synced = reason is None
-    notice = None if reason is None else f"{reason}; times are the meter's"
+    # A meter whose profile does not place a record's stamp at the end of its filled grid (`trend_stamp_is_end`
+    # False, review I4) has no absolute times to move or keep: the sentence saying why joins the clock notice
+    # and stands as this log's `time_note` even when the two clocks agree. A 123's notice is what it was.
+    no_absolute = None if profile.trend_stamp_is_end else _no_absolute_times(profile)
+    said_reasons = [f"{reason}; times are the meter's"] if reason is not None else []
+    if no_absolute is not None:
+        said_reasons.append(no_absolute)
+    notice = "; ".join(said_reasons) if said_reasons else None
 
     # Each column is named by the instrument this recording came from and by the meter's own letter for the
     # input it holds. What a column can hold is what this model's TrendPlot has: a minimum and a maximum per
@@ -458,6 +477,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                                        **({} if records[channel].meter_start is not None else {"times": "relative"})}
                              for channel in wanted},
                 "time_source": "pc" if synced else "meter", "time_reason": reason,
+                **({} if no_absolute is None else {"time_note": no_absolute}),
                 "meter_minus_pc_s": meter_minus_pc_s,
                 "meter_clock": meter_now.isoformat(),
                 "stats": _stat_block(profile, statistics, records, meter_now, pc_at_clock, synced),

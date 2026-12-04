@@ -13,6 +13,7 @@ at teardown; `launch.start_service` is patched to refuse, so nothing can spawn t
 Nothing opens a serial port, a real service, %APPDATA%\freescope or Documents\FreeScope."""
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -34,7 +35,12 @@ from freescope.instruments.fluke.scopemeter import HELD_MESSAGE  # noqa: E402
 from freescope.instruments.registry import InstrumentConfig  # noqa: E402
 from freescope.waveform import Capture, Trace  # noqa: E402
 
-from fluke.test_190_layers import no_meter_pauses  # noqa: E402
+from fluke.test_190_layers import (  # noqa: E402
+    TREND_HEADER_123,
+    csv_rows,
+    no_meter_pauses,
+    trend_header_190,
+)
 
 from .test_fluke_panel import StubFlukeWorker, menu_action, until  # noqa: E402
 from .test_instruments_page import StubCaptureTab  # noqa: E402
@@ -105,6 +111,41 @@ def held_190_service(monkeypatch, tmp_path):
     service.start()
     try:
         yield service, port
+    finally:
+        service.stop()
+
+
+@pytest.fixture
+def trend_190_service(monkeypatch, tmp_path):
+    """`fake_190_service`'s instruments with both simulated Flukes in TrendPlot mode: the 190's TrendPlot
+    traces hold a record to download (the `mode="trend"` knob `test_190_layers.py`'s trend-download test
+    uses), and the 123's decoded settings say its TrendPlot is on - so one service answers both halves of
+    the review I1 panel test."""
+    from freescope.fake import FakeTransport
+    from freescope.instruments.fluke import sim123, sim190
+    from freescope.service import app as service_app, launch
+    from freescope.service.server import ScopeService
+
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "service"))
+    monkeypatch.setattr(launch, "start_service", _refuse_start)
+    no_meter_pauses(monkeypatch)
+    monkeypatch.setenv("FREESCOPE_FAKE_FLUKE190", "1")
+    arguments = service_app._instruments(fake=True)
+    served = arguments["open_fluke_link"]
+
+    def open_link(config: InstrumentConfig):
+        if config.model == "fluke190":
+            return sim190.fake_link(model="fluke190", mode="trend")
+        if config.model == "fluke123":
+            return sim123.fake_link(mode="trend")
+        return served(config)
+
+    arguments["open_fluke_link"] = open_link
+    service = ScopeService(lambda resource, ms: FakeTransport(), idle_s=None,
+                           endpoint_dir=tmp_path / "service", **arguments)
+    service.start()
+    try:
+        yield service
     finally:
         service.stop()
 
@@ -255,7 +296,9 @@ def test_a_status_that_refuses_shows_no_hold(qtbot, library, held_190_service, m
     qtbot.addWidget(panel)
     try:
         panel.refresh_button.click()
-        until(qtbot, lambda: panel.reading_values().get("R1") not in (None, ""), timeout=10000)
+        # Wait for both halves of the refresh, not just the readings: the status word is read after them, and
+        # under a loaded test run the readings can reach this window before that read has even started.
+        until(qtbot, lambda: asked and panel.reading_values().get("R1") not in (None, ""), timeout=10000)
         assert panel.held_label.isHidden()                          # a failed check claims nothing
         assert asked and port.in_hold is True                       # nothing was cleared by it
     finally:
@@ -295,6 +338,89 @@ def test_a_refused_status_withdraws_an_earlier_hold_claim(qtbot, library, held_1
         assert panel.reading_values().get("R1") not in (None, "")
     finally:
         monkeypatch.setattr(FlukeScopeMeter, "status", real)
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+# ---- "Download recording" follows the meter (review I1) -------------------------------------------------
+
+def test_190_panel_download_recording_saves_a_log_with_the_190_columns(qtbot, library, trend_190_service,
+                                                                       tmp_path):
+    """Review I1 end to end: a 190 panel decodes no 123 settings, so "Download recording" is enabled by the
+    meter's own TrendPlot probe, read on Refresh through the worker. Clicking it asks for the profile's four
+    inputs, and the worker saves the recording as a log with the 190's columns - and, since review I4, with
+    times relative to each input's first step and the sidecar saying why."""
+    worker = FlukeWorker(FLUKE190).start()
+    panel = FlukePanel(FLUKE190, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    try:
+        assert not panel.trend_log_button.isEnabled()           # nothing read from the meter yet
+        assert "Read the meter first" in panel.trend_log_button.toolTip()
+        panel.refresh_button.click()
+        until(qtbot, lambda: panel.trend_log_button.isEnabled(), timeout=20000)
+        assert panel.setting_values() == {}                     # still no decoded settings anywhere
+        assert panel.last_failure is None
+
+        panel.trend_log_button.click()
+        until(qtbot, lambda: any("saved as a log" in m for m in panel.messages), timeout=60000)
+        logs = list((tmp_path / "logs").glob("*.csv"))
+        assert len(logs) == 1
+        rows = csv_rows(logs[0])
+        assert rows[0] == trend_header_190("ABCD")              # the 190's columns, all four inputs
+        assert all(row[0] == "" for row in rows[1:])            # I4: no absolute date invented
+        meta = json.loads(logs[0].with_suffix(".json").read_text(encoding="utf-8"))
+        assert "relative to each input's first step" in meta["time_note"]
+        assert panel.last_failure is None
+        assert panel.trend_log_button.isEnabled()               # ready for the next download
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_190_panel_download_stays_disabled_while_the_meter_records_nothing(qtbot, library, fake_190_service,
+                                                                           tmp_path):
+    """The probe says no too: the service's 190 slot in its `scope` mode answers `trend_active()` False, and
+    a Refresh keeps the button disabled with the reason in its tooltip - a meter recording nothing is not
+    worth asking for, exactly the 123's rule, reached through the meter's own question."""
+    worker = FlukeWorker(FLUKE190).start()
+    panel = FlukePanel(FLUKE190, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    try:
+        panel.refresh_button.click()
+        # Wait for the answer itself rather than for the readings: while the refresh is still running the tip
+        # says the meter is busy, and only the paint after it says what the meter told us.
+        until(qtbot, lambda: "TrendPlot is off" in panel.trend_log_button.toolTip(), timeout=20000)
+        assert not panel.trend_log_button.isEnabled()
+        assert panel.reading_values().get("R1") not in (None, "")   # the probe changed nothing else
+        assert panel.last_failure is None
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_the_123s_download_button_still_follows_its_decoded_settings(qtbot, library, trend_190_service,
+                                                                     tmp_path):
+    """The 123's path is untouched by I1: its Refresh decodes settings and never probes, the button follows
+    the decoded `TrendPlot` entry, and its click downloads `AB` as a log with the 123's columns and its
+    absolute meter-clock times - no `time_note`, because the 123's stamp-minus-steps rule stands."""
+    worker = FlukeWorker(InstrumentConfig("fluke123", "fluke123", "FAKE")).start()
+    panel = FlukePanel(InstrumentConfig("fluke123", "fluke123", "FAKE"), library, worker,
+                       logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    try:
+        panel.refresh_button.click()
+        until(qtbot, lambda: panel.trend_log_button.isEnabled(), timeout=20000)
+        assert panel.setting_values().get("TrendPlot") == "on"   # its decoded settings, as ever
+
+        panel.trend_log_button.click()
+        until(qtbot, lambda: any("saved as a log" in m for m in panel.messages), timeout=60000)
+        logs = list((tmp_path / "logs").glob("*.csv"))
+        assert len(logs) == 1
+        assert csv_rows(logs[0])[0] == TREND_HEADER_123         # the 123's columns, as ever
+        meta = json.loads(logs[0].with_suffix(".json").read_text(encoding="utf-8"))
+        assert "time_note" not in meta                          # I4 left the 123's export alone
+        assert panel.last_failure is None
+    finally:
         assert worker.shutdown(5.0) is True
         panel.shutdown()
 

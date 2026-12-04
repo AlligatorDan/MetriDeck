@@ -129,8 +129,10 @@ class TrendRecord:
     channel: str                    # "A" or "B"
     unit: str
     step_s: float                   # seconds per pair
-    # Meter-clock time of the first pair (None if the stamp is unreadable); that clock may never have been
-    # set. Derived: the meter stamps a record with the time of its newest pair (on the bench the stamp
+    # Meter-clock time of the first pair (None if the stamp is unreadable, or if the model's profile says its
+    # stamp is not the end of its filled grid - `FlukeProfile.trend_stamp_is_end`, False for a Fluke 190
+    # Series II, whose reference never relates the stamp to the grid). That clock may never have been set.
+    # Derived for a 123: the meter stamps a record with the time of its newest pair (on the bench the stamp
     # matched the meter clock at download), so this is meter_stamp - filled pairs x step_s.
     meter_start: datetime | None
     minimum: np.ndarray             # float; NaN (at both ends) where the meter has no value
@@ -714,7 +716,13 @@ class FlukeScopeMeter:
         filled_steps = not_marker.any(axis=1) if self.profile.trend_tuple == "min_avg_max" else not_marker.all(axis=1)
         populated = np.flatnonzero(filled_steps)
         last = int(populated[-1]) + 1 if len(populated) else 0
-        start = admin.stamp - timedelta(seconds=last * admin.x_resolution) if admin.stamp else None
+        # Only a model whose stamp marks the end of its filled grid (`trend_stamp_is_end`: measured on a 123
+        # bench) gets a derived first-step time. The 2012 Series II reference defines the stamp's fields
+        # (p. 67) but never says how the stamp relates to the sample grid, so for that family the raw stamp
+        # is kept and no start is invented (review I4); the export times such a record from each input's own
+        # first step instead.
+        start = (admin.stamp - timedelta(seconds=last * admin.x_resolution)
+                 if admin.stamp and self.profile.trend_stamp_is_end else None)
         return TrendRecord(channel, admin.y_unit, admin.x_resolution, start,
                            minimum=minimum, maximum=maximum, meter_stamp=admin.stamp)
 

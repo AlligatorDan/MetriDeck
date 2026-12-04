@@ -168,6 +168,9 @@ class FlukeWorker(QObject):
     captured = Signal(object, dict, object)  # Capture, the settings at that moment, the caller's tag
     capture_skipped = Signal(object, str)    # the tag, and why the meter was not free in time
     capture_failed = Signal(object, str)     # the tag, and what the meter said when it refused the capture
+    trend = Signal(bool)                     # whether the meter says its TrendPlot is recording: a model
+                                             # that decodes no setup (a Fluke 190 Series II) answers that
+                                             # question itself, on each Refresh (review I1)
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
     trend_log_saved = Signal(str)            # the CSV of a TrendPlot recording saved as a log
@@ -565,12 +568,17 @@ class FlukeWorker(QObject):
         answering perfectly, and its "Sync meter clock" bar never appears.
 
         A meter whose model decodes no setup - a Fluke 190 Series II - is not asked for one: it refuses that
-        question, and a refusal here would take the identity, the readings and the clock down with it."""
+        question, and a refusal here would take the identity, the readings and the clock down with it. What
+        it is asked instead, on its own terms, is whether its TrendPlot is recording (`trend_active()`,
+        through the profile's own probe): that is what lets its panel offer a recording download (review I1).
+        A 123 is not asked that - its decoded settings have always said, and its traffic stays as it was."""
         def act() -> None:
             meter = self._ensure()
             self._emit(self.identity, meter.identity)
             if self.model.decodable_setup:
                 self._emit(self.settings, meter.settings())
+            else:
+                self._emit(self.trend, meter.trend_active())
             self._emit(self.readings, meter.readings())
             self._emit(self.clock, meter.clock())
             self._note_held(meter)

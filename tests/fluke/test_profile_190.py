@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -431,8 +431,9 @@ def test_190_trend_triplets_and_markers():
     assert record.maximum[:2].tolist() == pytest.approx([3.0, 1.0])
     assert np.isnan(record.minimum[2]) and np.isnan(record.maximum[2])       # the step it has not filled
     assert record.step_s == pytest.approx(1e-3)
-    assert record.meter_stamp == datetime(2012, 3, 14, 10, 11, 12)
-    assert record.meter_start == datetime(2012, 3, 14, 10, 11, 11, 998000)   # two filled steps to the stamp
+    assert record.meter_stamp == datetime(2012, 3, 14, 10, 11, 12)           # the raw stamp, kept as sent
+    assert record.meter_start is None   # review I4: the reference (p. 67) never relates that stamp to the
+                                        # sample grid, so no first-pair time is invented for a Series II
 
 
 def test_the_simulator_s_trend_record_is_read_by_value_not_by_place():
@@ -481,18 +482,19 @@ def test_a_trend_step_with_one_unusable_value_keeps_its_other_two():
     assert np.isnan(record.minimum[2]) and np.isnan(record.maximum[2])
 
 
-def test_a_last_trend_step_with_one_marker_still_ends_the_time_grid():
-    """A step that gives a minimum and maximum is a filled step for the time grid too: a record whose last step
-    has a marker in one of its three values starts where the same record with that step whole starts, not one
-    interval later (re-review r2)."""
-    starts = []
+def test_a_last_trend_step_with_one_marker_keeps_its_values_and_the_raw_stamp():
+    """A step that gives a minimum and maximum is a filled step for the values too: a record whose last step
+    has a marker in one of its three values keeps that step's minimum and maximum, like the same record with
+    the step whole. And since review I4 no first-pair time is derived for a Series II at all - the reference
+    (p. 67) does not say where the stamp sits on the grid - both records keep only the raw stamp."""
+    stamps = []
     for last in ((1000, 2000, 1500), (1000, 2000, -32768)):
         with meter_for("fluke190", mode="trend", trend_steps=((-2000, 3000, 500), last)) as meter:
             record = meter.trend("A")
-        assert record.maximum[1] == pytest.approx(2.0)
-        starts.append(record.meter_start)
-    assert starts[0] is not None and starts[0] == starts[1]
-    assert starts[0] == record.meter_stamp - timedelta(seconds=2 * record.step_s)
+        assert record.maximum[1] == pytest.approx(2.0)          # the marker is inside the step, not the step
+        assert record.meter_start is None
+        stamps.append(record.meter_stamp)
+    assert stamps[0] == stamps[1] == datetime(2012, 3, 14, 10, 11, 12)
 
 
 def test_190_trend_plot_probe_reads_the_administration_block():

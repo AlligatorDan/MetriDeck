@@ -158,6 +158,10 @@ class StubMeter:
         self.calls.append("readings")
         return {"A.main": 1.0, "A.sub": None}
 
+    def trend_active(self) -> bool:
+        self.calls.append("trend_active")
+        return True
+
     def setup(self):
         self.calls.append("setup")
         return "SETUP-BLOCK"
@@ -328,6 +332,37 @@ def test_worker_refresh_reads_the_meter_clock(qtbot, workers):
     assert meter.calls == ["settings", "readings", "clock"]      # identity is answered by the hello, not asked
     assert rec.args("clock") == [(datetime(2026, 11, 18, 9, 30, 0),)]
     assert rec.args("failed") == []
+
+
+def test_a_190s_refresh_probes_trendplot_on_the_meters_own_terms(qtbot, workers):
+    """Review I1: a model with no decodable setup is not asked for one - it is asked whether its TrendPlot is
+    running, through the meter's own probe - and the answer comes out as a `trend` signal the panel can
+    enable "Download recording" from. Readings and the clock still come as they did."""
+    meter = StubMeter()
+    config = InstrumentConfig("fluke190", "fluke190", "FAKE190")
+    worker = workers(config, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    seen: list[bool] = []
+    worker.trend.connect(seen.append)                            # AttributeError until the worker has it
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    assert meter.calls == ["trend_active", "readings", "clock"]  # no `settings`: a Series II refuses that
+    assert seen == [True]
+    assert rec.args("settings") == []
+    assert rec.args("failed") == []
+
+
+def test_a_123s_refresh_never_probes_trendplot(qtbot, workers):
+    """The 123's Refresh is byte-for-byte its old traffic: its decoded settings say whether a TrendPlot is
+    running, so the worker never asks `trend_active` and never emits a `trend` signal for it."""
+    meter = StubMeter()
+    worker = workers("fluke123", connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    assert meter.calls == ["settings", "readings", "clock"]      # exactly the old sequence
+    assert "trend_active" not in meter.calls
+    assert rec.args("settings")
 
 
 def test_worker_never_asks_for_another_meter(qtbot, rig, workers):

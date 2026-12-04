@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -118,6 +119,8 @@ def test_both_series_ii_profiles_have_a_hold_and_name_their_meter(profile):
     assert (profile.has_hold, profile.id_model_in_setup) == (True, True)
     assert profile.recall_holds is True                     # RS leaves it held (p. 48)
     assert profile.qs_registers is None                     # and a stored setup comes back only through RS
+    assert profile.trend_stamp_is_end is False              # review I4: the reference (p. 67) never says where
+                                                            # a TrendPlot record's stamp sits on its sample grid
 
 
 def test_190_cannot_be_added_to_the_instrument_registry(tmp_path):
@@ -1208,11 +1211,12 @@ def test_190_trend_export_columns(tmp_path):
 
     rows = csv_rows(path)
     assert rows[0] == trend_header_190("ABCD")
-    assert len(rows) - 1 == 4                                   # three filled steps and the one not filled
+    assert len(rows) - 1 == 16                                  # four per-input grids, three filled steps and
+                                                                # the one not filled each (review I4)
     assert all(len(row) == len(rows[0]) for row in rows)
     # the fake's steps are (-2,3,0.5), (-1,1,0.1), (-0.5,0.5,0) V and one it never filled
-    assert [row[2] for row in rows[1:]] == ["-2.0", "-1.0", "-0.5", ""]
-    assert [row[3] for row in rows[1:]] == ["3.0", "1.0", "0.5", ""]
+    assert [row[2] for row in rows[1:5]] == ["-2.0", "-1.0", "-0.5", ""]
+    assert [row[3] for row in rows[1:5]] == ["3.0", "1.0", "0.5", ""]
     meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
     assert list(meta["channels"]) == ["A", "B", "C", "D"]
     assert meta["instruments"]["fluke190"]["model"] == "fluke190"
@@ -1231,6 +1235,38 @@ def test_190_trend_export_columns(tmp_path):
     assert csv_rows(path)[0] == trend_header_190("AC")          # a subset, in the meter's order
 
 
+def test_190_trend_export_times_are_relative_to_each_input(tmp_path):
+    """Review I4: the 190 reference defines the record's time stamp (p. 67) but never says how it relates to
+    the sample grid, so the export invents no absolute dates. Every input times from its own first step, the
+    `time` column stays empty, the raw stamp is kept in the sidecar, and the sidecar says in one sentence
+    why there are no absolute times."""
+    told: list[str] = []
+    with meter_for("fluke190", mode="trend") as meter:
+        path = save_trend_log(meter, "ABCD", tmp_path, on_notice=told.append)
+
+    rows = csv_rows(path)
+    assert all(row[0] == "" for row in rows[1:])                # no absolute date column value invented
+    grid = ["0.0", "0.0001", "0.0002", "0.0003"]                # the simulated record's own 100 us step,
+    for group in range(4):                                      # each input: its own grid, starting at 0
+        assert [row[1] for row in rows[1 + 4 * group:5 + 4 * group]] == grid
+    filled = [f"{value:.1f}" for value in (-2.0, -1.0, -0.5)] + [""]   # three steps and the unfilled one
+    for index, letter in enumerate("ABCD"):                     # each grid carries its own input's steps
+        low, high = 2 + 2 * index, 3 + 2 * index
+        own = rows[1 + 4 * index:5 + 4 * index]
+        assert [row[low] for row in own] == filled
+        assert [row[high] for row in own] == ["3.0", "1.0", "0.5", ""]
+        others = rows[1:1 + 4 * index] + rows[5 + 4 * index:]   # and no other input's grid carries them
+        assert all(row[low] == "" and row[high] == "" for row in others), letter
+
+    meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    for letter in "ABCD":
+        entry = meta["channels"][letter]
+        assert entry["meter_start"] is None and entry["times"] == "relative"
+        assert entry["meter_stamp"] == "2012-03-14T10:11:12"    # the raw stamp, kept as the meter said it
+    assert "relative to each input's first step" in meta["time_note"]
+    assert len(told) == 1 and "relative to each input's first step" in told[0]
+
+
 def test_a_123_trend_log_export_is_unchanged(monkeypatch, tmp_path):
     """The 123's TrendPlot log is byte for byte what it was: the same columns, the same statistic names and
     values in its sidecar, and its meter still named `fluke123` there. Only a Series II's export differs."""
@@ -1247,6 +1283,18 @@ def test_a_123_trend_log_export_is_unchanged(monkeypatch, tmp_path):
     assert list(meta["stats"]["A"]) == ["max", "avg", "min"]
     assert meta["stats"]["B"]["max"]["value"] == pytest.approx(4.947)
 
+    # the 123's time column, pinned (review I4): its stamp-minus-steps rule stands, so every row keeps an
+    # absolute time on one grid - the meter's own face (its recorded clock is decades from this computer's),
+    # exactly `elapsed_s` after the first row's time, with no per-input relative grids anywhere
+    assert meta["time_source"] == "meter" and "time_note" not in meta
+    for letter in "AB":
+        assert meta["channels"][letter]["meter_start"] is not None
+        assert "times" not in meta["channels"][letter]
+    first = datetime.fromisoformat(rows[1][0])
+    assert all(row[0] for row in rows[1:])                      # every row has an absolute time
+    assert [datetime.fromisoformat(row[0]) for row in rows[1:]] == [
+        first + timedelta(seconds=float(row[1])) for row in rows[1:]]
+
 
 def test_cli_trend_download_logs_the_simulated_190(fake_fluke_service, tmp_path):
     """`freescope-cli -i fluke190 fluke trend download --log ABCD` reaches the service's simulated Series II
@@ -1261,6 +1309,8 @@ def test_cli_trend_download_logs_the_simulated_190(fake_fluke_service, tmp_path)
 
     data = json.loads(result.stdout)
     assert data["channels"] == "ABCD"
+    assert "relative to each input's first step" in data["time_note"]   # review I4: the CLI says the times
+                                                                        # are relative, in JSON too
     csv_path = Path(data["log"])
     assert csv_rows(csv_path)[0] == trend_header_190("ABCD")
     assert json.loads(csv_path.with_suffix(".json").read_text(encoding="utf-8"))["instruments"] == {

@@ -56,6 +56,12 @@ class FlukeProfile:
     framing: Framing                  # the `#0` block framing of a QW/QS/QP reply: sample-block header and
                                       # length width, and the administration layout (`link.py`, `codec.py`)
     trend_tuple: Literal["minmax", "min_avg_max"]       # what one TrendPlot step holds
+    trend_stamp_is_end: bool          # does a TrendPlot record's own time stamp mark the time of its newest
+                                      # filled step, so `trend()` may subtract the filled steps to place its
+                                      # first one? Measured on a 123 bench (its stamp matched the meter clock
+                                      # at download); the 2012 Series II reference defines the stamp's fields
+                                      # (p. 67) but never says how the stamp relates to the sample grid, so
+                                      # for that family nothing is derived and the export times are relative.
 
     screen: tuple[int, int, int]      # the QP format asked for, then the screen's width and height in dots
     baud: Literal["switch", "fixed"]  # may the link move the meter to `transfer_baud` with `PC`, or not
@@ -101,6 +107,8 @@ PROFILE_123 = FlukeProfile(
 
     framing="123",
     trend_tuple="minmax",
+    trend_stamp_is_end=True,                             # on the 123 bench the record's stamp is its newest
+                                                         # pair: its start is the stamp minus the filled steps
     screen=(0, 240, 240),                          # QP 0: the whole screen, Epson graphics
     baud="switch",                                 # 1200 at power-on; PC moves it to 19200 for a transfer
     transfer_baud=19200,
@@ -141,6 +149,8 @@ PROFILE_190_II = FlukeProfile(
 
     framing="190",                                          # appendix F: 2-byte admin length, 4-byte sample length
     trend_tuple="min_avg_max",                              # p. 68: a TrendPlot step is a 16-bit triplet
+    trend_stamp_is_end=False,                               # review I4: p. 67 defines the stamp's fields but
+                                                            # never its place on the sample grid: nothing derived
     screen=(0, 320, 240),                                   # QP 0: Epson graphics; a Series II screen is 4:3
                                                             # (p. 34: format 0,0 is the 320 x 240 printer picture)
     baud="fixed",                                           # p. 25: PC is "not used with 190-series-II"; a

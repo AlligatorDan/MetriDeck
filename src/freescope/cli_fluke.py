@@ -761,9 +761,12 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
                       for channel, entry in meta["channels"].items())
     data = {"log": str(csv_path), "sidecar": str(sidecar), "journal": str(journal), "channels": channels,
             "rows": meta["rows"], "time_source": meta["time_source"], "meter_minus_pc_s": meta["meter_minus_pc_s"]}
+    if "time_note" in meta:      # review I4: a meter whose record stamp cannot be placed on its sample grid
+        data["time_note"] = meta["time_note"]   # says so in JSON, in the sidecar and in the notice below
     lines = [f"TrendPlot {' and '.join(channels)}: logged {meta['rows']} rows, {grids}",
              f"  saved {csv_path}", f"  and {sidecar}", f"  and {journal}"]
-    if meta["time_source"] == "pc":
+    if meta["time_source"] == "pc" and "time_note" not in meta:
+        # a log whose times are all relative to each input's first step claims no clock, agreed or not
         lines.append("  times are this computer's clock")
     _emit(ctx, data, "\n".join(lines + notices))
 

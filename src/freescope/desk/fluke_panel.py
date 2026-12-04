@@ -158,6 +158,10 @@ class FlukePanel(QWidget):
         self._keypad_locked = False
         self._raw_dialog = None
         self._can_download_recording = False    # this panel's worker can save a TrendPlot as a log
+        # Whether the meter says its TrendPlot is recording, for a meter that decodes no setup to follow:
+        # its worker probes the meter itself on each Refresh and answers here (review I1). None: not asked
+        # or not answered yet.
+        self._trend_active: bool | None = None
         self._save_pool = QThreadPool(self)         # one thread: saves finish in capture order
         self._save_pool.setMaxThreadCount(1)
 
@@ -310,6 +314,8 @@ class FlukePanel(QWidget):
             self.worker.capture_failed.connect(self._on_capture_failed)
         if hasattr(self.worker, "held"):                # the meter's own display HOLD, as its status says it
             self.worker.held.connect(self._on_held)
+        if hasattr(self.worker, "trend"):               # whether a TrendPlot is recording, for a meter that
+            self.worker.trend.connect(self._on_trend)   # decodes no setup of its own (review I1)
         if hasattr(self.worker, "done"):
             self.worker.done.connect(self._on_worker_done)
         # a TrendPlot download is a worker job like any other: its path and anything the meter's clock has
@@ -459,21 +465,37 @@ class FlukePanel(QWidget):
     def download_recording(self) -> None:
         """Ask for the meter's TrendPlot as a log: the inputs the meter itself says are on, into the log
         folder the Library lists. The download is the worker's - a recording of a day is a long transfer,
-        and this window stays answerable while it runs - and its answer comes back as a message."""
+        and this window stays answerable while it runs - and its answer comes back as a message. For a meter
+        whose setup decodes, the inputs are the ones its decoded settings say are on, as they always were;
+        for one that decodes none, they are the profile's own inputs, the only inputs there are to offer
+        (review I1)."""
         if self._recording_off_reason() is not None:
             return
-        self._ask_save_trend_log.emit(active_channels(self._settings) or "AB", str(self.logs_dir))
+        if self.model.decodable_setup:
+            channels = active_channels(self._settings) or "AB"
+        else:
+            channels = "".join(self._inputs)
+        self._ask_save_trend_log.emit(channels, str(self.logs_dir))
 
     def _recording_off_reason(self) -> str | None:
         """Why "Download recording" would have nothing to download: no log folder to put one in, a meter
-        that has not been read yet, or a meter that says it is recording nothing."""
+        that has not been read yet, or a meter that says it is recording nothing. Which of the meter's own
+        answers says the last of those follows the meter: a model with a decoded setup is read from its
+        `TrendPlot` setting, as a Fluke 123's always has been; one without is read from the TrendPlot probe
+        its worker takes on each Refresh (review I1)."""
         if not self._can_download_recording:
             return "This panel cannot ask its meter for a recording"
         if self.logs_dir is None:
             return "No log folder is set: there would be nowhere to save the recording"
-        if self._settings.get("TrendPlot") is None:
-            return "Read the meter first (Refresh): its settings say whether a TrendPlot is running"
-        if self._settings.get("TrendPlot", "").strip().lower() != "on":
+        if self.model.decodable_setup:
+            if self._settings.get("TrendPlot") is None:
+                return "Read the meter first (Refresh): its settings say whether a TrendPlot is running"
+            if self._settings.get("TrendPlot", "").strip().lower() != "on":
+                return "TrendPlot is off on the meter: it is recording nothing to download"
+            return None
+        if self._trend_active is None:
+            return "Read the meter first (Refresh): this meter has not said whether a TrendPlot is running"
+        if not self._trend_active:
             return "TrendPlot is off on the meter: it is recording nothing to download"
         return None
 
@@ -718,6 +740,14 @@ class FlukePanel(QWidget):
         """The meter's own HOLD, as its status word says it. Arm (`AT`) is what clears it on the meter,
         and the refresh after it is what clears it here."""
         self.held_label.setVisible(bool(held))
+
+    @Slot(bool)
+    def _on_trend(self, active: bool) -> None:
+        """The meter's own answer to whether its TrendPlot is recording, taken by its worker on each
+        Refresh. For a panel with no decoded settings to follow it is the only thing that can enable
+        "Download recording" - and a later Refresh that says no takes the offer away again (review I1)."""
+        self._trend_active = bool(active)
+        self._paint_controls()
 
     @Slot(object)
     def _on_setup_block(self, block) -> None:
