@@ -56,9 +56,10 @@ def _channel(value: str) -> int:
 
 
 def _channel_arg(ctx: click.Context, param: click.Parameter, value: str) -> int | str:
-    """A CHANNEL argument as the instrument `-i` named takes it: 1 or 2 for the Hantek, A or B for a Fluke."""
+    """A CHANNEL argument as the instrument `-i` named takes it: 1 or 2 for the Hantek, a Fluke input
+    letter (or its number) for a Fluke."""
     instrument = (ctx.obj or {}).get("instrument", HANTEK)
-    return _channel(value) if instrument.model == HANTEK.model else fluke_channel(value)
+    return _channel(value) if instrument.model == HANTEK.model else fluke_channel(ctx, value)
 
 
 def _instrument(ctx: click.Context, name: str | None) -> InstrumentConfig:
@@ -193,8 +194,10 @@ def command(fn=None, *, lazy: bool = False):
 
 @click.group()
 @click.option("-i", "--instrument", "instrument_name", metavar="NAME",
-              help="The instrument to use: hantek (the default) or a configured one (freescope-cli instruments "
-                   "list). On a Fluke 123: capture, measure, watch and fluke.")
+              help="The instrument to use: hantek (the default), a configured one (freescope-cli "
+                   "instruments list), or one the running FreeScope service itself reports (a simulated "
+                   "Fluke 190 on a fake service, for example). On a Fluke: capture, measure, watch and "
+                   "fluke.")
 @click.option("--fake", is_flag=True, help="Use the built-in simulated instrument (no hardware).")
 @click.option("--resource", default=None, help="VISA resource string (default: first DSO2000 found).")
 @click.option("--timeout", default=3.0, show_default=True, help="I/O timeout in seconds.")

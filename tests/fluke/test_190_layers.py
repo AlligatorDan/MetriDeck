@@ -12,6 +12,7 @@ stops it again. The slice that reaches the simulated slot from the command line 
 runs `freescope-cli` in this process against one of those services, with its desk config redirected too."""
 from __future__ import annotations
 
+import csv
 import json
 import os
 import time
@@ -32,6 +33,7 @@ from freescope.instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
 from freescope.instruments.fluke.sim190 import FakeFluke190Port, fake_link
 from freescope.instruments.models import MODELS
 from freescope.instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, scan
+from freescope.waveform import Capture
 
 FLUKE123 = MODELS["fluke123"]
 # A method that falls over on a 123 rule instead of answering or refusing is what this file is for: a missing
@@ -710,3 +712,103 @@ def test_a_fake_log_refuses_a_meter_it_only_simulates_as_a_123(fake_fluke_servic
 
     ok = run_cli("--fake", "log", "--read", "fluke123:A.main", "--rows", "1", "--out", str(out))
     assert ok.exit_code == 0, ok.output       # the 123 that flag really does simulate, unchanged
+
+
+# ---- the Fluke CLI follows the meter's inputs and HOLD (slice 3b-ii) ---------------------------------------
+
+def csv_rows(path: Path) -> list[list[str]]:
+    with open(path, newline="", encoding="utf-8") as fh:
+        return list(csv.reader(fh))
+
+
+def test_the_cli_captures_all_four_inputs_of_the_simulated_190(fake_fluke_service, tmp_path):
+    """The CLI part of the brief's `test_four_input_capture_roundtrip`: `fluke capture ABCD` on the
+    four-channel slot downloads inputs A-D as channels 1-4, reports each by its letter, and writes a CSV
+    with one column group per input."""
+    fake_fluke_service("1")
+    out, npz = tmp_path / "abcd.csv", tmp_path / "abcd.npz"
+    result = run_cli("-i", "fluke190", "fluke", "capture", "ABCD", "--csv", str(out), "--npz", str(npz))
+    assert result.exit_code == 0, result.output
+    assert sorted(Capture.load(npz).traces) == [1, 2, 3, 4]      # inputs A-D, numbered in the profile's order
+    assert csv_rows(out)[0] == ["A time_s", "A [V]", "B time_s", "B [V]",
+                                "C time_s", "C [V]", "D time_s", "D [V]"]
+    assert "captured A, B, C and D" in result.stdout
+    assert all(f"  {letter}:" in result.stdout for letter in "ABCD")
+
+    data = json.loads(run_cli("--json", "-i", "fluke190", "fluke", "capture", "abcd").stdout)
+    assert list(data["channels"]) == ["A", "B", "C", "D"]        # lower case, and the JSON names them too
+
+
+def test_a_root_capture_of_the_simulated_190_saves_four_inputs(fake_fluke_service, tmp_path):
+    """The CLI part of the brief's `test_190_reachable_from_every_entry_point`: the root `capture` on
+    `-i fluke190` takes every input the meter has, not the 123's two, and the npz holds all four."""
+    fake_fluke_service("1")
+    npz = tmp_path / "root.npz"
+    result = run_cli("-i", "fluke190", "capture", "--npz", str(npz))
+    assert result.exit_code == 0, result.output
+    captured = Capture.load(npz)
+    assert sorted(captured.traces) == [1, 2, 3, 4]
+    assert "captured A, B, C and D" in result.stdout
+
+
+def test_the_two_channel_190_captures_ab_and_refuses_c_before_any_meter(fake_fluke_service, tmp_path,
+                                                                       monkeypatch):
+    """R5 at the CLI: on the `=2` slot, a capture of AB works and one of C is refused in the arguments -
+    naming the inputs that meter has - before a meter is opened, so no capture command can reach one."""
+    from freescope.instruments.fluke import sim190
+
+    opened: list = []
+    real = sim190.fake_link
+
+    def watching(*args, **kwargs):                        # every simulated meter this service opens
+        link = real(*args, **kwargs)
+        opened.append(link._port)
+        return link
+
+    monkeypatch.setattr(sim190, "fake_link", watching)
+    fake_fluke_service("2")
+
+    refused = run_cli("-i", "fluke190-2ch", "fluke", "capture", "C")
+    assert refused.exit_code == 2
+    assert "'C'" in refused.stderr and "A" in refused.stderr and "B" in refused.stderr
+    assert opened == []                                   # not one meter opened: nothing reached the wire
+
+    out = tmp_path / "ab.csv"
+    result = run_cli("-i", "fluke190-2ch", "fluke", "capture", "AB", "--csv", str(out))
+    assert result.exit_code == 0, result.output
+    assert csv_rows(out)[0] == ["A time_s", "A [V]", "B time_s", "B [V]"]
+    assert [line for port in opened for line in port.log if line.startswith("QW")] == ["QW 10", "QW 20"]
+
+
+def test_a_123_capture_still_refuses_an_input_it_does_not_have():
+    """The 123's refusal of `capture C` is today's, word for word: the arguments follow the meter's model,
+    and every meter the instrument list can hold - and `--fake` simulates - is a 123."""
+    result = run_cli("--fake", "fluke", "capture", "C")
+    assert result.exit_code == 2
+    assert "'C' is not one of 'a', 'b', 'ab'." in result.stderr
+
+
+def test_the_cli_says_when_the_meter_display_is_held(service_with_held_190, tmp_path):
+    """The CLI part of the brief's `test_hold_state_visible_and_cleared`: while the Series II is frozen,
+    its commands say `HELD_MESSAGE` once on stderr without changing what they print or return, and after
+    `arm` (AT) they do not say it again. A 123 never reports a held display, so this belongs to the 190."""
+    status = run_cli("-i", "fluke190", "fluke", "status")
+    assert status.exit_code == 0, status.output
+    assert HELD_MESSAGE in status.stderr
+    assert "Instrument in HOLD" in status.stdout          # the status itself, on stdout as it was
+
+    readings = run_cli("-i", "fluke190", "fluke", "readings")
+    assert readings.exit_code == 0, readings.output
+    assert HELD_MESSAGE in readings.stderr
+    assert dict(line.split() for line in readings.stdout.splitlines() if line.strip()) == {
+        "R1": "1", "R2": "2", "R3": "3", "R4": "4"}
+
+    captured = run_cli("-i", "fluke190", "fluke", "capture", "A", "--csv", str(tmp_path / "held.csv"))
+    assert captured.exit_code == 0, captured.output
+    assert HELD_MESSAGE in captured.stderr
+
+    assert run_cli("-i", "fluke190", "fluke", "arm").exit_code == 0
+    after = run_cli("-i", "fluke190", "fluke", "status")
+    assert after.exit_code == 0, after.output
+    assert HELD_MESSAGE not in after.stderr
+    assert "Instrument in HOLD" not in after.stdout

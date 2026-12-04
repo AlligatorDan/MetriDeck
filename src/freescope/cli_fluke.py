@@ -1,4 +1,4 @@
-"""A Fluke 123 ScopeMeter on the command line: `freescope-cli fluke ...`, and the Fluke versions of `capture`,
+"""A Fluke ScopeMeter on the command line: `freescope-cli fluke ...`, and the Fluke versions of `capture`,
 `measure` and `watch` that `freescope-cli -i NAME` runs.
 
 A configured meter is reached through the FreeScope service, which lets several programs take turns. With
@@ -31,6 +31,8 @@ from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
 from .instruments.fluke.profiles import PROFILES
 from .instruments.fluke.remote import refuse_port_held_by_service
+from .instruments.fluke.scopemeter import HELD_MESSAGE
+from .instruments.models import MODELS
 from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 from .units import format_eng
 from .waveform import Capture
@@ -48,17 +50,92 @@ _NO_FLUKE_LOG = (f"{_NO_FLUKE}. A log is written through the FreeScope service, 
                  f"is the command that opens --port itself. --fake uses a simulated meter instead.")
 _SWITCH_ON_IS_DIRECT = "switching on needs --direct --port COMx (the service cannot reach a meter that is off)"
 _ITEMS = tuple(dict.fromkeys(name.split(".")[1] for name in READING_FIELDS))
-_CHANNELS = {"a": "A", "b": "B", "1": "A", "2": "B", "ch1": "A", "ch2": "B"}
+# Which letter a CHANNEL argument spells and which input a capture channel number is both follow the
+# meter's model: its letters are `MODELS[model].channels` - A and B for a 123, A to D for a four-channel
+# 190 Series II (ruling R5). The aliases spell the same letter another way: a 190's front panel says C
+# where its channel number says 3.
+_ALIASES = {"1": "A", "2": "B", "3": "C", "4": "D", "ch1": "A", "ch2": "B", "ch3": "C", "ch4": "D"}
+_FLUKE123_LETTERS = ("A", "B")              # every Fluke the instrument list can hold, and `--fake`
 # Which QW refusal can mean "this input is off", and whether that fallback is allowed at all, comes from the
 # meter's profile: see `_off_input` and `_off_waveforms`.
 _NOT_AVAILABLE = 2                              # the acknowledge for what the meter's present state has not
 _PORT_ENV = "FREESCOPE_FLUKE_PORT"
 _FAKE_MODE_ENV = "FREESCOPE_FLUKE_FAKE_MODE"
 _FAKE_MODES = ("scope", "trend", "roll")
-_INPUT_NAMES = {1: "A", 2: "B"}                 # capture channel -> meter input
 _TREND_STATISTICS = tuple(name for name in READING_FIELDS if not name.endswith((".main", ".sub")))
 _CLEAR_MEMORY_WARNING = ("clear-memory erases all of the meter's memories (what is stored on the meter, such "
                          "as saved setups). This cannot be undone. Nothing was sent; add --yes to go ahead.")
+
+
+def _named_fluke_model(ctx: click.Context | None):
+    """The `ModelDescription` of the ScopeMeter `-i` named, or None for "whatever meter this ends up
+    reaching". `-i` is resolved by the root callback, before a `fluke` command's arguments are parsed, which
+    is the only moment those arguments can know which meter they are for: Click's choices are fixed at import
+    time, and a Fluke 190 is in no instrument list to look in - it is reached only by `-i` naming it, so a
+    `-i` that named one is the only way the arguments can tell. With no `-i`, or an `-i` that names no
+    ScopeMeter, the letters are the 123's, exactly as they always were."""
+    if ctx is None or not getattr(ctx, "obj", None) or ctx.obj.get("instrument_name") is None:
+        return None
+    selected = ctx.obj.get("instrument")
+    if selected is None or selected.model not in PROFILES:
+        return None
+    return MODELS.get(selected.model)
+
+
+def _meter_letters(ctx: click.Context | None) -> tuple[str, ...]:
+    """The input letters of the meter the arguments are for: the model `-i` names has, or a 123's."""
+    model = _named_fluke_model(ctx)
+    return model.channels if model is not None else _FLUKE123_LETTERS
+
+
+def _check_input_letters(ctx: click.Context, param: click.Parameter, value: str | None,
+                         *, single: bool) -> str | None:
+    """A capture's INPUTS or a trend download's CHANNEL, checked against the meter before the meter is
+    opened or anything is sent: one of its input letters (`single`), or several of them joined in its own
+    order. For every meter the instrument list can hold - and for `--fake`, and for a plain `--port` - that
+    is the 123's A, B and AB, refused in Click's own words exactly as they always were. A Fluke 190 Series
+    II refuses a letter its model has no input for by naming the inputs it does have."""
+    if value is None:
+        return None
+    model = _named_fluke_model(ctx)
+    if model is None or model.id == _MODEL:
+        choices = _FLUKE123_LETTERS if single else ("A", "B", "AB")
+        return click.Choice(choices, case_sensitive=False).convert(value, param, ctx)
+    letters = model.channels
+    combo = value.upper()
+    if single:
+        ok = combo in letters
+    else:
+        ok = bool(combo) and combo == "".join(letter for letter in letters if letter in combo)
+    if ok:
+        return combo
+    hint = f"[{'|'.join(letters if single else (*letters, ''.join(letters)))}]"
+    raise click.BadParameter(
+        f"{value!r} names no input of {model.display_name}: its inputs are {', '.join(letters)}"
+        + ("" if single else f", captured together as {''.join(letters)}"),
+        ctx=ctx, param=param, param_hint=f"'{hint}'")
+
+
+def _capture_inputs_argument(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    return _check_input_letters(ctx, param, value, single=False)
+
+
+def _trend_channel_argument(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    return _check_input_letters(ctx, param, value, single=True)
+
+
+def _input_letter(meter: Fluke123, channel: int) -> str:
+    """The meter's own name for a capture channel: the profile's inputs, in order, are channels 1, 2, ..."""
+    return meter.profile.inputs[channel - 1]
+
+
+def _note_held(meter: Fluke123) -> None:
+    """One line to stderr while the meter's display is held (frozen): every value the command reads from it
+    may be one it froze rather than one it is measuring now. Said once per command, whatever else the command
+    prints, and it changes no output and no exit code. A model with no acquisition HOLD (`has_hold`) is
+    never asked, so a Fluke 123 sends and prints exactly what it always did."""
+    if meter.profile.has_hold and meter.status().display_held:
+        click.echo(HELD_MESSAGE, err=True)
 
 
 def _emit(ctx: click.Context, data: dict, human: str) -> None:
@@ -371,18 +448,19 @@ def _exit_codes(ctx: click.Context) -> Iterator[None]:
         ctx.exit(2)
 
 
-def _meter_command(fn=None, *, check: Callable[[dict], None] | None = None, log_option: str | None = None):
-    """Open the meter, run, close; map errors to exit codes without tracebacks. `check(arguments)` runs first,
-    before the meter is opened, and refuses with a ValueError. `log_option` names the option that makes this
-    command write a log: with it given, the meter is opened the way every log opens its instrument (L12), and
-    that is decided before anything is opened either."""
+def _meter_command(fn=None, *, check: Callable[[click.Context, dict], None] | None = None,
+                   log_option: str | None = None):
+    """Open the meter, run, close; map errors to exit codes without tracebacks. `check(ctx, arguments)` runs
+    first, before the meter is opened, and refuses with a ValueError. `log_option` names the option that makes
+    this command write a log: with it given, the meter is opened the way every log opens its instrument (L12),
+    and that is decided before anything is opened either."""
     def decorate(fn):
         @functools.wraps(fn)
         @click.pass_context
         def wrapper(ctx: click.Context, *args, **kwargs):
             with _exit_codes(ctx):
                 if check is not None:
-                    check(kwargs)
+                    check(ctx, kwargs)
                 opens_a_log = log_option is not None and kwargs.get(log_option)
                 with (_log_meter(ctx) if opens_a_log else _open(ctx)) as meter:   # closed before any handler
                     fn(ctx, meter, *args, **kwargs)
@@ -435,6 +513,8 @@ def id_(ctx, meter: Fluke123):
 def status(ctx, meter: Fluke123):
     """The status word and the error word (reading the error word clears it on the meter)."""
     state = meter.status()
+    if state.display_held:                                    # the words of `_note_held`, from the read we do anyway
+        click.echo(HELD_MESSAGE, err=True)
     error_word, error = meter.error_word()
     _emit(ctx, {"word": state.word, "flags": state.flags, "error_word": error_word, "error": error},
           f"status {state.word}: {', '.join(state.flags) or 'no flags'}\nerror word {error_word}: {error}")
@@ -451,22 +531,25 @@ def _show_readings(ctx, values: dict[str, float | None]) -> None:
 def readings(ctx, meter: Fluke123, names):
     """The meter's displayed readings (-- where it has none).
 
-    NAMES are A or B, a dot, and main, sub, max, avg, min, max_time, avg_time or min_time, for example
-    A.main. The default is each input's main and sub reading, plus the statistics while TrendPlot is on.
+    NAMES are the meter's reading names: A.main or B.min for a Fluke 123, R1 to R4 for a Fluke 190
+    Series II. The default is every reading a 190 has, and each input's main and sub reading plus the
+    statistics while TrendPlot is on for a 123.
     """
+    _note_held(meter)
     _show_readings(ctx, meter.readings(names or None))
 
 
 # ---- captures ------------------------------------------------------------------------------------------
 
-def write_fluke_csv(capture: Capture, path) -> None:
-    """One row per sample. A and B are separate downloads, so each has its own columns: time from the
-    trigger, the value and, for a min/max capture, the minimum and maximum. Rows run to the longer input;
-    the shorter one's cells are left empty."""
+def write_fluke_csv(capture: Capture, path, inputs: tuple[str, ...] = _FLUKE123_LETTERS) -> None:
+    """One row per sample. Each input is a separate download, so each has its own column group: time from
+    the trigger, the value and, for a min/max capture, the minimum and maximum - labelled by the meter's
+    letter for that channel, four groups for an ABCD capture of a four-channel 190. Rows run to the longer
+    input; the shorter one's cells are left empty."""
     header: list[str] = []
     columns: list[list[str]] = []
     for channel, trace in sorted(capture.traces.items()):
-        letter = _INPUT_NAMES[channel]
+        letter = inputs[channel - 1]
         header += [f"{letter} time_s", f"{letter} [{trace.unit}]"]
         columns += [[f"{t:.9g}" for t in trace.time_from_trigger], [f"{v:.6g}" for v in trace.volts]]
         if trace.envelope is not None:
@@ -479,7 +562,7 @@ def write_fluke_csv(capture: Capture, path) -> None:
         writer.writerows([column[i] if i < len(column) else "" for column in columns] for i in range(rows))
 
 
-def _check_capture_outputs(arguments: dict) -> None:
+def _check_capture_outputs(ctx: click.Context, arguments: dict) -> None:
     """Two outputs must not be the same file, whatever suffix each gets: the second would replace the first."""
     npz, csv_path = arguments.get("npz_path"), arguments.get("csv_path")
     if npz and csv_path and _same_file(_npz_name(npz), csv_path):
@@ -490,14 +573,15 @@ def _check_capture_outputs(arguments: dict) -> None:
 
 
 @fluke.command()
-@click.argument("inputs", type=click.Choice(("A", "B", "AB"), case_sensitive=False), default="A",
-                metavar="[A|B|AB]")
+@click.argument("inputs", default="A", metavar="[A|B|AB]", callback=_capture_inputs_argument)
 @click.option("--minmax", is_flag=True, help="Download the min/max record (not while TrendPlot is on).")
 @click.option("--csv", "csv_path", type=click.Path(dir_okay=False), help="Save samples as CSV.")
 @click.option("--npz", "npz_path", type=click.Path(dir_okay=False), help="Save capture as NumPy .npz.")
 @_meter_command(check=_check_capture_outputs)
 def capture(ctx, meter: Fluke123, inputs, minmax, csv_path, npz_path):
-    """Download the present trace of input A (default), B or both."""
+    """Download the present trace of input A (default), another of the meter's inputs, or several of
+    them by their letters in order: AB for a 123, ABCD for a four-channel Fluke 190 Series II."""
+    _note_held(meter)
     captured, _settings = meter.capture(inputs, minmax=minmax)
     saved = {}
     with _output_files(npz_path and _npz_name(npz_path), csv_path) as part:
@@ -506,21 +590,23 @@ def capture(ctx, meter: Fluke123, inputs, minmax, csv_path, npz_path):
             captured.save(part(npz_path))
             saved["npz"] = npz_path
         if csv_path:
-            write_fluke_csv(captured, part(csv_path))
+            write_fluke_csv(captured, part(csv_path), meter.profile.inputs)
             saved["csv"] = csv_path
-    _emit(ctx, *_capture_report(captured, saved))
+    _emit(ctx, *_capture_report(meter, captured, saved))
 
 
-def _capture_report(captured: Capture, saved: dict[str, str]) -> tuple[dict, str]:
-    """What a capture command prints, as data and as text."""
+def _capture_report(meter: Fluke123, captured: Capture, saved: dict[str, str]) -> tuple[dict, str]:
+    """What a capture command prints, as data and as text: every captured channel named by the meter's
+    own letter for it."""
     data = {"triggered": captured.triggered, "timestamp": captured.timestamp.isoformat(), "channels": {}, **saved}
-    letters = " and ".join(_INPUT_NAMES[channel] for channel in sorted(captured.traces))
-    lines = [f"captured {letters}" + ("" if captured.triggered else "  (NOT triggered)")]
+    letters = [_input_letter(meter, channel) for channel in sorted(captured.traces)]
+    joined = f"{', '.join(letters[:-1])} and {letters[-1]}" if len(letters) > 2 else " and ".join(letters)
+    lines = [f"captured {joined}" + ("" if captured.triggered else "  (NOT triggered)")]
     for channel, trace in sorted(captured.traces.items()):
         low, high = trace.envelope if trace.envelope is not None else (trace.volts, trace.volts)
         summary = {"points": len(trace.volts), "srate": trace.srate, "unit": trace.unit,
                    "min": float(low.min()), "max": float(high.max())}
-        letter = _INPUT_NAMES[channel]
+        letter = _input_letter(meter, channel)
         data["channels"][letter] = summary
         lines.append(f"  {letter}: {summary['points']} points @ {format_eng(trace.srate, 'Sa/s')}, "
                      f"min {format_eng(summary['min'], trace.unit)}, max {format_eng(summary['max'], trace.unit)}")
@@ -544,17 +630,21 @@ def trend():
     """TrendPlot: download a record or read its statistics."""
 
 
-def _check_trend_download(arguments: dict) -> None:
+def _check_trend_download(ctx: click.Context, arguments: dict) -> None:
     """What to download, decided before the meter is opened: one command makes one export, and Plan 1's
-    `--csv` still means one input's plain CSV."""
+    `--csv` still means one input's plain CSV. The inputs the advice names are the meter's: A|B|AB for a
+    123, as they always were, and A to D for a Fluke 190 Series II."""
     channel, log_channels = arguments["channel"], arguments["log_channels"]
     csv_path, out_dir = arguments["csv_path"], arguments["out_dir"]
+    letters = _meter_letters(ctx)
+    one = f"{', '.join(letters[:-1])} or {letters[-1]}" if len(letters) > 2 else " or ".join(letters)
+    combo = "|".join((*letters, "".join(letters)))
     if csv_path and log_channels:
         raise ValueError("--csv and --log are two ways to export the same record: choose one")
     if out_dir and not log_channels:
-        raise ValueError("--out is where --log writes: add --log A|B|AB")
+        raise ValueError(f"--out is where --log writes: add --log {combo}")
     if channel is None and log_channels is None:
-        raise ValueError("nothing to download: give a channel (A or B), or --log A|B|AB for the log")
+        raise ValueError(f"nothing to download: give a channel ({one}), or --log {combo} for the log")
     if channel and log_channels and channel.upper() != log_channels.upper():
         raise ValueError(f"--log {log_channels} is not the channel given ({channel}): give one of them, not two")
 
@@ -583,19 +673,19 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
 
 
 @trend.command()
-@click.argument("channel", type=click.Choice(("A", "B"), case_sensitive=False), metavar="[A|B]",
-                required=False, default=None)
+@click.argument("channel", metavar="[A|B]", required=False, default=None,
+                callback=_trend_channel_argument)
 @click.option("--csv", "csv_path", type=click.Path(dir_okay=False),
               help="Save as CSV: time_s from the first pair, min and max (empty where there is no value).")
-@click.option("--log", "log_channels", type=click.Choice(("A", "B", "AB"), case_sensitive=False),
-              metavar="A|B|AB", help="Save the recording as a log (a CSV, its JSON sidecar and its journal): "
-                                     "one row per sample time, both inputs side by side, each with its own "
-                                     "min and max.")
+@click.option("--log", "log_channels", metavar="A|B|AB", callback=_capture_inputs_argument,
+              help="Save the recording as a log (a CSV, its JSON sidecar and its journal): "
+                   "one row per sample time, the inputs side by side, each with its own "
+                   "min and max.")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False),
               help="Where --log writes (default: the log folder, so the Library lists it).")
 @_meter_command(check=_check_trend_download, log_option="log_channels")
 def download(ctx, meter: Fluke123, channel, csv_path, log_channels, out_dir):
-    """Download the TrendPlot record of input A or B (--log AB takes both, as one log)."""
+    """Download the TrendPlot record of one of the meter's inputs (--log takes several, as one log)."""
     if log_channels:
         _log_trend_download(ctx, meter, log_channels.upper(), out_dir)
         return
@@ -798,24 +888,38 @@ def fluke_variant(command_name: str):
     return register
 
 
-def fluke_channel(value: str) -> str:
-    """A, B, 1, 2, ch1 or ch2 as the meter's input letter."""
-    try:
-        return _CHANNELS[value.lower()]
-    except KeyError:
-        raise click.BadParameter(f"channel must be A or B (or 1, 2, ch1, ch2), got {value!r}") from None
+def fluke_channel(ctx: click.Context, value: str) -> str:
+    """A CHANNEL argument to a Fluke command, as the meter's own input letter: the letter itself, or its
+    number, or `ch<number` - A/a/1/ch1 for a 123's first input, and up to D/4/ch4 on a four-channel
+    190 Series II. The refusal names the letters the meter in question has."""
+    letters = _meter_letters(ctx)
+    key = value.lower()
+    letter = _ALIASES.get(key)
+    if letter is None:
+        letter = next((known for known in letters if known.lower() == key), None)
+    if letter is None or letter not in letters:
+        quoted = f"{', '.join(letters[:-1])} or {letters[-1]}" if len(letters) > 2 else " or ".join(letters)
+        numbers = ", ".join(str(n + 1) for n in range(len(letters)))
+        channels = ", ".join(f"ch{n + 1}" for n in range(len(letters)))
+        raise click.BadParameter(f"channel must be {quoted} (or {numbers}, {channels}), got {value!r}")
+    return letter
 
 
 def _refuse_options(ctx: click.Context, given: dict[str, bool]) -> None:
+    model = _named_fluke_model(ctx)
+    named = model.display_name if model is not None else "Fluke 123"
     for option, used in given.items():
         if used:
-            raise click.UsageError(f"{option} is not available on a Fluke 123", ctx)
+            raise click.UsageError(f"{option} is not available on a {named}", ctx)
 
 
-def _reading_names(channel: str, items: tuple[str, ...]) -> list[str]:
+def _reading_names(ctx: click.Context, channel: str, items: tuple[str, ...]) -> list[str]:
     unknown = [item for item in items if item.lower() not in _ITEMS]
     if unknown:
-        raise ValueError(f"unknown Fluke 123 item {', '.join(map(repr, unknown))}; choose from {', '.join(_ITEMS)}")
+        model = _named_fluke_model(ctx)
+        named = model.display_name if model is not None else "Fluke 123"
+        raise ValueError(f"unknown {named} item {', '.join(map(repr, unknown))}; "
+                         f"choose from {', '.join(_ITEMS)}")
     return [f"{channel}.{item.lower()}" for item in items]
 
 
@@ -852,11 +956,11 @@ def _input_is_off(meter: Fluke123, letter: str) -> bool:
 
 
 def _capture_inputs(meter: Fluke123) -> Capture:
-    """The meter's first two inputs, or the first alone if the second is off. Any other refusal or failure is
-    the caller's."""
+    """Every input the meter has, or its first alone if its second is off (a fallback only a 123's profile
+    allows). Any other refusal or failure is the caller's."""
     inputs = meter.profile.inputs
     try:
-        return meter.capture("".join(inputs[:2]))[0]
+        return meter.capture("".join(inputs))[0]
     except FlukeRejected as e:
         letter = _off_input(meter)
         if (letter is None or e.command not in _off_waveforms(meter, letter)
@@ -871,8 +975,9 @@ def _capture_inputs(meter: Fluke123) -> Capture:
 def _instrument_capture(ctx: click.Context, config: InstrumentConfig, csv_path, npz_path, plot_path, wait, points):
     defaults = {param.name: param.get_default(ctx) for param in ctx.command.params}
     _refuse_options(ctx, {"--points": points != defaults["points"], "--wait": wait != defaults["wait"]})
-    _check_capture_outputs({"npz_path": npz_path, "csv_path": csv_path})
+    _check_capture_outputs(ctx, {"npz_path": npz_path, "csv_path": csv_path})
     with _open_instrument(ctx, config) as meter:
+        _note_held(meter)
         captured = _capture_inputs(meter)
     saved = {}
     if npz_path:
@@ -883,15 +988,15 @@ def _instrument_capture(ctx: click.Context, config: InstrumentConfig, csv_path, 
         captured.plot(plot_path)
         saved["plot"] = plot_path
     if csv_path:
-        write_fluke_csv(captured, csv_path)
+        write_fluke_csv(captured, csv_path, meter.profile.inputs)
         saved["csv"] = csv_path
-    _emit(ctx, *_capture_report(captured, saved))
+    _emit(ctx, *_capture_report(meter, captured, saved))
 
 
 @fluke_variant("measure")
 def _instrument_measure(ctx: click.Context, config: InstrumentConfig, channel, items, computed, enable):
     _refuse_options(ctx, {"--computed": computed, "--enable": enable})
-    names = _reading_names(channel, items)
+    names = _reading_names(ctx, channel, items)
     with _open_instrument(ctx, config) as meter:
         values = meter.readings(names)
     _emit(ctx, values, "\n".join(_reading_line(name, value, " = ") for name, value in values.items()))
@@ -900,7 +1005,7 @@ def _instrument_measure(ctx: click.Context, config: InstrumentConfig, channel, i
 @fluke_variant("watch")
 def _instrument_watch(ctx: click.Context, config: InstrumentConfig, channel, items, every, count, computed):
     _refuse_options(ctx, {"--computed": computed})
-    names = _reading_names(channel, items)
+    names = _reading_names(ctx, channel, items)
     with _open_instrument(ctx, config) as meter:
         n = 0
         while count == 0 or n < count:
