@@ -278,7 +278,14 @@ class LogRunner:
         for instrument in self._columns:
             if instrument in self._lost:
                 continue
-            why = getattr(self.sources.get(instrument), "lost", None)
+            source = self.sources.get(instrument)
+            # a take-over the hold's release swallowed is latched on the connection (ruling F-b)
+            taken = getattr(source, "taken_over", None)
+            if taken:
+                self._lost[instrument] = str(taken)
+                self._taken_over.add(instrument)
+                continue
+            why = getattr(source, "lost", None)
             if why:
                 self._lost[instrument] = str(why)
 

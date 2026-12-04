@@ -11,7 +11,8 @@ redo the arithmetic. A record whose stamp the meter could not read has no clock 
 after the timed ones, timed from their own first sample with the time column left empty, and the sidecar marks
 that channel `"times": "relative"`. A model whose reference does not relate a record's stamp to its sample grid
 (a Fluke 190 Series II, profile `trend_stamp_is_end` False) has no such reference either: every one of its
-channels is relative, and the sidecar's `time_note` says in one sentence why no absolute times are available.
+channels is relative, its `time_source` is `"relative"` (it claims neither clock), and the sidecar's `time_note`
+says in one sentence why no absolute times are available.
 
 One `meter.hold()` covers the whole download - both records, the statistics, the meter's clock and this
 computer's clock read right after it - so no other program's command comes between them. The clock is read
@@ -402,9 +403,11 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     # False, review I4) has no absolute times to move or keep: the sentence saying why joins the clock notice
     # and stands as this log's `time_note` even when the two clocks agree. A 123's notice is what it was.
     no_absolute = None if profile.trend_stamp_is_end else _no_absolute_times(profile)
-    said_reasons = [f"{reason}; times are the meter's"] if reason is not None else []
+    # ... and claims no clock for its times: they are elapsed seconds, the meter's or this computer's alike
     if no_absolute is not None:
-        said_reasons.append(no_absolute)
+        said_reasons = [no_absolute]
+    else:
+        said_reasons = [f"{reason}; times are the meter's"] if reason is not None else []
     notice = "; ".join(said_reasons) if said_reasons else None
 
     # Each column is named by the instrument this recording came from and by the meter's own letter for the
@@ -476,7 +479,8 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                                        else records[channel].meter_stamp.isoformat(),
                                        **({} if records[channel].meter_start is not None else {"times": "relative"})}
                              for channel in wanted},
-                "time_source": "pc" if synced else "meter", "time_reason": reason,
+                "time_source": "relative" if no_absolute is not None else "pc" if synced else "meter",
+                "time_reason": reason,
                 **({} if no_absolute is None else {"time_note": no_absolute}),
                 "meter_minus_pc_s": meter_minus_pc_s,
                 "meter_clock": meter_now.isoformat(),

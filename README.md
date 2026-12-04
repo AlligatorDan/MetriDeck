@@ -471,7 +471,7 @@ freescope-cli -i fluke190 fluke capture AB --csv ab.csv
 
 - **`1` or `4`** is the four-input Series II (slot and model `fluke190`), **`2`** the two-channel one (`fluke190-2ch`, whose inputs are A and B), and **unset or empty** no Fluke 190 at all. Any other value is an error the service refuses to start with.
 - The slot's id and model are those names and its port is `FAKE190`, so `freescope-cli status` lists it beside the simulated scope and 123; `-i fluke190` finds it through the running service rather than in `%APPDATA%\freescope\instruments.json`, and `freescope-cli instruments add fluke190 COM6` is refused by design.
-- A Series II answers no `CV`, has no `clear-memory`, and leaves its display held after `setup recall` (`fluke arm` runs it again); its setup registers are 1 to 15. `freescope-cli fluke --fake` is the simulated **123**: to try a 190, start the fake service as above and leave `--fake` out.
+- A Series II answers no `CV`; FreeScope does not offer `clear-memory` for it (the meter has `CM`, but its memories are not FreeScope's to erase); and it leaves its display held after `setup recall` (`fluke arm` runs it again); its setup registers are 1 to 15. `freescope-cli fluke --fake` is the simulated **123**: to try a 190, start the fake service as above and leave `--fake` out.
 
 ### In the desktop app
 

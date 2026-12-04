@@ -62,6 +62,16 @@ def display_held(meter) -> bool | None:
         return None
 
 
+def _trend_recording(meter) -> bool:
+    """Whether the meter says its TrendPlot is recording. A refused or garbled probe says nothing either way,
+    so it is read as no: an earlier yes can no longer be trusted to offer a download, and the rest of the
+    Refresh - readings, clock, HOLD - still comes. A lost or timed-out connection is not advisory."""
+    try:
+        return bool(meter.trend_active())
+    except ProtocolError:
+        return False
+
+
 def _waveform_input(command: str) -> str | None:
     parts = command.split()
     if len(parts) == 2 and parts[0] == "QW":
@@ -578,7 +588,7 @@ class FlukeWorker(QObject):
             if self.model.decodable_setup:
                 self._emit(self.settings, meter.settings())
             else:
-                self._emit(self.trend, meter.trend_active())
+                self._emit(self.trend, _trend_recording(meter))
             self._emit(self.readings, meter.readings())
             self._emit(self.clock, meter.clock())
             self._note_held(meter)

@@ -274,6 +274,12 @@ class FlukeScopeMeter:
         host merely cannot confirm."""
         return getattr(self._link, "service_lost", None)
 
+    @property
+    def service_taken_over(self) -> str | None:
+        """Why the connection to the FreeScope service was taken over, or None - and None for a meter on a
+        serial port this program opened itself, which has no such connection."""
+        return getattr(self._link, "service_taken_over", None)
+
     @classmethod
     def connect(cls, instrument: str | None = None, *, direct: bool = False, port: str | None = None,
                 fake: bool = False, fake_mode: str = "scope", name: str | None = None, kind: str = "client",
@@ -950,7 +956,7 @@ class FlukeScopeMeter:
         its setups, captured waveforms and saved screens are not memories this program manages, so the command
         is refused here, naming the model, before a byte of it can reach the wire."""
         if not self.profile.has_clear_memory:
-            raise ProtocolError(f"{self.display_name} has no clear-memory: this FreeScope does not erase the "
+            raise ProtocolError(f"clear-memory is not offered for a {self.display_name}: this FreeScope does not erase the "
                                 f"memories of a meter whose setups and records it does not manage")
         self._do("CM")
 

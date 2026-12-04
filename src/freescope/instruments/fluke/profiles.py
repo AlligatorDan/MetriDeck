@@ -76,11 +76,11 @@ class FlukeProfile:
     trend_probe: Literal["qm13", "qw_admin"]            # how this model says whether TrendPlot is on
     b_off_fallback: bool              # may an input that is off be reported as "no trace" rather than an error
     has_cv: bool                      # does it answer `CV` (interface version)?
-    has_clear_memory: bool            # does it have `CM`, clearing every memory it holds? The 2012 Series II
-                                      # reference has no `CM` in its command list, and Plan 5 keeps the command
-                                      # away from that family: on a meter whose setups, captured waveforms and
-                                      # saved screens this program does not manage, erasing them all is not a
-                                      # 123's command to borrow.
+    has_clear_memory: bool            # may FreeScope send it `CM`, clearing every memory it holds? The 2012
+                                      # Series II reference documents `CM` (p. 16), but Plan 5 keeps FreeScope
+                                      # from sending it to that family: on a meter whose setups, captured
+                                      # waveforms and saved screens this program does not manage, erasing them
+                                      # all is not something to offer.
     screen_text_in_setup: bool        # does its setup carry the readable words of the screen?
     id_model_in_setup: bool           # does a saved setup file record the model field of the meter's own `ID`
                                       # reply, and refuse to send a block whose field differs? For a family
@@ -167,9 +167,9 @@ PROFILE_190_II = FlukeProfile(
                                                             # trace_result says whether TrendPlot made it
     b_off_fallback=False,
     has_cv=False,                                           # no CV in the 190 reference: never asked
-    has_clear_memory=False,                                 # no `CM` in its command list (pp. 14-22), and Plan 5
-                                                            # keeps the eraser away from a meter whose memories
-                                                            # this program does not manage
+    has_clear_memory=False,                                 # it has `CM` (p. 16); Plan 5 keeps FreeScope from
+                                                            # sending it to a meter whose memories this program
+                                                            # does not manage
     screen_text_in_setup=False,                             # its setup nodes carry no readable screen words here
     id_model_in_setup=True,                                 # p. 5 names the members `Fluke-190-502' and
                                                             # `Fluke-190-504' and this one profile covers them:

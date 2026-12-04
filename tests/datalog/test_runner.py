@@ -804,6 +804,55 @@ def test_a_lost_reply_to_the_hold_release_ends_the_log(tmp_path, rig, never_the_
             transport.close()
 
 
+def test_a_takeover_latched_behind_a_complete_row_ends_the_log(tmp_path, rig, never_the_real_service):
+    """Ruling F-b: the row came back complete, and the connection was taken over as its hold was given back -
+    the release swallows the `Preempted` its reply carried, so nothing this row raised says so. The client
+    latched it, and a log that ends at its row limit here reports a finished log over a connection it can
+    never use again. The run asks the transport what it latched and ends with the take-over."""
+    from freescope.datalog.sources import HantekSource
+    from freescope.errors import Preempted
+    from freescope.scope import Scope
+
+    why = "pre-empted by other (PID 9999)"
+
+    class TakenOverAfterTheRead(HantekSource):
+        def read(self, readings: list[str]):
+            values = super().read(readings)
+            transport._preempted = Preempted(why)       # what the client keeps once a reply said so
+            return values
+
+    transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    try:
+        source = TakenOverAfterTheRead(Scope(transport))
+        definition = make_definition((REF_HZ,), max_rows=1)
+        writer = CsvLogWriter(tmp_path, definition, {"hantek": source}, started=datetime.now().astimezone(),
+                              units={"hantek": {"ch1.freq": "Hz"}})
+
+        runner = LogRunner(definition, {"hantek": source}, writer)
+        reason = runner.run()
+        assert reason == f"failed: hantek was taken over: {why}", reason
+        assert sidecar(writer)["stop_reason"] == reason
+    finally:
+        with contextlib.suppress(Exception):
+            transport._preempted = None
+            transport.close()
+
+
+def test_a_hantek_read_that_is_taken_over_is_not_one_channels_blank():
+    """A take-over is not one channel's failed measurement: it reaches the run, which ends the log."""
+    from types import SimpleNamespace
+
+    from freescope.datalog.sources import HantekSource
+    from freescope.errors import Preempted
+
+    def measure(channel, *items, invalid):
+        raise Preempted("pre-empted by other (PID 9999)")
+
+    source = HantekSource(SimpleNamespace(measure=measure, transport=None))
+    with pytest.raises(Preempted):
+        source.read(["ch1.freq"])
+
+
 @pytest.mark.parametrize("stop_too", [False, True], ids=["nothing else", "a Stop at the same moment"])
 def test_a_lost_reply_to_the_first_hold_ends_the_log_before_any_row(tmp_path, rig, never_the_real_service,
                                                                    stop_too):

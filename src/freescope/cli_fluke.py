@@ -984,7 +984,7 @@ def _refuse_clear_memory(ctx: click.Context, arguments: dict) -> None:
     at the meter layer, for a caller that is not the command line. A Fluke 123 is unchanged."""
     profile = _named_fluke_profile(ctx)
     if not profile.has_clear_memory:
-        raise ValueError(f"{profile.display_name} has no clear-memory: nothing was sent. This FreeScope does "
+        raise ValueError(f"clear-memory is not offered for a {profile.display_name}: nothing was sent. This FreeScope does "
                          f"not erase the memories of a meter whose setups and records it does not manage")
 
 

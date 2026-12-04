@@ -1293,7 +1293,9 @@ def test_190_trend_export_times_are_relative_to_each_input(tmp_path):
         assert entry["meter_start"] is None and entry["times"] == "relative"
         assert entry["meter_stamp"] == "2012-03-14T10:11:12"    # the raw stamp, kept as the meter said it
     assert "relative to each input's first step" in meta["time_note"]
+    assert meta["time_source"] == "relative"                    # no clock is claimed for relative times
     assert len(told) == 1 and "relative to each input's first step" in told[0]
+    assert "times are the meter's" not in told[0] and "computer's clock" not in told[0]
 
 
 def test_a_123_trend_log_export_is_unchanged(monkeypatch, tmp_path):
@@ -1338,6 +1340,7 @@ def test_cli_trend_download_logs_the_simulated_190(fake_fluke_service, tmp_path)
 
     data = json.loads(result.stdout)
     assert data["channels"] == "ABCD"
+    assert data["time_source"] == "relative"
     assert "relative to each input's first step" in data["time_note"]   # review I4: the CLI says the times
                                                                         # are relative, in JSON too
     csv_path = Path(data["log"])

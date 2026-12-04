@@ -352,6 +352,30 @@ def test_a_190s_refresh_probes_trendplot_on_the_meters_own_terms(qtbot, workers)
     assert rec.args("failed") == []
 
 
+def test_a_190_trendplot_probe_the_meter_refuses_does_not_end_its_refresh(qtbot, workers):
+    """A probe the meter refuses or garbles says nothing about TrendPlot: the offer to download goes (an
+    earlier yes can no longer be trusted), and the readings and clock still come, as they would have."""
+    from freescope.errors import ProtocolError
+
+    class RefusingProbe(StubMeter):
+        def trend_active(self) -> bool:
+            self.calls.append("trend_active")
+            raise ProtocolError("the meter refused QW 11's administration")
+
+    meter = RefusingProbe()
+    config = InstrumentConfig("fluke190", "fluke190", "FAKE190")
+    worker = workers(config, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    seen: list[bool] = []
+    worker.trend.connect(seen.append)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    assert meter.calls == ["trend_active", "readings", "clock"]
+    assert seen == [False]
+    assert rec.args("readings") and rec.args("clock")
+    assert rec.args("failed") == []
+
+
 def test_a_123s_refresh_never_probes_trendplot(qtbot, workers):
     """The 123's Refresh is byte-for-byte its old traffic: its decoded settings say whether a TrendPlot is
     running, so the worker never asks `trend_active` and never emits a `trend` signal for it."""

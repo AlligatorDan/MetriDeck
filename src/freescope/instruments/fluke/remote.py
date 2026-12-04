@@ -125,6 +125,12 @@ class ServiceFlukeLink(FlukeLink):
         connection a log must stop working over."""
         return self.transport.lost
 
+    @property
+    def service_taken_over(self) -> str | None:
+        """Why this connection to the service was taken over by another client, or None: the client latches
+        that, so this link is of no further use either."""
+        return getattr(self.transport, "taken_over", None)
+
     def ask_release(self) -> bool:
         """Ask the meter's holder to let go. True when it listens for release requests."""
         return self.transport.ask_release()

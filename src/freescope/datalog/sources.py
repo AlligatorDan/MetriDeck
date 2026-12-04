@@ -8,7 +8,7 @@ import re
 from typing import Protocol
 
 from .. import hardware as hw
-from ..errors import ProtocolError, ServiceGone
+from ..errors import Preempted, ProtocolError, ServiceGone
 from ..instruments.fluke.f123 import Fluke123
 from ..instruments.fluke.scopemeter import FlukeScopeMeter
 from ..instruments.fluke.setup_map_123 import active_channels, decode_settings
@@ -106,8 +106,8 @@ class HantekSource:
             try:
                 values = self._scope.measure(channel, *(_split_hantek(n)[1] for n in names),
                                              invalid="none")
-            except ServiceGone:                # the service is gone: not one channel's reading to lose
-                raise
+            except (ServiceGone, Preempted):   # the service is gone, or this connection was taken over: not
+                raise                           # one channel's reading to lose
             except Exception as e:               # noqa: BLE001 - only this channel's cells go empty
                 for name in names:
                     out[name] = (None, str(e))
@@ -155,6 +155,11 @@ class HantekSource:
         """Why the link to the scope service went, or None while it works. Over direct USB there is no link
         of that kind to lose, so a Hantek that is not answering is one instrument's fault, not the log's."""
         return getattr(self._scope.transport, "lost", None)
+
+    @property
+    def taken_over(self) -> str | None:
+        """Why the link to the scope service was taken over by another client, or None."""
+        return getattr(self._scope.transport, "taken_over", None)
 
 
 def _decodable_setup(model: str) -> bool:
@@ -281,6 +286,12 @@ class FlukeSource:
         cable has that while having no service connection at all. Only the service link's own reason,
         `service_lost`, is a connection this log can never use again."""
         return getattr(self._meter, "service_lost", None)
+
+    @property
+    def taken_over(self) -> str | None:
+        """Why the link to the scope service was taken over by another client, or None - and None for a
+        meter on a serial port this program opened itself."""
+        return getattr(self._meter, "service_taken_over", None)
 
 
 def capture_available(meter: FlukeScopeMeter) -> tuple[Capture, dict[str, str]]:
