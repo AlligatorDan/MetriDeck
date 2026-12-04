@@ -201,13 +201,15 @@ def _input_letter(meter: Fluke123, channel: int) -> str:
 def _note_held(meter: Fluke123) -> None:
     """One line to stderr while the meter's display is held (frozen): every value the command reads from it
     may be one it froze rather than one it is measuring now. Said once per command, whatever else the command
-    prints, and it changes no output and no exit code. The read is advisory: a meter whose status word fails
-    - refused, garbled or silent - says nothing about HOLD and the command carries on to what it was asked,
-    whose own error handling is unchanged. A model with no acquisition HOLD (`has_hold`) is never asked, so
-    a Fluke 123 sends and prints exactly what it always did."""
+    prints, and it changes no output and no exit code. The read is advisory: a meter whose status word is
+    refused or garbled (`ProtocolError`) says nothing about HOLD and the command carries on to what it was
+    asked, whose own error handling is unchanged. A lost or timed-out connection, or a hold taken over, is not
+    advisory - it ends the command with its own error, as the command's next request would anyway. A model
+    with no acquisition HOLD (`has_hold`) is never asked, so a Fluke 123 sends and prints exactly what it
+    always did."""
     try:
         held = meter.profile.has_hold and meter.status().display_held
-    except DsoError:
+    except ProtocolError:
         return
     if held:
         click.echo(HELD_MESSAGE, err=True)

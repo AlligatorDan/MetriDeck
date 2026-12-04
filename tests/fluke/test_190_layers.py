@@ -23,7 +23,7 @@ from click.testing import CliRunner
 
 from freescope.cli import main as cli_main
 from freescope.datalog.sources import capture_available
-from freescope.errors import FlukeRejected, ProtocolError
+from freescope.errors import FlukeRejected, Preempted, ProtocolError, ScopeTimeout, ServiceGone
 from freescope.instruments import registry
 from freescope.instruments.fluke import Fluke123
 from freescope.instruments.fluke import link as link_module
@@ -919,6 +919,27 @@ def test_a_190_whose_hold_check_fails_still_captures(fake_fluke_service, monkeyp
     assert result.exit_code == 0, result.output
     assert asked and HELD_MESSAGE not in result.stderr
     assert out.exists() and csv_rows(out)[0][:2] == ["A time_s", "A [V]"]
+
+
+@pytest.mark.parametrize("lost", [ServiceGone("lost connection to the scope service: connection closed"),
+                                  ScopeTimeout("the service did not answer in time"),
+                                  Preempted("taken over")], ids=["gone", "timeout", "preempted"])
+def test_a_hold_check_that_loses_the_connection_ends_the_command(fake_fluke_service, monkeypatch, lost):
+    """Only a refused or garbled status word is advisory. A lost or timed-out connection, or a hold taken
+    over, is the command's own failure: it is reported as such, not swallowed and replaced by whatever the
+    next request on a dead connection says, and no readings are printed."""
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    fake_fluke_service("1")
+
+    def gone(self):
+        raise lost
+
+    monkeypatch.setattr(FlukeScopeMeter, "status", gone)
+    result = run_cli("-i", "fluke190", "fluke", "readings")
+    assert result.exit_code != 0
+    assert str(lost) in result.output
+    assert "R1" not in result.stdout
 
 
 CAPTURE_HELP = """Usage: main fluke capture [OPTIONS] [A|B|AB]
