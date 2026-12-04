@@ -7,19 +7,24 @@ records which meter of the family it came from, and a capture whose refusal stan
 
 Nothing here touches a serial port, a real meter, the user's instrument registry or a real FreeScope service:
 the meters are `sim190.fake_link`, the registry is the empty one `tests/fluke/conftest.py` points every test
-here at, and the one service test runs a `ScopeService` of its own, in this process, on a simulated 190, and
-stops it again."""
+here at, and every service test runs a `ScopeService` of its own, in this process, on a simulated 190, and
+stops it again. The slice that reaches the simulated slot from the command line (`FREESCOPE_FAKE_FLUKE190`)
+runs `freescope-cli` in this process against one of those services, with its desk config redirected too."""
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from freescope.cli import main as cli_main
 from freescope.datalog.sources import capture_available
 from freescope.errors import FlukeRejected, ProtocolError
 from freescope.instruments.fluke import Fluke123
+from freescope.instruments.fluke import link as link_module
 from freescope.instruments.fluke.link import SerialLink
 from freescope.instruments.fluke.profiles import PROFILE_190_II, PROFILE_190_II_2CH
 from freescope.instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
@@ -447,3 +452,181 @@ def test_connect_to_a_held_190_takes_no_lock_and_sends_nothing(service_with_held
     finally:
         meter.close()
     assert port.log == ["ID", "IS"]                       # what opening it and the one command both cost
+
+
+# ---- the simulated slot on a fake service, and who can find it (slice 3b-i) -----------------------------
+
+_FAKE190_ENV = "FREESCOPE_FAKE_FLUKE190"
+_TODAYS_INSTRUMENTS = {"hantek", "fluke123"}          # what a fake service served before the 190 slot
+
+
+def no_meter_pauses(monkeypatch):
+    """The pauses a real meter needs, switched off: the simulated one answers as soon as it is asked."""
+    for name in ("_PAUSE_S", "_CHAR_GAP_S", "_SETTLE_S", "_STATUS_PAUSE_S"):
+        monkeypatch.setattr(link_module, name, 0.0)
+    monkeypatch.setattr(link_module, "_RETRY_PAUSES_S", (0.0, 0.0, 0.0))
+
+
+@pytest.fixture
+def fake_fluke_service(monkeypatch):
+    """A fake FreeScope service of this test's own, with the instrument arguments `freescope-service --fake`
+    gives one (`service.app._instruments`), publishing its endpoint in the service folder `conftest.py` points
+    every test here at. `make("1")` puts `FREESCOPE_FAKE_FLUKE190` in the environment first and `make(None)`
+    leaves it out; one runs at a time, because they all publish in that one folder. Each is stopped at
+    teardown, and a test that looked for a service of its own instead is refused, so none can reach the user's.
+    The desk config is redirected as well: `freescope-cli log` names a folder for its files."""
+    from freescope.desk import config as desk_config
+    from freescope.fake import FakeTransport
+    from freescope.service import app as service_app
+    from freescope.service import launch
+    from freescope.service.endpoint import service_dir
+    from freescope.service.server import ScopeService
+
+    def refuse_start(*args, **kwargs):
+        raise AssertionError("a test tried to start a FreeScope service of its own")
+
+    monkeypatch.setattr(launch, "start_service", refuse_start)
+    no_meter_pauses(monkeypatch)
+    home = Path(os.environ["FREESCOPE_INSTRUMENTS"]).parent
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
+    monkeypatch.setattr(desk_config, "documents_dir", lambda: home / "Documents")
+
+    started: list = []
+
+    def make(shape: str | None) -> object:
+        if shape is None:
+            monkeypatch.delenv(_FAKE190_ENV, raising=False)
+        else:
+            monkeypatch.setenv(_FAKE190_ENV, shape)
+        service = ScopeService(lambda resource, ms: FakeTransport(), idle_s=None, endpoint_dir=service_dir(),
+                               **service_app._instruments(fake=True))
+        service.start()
+        started.append(service)
+        return service
+
+    try:
+        yield make
+    finally:
+        for service in started:
+            service.stop()
+
+
+def run_cli(*args) -> object:
+    """`freescope-cli`, in this process, against the service the test started."""
+    return CliRunner().invoke(cli_main, list(args))
+
+
+@pytest.mark.parametrize("shape, ident, profile", [("1", "fluke190", PROFILE_190_II),
+                                                   ("4", "fluke190", PROFILE_190_II),
+                                                   ("2", "fluke190-2ch", PROFILE_190_II_2CH)])
+def test_a_fake_service_serves_the_190_shape_its_env_var_asks_for(fake_fluke_service, shape, ident, profile):
+    """`FREESCOPE_FAKE_FLUKE190` is the only way a 190 slot exists (the registry refuses the model): 1 or 4 is
+    the four-channel Series II, 2 the two-channel one (ruling R5), and the slot's hello reply names it, so the
+    meter layer is driven by that profile and nothing is asked of the meter to find out."""
+    service = fake_fluke_service(shape)
+    instruments = service.status_v2()["instruments"]
+    assert set(instruments) == _TODAYS_INSTRUMENTS | {ident}
+    assert instruments[ident]["model"] == ident
+    meter = FlukeScopeMeter.connect(instrument=ident, name="3b-i", share=True)
+    try:
+        assert meter.profile is profile
+        assert meter.readings() == {"R1": 1.0, "R2": 2.0, "R3": 3.0, "R4": 4.0}
+    finally:
+        meter.close()
+
+
+def test_a_two_channel_fake_190_slot_captures_two_inputs(fake_fluke_service):
+    """R5's smoke test at this layer: the `=2` slot is a meter with inputs A and B, so a capture of both has
+    two traces and a capture of C is refused before anything is sent."""
+    service = fake_fluke_service("2")
+    assert service.status_v2()["instruments"]["fluke190-2ch"]["model"] == "fluke190-2ch"
+    meter = FlukeScopeMeter.connect(instrument="fluke190-2ch", name="3b-i", share=True)
+    try:
+        captured, _ = meter.capture("AB")
+        assert sorted(captured.traces) == [1, 2]
+        with pytest.raises(ValueError, match='must be "A", "B" or "AB"'):
+            meter.capture("C")
+    finally:
+        meter.close()
+
+
+def test_a_fake_service_without_the_env_var_serves_exactly_todays_instruments(fake_fluke_service):
+    """Nothing about the simulated scope and 123 changes for anyone who does not ask for a 190."""
+    service = fake_fluke_service(None)
+    assert set(service.status_v2()["instruments"]) == _TODAYS_INSTRUMENTS
+    meter = Fluke123.connect(instrument="fluke123", name="3b-i", share=True)
+    try:
+        assert meter.identity.startswith("FLUKE 123")
+    finally:
+        meter.close()
+
+
+def test_a_real_service_never_gets_a_simulated_190_slot(monkeypatch):
+    """The switch belongs to `--fake` alone: a real service reads the registry, which keeps refusing the
+    model, so no environment variable can put a simulated meter on the bench."""
+    from freescope.service import app as service_app
+
+    monkeypatch.setenv(_FAKE190_ENV, "1")
+    arguments = service_app._instruments(fake=False)
+    assert "open_fluke_link" not in arguments
+    assert [config.id for config in arguments["instruments"]] == ["hantek"]
+
+
+def test_an_unknown_fake_190_shape_is_refused_before_the_service_starts(monkeypatch):
+    """A value that names no simulated meter is a mistake in the command line, not a service with no meters."""
+    from freescope.service import app as service_app
+
+    monkeypatch.setenv(_FAKE190_ENV, "3")
+    with pytest.raises(ValueError, match=_FAKE190_ENV):
+        service_app._instruments(fake=True)
+
+
+def test_the_cli_finds_the_190_the_running_service_reports(fake_fluke_service):
+    """`freescope-cli fluke -i fluke190 readings` on a fake service: the instrument is in no registry, so it
+    is found in what the running v2 service reports, and its four display slots come back."""
+    fake_fluke_service("1")
+    result = run_cli("-i", "fluke190", "fluke", "readings")
+    assert result.exit_code == 0, result.output
+    assert dict(line.split() for line in result.stdout.splitlines() if line.strip()) == {
+        "R1": "1", "R2": "2", "R3": "3", "R4": "4"}
+
+    result = run_cli("--json", "-i", "fluke190", "fluke", "readings")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"R1": 1.0, "R2": 2.0, "R3": 3.0, "R4": 4.0}
+
+
+def test_the_cli_still_refuses_a_190_no_service_reports(fake_fluke_service):
+    """The service-reported instruments are the only addition: with the slot not there, `-i fluke190` is the
+    same unknown instrument it was, and nothing is guessed or started."""
+    fake_fluke_service(None)
+    result = run_cli("-i", "fluke190", "fluke", "readings")
+    assert result.exit_code == 2
+    assert "no instrument named 'fluke190'" in result.stderr
+
+
+def test_the_log_reads_a_reading_of_the_simulated_190(fake_fluke_service, tmp_path):
+    """`freescope-cli log --read fluke190:R1 --rows 2`: the reading's instrument is resolved the same way, and
+    the log writes its two rows with the meter's value in them."""
+    fake_fluke_service("1")
+    out = tmp_path / "logs"
+    result = run_cli("log", "--read", "fluke190:R1", "--rows", "2", "--out", str(out))
+    assert result.exit_code == 0, result.output
+    csvs = list(out.glob("*.csv"))
+    assert len(csvs) == 1, list(out.iterdir())
+    rows = csvs[0].read_text(encoding="utf-8").splitlines()
+    assert "fluke190.R1" in rows[0], rows[0]                      # the column is named by instrument and slot
+    assert len(rows) == 3, rows                                   # the header, and the two rows
+    assert [float(row.rsplit(",", 1)[1]) for row in rows[1:]] == [1.0, 1.0]
+
+
+def test_the_simulated_190_never_reaches_the_instrument_registry(fake_fluke_service):
+    """It is served, never saved: `addable` is False, and no entry point that finds it writes it either, so
+    the instrument list a restart reads stays exactly what it was."""
+    registry = Path(os.environ["FREESCOPE_INSTRUMENTS"])
+    add_instrument("fluke123", "COM6")
+    before = registry.read_bytes()
+    fake_fluke_service("1")
+    assert run_cli("-i", "fluke190", "fluke", "readings").exit_code == 0
+    assert run_cli("-i", "fluke190", "fluke", "status").exit_code == 0
+    assert registry.read_bytes() == before
+    assert [config.id for config in load_instruments()] == ["hantek", "fluke123"]

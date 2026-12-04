@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -123,6 +123,45 @@ def load_instruments(path: Path | None = None, *, strict: bool = False) -> list[
         except ValueError as e:
             invalid(f"entry {number} ({entry!r}): {e}", e)
     return [HANTEK, *configured]
+
+
+def service_reported(*, configured: Iterable[InstrumentConfig] | None = None) -> dict[str, InstrumentConfig]:
+    """Every instrument the running v2 service has that the instrument list does not name, keyed by id.
+
+    This is how a model the registry refuses to hold is still reachable: the Fluke 190 is `addable=False`, so
+    the only 190 there is before the bench is the simulated slot of a fake service
+    (`FREESCOPE_FAKE_FLUKE190`), and what that service reports is the only place its id, model and port are
+    written down. Nothing is started here: it asks the service that is already running, if there is one, and a
+    service that does not answer or speaks only protocol 1 reports nothing, which leaves the registry alone.
+
+    `configured` is the list to compare against (read when not given), so a caller that has just read it does
+    not read the file twice."""
+    from ..service import launch                    # launch imports this module
+
+    configured = load_instruments() if configured is None else list(configured)
+    known = {config.id for config in configured}
+    ep = read_endpoint()
+    if ep is None or not process_alive(ep.pid):
+        return {}
+    status = launch.fetch_status(ep, _SERVICE_ANSWER_S, protocol=2)
+    reported: dict[str, InstrumentConfig] = {}
+    for ident, entry in (status or {}).get("instruments", {}).items():
+        if ident in known or not isinstance(entry, dict) or not isinstance(entry.get("model"), str):
+            continue                                # the registry already says what it says
+        reported[ident] = InstrumentConfig(ident, entry["model"], entry.get("port"))
+    return reported
+
+
+def find_instrument(name: str, *, configs: list[InstrumentConfig] | None = None) -> InstrumentConfig | None:
+    """The instrument `name`, as the instrument list says it is, or as the running v2 service reports it when
+    the list does not name it. The one lookup every entry point resolves a name through - `-i`, the `fluke`
+    group, a log's readings - so an instrument only the service knows about is found the same way everywhere.
+    None when neither has it, which is for the caller to say in its own words."""
+    configs = load_instruments() if configs is None else configs
+    for config in configs:
+        if config.id == name:
+            return config
+    return service_reported(configured=configs).get(name)
 
 
 def _locked(path: Path, wait_s: float) -> contextlib.AbstractContextManager[None]:

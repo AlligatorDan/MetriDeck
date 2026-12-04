@@ -29,6 +29,7 @@ from .datalog.trend import save_trend_log
 from .errors import DsoError, FlukeRejected, ProtocolError
 from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
+from .instruments.fluke.profiles import PROFILES
 from .instruments.fluke.remote import refuse_port_held_by_service
 from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 from .units import format_eng
@@ -265,7 +266,7 @@ def _service_instrument(ctx: click.Context, *, for_log: bool = False) -> Instrum
         return None
     port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
     named = ctx.obj["instrument_name"] is not None          # -i was given
-    if named and selected.model != _MODEL:
+    if named and selected.model not in PROFILES:            # any ScopeMeter, not only the 123
         raise click.UsageError(f"-i must name a Fluke for the fluke commands, not {selected.id!r}", ctx)
     meters = _configured_meters()
     if port:
