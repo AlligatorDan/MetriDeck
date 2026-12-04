@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QGridLayout, QHB
                                QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..instruments.fluke.scopemeter import HELD_MESSAGE
+from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import active_channels
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig
@@ -130,6 +131,10 @@ class FlukePanel(QWidget):
         # readings get the rows, its `captures` decide the Min/Max control, and `decodable_setup`
         # decides whether there is a decoded settings table at all.
         self._inputs = self.model.channels
+        # The meter's profile, when this FreeScope has one: the registers its `SS` and `RS` have, and whether
+        # it has `CM` at all, are the profile's, not this panel's (review I2, I3). A meter with no profile is
+        # driven as the Fluke 123 it always was.
+        self._profile = PROFILES.get(config.model)
         self._slot_readings = all("." not in name for name in self.model.readings)
         self._reading_rows: list[tuple[str, str]] = (
             [(name, name) for name in self.model.readings] if self._slot_readings else list(READINGS))
@@ -388,7 +393,7 @@ class FlukePanel(QWidget):
         for title, pick in (("Store setup", self.store_setup), ("Recall setup", self.recall_setup)):
             submenu = QMenu(title, self.meter_menu)         # parented: the menu owns it, not this function
             self.meter_menu.addMenu(submenu)
-            for register in range(1, 11):
+            for register in self._store_registers():
                 submenu.addAction(QAction(str(register), submenu, triggered=lambda _=False, n=register, p=pick: p(n)))
         self._menu_action("Power off…", lambda: self.run_action("power_off", confirm=(
             "Power off", "Switch the meter off? FreeScope cannot wake it: bring it back with its own "
@@ -400,9 +405,16 @@ class FlukePanel(QWidget):
         self.meter_menu.addAction(power_on)
         self._menu_action("Reset…", lambda: self.run_action("reset", confirm=(
             "Reset the meter", "Reset the meter? It stops what it is doing and starts again.")))
-        self._menu_action("Clear memories…", lambda: self.run_action("clear_memory", confirm=(
-            "Clear memories", "Clear the meter's memories? This wipes its 10 saved setups, the waveforms "
-            "it has captured and its saved screens.")))
+        if self._profile is None or self._profile.has_clear_memory:
+            self._menu_action("Clear memories…", lambda: self.run_action("clear_memory", confirm=(
+                "Clear memories", "Clear the meter's memories? This wipes its 10 saved setups, the waveforms "
+                "it has captured and its saved screens.")))
+
+    def _store_registers(self) -> range:
+        """The setup registers to offer: the ones this meter's profile has - 1 to 15 for a Fluke 190 Series
+        II (190 reference pp. 26, 48), 1 to 10 for a Fluke 123 - so a 15 is offered where the meter has one
+        and nowhere it does not (review I2)."""
+        return self._profile.store_registers if self._profile is not None else range(1, 11)
 
     def _menu_action(self, text: str, fn) -> QAction:
         action = QAction(text, self)

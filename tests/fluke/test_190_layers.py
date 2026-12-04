@@ -223,11 +223,13 @@ def test_every_method_runs_on_190_profile(model, tmp_path, sim_time):
     assert "reads only its present setup" in refused["setup of a register"]
     assert "not yet supported" in refused["settings"]
     assert "TrendPlot is not on" in refused["trend"]
-    # `TA`, `CM` and `GD` are the meter's own refusals, not ours: the 190 reference documents all three for the
-    # family (pp. 16, 18, 55) and the simulator has them on none of its table, so the bench may well answer
-    # them. Either way they answer or refuse in words.
-    for name in ("force_trigger", "clear_memory", "power_off"):
+    # `TA` and `GD` are the meter's own refusals, not ours: the 190 reference documents both for the family
+    # (pp. 18, 55) and the simulator has them on none of its table, so the bench may well answer them.
+    # Either way they answer or refuse in words. `CM` is refused by this program, not the meter: Plan 5
+    # excludes clear-memory for a Series II (review I3), so it never reaches the wire at all.
+    for name in ("force_trigger", "power_off"):
         assert refused[name].startswith("Fluke"), f"{name}: {refused[name]}"
+    assert "clear-memory" in refused["clear_memory"]
     assert set(refused) == {"setup of a register", "settings", "trend", "force_trigger", "clear_memory",
                             "power_off"}
 
@@ -819,6 +821,80 @@ def test_the_cli_says_when_the_meter_display_is_held(service_with_held_190, tmp_
     assert after.exit_code == 0, after.output
     assert HELD_MESSAGE not in after.stderr
     assert "Instrument in HOLD" not in after.stdout
+
+
+# ---- setup registers and the recall HOLD follow the meter (final review I2) ------------------------------
+
+def test_setup_store_and_recall_use_the_190_register_range(fake_fluke_service):
+    """I2: `setup store` and `setup recall` accept the registers the selected meter's profile has - 1 to 15
+    for a Series II (`store_registers`, reference pp. 26, 48) - not the Fluke 123's 1 to 10, which the CLI
+    imposed before it ever opened the meter. One past the end is still refused, at the 190's own range."""
+    fake_fluke_service("1")
+    store = run_cli("-i", "fluke190", "fluke", "setup", "store", "15")
+    assert store.exit_code == 0, store.output
+    assert "setup stored in register 15" in store.stdout
+    recall = run_cli("-i", "fluke190", "fluke", "setup", "recall", "15")
+    assert recall.exit_code == 0, recall.output
+    assert "setup recalled from register 15" in recall.stdout
+    for action in ("store", "recall"):
+        over = run_cli("-i", "fluke190", "fluke", "setup", action, "16")
+        assert over.exit_code == 2, action
+        assert "Invalid value for 'N'" in over.stderr
+        assert "1<=x<=15" in over.stderr
+
+
+def test_a_190_recall_says_the_meter_is_held_after(fake_fluke_service):
+    """I2: `RS` leaves a Series II held (p. 48) and the CLI now says so after a successful recall, the way
+    its other commands say it while the display is held: `HELD_MESSAGE` once on stderr, stdout unchanged.
+    A recall that never happened - an empty register's refusal - says nothing."""
+    fake_fluke_service("1")
+    assert run_cli("-i", "fluke190", "fluke", "setup", "store", "7").exit_code == 0
+    recall = run_cli("-i", "fluke190", "fluke", "setup", "recall", "7")
+    assert recall.exit_code == 0, recall.output
+    assert recall.stderr.count(HELD_MESSAGE) == 1
+    assert "setup recalled from register 7" in recall.stdout
+
+    empty = run_cli("-i", "fluke190", "fluke", "setup", "recall", "12")        # never stored
+    assert empty.exit_code == 2
+    assert HELD_MESSAGE not in empty.stderr
+
+
+def test_the_123_setup_register_refusal_is_unchanged_word_for_word():
+    """I2's 123 half: the range comes from the selected profile, and a meter the command line does not name
+    is still the Fluke 123 - its refusal of a register outside 1 to 10 is byte-identical to what it was
+    at 68450d7, the `IntRange` it has always used being what answers."""
+    result = run_cli("fluke", "--fake", "setup", "store", "11")
+    assert result.exit_code == 2
+    assert result.stderr == ("Usage: main fluke setup store [OPTIONS] N\n"
+                             "Try 'main fluke setup store --help' for help.\n"
+                             "\n"
+                             "Error: Invalid value for 'N': 11 is not in the range 1<=x<=10.\n")
+
+
+# ---- clear-memory cannot be reached on a Series II (final review I3) --------------------------------------
+
+@pytest.mark.parametrize("model", ["fluke190", "fluke190-2ch"])
+def test_clear_memory_is_refused_on_a_190_before_any_byte(model, sim_time):
+    """I3: Plan 5 excludes `CM` from the Series II - on a real meter it would erase the setups, captured
+    waveforms and saved screens its owner stored - so the meter layer refuses it by name for a profile
+    without `has_clear_memory`, before any byte goes out. The simulated port hears only the `ID` of
+    opening it: no `CM`, and nothing else."""
+    meter = meter_for(model)
+    with pytest.raises(ProtocolError, match="clear-memory"):
+        meter.clear_memory()
+    assert "CM" not in port_of(meter).log
+
+
+def test_clear_memory_refuses_a_190_before_opening_it(fake_fluke_service, monkeypatch):
+    """I3's CLI half: `clear-memory --yes` on a Series II is refused before a meter is opened at all - not
+    one simulated port was asked for during the command - naming this model and the command it lacks."""
+    opened = watching_links(monkeypatch)
+    fake_fluke_service("1")
+    result = run_cli("-i", "fluke190", "fluke", "clear-memory", "--yes")
+    assert result.exit_code == 2
+    assert "Fluke 190 Series II" in result.stderr
+    assert "clear-memory" in result.stderr
+    assert opened == []                               # nothing opened: so zero bytes, and zero `CM`
 
 
 # ---- fix round 1 (review r0): measure/watch, --fake, advisory HOLD, unchanged 123 help ----------------------

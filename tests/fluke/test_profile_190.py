@@ -13,6 +13,7 @@ import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -28,7 +29,7 @@ from freescope.instruments.fluke.codec import (
     status_flags,
     waveform_framing,
 )
-from freescope.instruments.fluke.link import Reply, SerialLink
+from freescope.instruments.fluke.link import MAX_SAMPLE_BLOCK_BYTES, Reply, SerialLink
 from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter, Reading, _table_change
 from freescope.instruments.fluke.sim123 import fake_link as fake_123_link
@@ -251,7 +252,68 @@ def test_the_modifier_says_which_single_block_is_coming():
         meter._waveform_part(10, ",V")
 
 
-# ---- captures and TrendPlot through the simulated meter -----------------------------------------------
+# ---- a corrupt sample-block length never reaches `read()` (final review I6) -------------------------------
+
+def corrupt_sample_length_reply(payload: bytes, length: int) -> bytes:
+    """A `QW 10` reply whose sample block announces `length` body bytes: the administration block is the
+    fixture's own, so the reader gets that far, and the sample block is `#0`, a header it allows, the
+    4-byte length, and then nothing a real body would fill."""
+    admin = payload[:payload.index(b",")]
+    return admin + b"," + b"#0" + bytes([129]) + length.to_bytes(4, "big") + b"\r"
+
+
+class Reading190Port(FakeFluke190Port):
+    """The simulated Series II, recording every read size the link asks its port for."""
+
+    def __init__(self, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.read_sizes: list[int] = []
+
+    def read(self, size: int = 1) -> bytes:
+        self.read_sizes.append(size)
+        return super().read(size)
+
+
+@pytest.mark.parametrize("length", [0x7FFFFFF0, 0x00FFFFFF, MAX_SAMPLE_BLOCK_BYTES + 1])
+def test_an_impossible_sample_block_length_is_refused_before_it_is_read(length):
+    """Review I6: a 190 sample block's length is four bytes on the wire (appendix F), and pyserial
+    allocates a buffer of the size `read()` is asked for before a byte of it arrives - a corrupt length
+    like 0x7FFFFFF0 would ask for two gigabytes. A length no documented sample format and step count can
+    need (p. 68: one format byte, three markers, a 2-byte step count, and at most 65535 steps of at most
+    three values of at most seven bytes) is refused naming the length, and no read larger than the
+    documented maximum is ever asked for."""
+    port = Reading190Port(channels=4)
+    link = SerialLink(port.port, profile=PROFILE_190_II, open_port=lambda *args, **kwargs: port)
+    link.open()
+    port.replies["QW 10"] = corrupt_sample_length_reply(SCOPE, length)
+    with pytest.raises(ProtocolError, match=str(length)):
+        link.exchange("QW 10", Reply.BLOCKS)
+    # nothing of the announced size was ever asked for: the largest read of the exchange is a block body
+    # this program would wait for, and no buffer of the corrupt length was allocated
+    assert max(port.read_sizes) <= MAX_SAMPLE_BLOCK_BYTES + 1
+
+
+def test_a_documented_sample_block_at_the_maximum_length_is_still_read():
+    """The bound must not bite a real reply: a sample block of exactly the documented maximum is read in
+    full. Its steps are the widest the format byte can name - 65535 triplets of 7-byte values - and the
+    reader waits for all of them rather than refusing the length."""
+    width, steps = 7, 65535
+    body = bytes([0b0110_0000 | width]) + b"\x00" * (3 * width) + steps.to_bytes(2, "big") \
+        + b"\x01" * (steps * 3 * width)               # a min/max/average triplet at the widest width
+    reply = SCOPE[:SCOPE.index(b",")] + b"," + b"#0" + bytes([129]) \
+        + len(body).to_bytes(4, "big") + body + bytes([sum(body) & 0xFF]) + b"\r"
+    assert len(body) == MAX_SAMPLE_BLOCK_BYTES
+    port = Reading190Port(channels=4)
+    link = SerialLink(port.port, profile=PROFILE_190_II, open_port=lambda *args, **kwargs: port)
+    link.open()
+    port.replies["QW 10"] = reply
+    payload = link.exchange("QW 10", Reply.BLOCKS)
+    _, samples = split_waveform(payload, framing="190", parts=("administration", "sample"))
+    block = decode_samples(samples, framing="190")
+    assert block.width == width and len(block.values) == steps * 3
+    # the one read of it asks for its body and its checksum: the bound is on the length the block announces
+    assert max(port.read_sizes) == MAX_SAMPLE_BLOCK_BYTES + 1
+
 
 def test_190_scope_block_decodes_through_serial_exchange():
     """The hand-encoded `QW 10` reply, sent by the fake and read by the codec: scaled values and count."""

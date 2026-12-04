@@ -36,7 +36,7 @@ from freescope.waveform import Capture, Trace  # noqa: E402
 
 from fluke.test_190_layers import no_meter_pauses  # noqa: E402
 
-from .test_fluke_panel import StubFlukeWorker, until  # noqa: E402
+from .test_fluke_panel import StubFlukeWorker, menu_action, until  # noqa: E402
 from .test_instruments_page import StubCaptureTab  # noqa: E402
 
 FLUKE123 = InstrumentConfig("fluke123", "fluke123", "COM6")
@@ -171,6 +171,42 @@ def test_190_panel_shows_no_decoded_settings(qtbot, library):
     panel123, worker123 = build_panel(qtbot, library, FLUKE123)
     panel123.refresh_button.click()
     assert panel123.setting_values()["Timebase"] == "1 ms/div"      # the 123's table, as today
+
+
+def test_190_panel_setup_menus_list_fifteen_registers_and_no_clear_memories(qtbot, library):
+    """Review I2/I3's panel half: the Store and Recall setup menus carry the registers the meter's profile
+    has - 1 to 15 for a Series II (`store_registers`), not the 123's 1 to 10 - and the Meter menu has no
+    "Clear memories" at all, because Plan 5 excludes `CM` on this meter. The 123 panel keeps its ten
+    registers and its Clear memories action, exactly as its own panel tests pin them."""
+    panel, _ = build_panel(qtbot, library, FLUKE190)
+    for title in ("store", "recall"):
+        submenu = menu_action(panel, title, "setup").menu()
+        assert [action.text() for action in submenu.actions()] == [str(n) for n in range(1, 16)]
+    assert "Clear memories…" not in [a.text().replace("&", "") for a in panel.meter_menu.actions()]
+
+    panel123, _ = build_panel(qtbot, library, FLUKE123)
+    for title in ("store", "recall"):
+        submenu = menu_action(panel123, title, "setup").menu()
+        assert [action.text() for action in submenu.actions()] == [str(n) for n in range(1, 11)]
+    assert "Clear memories…" in [a.text().replace("&", "") for a in panel123.meter_menu.actions()]
+
+
+def test_recalling_a_setup_holds_the_190_and_shows_the_banner(qtbot, library, fake_190_service):
+    """Review I2's other half: a Store then Recall of register 15 reaches the simulated Series II through a
+    real worker - the 123's ten-entry menu never offered 15 - and the panel's existing HOLD banner comes up:
+    `RS` leaves a Series II held (p. 48) and the refresh that follows a recall reads that."""
+    worker = FlukeWorker(FLUKE190).start()
+    panel = FlukePanel(FLUKE190, library, worker)
+    qtbot.addWidget(panel)
+    try:
+        menu_action(panel, "store", "setup").menu().actions()[14].trigger()    # register 15
+        menu_action(panel, "recall", "setup").menu().actions()[14].trigger()
+        until(qtbot, lambda: not panel.held_label.isHidden(), timeout=20000)
+        assert panel.held_label.text() == HELD_MESSAGE
+        assert panel.last_failure is None
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
 
 
 def test_panel_shows_hold_and_clears_it_after_arm(qtbot, library, held_190_service):

@@ -182,6 +182,62 @@ def test_help_summaries_not_truncated():
     assert "e.g.\n" not in r.output
 
 
+ROOT_HELP = """Usage: main [OPTIONS] COMMAND [ARGS]...
+
+  Control a Hantek DSO2000-series oscilloscope (DSO2D15) over USB.
+
+Options:
+  -i, --instrument NAME  The instrument to use: hantek (the default) or a
+                         configured one (freescope-cli instruments list). On a
+                         Fluke 123: capture, measure, watch and fluke.
+  --fake                 Use the built-in simulated instrument (no hardware).
+  --resource TEXT        VISA resource string (default: first DSO2000 found).
+  --timeout FLOAT        I/O timeout in seconds.  [default: 3.0]
+  --strict               Error if the scope keeps a different value than
+                         requested.
+  --json                 Print JSON instead of text.
+  --direct               Open the instrument directly (USB or serial port), not
+                         through the scope service. Refused for log, which
+                         always uses the service.
+  --wait-scope S         Seconds to wait for another program to finish with the
+                         instrument (default: wait indefinitely).
+  --help                 Show this message and exit.
+
+Commands:
+  acquire      Acquisition: freescope-cli acquire type=average count=16...
+  arb          Upload one period from FILE (.csv/.txt/.npy, values -1..1)...
+  burst        Generator burst: freescope-cli burst 3 (cycles) |...
+  capture      Capture all enabled channels, or read the frozen frame if...
+  check        Pass/fail: freescope-cli check ch1 freq 990..1010.
+  find         Find events: freescope-cli find ch1 pulses width_lt=400u...
+  fluke        Control a Fluke 123 ScopeMeter over its serial cable:...
+  gen          Built-in generator: freescope-cli gen sine 1k 2 |...
+  get          Show settings of ch1, ch2, timebase, trigger or gen.
+  info         Identity and a summary of the current settings.
+  instruments  The instruments FreeScope knows: the Hantek, and the meters...
+  log          Log readings from one or more instruments until --duration...
+  measure      Measure items on a channel (freescope-cli measure ch1 freq...
+  mod          Generator modulation: freescope-cli mod am freq=200...
+  raw          Send any SCPI command (freescope-cli raw ":TIMebase:SCALe?").
+  set          Change settings: freescope-cli set ch1 scale=2 offset=0 |...
+  spectrum     Amplitude spectrum: strongest peaks and THD.
+  stats        Cycle statistics (period jitter, widths, duty) or a...
+  status       Who is using each instrument, as the running FreeScope...
+  trigger      Trigger mode and its settings: freescope-cli trigger pulse...
+  watch        Live readout for troubleshooting (Ctrl-C to stop).
+"""
+
+
+def test_root_help_is_the_help_it_always_was(monkeypatch):
+    """Review C1: `freescope-cli --help` is byte-identical to main (68450d7). The root `-i` option's help
+    says what it said there - a simulator a service happens to report is documented in the README, not
+    woven into the 123's help - and this is the whole help, wrapped as it was at 80 columns."""
+    monkeypatch.setenv("COLUMNS", "80")                   # the width main's help was captured wrapped at
+    r = CliRunner().invoke(main, ["--help"])
+    assert r.exit_code == 0
+    assert r.output == ROOT_HELP
+
+
 def test_ctrl_c_during_check_is_not_a_pass(monkeypatch):
     """Review I6."""
     def interrupted(self, *a, **k):

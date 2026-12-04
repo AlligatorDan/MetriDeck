@@ -51,6 +51,14 @@ _HELD_INTERRUPTS = 5           # Ctrl-C presses close() absorbs while it restore
 # the command. Each write is bounded by write_timeout, and the gap is about 30 times a byte's time on the wire.
 _CHAR_GAP_S = 0.01
 
+# The most body bytes a documented Fluke sample block can hold, so a corrupt length is refused instead of
+# asked for: pyserial's `read(n)` allocates a buffer of `n` before a byte of the reply arrives, and a 190
+# sample block announces its length in four bytes (appendix F), which is how a damaged reply would ask this
+# program for two gigabytes. The reference's own formats bound it (p. 68, and appendix G's interpreter):
+# one format byte, three markers of the width of one value (bits 0-2: at most 7 bytes), a 2-byte count of
+# steps, and at most 65535 steps of at most three values of at most seven bytes each.
+MAX_SAMPLE_BLOCK_BYTES = 1 + 3 * 7 + 2 + 65535 * 3 * 7
+
 _NOT_IN_THIS_STATE = "execution error: the command is not valid in the meter's present state"
 _TRENDPLOT_HINT = " (for example TrendPlot is off)"     # for readings and waveforms only
 
@@ -733,8 +741,14 @@ class SerialLink:
                                     f"{kind} block")
             width = widths.admin_length_bytes if kind == "administration" else widths.sample_length_bytes
             field = self._read(width, deadline)
+            length = int.from_bytes(field, "big")
+            if kind == "sample" and length > MAX_SAMPLE_BLOCK_BYTES:
+                # Named before it is read: a 190 sample length is four bytes, and `read()` would allocate
+                # whatever it says. A 123's two-byte length cannot reach this bound, so its reads are unchanged.
+                raise ProtocolError(f"{self._who} announced a waveform sample block of {length} bytes, more "
+                                    f"than the {MAX_SAMPLE_BLOCK_BYTES} any documented sample format holds")
             out += head + field
-            out += self._read(int.from_bytes(field, "big") + 1, deadline)     # data and checksum
+            out += self._read(length + 1, deadline)     # data and checksum
             separator = self._read(1, deadline)   # `,` before the next block, CR after the last one
             if index + 1 < len(parts) and separator != b",":
                 raise ProtocolError(f"{self._who} sent only part of the waveform it was asked for: its "

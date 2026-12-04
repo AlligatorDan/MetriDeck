@@ -194,10 +194,8 @@ def command(fn=None, *, lazy: bool = False):
 
 @click.group()
 @click.option("-i", "--instrument", "instrument_name", metavar="NAME",
-              help="The instrument to use: hantek (the default), a configured one (freescope-cli "
-                   "instruments list), or one the running FreeScope service itself reports (a simulated "
-                   "Fluke 190 on a fake service, for example). On a Fluke: capture, measure, watch and "
-                   "fluke.")
+              help="The instrument to use: hantek (the default) or a configured one (freescope-cli instruments "
+                   "list). On a Fluke 123: capture, measure, watch and fluke.")
 @click.option("--fake", is_flag=True, help="Use the built-in simulated instrument (no hardware).")
 @click.option("--resource", default=None, help="VISA resource string (default: first DSO2000 found).")
 @click.option("--timeout", default=3.0, show_default=True, help="I/O timeout in seconds.")

@@ -31,7 +31,7 @@ from .datalog.trend import save_trend_log
 from .errors import DsoError, FlukeRejected, ProtocolError
 from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
-from .instruments.fluke.profiles import PROFILES
+from .instruments.fluke.profiles import PROFILE_123, PROFILES, FlukeProfile
 from .instruments.fluke.remote import refuse_port_held_by_service
 from .instruments.fluke.scopemeter import HELD_MESSAGE
 from .instruments.models import MODELS
@@ -87,6 +87,20 @@ def _meter_letters(ctx: click.Context | None) -> tuple[str, ...]:
     """The input letters of the meter the arguments are for: the model `-i` names has, or a 123's."""
     model = _named_fluke_model(ctx)
     return model.channels if model is not None else _FLUKE123_LETTERS
+
+
+def _named_fluke_profile(ctx: click.Context | None) -> FlukeProfile:
+    """The profile of the ScopeMeter this command line names, decided the same way and at the same moment as
+    `_named_fluke_model`: `-i` naming a meter the instrument list or the running service reports is the only
+    way the arguments can know which meter they are for, and it is decided without opening or looking for
+    anything. Every other command line - `--fake` (always this program's simulated 123), a plain `--port`, or
+    nothing - is the Fluke 123 this group has always driven, and keeps its numbers."""
+    if ctx is None or not getattr(ctx, "obj", None):
+        return PROFILE_123
+    selected = ctx.obj.get("instrument")
+    if ctx.obj.get("instrument_name") is not None and selected is not None:
+        return PROFILES.get(selected.model, PROFILE_123)
+    return PROFILE_123
 
 
 def _refuse_fake_of_other_model(ctx: click.Context) -> None:
@@ -830,7 +844,20 @@ def screen(ctx, meter: Fluke123, out):
 
 # ---- setups --------------------------------------------------------------------------------------------
 
-_register = click.argument("register", type=click.IntRange(1, 10), metavar="N")
+class _Register(click.ParamType):
+    """A setup register of the meter this command line names: the registers its profile has (`store_registers`
+    - 1 to 10 for a Fluke 123, 1 to 15 for a Series II, 190 reference pp. 26, 48) rather than the 123's ten
+    whatever the meter was. The range is read at parse time from `-i`, and the answer is Click's own
+    `IntRange` of that range, so a 123's refusal of a register outside 1 to 10 is the words it has always
+    used, and the meter's own `_register` still bounds what reaches the wire."""
+    name = "integer"
+
+    def convert(self, value, param, ctx):
+        registers = _named_fluke_profile(ctx).store_registers
+        return click.IntRange(registers[0], registers[-1]).convert(value, param, ctx)
+
+
+_register = click.argument("register", type=_Register(), metavar="N")
 
 
 @fluke.group()
@@ -888,6 +915,7 @@ def recall(ctx, meter: Fluke123, register):
     """Recall the setup in the meter's register N (1 to 10)."""
     meter.recall_setup(register)
     _emit(ctx, {"command": "setup recall", "register": register}, f"setup recalled from register {register}")
+    _note_held(meter)       # a Series II is left frozen by RS (p. 48); a 123 is never asked (review I2)
 
 
 # ---- actions -------------------------------------------------------------------------------------------
@@ -947,9 +975,19 @@ def _require_yes(ctx: click.Context, param: click.Parameter, yes: bool) -> bool:
     return yes
 
 
+def _refuse_clear_memory(ctx: click.Context, arguments: dict) -> None:
+    """I3: a Series II has no `CM` in its command list and Plan 5 keeps the eraser away from one, so the
+    command is refused here - before a meter is opened, so not one byte of it can reach the wire - and again
+    at the meter layer, for a caller that is not the command line. A Fluke 123 is unchanged."""
+    profile = _named_fluke_profile(ctx)
+    if not profile.has_clear_memory:
+        raise ValueError(f"{profile.display_name} has no clear-memory: nothing was sent. This FreeScope does "
+                         f"not erase the memories of a meter whose setups and records it does not manage")
+
+
 @fluke.command(name="clear-memory")
 @click.option("--yes", is_flag=True, callback=_require_yes, help="Really erase the meter's memories.")
-@_meter_command
+@_meter_command(check=_refuse_clear_memory)
 def clear_memory(ctx, meter: Fluke123, yes):
     """Erase all of the meter's memories. Needs --yes."""
     meter.clear_memory()

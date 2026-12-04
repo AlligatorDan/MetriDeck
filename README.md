@@ -432,7 +432,7 @@ Scope.open(share=True)                       # take the scope per operation, not
 - **Lock rules:** a normal client holds the scope from `Scope.open()` until it closes; other programs queue FIFO. A `share=True` client holds it only during one call or a `with scope.transport.hold():` block. FreeScope is served after waiting programs, and can pre-empt a holder (`Preempted` on the holder's next call).
 - **Be polite:** `scope.on_release_request(fn)` calls `fn(requester)` on a background thread when another program asks you to let go.
 - **Command line:** `freescope-cli --direct ...`, `freescope-cli --wait-scope S ...`.
-- **Service commands:** `freescope-service --status` (JSON state), `freescope-service --stop [--force]`, `freescope-service --fake --no-tray` (a simulated scope and one simulated meter, `fluke123`, whatever the instrument list says).
+- **Service commands:** `freescope-service --status` (JSON state), `freescope-service --stop [--force]`, `freescope-service --fake --no-tray` (a simulated scope and one simulated meter, `fluke123`, whatever the instrument list says — and a simulated Fluke 190 too, if `FREESCOPE_FAKE_FLUKE190` is set: see [A simulated Fluke 190](#a-simulated-fluke-190)).
 - **Service log:** `%LOCALAPPDATA%\freescope\service\service.log`.
 
 ---
@@ -456,6 +456,22 @@ freescope-cli -i fluke123 watch a main --every 1
 - **`scan`** sends the Fluke identity query (`ID`) to each COM port that is neither configured nor in use by the service, so other devices on those ports receive it too. It adds nothing without `--add`.
 - **The instrument list** is `%APPDATA%\freescope\instruments.json` (`FREESCOPE_INSTRUMENTS` names another file). `add` and `remove` tell a running service to read it again.
 - **Lock rules** are the scope's: a program holds a meter from connecting until it closes, others queue, and `--wait-scope S` gives up. The service closes a meter's port, leaving the meter at 1200 baud, once nobody has held or waited for it for 30 s.
+
+### A simulated Fluke 190
+
+The Fluke 190 Series II is in no instrument list: the registry refuses to hold it (its model is not `addable`), because its numbers are still to be confirmed on the bench. Before the bench there is one simulated slot on a simulated service, and `FREESCOPE_FAKE_FLUKE190` says which shape that slot is. Set it for the **service**, not for the client: the client finds the meter in what that service reports.
+
+```powershell
+$env:FREESCOPE_FAKE_FLUKE190 = 4               # 1 or 4: the four-input Series II; 2: the two-channel one
+freescope-service --fake --no-tray            # adds `fluke190` on port FAKE190 beside `fluke123` on FAKE
+freescope-cli status                          # hantek, fluke123, fluke190 - who is using each
+freescope-cli -i fluke190 fluke readings      # its four display slots: R1..R4
+freescope-cli -i fluke190 fluke capture AB --csv ab.csv
+```
+
+- **`1` or `4`** is the four-input Series II (slot and model `fluke190`), **`2`** the two-channel one (`fluke190-2ch`, whose inputs are A and B), and **unset or empty** no Fluke 190 at all. Any other value is an error the service refuses to start with.
+- The slot's id and model are those names and its port is `FAKE190`, so `freescope-cli status` lists it beside the simulated scope and 123; `-i fluke190` finds it through the running service rather than in `%APPDATA%\freescope\instruments.json`, and `freescope-cli instruments add fluke190 COM6` is refused by design.
+- A Series II answers no `CV`, has no `clear-memory`, and leaves its display held after `setup recall` (`fluke arm` runs it again); its setup registers are 1 to 15. `freescope-cli fluke --fake` is the simulated **123**: to try a 190, start the fake service as above and leave `--fake` out.
 
 ### In the desktop app
 

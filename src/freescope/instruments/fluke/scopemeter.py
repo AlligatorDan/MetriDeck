@@ -926,7 +926,14 @@ class FlukeScopeMeter:
         self._do("TA")
 
     def clear_memory(self) -> None:
-        """Clear all the meter's memories."""
+        """Clear all the meter's memories (`CM`), on a model that has that command.
+
+        A Series II has no `CM` in its command list and Plan 5 keeps the eraser away from it (review I3):
+        its setups, captured waveforms and saved screens are not memories this program manages, so the command
+        is refused here, naming the model, before a byte of it can reach the wire."""
+        if not self.profile.has_clear_memory:
+            raise ProtocolError(f"{self.display_name} has no clear-memory: this FreeScope does not erase the "
+                                f"memories of a meter whose setups and records it does not manage")
         self._do("CM")
 
     def power_off(self) -> None:

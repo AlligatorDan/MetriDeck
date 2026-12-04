@@ -119,7 +119,7 @@ def test_profile_123_matches_plan_1_values():
         "model_id", "display_name", "id_match", "inputs", "normal_trace", "minmax_trace", "trend_trace",
         "reading_fields", "reading_units", "framing", "trend_tuple", "screen", "baud", "transfer_baud", "qs_registers",
         "store_registers", "recall_holds", "has_hold", "trend_probe", "b_off_fallback", "has_cv",
-        "screen_text_in_setup", "id_model_in_setup"}
+        "has_clear_memory", "screen_text_in_setup", "id_model_in_setup"}
     assert profiles.PROFILES[PROFILE_123.model_id] is PROFILE_123
 
     assert (profile.model_id, profile.display_name) == ("fluke123", "Fluke 123")
