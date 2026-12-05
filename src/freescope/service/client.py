@@ -118,6 +118,14 @@ class RemoteTransport:
         answer while the connection was still there, because asking again is not that caller's to decide."""
         return self._lost
 
+    @property
+    def taken_over(self) -> str | None:
+        """Why this connection was taken over, or None while it is not: once a reply says another client
+        pre-empted this one, every later request re-raises that, so - like `lost` - the connection is of no
+        further use. A request that swallows it (giving a hold back does) leaves only this to say so."""
+        preempted = self._preempted
+        return str(preempted) if preempted is not None else None
+
     def _drop_socket(self, why: str | None = None) -> None:
         """Close the link. `why`: the request that had to give it up - kept as `lost`, so a connection that
         went is not mistaken for one that was closed on purpose."""

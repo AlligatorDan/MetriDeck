@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import numbers
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,8 +90,13 @@ class LogDefinition:
         return cls.from_json(json.loads(Path(path).read_bytes().decode("utf-8")))
 
 
-def validate(definition: LogDefinition) -> tuple[float, float | None, int | None, int | None]:
+def validate(definition: LogDefinition,
+             models: Mapping[str, str] | None = None) -> tuple[float, float | None, int | None, int | None]:
     """The one rule a definition must pass, shared by the CLI, the Log tab and every preset.
+
+    `models` is what the caller resolved each instrument to - the instrument list first, then what the running
+    service reports - and an instrument it names is checked against that model. An entry point that can resolve
+    its instruments should pass it: see `_check_readings_against_models`.
 
     Returns the cadence as the numbers the definition now holds: `interval_s` and `duration_s` are
     floats, `max_rows` and `waveform_every` plain ints, so whatever a caller accepts it can do
@@ -113,7 +119,7 @@ def validate(definition: LogDefinition) -> tuple[float, float | None, int | None
         if ref in seen:
             raise ValueError(f"reading {ref} is listed twice")
         seen.add(ref)
-    _check_readings_against_models(definition.readings)
+    _check_readings_against_models(definition.readings, models=models)
     return interval_s, duration_s, definition.max_rows, definition.waveform_every
 
 
@@ -127,17 +133,28 @@ def _seconds(value, name: str, rule: str, too_small) -> float:
     return seconds
 
 
-def _check_readings_against_models(readings: tuple[ReadingRef, ...]) -> None:
-    """Each reading must be one its instrument's model offers (`MODELS[...].readings`) - when the
-    instrument registry, or the model id itself, says which model that instrument is."""
+def _check_readings_against_models(readings: tuple[ReadingRef, ...],
+                                   models: Mapping[str, str] | None = None) -> None:
+    """Each reading must be one its instrument's model offers (`MODELS[...].readings`).
+
+    `models` is the answer to "which model is this instrument?" from a caller that has just resolved it - the
+    instrument list first, then what the running service reports. An instrument it names is checked against
+    that model and guessed at in no way at all, which is how a service slot whose id is not its model id
+    (`bench190`, say, served as a Fluke 190) is still checked.
+
+    Without it, the registry is read here, and an instrument the registry does not name is checked against the
+    model its own id happens to spell - a guess, right for `fluke123:A.main` and wrong for an id that only the
+    service knows. That is why an entry point that can resolve its instruments passes `models`."""
     registry: dict[str, str] | None = None
     for ref in readings:
-        if registry is None:
-            try:
-                registry = {config.id: config.model for config in load_instruments()}
-            except Exception:                     # noqa: BLE001 - an unreadable registry checks no one
-                registry = {}
-        model = registry.get(ref.instrument) or (ref.instrument if ref.instrument in MODELS else None)
+        model = None if models is None else models.get(ref.instrument)
+        if model is None:
+            if registry is None:
+                try:
+                    registry = {config.id: config.model for config in load_instruments()}
+                except Exception:             # noqa: BLE001 - an unreadable registry checks no one
+                    registry = {}
+            model = registry.get(ref.instrument) or (ref.instrument if ref.instrument in MODELS else None)
         if model is None or model not in MODELS:
             continue                              # nothing known about this instrument: nothing to check
         if ref.reading not in MODELS[model].readings:

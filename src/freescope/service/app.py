@@ -152,14 +152,43 @@ def _run_tray(service, log) -> bool:
     return True
 
 
+def _fake_fluke190_model() -> str | None:
+    """Which simulated Fluke 190 `--fake` also serves, from FREESCOPE_FAKE_FLUKE190: `1` or `4` the
+    four-channel Series II, `2` the two-channel one (ruling R5), unset or empty none of them.
+
+    A 190 exists only like this: the instrument registry refuses the model (`MODELS[...].addable` is False), so
+    the only way to meet one before the bench is a simulated slot on a simulated service, and the entry points
+    find it in what that service reports rather than in the file."""
+    value = os.environ.get("FREESCOPE_FAKE_FLUKE190", "").strip()
+    if not value:
+        return None
+    try:
+        return {"1": "fluke190", "4": "fluke190", "2": "fluke190-2ch"}[value]
+    except KeyError:
+        raise ValueError("FREESCOPE_FAKE_FLUKE190 must be 1 or 4 (the four-channel Series II) or 2 (the "
+                         "two-channel one), or left unset for no simulated Fluke 190") from None
+
+
 def _instruments(fake: bool) -> dict:
     """The instrument arguments of `ScopeService`. A real service has what the registry lists and rereads it
-    when told to; a simulated one has the simulated scope and one simulated meter, whatever the registry says."""
+    when told to; a simulated one has the simulated scope and one simulated meter, whatever the registry says,
+    plus a simulated Fluke 190 for whoever asks for one (`_fake_fluke190_model`)."""
     if fake:
         from ..instruments.fluke.sim123 import fake_link
+        from ..instruments.fluke.sim190 import fake_link as fake_190_link
 
-        meter = InstrumentConfig("fluke123", "fluke123", "FAKE")
-        return {"instruments": [HANTEK, meter], "open_fluke_link": lambda config: fake_link()}
+        model = _fake_fluke190_model()
+        instruments = [HANTEK, InstrumentConfig("fluke123", "fluke123", "FAKE")]
+        fakes = {"fluke123": fake_link}
+        if model:
+            # its own port name, because a service gives two meters on one port one slot: nothing opens this
+            # one, but it has to be able to exist beside the simulated 123
+            instruments.append(InstrumentConfig(model, model, "FAKE190"))
+            fakes[model] = partial(fake_190_link, model=model)   # the 190 fake in the shape that model names
+        return {"instruments": instruments,
+                # each slot gets the simulated meter of its own model, so a 190 slot is never answered with a
+                # 123 (which is what every Fluke slot used to get)
+                "open_fluke_link": lambda config: fakes[config.model]()}
     # strict on a reload: a file that cannot be read in full must not remove the meters in use
     return {"instruments": load_instruments(), "load_registry": partial(load_instruments, strict=True)}
 

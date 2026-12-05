@@ -25,7 +25,7 @@ from freescope.desk.worker import ScopeWorker  # noqa: E402
 from freescope.errors import DsoError, FlukeRejected  # noqa: E402
 from freescope.fake import FakeTransport  # noqa: E402
 from freescope.instruments.fluke import Fluke123  # noqa: E402
-from freescope.instruments.registry import HANTEK, instruments_path  # noqa: E402
+from freescope.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
 from freescope.service.endpoint import read_endpoint, service_dir  # noqa: E402
 from freescope.waveform import Capture  # noqa: E402
 
@@ -158,6 +158,10 @@ class StubMeter:
         self.calls.append("readings")
         return {"A.main": 1.0, "A.sub": None}
 
+    def trend_active(self) -> bool:
+        self.calls.append("trend_active")
+        return True
+
     def setup(self):
         self.calls.append("setup")
         return "SETUP-BLOCK"
@@ -272,6 +276,25 @@ def until(qtbot, pred, timeout: int = 5000) -> None:
     qtbot.waitUntil(lambda: bool(pred()), timeout=timeout)
 
 
+# ---- what a worker knows about its meter before it connects --------------------------------------
+
+def test_an_id_with_a_port_needs_no_instrument_list(qtbot):
+    """`FlukeWorker(id, port=...)` keeps the port it was handed and asks nothing of the instrument list or
+    of a service - this is how a meter named on the command line is opened. (At ef9464e the port was set
+    only on the lookup path, so this constructor died on an unbound local.)"""
+    worker = FlukeWorker("fluke123-x", port="COM9")
+    assert worker.config == InstrumentConfig("fluke123-x", "fluke123", "COM9")
+    assert worker._expect_port == "COM9"
+
+
+def test_an_id_neither_the_list_nor_a_service_has_still_builds(qtbot):
+    """Neither the instrument list nor a running service knows this id: the worker still builds, with no
+    port and the 123 as its model, and leaves the refusal to say in its own words."""
+    worker = FlukeWorker("nosuchmeter")
+    assert worker.config == InstrumentConfig("nosuchmeter", "fluke123", None)
+    assert worker._expect_port is None
+
+
 # ---- what it connects to ----------------------------------------------------------------------
 
 def test_worker_connects_for_its_own_meter(qtbot, workers):
@@ -309,6 +332,61 @@ def test_worker_refresh_reads_the_meter_clock(qtbot, workers):
     assert meter.calls == ["settings", "readings", "clock"]      # identity is answered by the hello, not asked
     assert rec.args("clock") == [(datetime(2026, 11, 18, 9, 30, 0),)]
     assert rec.args("failed") == []
+
+
+def test_a_190s_refresh_probes_trendplot_on_the_meters_own_terms(qtbot, workers):
+    """Review I1: a model with no decodable setup is not asked for one - it is asked whether its TrendPlot is
+    running, through the meter's own probe - and the answer comes out as a `trend` signal the panel can
+    enable "Download recording" from. Readings and the clock still come as they did."""
+    meter = StubMeter()
+    config = InstrumentConfig("fluke190", "fluke190", "FAKE190")
+    worker = workers(config, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    seen: list[bool] = []
+    worker.trend.connect(seen.append)                            # AttributeError until the worker has it
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    assert meter.calls == ["trend_active", "readings", "clock"]  # no `settings`: a Series II refuses that
+    assert seen == [True]
+    assert rec.args("settings") == []
+    assert rec.args("failed") == []
+
+
+def test_a_190_trendplot_probe_the_meter_refuses_does_not_end_its_refresh(qtbot, workers):
+    """A probe the meter refuses or garbles says nothing about TrendPlot: the offer to download goes (an
+    earlier yes can no longer be trusted), and the readings and clock still come, as they would have."""
+    from freescope.errors import ProtocolError
+
+    class RefusingProbe(StubMeter):
+        def trend_active(self) -> bool:
+            self.calls.append("trend_active")
+            raise ProtocolError("the meter refused QW 11's administration")
+
+    meter = RefusingProbe()
+    config = InstrumentConfig("fluke190", "fluke190", "FAKE190")
+    worker = workers(config, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    seen: list[bool] = []
+    worker.trend.connect(seen.append)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    assert meter.calls == ["trend_active", "readings", "clock"]
+    assert seen == [False]
+    assert rec.args("readings") and rec.args("clock")
+    assert rec.args("failed") == []
+
+
+def test_a_123s_refresh_never_probes_trendplot(qtbot, workers):
+    """The 123's Refresh is byte-for-byte its old traffic: its decoded settings say whether a TrendPlot is
+    running, so the worker never asks `trend_active` and never emits a `trend` signal for it."""
+    meter = StubMeter()
+    worker = workers("fluke123", connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done"), timeout=10000)
+    assert meter.calls == ["settings", "readings", "clock"]      # exactly the old sequence
+    assert "trend_active" not in meter.calls
+    assert rec.args("settings")
 
 
 def test_worker_never_asks_for_another_meter(qtbot, rig, workers):

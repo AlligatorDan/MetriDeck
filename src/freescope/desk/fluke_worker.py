@@ -17,10 +17,11 @@ from typing import Callable
 from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, SignalInstance, Slot
 
 from ..datalog.trend import save_trend_log
-from ..errors import DsoError, FlukeRejected, Preempted, ScopeBusy
+from ..errors import DsoError, FlukeRejected, Preempted, ProtocolError, ScopeBusy
 from ..instruments.fluke import Fluke123
 from ..instruments.fluke.setup_map_123 import active_channels
-from ..instruments.registry import InstrumentConfig, load_instruments, normalize_port
+from ..instruments.models import MODELS
+from ..instruments.registry import InstrumentConfig, find_instrument, normalize_port
 from .worker import Cancelled, ScopeWorker, is_outage
 
 log = logging.getLogger("freescope.desk")
@@ -41,8 +42,34 @@ _RECORD_ONLY_KEYS = frozenset({
 
 def _panel_settings(settings: dict) -> dict[str, str]:
     """Extract the meter's decoded settings from a capture's combined settings dict."""
-    return {str(k): str(v) for k, v in settings.items()
-            if k not in _RECORD_ONLY_KEYS and not str(k).startswith(":")}
+    return {str(k): str(v) for k, v in settings.items() if not _record_only_key(k)}
+
+
+def _record_only_key(key: object) -> bool:
+    """A capture-settings key the live panel's Settings table never shows: the meter's name and identity,
+    its clock and sampling, and the label of any input - a four-input meter labels four of them."""
+    name = str(key)
+    return (name in _RECORD_ONLY_KEYS or name.startswith(":")
+            or (name.startswith("Channel ") and name.endswith(" label")))
+
+
+def display_held(meter) -> bool | None:
+    """Whether the meter says its own display is held, or None when it did not answer the question. A
+    refused or garbled status word is advisory, exactly as the CLI's `_note_held` says: it claims nothing."""
+    try:
+        return bool(meter.status().display_held)
+    except ProtocolError:
+        return None
+
+
+def _trend_recording(meter) -> bool:
+    """Whether the meter says its TrendPlot is recording. A refused or garbled probe says nothing either way,
+    so it is read as no: an earlier yes can no longer be trusted to offer a download, and the rest of the
+    Refresh - readings, clock, HOLD - still comes. A lost or timed-out connection is not advisory."""
+    try:
+        return bool(meter.trend_active())
+    except ProtocolError:
+        return False
 
 
 def _waveform_input(command: str) -> str | None:
@@ -146,10 +173,14 @@ class FlukeWorker(QObject):
     settings = Signal(dict)                  # the meter's settings, as its panel shows them
     setup_block = Signal(object)             # the raw setup block (Plan 1 `SetupBlock`)
     readings = Signal(dict)
+    held = Signal(bool)                      # the meter's own display HOLD, as its status word says it
     clock = Signal(object)                   # the meter's own clock, as a datetime
     captured = Signal(object, dict, object)  # Capture, the settings at that moment, the caller's tag
     capture_skipped = Signal(object, str)    # the tag, and why the meter was not free in time
     capture_failed = Signal(object, str)     # the tag, and what the meter said when it refused the capture
+    trend = Signal(bool)                     # whether the meter says its TrendPlot is recording: a model
+                                             # that decodes no setup (a Fluke 190 Series II) answers that
+                                             # question itself, on each Refresh (review I1)
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
     trend_log_saved = Signal(str)            # the CSV of a TrendPlot recording saved as a log
@@ -169,11 +200,20 @@ class FlukeWorker(QObject):
             self.instrument_id = instrument.id
             raw_port = port if port is not None else instrument.port
         else:
+            # the port this worker may work on: the one it was handed, otherwise the one the instrument list
+            # (or, for a model the list cannot hold - a Fluke 190 is one - the running service's report) has
+            # for it, otherwise none. A port handed over means no lookup: that is how a meter named on the
+            # command line is opened, and asking a service about it would be a question nobody asked.
             self.instrument_id = str(instrument)
-            raw_port = port if port is not None else self._lookup_port(self.instrument_id)
+            found = None if port is not None else find_instrument(self.instrument_id)
+            raw_port = port if port is not None else (found.port if found is not None else None)
             self.config = InstrumentConfig(
-                self.instrument_id, "fluke123", normalize_port(raw_port) if raw_port else None)
+                self.instrument_id, found.model if found is not None else "fluke123",
+                normalize_port(raw_port) if raw_port else None)
         self._expect_port: str | None = normalize_port(raw_port) if raw_port else None
+        # what this meter is, from the model list: it decides whether a refresh asks for the 123's decoded
+        # setup at all (a Series II refuses that question), and which inputs a Capture all means here
+        self.model = MODELS[self.config.model]
         self.qthread: QThread | None = None
         self._ctrl_thread: QThread | None = None
         self._ctrl = _FlukeControl(self)
@@ -198,13 +238,6 @@ class FlukeWorker(QObject):
         self._overridden_wait = False
         self._override_timer: QTimer | None = None
         self._poll_timer: QTimer | None = None
-
-    @staticmethod
-    def _lookup_port(instrument_id: str) -> str | None:
-        for config in load_instruments():
-            if config.id == instrument_id:
-                return config.port
-        return None
 
     # ---- thread ----------------------------------------------------------------------
     def start(self) -> "FlukeWorker":
@@ -542,14 +575,35 @@ class FlukeWorker(QObject):
     def refresh(self) -> None:
         """Read what the panel shows: what meter this is, its settings, its numbers and its own clock. The
         clock belongs here too: without it the panel's clock label stays "not read yet" on a meter that is
-        answering perfectly, and its "Sync meter clock" bar never appears."""
+        answering perfectly, and its "Sync meter clock" bar never appears.
+
+        A meter whose model decodes no setup - a Fluke 190 Series II - is not asked for one: it refuses that
+        question, and a refusal here would take the identity, the readings and the clock down with it. What
+        it is asked instead, on its own terms, is whether its TrendPlot is recording (`trend_active()`,
+        through the profile's own probe): that is what lets its panel offer a recording download (review I1).
+        A 123 is not asked that - its decoded settings have always said, and its traffic stays as it was."""
         def act() -> None:
             meter = self._ensure()
             self._emit(self.identity, meter.identity)
-            self._emit(self.settings, meter.settings())
+            if self.model.decodable_setup:
+                self._emit(self.settings, meter.settings())
+            else:
+                self._emit(self.trend, _trend_recording(meter))
             self._emit(self.readings, meter.readings())
             self._emit(self.clock, meter.clock())
+            self._note_held(meter)
         self._run(act, name="refresh")
+
+    def _note_held(self, meter) -> None:
+        """Say what this meter says about its own display HOLD - and only for a meter that has a HOLD at all,
+        which a 123 does not, so a 123's Refresh and Arm send nothing it did not send before.
+
+        A refused or garbled status word withdraws the claim rather than keeping it: the panel hides its HOLD
+        message, because a message it can no longer check is a message the person at the meter may act on.
+        A lost or timed-out connection is not advisory and is left to the caller's own error handling."""
+        if not getattr(getattr(meter, "profile", None), "has_hold", False):
+            return                                    # a meter with no HOLD has nothing to say about one
+        self._emit(self.held, display_held(meter) is True)
 
     @Slot()
     def read_setup(self) -> None:
@@ -575,14 +629,18 @@ class FlukeWorker(QObject):
                 with meter.hold(wait_s=wait_s):
                     selected = channels
                     if not selected or selected == "auto":
-                        live_settings = meter.settings()
-                        panel_live = _panel_settings(live_settings)
-                        if panel_live:
-                            self._emit(self.settings, panel_live)
-                        selected = active_channels(live_settings)
-                        if not selected:
-                            self._emit(self.capture_skipped, tag, "inputs A and B are off on the meter")
-                            return
+                        if not self.model.decodable_setup:
+                            # no setup to read the inputs from: this meter's own inputs, all of them
+                            selected = "".join(self.model.channels)
+                        else:
+                            live_settings = meter.settings()
+                            panel_live = _panel_settings(live_settings)
+                            if panel_live:
+                                self._emit(self.settings, panel_live)
+                            selected = active_channels(live_settings)
+                            if not selected:
+                                self._emit(self.capture_skipped, tag, "inputs A and B are off on the meter")
+                                return
                     capture, settings = meter.capture(selected, minmax=bool(minmax))
             except ScopeBusy as e:
                 self._emit(self.capture_skipped, tag, _explain(e))
@@ -609,7 +667,12 @@ class FlukeWorker(QObject):
             return
 
         def act() -> None:
-            getattr(self._ensure(), name)()
+            meter = self._ensure()
+            getattr(meter, name)()
+            if name == "arm":
+                # Arm (`AT`) is what ends the meter's own HOLD. The panel's HOLD message follows the meter,
+                # so the person who armed it does not have to press Refresh to be told the truth.
+                self._note_held(meter)
         self._run(act, name=name)
 
     @Slot(bool)

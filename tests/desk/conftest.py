@@ -82,6 +82,16 @@ def _temp_registry(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _private_service_dir(tmp_path, monkeypatch):
+    """No desk test may talk to the owner's running scope service. `registry.find_instrument` - which the
+    Capture tab's instrument list, the meter worker and the Log tab all fall back to - asks whatever
+    service has an endpoint file in `FREESCOPE_SERVICE_DIR`, so every desk test gets a private, empty
+    service folder (as `tests/fluke/conftest.py` and the service tests do). A test that wants a service
+    starts one in that folder, or points the variable at its own, as `test_fluke190_panel.py` does."""
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "service"))
+
+
+@pytest.fixture(autouse=True)
 def _no_service_process(monkeypatch):
     """No desk test may start a real scope-service process: fail loudly (also when the code under test
     swallows the error, as the worker does)."""

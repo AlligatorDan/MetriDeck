@@ -181,6 +181,10 @@ class ScopeService:
         lst.listen(16)
         lst.settimeout(0.2)
         self._listener = lst
+        if self._publish and self._endpoint_dir is None:
+            # the folder this service publishes into is fixed now: its endpoint, its stopping report and their
+            # removal all go to the one folder it started in, whatever the environment names later
+            self._endpoint_dir = service_dir()
         if self._publish:
             self._remove_stale_stopping_file()
         self.endpoint = Endpoint(port=lst.getsockname()[1], token=self.token, pid=os.getpid())

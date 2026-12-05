@@ -12,7 +12,8 @@ from collections.abc import Callable
 from typing import Any, Literal, NoReturn, Protocol
 
 from ...errors import DsoError, FlukeRejected, ProtocolError, ScopeTimeout
-from .codec import ACK_TEXT, explain_error, parse_setup, split_waveform
+from .codec import ACK_TEXT, explain_error, parse_setup, split_waveform, waveform_framing
+from .profiles import PROFILE_123, FlukeProfile
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +50,14 @@ _HELD_INTERRUPTS = 5           # Ctrl-C presses close() absorbs while it restore
 # after a byte: pySerial's polls out_waiting on Windows with no timeout, so a stalled transmit queue would hang
 # the command. Each write is bounded by write_timeout, and the gap is about 30 times a byte's time on the wire.
 _CHAR_GAP_S = 0.01
+
+# The most body bytes a documented Fluke sample block can hold, so a corrupt length is refused instead of
+# asked for: pyserial's `read(n)` allocates a buffer of `n` before a byte of the reply arrives, and a 190
+# sample block announces its length in four bytes (appendix F), which is how a damaged reply would ask this
+# program for two gigabytes. The reference's own formats bound it (p. 68, and appendix G's interpreter):
+# one format byte, three markers of the width of one value (bits 0-2: at most 7 bytes), a 2-byte count of
+# steps, and at most 65535 steps of at most three values of at most seven bytes each.
+MAX_SAMPLE_BLOCK_BYTES = 1 + 3 * 7 + 2 + 65535 * 3 * 7
 
 _NOT_IN_THIS_STATE = "execution error: the command is not valid in the meter's present state"
 _TRENDPLOT_HINT = " (for example TrendPlot is off)"     # for readings and waveforms only
@@ -111,6 +120,19 @@ class _Refused(ProtocolError):
     """`identify_only`: something answered `ID` with a refusal."""
 
 
+def _block_parts(command: str) -> tuple[str, ...]:
+    """Which blocks the answer to this command holds, in the order it holds them. Only `QW` answers blocks,
+    and its modifier says how much of the trace is coming: `QW <n>` is administration then samples, `QW <n>,S`
+    the administration block alone and `QW <n>,V` the samples alone (190 reference p. 41)."""
+    name, _, argument = command.partition(" ")
+    modifier = argument.partition(",")[2].strip().upper() if name.upper() == "QW" else ""
+    if modifier == "S":
+        return ("administration",)
+    if modifier == "V":
+        return ("sample",)
+    return ("administration", "sample")
+
+
 class FlukeLink(Protocol):
     """Everything the meter model needs from a connection to a meter."""
 
@@ -155,15 +177,16 @@ def _explain(command: str, ack: int, word: int | None) -> str:
 
 
 class SerialLink:
-    """A `FlukeLink` over the optical serial cable. Not thread safe."""
+    """A `FlukeLink` over the optical serial cable, for a meter of `profile`'s model. Not thread safe."""
 
-    def __init__(self, port: str, *, transfer_baud: int = TRANSFER_BAUD,
+    def __init__(self, port: str, *, profile: FlukeProfile = PROFILE_123, transfer_baud: int | None = None,
                  open_port: Callable[..., Any] | None = None):
         self.port = port
+        self.profile = profile
         self.identity = ""
         self.firmware = ""
         self.unrestored: str | None = None          # why `close()` could not confirm the meter at 1200 baud
-        self._transfer_baud = transfer_baud
+        self._transfer_baud = profile.transfer_baud if transfer_baud is None else transfer_baud
         self._open_port = open_port or _open_serial
         self._port: Any = None
         self._confirmed_baud: int | None = None     # the last speed a reply proved
@@ -175,18 +198,46 @@ class SerialLink:
         self._reply_kind: Reply | None = None
         self._reply_acked = False
         self._reply_started = False
+        self._reply_parts: tuple[str, ...] = ()     # the blocks a BLOCKS reply was asked for, in order
         self._settle_end: float | None = None       # when the meter may be spoken to again after an action
 
     def hold(self, wait_s: float | None = None) -> contextlib.AbstractContextManager[None]:
         """Nothing to take: a direct link has no broker, and the port is this program's alone."""
         return contextlib.nullcontext()
 
+    @property
+    def _who(self) -> str:
+        """This meter, as its errors and this link's logs name it: "Fluke 123 on COM6"."""
+        return f"{self.profile.display_name} on {self.port}"
+
     # ---- session ----------------------------------------------------------------------------------
+
+    @property
+    def _fixed_baud(self) -> bool:
+        """True for a meter that has one speed and no `PC` to move it: the 2012 reference says `PC` is "not
+        used with 190-series-II" (p. 25), and such a Series II has a USB port instead. Its link opens at the
+        profile's speed, never asks the meter for another one, and never looks for it at another one."""
+        return self.profile.baud == "fixed"
+
+    @property
+    def _power_on_baud(self) -> int:
+        """The speed to open the port at and to leave the meter at: 1200 for a meter that is moved to a
+        transfer speed with `PC`, and the profile's own speed for one that has only that speed."""
+        return self._transfer_baud if self._fixed_baud else DEFAULT_BAUD
+
+    def _speeds_to_try(self, searched: tuple[int, ...]) -> tuple[int, ...]:
+        """The speeds to look for this meter at, in order. A meter with one speed is looked for at that speed
+        only: it has no `PC`, so trying another one would only be bytes on a wire the meter is not listening
+        to, and a meter found at a speed the host never asked for is a fault to report, not to work around."""
+        if self._fixed_baud:
+            return (self._power_on_baud,)
+        return tuple(dict.fromkeys(searched))
 
     def open(self, *, identify: bool = True) -> None:
         """Open the port at 1200 baud and, unless `identify` is False, find the meter and go to the transfer
-        speed. Without it nothing is sent: for a meter that is off, which only `power_on()` can speak to."""
-        self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=_READ_BASE_S, write_timeout=1)
+        speed. Without it nothing is sent: for a meter that is off, which only `power_on()` can speak to.
+        A meter with one speed is opened at that speed."""
+        self._port = self._open_port(self.port, self._power_on_baud, timeout=_READ_BASE_S, write_timeout=1)
         self._confirmed_baud = self._requested_baud = None
         self._uncertain = self._recovery_failed = False
         self.unrestored = None
@@ -200,16 +251,17 @@ class SerialLink:
 
     def identify_only(self, timeout_s: float) -> str | None:
         """For a scan: the ID of whatever is on the port, or None if nothing answers. Open at 1200 baud, ESC,
-        drain, `ID`; if that goes unanswered, the same at 19200 baud. The port is closed again whatever happens.
+        drain, `ID`; if that goes unanswered, the same at 19200 baud - or at the one speed of a meter that has
+        only one. The port is closed again whatever happens.
 
         Nothing that could change a meter is sent: no `PC`, so the meter stays at the speed it was at, and no
         `ST` after a refusal, which would clear its error word. `timeout_s` bounds, at each speed, both the
         wait for the line to fall quiet before `ID` and the wait for the reply. A device that goes on refusing
         `ID` is an error."""
-        self._port = self._open_port(self.port, DEFAULT_BAUD, timeout=timeout_s, write_timeout=1)
+        self._port = self._open_port(self.port, self._power_on_baud, timeout=timeout_s, write_timeout=1)
         try:
             time.sleep(_PAUSE_S)
-            for baud in (DEFAULT_BAUD, TRANSFER_BAUD):
+            for baud in self._speeds_to_try((DEFAULT_BAUD, TRANSFER_BAUD)):
                 try:
                     return self._ask_id(baud, timeout_s)
                 except _Refused:
@@ -243,8 +295,8 @@ class SerialLink:
         transfer speed."""
         identity = self._find()
         fields = [field.strip() for field in identity.split(";")]
-        if fields[0].upper() != "FLUKE 123":
-            raise ProtocolError(f"{self.port} does not identify as a Fluke 123")
+        if not self.profile.id_match(identity):
+            raise ProtocolError(f"{self.port} does not identify as a {self.profile.display_name}")
         self.identity = identity
         self.firmware = fields[1] if len(fields) > 1 else ""
         if self._confirmed_baud != self._transfer_baud:
@@ -264,7 +316,7 @@ class SerialLink:
         try:
             self._transact("SO", b"SO\r", Reply.ACK)
         except ScopeTimeout as e:
-            raise ScopeTimeout(f"Fluke 123 on {self.port} did not answer SO. A meter that is off switches on "
+            raise ScopeTimeout(f"{self._who} did not answer SO. A meter that is off switches on "
                                "only while it is on its power adapter (the cable's port must also be at 1200 "
                                "baud, which is where a meter that is off listens).") from e
         time.sleep(_SETTLE_S)
@@ -276,8 +328,9 @@ class SerialLink:
         return self._uncertain
 
     def close(self) -> None:
-        """Leave the meter at 1200 baud and close the port. A baud that cannot be restored is logged, and
-        `unrestored` says why.
+        """Leave the meter at the speed the port was opened at - 1200 baud, or the one speed of a meter that
+        has only that one - and close the port. A baud that cannot be restored is logged, and `unrestored`
+        says why.
 
         Ctrl-C does not cut this short: the restore starts again from wherever it was interrupted (the
         link's state says how far the meter got), the port is closed, and then the first Ctrl-C is raised.
@@ -295,7 +348,7 @@ class SerialLink:
                 break
             else:
                 self.unrestored = "interrupted too often"
-                log.warning("Fluke 123 on %s: interrupted too often to restore 1200 baud", self.port)
+                log.warning("%s: interrupted too often to restore %d baud", self._who, self._power_on_baud)
         finally:
             for _ in range(_HELD_INTERRUPTS + 1):
                 try:
@@ -304,28 +357,31 @@ class SerialLink:
                     held = held or e
                     continue
                 except OSError as e:
-                    log.warning("Fluke 123: closing %s failed: %s", self.port, e)
+                    log.warning("%s: closing %s failed: %s", self.profile.display_name, self.port, e)
                 break
         if held is not None:
             raise held
 
     def _restore_default_baud(self) -> None:
+        """Back to the speed the meter was opened at: 1200 for a meter that is moved to a transfer speed with
+        `PC`, and the profile's own speed for one that has only that speed and no `PC` to move it."""
         if self._uncertain:
             if not self._recovery_failed:           # one bounded recovery per failure
                 self._recover()
-        elif self._confirmed_baud not in (None, DEFAULT_BAUD):
-            self._set_baud(DEFAULT_BAUD)            # recovers if the PC is cut off or goes unanswered
+        elif self._confirmed_baud not in (None, self._power_on_baud):
+            self._set_baud(self._power_on_baud)     # recovers if the PC is cut off or goes unanswered
 
     def _restore_for_close(self) -> str | None:
-        """`close()`'s restore: None once the meter is known to be at 1200 baud (or was never moved from it),
-        else why that is not known. A meter that still answers gets one more try, after ESC: it may only have
-        refused a good `PC 1200`."""
+        """`close()`'s restore: None once the meter is known to be at the speed it was opened at (or was never
+        moved from it), else why that is not known. A meter that still answers gets one more try, after ESC: it
+        may only have refused a good `PC 1200`."""
         why, error = self._try_restore()
         if why is not None and not self._recovery_failed:       # (that flag: it does not answer at all)
             self._abort(_PAUSE_S)
             why, error = self._try_restore()
         if why is not None:
-            log.warning("Fluke 123 on %s: could not restore 1200 baud: %s", self.port, why, exc_info=error)
+            log.warning("%s: could not restore %d baud: %s", self._who, self._power_on_baud, why,
+                        exc_info=error)
         return why
 
     def _try_restore(self) -> tuple[str | None, Exception | None]:
@@ -335,16 +391,19 @@ class SerialLink:
             self._restore_default_baud()
         except Exception as e:  # noqa: BLE001 - the port is closed whatever went wrong
             failure = e
-        if not self._uncertain and self._confirmed_baud in (None, DEFAULT_BAUD):
+        if not self._uncertain and self._confirmed_baud in (None, self._power_on_baud):
             return None, None
-        return ("no reply proved the meter is at 1200 baud" if failure is None else str(failure)), failure
+        named = f"no reply proved the meter is at {self._power_on_baud} baud"
+        return (named if failure is None else str(failure)), failure
 
     def resync(self) -> None:
-        """Find the speed the meter is at (after a reset or default setup), then go to the transfer baud."""
+        """Find the speed the meter is at (after a reset or default setup), then go to the transfer baud. A
+        meter with one speed is looked for at that speed, and has no transfer speed to go to."""
         if self._uncertain:
             self._recover()
         failure: Exception | None = None
-        for baud in dict.fromkeys((self._port.baudrate, DEFAULT_BAUD, self._transfer_baud, TRANSFER_BAUD)):
+        speeds = self._speeds_to_try((self._port.baudrate, DEFAULT_BAUD, self._transfer_baud, TRANSFER_BAUD))
+        for baud in speeds:
             try:
                 self._identify(baud)
                 break
@@ -352,7 +411,7 @@ class SerialLink:
                 failure = e
         else:
             self._uncertain = True              # the host's speed has been changed and nothing proved it
-            raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at any baud rate: {failure}") from failure
+            raise ScopeTimeout(f"{self._who} does not answer at any baud rate: {failure}") from failure
         if self._confirmed_baud != self._transfer_baud:
             self._set_baud(self._transfer_baud)
 
@@ -443,7 +502,7 @@ class SerialLink:
         try:
             self.resync()
         except Exception as e:                  # the failure being handled is the one to report
-            log.warning("Fluke 123 on %s: resync failed: %s", self.port, e)
+            log.warning("%s: resync failed: %s", self._who, e)
 
     def _transact(self, name: str, wire: bytes, reply: Reply, timeout_s: float | None = None,
                   retry_rejected: bool = False, retry_unanswered: bool | None = None) -> bytes:
@@ -455,6 +514,7 @@ class SerialLink:
         if retry_unanswered is None:
             retry_unanswered = retry_rejected
         self._reply_kind, self._reply_acked, self._reply_started = reply, False, False
+        self._reply_parts = _block_parts(name) if reply is Reply.BLOCKS else ()
         settles = name.split(" ")[0] in _SETTLING_COMMANDS
         if settles:
             self._settle_end = None
@@ -514,7 +574,7 @@ class SerialLink:
 
     def _send(self, wire: bytes, deadline: float, settles: bool = False) -> int:
         if self._port.in_waiting:
-            log.debug("Fluke 123 on %s: dropping %d stray bytes", self.port, self._port.in_waiting)
+            log.debug("%s: dropping %d stray bytes", self._who, self._port.in_waiting)
             self._port.reset_input_buffer()
         command = _XON + wire
         for i in range(len(command)):
@@ -579,7 +639,7 @@ class SerialLink:
                     break
             hold(self._port.reset_input_buffer)
         except Exception as e:
-            log.warning("Fluke 123 on %s: abort failed: %s", self.port, e)
+            log.warning("%s: abort failed: %s", self._who, e)
         if held:
             raise held[0]
 
@@ -604,13 +664,13 @@ class SerialLink:
             try:
                 word = int(self._transact("ST", b"ST\r", Reply.LINE))
             except (DsoError, OSError, ValueError) as e:
-                log.warning("Fluke 123 on %s: could not read the error word: %s", self.port, e)
+                log.warning("%s: could not read the error word: %s", self._who, e)
         raise FlukeRejected(name, ack, word, _explain(name, ack, word))
 
     # ---- replies ----------------------------------------------------------------------------------
 
     def _silent(self) -> ScopeTimeout:
-        return ScopeTimeout(f"Fluke 123 on {self.port} stopped responding")
+        return ScopeTimeout(f"{self._who} stopped responding")
 
     def _wait(self, deadline: float, limit_s: float | None = None) -> None:
         """Set the port's timeout for the next read: `limit_s`, but never past the deadline."""
@@ -640,7 +700,7 @@ class SerialLink:
         if not ack:
             raise self._silent()
         if len(ack) != 2 or not ack[:1].isdigit() or ack[1:] != b"\r":
-            raise ProtocolError(f"Fluke 123 on {self.port} sent an invalid acknowledge {ack!r}")
+            raise ProtocolError(f"{self._who} sent an invalid acknowledge {ack!r}")
         return int(ack[:1])
 
     def _read_line(self, deadline: float) -> bytes:
@@ -650,23 +710,53 @@ class SerialLink:
         if not line:
             raise self._silent()
         if not line.endswith(b"\r"):
-            raise ProtocolError(f"Fluke 123 on {self.port} sent an incomplete line")
+            raise ProtocolError(f"{self._who} sent an incomplete line")
         time.sleep(_PAUSE_S)
         return line[:-1]
 
     def _read_blocks(self, deadline: float) -> bytes:
+        """The blocks of a `QW` reply, read in the order that request asked for. A block's header byte is
+        checked against the kind of block it is before a single byte of its length is waited for, because the
+        byte does not say how wide that length is: a 190 answers header byte 144 for an administration block
+        and for a sample block, at 2 bytes and at 4 (appendix F, ruling R6). A byte the expected kind never
+        carries is refused naming it, rather than read at the wrong width and looked for again later."""
+        widths = waveform_framing(self.profile.framing)
+        parts = self._reply_parts
         out = bytearray()
-        for _ in range(2):                      # administration and samples, or one of them
-            head = self._read(5, deadline)
+        for index, kind in enumerate(parts):
+            head = self._read(3, deadline)        # `#0` and the block's header byte
             if head[:2] != b"#0":
                 raise ProtocolError("Fluke returned an invalid waveform block header")
-            body = self._read(int.from_bytes(head[3:], "big") + 1, deadline)       # data and checksum
-            end = self._read(1, deadline)
-            out += head + body + end
-            if end != b",":
-                break
+            headers = widths.admin_headers if kind == "administration" else widths.sample_headers
+            if head[2] not in headers:
+                other = "sample" if kind == "administration" else "administration"
+                if head[2] in (widths.sample_headers if other == "sample" else widths.admin_headers) \
+                        and len(parts) > 1 and not index:
+                    # The byte is one the other kind of block carries, and both were asked for: the meter has
+                    # answered with one block instead of two, which is what that reads as.
+                    raise ProtocolError(f"{self._who} sent only part of the waveform it was asked for: it "
+                                        f"started with its {other} block")
+                raise ProtocolError(f"Fluke waveform {kind} block header byte {head[2]} is not one framing "
+                                    f"{widths.name!r} returns for {'an' if kind[0] in 'aeiou' else 'a'} "
+                                    f"{kind} block")
+            width = widths.admin_length_bytes if kind == "administration" else widths.sample_length_bytes
+            field = self._read(width, deadline)
+            length = int.from_bytes(field, "big")
+            if kind == "sample" and length > MAX_SAMPLE_BLOCK_BYTES:
+                # Named before it is read: a 190 sample length is four bytes, and `read()` would allocate
+                # whatever it says. A 123's two-byte length cannot reach this bound, so its reads are unchanged.
+                raise ProtocolError(f"{self._who} announced a waveform sample block of {length} bytes, more "
+                                    f"than the {MAX_SAMPLE_BLOCK_BYTES} any documented sample format holds")
+            out += head + field
+            out += self._read(length + 1, deadline)     # data and checksum
+            separator = self._read(1, deadline)   # `,` before the next block, CR after the last one
+            if index + 1 < len(parts) and separator != b",":
+                raise ProtocolError(f"{self._who} sent only part of the waveform it was asked for: its "
+                                    f"{parts[index + 1]} block is missing")
+            out += separator
         payload = bytes(out)
-        split_waveform(payload)                 # headers, checksums, separators
+        # The same reading checked again whole: checksums, the separator and the terminator.
+        split_waveform(payload, framing=self.profile.framing, parts=parts)
         return payload
 
     def _read_setup(self, deadline: float) -> bytes:
@@ -693,7 +783,7 @@ class SerialLink:
             try:
                 data = self._read(size, deadline, limit_s)
             except ScopeTimeout as e:
-                raise ProtocolError(f"Fluke 123 on {self.port}: screen transfer incomplete "
+                raise ProtocolError(f"{self._who}: screen transfer incomplete "
                                     f"({len(out)} bytes arrived)") from e
             out.extend(data)
             return data
@@ -739,9 +829,10 @@ class SerialLink:
         return line.decode("ascii", "replace")
 
     def _find(self) -> str:
-        """The ID, from a meter at 1200 baud or left at the transfer speed by an interrupted session."""
+        """The ID, from a meter at 1200 baud or left at the transfer speed by an interrupted session; at its
+        one speed, for a meter that has one."""
         failure: Exception | None = None
-        speeds = tuple(dict.fromkeys((DEFAULT_BAUD, self._transfer_baud, TRANSFER_BAUD)))
+        speeds = self._speeds_to_try((DEFAULT_BAUD, self._transfer_baud, TRANSFER_BAUD))
         for baud in speeds:
             try:
                 return self._identify(baud)
@@ -749,8 +840,11 @@ class SerialLink:
                 raise                            # it answered, so this is its speed
             except (ProtocolError, ScopeTimeout) as e:
                 failure = e
-        named = ", ".join(map(str, speeds[:-1])) + f" or {speeds[-1]}"
-        raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer at {named} baud: {failure}") from failure
+        if len(speeds) > 1:
+            named = ", ".join(map(str, speeds[:-1])) + f" or {speeds[-1]}"
+        else:
+            named = str(speeds[0])                              # a meter with one speed is missed at one speed
+        raise ScopeTimeout(f"{self._who} does not answer at {named} baud: {failure}") from failure
 
     def _switch_baud(self, baud: int) -> None:
         self._requested_baud = baud
@@ -786,10 +880,17 @@ class SerialLink:
             except (ScopeTimeout, ProtocolError) as e:
                 failure = e
             self._abort(_PAUSE_S)
-        raise ScopeTimeout(f"Fluke 123 on {self.port} does not answer properly at {self._port.baudrate} baud "
+        raise ScopeTimeout(f"{self._who} does not answer properly at {self._port.baudrate} baud "
                            f"after the speed change: {failure}") from failure
 
     def _set_baud(self, baud: int) -> None:
+        """Ask the meter for a speed and follow it there. A meter with one speed is never asked: `PC` is not
+        used with it, and every caller already knows the meter is at the only speed it has."""
+        if self._fixed_baud:
+            if baud != self._power_on_baud:
+                log.warning("%s: asked for %d baud, which a %s has no way to change to",
+                            self._who, baud, self.profile.display_name)
+            return
         try:
             self._switch_baud(baud)
         except BaseException:
@@ -798,20 +899,24 @@ class SerialLink:
             raise
 
     def _recover(self) -> None:
-        """The meter's speed is unknown: find it, and bring it back to 1200 baud. An ID that goes unanswered
-        is asked once more, after ESC (the meter now and then misses a command), before the next speed."""
-        speeds = (self._confirmed_baud, self._requested_baud, DEFAULT_BAUD)
+        """The meter's speed is unknown: find it, and bring it back to the speed this session opened the port
+        at. An ID that goes unanswered is asked once more, after ESC (the meter now and then misses a command),
+        before the next speed. A meter with one speed is looked for at that speed and only that speed: it has
+        no `PC`, so nothing this link sent could have left it anywhere else."""
+        speeds = self._speeds_to_try((self._confirmed_baud, self._requested_baud, self._power_on_baud))
         for baud in dict.fromkeys(speed for speed in speeds if speed):
             for _ in range(2):
                 try:
                     self._identify(baud)
                 except (DsoError, OSError):
                     continue
-                if baud != DEFAULT_BAUD:            # a reply at 1200 proves it is there: nothing more to send
+                if baud != self._power_on_baud:    # a reply at 1200 proves it is there: nothing more to send
                     try:
-                        self._switch_baud(DEFAULT_BAUD)
+                        self._switch_baud(self._power_on_baud)
                     except (DsoError, OSError) as e:
-                        log.warning("Fluke 123 on %s: could not confirm the meter at 1200 baud: %s", self.port, e)
+                        log.warning("%s: could not confirm the meter at %d baud: %s",
+                                    self._who, self._power_on_baud, e)
                 return
-        log.warning("Fluke 123 on %s: the meter does not answer; it may not be at 1200 baud", self.port)
+        log.warning("%s: the meter does not answer; it may not be at %d baud",
+                    self._who, self._power_on_baud)
         self._recovery_failed = True

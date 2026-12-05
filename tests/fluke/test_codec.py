@@ -14,6 +14,7 @@ from freescope.instruments.fluke.codec import (
     ERROR_BITS,
     STATUS_BITS,
     UNIT_CODES,
+    UNIT_CODES_190,
     SampleBlock,
     decode_admin,
     decode_epson,
@@ -115,6 +116,27 @@ def test_status_flags_from_recorded_word():
 def test_unit_codes():
     assert UNIT_CODES == {1: "V", 2: "A", 3: "Ω", 5: "F", 7: "s", 10: "Hz", 11: "°", 12: "°C", 13: "°F",
                           14: "%", 15: "dBm50", 16: "dBm600", 17: "dBV", 18: "dBA"}
+
+
+def test_series_ii_unit_codes_add_the_190s_own_units_and_keep_the_123s():
+    """M1: the Series II's `QM` and waveform unit tables (reference pp. 30, 66) name units the 123's has no
+    number for. The Series II table is the 123's plus those codes, so a shared code keeps the 123's word (code
+    1 is `V`, which the existing 190 tests already read) and only the codes the 123 lacks get the reference's
+    name. The 123's own table is untouched."""
+    assert UNIT_CODES_190 == {**UNIT_CODES, 0: "None", 4: "Watt", 6: "Kelvin", 8: "hours", 9: "days",
+                              19: "dBWatt", 20: "VAR", 21: "VA"}
+    # the 123's table stays exactly as it was, and it has no number for these
+    for code in (0, 4, 6, 8, 9, 19, 20, 21):
+        assert code not in UNIT_CODES
+
+
+def test_a_series_ii_waveform_unit_the_123_lacks_decodes_to_its_name():
+    """A 190 Series II waveform administration block names its y and x unit by the Series II table: code 4 is
+    `Watt`, where the 123's decoder, reading the same byte, still says `unit 4`."""
+    admin, _ = split_waveform(data("qw11_scope.bin"))
+    shared = bytearray(admin)
+    shared[3], shared[4] = 4, 4        # y_unit, x_unit (the 123 layout: codes at data[3:5])
+    assert (decode_admin(bytes(shared)).y_unit, decode_admin(bytes(shared)).x_unit) == ("unit 4", "unit 4")
 
 
 def test_rejected_error_keeps_its_parts():

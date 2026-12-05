@@ -253,11 +253,40 @@ class InstrumentsPage(QWidget):
         port is shut down and rebuilt, and one that is untouched keeps its panel, its worker and its plot."""
         self._refresh_guard += 1
         try:
-            self.set_instruments(load_instruments())
+            self.set_instruments(self._wanted_instruments())
         finally:
             self._refresh_guard -= 1
         if self._refresh_guard == 0 and self._refresh_pending:
             self._drain_pending_refresh()
+
+    def _wanted_instruments(self) -> list[InstrumentConfig]:
+        """The instrument list, and after it the meters the running service has that the list does not name.
+
+        A model the list refuses to hold - the Fluke 190 is `addable=False`, so before the bench the only one
+        there is a simulated slot of a fake service - has nowhere else its id, model and port are written
+        down, and this page's panel is how the desk reaches it. What the service says is already in hand from
+        its status, and nothing is ever written back: the list on disk stays exactly as it was."""
+        configured = load_instruments()
+        known = {config.id for config in configured}
+        extra = [config for config in self._service_instruments() if config.id not in known]
+        return configured + sorted(extra, key=lambda config: config.id)
+
+    def _service_instruments(self) -> list[InstrumentConfig]:
+        """The meter slots of the last service status, as configs. A slot that is retiring, a slot with no
+        model, and a model this program does not know are not instruments the desk can open."""
+        instruments = (self._service or {}).get("instruments")
+        if not isinstance(instruments, dict):
+            return []
+        found: list[InstrumentConfig] = []
+        for ident, slot in instruments.items():
+            if ident == HANTEK.id or not isinstance(slot, dict) or slot.get("retiring"):
+                continue
+            model = slot.get("model")
+            if not isinstance(model, str) or model not in MODELS or not self._is_meter(model):
+                continue
+            port = slot.get("port")
+            found.append(InstrumentConfig(ident, model, normalize_port(port) if isinstance(port, str) else None))
+        return found
 
     def set_demo(self, demo: bool) -> None:
         """`freescope --demo` has meters of its own, so the Add dialog must not go looking for real ones."""

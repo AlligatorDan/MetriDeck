@@ -3,17 +3,24 @@ and a bounded hold each."""
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 from typing import Protocol
 
 from .. import hardware as hw
-from ..errors import ServiceGone
+from ..errors import Preempted, ProtocolError, ServiceGone
 from ..instruments.fluke.f123 import Fluke123
+from ..instruments.fluke.scopemeter import FlukeScopeMeter
 from ..instruments.fluke.setup_map_123 import active_channels, decode_settings
+from ..instruments.models import MODELS
 from ..scope import Scope
 from ..waveform import Capture
 
 _HANTEK_READING = re.compile(r"ch([12])\.([a-z_]+)")
+
+# What a log says about one value of a meter whose display is held: the number is the meter's own answer, but
+# it may be one it froze rather than one it is measuring now. The plan's words for it.
+_FROZEN_NOTE = "display held: value may be frozen"
 
 
 def _split_hantek(reading: str) -> tuple[int, str]:
@@ -46,7 +53,9 @@ class Source(Protocol):
         ...
 
     def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
-        """Each named reading as (value, reason); value None carries the reason it is missing."""
+        """Each named reading as (value, reason); value None carries the reason it is missing. A present value
+        may carry a note too - what the instrument said about that answer (a Fluke whose display is held: the
+        value may be frozen) - and the log journals it beside the value it keeps."""
         ...
 
     def snapshot(self) -> dict[str, str]:
@@ -97,8 +106,8 @@ class HantekSource:
             try:
                 values = self._scope.measure(channel, *(_split_hantek(n)[1] for n in names),
                                              invalid="none")
-            except ServiceGone:                # the service is gone: not one channel's reading to lose
-                raise
+            except (ServiceGone, Preempted):   # the service is gone, or this connection was taken over: not
+                raise                           # one channel's reading to lose
             except Exception as e:               # noqa: BLE001 - only this channel's cells go empty
                 for name in names:
                     out[name] = (None, str(e))
@@ -147,14 +156,35 @@ class HantekSource:
         of that kind to lose, so a Hantek that is not answering is one instrument's fault, not the log's."""
         return getattr(self._scope.transport, "lost", None)
 
+    @property
+    def taken_over(self) -> str | None:
+        """Why the link to the scope service was taken over by another client, or None."""
+        return getattr(self._scope.transport, "taken_over", None)
+
+
+def _decodable_setup(model: str) -> bool:
+    """Whether this program decodes that model's setup nodes (`MODELS[...].decodable_setup`).
+
+    A model it does not know at all is not decoded either: answering a log's snapshot with another model's
+    settings map would put words in a meter's mouth, where saying only whether its setup changed is true."""
+    description = MODELS.get(model)
+    return description.decodable_setup if description is not None else False
+
 
 class FlukeSource:
-    """A Fluke 123 through an open `Fluke123`."""
+    """A Fluke ScopeMeter through an open meter link: which model it is, what its readings are in, and what
+    its settings snapshot can honestly say, all of that from the meter's own profile."""
 
     def __init__(self, meter: Fluke123, id: str):  # noqa: A002
         self.id = id
-        self.model = "fluke123"
+        # the meter says which model it is - the profile its link was opened with. A Fluke 123 says `fluke123`,
+        # so every 123 log's sidecar is named as it always was; a Fluke 190 Series II says what it is, and a
+        # log that called it a 123 would say something untrue of the meter its rows came from.
+        self.model = meter.profile.model_id
         self._meter = meter
+        # the source and unit each display slot showed on the last read, for the log to journal: filled only
+        # for a model that reads its slots bracketed (a Series II), and empty for one that names them by input.
+        self._slot_sources: dict[str, tuple[str, str | None]] = {}
 
     def identity(self) -> str:
         return self._meter.identity
@@ -163,18 +193,80 @@ class FlukeSource:
         return self._meter.hold(wait_s=wait_s)
 
     def units(self, readings: list[str]) -> dict[str, str | None]:
-        return {name: "s" if name.endswith("_time") else None for name in readings}
+        """The unit of each named reading, from the model's own tables and with no traffic of its own, which
+        is how a log may ask for its column labels before it has held anything (ruling L5).
+
+        The units are the profile's `reading_units`: a Fluke 123's `*_time` statistics are seconds since
+        midnight on its clock, and it claims no unit for its other readings - unchanged for it. A Series II's
+        readings are its display slots R1-R4, and the unit of a slot is whatever its `QM` slot table says the
+        meter is measuring in - and asking that table is instrument traffic, so its profile states none."""
+        stated = self._meter.profile.reading_units
+        return {name: stated.get(name) for name in readings}
 
     def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
-        values = self._meter.readings(readings)
-        return {name: (value, None) if value is not None else
-                (None, "no reading (meter shows none or the field is not displayed)")
-                for name, value in values.items()}
+        """Each named reading as (value, reason).
+
+        While a meter that has an acquisition HOLD has its display held, every value comes with
+        `_FROZEN_NOTE` beside it: the number is the meter's own answer, and the log says that it may be one
+        the meter froze rather than one it is measuring now. The value itself is still recorded.
+
+        A model that names its readings by display slot (a 190 Series II's R1-R4) is read through
+        `readings_with_sources()`, bracketed by the meter's `QM` source table, so the log can say which input
+        and unit each slot showed - the values and their reasons are otherwise exactly as they are here, and the
+        source keeps each slot's reported source and unit for the log to journal (`slot_sources()`). A model
+        that names them by input (a 123) is read exactly as it always was, by name, and reports no slots.
+
+        A model with no HOLD (`has_hold`: no `HO`, and its status table names no frozen display) is never
+        asked, so a Fluke 123's log sends exactly the commands it always sent. The status read is advisory,
+        as the CLI's and the panel's are: a status word the meter refuses or garbles adds no note, and the
+        readings are taken as they were. A lost connection, a timeout or a taken-over hold is not advisory -
+        it ends the read, and the row, exactly as it does today."""
+        held = self._display_held()
+        if self._meter.reads_slots:
+            got = self._meter.readings_with_sources()
+            self._slot_sources = {name: (got[name].source, got[name].unit)
+                                  for name in readings if name in got}
+            values = {name: (got[name].value if name in got else None) for name in readings}
+        else:
+            self._slot_sources = {}
+            values = self._meter.readings(readings)
+        out: dict[str, tuple[float | None, str | None]] = {}
+        for name, value in values.items():
+            if value is None:
+                out[name] = (None, "no reading (meter shows none or the field is not displayed)")
+            else:
+                out[name] = (value, _FROZEN_NOTE if held else None)
+        return out
+
+    def slot_sources(self) -> dict[str, tuple[str, str | None]]:
+        """The input and unit each display slot showed on the last `read`, by reading name, for the log to
+        journal. Empty for a model that names its readings by input, which has no slot table to report."""
+        return dict(self._slot_sources)
+
+    def _display_held(self) -> bool:
+        """True while this meter's display is held (frozen), and False for a model that has no HOLD to look
+        for, which is never asked. A status word the meter refuses or garbles says nothing either way."""
+        if not self._meter.profile.has_hold:
+            return False
+        try:
+            return self._meter.status().display_held
+        except ProtocolError:
+            return False
 
     def snapshot(self) -> dict[str, str]:
-        """One QS block, read once: its decoded settings, its readable text, and every raw node as
-        hex - so a change to a node the settings map does not cover still shows, named by its id."""
+        """The instrument's current settings, readable and diffable.
+
+        For a model whose setup this program cannot decode - a Fluke 190 Series II, whose
+        `MODELS[...].decodable_setup` is False - that is one number: the sha256 of the raw `QS` reply as the
+        meter sent it. Nothing is decoded from another model's node map and no setup text is invented from
+        one, and a change to the setup still shows, as a different hash.
+
+        A Fluke 123's is what it was: one QS block, read once - its decoded settings, its readable text, and
+        every raw node as hex, so a change to a node the settings map does not cover still shows, named by
+        its id."""
         block = self._meter.setup()
+        if not _decodable_setup(self.model):
+            return {"setup sha256": hashlib.sha256(block.raw).hexdigest()}
         snap = dict(decode_settings(block.raw))
         snap["setup text"] = block.text
         for node in block.nodes:
@@ -195,11 +287,25 @@ class FlukeSource:
         `service_lost`, is a connection this log can never use again."""
         return getattr(self._meter, "service_lost", None)
 
+    @property
+    def taken_over(self) -> str | None:
+        """Why the link to the scope service was taken over by another client, or None - and None for a
+        meter on a serial port this program opened itself."""
+        return getattr(self._meter, "service_taken_over", None)
 
-def capture_available(meter: Fluke123) -> tuple[Capture, dict[str, str]]:
+
+def capture_available(meter: FlukeScopeMeter) -> tuple[Capture, dict[str, str]]:
     """Capture exactly the inputs the meter itself says are on: read its QS once and capture "A",
     "B" or "AB" as its decoded settings show (the same rule the Log tab's Fluke panel uses), so an
-    A-only log still saves its waveforms. Raises ValueError when both inputs are off."""
+    A-only log still saves its waveforms. Raises ValueError when both inputs are off.
+
+    That way of choosing - decoding a setup and dropping an input that is off - is the 123's, and only a
+    profile that allows it (`b_off_fallback`) is answered that way. A model that does not, a Fluke 190 Series
+    II, is asked for every input its profile has and its refusal stands as it is: nothing here can read a
+    190's setup well enough to know which of its inputs is off, and guessing would hide what the meter said."""
+    profile = meter.profile
+    if not profile.b_off_fallback:
+        return meter.capture("".join(profile.inputs))
     channels = active_channels(decode_settings(meter.setup().raw))
     if not channels:
         raise ValueError("inputs A and B are off on the meter: there is no waveform to capture")

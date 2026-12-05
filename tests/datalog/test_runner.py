@@ -23,7 +23,7 @@ from freescope.datalog import CsvLogWriter, LogDefinition, LogWriteError, Readin
 from freescope.datalog import runner as runner_module
 from freescope.datalog import writer as writer_module
 from freescope.datalog.runner import LogRunner, header_units
-from freescope.errors import ScopeBusy
+from freescope.errors import Preempted, ProtocolError, ScopeBusy, ScopeTimeout
 from freescope.instruments.fluke import Fluke123
 from freescope.service import launch
 from freescope.service.client import RemoteTransport
@@ -804,6 +804,55 @@ def test_a_lost_reply_to_the_hold_release_ends_the_log(tmp_path, rig, never_the_
             transport.close()
 
 
+def test_a_takeover_latched_behind_a_complete_row_ends_the_log(tmp_path, rig, never_the_real_service):
+    """Ruling F-b: the row came back complete, and the connection was taken over as its hold was given back -
+    the release swallows the `Preempted` its reply carried, so nothing this row raised says so. The client
+    latched it, and a log that ends at its row limit here reports a finished log over a connection it can
+    never use again. The run asks the transport what it latched and ends with the take-over."""
+    from freescope.datalog.sources import HantekSource
+    from freescope.errors import Preempted
+    from freescope.scope import Scope
+
+    why = "pre-empted by other (PID 9999)"
+
+    class TakenOverAfterTheRead(HantekSource):
+        def read(self, readings: list[str]):
+            values = super().read(readings)
+            transport._preempted = Preempted(why)       # what the client keeps once a reply said so
+            return values
+
+    transport = RemoteTransport.connect(rig.ep, name="log", share=True)
+    try:
+        source = TakenOverAfterTheRead(Scope(transport))
+        definition = make_definition((REF_HZ,), max_rows=1)
+        writer = CsvLogWriter(tmp_path, definition, {"hantek": source}, started=datetime.now().astimezone(),
+                              units={"hantek": {"ch1.freq": "Hz"}})
+
+        runner = LogRunner(definition, {"hantek": source}, writer)
+        reason = runner.run()
+        assert reason == f"failed: hantek was taken over: {why}", reason
+        assert sidecar(writer)["stop_reason"] == reason
+    finally:
+        with contextlib.suppress(Exception):
+            transport._preempted = None
+            transport.close()
+
+
+def test_a_hantek_read_that_is_taken_over_is_not_one_channels_blank():
+    """A take-over is not one channel's failed measurement: it reaches the run, which ends the log."""
+    from types import SimpleNamespace
+
+    from freescope.datalog.sources import HantekSource
+    from freescope.errors import Preempted
+
+    def measure(channel, *items, invalid):
+        raise Preempted("pre-empted by other (PID 9999)")
+
+    source = HantekSource(SimpleNamespace(measure=measure, transport=None))
+    with pytest.raises(Preempted):
+        source.read(["ch1.freq"])
+
+
 @pytest.mark.parametrize("stop_too", [False, True], ids=["nothing else", "a Stop at the same moment"])
 def test_a_lost_reply_to_the_first_hold_ends_the_log_before_any_row(tmp_path, rig, never_the_real_service,
                                                                    stop_too):
@@ -960,6 +1009,170 @@ def test_a_local_meter_that_misremembers_its_baud_is_not_a_lost_connection(tmp_p
     finally:
         with contextlib.suppress(Exception):
             meter.close()
+
+
+# ---- a connection taken over while the log works through it (ruling F-b) -------------------------------
+
+REF_190 = ReadingRef("fluke190", "R1")
+
+
+def make_190_source(clock: RunClock | None = None):
+    """A Series II in the scripted-fake bench: its readings are display slots, and it shares the service
+    client every other instrument does, so a take-over latches on it the same way."""
+    return FakeSource("fluke190", ["R1"], model="fluke190", units={},
+                      identity="Fluke-190-504 sn 1234567", snapshot={"setup sha256": "ab12"}, clock=clock)
+
+
+@pytest.mark.parametrize("model,instrument,reading", [
+    ("fluke123", "fluke123", "A.main"),
+    ("fluke190", "fluke190", "R1"),
+], ids=["a 123", "a 190"])
+def test_a_taken_over_connection_ends_the_log_after_its_row(tmp_path, model, instrument, reading):
+    """Ruling F-b, L11 extended: the service client latches `Preempted` and re-raises it on every later
+    request, so a log whose instrument is taken over can never read it again. Blanking that instrument's
+    cells to the row limit and calling the result a finished log is the failure here. The row it was reading
+    is committed with its blank cells, the run stops after it, and the ending names the take-over."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition((ReadingRef(instrument, reading),), max_rows=6)
+    source = (make_sources(clock)["fluke123"] if model == "fluke123" else make_190_source(clock))
+    why = "pre-empted by other (PID 9999)"
+    source.faults[2] = Preempted(why)          # taken over as row 2 is being read
+
+    writer, runner = make_log(tmp_path, definition, {instrument: source}, clock=clock)
+    reason = runner.run()
+    assert reason == f"failed: {instrument} was taken over: {why}", reason
+
+    rows = csv_rows(writer)
+    column = f"{instrument}.{reading}"
+    # rows 0 and 1 read; row 2 is committed with a blank cell; the run stops there, not at its row limit
+    assert [row[column] != "" for row in rows] == [True, True, False], rows
+    meta = sidecar(writer)
+    assert meta["stop_reason"] == reason and meta["rows"] == 3
+    errors = [e for e in journal_events(writer) if e["kind"] == "error"]
+    assert [(e["row"], e.get("instrument")) for e in errors] == [(2, None), (None, instrument)]
+    assert why in errors[-1]["reason"] and "the log cannot reach it again" in errors[-1]["reason"]
+
+
+def test_a_one_row_log_whose_only_row_is_taken_over_is_not_a_success(tmp_path):
+    """A one-row log that is taken over on that row does not report `rows`: the takeover ending says why it
+    never finished, and the single row is kept with its blank cell."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition((REF_MAIN,), max_rows=1)
+    sources = make_sources(clock)
+    why = "pre-empted by other (PID 9999)"
+    sources["fluke123"].faults[0] = Preempted(why)
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    reason = runner.run()
+    assert reason == f"failed: fluke123 was taken over: {why}", reason
+    assert sidecar(writer)["stop_reason"] == reason and sidecar(writer)["rows"] == 1
+
+
+def test_a_taken_over_connection_at_startup_ends_the_log_before_any_row(tmp_path):
+    """The take-over can be latched before this run reads anything: the startup hold's first ask raises it.
+    Writing a blank first row for an instrument this run can never reach again is the failure here."""
+    clock = RunClock()
+    definition = make_definition((REF_MAIN,), max_rows=3)
+    sources = make_sources(clock)
+    why = "pre-empted by other (PID 9999)"
+
+    def taken_over() -> None:
+        raise Preempted(why)
+
+    sources["fluke123"].after["identity"] = taken_over      # the startup hold's first ask
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    reason = runner.run()
+    assert reason == f"failed: fluke123 was taken over: {why}", reason
+    assert csv_rows(writer) == []
+    assert sidecar(writer)["stop_reason"] == reason and sidecar(writer)["rows"] == 0
+
+
+def test_a_socket_keeping_timeout_still_blanks_its_row_and_the_log_goes_on(tmp_path):
+    """A `ScopeTimeout` that keeps the socket is one instrument's row error, not the log's connection going
+    (unlike the deadline that dropped the socket): its cells go empty with the reason and the run reaches its
+    row limit."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition((REF_MAIN,), max_rows=3)
+    sources = make_sources(clock)
+    meter = sources["fluke123"]
+    meter.faults[1] = ScopeTimeout("the meter did not answer in time")   # socket kept: `lost` stays None
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    reason = runner.run()
+    assert reason == "rows", reason
+
+    rows = csv_rows(writer)
+    assert [row["fluke123.A.main"] != "" for row in rows] == [True, False, True]
+    assert sidecar(writer)["stop_reason"] == "rows" and sidecar(writer)["rows"] == 3
+    assert not [e for e in journal_events(writer) if e["kind"] == "error" and e["row"] is None]
+
+
+# ---- a slot's reported input and unit, journalled by the runner (I5) -----------------------------------
+
+class SlotSource(FakeSource):
+    """A source that, like a Series II log source, also says which input and unit each reading slot showed,
+    through `slot_sources()`; `change_after_read[row]` is the slot table that row reads."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.slots: dict[str, tuple[str, str | None]] = {}
+        self.change_after_read: dict[int, dict[str, tuple[str, str | None]]] = {}
+
+    def slot_sources(self) -> dict[str, tuple[str, str | None]]:
+        return dict(self.slots)
+
+    def read(self, readings):
+        call = self.asked["read"]
+        if call in self.change_after_read:
+            self.slots = dict(self.change_after_read[call])
+        return super().read(readings)
+
+
+def test_slot_sources_are_journaled_when_first_read_and_when_they_change(tmp_path):
+    """The runner journals each slot's reported source and unit on the first row it is read, and again whenever
+    either changes - and nothing for a row whose slot table is the same. The events reach the journal and the
+    sidecar's `recent`, the way every other event does."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition((ReadingRef("fluke190", "R1"), ReadingRef("fluke190", "R2")), max_rows=3)
+    source = SlotSource("fluke190", ["R1", "R2"], model="fluke190", clock=clock)
+    source.slots = {"R1": ("A", "V"), "R2": ("B", "A")}
+    source.change_after_read = {2: {"R1": ("A", "V"), "R2": ("C", "Watt")}}   # before row 2, R2 moves to C
+
+    writer, runner = make_log(tmp_path, definition, {"fluke190": source}, clock=clock)
+    assert runner.run() == "rows"
+
+    events = [e for e in journal_events(writer) if e["kind"] == "slot_source"]
+    assert [(e["row"], e["reading"], e["source"], e["unit"]) for e in events] == [
+        (0, "R1", "A", "V"), (0, "R2", "B", "A"), (2, "R2", "C", "Watt")]   # row 1 unchanged journals nothing
+    for event in events:
+        assert event["instrument"] == "fluke190"
+    recent = sidecar(writer)["recent"]["slot_source"]
+    assert [(e["row"], e["reading"], e["source"], e["unit"]) for e in recent] == [
+        (0, "R1", "A", "V"), (0, "R2", "B", "A"), (2, "R2", "C", "Watt")]
+
+
+def test_a_slot_table_that_moved_twice_is_a_row_error_not_the_end(tmp_path):
+    """A `ProtocolError` from the bracketing - the meter moved its display slots twice - is that instrument's
+    row error: its cells go empty with the reason, the journal gets no slot_source for it, and the log goes on."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition((ReadingRef("fluke190", "R1"),), max_rows=3)
+    source = SlotSource("fluke190", ["R1"], model="fluke190", clock=clock)
+    source.slots = {"R1": ("A", "V")}
+    source.faults[1] = ProtocolError("R1's display slots changed while they were being read")
+
+    writer, runner = make_log(tmp_path, definition, {"fluke190": source}, clock=clock)
+    assert runner.run() == "rows"
+
+    rows = csv_rows(writer)
+    assert [row["fluke190.R1"] != "" for row in rows] == [True, False, True]
+    journalled = [(e["row"], e["reading"]) for e in journal_events(writer) if e["kind"] == "slot_source"]
+    assert journalled == [(0, "R1")]   # row 1 read nothing, and row 2 is the same slot: nothing new journalled
 
 
 def test_a_meter_plugged_back_in_mid_log_is_read_again(tmp_path, rig, never_the_real_service):

@@ -25,9 +25,11 @@ from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
 from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, ReadingRef,
                       Waveform, header_units)
+from .datalog.definition import validate as validate_log_definition
 from .datalog.runner import pc_now
 from .errors import CheckFailed, DsoError, NoTrigger
 from .instruments.fluke import Fluke123
+from .instruments.fluke.profiles import PROFILES
 from .instruments import registry
 from .instruments.models import MODELS
 from .instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, remove_instrument
@@ -54,19 +56,21 @@ def _channel(value: str) -> int:
 
 
 def _channel_arg(ctx: click.Context, param: click.Parameter, value: str) -> int | str:
-    """A CHANNEL argument as the instrument `-i` named takes it: 1 or 2 for the Hantek, A or B for a Fluke."""
+    """A CHANNEL argument as the instrument `-i` named takes it: 1 or 2 for the Hantek, a Fluke input
+    letter (or its number) for a Fluke."""
     instrument = (ctx.obj or {}).get("instrument", HANTEK)
-    return _channel(value) if instrument.model == HANTEK.model else fluke_channel(value)
+    return _channel(value) if instrument.model == HANTEK.model else fluke_channel(ctx, value)
 
 
 def _instrument(ctx: click.Context, name: str | None) -> InstrumentConfig:
     if name is None or name == HANTEK.id:
         return HANTEK                       # the registry is not read for the scope
     configs = load_instruments()
-    for config in configs:
-        if config.id == name:
-            return config
-    raise click.UsageError(f"no instrument named {name!r} (configured: {', '.join(c.id for c in configs)})", ctx)
+    config = registry.find_instrument(name, configs=configs)
+    if config is None:
+        raise click.UsageError(f"no instrument named {name!r} (configured: {', '.join(c.id for c in configs)})",
+                               ctx)
+    return config
 
 
 def _run_variant(ctx: click.Context, instrument: InstrumentConfig, args: tuple, kwargs: dict):
@@ -793,7 +797,12 @@ def raw(ctx, scope: Scope, cmd):
 # ---- logging ----------------------------------------------------------------------------------------------
 
 _LOG_CLIENT = "freescope-cli log"          # how the service, and the Library, see this program
-_LOG_METER = "fluke123"                    # the only meter model `datalog.sources` can read
+# Every ScopeMeter model `datalog.sources` can read: the same table the meter layer drives from, so a model
+# with a profile is a meter a log can take readings from. The 190 Series II is in it although the registry
+# refuses to hold it (`MODELS[...].addable` is False): a log reaches it the way every other entry point does,
+# through the running service's instrument list.
+_LOG_METERS = tuple(PROFILES)
+_LOG_METER_NAMES = ", ".join(MODELS[model].display_name for model in _LOG_METERS if model in MODELS)
 _LOG_DURATION = re.compile(r"\s*(\d+(?:\.\d+)?)\s*([hms]?)\s*")
 _LOG_DURATION_S = {"h": 3600.0, "m": 60.0, "s": 1.0, "": 1.0}
 
@@ -859,8 +868,11 @@ def _log_definition(ctx: click.Context, reads, every, duration, rows, waveform_e
 def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
     """Every instrument the readings name, as the instrument list says it is, resolved before any of them
     is opened. A meter is reached through the service on the port it is configured on, so an instrument
-    that is not in the list - or is not one the log can read - is a clear error, not a connection."""
+    that is not in the list - or is not one the log can read - is a clear error, not a connection. An
+    instrument only the running service reports (`registry.service_reported`) counts as named: that is the only
+    way to a Fluke 190, which the list itself refuses to hold."""
     configured = {config.id: config for config in load_instruments()}
+    reported: dict[str, InstrumentConfig] | None = None      # asked for only if the list does not name one
     wanted: dict[str, InstrumentConfig] = {}
     for ref in definition.readings:
         ident = ref.instrument
@@ -871,12 +883,17 @@ def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
             continue
         config = configured.get(ident)
         if config is None:
+            if reported is None:
+                reported = registry.service_reported(configured=configured.values())
+            config = reported.get(ident)
+        if config is None:
             model = ident if ident in MODELS and MODELS[ident].addable else "<model>"
             raise DsoError(f"no instrument named {ident!r} (configured: {', '.join(configured) or 'none'}); "
                            f"freescope-cli instruments add {model} COMx")
-        if config.model != _LOG_METER:
+        if config.model not in _LOG_METERS:
             shown = MODELS[config.model].display_name if config.model in MODELS else config.model
-            raise DsoError(f"log cannot read {ident} ({shown}): only the Hantek and a Fluke 123")
+            raise DsoError(f"log cannot read {ident} ({shown}): only the Hantek and a Fluke ScopeMeter "
+                           f"({_LOG_METER_NAMES})")
         if not config.port:
             raise DsoError(f"{ident} has no serial port in the instrument list: freescope-cli instruments "
                            f"add {config.model} COMx")
@@ -884,13 +901,41 @@ def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
     return wanted
 
 
+_FAKE_LOG_METER = "fluke123"            # the meter `--fake` builds one of, in this program
+
+
+def _log_check_instruments(ctx: click.Context, definition: LogDefinition,
+                           instruments: dict[str, InstrumentConfig]) -> None:
+    """What the resolved instruments say about the definition, checked before any of them is opened.
+
+    Each reading is checked against the model its instrument resolved to (`datalog.definition.validate`), which
+    is how an instrument only the service names is checked at all: the instrument list cannot tell a `bench190`
+    served as a Fluke 190 from a name made up on the command line, and guessing from the id's spelling checks
+    it against the wrong model.
+
+    And `--fake` is refused for a meter it does not simulate. That flag opens this program's own simulated
+    meter, which is a Fluke 123, while a simulated 190 is a slot of the service: the reading would be asked of
+    a 123 that has no such slot to answer from, and the log would fill with blanks."""
+    validate_log_definition(definition, models={ident: config.model for ident, config in instruments.items()})
+    if not ctx.obj["fake"]:
+        return
+    for ident, config in instruments.items():
+        if ident == HANTEK.id or config.model == _FAKE_LOG_METER:
+            continue
+        shown = MODELS[config.model].display_name if config.model in MODELS else config.model
+        raise click.UsageError(f"--fake logs from this program's own simulated Fluke 123, which has no reading "
+                               f"of {ident} ({shown}): leave --fake out to log the {shown} the service itself "
+                               f"simulates", ctx)
+
+
 @contextlib.contextmanager
 def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
     """One instrument of the log, opened for it and closed when the log ends. It is a shared client: the
     log holds it for one row at a time and gives it back, so other programs keep their turns. A log is
     always a service client (`--direct` is refused for it, ruling L9, and `service_only` rules out the USB
-    fallback as well), and a meter always connects on the port the instrument list gives it, so its session
-    ends through the service (ruling L3)."""
+    fallback as well), and a meter always connects on the port its instrument was resolved from - the
+    instrument list, or the running service's report when the list does not name it (`_log_instruments`) -
+    so its session ends through the service (ruling L3)."""
     o = ctx.obj
     if ident == HANTEK.id:
         scope = Scope.open(o["resource"], fake=o["fake"], strict=o["strict"],
@@ -902,8 +947,12 @@ def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
             scope.close()
         return
     if o["fake"]:
+        # `--fake` is this program's own simulated meter, and it simulates a Fluke 123: a simulated 190 is a
+        # slot of the service (`FREESCOPE_FAKE_FLUKE190`), which the path below reaches
         meter = Fluke123.connect(fake=True, fake_mode=_fake_mode())     # the simulator of its own
     else:
+        # `Fluke123` is the meter layer's entry point, not a promise about the model: through the service the
+        # link's profile is the model the hello reply named, so a Fluke 190 slot is driven as a 190
         meter = Fluke123.connect(ident, kind="client", share=True, name=_LOG_CLIENT, wait_s=o["wait_scope"],
                                  on_wait=_waiting_notice(f"meter ({ident})"), expect_port=config.port)
     try:
@@ -958,9 +1007,11 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
     settings = DeskConfig.load()
     folder = out_dir if out_dir is not None else settings.logs_dir
     started = pc_now()
+    instruments = _log_instruments(definition)      # the service is asked about these names once, for all of
+    _log_check_instruments(ctx, definition, instruments)    # and nothing is opened until they all check out
     with contextlib.ExitStack() as stack:
         sources = {}
-        for ident, config in _log_instruments(definition).items():
+        for ident, config in instruments.items():
             sources[ident] = stack.enter_context(_log_source(ctx, ident, config))
         units = header_units(definition, sources)      # from the models' tables: no instrument traffic
         writer = CsvLogWriter(folder, definition, sources, started=started, units=units)

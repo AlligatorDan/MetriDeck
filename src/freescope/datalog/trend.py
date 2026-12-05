@@ -9,7 +9,10 @@ moved onto this computer's clock. The sidecar always says which of the two a row
 apart the clocks were (`meter_minus_pc_s`), and each channel's own `meter_start` and `step_s`, so a reader can
 redo the arithmetic. A record whose stamp the meter could not read has no clock reference at all: its rows come
 after the timed ones, timed from their own first sample with the time column left empty, and the sidecar marks
-that channel `"times": "relative"`.
+that channel `"times": "relative"`. A model whose reference does not relate a record's stamp to its sample grid
+(a Fluke 190 Series II, profile `trend_stamp_is_end` False) has no such reference either: every one of its
+channels is relative, its `time_source` is `"relative"` (it claims neither clock), and the sidecar's `time_note`
+says in one sentence why no absolute times are available.
 
 One `meter.hold()` covers the whole download - both records, the statistics, the meter's clock and this
 computer's clock read right after it - so no other program's command comes between them. The clock is read
@@ -26,18 +29,28 @@ meter's."""
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
 from ..instruments.fluke.f123 import Fluke123, TrendRecord
+from ..instruments.fluke.profiles import PROFILE_123, FlukeProfile
 from .writer import COUNT_KEYS, RECENT_LIMIT, LogWriteError, event_line, reserve_stem, write_json_atomic
 
-_INSTRUMENT = "fluke123"                  # the id a lone Fluke 123's log columns are named by
-_MODEL = "fluke123"                       # what the instrument list calls this model, whichever meter it was
 _SYNC_TOLERANCE_S = 60.0                  # further off than this and the meter's times are kept as they are
 _STAT_ITEMS = ("max", "avg", "min")       # each with its `<item>_time`: seconds since midnight on the meter
+
+
+def _profile(meter: Fluke123) -> FlukeProfile:
+    """Which meter this download is of, by the profile its link was opened with: the inputs it has, which of
+    them have a TrendPlot record to ask for, and which statistics its reading table really answers.
+
+    A caller that hands over something with no profile of its own - a scripted meter of this module's own
+    tests - is taken for the Fluke 123 this function was written for, with its A and B and its six statistics
+    per input."""
+    return getattr(meter, "profile", None) or PROFILE_123
 
 
 def _counts(said: list[tuple[str, dict]]) -> dict:
@@ -145,19 +158,46 @@ def _clock_reason(meter_minus_pc_s: float, pc_repeats: bool) -> str | None:
     return None
 
 
-def _channels(channels: str) -> tuple[str, ...]:
-    if not isinstance(channels, str) or channels.upper() not in ("A", "B", "AB"):
-        raise ValueError(f'channels must be "A", "B" or "AB", not {channels!r}')
+def _no_absolute_times(profile: FlukeProfile) -> str:
+    """One sentence, for the journal, the sidecar's `time_note` and the caller's notice, on why this log has
+    no absolute times at all: the meter's own reference does not say where a TrendPlot record's stamp sits on
+    its sample grid (review I4 - the 2012 Series II reference, p. 67, defines the stamp's fields but never
+    that relation, while the stamp-minus-steps rule was measured on a 123 bench). The export will not invent
+    a first-step date the meter never claimed, so it times each input from its own first step."""
+    return (f"{profile.display_name} does not say how a TrendPlot record's time stamp relates to its sample "
+            f"grid, so this log invents no absolute dates: times are relative to each input's first step")
+
+
+def _input_combinations(inputs: tuple[str, ...]) -> frozenset[str]:
+    """Every way one meter's inputs can be asked for: each of them on its own, or several joined in the
+    meter's own order. For a Fluke 123 that is `A`, `B` and `AB`, exactly as it was; for a four-channel
+    Series II it runs from `A` to `ABCD`."""
+    return frozenset("".join(combo)
+                     for size in range(1, len(inputs) + 1)
+                     for combo in itertools.combinations(inputs, size))
+
+
+def _channels(channels: str, inputs: tuple[str, ...] = PROFILE_123.inputs) -> tuple[str, ...]:
+    """Which of this meter's inputs to download, in its own order. The words a refusal uses are made from the
+    inputs too, so a 123 hears the sentence it has always heard and a Series II is told what it has."""
+    quoted = ", ".join(f'"{letter}"' for letter in inputs)
+    if not isinstance(channels, str) or channels.upper() not in _input_combinations(inputs):
+        raise ValueError(f'channels must be {quoted} or "{"".join(inputs)}", not {channels!r}')
     return tuple(channels.upper())
 
 
-def _stat_names(channels: tuple[str, ...]) -> list[str]:
-    """The statistics of the inputs being downloaded: `A.max` and the moment it happened, `A.max_time`."""
+def _stat_names(profile: FlukeProfile, channels: tuple[str, ...]) -> list[str]:
+    """The statistics of the inputs being downloaded: `A.max` and the moment it happened, `A.max_time`.
+
+    Only the ones this model's reading table really has. A Fluke 123 answers all six per input, so its list is
+    the one it always was; a Fluke 190 Series II names its readings by display slot (R1-R4) and has no
+    per-input statistic at all, which leaves nothing to ask for - and nothing to leave an empty column for."""
     return [f"{channel}.{item}" + suffix for channel in channels for item in _STAT_ITEMS
-            for suffix in ("", "_time")]
+            for suffix in ("", "_time") if f"{channel}.{item}" + suffix in profile.reading_fields]
 
 
-def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], datetime]):
+def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], datetime],
+              profile: FlukeProfile):
     """The records, the statistics, the clock and what the meter says it is, under one hold, in the order
     that keeps the clock reference from being older than anything it puts in time: the identity, the records,
     the statistics, the meter's clock, this computer's.
@@ -171,11 +211,15 @@ def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], d
     another program may hold it for a minute, and the log's files are already begun.
 
     The last value says whether this computer's reading falls in the hour its own clock change repeats: that
-    is decided by the reading itself, so it is decided here, where the reading is taken."""
+    is decided by the reading itself, so it is decided here, where the reading is taken.
+
+    A model whose reading table has no per-input statistic is asked for no readings at all, which for a Series
+    II is also the difference between a download and a meter operation that has nothing to answer."""
     with meter.hold():
         identity = str(getattr(meter, "identity", ""))
         records: dict[str, TrendRecord] = {channel: meter.trend(channel) for channel in channels}
-        statistics = meter.readings(_stat_names(channels))
+        names = _stat_names(profile, channels)
+        statistics = meter.readings(names) if names else {}
         meter_now = meter.clock()
         reading = pc_now()
         pc_at_clock = _aware(reading)
@@ -258,11 +302,15 @@ def _date_verified(record: TrendRecord, meter_when: datetime | None) -> bool:
     return (last - first).days == 0
 
 
-def _stat_block(statistics: dict[str, float | None], records: dict[str, TrendRecord], meter_now: datetime,
-                anchor: datetime, synced: bool) -> dict[str, dict]:
+def _stat_block(profile: FlukeProfile, statistics: dict[str, float | None], records: dict[str, TrendRecord],
+                meter_now: datetime, anchor: datetime, synced: bool) -> dict[str, dict]:
     """The meter's statistics as instants - or, where the clocks do not agree, as the meter's own wall times,
     which is what the rows do. The meter gives only seconds since midnight, so the date comes from the clock
-    read (see `_date_verified`), and the raw seconds stay beside what was made of them."""
+    read (see `_date_verified`), and the raw seconds stay beside what was made of them.
+
+    An input with nothing to say about itself is left out, rather than written as a statistic that never
+    happened: a model whose reading table has no per-input statistics (a Fluke 190 Series II) has no entry
+    here at all, and the log says so by having none."""
     seconds_of_day = meter_now.hour * 3600 + meter_now.minute * 60 + meter_now.second
     midnight = meter_now - timedelta(seconds=seconds_of_day)
     out: dict[str, dict] = {}
@@ -270,6 +318,8 @@ def _stat_block(statistics: dict[str, float | None], records: dict[str, TrendRec
         record = records[channel]
         entry: dict[str, dict] = {}
         for item in _STAT_ITEMS:
+            if f"{channel}.{item}" not in profile.reading_fields:
+                continue
             raw = statistics.get(f"{channel}.{item}_time")
             meter_when = None
             if raw is not None:
@@ -281,7 +331,8 @@ def _stat_block(statistics: dict[str, float | None], records: dict[str, TrendRec
                            "time": None if meter_when is None else
                            _iso(_instant(meter_when, anchor, meter_now) if synced else meter_when),
                            "date_verified": _date_verified(record, meter_when)}
-        out[channel] = entry
+        if entry:
+            out[channel] = entry
     return out
 
 
@@ -309,16 +360,20 @@ def _take_back(created: list[Path]) -> None:
             path.unlink(missing_ok=True)
 
 
-def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: str = _INSTRUMENT,
+def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: str | None = None,
                    name: str = "TrendPlot",
                    pc_now: Callable[[], datetime] = datetime.now,
                    on_notice: Callable[[str], None] | None = None) -> Path:
-    """Download the TrendPlot of `"A"`, `"B"` or `"AB"` and save it as a log in `folder`; returns the CSV's
+    """Download the TrendPlot of the meter's own inputs - `"A"`, `"B"` or `"AB"` for a Fluke 123, up to
+    `"ABCD"` for a four-channel Fluke 190 Series II - and save it as a log in `folder`; returns the CSV's
     path, with the sidecar and the journal beside it under the same stem.
 
-    `instrument` is the id this recording is filed under. The instrument list can hold two Fluke 123s
-    (`fluke123` and `fluke123-2`), and a log whose columns name the wrong one can no longer be traced back to
-    the meter it was taken off; its model stays `fluke123` whichever of them it was.
+    `instrument` is the id this recording is filed under, and every column is named by it: the instrument list
+    can hold two Fluke 123s (`fluke123` and `fluke123-2`), a simulated 190 is a slot its own id, and a log
+    whose columns name the wrong instrument can no longer be traced back to the meter it was taken off. Left
+    unset it is the model of the meter in front of us, which for a Fluke 123 is the `fluke123` those columns
+    have always carried. The model each column's instrument is stays with the instrument in the sidecar, and
+    comes from the meter.
 
     `pc_now` is this computer's clock, read straight after the meter's so the two can be compared. `on_notice`
     is called with what the caller should tell the person using it: today either that the meter's clock is too
@@ -331,17 +386,35 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     opened, takes back what this call created and re-raises the failure that started it - a close that fails
     afterwards is not allowed to replace that one - so a half log is never left in the log folder for the
     Library to list."""
-    wanted = _channels(channels)
+    profile = _profile(meter)
+    if instrument is None:
+        instrument = profile.model_id
+    wanted = _channels(channels, profile.inputs)
     started = _aware(pc_now())
-    records, statistics, meter_now, pc_at_clock, identity, pc_repeats = _download(meter, wanted, pc_now)
+    records, statistics, meter_now, pc_at_clock, identity, pc_repeats = _download(meter, wanted, pc_now,
+                                                                                 profile)
 
     # the two clocks compared as faces: the meter's clock is a wall clock with no zone of its own, and the
     # anchor below is what turns its face back into an instant
     meter_minus_pc_s = (meter_now - _face(pc_at_clock)).total_seconds()
     reason = _clock_reason(meter_minus_pc_s, pc_repeats)
     synced = reason is None
-    notice = None if reason is None else f"{reason}; times are the meter's"
+    # A meter whose profile does not place a record's stamp at the end of its filled grid (`trend_stamp_is_end`
+    # False, review I4) has no absolute times to move or keep: the sentence saying why joins the clock notice
+    # and stands as this log's `time_note` even when the two clocks agree. A 123's notice is what it was.
+    no_absolute = None if profile.trend_stamp_is_end else _no_absolute_times(profile)
+    # ... and claims no clock for its times: they are elapsed seconds, the meter's or this computer's alike
+    if no_absolute is not None:
+        said_reasons = [no_absolute]
+    else:
+        said_reasons = [f"{reason}; times are the meter's"] if reason is not None else []
+    notice = "; ".join(said_reasons) if said_reasons else None
 
+    # Each column is named by the instrument this recording came from and by the meter's own letter for the
+    # input it holds. What a column can hold is what this model's TrendPlot has: a minimum and a maximum per
+    # step for a Fluke 123's pairs and a Series II's triplets alike, because `trend()` keeps those two out of
+    # each step either way (ruling T2-a). A statistic this model's reading table does not answer for is not
+    # written as a column at all - see `_stat_names`.
     header = ["time", "elapsed_s"]
     for channel in wanted:
         unit = records[channel].unit
@@ -395,7 +468,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                 "started": started.isoformat(), "stopped": _aware(pc_now()).isoformat(),
                 "stop_reason": "downloaded", "rows": len(lines),
                 "counts": _counts(said), "recent": _recent(said),
-                "instruments": {instrument: {"model": _MODEL,
+                "instruments": {instrument: {"model": profile.model_id,
                                              "identity": identity,
                                              "settings_at_start": {}}},
                 "channels": {channel: {"unit": records[channel].unit, "step_s": records[channel].step_s,
@@ -406,10 +479,12 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                                        else records[channel].meter_stamp.isoformat(),
                                        **({} if records[channel].meter_start is not None else {"times": "relative"})}
                              for channel in wanted},
-                "time_source": "pc" if synced else "meter", "time_reason": reason,
+                "time_source": "relative" if no_absolute is not None else "pc" if synced else "meter",
+                "time_reason": reason,
+                **({} if no_absolute is None else {"time_note": no_absolute}),
                 "meter_minus_pc_s": meter_minus_pc_s,
                 "meter_clock": meter_now.isoformat(),
-                "stats": _stat_block(statistics, records, meter_now, pc_at_clock, synced),
+                "stats": _stat_block(profile, statistics, records, meter_now, pc_at_clock, synced),
                 "journal": journal_path.name}
         # the sidecar is claimed before it is written, which is what makes it safe to take back (see `_take_back`)
         created.append(sidecar_path)

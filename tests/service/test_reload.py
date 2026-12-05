@@ -598,11 +598,25 @@ def test_reload_over_the_wire_reports_a_stopping_service(make_rig, monkeypatch):
     """`stop()` and a reload are serialized: once stopping, nothing is retired or created."""
     rig = make_rig()
     s = rig.client("R", instrument="hantek")
-    with rig.service._state:
-        monkeypatch.setattr(rig.service, "_stopping", True)
-    try:
+    # only this attribute goes back afterwards: `monkeypatch.undo()` would also take back the fixtures'
+    # private service folder, and the service's own stop at teardown would then write to the real one
+    with monkeypatch.context() as patch:
+        with rig.service._state:
+            patch.setattr(rig.service, "_stopping", True)
         rig.add("COM7", "fluke123-2")
         assert err(fcall(s, {"op": "reload_instruments"})) == STOPPING
         assert list(rig.service._slots) == ["fluke123"]
-    finally:
-        monkeypatch.undo()
+
+
+def test_a_service_keeps_the_folder_it_started_in(make_rig, monkeypatch, tmp_path):
+    """The folder a service publishes into is fixed when it starts. Its stopping report goes there even when
+    the environment names another folder by the time it stops, so it never lands in a folder it never used
+    (on a developer's machine, the real service's)."""
+    rig = make_rig()
+    started_in = server.service_dir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(elsewhere))
+    rig.service.stop()
+    assert (started_in / server.STOPPING_FILE).exists()
+    assert list(elsewhere.iterdir()) == []
