@@ -682,7 +682,7 @@ What FreeScope does:
 
 ## 199C-4. Setup registers and the decoded setup nodes
 
-- **Registers:** `SS 1`–`SS 15` are accepted, `SS 0`, `SS 16` and `SS 17` give acknowledge 2 ("parameter out of range"). `QS 1` to `QS 15` read back a stored 507-byte setup, `QS 16` gives acknowledge 2, and `QS 0` seems to answer the active setup. Unlike the Series II reference, the 199C reads its stored setups with `QS n`. `RS 1` recalled a stored setup without holding the meter (`IS` stayed 12488), so `recall_holds` is False. (14:05 and 14:16 runs; the owner allowed the registers to be overwritten.)
+- **Registers:** `SS 1`–`SS 15` are accepted, `SS 0`, `SS 16` and `SS 17` give acknowledge 2 ("parameter out of range"). On the bench `QS 1` and `QS 15` were read (each a stored 507-byte setup; the others were not read back), and the profile allows `QS` 1 to 15. `QS 16` gives acknowledge 2, and `QS 0` seems to answer the active setup. Unlike the Series II reference, the 199C reads its stored setups with `QS n`. `RS 1` recalled a stored setup without holding the meter (`IS` stayed 12488), so `recall_holds` is False. (14:05 and 14:16 runs; the owner allowed the registers to be overwritten.)
 - **Setup nodes read by `settings()`** (`setup_map_199c`), from the bench's `QS` captures and the front-panel changes the owner made while FreeScope read `QS`:
   - nodes 14 and 24 are the A and B ranges: `0.8 × volts per division` with a 1:1 probe (500 mV = 0.4, 1 V = 0.8, 2 V = 1.6, 5 V = 4). Only two points are seen for each input, and a 10:1 probe would change the number; the rule is assumed beyond them;
   - node 111 is the timebase in seconds per screen (12 divisions): 200 µs/div = 24e-4, 500 µs = 6e-3, 1 ms = 12e-3;
@@ -694,5 +694,5 @@ What FreeScope does:
 
 ## 199C-5. Not verified
 
-- Power off and on (`GD` and `SO`), and the keypad: FreeScope does not send them to the 199C. `DS`, `RI`, `GL` and `GR` have not been run on it either.
+- On the bench, `GD`, `GL`, `GR`, the keypad, `TA`, `SO`, `CM`, `DS` and `RI` were never sent to the 199C. So FreeScope's power-off and keypad commands are untested on it.
 - Input B as a `QM` source (source 2): the table never named it on the bench.
