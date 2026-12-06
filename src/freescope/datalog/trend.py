@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from ..errors import FlukeRejected, ProtocolError
 from ..instruments.fluke.f123 import Fluke123, TrendRecord
 from ..instruments.fluke.profiles import PROFILE_123, FlukeProfile
 from .writer import COUNT_KEYS, RECENT_LIMIT, LogWriteError, event_line, reserve_stem, write_json_atomic
@@ -221,6 +222,29 @@ def _record(meter: Fluke123, channel: str, stop_recording: bool):
     return meter.trend(channel)
 
 
+# The acknowledge a meter answers a `QW` with when a trace has no record behind it (a 199C reading whose TrendPlot
+# holds nothing for it; the scopemeter's `_NOT_AVAILABLE`).
+_NO_RECORD = 2
+
+
+def _records(meter: Fluke123, channels: tuple[str, ...], profile: FlukeProfile,
+             stop_recording: bool) -> dict[str, TrendRecord]:
+    """The record of each channel the meter holds one for. A 199C (`queries_stop_recording`) may hold a record
+    for only one of its two readings: a channel it refuses with "no such record" is left out, so the other one
+    still downloads, and a meter with no record at all is a plain failure. Every other refusal fails the download,
+    and a 123 or a 190 is asked for each record and fails on any refusal, as it always did."""
+    records: dict[str, TrendRecord] = {}
+    for channel in channels:
+        try:
+            records[channel] = _record(meter, channel, stop_recording)
+        except FlukeRejected as e:
+            if not profile.queries_stop_recording or e.ack != _NO_RECORD:
+                raise
+    if not records:
+        raise ProtocolError("the meter holds no TrendPlot record")
+    return records
+
+
 def _stat_names(profile: FlukeProfile, channels: tuple[str, ...]) -> list[str]:
     """The statistics of the inputs being downloaded: `A.max` and the moment it happened, `A.max_time`.
 
@@ -255,8 +279,7 @@ def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], d
     the user asked to end it (`FlukeScopeMeter.trend`)."""
     with meter.hold():
         identity = str(getattr(meter, "identity", ""))
-        records: dict[str, TrendRecord] = {channel: _record(meter, channel, stop_recording)
-                                           for channel in channels}
+        records = _records(meter, channels, profile, stop_recording)
         names = _stat_names(profile, channels)
         statistics = meter.readings(names) if names else {}
         meter_now = meter.clock()
@@ -434,6 +457,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     started = _aware(pc_now())
     records, statistics, meter_now, pc_at_clock, identity, pc_repeats = _download(meter, wanted, pc_now,
                                                                                  profile, stop_recording)
+    wanted = tuple(channel for channel in wanted if channel in records)   # the channels that have a record
 
     # the two clocks compared as faces: the meter's clock is a wall clock with no zone of its own, and the
     # anchor below is what turns its face back into an instant

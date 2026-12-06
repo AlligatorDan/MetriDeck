@@ -78,13 +78,14 @@ def _trend_recording(meter) -> bool:
         return False
 
 
-def _recording_now(meter) -> bool:
-    """Whether the meter says its TrendPlot is recording (IS bit 4, a 199C). A refused or garbled status word
-    says nothing, so it is read as recording: a download then asks the person before it could end one."""
+def _recording_now(meter, *, unknown: bool = False) -> bool:
+    """Whether the meter says its TrendPlot is recording now (IS bit 4, a 199C). IS is the only question asked of
+    a 199C that does not end a recording, so this is the one answer a Refresh or a download may take. A refused or
+    garbled status word says nothing: `unknown` is its answer then (a download asks; a Refresh reads on)."""
     try:
         return bool(meter.status().recording)
     except ProtocolError:
-        return True
+        return unknown
 
 
 def _waveform_input(command: str) -> str | None:
@@ -196,9 +197,9 @@ class FlukeWorker(QObject):
     trend = Signal(bool)                     # whether the meter says its TrendPlot is recording: a model
                                              # that decodes no setup (a Fluke 190 Series II) answers that
                                              # question itself, on each Refresh (review I1)
-    recording = Signal(bool)                 # a 199C's TrendPlot is recording now (IS bit 4): the panel asks
-                                             # before a download would end it
     readings_paused = Signal(str)            # the readings wait: a 199C's TrendPlot is recording (`READINGS_PAUSED`)
+    download_needs_consent = Signal(str, str)  # a 199C's download would end a recording: the channels and folder,
+                                               # which the panel asks the person about before it sends them on
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
     trend_log_saved = Signal(str)            # the CSV of a TrendPlot recording saved as a log
@@ -232,8 +233,8 @@ class FlukeWorker(QObject):
         # what this meter is, from the model list: it decides whether a refresh asks for the 123's decoded
         # setup at all (a Series II refuses that question), and which inputs a Capture all means here
         self.model = MODELS[self.config.model]
-        # A 199C's TrendPlot is stopped by any QM or QW, so its TrendPlot state is probed rather than read from
-        # its settings, and its readings are not read while it records (`READINGS_PAUSED`).
+        # A 199C's TrendPlot is stopped by any QM or QW: its recording is asked of IS alone, its readings wait
+        # while it records (`READINGS_PAUSED`), and a download asks before it may end one.
         self._profile = PROFILES.get(self.config.model)
         self._stops_recording = self._profile is not None and self._profile.queries_stop_recording
         self.qthread: QThread | None = None
@@ -609,24 +610,21 @@ class FlukeWorker(QObject):
             self._emit(self.identity, meter.identity)
             if self.model.decodable_setup:
                 self._emit(self.settings, meter.settings())
-            if self._probes_trend():
+            else:
                 self._emit(self.trend, _trend_recording(meter))
-            if self._stops_recording:
-                self._emit(self.recording, _recording_now(meter))
             self._read_numbers(meter)
             self._emit(self.clock, meter.clock())
             self._note_held(meter)
         self._run(act, name="refresh")
 
-    def _probes_trend(self) -> bool:
-        """Whether the meter's TrendPlot is asked about by its own probe rather than read from its decoded
-        settings: a model that decodes no setup (a 190 Series II), and one whose TrendPlot a query ends (the
-        199C, whose setup decodes but carries no TrendPlot setting). A 123 keeps its settings and its traffic."""
-        return not self.model.decodable_setup or self._stops_recording
-
     def _read_numbers(self, meter) -> None:
-        """The meter's readings, or `READINGS_PAUSED` while its TrendPlot records and a reading would end it.
-        That is a state the meter is in, not a failure: no error is raised and nothing is sent to stop it."""
+        """The meter's readings, or `READINGS_PAUSED` while its TrendPlot records and a reading would end it. A 199C
+        that is recording is seen from IS, so no QM is sent to find that out; the guard in `readings()` still
+        answers for a recording that starts between the two. That is a state the meter is in, not a failure: no
+        error is raised and nothing is sent to stop it."""
+        if self._stops_recording and _recording_now(meter):
+            self._emit(self.readings_paused, READINGS_PAUSED)
+            return
         try:
             readings = meter.readings()
         except RecordingWouldStop:
@@ -761,25 +759,38 @@ class FlukeWorker(QObject):
         is said as a notice of its own, on the way: a person reading the log later needs to know whose times
         these are. The log is filed under the meter this worker is bound to, which for a second Fluke 123 is
         `fluke123-2`, not the first one's name. A meter with no recording refuses, and that refusal is the
-        panel's to show."""
+        panel's to show.
+
+        A 199C is different only in its recording: the decision whether this download may end one is taken here,
+        from a fresh IS, not from an earlier Refresh. While it records, nothing more is sent: the question goes to
+        the person as `download_needs_consent`. A recording that starts after the IS check is refused by the
+        guard before any QW, and is asked about the same way - never a failure, and never ended without a yes."""
         self._save_trend_log(channels, folder, stop_recording=False)
 
     @Slot(str, str)
     def save_trend_log_stopping(self, channels: str, folder: str) -> None:
-        """`save_trend_log` for a download the person has agreed may end a 199C's recording (the panel asked
-        first). Only this request passes `stop_recording`: every other download is refused while it records."""
+        """`save_trend_log` for a download the person has agreed may end a 199C's recording (the answer to
+        `download_needs_consent`). Only this request passes `stop_recording`."""
         self._save_trend_log(channels, folder, stop_recording=True)
 
     def _save_trend_log(self, channels: str, folder: str, *, stop_recording: bool) -> None:
         # the call carries `stop_recording` only when it is asked for, so a 123's or 190's download is the call
-        # it always was
+        # it always was; and only a 199C reads IS first, a 123 or 190 goes straight to the download as before
         extra = {"stop_recording": True} if stop_recording else {}
 
         def act() -> None:
-            path = save_trend_log(self._ensure(), str(channels), Path(folder), instrument=self.instrument_id,
-                                  on_notice=lambda text: self._emit(self.trend_log_notice, str(text)), **extra)
-            if stop_recording:
-                self._emit(self.recording, False)     # the download is what ended it, and the meter says so
+            meter = self._ensure()
+            if self._stops_recording and not stop_recording and _recording_now(meter, unknown=True):
+                self._emit(self.download_needs_consent, str(channels), str(folder))
+                return
+            try:
+                path = save_trend_log(meter, str(channels), Path(folder), instrument=self.instrument_id,
+                                      on_notice=lambda text: self._emit(self.trend_log_notice, str(text)), **extra)
+            except RecordingWouldStop:
+                if not self._stops_recording or stop_recording:
+                    raise
+                self._emit(self.download_needs_consent, str(channels), str(folder))
+                return
             self._emit(self.trend_log_saved, str(path))
         self._run(act, name="save_trend_log")
 

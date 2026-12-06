@@ -18,9 +18,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
+from PySide6.QtCore import QObject, Signal  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
-from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
+from freescope.desk import log_worker  # noqa: E402
 from freescope.desk.add_instrument import AddInstrumentDialog  # noqa: E402
 from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
@@ -28,6 +29,7 @@ from freescope.desk.instruments_page import InstrumentsPage  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
 from freescope.desk.log_worker import LogWorker  # noqa: E402
 from freescope.instruments.fluke import sim199c  # noqa: E402
+from freescope.instruments.fluke.scopemeter import MeterStatus  # noqa: E402
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
 from freescope.instruments.models import MODELS  # noqa: E402
 from freescope.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
@@ -71,6 +73,8 @@ def refresh(qtbot, panel: FlukePanel, worker: FlukeWorker) -> None:
     """One Refresh, waited for to the end (the worker's `done`)."""
     with qtbot.waitSignal(worker.done, timeout=20000):
         panel.refresh_button.click()
+    # `done` comes before the panel is told the job is over: the controls are free again only after that
+    qtbot.waitUntil(lambda: panel.trend_log_button.isEnabled(), timeout=10000)
 
 
 def ask_recorder(monkeypatch, answer) -> list[str]:
@@ -167,10 +171,11 @@ def test_download_while_recording_asks_and_answering_no_sends_nothing(qtbot, rig
     then nothing is sent: the port still records, and no log is written."""
     panel, port, worker = rig("trend")
     refresh(qtbot, panel, worker)
-    qtbot.waitUntil(lambda: panel.trend_log_button.isEnabled(), timeout=10000)
     asked = ask_recorder(monkeypatch, QMessageBox.StandardButton.No)
 
     panel.trend_log_button.click()
+    qtbot.waitUntil(lambda: bool(asked), timeout=20000)  # the question, then the queue run on: nothing else follows
+    qtbot.wait(500)
     assert asked == [DOWNLOAD_QUESTION]
     assert port.stopped_by is None and port.recording
     assert saved_logs(tmp_path) == []
@@ -216,13 +221,167 @@ def test_download_of_a_stopped_recording_asks_nothing(qtbot, rig, monkeypatch, t
 
 # ---- the Log tab reads a 199C -----------------------------------------------------------------------
 
-def test_the_log_tab_can_read_a_configured_199c(monkeypatch, tmp_path):
-    """`fluke199c:R1` in a log definition resolves through the instrument list, and the Log tab has a door for
-    the model: a serial ScopeMeter is opened on the 123's connector, as its profile decides what it answers."""
-    instruments_path().write_text(json.dumps({"format": 1, "instruments": [
-        {"id": "fluke199c", "model": "fluke199c", "port": "COM9"}]}), encoding="utf-8")
-    definition = LogDefinition(name="199C", readings=(ReadingRef("fluke199c", "R1"),),
-                               interval_s=60.0, max_rows=2)
-    worker = LogWorker()
-    assert worker._instruments(definition) == {"fluke199c": ("fluke199c", "COM9")}
-    assert worker._connector("fluke199c") is not None
+def test_the_log_tab_reads_a_199c_through_the_serial_fluke123_door(monkeypatch):
+    """`fluke199c` in a log definition takes the serial door the 123 takes (`open_fluke`, the one the Log tab
+    opens every serial ScopeMeter on), and through that door the meter's own R1 is read: 0.699 on the
+    simulated 199C's scope replies, with the port the instrument list gives it."""
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    asked: list[dict] = []
+
+    class Door:
+        @staticmethod
+        def connect(*args, **kwargs):
+            asked.append(kwargs)
+            return meter
+
+    monkeypatch.setattr(log_worker, "Fluke123", Door)
+    connector = LogWorker()._connector("fluke199c")
+    assert connector is log_worker.open_fluke
+    with connector(ident="fluke199c", port="COM9", kind="gui", share=True, name="FreeScope", cancel=None,
+                   on_socket=None) as source:
+        values = source.read(["R1"])
+    assert values["R1"][0] == pytest.approx(0.699)
+    assert asked[0]["expect_port"] == "COM9"
+
+
+# ---- what a refresh sends, and the download's own check ---------------------------------------------
+
+def test_refresh_on_a_199c_sends_no_qw_and_no_qm_while_recording(qtbot, rig):
+    """Review I1: Refresh learns the recording state from IS alone. A stored record is not probed by a QW, so
+    a recording that starts just after IS cannot be ended by a Refresh; and while recording, the readings are
+    not asked for at all."""
+    panel, port, worker = rig("trend")
+    refresh(qtbot, panel, worker)
+    sent = [line for line in port.log if line.split(" ")[0] in ("QW", "QM")]
+    assert sent == []
+    assert panel.paused_label.text() == PAUSED
+
+
+def test_refresh_on_a_199c_that_is_not_recording_sends_no_qw(qtbot, rig):
+    """Review I1, the race's own case: no recording now. The probe used to ask for a stored record with `QW 11,S`,
+    and a recording started between that IS and that QW would be ended with no question. Refresh sends no QW at
+    all, recording or not (its readings are QM, which a meter that is not recording answers)."""
+    panel, port, worker = rig("scope")
+    refresh(qtbot, panel, worker)
+    assert [line for line in port.log if line.split(" ")[0] == "QW"] == []
+    assert panel.paused_label.isHidden()
+
+
+def test_the_download_button_is_available_on_a_199c_before_any_refresh(qtbot, rig):
+    """Review I1: the download asks the meter itself at download time, so the button needs no earlier Refresh
+    to say whether a recording exists - it is available as soon as the meter is connected."""
+    panel, _port, _worker = rig("scope")
+    assert panel.trend_log_button.isEnabled()
+
+
+def test_a_recording_that_starts_after_refresh_asks_before_it_is_ended(qtbot, rig, monkeypatch, tmp_path):
+    """Review I3: the decision is taken at download time, from a fresh IS. The meter was not recording at the
+    Refresh; a recording that started after it is asked about, and No leaves it running with nothing sent
+    after the IS."""
+    panel, port, worker = rig("trend_stopped")
+    refresh(qtbot, panel, worker)
+    port.recording = True                              # the person started a TrendPlot after the Refresh
+    asked = ask_recorder(monkeypatch, QMessageBox.StandardButton.No)
+
+    panel.trend_log_button.click()
+    qtbot.waitUntil(lambda: bool(asked), timeout=20000)  # the question, then the queue run on: nothing else follows
+    qtbot.wait(500)
+    assert asked == [DOWNLOAD_QUESTION]
+    assert port.stopped_by is None and port.recording
+    assert saved_logs(tmp_path) == []
+
+
+def test_a_recording_that_starts_after_refresh_is_stopped_only_on_yes(qtbot, rig, monkeypatch, tmp_path):
+    """The same case answered Yes: both records are downloaded and the download is what stops the recording."""
+    panel, port, worker = rig("trend_stopped")
+    refresh(qtbot, panel, worker)
+    port.recording = True
+    asked = ask_recorder(monkeypatch, QMessageBox.StandardButton.Yes)
+
+    panel.trend_log_button.click()
+    qtbot.waitUntil(lambda: any("saved as a log" in m for m in panel.messages), timeout=60000)
+    assert asked == [DOWNLOAD_QUESTION]
+    assert port.stopped_by is not None and not port.recording
+    assert len(saved_logs(tmp_path)) == 1
+
+
+def test_a_recording_that_stopped_after_refresh_downloads_without_a_question(qtbot, rig, monkeypatch, tmp_path):
+    """The other way round: the meter was recording at the Refresh and stopped since. No question is asked,
+    and the download is a successful one."""
+    panel, port, worker = rig("trend")
+    refresh(qtbot, panel, worker)
+    port.recording = False                             # stopped at the meter after the Refresh
+    asked = ask_recorder(monkeypatch, QMessageBox.StandardButton.No)
+
+    panel.trend_log_button.click()
+    qtbot.waitUntil(lambda: any("saved as a log" in m for m in panel.messages), timeout=60000)
+    assert asked == []
+    assert port.stopped_by is None
+    assert len(saved_logs(tmp_path)) == 1
+    assert panel.last_failure is None
+
+
+def test_a_guarded_download_that_hits_a_recording_asks_too(qtbot, rig, monkeypatch, tmp_path):
+    """Review I3's second case: the fresh IS said "not recording", but the recording started in between and the
+    guard refuses the first QW with RecordingWouldStop. That is the question, never a failure, and No sends
+    nothing more."""
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
+
+    panel, port, worker = rig("trend_stopped")
+    refresh(qtbot, panel, worker)
+    port.recording = True
+    real_status = Meter.status
+    stale = [True]
+
+    def not_yet_recording(self):
+        status = real_status(self)
+        if stale:
+            stale.pop()
+            return MeterStatus(status.word, status.flags, triggered=status.triggered, on=status.on,
+                               remote=status.remote, display_held=status.display_held, recording=False)
+        return status
+
+    monkeypatch.setattr(Meter, "status", not_yet_recording)
+    asked = ask_recorder(monkeypatch, QMessageBox.StandardButton.No)
+
+    panel.trend_log_button.click()
+    qtbot.waitUntil(lambda: bool(asked), timeout=20000)  # the question, then the queue run on: nothing else follows
+    qtbot.wait(500)
+    assert asked == [DOWNLOAD_QUESTION]
+    assert port.stopped_by is None and port.recording
+    assert saved_logs(tmp_path) == []
+    assert panel.last_failure is None
+
+
+# ---- a poll tick while the meter records -------------------------------------------------------------
+
+class PollDriver(QObject):
+    """Queued calls into a worker's poll slots, the way the panel makes them."""
+
+    poll = Signal(float)
+    stop = Signal()
+
+
+def test_a_poll_tick_while_recording_shows_paused_and_sends_no_qm(qtbot, rig):
+    """Review M2: the readings poll shows the paused state on a recording 199C, sends no QM (or QW) and makes
+    no error. The poll is the worker's own timer, driven here as the panel would drive it."""
+    panel, port, worker = rig("trend")
+    paused: list[str] = []
+    readings: list[dict] = []
+    failed: list[str] = []
+    worker.readings_paused.connect(paused.append)
+    worker.readings.connect(readings.append)
+    worker.failed.connect(failed.append)
+    driver = PollDriver()
+    driver.poll.connect(worker.poll_readings)
+    driver.stop.connect(worker.stop_polling)
+    driver.poll.emit(0.05)
+    try:
+        qtbot.waitUntil(lambda: len(paused) >= 2, timeout=10000)
+    finally:
+        driver.stop.emit()
+    assert set(paused) == {PAUSED}
+    assert readings == []
+    assert failed == []
+    assert port.stopped_by is None and port.recording
+    assert [line for line in port.log if line.split(" ")[0] in ("QM", "QW")] == []
