@@ -173,10 +173,12 @@ def test_download_while_recording_asks_and_answering_no_sends_nothing(qtbot, rig
     refresh(qtbot, panel, worker)
     asked = ask_recorder(monkeypatch, QMessageBox.StandardButton.No)
 
+    sent_before = len(port.log)                # N3: what the meter is sent from the click on
     panel.trend_log_button.click()
     qtbot.waitUntil(lambda: bool(asked), timeout=20000)  # the question, then the queue run on: nothing else follows
     qtbot.wait(500)
     assert asked == [DOWNLOAD_QUESTION]
+    assert port.log[sent_before:] == ["IS"]    # one IS to learn it is recording, and nothing else
     assert port.stopped_by is None and port.recording
     assert saved_logs(tmp_path) == []
     assert panel.last_failure is None
@@ -381,7 +383,100 @@ def test_a_poll_tick_while_recording_shows_paused_and_sends_no_qm(qtbot, rig):
     finally:
         driver.stop.emit()
     assert set(paused) == {PAUSED}
+    qtbot.waitUntil(lambda: not panel.paused_label.isHidden() and panel.paused_label.text() == PAUSED,
+                    timeout=10000)                  # the panel shows it, not only the worker says it
     assert readings == []
     assert failed == []
     assert port.stopped_by is None and port.recording
     assert [line for line in port.log if line.split(" ")[0] in ("QM", "QW")] == []
+
+
+# ---- an override held for a download that asks first (review N1) ---------------------------------------
+
+class OverrideMeter(FlukeScopeMeter):
+    """A meter whose link can be overridden, as a service link can: it records each override and release, so a
+    test sees when the hold was taken and let go. Nothing is sent to the simulator for either."""
+
+    def __init__(self, link):
+        super().__init__(link)
+        self.events: list[str] = []
+
+    def override(self):
+        self.events.append("override")
+        return None
+
+    def release(self) -> None:
+        self.events.append("release")
+
+
+class OverrideDriver(QObject):
+    """Queued calls into the worker's override slot, the way the panel makes them."""
+
+    override = Signal()
+
+
+def overridden_199c(qtbot, library, tmp_path, mode: str):
+    """A 199C panel on a cold worker whose meter can be overridden. Cold: the override is taken before any
+    refresh, as the worker's own override tests take it (the one meter object is then the holder's connection).
+    Returns (panel, port, worker, meter, driver)."""
+    link = sim199c.fake_link(mode=mode)
+    port = link._port
+    meter = OverrideMeter(link)
+    worker = FlukeWorker(FLUKE199C, connect=lambda *a, **kw: meter).start()
+    panel = FlukePanel(FLUKE199C, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    driver = OverrideDriver()
+    driver.override.connect(worker.override)
+    return panel, port, worker, meter, driver
+
+
+def close_overridden(worker, panel, driver) -> None:
+    assert worker.shutdown(5.0) is True
+    panel.shutdown()
+
+
+def test_a_held_override_passes_on_through_the_consent_question_to_the_yes_download(qtbot, library, tmp_path,
+                                                                                    monkeypatch):
+    """N1 (a): with an override held, a recording 199C's download asks; the consent job does not use the
+    override up. After Yes, the stopping download runs while the override is still held, and only that download
+    lets it go."""
+    panel, port, worker, meter, driver = overridden_199c(qtbot, library, tmp_path, "trend")
+    try:
+        driver.override.emit()
+        qtbot.waitUntil(lambda: meter.events == ["override"], timeout=10000)
+        asked = ask_recorder(monkeypatch, QMessageBox.StandardButton.Yes)
+        held_at_save: list[list[str]] = []
+        worker.trend_log_saved.connect(lambda _path: held_at_save.append(list(meter.events)))
+
+        panel.trend_log_button.click()
+        qtbot.waitUntil(lambda: bool(held_at_save), timeout=60000)
+        assert asked == [DOWNLOAD_QUESTION]
+        assert held_at_save == [["override"]]           # the stopping download ran under the held override
+        assert port.stopped_by is not None and not port.recording
+        qtbot.waitUntil(lambda: meter.events == ["override", "release"], timeout=10000)
+        assert len(saved_logs(tmp_path)) == 1
+    finally:
+        close_overridden(worker, panel, driver)
+
+
+def test_a_held_override_is_released_at_once_when_the_download_is_declined(qtbot, library, tmp_path, monkeypatch):
+    """N1 (b): with an override held, answering No lets it go straight away, and nothing more is sent to a
+    meter that is still recording."""
+    panel, port, worker, meter, driver = overridden_199c(qtbot, library, tmp_path, "trend")
+    released: list[bool] = []
+    worker.released.connect(lambda: released.append(True))
+    try:
+        driver.override.emit()
+        qtbot.waitUntil(lambda: meter.events == ["override"], timeout=10000)
+        asked = ask_recorder(monkeypatch, QMessageBox.StandardButton.No)
+        sent_before = len(port.log)
+
+        panel.trend_log_button.click()
+        qtbot.waitUntil(lambda: bool(released), timeout=10000)
+        assert asked == [DOWNLOAD_QUESTION]
+        assert meter.events == ["override", "release"]
+        assert port.log[sent_before:] == ["IS"]         # the consent check's IS, and nothing after the No
+        assert port.stopped_by is None and port.recording
+        assert saved_logs(tmp_path) == []
+    finally:
+        close_overridden(worker, panel, driver)

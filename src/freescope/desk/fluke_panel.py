@@ -112,6 +112,7 @@ class FlukePanel(QWidget):
     _ask_screenshot = Signal(str)
     _ask_save_trend_log = Signal(str, str)    # channels, folder: the meter's TrendPlot as a log
     _ask_save_trend_log_stopping = Signal(str, str)   # the same, agreed to end a 199C's recording
+    _ask_download_declined = Signal()          # the person said No to that: let go of anything held for it
     _ask_sync_clock = Signal()
     _ask_keypad = Signal(bool)
     _to_ask_release = Signal()
@@ -343,6 +344,7 @@ class FlukePanel(QWidget):
             self._ask_save_trend_log_stopping.connect(self.worker.save_trend_log_stopping)
         if hasattr(self.worker, "download_needs_consent"):    # a 199C's download would end a recording
             self.worker.download_needs_consent.connect(self._on_download_needs_consent)
+            self._ask_download_declined.connect(self.worker.download_declined)
         for signal, slot in (("trend_log_saved", self._on_trend_log_saved),
                              ("trend_log_notice", self._tell)):
             if hasattr(self.worker, signal):
@@ -779,6 +781,8 @@ class FlukePanel(QWidget):
         stop the recording; No sends nothing more, and the recording runs on."""
         if self._confirm("Download recording", DOWNLOAD_QUESTION):
             self._ask_save_trend_log_stopping.emit(channels, folder)
+        else:
+            self._ask_download_declined.emit()
 
     @Slot(str)
     def _on_readings_paused(self, why: str) -> None:

@@ -781,7 +781,7 @@ class FlukeWorker(QObject):
         def act() -> None:
             meter = self._ensure()
             if self._stops_recording and not stop_recording and _recording_now(meter, unknown=True):
-                self._emit(self.download_needs_consent, str(channels), str(folder))
+                self._ask_consent(channels, folder)
                 return
             try:
                 path = save_trend_log(meter, str(channels), Path(folder), instrument=self.instrument_id,
@@ -789,10 +789,25 @@ class FlukeWorker(QObject):
             except RecordingWouldStop:
                 if not self._stops_recording or stop_recording:
                     raise
-                self._emit(self.download_needs_consent, str(channels), str(folder))
+                self._ask_consent(channels, folder)
                 return
             self._emit(self.trend_log_saved, str(path))
         self._run(act, name="save_trend_log")
+
+    def _ask_consent(self, channels: object, folder: object) -> None:
+        """The consent check ends here with the question put to the person. It is not the action an override was
+        taken for: that action is the download the person may answer Yes to, so an override held now passes on to
+        the next job, and `_run` lets it go when that job is over. `download_declined` lets it go on No."""
+        with self._state_lock:
+            if self._override_held:
+                self._override_job = self._job_seq
+        self._emit(self.download_needs_consent, str(channels), str(folder))
+
+    @Slot()
+    def download_declined(self) -> None:
+        """The person answered No to a download that would end a recording. Nothing more is sent, and an override
+        held for that download is let go at once, not left to its keep time."""
+        self._release_override()
 
     @Slot()
     def sync_clock(self) -> None:
