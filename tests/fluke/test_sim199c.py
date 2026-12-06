@@ -105,8 +105,9 @@ def test_trend_modes_answer_the_same_trends(mode):
     ("trend", "QW 10"), ("trend", "QW 20"), ("trend", "QM 31"),
 ])
 def test_refused_requests_get_acknowledge_2(mode, command):
-    with pytest.raises(FlukeRejected):
+    with pytest.raises(FlukeRejected) as refused:
         fake_link(mode=mode).exchange(command, Reply.BLOCKS if command.startswith("QW") else Reply.LINE)
+    assert refused.value.ack == 2
 
 
 # ---- status, HOLD and the speed ----------------------------------------------------------------------------
@@ -125,11 +126,12 @@ def test_ho_sets_hold_and_at_clears_it():
 
 
 def test_pc_19200_switches_the_speed():
-    link = fake_link()
+    link = fake_link(identify=False)                    # nothing is said to the meter before the test does
     port = link._port
+    assert port.baudrate == 1200 and port.meter_baud == 1200     # both ends at the power-on speed
     link.exchange("PC 19200", Reply.ACK)
-    assert port.meter_baud == 19200
-    port.baudrate = 19200                                # the host follows, as the link does after PC
+    assert port.meter_baud == 19200                     # the meter has switched; the host has not yet
+    port.baudrate = 19200                               # the host follows, as the link does after PC
     assert link.exchange("IS", Reply.LINE) == NORMAL_STATUS
 
 
@@ -159,8 +161,9 @@ def test_answered_qm_and_qw_stop_a_recording(command, reply):
 @pytest.mark.parametrize("command, reply", [("QW 10", Reply.BLOCKS), ("QM 31", Reply.LINE)])
 def test_refused_qm_and_qw_stop_a_recording(command, reply):
     link = fake_link(mode="trend")
-    with pytest.raises(FlukeRejected):
+    with pytest.raises(FlukeRejected) as refused:
         link.exchange(command, reply)
+    assert refused.value.ack == 2
     assert link._port.stopped_by == command
     assert link.exchange("IS", Reply.LINE) == HOLD_STATUS
 
@@ -173,12 +176,16 @@ def test_stored_setup_comes_back_as_it_was_stored():
     assert link.exchange("QS 1", Reply.SETUP) == fixture("qs_scope_200us.bin")
 
 
-@pytest.mark.parametrize("command", ["SS 0", "SS 16", "RS 0", "RS 16", "RS 2"])
-def test_register_outside_1_to_15_or_empty_is_refused(command):
-    with pytest.raises(FlukeRejected):
+@pytest.mark.parametrize("command", ["SS 0", "SS 16", "SS 17", "RS 0", "RS 16", "RS 2"])
+def test_register_outside_1_to_15_or_empty_is_acknowledge_2(command):
+    # the bench log (findings.md, 2026-12-05 14:05): SS 0, SS 16 and SS 17 each answer acknowledge 2
+    with pytest.raises(FlukeRejected) as refused:
         fake_link(mode="scope").exchange(command, Reply.ACK)
+    assert refused.value.ack == 2
 
 
-def test_qs_outside_0_to_15_is_refused():
-    with pytest.raises(FlukeRejected):
+def test_qs_16_is_acknowledge_2_as_recorded():
+    # the bench log (findings.md, 2026-12-05 14:05): QS 16 answers acknowledge 2, not the 123's acknowledge 1
+    with pytest.raises(FlukeRejected) as refused:
         fake_link(mode="scope").exchange("QS 16", Reply.SETUP)
+    assert refused.value.ack == 2

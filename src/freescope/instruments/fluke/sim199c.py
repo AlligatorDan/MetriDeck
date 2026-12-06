@@ -14,7 +14,7 @@ from typing import Any
 
 from .link import SerialLink
 from .profiles import PROFILE_199C
-from .sim123 import FakeFluke123Port, _BAD_FORMAT, _OUT_OF_RANGE, _number, _Rejected
+from .sim123 import FakeFluke123Port, _BAD_FORMAT, _OUT_OF_RANGE, _Rejected
 
 _DATA = files("freescope.instruments.fluke") / "sim_data/199c"
 _STATUS = 12360                 # IS, normal (bits 8, 64, 4096 and 8192)
@@ -90,9 +90,9 @@ class FakeFluke199CPort(FakeFluke123Port):
         if name == "QW":
             return self._waveform(argument)
         if name == "QS":
-            if argument and _number(argument, range(0, 16)) != 0:   # QS 0 is the live setup too
-                return self._register(argument)
-            return self.setup
+            if argument in ("", "0"):               # QS and QS 0: the live setup
+                return self.setup
+            return self._register(argument)         # 1 to 15 when stored; out of range is acknowledge 2
         if name == "QP":
             if argument not in ("0", "0,0"):
                 raise _Rejected(1, _OUT_OF_RANGE)
