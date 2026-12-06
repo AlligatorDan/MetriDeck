@@ -440,10 +440,11 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     meter_minus_pc_s = (meter_now - _face(pc_at_clock)).total_seconds()
     reason = _clock_reason(meter_minus_pc_s, pc_repeats)
     synced = reason is None
-    # A meter whose profile does not place a record's stamp at the end of its filled grid (`trend_stamp` not
-    # "end", review I4) has no absolute times to move or keep: the sentence saying why joins the clock notice
-    # and stands as this log's `time_note` even when the two clocks agree. A 123's notice is what it was.
-    no_absolute = None if profile.trend_stamp == "end" else _no_absolute_times(profile)
+    # A meter whose profile says its record's stamp cannot be placed on the sample grid (`trend_stamp` "unknown",
+    # a 190 Series II, review I4) has no absolute times to move or keep: the sentence saying why joins the clock
+    # notice and stands as this log's `time_note` even when the two clocks agree. A 123 ("end") and a 199C
+    # ("start", the stamp is the first step) have a dated grid, and their notices are what they were.
+    no_absolute = _no_absolute_times(profile) if profile.trend_stamp == "unknown" else None
     # ... and claims no clock for its times: they are elapsed seconds, the meter's or this computer's alike
     if no_absolute is not None:
         said_reasons = [no_absolute]

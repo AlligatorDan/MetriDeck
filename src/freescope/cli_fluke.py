@@ -32,9 +32,10 @@ from .datalog.trend import save_trend_log, split_channel_names
 from .errors import DsoError, FlukeRejected, ProtocolError, RecordingWouldStop
 from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
+from .instruments.fluke.link import SerialLink
 from .instruments.fluke.profiles import PROFILE_123, PROFILES, FlukeProfile
 from .instruments.fluke.remote import refuse_port_held_by_service
-from .instruments.fluke.scopemeter import HELD_MESSAGE
+from .instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
 from .instruments.models import MODELS
 from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 from .units import format_eng
@@ -270,11 +271,36 @@ class _TrendChannelArgument(click.Argument):
 
 
 class _TrendLogOption(click.Option):
-    """`trend download --log`: its metavar is the channels of the meter `-i` names (see `_trend_metavar`)."""
+    """`trend download --log`: its metavar is the channels of the meter `-i` names (see `_trend_metavar`), and
+    its help says what they are (`_TREND_LOG_199C_HELP` for a 199C; a 123's and a 190's is what it always was)."""
 
     def make_metavar(self, ctx=None):
         return _trend_metavar(ctx, single=False, static=self.metavar) if self.metavar else \
             super().make_metavar(ctx)
+
+    def get_help_record(self, ctx):
+        record = super().get_help_record(ctx)
+        if record is None or _by_input(ctx):
+            return record
+        return record[0], _TREND_LOG_199C_HELP
+
+
+_TREND_199C_HELP = ("Download the TrendPlot record of reading R1 or R2 (--log R1R2 takes both, as one log). "
+                    "A Fluke 199C's TrendPlot is by reading, not by input.")
+_TREND_LOG_199C_HELP = ("Save the recording as a log (a CSV, its JSON sidecar and its journal): one row per sample "
+                        "time, both readings side by side, each with its own min and max.")
+
+
+class _TrendDownloadCommand(click.Command):
+    """`trend download`: its description is the 123's and 190's, unless `-i` names a 199C, whose channels are its
+    readings R1 and R2 (`_TREND_199C_HELP`), so every example the help gives is one the meter takes."""
+
+    def format_help_text(self, ctx, formatter):
+        if _by_input(ctx):
+            return super().format_help_text(ctx, formatter)
+        formatter.write_paragraph()
+        with formatter.indentation():
+            formatter.write_text(_TREND_199C_HELP)
 
 
 class _StopRecordingOption(click.Option):
@@ -490,8 +516,8 @@ def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
 
 def _direct_port(ctx: click.Context) -> str:
     port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
-    if not port and ctx.obj["instrument_name"] is not None and selected.model == _MODEL:
-        port = selected.port                                # --direct with -i: the named meter's port
+    if not port and ctx.obj["instrument_name"] is not None and selected.model in PROFILES:
+        port = selected.port                                # --direct with -i: the named meter's registered port
     if not port:
         raise click.UsageError(f"no meter port: give --port (for example: freescope-cli fluke --direct --port COM6 "
                                f"id) or set {_PORT_ENV}. --fake uses a simulated meter instead.", ctx)
@@ -540,6 +566,19 @@ def _service_instrument(ctx: click.Context, *, for_log: bool = False) -> Instrum
     return meters[0]
 
 
+def _direct_meter(port: str, profile: FlukeProfile) -> FlukeScopeMeter:
+    """A ScopeMeter of `profile` on serial port `port`, opened by this program: what `FlukeScopeMeter.open` does,
+    for a model whose profile is not the 123's (`Fluke123.connect` is the 123's own class, bound to its profile)."""
+    refuse_port_held_by_service(port)
+    link = SerialLink(port, profile=profile)
+    link.open()
+    try:
+        return FlukeScopeMeter(link)
+    except BaseException:
+        link.close()                    # never leave the port open (and the meter at its transfer speed)
+        raise
+
+
 def _open(ctx: click.Context) -> Fluke123:
     """The meter of a `fluke` command."""
     _refuse_fake_of_other_model(ctx)
@@ -548,7 +587,10 @@ def _open(ctx: click.Context) -> Fluke123:
     instrument = _service_instrument(ctx)
     if instrument is not None:
         return _connect(ctx, instrument)
-    return Fluke123.connect(direct=True, port=_direct_port(ctx))
+    profile = _named_fluke_profile(ctx)
+    if profile is PROFILE_123:                              # a 123, or no -i: exactly as it always was
+        return Fluke123.connect(direct=True, port=_direct_port(ctx))
+    return _direct_meter(_direct_port(ctx), profile)
 
 
 def _log_meter(ctx: click.Context) -> Fluke123:
@@ -851,7 +893,7 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
     _emit(ctx, data, "\n".join(lines + notices))
 
 
-@trend.command()
+@trend.command(cls=_TrendDownloadCommand)
 @click.argument("channel", metavar="[A|B]", required=False, default=None, cls=_TrendChannelArgument,
                 callback=_trend_channel_argument, type=_InputLetters(("A", "B")))
 @click.option("--csv", "csv_path", type=click.Path(dir_okay=False),

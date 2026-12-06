@@ -200,6 +200,11 @@ def test_trend_download_help_names_the_199c_channels(fake_199c):
     assert "[R1|R2]" in result.stdout, result.stdout
     assert "R1|R2|R1R2" in result.stdout, result.stdout
     assert "--stop-recording" in result.stdout, result.stdout
+    assert "reading R1 or R2" in result.stdout, result.stdout      # the prose names the readings
+    assert "--log R1R2" in result.stdout, result.stdout
+    # the 123's wording is gone for a 199C: no input A or B, no `--log AB`, no `A|B|AB` or `[A|B]` anywhere
+    for words in ("input A", "A or B", "--log AB", "A|B|AB", "[A|B]", "both inputs"):
+        assert words not in result.stdout, (words, result.stdout)
 
 
 def test_the_199c_summary_gives_the_newest_pair_from_the_first_step(fake_199c):
@@ -232,6 +237,16 @@ def test_log_of_both_readings_with_stop_recording_writes_both_channels(fake_199c
     sidecar = json.loads(csvs[0].with_suffix(".json").read_text(encoding="utf-8"))
     assert set(sidecar["channels"]) == {"R1", "R2"}
     assert sidecar["channels"]["R1"]["unit"] and sidecar["channels"]["R1"]["step_s"] == 0.2
+    # the 199C's stamp is its first step, so its grid is dated like a 123's: no relative-time fallback, no
+    # "does not say how" notice, and every row carries its time
+    assert sidecar["time_source"] in ("pc", "meter"), sidecar["time_source"]
+    assert "time_note" not in sidecar
+    assert all("times" not in channel for channel in sidecar["channels"].values())   # none is relative
+    assert all(channel["meter_start"] for channel in sidecar["channels"].values())
+    rows = csvs[0].read_text(encoding="utf-8").splitlines()[1:]
+    assert rows and all(row.split(",")[0] for row in rows), rows[:2]
+    journal = next(out.glob("*.events.jsonl")).read_text(encoding="utf-8")
+    assert "does not say how" not in journal and "does not say how" not in result.output
 
 
 def test_log_without_stop_recording_is_refused_and_writes_nothing(fake_199c, tmp_path):
@@ -268,3 +283,34 @@ def test_a_log_reading_a_recording_199c_keeps_it_recording_and_says_why(fake_199
     journal = next(out.glob("*.events.jsonl")).read_text(encoding="utf-8")
     assert '"kind": "error"' in journal and "is recording a TrendPlot" in journal, journal
 
+
+
+
+# ---- the direct route to a registered 199C ---------------------------------------------------------------
+
+def test_direct_dash_i_199c_opens_its_registered_port_with_its_own_profile(monkeypatch, tmp_path):
+    """`-i fluke199c fluke --direct trend download R1`: the meter is opened on the port the registry gives the
+    199C (COM9 - not a `--port`, and not a 123's), with the 199C's profile, and the download reads its record.
+    The serial link is the real `SerialLink`; only the port under it is the simulated 199C's, so no real port is
+    opened. `FREESCOPE_INSTRUMENTS` is the empty registry of conftest, so the 199C is added to it here."""
+    from freescope import cli_fluke
+    from freescope.instruments import registry
+    from freescope.instruments.fluke.profiles import PROFILE_199C
+
+    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["FREESCOPE_INSTRUMENTS"]))
+    real = link_module.SerialLink
+    port = FakeFluke199CPort(mode="trend")
+    opened: list[tuple[str, object]] = []
+
+    def serial_link(name, **kwargs):
+        opened.append((name, kwargs.get("profile")))
+        return real(name, open_port=lambda *args, **kw: port, **kwargs)
+
+    monkeypatch.setattr(cli_fluke, "SerialLink", serial_link)
+    out = tmp_path / "x.csv"
+    result = run_cli("-i", "fluke199c", "fluke", "--direct", "trend", "download", "R1", "--stop-recording",
+                     "--csv", str(out))
+    assert result.exit_code == 0, result.output
+    assert opened == [("COM9", PROFILE_199C)], opened
+    assert port.stopped_by is not None                              # the download read the recording and ended it
+    assert out.exists()
