@@ -34,7 +34,7 @@ PLAN_CALL_SURFACE = {
                "on_socket=None)",
     "hold": "(self, wait_s=None)",
     "capture": "(self, channels='A', *, minmax=False)",
-    "trend": "(self, channel)",
+    "trend": "(self, channel, *, stop_recording=False)",
 }
 
 

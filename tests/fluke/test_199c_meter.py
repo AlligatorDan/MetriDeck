@@ -1,0 +1,210 @@
+"""The Fluke 199C at the meter layer: the recording guard (a `QM` or `QW` while TrendPlot records would end the
+recording on the real meter), TrendPlot records named by reading slot (R1 and R2), the first-step stamp, and the
+probe that says whether a recording is on. Every test drives the simulated 199C (`sim199c`), and the 123 and 190
+tests count what their ports were sent, which must be the same as before the 199C had its rules."""
+from __future__ import annotations
+
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from freescope.errors import FlukeRejected, ProtocolError, RecordingWouldStop
+from freescope.instruments.fluke import sim123, sim190, sim199c
+from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+from freescope.instruments.fluke.setup_map_199c import decode_settings
+
+_FIXTURES = Path(__file__).parent / "fixtures" / "199c"
+
+
+@pytest.fixture(autouse=True)
+def no_pacing(monkeypatch):
+    """The link paces its characters and waits out a meter's settling with `time.sleep`: no test needs the wait."""
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+
+
+def fixture(name: str) -> bytes:
+    return (_FIXTURES / name).read_bytes()
+
+
+def recording_meter():
+    """A 199C whose TrendPlot is recording, and the simulated port it talks to."""
+    link = sim199c.fake_link(mode="trend")
+    return FlukeScopeMeter(link), link._port
+
+
+def asked(port) -> list[str]:
+    """Every command the port was sent that is a `QM` or `QW` request."""
+    return [line for line in port.log if line.startswith(("QM", "QW"))]
+
+
+# ---- the recording guard -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("request_", [
+    pytest.param(lambda m: m.readings(), id="readings"),
+    pytest.param(lambda m: m.readings_with_sources(), id="readings_with_sources"),
+    pytest.param(lambda m: m.reading("R1"), id="reading"),
+    pytest.param(lambda m: m.capture("AB"), id="capture"),
+    pytest.param(lambda m: m.trend("R1"), id="trend"),
+])
+def test_a_query_while_the_trendplot_records_is_refused_and_the_recording_survives(request_):
+    meter, port = recording_meter()
+    with pytest.raises(RecordingWouldStop):
+        request_(meter)
+    assert port.stopped_by is None
+    assert port.recording is True
+
+
+def test_the_refusal_names_the_command_and_the_way_out():
+    meter, port = recording_meter()
+    with pytest.raises(RecordingWouldStop) as refused:
+        meter.reading("R1")
+    assert str(refused.value) == (
+        "Fluke 199C is recording a TrendPlot, and QM 11 would stop that recording (the meter goes to HOLD). "
+        "Stop the recording on the meter first, or download the recording with stop_recording=True")
+    assert isinstance(refused.value, ProtocolError)
+
+
+def test_a_refused_trend_names_its_qw_command():
+    meter, port = recording_meter()
+    with pytest.raises(RecordingWouldStop, match=r"QW 11 would stop that recording"):
+        meter.trend("R1")
+    assert port.stopped_by is None and port.recording is True
+
+
+def test_trend_with_stop_recording_downloads_r1_and_ends_the_recording():
+    meter, port = recording_meter()
+    record = meter.trend("R1", stop_recording=True)
+    assert len(record.minimum) == 1825
+    assert record.step_s == 0.2
+    assert record.unit == "V"
+    assert np.nanmin(record.minimum) >= 0.69 and np.nanmax(record.maximum) <= 0.71
+    assert record.meter_start == record.meter_stamp == datetime(1995, 1, 1, 0, 27, 26)
+    assert port.recording is False
+    assert port.stopped_by.startswith("QW 11")
+
+
+def test_trend_with_stop_recording_downloads_r2_in_hertz():
+    meter, port = recording_meter()
+    record = meter.trend("R2", stop_recording=True)
+    assert record.unit == "Hz"
+    assert port.recording is False
+    assert port.stopped_by.startswith("QW 21")
+
+
+def test_trend_active_in_a_recording_sends_no_query_and_ends_nothing():
+    meter, port = recording_meter()
+    assert meter.trend_active() is True
+    assert asked(port) == []
+    assert port.recording is True and port.stopped_by is None
+
+
+def test_trend_active_is_true_for_a_stopped_record_and_false_off_trendplot():
+    assert FlukeScopeMeter(sim199c.fake_link(mode="trend_stopped")).trend_active() is True
+    assert FlukeScopeMeter(sim199c.fake_link(mode="scope")).trend_active() is False
+    assert FlukeScopeMeter(sim199c.fake_link(mode="meter")).trend_active() is False
+
+
+def test_trend_refuses_a_channel_that_is_not_a_trend_channel():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    with pytest.raises(ValueError, match=r'"R1" or "R2"'):
+        meter.trend("A")
+
+
+# ---- the meter's own answers, as the simulator recorded them -------------------------------------------------
+
+def test_a_scope_capture_of_both_inputs_keeps_its_scales_and_settings():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    capture, settings = meter.capture("AB")
+    assert len(capture.traces[1].volts) == 300
+    assert len(capture.traces[2].volts) == 300
+    assert settings[":CHANnel1:SCALe"] == "0.5"
+    assert settings[":CHANnel2:SCALe"] == "2"
+    for key, value in {"A range": "500 mV/div", "B range": "2 V/div", "Timebase": "200 µs/div",
+                       "Trigger source": "B", "Reading 1": "V rms"}.items():
+        assert settings[key] == value
+
+
+def test_scope_readings_name_input_a_for_both_slots():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    readings = meter.readings_with_sources()
+    assert readings["R1"].value == pytest.approx(0.699)
+    assert readings["R1"].source == "A"
+    assert readings["R2"].value == pytest.approx(1000.0)
+    assert readings["R2"].source == "A"
+
+
+def test_scope_settings_are_the_decoded_qs_block():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    assert meter.settings() == decode_settings(fixture("qs_scope_200us.bin"))
+
+
+def test_meter_mode_reads_the_meter_input_and_has_no_second_reading():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="meter"))
+    readings = meter.readings_with_sources()
+    assert readings["R1"].value == pytest.approx(727.0)
+    assert readings["R1"].source == "Meter"
+    assert "R2" not in readings
+
+
+def test_the_link_switches_to_19200_and_back_to_1200():
+    link = sim199c.fake_link(mode="scope")
+    port = link._port
+    assert port.baudrate == 19200 and port.meter_baud == 19200
+    link.close()
+    assert port.baudrate == 1200 and port.meter_baud == 1200
+
+
+def test_the_interface_version_is_1993():
+    assert FlukeScopeMeter(sim199c.fake_link(mode="scope")).interface_version() == "1993.0"
+
+
+def test_the_screenshot_is_the_320_by_240_picture():
+    shot = FlukeScopeMeter(sim199c.fake_link(mode="scope")).screenshot()
+    assert shot.shape == (240, 320)
+
+
+def test_setup_registers_1_to_15_work_and_16_is_refused():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    meter.store_setup(15)
+    meter.recall_setup(15)
+    with pytest.raises(ValueError, match="setup register must be 1 to 15"):
+        meter.store_setup(16)
+
+
+def test_freeze_is_seen_as_a_held_display():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    meter.freeze()
+    assert meter.status().display_held is True
+
+
+def test_a_refused_trend_probe_reply_means_no_recording_and_is_not_an_error():
+    # a meter in the scope mode refuses QW 11,S (acknowledge 2): the answer is no TrendPlot, not a failure
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    with pytest.raises(FlukeRejected):
+        meter._admin_block(11)
+    assert meter.trend_active() is False
+
+
+# ---- the 123 and the 190 send nothing new --------------------------------------------------------------------
+
+def test_a_123_in_trendplot_sends_no_status_query_before_its_qm():
+    link = sim123.fake_link(mode="trend")
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    port.log.clear()
+    meter.reading("A.main")
+    assert port.log[0].startswith("QM")
+    assert "IS" not in port.log
+
+
+def test_a_190_in_trendplot_sends_no_status_query_before_its_qm():
+    link = sim190.fake_link(model="fluke190-2ch", mode="trend")
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    port.log.clear()
+    meter.reading("R1")
+    assert port.log[0].startswith("QM")
+    assert "IS" not in port.log
