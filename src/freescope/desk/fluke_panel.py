@@ -38,6 +38,7 @@ SAVE_WAIT_MS = 60_000               # a save is compressing a record: as long as
 POWER_ON_TIP = ("A meter that is off cannot be reached through the FreeScope service: switch it on with "
                 "its power button")
 NO_METER = "not read yet"
+DOWNLOAD_QUESTION = "Downloading stops the meter's TrendPlot recording. Download anyway?"   # a 199C, while it records
 
 
 def _number(value: float | None) -> str:
@@ -110,6 +111,7 @@ class FlukePanel(QWidget):
     _ask_load_setup = Signal(str)
     _ask_screenshot = Signal(str)
     _ask_save_trend_log = Signal(str, str)    # channels, folder: the meter's TrendPlot as a log
+    _ask_save_trend_log_stopping = Signal(str, str)   # the same, agreed to end a 199C's recording
     _ask_sync_clock = Signal()
     _ask_keypad = Signal(bool)
     _to_ask_release = Signal()
@@ -135,6 +137,12 @@ class FlukePanel(QWidget):
         # it has `CM` at all, are the profile's, not this panel's (review I2, I3). A meter with no profile is
         # driven as the Fluke 123 it always was.
         self._profile = PROFILES.get(config.model)
+        # A 199C's TrendPlot is stopped by any QM or QW, so its TrendPlot is asked of the meter's probe, and the
+        # recording's channels are its trend channels (R1, R2), not its inputs. A model that decodes no setup is
+        # asked the same way (review I1).
+        self._stops_recording = bool(self._profile is not None and self._profile.queries_stop_recording)
+        self._probes_trend = (not self.model.decodable_setup) or self._stops_recording
+        self._trend_channels = tuple(self._profile.trend_trace) if self._stops_recording else self._inputs
         self._slot_readings = all("." not in name for name in self.model.readings)
         self._reading_rows: list[tuple[str, str]] = (
             [(name, name) for name in self.model.readings] if self._slot_readings else list(READINGS))
@@ -162,6 +170,9 @@ class FlukePanel(QWidget):
         # its worker probes the meter itself on each Refresh and answers here (review I1). None: not asked
         # or not answered yet.
         self._trend_active: bool | None = None
+        # Whether a 199C's TrendPlot is recording now, as its worker says on each Refresh: a download that would
+        # end the recording is asked about first. None: not said yet, which asks too.
+        self._trend_recording: bool | None = None
         self._save_pool = QThreadPool(self)         # one thread: saves finish in capture order
         self._save_pool.setMaxThreadCount(1)
 
@@ -181,6 +192,13 @@ class FlukePanel(QWidget):
         self.held_label.setWordWrap(True)
         self.held_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.held_label.hide()
+        # The readings wait while a 199C's TrendPlot records: its own words, shown in place of the numbers, and
+        # gone as soon as a reading comes back (`READINGS_PAUSED`).
+        self.paused_label = QLabel()
+        self.paused_label.setTextFormat(Qt.PlainText)
+        self.paused_label.setWordWrap(True)
+        self.paused_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.paused_label.hide()
         self.settings_heading = QLabel("Settings")
         if not self.model.decodable_setup:
             self.settings_heading.setText("Settings (not decoded for this meter)")
@@ -250,6 +268,7 @@ class FlukePanel(QWidget):
         controls.addWidget(self.identity_label)
         controls.addWidget(self.status_label)
         controls.addWidget(self.held_label)
+        controls.addWidget(self.paused_label)
         row = QHBoxLayout()
         row.addWidget(self.refresh_button)
         row.addWidget(self.raw_setup_button)
@@ -316,6 +335,10 @@ class FlukePanel(QWidget):
             self.worker.held.connect(self._on_held)
         if hasattr(self.worker, "trend"):               # whether a TrendPlot is recording, for a meter that
             self.worker.trend.connect(self._on_trend)   # decodes no setup of its own (review I1)
+        if hasattr(self.worker, "recording"):           # a 199C's recording now: a download asks before it ends it
+            self.worker.recording.connect(self._on_recording)
+        if hasattr(self.worker, "readings_paused"):     # a 199C's readings wait while its TrendPlot records
+            self.worker.readings_paused.connect(self._on_readings_paused)
         if hasattr(self.worker, "done"):
             self.worker.done.connect(self._on_worker_done)
         # a TrendPlot download is a worker job like any other: its path and anything the meter's clock has
@@ -323,6 +346,8 @@ class FlukePanel(QWidget):
         if hasattr(self.worker, "save_trend_log"):
             self._ask_save_trend_log.connect(self.worker.save_trend_log)
             self._can_download_recording = True
+        if hasattr(self.worker, "save_trend_log_stopping"):
+            self._ask_save_trend_log_stopping.connect(self.worker.save_trend_log_stopping)
         for signal, slot in (("trend_log_saved", self._on_trend_log_saved),
                              ("trend_log_notice", self._tell)):
             if hasattr(self.worker, signal):
@@ -468,26 +493,39 @@ class FlukePanel(QWidget):
         and this window stays answerable while it runs - and its answer comes back as a message. For a meter
         whose setup decodes, the inputs are the ones its decoded settings say are on, as they always were;
         for one that decodes none, they are the profile's own inputs, the only inputs there are to offer
-        (review I1)."""
+        (review I1).
+
+        A 199C's download is of its trend channels (R1 and R2). While its TrendPlot records, the download would
+        end the recording, so the person is asked first; Yes asks the worker for the download that may stop it,
+        No sends nothing. A recording that is stopped is downloaded without a question."""
         if self._recording_off_reason() is not None:
+            return
+        folder = str(self.logs_dir)
+        if self._stops_recording:
+            channels = "".join(self._trend_channels)
+            if self._trend_recording is False:
+                self._ask_save_trend_log.emit(channels, folder)
+            elif self._confirm("Download recording", DOWNLOAD_QUESTION):
+                self._ask_save_trend_log_stopping.emit(channels, folder)
             return
         if self.model.decodable_setup:
             channels = active_channels(self._settings) or "AB"
         else:
             channels = "".join(self._inputs)
-        self._ask_save_trend_log.emit(channels, str(self.logs_dir))
+        self._ask_save_trend_log.emit(channels, folder)
 
     def _recording_off_reason(self) -> str | None:
         """Why "Download recording" would have nothing to download: no log folder to put one in, a meter
         that has not been read yet, or a meter that says it is recording nothing. Which of the meter's own
         answers says the last of those follows the meter: a model with a decoded setup is read from its
-        `TrendPlot` setting, as a Fluke 123's always has been; one without is read from the TrendPlot probe
-        its worker takes on each Refresh (review I1)."""
+        `TrendPlot` setting, as a Fluke 123's always has been; a model that decodes no setup, or whose TrendPlot
+        a query ends (a 199C, whose setup has no TrendPlot setting), is read from the TrendPlot probe its
+        worker takes on each Refresh (review I1)."""
         if not self._can_download_recording:
             return "This panel cannot ask its meter for a recording"
         if self.logs_dir is None:
             return "No log folder is set: there would be nowhere to save the recording"
-        if self.model.decodable_setup:
+        if not self._probes_trend:
             if self._settings.get("TrendPlot") is None:
                 return "Read the meter first (Refresh): its settings say whether a TrendPlot is running"
             if self._settings.get("TrendPlot", "").strip().lower() != "on":
@@ -717,6 +755,7 @@ class FlukePanel(QWidget):
 
     @Slot(dict)
     def _on_readings(self, readings: dict) -> None:
+        self.paused_label.hide()              # numbers came back: the meter is not recording a reading away
         self._readings = {str(key): value for key, value in readings.items()}
         if self._slot_readings:
             # the Series II's own display slots: one row each, the reading named for the slot
@@ -740,6 +779,20 @@ class FlukePanel(QWidget):
         """The meter's own HOLD, as its status word says it. Arm (`AT`) is what clears it on the meter,
         and the refresh after it is what clears it here."""
         self.held_label.setVisible(bool(held))
+
+    @Slot(bool)
+    def _on_recording(self, recording: bool) -> None:
+        """Whether a 199C's TrendPlot records now, as its worker reads IS on each Refresh. While it does, a
+        download asks first (`download_recording`)."""
+        self._trend_recording = bool(recording)
+        self._paint_controls()
+
+    @Slot(str)
+    def _on_readings_paused(self, why: str) -> None:
+        """The readings wait: the meter is recording a TrendPlot, and a reading would end it. Not an error:
+        no dialog, no disconnect, and the next Refresh tries again."""
+        self.paused_label.setText(why)
+        self.paused_label.setVisible(True)
 
     @Slot(bool)
     def _on_trend(self, active: bool) -> None:

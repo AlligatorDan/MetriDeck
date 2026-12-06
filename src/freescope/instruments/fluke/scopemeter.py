@@ -123,6 +123,8 @@ class MeterStatus:
     on: bool
     remote: bool
     display_held: bool = False
+    recording: bool = False    # a TrendPlot is recording, as IS bit 4 says for a model whose probe reads it (the
+                               # 199C); a model that says nothing of the kind is never recording here
 
 
 @dataclass(frozen=True)
@@ -441,7 +443,8 @@ class FlukeScopeMeter:
                            on=bool(word & _ON), remote=bool(word & _REMOTE),
                            # bit 8 is only the frozen display for a model whose status table says so: a 123
                            # gives that bit no name at all, and is never shown as held
-                           display_held=self.profile.has_hold and bool(word & _HOLD))
+                           display_held=self.profile.has_hold and bool(word & _HOLD),
+                           recording=self.profile.trend_probe == "is_recording" and bool(word & _RECORDING))
 
     def error_word(self) -> tuple[int, str]:
         """The ST error word and its meaning. Reading it clears it on the meter."""
