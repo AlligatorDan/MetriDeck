@@ -122,7 +122,8 @@ def test_a_refusal_with_a_specific_error_word_fails_the_download_and_writes_noth
 def test_a_log_whose_clock_disagrees_and_whose_records_are_unstamped_does_not_say_the_times_are_the_meters(tmp_path,
                                                                                                           monkeypatch):
     """Review M1: with no readable record stamp the rows are elapsed time from each record's first step, which claims
-    no clock. The clock mismatch stays as the diagnostic it is, but the notice must not say the times are the meter's."""
+    no clock. The clock mismatch stays as the diagnostic it is, but the notice must not say the times are the
+    meter's."""
     import dataclasses
 
     from freescope.instruments.fluke.scopemeter import FlukeScopeMeter as Meter

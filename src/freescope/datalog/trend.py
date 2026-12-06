@@ -483,8 +483,8 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     no_clock = no_absolute is not None or (profile.trend_stamp == "start" and not any(
         records[channel].meter_start is not None for channel in wanted))
     # ... and claims no clock for its times: they are elapsed seconds, the meter's or this computer's alike
-    # A log with no clock reference says what its rows are instead: the clock mismatch stays as the diagnostic it is
-    # (review M1), and the times are elapsed time from each record's first step, which claims no clock.
+    # A log with no clock reference says what its rows are instead: the clock mismatch stays as the diagnostic it
+    # is (review M1), and the times are elapsed time from each record's first step, which claims no clock.
     if no_absolute is not None:
         said_reasons = [no_absolute]
     elif reason is None:

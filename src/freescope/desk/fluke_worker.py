@@ -791,8 +791,8 @@ class FlukeWorker(QObject):
     @Slot(str, str)
     def save_trend_log_stopping(self, channels: str, folder: str) -> None:
         """`save_trend_log` for a download the person has agreed may end a 199C's recording (the answer to
-        `download_needs_consent`). Only this request passes `stop_recording`. The question is answered, so it is no longer
-        pending: an override still held now is the download's own, and this download lets it go when it ends."""
+        `download_needs_consent`). Only this request passes `stop_recording`. The question is answered, so it is no
+        longer pending: an override still held now is the download's own, and this download lets it go when it ends."""
         with self._state_lock:
             self._consent_pending = False
         self._save_trend_log(channels, folder, stop_recording=True)

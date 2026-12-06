@@ -563,7 +563,8 @@ def test_a_poll_tick_between_the_consent_question_and_yes_does_not_release_the_o
     try:
         driver.override.emit()
         qtbot.waitUntil(lambda: meter.events == ["override"], timeout=10000)
-        asked = question_with_poll(monkeypatch, qtbot, worker, driver, meter, QMessageBox.StandardButton.Yes, events_during)
+        asked = question_with_poll(monkeypatch, qtbot, worker, driver, meter, QMessageBox.StandardButton.Yes,
+                                   events_during)
         held_at_save: list[list[str]] = []
         worker.trend_log_saved.connect(lambda _path: held_at_save.append(list(meter.events)))
         panel.trend_log_button.click()
@@ -588,7 +589,8 @@ def test_a_poll_tick_between_the_consent_question_and_no_releases_the_override_o
     try:
         driver.override.emit()
         qtbot.waitUntil(lambda: meter.events == ["override"], timeout=10000)
-        asked = question_with_poll(monkeypatch, qtbot, worker, driver, meter, QMessageBox.StandardButton.No, events_during)
+        asked = question_with_poll(monkeypatch, qtbot, worker, driver, meter, QMessageBox.StandardButton.No,
+                                   events_during)
         panel.trend_log_button.click()
         qtbot.waitUntil(lambda: bool(released), timeout=10000)
         assert asked == [DOWNLOAD_QUESTION]
