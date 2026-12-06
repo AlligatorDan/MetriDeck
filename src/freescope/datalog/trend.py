@@ -10,7 +10,7 @@ apart the clocks were (`meter_minus_pc_s`), and each channel's own `meter_start`
 redo the arithmetic. A record whose stamp the meter could not read has no clock reference at all: its rows come
 after the timed ones, timed from their own first sample with the time column left empty, and the sidecar marks
 that channel `"times": "relative"`. A model whose reference does not relate a record's stamp to its sample grid
-(a Fluke 190 Series II, profile `trend_stamp_is_end` False) has no such reference either: every one of its
+(a Fluke 190 Series II, profile `trend_stamp` "unknown") has no such reference either: every one of its
 channels is relative, its `time_source` is `"relative"` (it claims neither clock), and the sidecar's `time_note`
 says in one sentence why no absolute times are available.
 
@@ -399,10 +399,10 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     meter_minus_pc_s = (meter_now - _face(pc_at_clock)).total_seconds()
     reason = _clock_reason(meter_minus_pc_s, pc_repeats)
     synced = reason is None
-    # A meter whose profile does not place a record's stamp at the end of its filled grid (`trend_stamp_is_end`
-    # False, review I4) has no absolute times to move or keep: the sentence saying why joins the clock notice
+    # A meter whose profile does not place a record's stamp at the end of its filled grid (`trend_stamp` not
+    # "end", review I4) has no absolute times to move or keep: the sentence saying why joins the clock notice
     # and stands as this log's `time_note` even when the two clocks agree. A 123's notice is what it was.
-    no_absolute = None if profile.trend_stamp_is_end else _no_absolute_times(profile)
+    no_absolute = None if profile.trend_stamp == "end" else _no_absolute_times(profile)
     # ... and claims no clock for its times: they are elapsed seconds, the meter's or this computer's alike
     if no_absolute is not None:
         said_reasons = [no_absolute]

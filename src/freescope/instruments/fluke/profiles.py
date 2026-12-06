@@ -37,6 +37,12 @@ def _series_190_ii_is(identity: str, last_digit: str) -> bool:
     return field.startswith("FLUKE 190-") and field.endswith(last_digit)
 
 
+#: What a `QM` reply's reading source number means for a Fluke 190 Series II (the reference's own table of
+#: 190-series-II sources, p. 30), and for the 123 that shares the table. A 199C names its own sources.
+SERIES_II_READING_SOURCES: dict[int, str] = {1: "A", 2: "B", 3: "C", 4: "D", 5: "External",
+                                             12: "A over B (or M)", 21: "B over A"}
+
+
 @dataclass(frozen=True)
 class FlukeProfile:
     """The model-specific part of driving a Fluke ScopeMeter."""
@@ -52,16 +58,22 @@ class FlukeProfile:
     reading_fields: dict[str, int]    # reading name -> QM number
     reading_units: dict[str, str]     # reading name -> the unit it is always in; a reading not named here states
                                       # none (a Series II slot's unit is its `QM` table's to say, at the meter)
+    reading_sources: dict[int, str]   # a `QM` reply's source number -> the input or meter it names, for a model
+                                      # whose readings are named by display slot; a number not here reads "source n"
 
     framing: Framing                  # the `#0` block framing of a QW/QS/QP reply: sample-block header and
                                       # length width, and the administration layout (`link.py`, `codec.py`)
     trend_tuple: Literal["minmax", "min_avg_max"]       # what one TrendPlot step holds
-    trend_stamp_is_end: bool          # does a TrendPlot record's own time stamp mark the time of its newest
-                                      # filled step, so `trend()` may subtract the filled steps to place its
-                                      # first one? Measured on a 123 bench (its stamp matched the meter clock
-                                      # at download); the 2012 Series II reference defines the stamp's fields
-                                      # (p. 67) but never says how the stamp relates to the sample grid, so
-                                      # for that family nothing is derived and the export times are relative.
+    trend_stamp: Literal["end", "start", "unknown"]     # where a TrendPlot record's own time stamp sits on its
+                                      # filled grid: "end" - at its newest filled step, so `trend()` may subtract
+                                      # the filled steps to place its first one (measured on a 123 bench: its
+                                      # stamp matched the meter clock at download); "start" - at its first step
+                                      # (the 199C's record, `fixtures/199c/README.md`); "unknown" - the 2012
+                                      # Series II reference defines the stamp's fields (p. 67) but never says
+                                      # where it sits, so nothing is derived and the export times are relative.
+    queries_stop_recording: bool      # does a `QM` or `QW` request put this meter in HOLD and end a TrendPlot that
+                                      # is recording (the 199C, measured on the bench)? Where it does, the shared
+                                      # code must not send such a request without the caller's say-so.
 
     screen: tuple[int, int, int]      # the QP format asked for, then the screen's width and height in dots
     baud: Literal["switch", "fixed"]  # may the link move the meter to `transfer_baud` with `PC`, or not
@@ -73,7 +85,8 @@ class FlukeProfile:
     has_hold: bool                    # does it have an acquisition HOLD the interface can set and read: `HO`
                                       # freezes the display, IS bit 8 says whether it is held, `AT` runs it
                                       # again. A meter without one is never asked `HO` and never shown as held.
-    trend_probe: Literal["qm13", "qw_admin"]            # how this model says whether TrendPlot is on
+    trend_probe: Literal["qm13", "qw_admin", "is_recording"]  # how this model says whether TrendPlot is on; the
+                                                              # 199C's IS bit 4 says it is recording
     b_off_fallback: bool              # may an input that is off be reported as "no trace" rather than an error
     has_cv: bool                      # does it answer `CV` (interface version)?
     has_clear_memory: bool            # may FreeScope send it `CM`, clearing every memory it holds? The 2012
@@ -87,6 +100,8 @@ class FlukeProfile:
                                       # whose members differ from each other - a 190 Series II, whose profile
                                       # name covers them all while its type numbers do not. Which spelling of
                                       # those numbers a meter sends is `id_match`'s standing assumption.
+    setup_map: Literal["123", "199c"] | None            # which decoder reads this model's setup nodes into its
+                                      # scales, positions and settings (`scopemeter._SETUP_MAPS`); None: none
 
 
 PROFILE_123 = FlukeProfile(
@@ -104,11 +119,13 @@ PROFILE_123 = FlukeProfile(
                                               "min_time"))},
     reading_units={f"{channel}.{name}": "s"        # seconds since midnight on the meter's clock
                    for channel in ("A", "B") for name in ("max_time", "avg_time", "min_time")},
+    reading_sources=SERIES_II_READING_SOURCES,     # its readings are named by input, so this is never asked
 
     framing="123",
     trend_tuple="minmax",
-    trend_stamp_is_end=True,                             # on the 123 bench the record's stamp is its newest
+    trend_stamp="end",                                   # on the 123 bench the record's stamp is its newest
                                                          # pair: its start is the stamp minus the filled steps
+    queries_stop_recording=False,                        # its TrendPlot is not stopped by a QM or QW (no bench fact)
     screen=(0, 240, 240),                          # QP 0: the whole screen, Epson graphics
     baud="switch",                                 # 1200 at power-on; PC moves it to 19200 for a transfer
     transfer_baud=19200,
@@ -125,6 +142,7 @@ PROFILE_123 = FlukeProfile(
     screen_text_in_setup=True,
     id_model_in_setup=False,                       # its `ID` field is its model name, which the saved `model`
                                                    # already says; Plans 1-4's files carry no other field
+    setup_map="123",                               # its setup nodes are decoded from the bench (`setup_map_123`)
 )
 
 
@@ -146,11 +164,13 @@ PROFILE_190_II = FlukeProfile(
                                                               # named here by display slot: which input each slot
                                                               # reads is the meter's to say (`QM` with no numbers)
     reading_units={},                                       # ... and so is the unit each slot is in
+    reading_sources=SERIES_II_READING_SOURCES,              # p. 30: the sources a slot's `QM` table can name
 
     framing="190",                                          # appendix F: 2-byte admin length, 4-byte sample length
     trend_tuple="min_avg_max",                              # p. 68: a TrendPlot step is a 16-bit triplet
-    trend_stamp_is_end=False,                               # review I4: p. 67 defines the stamp's fields but
+    trend_stamp="unknown",                                  # review I4: p. 67 defines the stamp's fields but
                                                             # never its place on the sample grid: nothing derived
+    queries_stop_recording=False,                           # no bench fact that a QM or QW stops a recording here
     screen=(0, 320, 240),                                   # QP 0: Epson graphics; a Series II screen is 4:3
                                                             # (p. 34: format 0,0 is the 320 x 240 printer picture)
     baud="fixed",                                           # p. 25: PC is "not used with 190-series-II"; a
@@ -176,6 +196,7 @@ PROFILE_190_II = FlukeProfile(
                                                             # the meter's own `ID' field says which meter a
                                                             # block came from, however it spells the number
                                                             # (`_series_190_ii_is` keeps that open)
+    setup_map=None,                                         # no setup map of its own: its setup nodes are not decoded
 )
 
 
@@ -199,11 +220,52 @@ PROFILE_190_II_2CH = replace(
 )
 
 
+# The owner's Fluke 199C (`FLUKE 199C;V08.04;2009-11-05`). Every value is read from its recorded replies in
+# `tests/fluke/fixtures/199c/` (the README there says which command and state each one is); the bench findings
+# behind the rules are in the Plan 5 workspace's `199c/findings.md`. Its two inputs are A and B, but its
+# TrendPlot and its readings are named by display slot: `QW 11` and `QW 21` are reading 1 and reading 2.
+PROFILE_199C = FlukeProfile(
+    model_id="fluke199c",
+    display_name="Fluke 199C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 199C"),   # the `ID` reply: id.bin
+
+    inputs=("A", "B"),
+    normal_trace={"A": 10, "B": 20},               # QW 10 and QW 20: qw10_scope.bin, qw20_scope.bin
+    minmax_trace={},                               # no min/max record is asked for by number: refused, as on a 190
+    trend_trace={"R1": 11, "R2": 21},              # QW 11 and QW 21 are the TrendPlot of readings 1 and 2:
+                                                   # qw11_trend.bin, qw21_trend.bin
+    reading_fields={"R1": 11, "R2": 21},           # QM 11 and QM 21: qm_table_scope.bin (slots 11 and 21)
+    reading_units={},                              # the unit of each slot is its QM table's to say
+    reading_sources={1: "A", 2: "B", 3: "Meter"},  # 1 (A) and 3 (the meter input) seen on the bench, in
+                                                   # qm_table_meter.bin; 2 (B) is a bench assumption
+
+    framing="190",                                 # the `#0` framing of qw10_scope.bin and qw11_trend.bin
+    trend_tuple="min_avg_max",                     # qw11_trend.bin: format 0xE2, signed 16-bit min/avg/max triplets
+    trend_stamp="start",                           # qw11_trend.bin: the stamp is the record's FIRST step
+    queries_stop_recording=True,                   # README: while TrendPlot records, a QM or QW puts it in HOLD
+    screen=(0, 320, 240),                          # qp_scope.bin: the 320 x 240 picture
+    baud="switch",                                 # the 123's rule, as the brief sets it (no bench fact recorded yet)
+    transfer_baud=19200,
+
+    qs_registers=range(1, 16),                     # the registers `QS` reads (brief, Task 1; not yet a bench fact)
+    store_registers=range(1, 16),
+    recall_holds=False,                            # the brief's value: RS does not leave it held (not yet benched)
+    has_hold=True,                                 # status word 12616 = bit 256, in HOLD (README)
+    trend_probe="is_recording",                    # status word 12364 = bit 4, TrendPlot recording (README)
+    b_off_fallback=False,
+    has_cv=True,                                   # it answers CV
+    has_clear_memory=False,                        # FreeScope does not send CM to a meter it does not manage
+    screen_text_in_setup=False,                    # the setup carries no readable screen words here
+    id_model_in_setup=False,                       # its `ID` field is its model name, which the file's `model` says
+    setup_map="199c",                              # setup_map_199c: the scales, the timebase and the trigger
+)
+
+
 # Every model this FreeScope can drive, by the id the instrument list and a service hello reply use: adding a
 # profile here is enough for the service path to reach it (`remote.py` resolves a link's profile from this, and
 # the meter layer reads that profile), before any model-specific class exists for it.
 PROFILES: dict[str, FlukeProfile] = {profile.model_id: profile for profile in
-                                     (PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH)}
+                                     (PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH, PROFILE_199C)}
 
 
 def profile_for(model_id: str | None) -> FlukeProfile | None:
