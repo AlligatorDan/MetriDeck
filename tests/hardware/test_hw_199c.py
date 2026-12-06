@@ -7,17 +7,26 @@ would send `QW 11,S`, which the test does not need. The test is read-only except
 
     $env:FREESCOPE_HW_199C_PORT="COM6"; python -m pytest -m hardware tests/hardware/test_hw_199c.py -v
 
-The session asks, in this order: the identity (the `identity` property, read on open), `IS` (`status()`), `CV`,
-`QS` (through `settings()`), `QW 10` and `QW 20` (through `capture("AB")`), the reading table `QM` and `QM 11` /
-`QM 21` (through `readings_with_sources()`), and `QP 0,0` (`screenshot()`). Then `PC 1200` on close, and a plain
-1200-baud `ID` answers.
+The session asks, in this order:
+- on open: the identity (`ID`, read once for the `identity` property), then `PC 19200` if the link switches
+  speed, confirmed with `IS`;
+- `IS` (`status()`);
+- `CV` (`interface_version()`);
+- `QS` (`settings()`);
+- `capture("AB")`: an `IS`, then `QW 10` and `QW 20`, then a trailing `QS` for the settings stored with the capture;
+- `readings_with_sources()`: the reading table `QM`, `QM 11` and `QM 21`, and a second `QM` table that checks the
+  slots did not change in between;
+- `QP 0,0` (`screenshot()`);
+- on close: `PC 1200`, confirmed with `IS`;
+- after close: a plain 1200-baud `ID` on the bare port.
 
 The link's own traffic is also on the wire, as on every bench run: ESC on identify or recovery, `ST` after a
-refusal, the guard's `IS` before each `QM` or `QW`, and the `QM 11` / `QM 21` slot reads.
+refusal, and the guard's `IS` before each `QM` or `QW`.
 
 It never sends PS, CM, DS, RI, GL, GR, TA, SO, GD or a keypad command. If `IS` says a TrendPlot is recording, the
-test closes the meter and skips: nothing after `IS` is sent, and the 1200-baud probe is not sent either, because a
-`QM` or `QW` would stop that recording and this test never stops one.
+test sends no further query (no `QM`, `QW`, `QS` or `QP`, which could stop that recording) and no 1200-baud
+probe. It still closes the meter, and closing restores the speed (`PC 1200`, confirmed with `IS`), as every
+session's end does.
 """
 import os
 import time
@@ -64,8 +73,9 @@ def _assert_plain_id_at_1200() -> None:
 def test_hw_199c_session():
     """One session: read only, then the meter is back at 1200 baud and a plain ID answers from it.
 
-    Changes only the serial speed, which close() puts back. A TrendPlot that is recording is left alone: the
-    skip after IS closes the meter first and sends nothing further, including the 1200-baud probe.
+    Changes only the serial speed, which close() puts back. A TrendPlot that is recording is left alone: after
+    IS the test skips its remaining queries and the 1200-baud probe; the close still restores the speed
+    (`PC 1200`, confirmed with `IS`).
     """
     meter = _Fluke199C.open(PORT)
     try:
