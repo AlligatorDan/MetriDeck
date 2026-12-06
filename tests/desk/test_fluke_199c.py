@@ -368,6 +368,7 @@ def test_a_poll_tick_while_recording_shows_paused_and_sends_no_qm(qtbot, rig):
     """Review M2: the readings poll shows the paused state on a recording 199C, sends no QM (or QW) and makes
     no error. The poll is the worker's own timer, driven here as the panel would drive it."""
     panel, port, worker = rig("trend")
+    panel.show()                                    # shown, so isVisible() below sees the whole chain of parents
     paused: list[str] = []
     readings: list[dict] = []
     failed: list[str] = []
@@ -383,7 +384,7 @@ def test_a_poll_tick_while_recording_shows_paused_and_sends_no_qm(qtbot, rig):
     finally:
         driver.stop.emit()
     assert set(paused) == {PAUSED}
-    qtbot.waitUntil(lambda: not panel.paused_label.isHidden() and panel.paused_label.text() == PAUSED,
+    qtbot.waitUntil(lambda: panel.paused_label.isVisible() and panel.paused_label.text() == PAUSED,
                     timeout=10000)                  # the panel shows it, not only the worker says it
     assert readings == []
     assert failed == []
