@@ -227,7 +227,7 @@ PROFILE_190_II_2CH = replace(
 # marked "bench assumption" is one the bench did not settle. Its two inputs are A and B, but its TrendPlot and its
 # readings are named by display slot: `QW 11` and `QW 21` are reading 1 and reading 2.
 PROFILE_199C = FlukeProfile(
-    model_id="fluke199c",
+    model_id="fluke199c",                          # plan setting: the registry id the plan names
     display_name="Fluke 199C",
     id_match=lambda identity: _model_field_is(identity, "FLUKE 199C"),   # the `ID` reply: id.bin
 
@@ -239,7 +239,8 @@ PROFILE_199C = FlukeProfile(
                                                    # qw11_trend.bin, qw21_trend.bin
     reading_fields={"R1": 11, "R2": 21},           # QM 11 and QM 21: qm_table_scope.bin (slots 11 and 21)
     reading_units={},                              # plan setting: no unit is stated here; the QM table says it
-    reading_sources={1: "A", 2: "B", 3: "Meter"},  # 1 (A) and 3 (the meter input): qm_table_meter.bin and
+    reading_sources={1: "A", 2: "B", 3: "Meter"},  # 1 (A): qm_table_scope.bin and findings.md, 2026-12-05 11:06
+                                                   # (readings on); 3 (the meter input): qm_table_meter.bin and
                                                    # findings.md, 2026-12-05 13:40 meter mode; 2 (B) is a bench
                                                    # assumption, not seen
 
@@ -269,7 +270,8 @@ PROFILE_199C = FlukeProfile(
                                                    # not manage its memories
     screen_text_in_setup=False,                    # plan setting, not checked on the bench
     id_model_in_setup=False,                       # plan setting, not checked on the bench: the file's `model` says it
-    setup_map="199c",                              # setup_map_199c: checked against qs_scope_200us.bin and
+    setup_map="199c",                              # plan setting (the plan's 199C setup map); its decoder,
+                                                   # setup_map_199c, is checked against qs_scope_200us.bin and
                                                    # qs_scope_1ms.bin
 )
 
