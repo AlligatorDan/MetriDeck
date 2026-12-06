@@ -27,6 +27,7 @@ from typing import Callable
 from ..errors import DsoError, ScopeNotFound, ScopeTimeout
 from ..instruments.fluke.codec import parse_setup
 from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
+from ..instruments.fluke.profiles import PROFILE_123, PROFILES
 from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, RegistryLocked, normalize_port,
                                     registry_lock)
 from ..transport import Transport
@@ -55,7 +56,9 @@ _CLOSE_WAIT_S = 27.0
 
 
 def _open_serial_link(config: InstrumentConfig) -> FlukeLink:
-    link = SerialLink(config.port)
+    """The link to a configured meter, driven by its model's profile: a 199C slot is opened, sped up and closed
+    as a 199C, and a 123 slot as it always was (`PROFILE_123`, the profile `SerialLink` defaults to)."""
+    link = SerialLink(config.port, profile=PROFILES.get(config.model, PROFILE_123))
     link.open()
     return link
 

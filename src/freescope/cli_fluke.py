@@ -21,19 +21,21 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator
+from datetime import timedelta
 from pathlib import Path
 
 import click
 import numpy as np
 from click.shell_completion import CompletionItem
 
-from .datalog.trend import save_trend_log
-from .errors import DsoError, FlukeRejected, ProtocolError
+from .datalog.trend import save_trend_log, split_channel_names
+from .errors import DsoError, FlukeRejected, ProtocolError, RecordingWouldStop
 from .instruments.fluke import Fluke123, TrendRecord
 from .instruments.fluke.f123 import READING_FIELDS
+from .instruments.fluke.link import SerialLink
 from .instruments.fluke.profiles import PROFILE_123, PROFILES, FlukeProfile
 from .instruments.fluke.remote import refuse_port_held_by_service
-from .instruments.fluke.scopemeter import HELD_MESSAGE
+from .instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
 from .instruments.models import MODELS
 from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 from .units import format_eng
@@ -203,8 +205,110 @@ def _capture_inputs_argument(ctx: click.Context, param: click.Parameter, value: 
     return _check_input_letters(ctx, param, value, single=False)
 
 
+def _check_trend_names(ctx: click.Context, param: click.Parameter, value: str | None, *,
+                       single: bool) -> str | None:
+    """A trend download's CHANNEL or `--log`. A 123's and a 190's are checked as they always were (their inputs,
+    `_check_input_letters`). A 199C's are its readings: `split_channel_names` reads `R1`, `R2`, `R1R2` in the
+    meter's order, and a channel argument takes exactly one. The value handed on is the channels spelt as the
+    meter spells them, `R1R2` for `r1,r2`."""
+    if value is None:
+        return None
+    if _by_input(ctx):
+        return _check_input_letters(ctx, param, value, single=single)
+    names = _trend_names(ctx)
+    display = _named_fluke_model(ctx).display_name
+    try:
+        chosen = split_channel_names(value, names)
+    except ValueError:
+        chosen = ()
+    if not chosen or (single and len(chosen) != 1):
+        if single:
+            why = f"{value!r} names no channel of {display}: give {' or '.join(names)}"
+        else:
+            why = (f"{value!r} names no channel of {display}: its TrendPlot channels are {' and '.join(names)}, "
+                   f"each given once in the meter's order (for example {', '.join((*names, ''.join(names)))})")
+        hint = _trend_metavar(ctx, single=single, static="")
+        raise click.BadParameter(why, ctx=ctx, param=param, param_hint=f"'{hint}'")
+    return "".join(chosen)
+
+
 def _trend_channel_argument(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
-    return _check_input_letters(ctx, param, value, single=True)
+    return _check_trend_names(ctx, param, value, single=True)
+
+
+def _trend_log_argument(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    return _check_trend_names(ctx, param, value, single=False)
+
+
+def _trend_names(ctx: click.Context | None) -> tuple[str, ...]:
+    """The channels of a TrendPlot download of the meter these arguments are for: its inputs for a 123 or a 190
+    (`trend_trace` is keyed by them), and a 199C's readings R1 and R2 (ruling P8: `trend_trace`'s own keys)."""
+    return tuple(_named_fluke_profile(ctx).trend_trace)
+
+
+def _by_input(ctx: click.Context | None) -> bool:
+    """True when the meter's TrendPlot records are by input - a 123's and a 190's, checked as they always were -
+    and False for a meter whose records are by reading (a 199C's R1 and R2)."""
+    profile = _named_fluke_profile(ctx)
+    return set(profile.trend_trace) <= set(profile.inputs)
+
+
+def _trend_metavar(ctx: click.Context | None, *, single: bool, static: str) -> str:
+    """The metavar of a trend download's channel (`single`) or `--log`: the 123's and the 190's are `static`, as
+    they always were; a 199C's name its readings, `[R1|R2]` and `R1|R2|R1R2`."""
+    if _by_input(ctx):
+        return static
+    names = _trend_names(ctx)
+    return f"[{'|'.join(names)}]" if single else "|".join((*names, "".join(names)))
+
+
+class _TrendChannelArgument(click.Argument):
+    """`trend download`'s CHANNEL: its metavar is the channels of the meter `-i` names (see `_trend_metavar`)."""
+
+    def make_metavar(self, ctx=None):
+        return _trend_metavar(ctx, single=True, static=self.metavar) if self.metavar else \
+            super().make_metavar(ctx)
+
+
+class _TrendLogOption(click.Option):
+    """`trend download --log`: its metavar is the channels of the meter `-i` names (see `_trend_metavar`), and
+    its help says what they are (`_TREND_LOG_199C_HELP` for a 199C; a 123's and a 190's is what it always was)."""
+
+    def make_metavar(self, ctx=None):
+        return _trend_metavar(ctx, single=False, static=self.metavar) if self.metavar else \
+            super().make_metavar(ctx)
+
+    def get_help_record(self, ctx):
+        record = super().get_help_record(ctx)
+        if record is None or _by_input(ctx):
+            return record
+        return record[0], _TREND_LOG_199C_HELP
+
+
+_TREND_199C_HELP = ("Download the TrendPlot record of reading R1 or R2 (--log R1R2 takes both, as one log). "
+                    "A Fluke 199C's TrendPlot is by reading, not by input.")
+_TREND_LOG_199C_HELP = ("Save the recording as a log (a CSV, its JSON sidecar and its journal): one row per sample "
+                        "time, both readings side by side, each with its own min and max.")
+
+
+class _TrendDownloadCommand(click.Command):
+    """`trend download`: its description is the 123's and 190's, unless `-i` names a 199C, whose channels are its
+    readings R1 and R2 (`_TREND_199C_HELP`), so every example the help gives is one the meter takes."""
+
+    def format_help_text(self, ctx, formatter):
+        if _by_input(ctx):
+            return super().format_help_text(ctx, formatter)
+        formatter.write_paragraph()
+        with formatter.indentation():
+            formatter.write_text(_TREND_199C_HELP)
+
+
+class _StopRecordingOption(click.Option):
+    """`trend download --stop-recording`, a 199C's word: its help line is shown for a meter whose channels are
+    readings only, so a 123's or a 190's help is exactly what it was. The flag is accepted for any meter."""
+
+    def get_help_record(self, ctx):
+        return None if _by_input(ctx) else super().get_help_record(ctx)
 
 
 def _input_letter(meter: Fluke123, channel: int) -> str:
@@ -401,19 +505,43 @@ def _connect(ctx: click.Context, config: InstrumentConfig, *, share: bool = Fals
 
 
 def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
-    """The meter `-i` named, honouring the global --fake and --direct."""
+    """The meter `-i` named, honouring the global --fake and --direct. `--direct` opens it the way `fluke --direct`
+    does (`_open`): on the registry's port, with the profile the model has."""
     _refuse_fake_of_other_model(ctx)
     if ctx.obj["fake"]:
         return Fluke123.connect(fake=True, fake_mode=_fake_mode())
     if ctx.obj["direct"]:
-        return Fluke123.connect(direct=True, port=config.port)
+        entry = _registry_entry(ctx)
+        return _direct_meter_for(PROFILES.get(config.model, PROFILE_123), entry,
+                                 config.port if entry is None else entry.port)
     return _connect(ctx, config)
 
 
-def _direct_port(ctx: click.Context) -> str:
+def _registry_entry(ctx: click.Context) -> InstrumentConfig | None:
+    """The instrument registry file's own entry for the meter `-i` names, or None. Only a model the registry can
+    hold (`addable`) and not the 123 (whose `-i` port has always been used, wherever `-i` found it) has one; the
+    entry must have the same id and the same model. `--direct` takes its port, and the profile it opens with, from
+    this entry and never from the port the running service reported, which a concurrent registry change can
+    disagree with."""
+    if ctx.obj["instrument_name"] is None:
+        return None
+    selected = ctx.obj["instrument"]
+    model = MODELS.get(selected.model)
+    if selected.model == _MODEL or model is None or not model.addable:
+        return None
+    return next((config for config in load_instruments()
+                 if config.id == selected.id and config.model == selected.model), None)
+
+
+def _direct_port(ctx: click.Context, entry: InstrumentConfig | None = None) -> str:
+    """The serial port `--direct` opens: `--port`; else, for a 123 `-i` names, its port; else, for a registered
+    non-123 meter, the registry entry's port (`entry`, see `_registry_entry`). Otherwise the missing-port error."""
     port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
-    if not port and ctx.obj["instrument_name"] is not None and selected.model == _MODEL:
-        port = selected.port                                # --direct with -i: the named meter's port
+    if not port and ctx.obj["instrument_name"] is not None:
+        if selected.model == _MODEL:
+            port = selected.port                            # --direct with -i: the named 123's port
+        elif entry is not None:
+            port = entry.port                               # --direct with -i: the registered meter's own port
     if not port:
         raise click.UsageError(f"no meter port: give --port (for example: freescope-cli fluke --direct --port COM6 "
                                f"id) or set {_PORT_ENV}. --fake uses a simulated meter instead.", ctx)
@@ -462,6 +590,30 @@ def _service_instrument(ctx: click.Context, *, for_log: bool = False) -> Instrum
     return meters[0]
 
 
+def _direct_meter(port: str, profile: FlukeProfile) -> FlukeScopeMeter:
+    """A ScopeMeter of `profile` on serial port `port`, opened by this program: what `FlukeScopeMeter.open` does,
+    for a model whose profile is not the 123's (`Fluke123.connect` is the 123's own class, bound to its profile)."""
+    refuse_port_held_by_service(port)
+    link = SerialLink(port, profile=profile)
+    link.open()
+    try:
+        return FlukeScopeMeter(link)
+    except BaseException:
+        link.close()                    # never leave the port open (and the meter at its transfer speed)
+        raise
+
+
+def _direct_meter_for(profile: FlukeProfile, entry: InstrumentConfig | None, port: str | None) -> Fluke123:
+    """The meter a `--direct` command opens on `port`, with the profile of the model it names: the 123's own connect
+    for a 123, for a meter the registry does not hold, or for no `-i` at all (as it always was), and otherwise a
+    ScopeMeter of `profile` (`_direct_meter`). Shared by `fluke --direct` and the top-level `--direct`."""
+    if profile is PROFILE_123 or entry is None:
+        return Fluke123.connect(direct=True, port=port)
+    if not port:
+        raise ValueError(f"a serial port is required to open a {profile.display_name} (for example COM6)")
+    return _direct_meter(port, profile)
+
+
 def _open(ctx: click.Context) -> Fluke123:
     """The meter of a `fluke` command."""
     _refuse_fake_of_other_model(ctx)
@@ -470,7 +622,9 @@ def _open(ctx: click.Context) -> Fluke123:
     instrument = _service_instrument(ctx)
     if instrument is not None:
         return _connect(ctx, instrument)
-    return Fluke123.connect(direct=True, port=_direct_port(ctx))
+    profile = _named_fluke_profile(ctx)
+    entry = _registry_entry(ctx)                            # read once: the port and the profile are its own
+    return _direct_meter_for(profile, entry, _direct_port(ctx, entry))
 
 
 def _log_meter(ctx: click.Context) -> Fluke123:
@@ -512,6 +666,11 @@ def _switch_on(ctx: click.Context) -> None:
     if ctx.obj["fluke_fake"]:
         Fluke123.switch_on(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
         return
+    if _registry_entry(ctx) is not None:
+        # the switch-on is the 123's alone: a registered 199C, whose port `--direct` would find, is refused here
+        # before any port is looked for, so nothing is sent to it
+        raise click.UsageError(f"power on is for the Fluke 123 only: freescope-cli does not switch on "
+                               f"{MODELS[ctx.obj['instrument'].model].display_name}", ctx)
     if not ctx.obj["fluke_direct"]:
         if ctx.obj["fluke_port"]:
             through_service = _service_instrument(ctx) is not None
@@ -732,7 +891,7 @@ def _check_trend_download(ctx: click.Context, arguments: dict) -> None:
     123, as they always were, and A to D for a Fluke 190 Series II."""
     channel, log_channels = arguments["channel"], arguments["log_channels"]
     csv_path, out_dir = arguments["csv_path"], arguments["out_dir"]
-    letters = _meter_letters(ctx)
+    letters = _trend_names(ctx)
     one = f"{', '.join(letters[:-1])} or {letters[-1]}" if len(letters) > 2 else " or ".join(letters)
     combo = "|".join((*letters, "".join(letters)))
     if csv_path and log_channels:
@@ -745,7 +904,8 @@ def _check_trend_download(ctx: click.Context, arguments: dict) -> None:
         raise ValueError(f"--log {log_channels} is not the channel given ({channel}): give one of them, not two")
 
 
-def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_dir: str | None) -> None:
+def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_dir: str | None, *,
+                        stop_recording: bool = False) -> None:
     """`trend download --log`: the recording as a log in the Library's log folder, and what the meter's clock
     means for its times."""
     from .desk.config import DeskConfig        # the log folder, as `capture` takes its captures folder
@@ -753,17 +913,21 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
     folder = Path(out_dir) if out_dir else DeskConfig.load().logs_dir
     notices: list[str] = []
     csv_path = save_trend_log(meter, channels, folder, instrument=ctx.obj["fluke_log_instrument"],
-                              on_notice=notices.append)
+                              on_notice=notices.append, stop_recording=stop_recording)
     sidecar = csv_path.with_suffix(".json")
     journal = csv_path.with_suffix(".events.jsonl")
     meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    # what was saved is what the sidecar holds: a channel the meter had no record for is left out, and said so
+    saved = tuple(meta["channels"])
     grids = ", ".join(f"{channel} every {format_eng(entry['step_s'], 's')}, in {entry['unit']}"
                       for channel, entry in meta["channels"].items())
-    data = {"log": str(csv_path), "sidecar": str(sidecar), "journal": str(journal), "channels": channels,
+    data = {"log": str(csv_path), "sidecar": str(sidecar), "journal": str(journal), "channels": "".join(saved),
             "rows": meta["rows"], "time_source": meta["time_source"], "meter_minus_pc_s": meta["meter_minus_pc_s"]}
     if "time_note" in meta:      # review I4: a meter whose record stamp cannot be placed on its sample grid
         data["time_note"] = meta["time_note"]   # says so in JSON, in the sidecar and in the notice below
-    lines = [f"TrendPlot {' and '.join(channels)}: logged {meta['rows']} rows, {grids}",
+    if "left_out" in meta:       # a channel the meter had no record for: named, with why, in JSON and in the notice
+        data["left_out"] = meta["left_out"]
+    lines = [f"TrendPlot {' and '.join(saved)}: logged {meta['rows']} rows, {grids}",
              f"  saved {csv_path}", f"  and {sidecar}", f"  and {journal}"]
     if meta["time_source"] == "pc" and "time_note" not in meta:
         # a log whose times are all relative to each input's first step claims no clock, agreed or not
@@ -771,34 +935,46 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
     _emit(ctx, data, "\n".join(lines + notices))
 
 
-@trend.command()
-@click.argument("channel", metavar="[A|B]", required=False, default=None,
+@trend.command(cls=_TrendDownloadCommand)
+@click.argument("channel", metavar="[A|B]", required=False, default=None, cls=_TrendChannelArgument,
                 callback=_trend_channel_argument, type=_InputLetters(("A", "B")))
 @click.option("--csv", "csv_path", type=click.Path(dir_okay=False),
               help="Save as CSV: time_s from the first pair, min and max (empty where there is no value).")
-@click.option("--log", "log_channels", metavar="A|B|AB", callback=_capture_inputs_argument,
+@click.option("--log", "log_channels", metavar="A|B|AB", cls=_TrendLogOption, callback=_trend_log_argument,
               type=_InputLetters(("A", "B", "AB")),
               help="Save the recording as a log (a CSV, its JSON sidecar and its journal): "
                    "one row per sample time, both inputs side by side, each with its own "
                    "min and max.")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False),
               help="Where --log writes (default: the log folder, so the Library lists it).")
+@click.option("--stop-recording", "stop_recording", is_flag=True, cls=_StopRecordingOption,
+              help="A Fluke 199C that is recording its TrendPlot: download it anyway, which ends the recording. "
+                   "Without this a recording meter is refused, and nothing is stopped.")
 @_meter_command(check=_check_trend_download, log_option="log_channels")
-def download(ctx, meter: Fluke123, channel, csv_path, log_channels, out_dir):
+def download(ctx, meter: Fluke123, channel, csv_path, log_channels, out_dir, stop_recording):
     """Download the TrendPlot record of input A or B (--log AB takes both, as one log)."""
-    if log_channels:
-        _log_trend_download(ctx, meter, log_channels.upper(), out_dir)
-        return
-    record = meter.trend(channel)
+    try:
+        if log_channels:
+            _log_trend_download(ctx, meter, log_channels.upper(), out_dir, stop_recording=stop_recording)
+            return
+        record = meter.trend(channel, stop_recording=True) if stop_recording else meter.trend(channel)
+    except RecordingWouldStop as refused:
+        # the refusal, and the one word that gets the download: the user asked for nothing ended, so nothing was
+        raise RecordingWouldStop(f"{refused} (add --stop-recording to download it anyway; the recording ends)") \
+            from refused
     pairs = len(record.minimum)
     missing = int((np.isnan(record.minimum) | np.isnan(record.maximum)).sum())
     start, stamp = (None if when is None else when.isoformat()
                     for when in (record.meter_start, record.meter_stamp))
+    # a 199C's stamp is its FIRST step (profiles.PROFILE_199C), so its newest pair is the first one plus the steps
+    newest = stamp
+    if meter.profile.trend_stamp == "start" and record.meter_start is not None and pairs:
+        newest = (record.meter_start + timedelta(seconds=(pairs - 1) * record.step_s)).isoformat()
     data = {"channel": record.channel, "unit": record.unit, "step_s": record.step_s, "meter_start": start,
             "meter_stamp": stamp, "pairs": pairs, "nan": missing}
     lines = [f"TrendPlot {record.channel}: {pairs} pairs of {format_eng(record.step_s, 's')}, "
              f"{missing} without a value, in {record.unit}",
-             f"  meter clock: first pair {start or 'unknown'}, newest pair {stamp or 'unknown'}"]
+             f"  meter clock: first pair {start or 'unknown'}, newest pair {newest or 'unknown'}"]
     if csv_path:
         with _output_files(csv_path) as part:
             _write_trend_csv(record, part(csv_path))
@@ -829,9 +1005,12 @@ def _trend_statistics(meter: Fluke123) -> tuple[str, ...]:
 def stats(ctx, meter: Fluke123):
     """TrendPlot's maximum, average and minimum of each input, and when they happened (the times are
     seconds since midnight on the meter's clock)."""
+    # A 199C has no statistics to ask for, and asking whether its TrendPlot is on is a question it hears: it is told
+    # so first, before the meter is asked anything. A 123 and a 190 keep the order they always had.
+    early = _trend_statistics(meter) if meter.profile.queries_stop_recording else None
     if not meter.trend_active():
         raise ProtocolError("TrendPlot is not on")
-    _show_readings(ctx, meter.readings(_trend_statistics(meter)))
+    _show_readings(ctx, meter.readings(early if early is not None else _trend_statistics(meter)))
 
 
 # ---- screen --------------------------------------------------------------------------------------------

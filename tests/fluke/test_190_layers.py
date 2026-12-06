@@ -119,7 +119,7 @@ def test_both_series_ii_profiles_have_a_hold_and_name_their_meter(profile):
     assert (profile.has_hold, profile.id_model_in_setup) == (True, True)
     assert profile.recall_holds is True                     # RS leaves it held (p. 48)
     assert profile.qs_registers is None                     # and a stored setup comes back only through RS
-    assert profile.trend_stamp_is_end is False              # review I4: the reference (p. 67) never says where
+    assert profile.trend_stamp == "unknown"                 # review I4: the reference (p. 67) never says where
                                                             # a TrendPlot record's stamp sits on its sample grid
 
 

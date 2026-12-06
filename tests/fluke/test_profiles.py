@@ -34,7 +34,7 @@ PLAN_CALL_SURFACE = {
                "on_socket=None)",
     "hold": "(self, wait_s=None)",
     "capture": "(self, channels='A', *, minmax=False)",
-    "trend": "(self, channel)",
+    "trend": "(self, channel, *, stop_recording=False)",
 }
 
 
@@ -117,9 +117,10 @@ def test_profile_123_matches_plan_1_values():
     assert isinstance(profile, FlukeProfile)
     assert {field.name for field in dataclasses.fields(FlukeProfile)} == {
         "model_id", "display_name", "id_match", "inputs", "normal_trace", "minmax_trace", "trend_trace",
-        "reading_fields", "reading_units", "framing", "trend_tuple", "trend_stamp_is_end", "screen", "baud",
-        "transfer_baud", "qs_registers", "store_registers", "recall_holds", "has_hold", "trend_probe",
-        "b_off_fallback", "has_cv", "has_clear_memory", "screen_text_in_setup", "id_model_in_setup"}
+        "reading_fields", "reading_units", "reading_sources", "framing", "trend_tuple", "trend_stamp",
+        "queries_stop_recording", "screen", "baud", "transfer_baud", "qs_registers", "store_registers",
+        "recall_holds", "has_hold", "trend_probe", "b_off_fallback", "has_cv", "has_clear_memory",
+        "screen_text_in_setup", "id_model_in_setup", "setup_map"}
     assert profiles.PROFILES[PROFILE_123.model_id] is PROFILE_123
 
     assert (profile.model_id, profile.display_name) == ("fluke123", "Fluke 123")
@@ -139,7 +140,7 @@ def test_profile_123_matches_plan_1_values():
     assert (profile.baud, profile.transfer_baud) == ("switch", 19200)
     assert profile.qs_registers == range(1, 11) and profile.store_registers == range(1, 11)
     assert (profile.recall_holds, profile.trend_probe, profile.b_off_fallback) == (False, "qm13", True)
-    assert profile.trend_stamp_is_end is True         # on the 123 bench the record's stamp is its newest pair
+    assert profile.trend_stamp == "end"               # on the 123 bench the record's stamp is its newest pair
     assert (profile.has_cv, profile.screen_text_in_setup) == (True, True)
     # Task 3a: a 123 has no HOLD to freeze or to read, and its `ID` field is its model name, which the saved
     # setup file's `model` already says
@@ -287,7 +288,7 @@ def test_the_setup_words_and_the_setup_map_are_used_only_when_the_profile_says_s
         assert meter.setup().text == ""
 
     link = fake_link(mode="scope")
-    link.profile = variant(framing="190")
+    link.profile = variant(framing="190", setup_map=None)   # no map for this family: refused by name
     with Fluke123(link) as meter:
         assert meter.setup().text                     # the words are one rule, the map another
         with pytest.raises(ProtocolError,

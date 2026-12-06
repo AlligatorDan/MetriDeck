@@ -57,4 +57,15 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         readings=("R1", "R2", "R3", "R4"),                 # four displays whatever its number of inputs (p. 29)
         actions=frozenset({"capture", "measure", "watch", "fluke", "log", "freeze"}),
         has_generator=False, decodable_setup=False, addable=False),
+    # The owner's Fluke 199C (`FLUKE 199C;V08.04;2009-11-05`), addable: the scan knows it by its `ID` reply, as
+    # it knows the 123. Two readings, named R1 and R2 like a 190's slots, but its TrendPlot records are the
+    # trends of those readings (QW 11 and QW 21), and its TrendPlot is stopped by any QM or QW (the meter layer's
+    # `RecordingWouldStop` guard). Its numbers are `profiles.PROFILE_199C`; the replies are in
+    # `tests/fluke/fixtures/199c/` (the README there). `tests/fluke/test_199c_layers.py` keeps the two agreeing.
+    ModelDescription(
+        id="fluke199c", display_name="Fluke 199C", connection="serial", channels=("A", "B"),
+        captures=frozenset({"normal", "trend"}),           # no min/max record is asked for by number (refused)
+        readings=("R1", "R2"),                             # two display slots, as the 199C's QM table names them
+        actions=frozenset({"capture", "measure", "watch", "fluke", "log", "freeze"}),
+        has_generator=False, decodable_setup=True, addable=True),
 )}

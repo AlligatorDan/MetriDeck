@@ -10,7 +10,7 @@ apart the clocks were (`meter_minus_pc_s`), and each channel's own `meter_start`
 redo the arithmetic. A record whose stamp the meter could not read has no clock reference at all: its rows come
 after the timed ones, timed from their own first sample with the time column left empty, and the sidecar marks
 that channel `"times": "relative"`. A model whose reference does not relate a record's stamp to its sample grid
-(a Fluke 190 Series II, profile `trend_stamp_is_end` False) has no such reference either: every one of its
+(a Fluke 190 Series II, profile `trend_stamp` "unknown") has no such reference either: every one of its
 channels is relative, its `time_source` is `"relative"` (it claims neither clock), and the sidecar's `time_note`
 says in one sentence why no absolute times are available.
 
@@ -29,12 +29,12 @@ meter's."""
 from __future__ import annotations
 
 import contextlib
-import itertools
 import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from ..errors import FlukeRejected, ProtocolError
 from ..instruments.fluke.f123 import Fluke123, TrendRecord
 from ..instruments.fluke.profiles import PROFILE_123, FlukeProfile
 from .writer import COUNT_KEYS, RECENT_LIMIT, LogWriteError, event_line, reserve_stem, write_json_atomic
@@ -168,22 +168,89 @@ def _no_absolute_times(profile: FlukeProfile) -> str:
             f"grid, so this log invents no absolute dates: times are relative to each input's first step")
 
 
-def _input_combinations(inputs: tuple[str, ...]) -> frozenset[str]:
-    """Every way one meter's inputs can be asked for: each of them on its own, or several joined in the
-    meter's own order. For a Fluke 123 that is `A`, `B` and `AB`, exactly as it was; for a four-channel
-    Series II it runs from `A` to `ABCD`."""
-    return frozenset("".join(combo)
-                     for size in range(1, len(inputs) + 1)
-                     for combo in itertools.combinations(inputs, size))
+def _channel_words(names: tuple[str, ...], text) -> str:
+    """The refusal a channel list gets, made from the meter's own channel names: how each is spelt, and that the
+    names together are a channel list too. A 123 hears the sentence it has always heard; a 199C is told R1 and R2."""
+    quoted = ", ".join(f'"{name}"' for name in names)
+    return f'channels must be {quoted} or "{"".join(names)}", not {text!r}'
 
 
-def _channels(channels: str, inputs: tuple[str, ...] = PROFILE_123.inputs) -> tuple[str, ...]:
-    """Which of this meter's inputs to download, in its own order. The words a refusal uses are made from the
-    inputs too, so a 123 hears the sentence it has always heard and a Series II is told what it has."""
-    quoted = ", ".join(f'"{letter}"' for letter in inputs)
-    if not isinstance(channels, str) or channels.upper() not in _input_combinations(inputs):
-        raise ValueError(f'channels must be {quoted} or "{"".join(inputs)}", not {channels!r}')
-    return tuple(channels.upper())
+def split_channel_names(text: str, names: tuple[str, ...]) -> tuple[str, ...]:
+    """Which of a meter's TrendPlot channels `text` names, in the meter's own order: `"AB"` is `("A", "B")` on a
+    123, and a 199C's `"R1R2"`, `"r1,r2"` or `"R2"` are `("R1", "R2")` and `("R2",)`.
+
+    The text is read from the left, each channel name taken where the text goes on with it (greedily,
+    case-insensitively, commas ignored), and every name must come after the one before it: a name twice, or a
+    name the meter does not have, or letters out of the meter's order, is refused with `ValueError` in the words
+    `_channel_words` makes. Names are never a prefix of one another on any meter (A and B; R1 and R2), so the
+    greedy reading is the only one."""
+    refused = ValueError(_channel_words(names, text))
+    if not isinstance(text, str):
+        raise refused
+    rest = text.upper().replace(",", "")
+    upper = [name.upper() for name in names]
+    chosen: list[str] = []
+    start = 0                                     # the next name the text may name: none before the last one
+    while rest:
+        for index in range(start, len(names)):
+            if rest.startswith(upper[index]):
+                break
+        else:
+            raise refused
+        chosen.append(names[index])
+        rest = rest[len(upper[index]):]
+        start = index + 1
+    if not chosen:
+        raise refused
+    return tuple(chosen)
+
+
+def _channels(channels: str, names: tuple[str, ...] = PROFILE_123.inputs) -> tuple[str, ...]:
+    """Which of this meter's TrendPlot channels to download, in its own order: the inputs of a 123 or a 190 (A, B,
+    ...), or a 199C's readings R1 and R2. A comma is not a separator here, as it never was for a log's channels:
+    the command line reads one (`split_channel_names`), and a library caller gets the refusal it always got."""
+    if not isinstance(channels, str) or "," in channels:
+        raise ValueError(_channel_words(names, channels))
+    return split_channel_names(channels, names)
+
+
+def _record(meter: Fluke123, channel: str, stop_recording: bool):
+    """`meter.trend(channel)`, with `stop_recording=True` only when the caller asked for it: a meter that is a
+    scripted stand-in, with no such keyword, is called exactly as it always was."""
+    if stop_recording:
+        return meter.trend(channel, stop_recording=True)
+    return meter.trend(channel)
+
+
+# The acknowledge a meter answers a `QW` with when a trace has no record behind it (a 199C reading whose TrendPlot
+# holds nothing for it; the scopemeter's `_NOT_AVAILABLE`).
+_NO_RECORD = 2
+_NO_ERROR_WORD = 0              # the ST word a meter gives for "no such record" (bench: acknowledge 2, error word 0)
+
+
+def _records(meter: Fluke123, channels: tuple[str, ...], profile: FlukeProfile,
+             stop_recording: bool) -> tuple[dict[str, TrendRecord], dict[str, str]]:
+    """The record of each channel the meter holds one for, and why each other channel was left out.
+
+    A 199C (`queries_stop_recording`) may hold a record for only one of its two readings. A channel it refuses with
+    acknowledge 2 and no error word (or none it could read) has no record there, and is left out, said by name, so
+    the other one still downloads. A refusal with a specific error word - "parameter out of range" is the one the
+    bench gave - is a failure, not a missing record, and fails the download with the meter's own words. A meter with
+    no record at all is a plain failure. A 123 or a 190 is asked for each record and fails on any refusal, as it
+    always did."""
+    records: dict[str, TrendRecord] = {}
+    left_out: dict[str, str] = {}
+    for channel in channels:
+        try:
+            records[channel] = _record(meter, channel, stop_recording)
+        except FlukeRejected as e:
+            if not profile.queries_stop_recording or e.ack != _NO_RECORD or e.error_word not in (None, _NO_ERROR_WORD):
+                raise
+            word = "unread" if e.error_word is None else str(e.error_word)
+            left_out[channel] = f"the meter has no TrendPlot record for it (acknowledge {e.ack}, error word {word})"
+    if not records:
+        raise ProtocolError("the meter holds no TrendPlot record")
+    return records, left_out
 
 
 def _stat_names(profile: FlukeProfile, channels: tuple[str, ...]) -> list[str]:
@@ -197,7 +264,7 @@ def _stat_names(profile: FlukeProfile, channels: tuple[str, ...]) -> list[str]:
 
 
 def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], datetime],
-              profile: FlukeProfile):
+              profile: FlukeProfile, stop_recording: bool = False):
     """The records, the statistics, the clock and what the meter says it is, under one hold, in the order
     that keeps the clock reference from being older than anything it puts in time: the identity, the records,
     the statistics, the meter's clock, this computer's.
@@ -214,17 +281,21 @@ def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], d
     is decided by the reading itself, so it is decided here, where the reading is taken.
 
     A model whose reading table has no per-input statistic is asked for no readings at all, which for a Series
-    II is also the difference between a download and a meter operation that has nothing to answer."""
+    II is also the difference between a download and a meter operation that has nothing to answer.
+
+    `stop_recording` is passed to every record's `trend()` call: a 199C's recording is ended only by a download
+    the user asked to end it (`FlukeScopeMeter.trend`). The channels a 199C has no record for come back in the last
+    dictionary, with why (`_records`)."""
     with meter.hold():
         identity = str(getattr(meter, "identity", ""))
-        records: dict[str, TrendRecord] = {channel: meter.trend(channel) for channel in channels}
+        records, left_out = _records(meter, channels, profile, stop_recording)
         names = _stat_names(profile, channels)
         statistics = meter.readings(names) if names else {}
         meter_now = meter.clock()
         reading = pc_now()
         pc_at_clock = _aware(reading)
         pc_repeats = _repeats(reading)
-    return records, statistics, meter_now, pc_at_clock, identity, pc_repeats
+    return records, statistics, meter_now, pc_at_clock, identity, pc_repeats, left_out
 
 
 def _row_groups(records: dict[str, TrendRecord], channels: tuple[str, ...]) -> list[tuple[bool, list[str]]]:
@@ -363,10 +434,12 @@ def _take_back(created: list[Path]) -> None:
 def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: str | None = None,
                    name: str = "TrendPlot",
                    pc_now: Callable[[], datetime] = datetime.now,
-                   on_notice: Callable[[str], None] | None = None) -> Path:
+                   on_notice: Callable[[str], None] | None = None,
+                   stop_recording: bool = False) -> Path:
     """Download the TrendPlot of the meter's own inputs - `"A"`, `"B"` or `"AB"` for a Fluke 123, up to
-    `"ABCD"` for a four-channel Fluke 190 Series II - and save it as a log in `folder`; returns the CSV's
-    path, with the sidecar and the journal beside it under the same stem.
+    `"ABCD"` for a four-channel Fluke 190 Series II, `"R1"`, `"R2"` or `"R1R2"` for a Fluke 199C's readings - and
+    save it as a log in `folder`; returns the CSV's path, with the sidecar and the journal beside it under the
+    same stem. `stop_recording=True` is the user's word that a 199C's recording may be ended by the download.
 
     `instrument` is the id this recording is filed under, and every column is named by it: the instrument list
     can hold two Fluke 123s (`fluke123` and `fluke123-2`), a simulated 190 is a slot its own id, and a log
@@ -389,25 +462,39 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     profile = _profile(meter)
     if instrument is None:
         instrument = profile.model_id
-    wanted = _channels(channels, profile.inputs)
+    wanted = _channels(channels, tuple(profile.trend_trace))
     started = _aware(pc_now())
-    records, statistics, meter_now, pc_at_clock, identity, pc_repeats = _download(meter, wanted, pc_now,
-                                                                                 profile)
+    records, statistics, meter_now, pc_at_clock, identity, pc_repeats, left_out = _download(meter, wanted, pc_now,
+                                                                                            profile, stop_recording)
+    wanted = tuple(channel for channel in wanted if channel in records)   # the channels that have a record
 
     # the two clocks compared as faces: the meter's clock is a wall clock with no zone of its own, and the
     # anchor below is what turns its face back into an instant
     meter_minus_pc_s = (meter_now - _face(pc_at_clock)).total_seconds()
     reason = _clock_reason(meter_minus_pc_s, pc_repeats)
     synced = reason is None
-    # A meter whose profile does not place a record's stamp at the end of its filled grid (`trend_stamp_is_end`
-    # False, review I4) has no absolute times to move or keep: the sentence saying why joins the clock notice
-    # and stands as this log's `time_note` even when the two clocks agree. A 123's notice is what it was.
-    no_absolute = None if profile.trend_stamp_is_end else _no_absolute_times(profile)
+    # A meter whose profile says its record's stamp cannot be placed on the sample grid (`trend_stamp` "unknown",
+    # a 190 Series II, review I4) has no absolute times to move or keep: the sentence saying why joins the clock
+    # notice and stands as this log's `time_note` even when the two clocks agree. A 123 ("end") and a 199C
+    # ("start", the stamp is the first step) have a dated grid, and their notices are what they were.
+    no_absolute = _no_absolute_times(profile) if profile.trend_stamp == "unknown" else None
+    # A 199C ("start") whose every record lost its stamp has no clock reference for any grid, so it claims none, as
+    # a Series II does. A 123 ("end") keeps the time source it always had: its own clock when the two agree.
+    no_clock = no_absolute is not None or (profile.trend_stamp == "start" and not any(
+        records[channel].meter_start is not None for channel in wanted))
     # ... and claims no clock for its times: they are elapsed seconds, the meter's or this computer's alike
+    # A log with no clock reference says what its rows are instead: the clock mismatch stays as the diagnostic it
+    # is (review M1), and the times are elapsed time from each record's first step, which claims no clock.
     if no_absolute is not None:
         said_reasons = [no_absolute]
+    elif reason is None:
+        said_reasons = []
+    elif no_clock:
+        said_reasons = [f"{reason}; the rows are elapsed time from each record's first step"]
     else:
-        said_reasons = [f"{reason}; times are the meter's"] if reason is not None else []
+        said_reasons = [f"{reason}; times are the meter's"]
+    # a channel the meter has no record for is said by name, here (the notice, the journal) and in the sidecar
+    said_reasons += [f"{channel} left out of this log: {why}" for channel, why in left_out.items()]
     notice = "; ".join(said_reasons) if said_reasons else None
 
     # Each column is named by the instrument this recording came from and by the meter's own letter for the
@@ -479,9 +566,10 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                                        else records[channel].meter_stamp.isoformat(),
                                        **({} if records[channel].meter_start is not None else {"times": "relative"})}
                              for channel in wanted},
-                "time_source": "relative" if no_absolute is not None else "pc" if synced else "meter",
+                "time_source": "relative" if no_clock else "pc" if synced else "meter",
                 "time_reason": reason,
                 **({} if no_absolute is None else {"time_note": no_absolute}),
+                **({"left_out": left_out} if left_out else {}),
                 "meter_minus_pc_s": meter_minus_pc_s,
                 "meter_clock": meter_now.isoformat(),
                 "stats": _stat_block(profile, statistics, records, meter_now, pc_at_clock, synced),

@@ -3,6 +3,7 @@
 Control a **Hantek DSO2D15** oscilloscope over USB on Windows — through the **FreeScope** desktop app, the `freescope-cli` CLI, a Python API, or a `pytest` plugin. Includes a built-in trigger-aligned simulator so you can try the full capture, analysis, and Excel report workflow without hardware.
 
 - **Tested hardware:** Hantek **DSO2D15**, firmware `3.0.0(230831.00)` (other DSO2000 models and firmware versions are untested)
+- **Tested ScopeMeters:** Fluke **123** (firmware `V02.04`) and Fluke **199C** (firmware `V08.04`), over the optical serial cable (see [Fluke 123 ScopeMeter](#fluke-123-scopemeter) and [Fluke 199C](docs/hardware-notes.md#fluke-199c-scopemeter))
 - **Tested platform:** Windows 11 (x64), Python 3.10. The package declares Python 3.10 or newer.
 - **Status:** Preparing a Windows public beta
 
@@ -324,7 +325,7 @@ Every command accepts `--json` (before the subcommand, e.g. `freescope-cli --jso
 
 ## Fluke 123 ScopeMeter
 
-FreeScope can also drive a **Fluke 123** over its optical serial cable: status and readings, waveform captures, TrendPlot download, screenshots, setups, front-panel actions and the clock. Tested on one meter with firmware `V02.04`. On the real meter so far: readings, captures, TrendPlot download, screenshot, sending a setup back (`PS`), the default setup and reset, setting the clock, and a transfer cut off part-way (2026-11-30, see [F5a](docs/hardware-notes.md#f5a-verified-on-the-bench-on-2026-11-30)). Setup-register queries (`QS n`) have run on the real meter (all ten registers were empty); writing and recalling registers (`SS`, `RS`), the other front-panel actions and switching the meter off and on have only run against the simulator. See [what is not yet verified](docs/hardware-notes.md#f6-not-yet-verified-on-the-real-meter). Other ScopeMeter models are not supported.
+FreeScope can also drive a **Fluke 123** over its optical serial cable: status and readings, waveform captures, TrendPlot download, screenshots, setups, front-panel actions and the clock. Tested on one meter with firmware `V02.04`. On the real meter so far: readings, captures, TrendPlot download, screenshot, sending a setup back (`PS`), the default setup and reset, setting the clock, and a transfer cut off part-way (2026-11-30, see [F5a](docs/hardware-notes.md#f5a-verified-on-the-bench-on-2026-11-30)). Setup-register queries (`QS n`) have run on the real meter (all ten registers were empty); writing and recalling registers (`SS`, `RS`), the other front-panel actions and switching the meter off and on have only run against the simulator. See [what is not yet verified](docs/hardware-notes.md#f6-not-yet-verified-on-the-real-meter). FreeScope also supports the Fluke 199C over the same optical serial cable. Its model id, reading names (`R1`, `R2`) and TrendPlot channels differ from the 123 examples below (see [its section](docs/hardware-notes.md#fluke-199c-scopemeter)); the Fluke 190 Series II runs only as a simulator (see [A simulated Fluke 190](#a-simulated-fluke-190)). Other ScopeMeter models are not supported.
 
 **Install** the `fluke` extra (pyserial):
 

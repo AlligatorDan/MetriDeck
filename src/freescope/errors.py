@@ -29,6 +29,15 @@ class FlukeRejected(ProtocolError):
         super().__init__(f"Fluke {command} rejected (acknowledge {ack}): {explanation}")
 
 
+class RecordingWouldStop(ProtocolError):
+    """A request that the meter would answer by ending its TrendPlot recording, refused before it is sent.
+
+    On a Fluke 199C any `QM` or `QW` request while its TrendPlot records puts the meter in HOLD and ends the
+    recording (`fixtures/199c/README.md`), so FreeScope refuses one unless the caller asked for that recording
+    to be downloaded with `stop_recording=True`.
+    """
+
+
 class NoTrigger(DsoError):
     """No trigger / no waveform data arrived before the timeout (e.g. Normal sweep, no signal)."""
 

@@ -218,7 +218,7 @@ def test_scan_finds_fake_fluke():
 
 def test_scan_ignores_other_replies_and_logs_errors_and_silence(caplog):
     other, ninety = FakeFluke123Port(), FakeFluke123Port()
-    other.identity, ninety.identity = "ACME 9000;V1", "FLUKE 199C;V07.15"
+    other.identity, ninety.identity = "ACME 9000;V1", "FLUKE 196C;V07.15"
     ports = Ports(COM1=silent_port(), COM2=other, COM3=silent_port(), COM4=ninety, COM5=FakeFluke123Port())
     ports.failures["COM3"] = PermissionError(13, "Access is denied")
     with caplog.at_level(logging.INFO, logger="freescope"):

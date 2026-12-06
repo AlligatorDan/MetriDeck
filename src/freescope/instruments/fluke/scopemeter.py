@@ -24,14 +24,16 @@ from pathlib import Path
 
 import numpy as np
 
-from ...errors import DsoError, FlukeRejected, ProtocolError
+from ...errors import DsoError, FlukeRejected, ProtocolError, RecordingWouldStop
 from ...waveform import Capture, Trace
-from .codec import (Framing, WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
+from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
                     decode_epson, decode_samples, explain_error, parse_reading, parse_reading_table, parse_setup,
                     png_bytes, sample_mask, setup_text, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
-from .profiles import FlukeProfile
+from .profiles import SERIES_II_READING_SOURCES, FlukeProfile
 from .setup_map_123 import decode_positions, decode_scales, decode_settings
+from .setup_map_199c import decode_scales as decode_scales_199c, decode_settings as decode_settings_199c
+from .setup_map_199c import decode_positions as decode_positions_199c
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +42,7 @@ _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does no
 # IS status bits
 _REMOTE, _TRIGGERED, _ON = 16, 4096, 8192
 _HOLD = 256                    # IS bit 8: the 190 family's "Instrument in HOLD" (190 reference p. 23)
+_RECORDING = 4                 # IS bit 4: a TrendPlot is recording (the 199C's "Recording", fixtures/199c/README.md)
 
 # What a caller says when a meter's display is held: every value it answers may be one it froze rather than
 # one it is measuring now. One sentence, said the same way by the CLI, the panel and a log row.
@@ -52,39 +55,37 @@ _SETUP_FORMAT = 1
 # FreeScope cannot lay out into minimum and maximum is refused by name rather than read as a pair.
 _TREND_TUPLES: dict[str, int] = {"minmax": 2, "min_avg_max": 3}
 
-# What a `QM` reply's reading source number means, for a Fluke 190 Series II (the reference's own table of
-# 190-series-II sources, p. 30). A 123 never reports these: its readings are named by input.
-_READING_SOURCES = {1: "A", 2: "B", 3: "C", 4: "D", 5: "External",
-                    12: "A over B (or M)", 21: "B over A"}
 
-
-def _slot_words(info: ReadingInfo | None) -> str:
-    """One display slot of a `QM` table, in words, for the refusal that compares two of those tables."""
+def _slot_words(info: ReadingInfo | None, sources: dict[int, str]) -> str:
+    """One display slot of a `QM` table, in words, for the refusal that compares two of those tables. `sources`
+    is the profile's `reading_sources`: what its meter's source numbers mean."""
     if info is None:
         return "no reading"
-    source = _READING_SOURCES.get(info.source, f"source {info.source}")
+    source = sources.get(info.source, f"source {info.source}")
     return source if info.valid else f"{source}, empty"
 
 
-def _slot_difference(before: ReadingInfo | None, after: ReadingInfo | None) -> str:
+def _slot_difference(before: ReadingInfo | None, after: ReadingInfo | None, sources: dict[int, str]) -> str:
     """How one display slot differs between two `QM` tables: its source and whether it is filled in words, and
     any other field of the table that moved (unit, characteristic, presentation, resolution) by name, so a
     change that keeps the source still says what changed."""
-    words = f"{_slot_words(before)} then {_slot_words(after)}"
+    words = f"{_slot_words(before, sources)} then {_slot_words(after, sources)}"
     if before is None or after is None:
         return words
     others = [f"{field} {getattr(before, field)} then {getattr(after, field)}"
               for field in ("unit", "characteristic", "presentation", "resolution")
               if getattr(before, field) != getattr(after, field)]
-    if _slot_words(before) == _slot_words(after):
+    if _slot_words(before, sources) == _slot_words(after, sources):
         return ", ".join(others)
     return ", ".join([words, *others])
 
 
-def _table_change(before: dict[int, ReadingInfo], after: dict[int, ReadingInfo]) -> str:
+def _table_change(before: dict[int, ReadingInfo], after: dict[int, ReadingInfo],
+                  sources: dict[int, str] = SERIES_II_READING_SOURCES) -> str:
     """What the two `QM` slot tables of one acquisition disagree about: the slots they describe differently,
-    as the meter's own reading numbers, sources and whichever other field moved."""
-    return "; ".join(f"slot {number}: {_slot_difference(before.get(number), after.get(number))}"
+    as the meter's own reading numbers, sources and whichever other field moved. `sources` names the meter's
+    source numbers: a Series II's unless the caller's profile says otherwise."""
+    return "; ".join(f"slot {number}: {_slot_difference(before.get(number), after.get(number), sources)}"
                      for number in sorted(set(before) | set(after)) if before.get(number) != after.get(number))
 
 
@@ -98,10 +99,13 @@ class SetupMap:
     settings: Callable[[bytes], dict[str, str]]
 
 
-# Which map reads a family's setup nodes, by the framing `FlukeProfile.framing` names for it. Only the 123
-# family's is decoded from the bench (`setup_map_123`); a family with no map keeps its setup as it came, and is
-# told so when its settings are asked for.
-_SETUP_MAPS: dict[Framing, SetupMap] = {"123": SetupMap(decode_scales, decode_positions, decode_settings)}
+# Which map reads a model's setup nodes, by the name `FlukeProfile.setup_map` gives it (None, a model with no map,
+# is never a key). The 123's is decoded from the bench (`setup_map_123`) and the 199C's from its recorded replies
+# (`setup_map_199c`); a model with no map keeps its setup as it came, and is told so when its settings are asked for.
+_SETUP_MAPS: dict[str | None, SetupMap] = {
+    "123": SetupMap(decode_scales, decode_positions, decode_settings),
+    "199c": SetupMap(decode_scales_199c, decode_positions_199c, decode_settings_199c),
+}
 
 
 @dataclass(frozen=True)
@@ -119,6 +123,8 @@ class MeterStatus:
     on: bool
     remote: bool
     display_held: bool = False
+    recording: bool = False    # a TrendPlot is recording, as IS bit 4 says for a model whose probe reads it (the
+                               # 199C); a model that says nothing of the kind is never recording here
 
 
 @dataclass(frozen=True)
@@ -126,18 +132,21 @@ class TrendRecord:
     """One input's TrendPlot as downloaded: a minimum and a maximum per time step. Each record has its own
     scaling and step: the meter rescales a running TrendPlot and doubles its step as the record fills."""
 
-    channel: str                    # "A" or "B"
+    channel: str                    # the channel's name: "A" or "B" (a 123), "R1" or "R2" (a 199C)
     unit: str
     step_s: float                   # seconds per pair
     # Meter-clock time of the first pair (None if the stamp is unreadable, or if the model's profile says its
-    # stamp is not the end of its filled grid - `FlukeProfile.trend_stamp_is_end`, False for a Fluke 190
-    # Series II, whose reference never relates the stamp to the grid). That clock may never have been set.
+    # stamp is neither the end nor the start of its filled grid - `FlukeProfile.trend_stamp`: "unknown" for a
+    # Fluke 190 Series II, whose reference never relates the stamp to the grid; a 199C's stamp is its first pair,
+    # so it is that pair's time). That clock may never have been set.
     # Derived for a 123: the meter stamps a record with the time of its newest pair (on the bench the stamp
     # matched the meter clock at download), so this is meter_stamp - filled pairs x step_s.
     meter_start: datetime | None
     minimum: np.ndarray             # float; NaN (at both ends) where the meter has no value
     maximum: np.ndarray
-    meter_stamp: datetime | None = None     # the record's own stamp: the time of its newest pair
+    # The record's raw stamp, as the meter sent it. Which step it marks (the first or the newest) depends on the
+    # profile's `trend_stamp`; `meter_start` is the first step's time worked out from it, where the model allows that.
+    meter_stamp: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -436,7 +445,8 @@ class FlukeScopeMeter:
                            on=bool(word & _ON), remote=bool(word & _REMOTE),
                            # bit 8 is only the frozen display for a model whose status table says so: a 123
                            # gives that bit no name at all, and is never shown as held
-                           display_held=self.profile.has_hold and bool(word & _HOLD))
+                           display_held=self.profile.has_hold and bool(word & _HOLD),
+                           recording=self.profile.trend_probe == "is_recording" and bool(word & _RECORDING))
 
     def error_word(self) -> tuple[int, str]:
         """The ST error word and its meaning. Reading it clears it on the meter."""
@@ -511,7 +521,7 @@ class FlukeScopeMeter:
         fields, inputs = self.profile.reading_fields, self.profile.inputs
         if all(name.partition(".")[0] in inputs for name in fields):
             return {name: name.partition(".")[0] for name in fields}
-        sources = {number: _READING_SOURCES.get(info.source, f"source {info.source}")
+        sources = {number: self.profile.reading_sources.get(info.source, f"source {info.source}")
                    for number, info in self._slot_sources().items()}
         return {name: sources[number] for name, number in fields.items() if number in sources}
 
@@ -551,7 +561,8 @@ class FlukeScopeMeter:
                 log.info("%s: its display slots changed while its readings were being read; taking them again",
                          self.display_name)
         raise ProtocolError(f"{self.display_name}'s readings changed while they were being read "
-                            f"({_table_change(before, after)}); its acquisition was not reported")
+                            f"({_table_change(before, after, self.profile.reading_sources)}); "
+                            "its acquisition was not reported")
 
     def _reading_as_named(self, name: str) -> Reading:
         """One reading of a model that names its readings by input: the name is the source, its `QM <no>` reply
@@ -563,7 +574,7 @@ class FlukeScopeMeter:
         """One reading of a model that names them by display slot, with what the meter's own `QM` table says
         that slot holds."""
         value = self._reading_value(name)
-        return Reading(name, value, _READING_SOURCES.get(info.source, f"source {info.source}"), info.unit,
+        return Reading(name, value, self.profile.reading_sources.get(info.source, f"source {info.source}"), info.unit,
                        info.valid and value is not None)
 
     def _reading_value(self, name: str) -> float | None:
@@ -583,10 +594,15 @@ class FlukeScopeMeter:
         TrendPlot runs (QM 13 on the 123) and reads a refusal as the recording being off. "qw_admin" - the 190
         Series II, whose QM table has no such statistic - downloads the administration block of the first
         input's TrendPlot trace (`QW 11,S`, p. 41) and reads its `trace_result`: only a record the TrendPlot
-        function made has its TrendPlot flag set (p. 67)."""
+        function made has its TrendPlot flag set (p. 67). "is_recording" - the 199C - reads IS bit 4."""
         probe = self.profile.trend_probe
         if probe == "qw_admin":
             return self._admin_block(self.profile.trend_trace[self.profile.inputs[0]]).is_trend
+        if probe == "is_recording":
+            # The 199C says it outright in its status word (IS bit 4), and that is all this asks: a `QW` header probe
+            # would end a recording a meter is making, and a stopped record is found by the download itself, which
+            # takes one slot or none (`datalog.trend._records`). So a stopped record reads False here.
+            return bool(self._word("IS") & _RECORDING)
         if probe != "qm13":
             raise self._not_supported(f"the {probe!r} TrendPlot probe")
         statistic = next((name for name in self.profile.reading_fields
@@ -669,7 +685,7 @@ class FlukeScopeMeter:
                                 "setup changed during the transfer?). Try again.")
         # The scales, positions and settings kept with a capture come from the map of the model's family; a
         # family with no map here keeps its capture without them rather than with the 123's words.
-        setup_map = _SETUP_MAPS.get(self.profile.framing)
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         if setup_map is not None:
             scales = setup_map.scales(raw_setup)
             positions = setup_map.positions(raw_setup)
@@ -689,17 +705,26 @@ class FlukeScopeMeter:
                              f"for input {letter!r}")
         return numbers[letter]
 
-    def trend(self, channel: str) -> TrendRecord:
-        """The TrendPlot record of one input, while TrendPlot is on."""
-        if channel not in self.profile.inputs:
-            quoted = " or ".join(f'"{letter}"' for letter in self.profile.inputs)
+    def trend(self, channel: str, *, stop_recording: bool = False) -> TrendRecord:
+        """The TrendPlot record of one channel, while TrendPlot is on: an input's (A, B) for a 123 or a 190, a
+        reading's (R1, R2) for a 199C (`PROFILE.trend_trace`).
+
+        On a meter whose TrendPlot a query ends (`queries_stop_recording`, the 199C) a recording still running is
+        refused with `RecordingWouldStop`. `stop_recording=True` is the caller's own word that the recording may
+        end here: the download ends it, and the meter is left in HOLD."""
+        # A model whose TrendPlot records are by input (the 123, the 190s) is checked against its inputs, as it always
+        # was; a model whose records are by reading (the 199C's R1 and R2) is checked against its own record keys.
+        trend_keys = tuple(self.profile.trend_trace)
+        channels = self.profile.inputs if set(trend_keys) <= set(self.profile.inputs) else trend_keys
+        if channel not in channels:
+            quoted = " or ".join(f'"{name}"' for name in channels)
             raise ValueError(f'channel must be {quoted}, not {channel!r}')
         width = _TREND_TUPLES.get(self.profile.trend_tuple, 0)
         if width not in (2, 3):
             # A step of a shape this FreeScope has no layout for is refused here, before the download, rather
             # than read as something else's step.
             raise self._not_supported(f"a {self.profile.trend_tuple} TrendPlot step")
-        admin, block = self._waveform(self.profile.trend_trace[channel], trend=True)
+        admin, block = self._waveform(self.profile.trend_trace[channel], trend=True, allow_stop=stop_recording)
         if not admin.is_trend:
             raise ProtocolError("TrendPlot is not on")
         if not block.minmax or block.triplets != (width == 3):
@@ -732,20 +757,27 @@ class FlukeScopeMeter:
         filled_steps = not_marker.any(axis=1) if self.profile.trend_tuple == "min_avg_max" else not_marker.all(axis=1)
         populated = np.flatnonzero(filled_steps)
         last = int(populated[-1]) + 1 if len(populated) else 0
-        # Only a model whose stamp marks the end of its filled grid (`trend_stamp_is_end`: measured on a 123
+        # Only a model whose stamp marks the end of its filled grid (`trend_stamp == "end"`: measured on a 123
         # bench) gets a derived first-step time. The 2012 Series II reference defines the stamp's fields
         # (p. 67) but never says how the stamp relates to the sample grid, so for that family the raw stamp
         # is kept and no start is invented (review I4); the export times such a record from each input's own
         # first step instead.
-        start = (admin.stamp - timedelta(seconds=last * admin.x_resolution)
-                 if admin.stamp and self.profile.trend_stamp_is_end else None)
+        # A 199C's stamp is its record's first step (qw11_trend.bin), so it is the start itself.
+        if self.profile.trend_stamp == "start":
+            start = admin.stamp
+        elif self.profile.trend_stamp == "end" and admin.stamp:
+            start = admin.stamp - timedelta(seconds=last * admin.x_resolution)
+        else:
+            start = None
         return TrendRecord(channel, admin.y_unit, admin.x_resolution, start,
                            minimum=minimum, maximum=maximum, meter_stamp=admin.stamp)
 
-    def _waveform(self, number: int, *, trend: bool = False) -> tuple[TraceAdmin, SampleBlock]:
+    def _waveform(self, number: int, *, trend: bool = False,
+                  allow_stop: bool = False) -> tuple[TraceAdmin, SampleBlock]:
         """`QW <number>`: a whole trace, administration and samples. `trend` says the trace asked for is a
-        TrendPlot record, which decides what the meter's `111` sample format holds (see `decode_samples`)."""
-        admin, block = self._waveform_part(number, "", trend=trend)
+        TrendPlot record, which decides what the meter's `111` sample format holds (see `decode_samples`).
+        `allow_stop` is `_waveform_part`'s: only a download the caller asked to end a recording passes it."""
+        admin, block = self._waveform_part(number, "", trend=trend, allow_stop=allow_stop)
         if admin is None or block is None:
             raise ProtocolError(f"Fluke returned only part of the waveform for QW {number}")
         return admin, block
@@ -759,15 +791,17 @@ class FlukeScopeMeter:
         return admin
 
     def _waveform_part(self, number: int, part: str = "", *,
-                       trend: bool = False) -> tuple[TraceAdmin | None, SampleBlock | None]:
+                       trend: bool = False, allow_stop: bool = False) -> tuple[TraceAdmin | None, SampleBlock | None]:
         """`QW <number><part>`, where "" asks for both blocks, ",S" for the administration block alone and
         ",V" for the samples alone (190 reference p. 41). Whichever was not asked for is None; a caller that
-        needs both takes `_waveform`."""
+        needs both takes `_waveform`. `allow_stop` lets this request end a TrendPlot recording on a meter whose
+        query does (`_check_not_recording`); nothing else does."""
         if self.profile.framing not in WAVEFORM_FRAMINGS:
             raise self._not_supported(f"the {self.profile.framing!r} block framing")
         parts = {",S": ("administration",), ",V": ("sample",)}.get(part, ("administration", "sample"))
-        # A 123 that is busy re-acquiring refuses a good QW, then accepts it.
-        payload = self._link.exchange(f"QW {number}{part}", Reply.BLOCKS, retry_rejected=True)
+        # A 123 that is busy re-acquiring refuses a good QW, then accepts it. A guarded QW (a 199C's) is sent once:
+        # `_query` never resends it (see `SerialLink._transact`).
+        payload = self._query(f"QW {number}{part}", Reply.BLOCKS, retry_rejected=True, allow_stop=allow_stop)
         admin_data, sample_data = split_waveform(payload, framing=self.profile.framing, parts=parts)
         admin = decode_admin(admin_data, framing=self.profile.framing) if admin_data is not None else None
         if admin is not None:
@@ -805,8 +839,7 @@ class FlukeScopeMeter:
         """The meter's screen as a (height x width) bool image, True = ink, its size from the profile.
         The transfer takes about 20 s."""
         fmt, width, height = self.profile.screen
-        return decode_epson(self._link.exchange(f"QP {fmt},0", Reply.SCREEN, retry_rejected=True),
-                            width, height)
+        return decode_epson(self._query(f"QP {fmt},0", Reply.SCREEN, retry_rejected=True), width, height)
 
     def save_screenshot(self, path: str | Path) -> Path:
         """Save the screen as a PNG, adding ".png" to a name without it, and return the file's path.
@@ -825,7 +858,7 @@ class FlukeScopeMeter:
         """The present setup, or the one stored in a register this model has."""
         command = "QS" if register is None else f"QS {self._register(register, self.profile.qs_registers)}"
         try:
-            raw = self._link.exchange(command, Reply.SETUP, retry_rejected=True)
+            raw = self._query(command, Reply.SETUP, retry_rejected=True)
         except FlukeRejected as e:
             # On the bench every empty register answered acknowledge 2 with error word 0. Any other word is a
             # different refusal and keeps the meter's own explanation.
@@ -846,7 +879,7 @@ class FlukeScopeMeter:
         """The present settings this FreeScope decodes for the model's family (for the 123, those the bench
         session decoded in `setup_map_123`); a code never seen on the bench shows as "unknown (0x..)". A family
         with no map here is refused by name, not answered with another family's words."""
-        setup_map = _SETUP_MAPS.get(self.profile.framing)
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         if setup_map is None:
             raise self._not_supported(f"the setup settings of framing {self.profile.framing!r}")
         return setup_map.settings(self.setup().raw)
@@ -860,7 +893,7 @@ class FlukeScopeMeter:
             path = path.with_name(path.name + _SETUP_SUFFIX)
         _check_destination(path)
         block = self.setup()
-        setup_map = _SETUP_MAPS.get(self.profile.framing)
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         saved = {"format": _SETUP_FORMAT, "model": self.display_name, "firmware": self.firmware,
                  "saved": datetime.now().isoformat(timespec="seconds"), "text": block.text,
                  "settings": {} if setup_map is None else setup_map.settings(block.raw),
@@ -1019,12 +1052,46 @@ class FlukeScopeMeter:
 
     # ---- transactions -----------------------------------------------------------------------------
 
+    def _check_not_recording(self, command: str) -> None:
+        """Refuse a `QM` or `QW` that would end a TrendPlot recording the user did not ask to end.
+
+        On a model whose TrendPlot a query ends (`queries_stop_recording`: the 199C, measured on the bench) any `QM`
+        or `QW` puts the meter in HOLD and stops the recording, so it is asked about first, from the status word
+        (IS bit 4). A model whose queries leave a recording alone is sent nothing extra."""
+        if not self.profile.queries_stop_recording:
+            return
+        if self._word("IS") & _RECORDING:
+            raise RecordingWouldStop(
+                f"{self.display_name} is recording a TrendPlot, and {command} would stop that recording (the meter "
+                "goes to HOLD). Stop the recording on the meter first, or download the recording with "
+                "stop_recording=True")
+
+    def _query(self, command: str, reply: Reply, *, retry_rejected: bool = True, allow_stop: bool = False) -> bytes:
+        """One request that the guard covers (`QM`, `QW`, `QS`, `QP`): sent to every meter as it always was, and on a
+        meter whose query ends a TrendPlot recording (`queries_stop_recording`) checked and sent as one operation.
+
+        The check (`IS`) and the request go out inside `hold()`, so through the service no other program's command can
+        come between them; on a direct link nothing else can. The request itself is sent once: a refused or unanswered
+        one is reported, never resent, because a resend would be a second request the check did not see. The link
+        resends only when `retry_rejected` is set (`SerialLink._transact`), and the guard turns that off. `allow_stop`
+        is for a download the caller has said may end the recording; nothing else passes it. What remains is the front
+        panel, which can start a recording between the check and the request: `hold()` makes the gap as small as the
+        transport allows, and it cannot close it."""
+        if not self.profile.queries_stop_recording:
+            return self._link.exchange(command, reply, retry_rejected=retry_rejected)
+        with self.hold():
+            if not allow_stop:
+                self._check_not_recording(command)
+            return self._link.exchange(command, reply, retry_rejected=False)
+
     def _do(self, command: str) -> None:
         self._link.exchange(command, Reply.ACK)
 
     def _line(self, command: str, *, retry_rejected: bool = True) -> str:
         # Every query here only reads, and a real 123 now and then refuses one (ack 1) that it then
         # accepts, so retrying is safe and the default. ST is the exception: asking again would clear it.
+        if command.split(" ", 1)[0] == "QM":
+            return self._query(command, Reply.LINE, retry_rejected=retry_rejected).decode("ascii", "replace")
         return self._link.exchange(command, Reply.LINE, retry_rejected=retry_rejected).decode("ascii", "replace")
 
     def _word(self, command: str) -> int:
