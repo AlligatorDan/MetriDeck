@@ -804,7 +804,9 @@ class FlukeScopeMeter:
         if not allow_stop:
             self._check_not_recording(f"QW {number}{part}")
         # A 123 that is busy re-acquiring refuses a good QW, then accepts it.
-        payload = self._link.exchange(f"QW {number}{part}", Reply.BLOCKS, retry_rejected=True)
+        # A guarded query is never resent: see `_line` and `_no_resend`.
+        payload = self._link.exchange(f"QW {number}{part}", Reply.BLOCKS,
+                                      retry_rejected=not self.profile.queries_stop_recording)
         admin_data, sample_data = split_waveform(payload, framing=self.profile.framing, parts=parts)
         admin = decode_admin(admin_data, framing=self.profile.framing) if admin_data is not None else None
         if admin is not None:
@@ -1070,6 +1072,11 @@ class FlukeScopeMeter:
                 "goes to HOLD). Stop the recording on the meter first, or download the recording with "
                 "stop_recording=True")
 
+    # A resend after a pause (the link's retries, which also resend after an unanswered command) is a second
+    # request that `_check_not_recording` never saw: on a meter whose query ends a recording (`queries_stop_recording`)
+    # a QM or QW is sent once, after its check, and a refusal or silence is reported rather than resent. The 123 and
+    # the 190 keep their retries.
+
     def _do(self, command: str) -> None:
         self._link.exchange(command, Reply.ACK)
 
@@ -1078,6 +1085,9 @@ class FlukeScopeMeter:
         # accepts, so retrying is safe and the default. ST is the exception: asking again would clear it.
         if command.split(" ", 1)[0] == "QM":
             self._check_not_recording(command)
+            # A guarded query is never resent by the link either: the check above is made once, and a resend
+            # after a pause would be a second request the check did not see (`_no_resend`).
+            retry_rejected = retry_rejected and not self.profile.queries_stop_recording
         return self._link.exchange(command, Reply.LINE, retry_rejected=retry_rejected).decode("ascii", "replace")
 
     def _word(self, command: str) -> int:

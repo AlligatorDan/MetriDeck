@@ -208,3 +208,36 @@ def test_a_190_in_trendplot_sends_no_status_query_before_its_qm():
     meter.reading("R1")
     assert port.log[0].startswith("QM")
     assert "IS" not in port.log
+
+
+# ---- a refused or unanswered query is not resent without a fresh check -------------------------------------
+
+def test_a_refused_guarded_query_is_not_resent_after_the_recording_starts_between_the_attempts(monkeypatch):
+    """The link would resend a refused query after a pause. The guard checked the meter once, before the first
+    send, so a recording that starts during the pause would be ended by the resend: no resend is made, and the
+    recording the user started survives."""
+    link = sim199c.fake_link(mode="scope")
+    port = link._port
+    meter = FlukeScopeMeter(link)
+
+    checked = meter._check_not_recording
+
+    def check_then_refuse(command: str) -> None:
+        checked(command)                         # the guard passes: the meter is not recording
+        port.reject_next = [1]                   # the first send of the query is refused (acknowledge 1)
+
+    monkeypatch.setattr(meter, "_check_not_recording", check_then_refuse)
+    # The pause the link takes before a retry: the user starts TrendPlot during it. The refused send is the only
+    # one the port has heard by then, and its acknowledge has been read, so only that pause starts the recording.
+    def start_recording_once_refused(seconds: float) -> None:
+        if not port.reject_next and port.log[-1:] == ["QM 11"]:
+            port.recording = True
+
+    monkeypatch.setattr(time, "sleep", start_recording_once_refused)
+
+    with pytest.raises(FlukeRejected) as refused:
+        meter.reading("R1")
+    assert refused.value.ack == 1
+    assert port.log.count("QM 11") == 1
+    assert port.stopped_by is None
+    assert port.recording is True
