@@ -496,3 +496,67 @@ def test_trend_stats_on_a_stopped_199c_says_it_has_no_statistics_and_asks_it_not
     assert "TrendPlot is not on" not in result.output
     asked = [line for link in links for line in port_of(link).log if line.startswith(("IS", "QW", "QM", "QS"))]
     assert asked == []
+
+
+def test_top_level_direct_dash_i_199c_opens_its_registered_port_with_its_own_profile(monkeypatch, tmp_path):
+    """`freescope-cli -i fluke199c --direct capture ...` (final review I3): the top-level `--direct` opens the 199C on
+    the port the registry gives it, with the 199C's profile, as `fluke --direct` does - not with the 123's connect,
+    which refuses a real 199C's identity. The serial link is the real `SerialLink` over a simulated 199C's port."""
+    from freescope import cli_fluke
+    from freescope.instruments import registry
+
+    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["FREESCOPE_INSTRUMENTS"]))
+    real = link_module.SerialLink
+    port = FakeFluke199CPort(mode="scope")
+    opened: list[tuple[str, object]] = []
+
+    def serial_link(name, **kwargs):
+        opened.append((name, kwargs.get("profile")))
+        return real(name, open_port=lambda *args, **kw: port, **kwargs)
+
+    monkeypatch.setattr(cli_fluke, "SerialLink", serial_link)
+    csv_path = tmp_path / "scope.csv"
+    result = run_cli("-i", "fluke199c", "--direct", "capture", "--csv", str(csv_path))
+    assert result.exit_code == 0, result.output
+    assert opened == [("COM9", PROFILE_199C)], opened
+    assert csv_path.exists()
+
+
+
+def _r2_has_no_record(monkeypatch):
+    """The simulated 199C refuses R2's record as a meter with none does: acknowledge 2, error word 0."""
+    original = FakeFluke199CPort._waveform
+
+    def refuse_r2(self, argument):
+        if argument.partition(",")[0] == "21":
+            raise sim123._Rejected(2, 0)
+        return original(self, argument)
+
+    monkeypatch.setattr(FakeFluke199CPort, "_waveform", refuse_r2)
+
+
+def test_a_log_with_a_missing_slot_reports_only_the_channel_it_saved_in_json(fake_199c, monkeypatch, tmp_path):
+    """Final review I4: R2 has no record, so the log keeps R1 alone. The JSON `channels` names what was saved, and
+    `left_out` says why R2 is not there - not the two channels asked for."""
+    _r2_has_no_record(monkeypatch)
+    fake_199c("trend_stopped")
+    out = tmp_path / "logs"
+    result = run_cli("--json", "-i", "fluke199c", "fluke", "trend", "download", "--log", "R1R2", "--stop-recording",
+                     "--out", str(out))
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["channels"] == "R1"
+    assert list(data["left_out"]) == ["R2"]
+    sidecar = json.loads(next(out.glob("*.json")).read_text(encoding="utf-8"))
+    assert list(sidecar["channels"]) == ["R1"]
+
+
+def test_a_log_with_a_missing_slot_headlines_only_the_saved_channel(fake_199c, monkeypatch, tmp_path):
+    _r2_has_no_record(monkeypatch)
+    fake_199c("trend_stopped")
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "--log", "R1R2", "--stop-recording",
+                     "--out", str(tmp_path / "logs"))
+    assert result.exit_code == 0, result.output
+    assert "TrendPlot R1: logged" in result.output
+    assert "TrendPlot R1 and R2" not in result.output
+    assert "R2 left out of this log" in result.output

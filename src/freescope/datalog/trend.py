@@ -225,24 +225,32 @@ def _record(meter: Fluke123, channel: str, stop_recording: bool):
 # The acknowledge a meter answers a `QW` with when a trace has no record behind it (a 199C reading whose TrendPlot
 # holds nothing for it; the scopemeter's `_NOT_AVAILABLE`).
 _NO_RECORD = 2
+_NO_ERROR_WORD = 0              # the ST word a meter gives for "no such record" (bench: acknowledge 2, error word 0)
 
 
 def _records(meter: Fluke123, channels: tuple[str, ...], profile: FlukeProfile,
-             stop_recording: bool) -> dict[str, TrendRecord]:
-    """The record of each channel the meter holds one for. A 199C (`queries_stop_recording`) may hold a record
-    for only one of its two readings: a channel it refuses with "no such record" is left out, so the other one
-    still downloads, and a meter with no record at all is a plain failure. Every other refusal fails the download,
-    and a 123 or a 190 is asked for each record and fails on any refusal, as it always did."""
+             stop_recording: bool) -> tuple[dict[str, TrendRecord], dict[str, str]]:
+    """The record of each channel the meter holds one for, and why each other channel was left out.
+
+    A 199C (`queries_stop_recording`) may hold a record for only one of its two readings. A channel it refuses with
+    acknowledge 2 and no error word (or none it could read) has no record there, and is left out, said by name, so
+    the other one still downloads. A refusal with a specific error word - "parameter out of range" is the one the
+    bench gave - is a failure, not a missing record, and fails the download with the meter's own words. A meter with
+    no record at all is a plain failure. A 123 or a 190 is asked for each record and fails on any refusal, as it
+    always did."""
     records: dict[str, TrendRecord] = {}
+    left_out: dict[str, str] = {}
     for channel in channels:
         try:
             records[channel] = _record(meter, channel, stop_recording)
         except FlukeRejected as e:
-            if not profile.queries_stop_recording or e.ack != _NO_RECORD:
+            if not profile.queries_stop_recording or e.ack != _NO_RECORD or e.error_word not in (None, _NO_ERROR_WORD):
                 raise
+            word = "unread" if e.error_word is None else str(e.error_word)
+            left_out[channel] = f"the meter has no TrendPlot record for it (acknowledge {e.ack}, error word {word})"
     if not records:
         raise ProtocolError("the meter holds no TrendPlot record")
-    return records
+    return records, left_out
 
 
 def _stat_names(profile: FlukeProfile, channels: tuple[str, ...]) -> list[str]:
@@ -276,17 +284,18 @@ def _download(meter: Fluke123, channels: tuple[str, ...], pc_now: Callable[[], d
     II is also the difference between a download and a meter operation that has nothing to answer.
 
     `stop_recording` is passed to every record's `trend()` call: a 199C's recording is ended only by a download
-    the user asked to end it (`FlukeScopeMeter.trend`)."""
+    the user asked to end it (`FlukeScopeMeter.trend`). The channels a 199C has no record for come back in the last
+    dictionary, with why (`_records`)."""
     with meter.hold():
         identity = str(getattr(meter, "identity", ""))
-        records = _records(meter, channels, profile, stop_recording)
+        records, left_out = _records(meter, channels, profile, stop_recording)
         names = _stat_names(profile, channels)
         statistics = meter.readings(names) if names else {}
         meter_now = meter.clock()
         reading = pc_now()
         pc_at_clock = _aware(reading)
         pc_repeats = _repeats(reading)
-    return records, statistics, meter_now, pc_at_clock, identity, pc_repeats
+    return records, statistics, meter_now, pc_at_clock, identity, pc_repeats, left_out
 
 
 def _row_groups(records: dict[str, TrendRecord], channels: tuple[str, ...]) -> list[tuple[bool, list[str]]]:
@@ -455,8 +464,8 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
         instrument = profile.model_id
     wanted = _channels(channels, tuple(profile.trend_trace))
     started = _aware(pc_now())
-    records, statistics, meter_now, pc_at_clock, identity, pc_repeats = _download(meter, wanted, pc_now,
-                                                                                 profile, stop_recording)
+    records, statistics, meter_now, pc_at_clock, identity, pc_repeats, left_out = _download(meter, wanted, pc_now,
+                                                                                            profile, stop_recording)
     wanted = tuple(channel for channel in wanted if channel in records)   # the channels that have a record
 
     # the two clocks compared as faces: the meter's clock is a wall clock with no zone of its own, and the
@@ -474,10 +483,18 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     no_clock = no_absolute is not None or (profile.trend_stamp == "start" and not any(
         records[channel].meter_start is not None for channel in wanted))
     # ... and claims no clock for its times: they are elapsed seconds, the meter's or this computer's alike
+    # A log with no clock reference says what its rows are instead: the clock mismatch stays as the diagnostic it is
+    # (review M1), and the times are elapsed time from each record's first step, which claims no clock.
     if no_absolute is not None:
         said_reasons = [no_absolute]
+    elif reason is None:
+        said_reasons = []
+    elif no_clock:
+        said_reasons = [f"{reason}; the rows are elapsed time from each record's first step"]
     else:
-        said_reasons = [f"{reason}; times are the meter's"] if reason is not None else []
+        said_reasons = [f"{reason}; times are the meter's"]
+    # a channel the meter has no record for is said by name, here (the notice, the journal) and in the sidecar
+    said_reasons += [f"{channel} left out of this log: {why}" for channel, why in left_out.items()]
     notice = "; ".join(said_reasons) if said_reasons else None
 
     # Each column is named by the instrument this recording came from and by the meter's own letter for the
@@ -552,6 +569,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                 "time_source": "relative" if no_clock else "pc" if synced else "meter",
                 "time_reason": reason,
                 **({} if no_absolute is None else {"time_note": no_absolute}),
+                **({"left_out": left_out} if left_out else {}),
                 "meter_minus_pc_s": meter_minus_pc_s,
                 "meter_clock": meter_now.isoformat(),
                 "stats": _stat_block(profile, statistics, records, meter_now, pc_at_clock, synced),

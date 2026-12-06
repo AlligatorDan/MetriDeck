@@ -505,12 +505,15 @@ def _connect(ctx: click.Context, config: InstrumentConfig, *, share: bool = Fals
 
 
 def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
-    """The meter `-i` named, honouring the global --fake and --direct."""
+    """The meter `-i` named, honouring the global --fake and --direct. `--direct` opens it the way `fluke --direct`
+    does (`_open`): on the registry's port, with the profile the model has."""
     _refuse_fake_of_other_model(ctx)
     if ctx.obj["fake"]:
         return Fluke123.connect(fake=True, fake_mode=_fake_mode())
     if ctx.obj["direct"]:
-        return Fluke123.connect(direct=True, port=config.port)
+        entry = _registry_entry(ctx)
+        return _direct_meter_for(PROFILES.get(config.model, PROFILE_123), entry,
+                                 config.port if entry is None else entry.port)
     return _connect(ctx, config)
 
 
@@ -600,6 +603,17 @@ def _direct_meter(port: str, profile: FlukeProfile) -> FlukeScopeMeter:
         raise
 
 
+def _direct_meter_for(profile: FlukeProfile, entry: InstrumentConfig | None, port: str | None) -> Fluke123:
+    """The meter a `--direct` command opens on `port`, with the profile of the model it names: the 123's own connect
+    for a 123, for a meter the registry does not hold, or for no `-i` at all (as it always was), and otherwise a
+    ScopeMeter of `profile` (`_direct_meter`). Shared by `fluke --direct` and the top-level `--direct`."""
+    if profile is PROFILE_123 or entry is None:
+        return Fluke123.connect(direct=True, port=port)
+    if not port:
+        raise ValueError(f"a serial port is required to open a {profile.display_name} (for example COM6)")
+    return _direct_meter(port, profile)
+
+
 def _open(ctx: click.Context) -> Fluke123:
     """The meter of a `fluke` command."""
     _refuse_fake_of_other_model(ctx)
@@ -610,9 +624,7 @@ def _open(ctx: click.Context) -> Fluke123:
         return _connect(ctx, instrument)
     profile = _named_fluke_profile(ctx)
     entry = _registry_entry(ctx)                            # read once: the port and the profile are its own
-    if profile is PROFILE_123 or entry is None:             # a 123, a Series II, or no -i: as it always was
-        return Fluke123.connect(direct=True, port=_direct_port(ctx))
-    return _direct_meter(_direct_port(ctx, entry), profile)
+    return _direct_meter_for(profile, entry, _direct_port(ctx, entry))
 
 
 def _log_meter(ctx: click.Context) -> Fluke123:
@@ -905,14 +917,17 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
     sidecar = csv_path.with_suffix(".json")
     journal = csv_path.with_suffix(".events.jsonl")
     meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    # what was saved is what the sidecar holds: a channel the meter had no record for is left out, and said so
+    saved = tuple(meta["channels"])
     grids = ", ".join(f"{channel} every {format_eng(entry['step_s'], 's')}, in {entry['unit']}"
                       for channel, entry in meta["channels"].items())
-    data = {"log": str(csv_path), "sidecar": str(sidecar), "journal": str(journal), "channels": channels,
+    data = {"log": str(csv_path), "sidecar": str(sidecar), "journal": str(journal), "channels": "".join(saved),
             "rows": meta["rows"], "time_source": meta["time_source"], "meter_minus_pc_s": meta["meter_minus_pc_s"]}
     if "time_note" in meta:      # review I4: a meter whose record stamp cannot be placed on its sample grid
         data["time_note"] = meta["time_note"]   # says so in JSON, in the sidecar and in the notice below
-    names = split_channel_names(channels, tuple(meter.profile.trend_trace))     # "AB" is A and B, "R1R2" R1 and R2
-    lines = [f"TrendPlot {' and '.join(names)}: logged {meta['rows']} rows, {grids}",
+    if "left_out" in meta:       # a channel the meter had no record for: named, with why, in JSON and in the notice
+        data["left_out"] = meta["left_out"]
+    lines = [f"TrendPlot {' and '.join(saved)}: logged {meta['rows']} rows, {grids}",
              f"  saved {csv_path}", f"  and {sidecar}", f"  and {journal}"]
     if meta["time_source"] == "pc" and "time_note" not in meta:
         # a log whose times are all relative to each input's first step claims no clock, agreed or not
