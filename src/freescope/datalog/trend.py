@@ -445,6 +445,10 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     # notice and stands as this log's `time_note` even when the two clocks agree. A 123 ("end") and a 199C
     # ("start", the stamp is the first step) have a dated grid, and their notices are what they were.
     no_absolute = _no_absolute_times(profile) if profile.trend_stamp == "unknown" else None
+    # A 199C ("start") whose every record lost its stamp has no clock reference for any grid, so it claims none, as
+    # a Series II does. A 123 ("end") keeps the time source it always had: its own clock when the two agree.
+    no_clock = no_absolute is not None or (profile.trend_stamp == "start" and not any(
+        records[channel].meter_start is not None for channel in wanted))
     # ... and claims no clock for its times: they are elapsed seconds, the meter's or this computer's alike
     if no_absolute is not None:
         said_reasons = [no_absolute]
@@ -521,10 +525,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                                        else records[channel].meter_stamp.isoformat(),
                                        **({} if records[channel].meter_start is not None else {"times": "relative"})}
                              for channel in wanted},
-                # a log with no exported grid that has a timestamp claims no clock, as a Series II's does
-                "time_source": "relative" if no_absolute is not None or not any(
-                    records[channel].meter_start is not None for channel in wanted)
-                else "pc" if synced else "meter",
+                "time_source": "relative" if no_clock else "pc" if synced else "meter",
                 "time_reason": reason,
                 **({} if no_absolute is None else {"time_note": no_absolute}),
                 "meter_minus_pc_s": meter_minus_pc_s,

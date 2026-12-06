@@ -515,14 +515,19 @@ def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
 
 
 def _registered_direct(ctx: click.Context) -> bool:
-    """True when `-i` names a meter the instrument registry can hold (`MODELS[...].addable`): a 123 and a 199C, and
-    not a Series II, which only the running service reports. Only such a meter's registered port is used by
-    `--direct`, and only it is opened with its own profile (`_direct_meter`); a Series II behaves as it did before
-    its profile was known to this program."""
+    """True when `--direct` may use the port of the meter `-i` names, because that meter is in the instrument
+    registry file: a 199C the registry lists (addable, and read from the file, not from the running service, which
+    reports a simulated or served meter on a port of its own). A 123 keeps the rule it always had - its `-i` port -
+    wherever `-i` found it. A Series II, which only the service reports and the registry can never hold, gets
+    the missing-port error it gave before, and so does a service-only 199C."""
     if ctx.obj["instrument_name"] is None:
         return False
-    model = MODELS.get(ctx.obj["instrument"].model)
-    return model is not None and model.addable
+    selected = ctx.obj["instrument"]
+    if selected.model == _MODEL:
+        return True
+    model = MODELS.get(selected.model)
+    return model is not None and model.addable and any(
+        config.id == selected.id for config in load_instruments())
 
 
 def _direct_port(ctx: click.Context) -> str:

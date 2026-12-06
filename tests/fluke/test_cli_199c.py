@@ -19,7 +19,7 @@ from click.testing import CliRunner
 
 from freescope.cli import main as cli_main
 from freescope.datalog.trend import split_channel_names
-from freescope.instruments.fluke import Fluke123
+from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke import link as link_module
 from freescope.instruments.fluke import sim199c
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
@@ -406,3 +406,49 @@ def test_a_199c_record_without_a_readable_stamp_is_relative_with_no_unknown_plac
     assert "does not say how" not in result.output
     rows = csv_path.read_text(encoding="utf-8").splitlines()[1:]
     assert rows and all(row.split(",")[0] == "" for row in rows), rows[:2]
+
+
+def test_a_service_only_199c_gives_the_missing_port_error_under_direct_and_opens_nothing(fake_199c, monkeypatch):
+    """The simulated service reports a 199C on the port FAKE199C, and the registry file does not list it: that
+    meter is served, not registered. `--direct` without `--port` must not take the service's port (the shared
+    direct opener would open it): it gives the missing-port usage error it gave before the registered route, and
+    no serial link is made."""
+    from freescope import cli_fluke
+
+    fake_199c("trend")
+
+    def no_port_opened(*args, **kwargs):
+        pytest.fail("a serial port was opened for a service-only 199C")
+
+    monkeypatch.setattr(cli_fluke, "SerialLink", no_port_opened)
+    monkeypatch.setattr(link_module, "SerialLink", no_port_opened)
+    result = run_cli("-i", "fluke199c", "fluke", "--direct", "trend", "download", "R1")
+    assert result.exit_code == 2, result.output
+    assert "no meter port: give --port" in result.stderr, result.stderr
+
+
+def test_a_123_without_a_readable_stamp_keeps_its_time_source_pc(tmp_path):
+    """A Fluke 123 whose record stamp cannot be read: its channel is relative, but its log's `time_source` stays
+    what it was at e29e202 - "pc" when this computer's clock and the meter's agree (here they are read at the
+    same instant, so they do) - and it carries no `time_note`, because a 123's stamp placement is known."""
+    import dataclasses
+
+    from freescope.datalog.trend import save_trend_log
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
+
+    meter = Meter(sim123.fake_link(mode="trend"))
+    now = meter.clock()
+    real = Meter.trend
+
+    def unstamped(self, channel, **kwargs):
+        return dataclasses.replace(real(self, channel, **kwargs), meter_start=None, meter_stamp=None)
+
+    Meter.trend = unstamped
+    try:
+        csv_path = save_trend_log(meter, "A", tmp_path, instrument="fluke123", pc_now=lambda: now)
+    finally:
+        Meter.trend = real
+    sidecar = json.loads(csv_path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["time_source"] == "pc", sidecar["time_source"]
+    assert sidecar["channels"]["A"]["times"] == "relative"
+    assert "time_note" not in sidecar
