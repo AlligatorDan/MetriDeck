@@ -3,6 +3,7 @@
 Control a **Hantek DSO2D15** oscilloscope over USB on Windows — through the **FreeScope** desktop app, the `freescope-cli` CLI, a Python API, or a `pytest` plugin. Includes a built-in trigger-aligned simulator so you can try the full capture, analysis, and Excel report workflow without hardware.
 
 - **Tested hardware:** Hantek **DSO2D15**, firmware `3.0.0(230831.00)` (other DSO2000 models and firmware versions are untested)
+- **Tested ScopeMeters:** Fluke **123** (firmware `V02.04`) and Fluke **199C** (firmware `V08.04`), over the optical serial cable (see [Fluke 123 ScopeMeter](#fluke-123-scopemeter) and [Fluke 199C](docs/hardware-notes.md#fluke-199c-scopemeter))
 - **Tested platform:** Windows 11 (x64), Python 3.10. The package declares Python 3.10 or newer.
 - **Status:** Preparing a Windows public beta
 

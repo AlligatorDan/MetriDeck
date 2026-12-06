@@ -643,3 +643,56 @@ How the service shares meters (usage: [README, Several instruments](../README.md
 - **Not yet run on hardware:**
   - Re-running `test_hw_fluke_panel_capture_ab` at 0.5 ms/div against the final Plan 3 changes (including zero-marker position scaling, `QS`-in-hold input selection, and wave A/B fixes).
   - The remaining service and multi-instrument behaviours have no separate hardware tests and have run only against the simulator and in-process fake service: two physical meters held concurrently, service-mediated **Ask to release** / **Override** / preemption on a real meter, `PS` / `RI` / `DS` / `GD` executed through a service slot, live `instruments scan` and hot-reload (`instruments add` / `remove`) against a running service, and TrendPlot captures through the service or GUI (`test_hw_trend_download` uses `--direct` / `Fluke123.open`).
+
+# Fluke 199C ScopeMeter
+
+Observed on one Fluke 199C with firmware `V08.04` (its `ID` reads `FLUKE 199C;V08.04;2009-11-05;ENGLISH,FRENCH,SPANISH,PORTUGUESE`) on 2026-12-05, over the optical serial cable (COM6). Input A was on the DSO2D15's generator output (1 kHz sine, 2 V, left on) and input B on its 5 V / 1 kHz square reference. FreeScope recognises only an `ID` whose first field is `FLUKE 199C`; the 192C, 196C and other members of the family are not claimed. Other meters and firmware versions may behave differently. The recorded replies and the conditions of each run are in [`tests/fluke/fixtures/199c`](../tests/fluke/fixtures/199c/) (its README says which command and meter state each file is); the codec tests use them.
+
+## 199C-1. Link, speed and clock
+
+- 8N1. The meter powers on at 1200 baud. `PC 19200` was accepted at open and `IS` confirmed the new speed; the meter answered at 19200 for the whole session, and `PC 1200` on close left it at 1200, after which a plain `ID` answered (command trial, 13:51). Transfers at 19200 are much faster: `QS` came back in 1.75 s, and a screenshot in 16.6 s (about 95 s at 1200).
+- Its clock reset to 1995 before the bench, and `WD` / `WT` set it as on the 123. Status bit 128, "Calibration necessary", was clear until the clock was set to 2026-12-05 (13:51) and set after it; FreeScope only shows it.
+- `CV` answers `1993.0`. `IS` words seen: 12360 (on, auto-ranging, not recording), 12364 (TrendPlot **recording**, bit 4), 12488 (as 12360 with bit 128), and 12616 (**in HOLD**, bit 256, not recording).
+
+## 199C-2. Waveforms and readings
+
+- **Traces:** `QW 10` and `QW 20` are the present traces of inputs A and B, in scope mode: 300 unsigned 8-bit min/max pairs (format 0x41), 8 µs per pair step, markers 247, 9 and 0. A at 4 mV per count was about 0 V of noise; B at 80 mV per count showed the −0.16 to 5.28 V square. With TrendPlot on, `QW 10`, `QW 20` and their `,S` forms are refused with acknowledge 2, and `QW 11` / `QW 21` are the TrendPlot of the readings (below). FreeScope asks for no min/max record by number on the 199C (not benched).
+- **Reading slots:** `QM 11` and `QM 21` are reading 1 and reading 2; the `QM` table with no numbers lists them. In scope mode with readings on, `QM 31`, `QM 41`, `QM 53`, `QM 61` and `QM 71` were refused with acknowledge 2. Reading 1 was `A 699 mV rms` (V AC) and reading 2 `A 1.000 kHz`. Node 51 of the setup says which measurement reading 1 is: byte 3 `03` is V rms (AC) and `04` is V peak-to-peak (owner-confirmed, 23:27).
+- **Sources:** the `QM` table's source number 1 is input A and 3 is the meter input (in meter mode). Source 2 (input B) is an assumption that has not been seen on the bench.
+- **Meter mode:** one valid reading slot (11, source 3, ohms, `QM 11` read 0.727E+03 at 730 ohm) and the relative slot 19, invalid while relative is off. `QM 21` and `QM 31` were refused, and `QW 10,S` / `QW 11,S` were refused in meter mode (no traces).
+- **Screen:** `QP 0,0` gives Epson graphics with a 320 x 240 picture (the 352-dot bands' columns 320–351 are blank). FreeScope reads it as 320 x 240.
+
+## 199C-3. TrendPlot
+
+- **Recording** is `IS` bit 4. `QW 11` and `QW 21` in TrendPlot are the record of **reading 1 and reading 2** (V rms and Hz in the run), not of inputs A and B. Its admin block says `trace_result` 0x02 (TrendPlot).
+- A record is 1825 steps of 0.2 s (365 s), each a signed 16-bit min/avg/max triplet (format 0xE2), with markers 32767, −32767 and −32768 (which of them is which was not settled on the bench). The `y` scale is 0.001 V or 1 Hz per count; `x` resolution 0.2 s.
+- **The stamp marks the record's first step**, unlike the 123, where it marks the newest. On the bench the stamp plus 1825 × 0.2 s was the moment the download finished (the stamp was 00:27:26 on the meter clock; the meter's clock ran 10 h 42 min 58.5 s behind the PC then). FreeScope's `trend()` takes the stamp as the first step (`trend_stamp="start"`).
+- The two records of one TrendPlot had the same stamp and step count, though downloaded 93 s apart.
+
+### The recording rule, and what FreeScope does about it
+
+On a 199C that is recording its TrendPlot, **any `QM` or `QW` request** puts the meter in HOLD and ends the recording. This was measured three times on the bench, each time with the owner restarting the recorder: a bare `QM` (the reading table), a single `QM 11` and a `QW 11,S` (the header alone) each took the meter from 12364 (recording) to 12616 (HOLD). `ID`, `IS` and `RT` do not stop it, and `IS` read repeatedly while recording stayed at 12364. The owner restarted the recorder by hand (RUN) after each stop; FreeScope never restarts a recording.
+
+What FreeScope does:
+
+- A `QM` or `QW` to a 199C is refused with `RecordingWouldStop`, checked first from `IS` bit 4, so a recording is not ended by accident. A refused `QM` is not resent, because the link's resend would be a second request the check never saw.
+- A TrendPlot download of a recording 199C is refused unless the user asks for it: `freescope-cli fluke -i fluke199c trend download --stop-recording` says the recording ends, and the desktop app asks "Downloading stops the meter's TrendPlot recording. Download anyway?" before it does. The download itself reads a fresh `IS` at the moment of the click, so the question is about the meter as it is then.
+- In the desktop app, a 199C's readings pause while it records, with "Readings paused: TrendPlot is recording, and reading would stop it". A log's readings and waveform reads go through the same refusal, so a log cannot read a recording 199C.
+- A record held in only one reading slot downloads alone.
+
+## 199C-4. Setup registers and the decoded setup nodes
+
+- **Registers:** `SS 1`–`SS 15` are accepted, `SS 0`, `SS 16` and `SS 17` give acknowledge 2 ("parameter out of range"). `QS 1` to `QS 15` read back a stored 507-byte setup, `QS 16` gives acknowledge 2, and `QS 0` seems to answer the active setup. Unlike the Series II reference, the 199C reads its stored setups with `QS n`. `RS 1` recalled a stored setup without holding the meter (`IS` stayed 12488), so `recall_holds` is False. (14:05 and 14:16 runs; the owner allowed the registers to be overwritten.)
+- **Setup nodes read by `settings()`** (`setup_map_199c`), from the bench's `QS` captures and the front-panel changes the owner made while FreeScope read `QS`:
+  - nodes 14 and 24 are the A and B ranges: `0.8 × volts per division` with a 1:1 probe (500 mV = 0.4, 1 V = 0.8, 2 V = 1.6, 5 V = 4). Only two points are seen for each input, and a 10:1 probe would change the number; the rule is assumed beyond them;
+  - node 111 is the timebase in seconds per screen (12 divisions): 200 µs/div = 24e-4, 500 µs = 6e-3, 1 ms = 12e-3;
+  - node 102 is the trigger source: 00 = A, 01 = B, 02 = Ext;
+  - node 51 is reading 1's measurement (above).
+- **Nodes seen but not decoded:** node 113 follows the timebase at −1/6 of the screen, most likely the trigger position (not settled); node 103 is the trigger level and moves under AUTO LEVEL; node 115 holds flag bits that clear one by one as the front panel is changed by hand, probably Connect-and-View; node 140 changes with menu navigation and is not a setting; node 130 is the closing node, which changes on every recall (its text is `Active`); node 81's last byte differs between the live setup and a stored one.
+- **Setting values remotely.** The owner approved one edited setup (18:21 run): `QS` read, node 111 changed from 12e-3 to 24e-4 with its checksum recomputed, and `PS` acknowledged in 2.48 s. The screen then showed 200 µs/div. So the 199C takes an edited setup; the rest of the setup was left as it was. This is not offered in FreeScope: setting individual values remotely is outside this work, and `PS` is sent only by `setup load` of a saved file, as for the other meters.
+- `AS` (auto set) was run once with the owner's approval and changed nodes 102, 103, 113, 130 and 140. `CM` has never been sent to the 199C, and FreeScope does not manage its memories.
+
+## 199C-5. Not verified
+
+- Power off and on (`GD` and `SO`), and the keypad: FreeScope does not send them to the 199C. `DS`, `RI`, `GL` and `GR` have not been run on it either.
+- Input B as a `QM` source (source 2): the table never named it on the bench.
