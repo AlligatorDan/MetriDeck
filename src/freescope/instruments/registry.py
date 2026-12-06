@@ -15,6 +15,7 @@ from typing import Any
 
 from ..errors import DsoError
 from ..service.endpoint import file_lock, instance_lock, process_alive, read_endpoint, service_dir
+from .fluke.profiles import PROFILES
 from .models import MODELS
 
 log = logging.getLogger(__name__)
@@ -287,6 +288,15 @@ def _reserved_ports() -> set[str]:
     return {normalize_port(port) for port in status.get("reserved_ports", ())}
 
 
+def _addable_model_for(identity: str) -> str | None:
+    """The addable model whose profile's `id_match` takes this `ID` reply, or None. Only addable models are
+    offered: a 190 answers a scan too, and is left alone (`MODELS[...].addable` is False for it)."""
+    for model_id, profile in PROFILES.items():
+        if MODELS[model_id].addable and profile.id_match(identity):
+            return model_id
+    return None
+
+
 def scan(*, list_ports: Callable[[], list[str]] | None = None, open_port: Callable[..., Any] | None = None,
          timeout_s: float = 1.5) -> list[Found]:
     """Look for meters on the serial ports that are neither configured nor reserved by the running service.
@@ -313,8 +323,8 @@ def scan(*, list_ports: Callable[[], list[str]] | None = None, open_port: Callab
                 continue
             if identity is None:
                 log.info("scan: nothing answers on %s", port)
-            elif identity.split(";")[0].strip().upper() == "FLUKE 123":
-                found.append(Found("fluke123", port, identity))
+            elif (model := _addable_model_for(identity)) is not None:
+                found.append(Found(model, port, identity))
             else:
                 log.info("scan: %s is not a supported meter: %r", port, identity)
     return found

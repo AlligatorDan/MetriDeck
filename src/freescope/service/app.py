@@ -154,28 +154,31 @@ def _run_tray(service, log) -> bool:
 
 def _fake_fluke190_model() -> str | None:
     """Which simulated Fluke 190 `--fake` also serves, from FREESCOPE_FAKE_FLUKE190: `1` or `4` the
-    four-channel Series II, `2` the two-channel one (ruling R5), unset or empty none of them.
+    four-channel Series II, `2` the two-channel one (ruling R5), `199c` (any case) the Fluke 199C, unset or
+    empty none of them. The variable keeps its name from when the 190 was the only simulated extra meter.
 
     A 190 exists only like this: the instrument registry refuses the model (`MODELS[...].addable` is False), so
     the only way to meet one before the bench is a simulated slot on a simulated service, and the entry points
-    find it in what that service reports rather than in the file."""
+    find it in what that service reports rather than in the file. A 199C is addable, but this slot is the way a
+    test or a bench session without one reaches its simulated meter."""
     value = os.environ.get("FREESCOPE_FAKE_FLUKE190", "").strip()
     if not value:
         return None
     try:
-        return {"1": "fluke190", "4": "fluke190", "2": "fluke190-2ch"}[value]
+        return {"1": "fluke190", "4": "fluke190", "2": "fluke190-2ch", "199c": "fluke199c"}[value.lower()]
     except KeyError:
-        raise ValueError("FREESCOPE_FAKE_FLUKE190 must be 1 or 4 (the four-channel Series II) or 2 (the "
-                         "two-channel one), or left unset for no simulated Fluke 190") from None
+        raise ValueError("FREESCOPE_FAKE_FLUKE190 must be 1 or 4 (the four-channel Series II), 2 (the two-channel "
+                         "one) or 199C (the Fluke 199C), or left unset for no simulated extra meter") from None
 
 
 def _instruments(fake: bool) -> dict:
     """The instrument arguments of `ScopeService`. A real service has what the registry lists and rereads it
     when told to; a simulated one has the simulated scope and one simulated meter, whatever the registry says,
-    plus a simulated Fluke 190 for whoever asks for one (`_fake_fluke190_model`)."""
+    plus a simulated Fluke 190 or 199C for whoever asks for one (`_fake_fluke190_model`)."""
     if fake:
         from ..instruments.fluke.sim123 import fake_link
         from ..instruments.fluke.sim190 import fake_link as fake_190_link
+        from ..instruments.fluke.sim199c import fake_link as fake_199c_link
 
         model = _fake_fluke190_model()
         instruments = [HANTEK, InstrumentConfig("fluke123", "fluke123", "FAKE")]
@@ -183,8 +186,9 @@ def _instruments(fake: bool) -> dict:
         if model:
             # its own port name, because a service gives two meters on one port one slot: nothing opens this
             # one, but it has to be able to exist beside the simulated 123
-            instruments.append(InstrumentConfig(model, model, "FAKE190"))
-            fakes[model] = partial(fake_190_link, model=model)   # the 190 fake in the shape that model names
+            instruments.append(InstrumentConfig(model, model, "FAKE199C" if model == "fluke199c" else "FAKE190"))
+            # the simulated meter of that model: a 190 in the shape that model names, or the 199C
+            fakes[model] = fake_199c_link if model == "fluke199c" else partial(fake_190_link, model=model)
         return {"instruments": instruments,
                 # each slot gets the simulated meter of its own model, so a 190 slot is never answered with a
                 # 123 (which is what every Fluke slot used to get)
