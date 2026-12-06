@@ -39,6 +39,7 @@ from .test_instruments_page import StubCaptureTab  # noqa: E402
 
 FLUKE199C = InstrumentConfig("fluke199c", "fluke199c", "COM9")
 PAUSED = "Readings paused: TrendPlot is recording, and reading would stop it"
+SETTINGS_PAUSED = "Settings paused: TrendPlot is recording, and reading would stop it"
 DOWNLOAD_QUESTION = "Downloading stops the meter's TrendPlot recording. Download anyway?"
 
 
@@ -130,15 +131,16 @@ def test_the_199c_panel_is_on_the_instrument_list_and_its_add_dialog(qtbot, tmp_
 
 def test_a_refresh_on_a_recording_199c_shows_readings_paused_and_sends_nothing_to_stop_it(qtbot, rig):
     """The meter records a TrendPlot: the readings are paused, with the words the brief gives, and no error
-    is raised. Nothing the refresh sent ended the recording (`stopped_by` is None), and the settings and the
-    clock still came."""
+    is raised. Nothing the refresh sent ended the recording (`stopped_by` is None), and the clock still came.
+    The settings wait too (ruling P17: their QS would end the recording), so their table is empty and says so."""
     panel, port, worker = rig("trend")
     refresh(qtbot, panel, worker)
     assert not panel.paused_label.isHidden()
     assert panel.paused_label.text() == PAUSED
     assert port.stopped_by is None and port.recording
     assert panel.last_failure is None
-    assert len(panel.setting_values()) == 5
+    assert panel.settings_paused_label.text() == SETTINGS_PAUSED
+    assert panel.clock_label.text() != "Meter clock: not read yet"
     assert panel.clock_label.text() != "Meter clock: not read yet"
 
 
@@ -479,5 +481,147 @@ def test_a_held_override_is_released_at_once_when_the_download_is_declined(qtbot
         assert port.log[sent_before:] == ["IS"]         # the consent check's IS, and nothing after the No
         assert port.stopped_by is None and port.recording
         assert saved_logs(tmp_path) == []
+    finally:
+        close_overridden(worker, panel, driver)
+
+
+# ---- a Refresh on a recording 199C sends no QS, QM, QW or QP (final review I1, ruling P17) ---------------------
+
+def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings_paused(qtbot, rig):
+    """The Refresh checks the recording with IS first and then asks for nothing that would end it: no QS for the
+    settings, no QM or QW for the readings, no QP. The settings view says why it has no table, in the words the
+    readings use, with no error dialog; nothing the Refresh sent ended the recording."""
+    panel, port, worker = rig("trend")
+    refresh(qtbot, panel, worker)
+    sent = [line for line in port.log if line.split(" ")[0] in ("QS", "QM", "QW", "QP")]
+    assert sent == []
+    assert port.stopped_by is None and port.recording
+    assert not panel.settings_paused_label.isHidden()
+    assert panel.settings_paused_label.text() == SETTINGS_PAUSED
+    assert panel.last_failure is None
+
+
+def test_a_refresh_on_a_199c_that_stops_recording_reads_its_settings_again(qtbot, rig):
+    """Once the recording has stopped on the meter, the next Refresh reads the settings and hides the pause."""
+    panel, port, worker = rig("trend_stopped")
+    refresh(qtbot, panel, worker)
+    assert panel.settings_paused_label.isHidden()
+    assert len(panel.setting_values()) == 5
+
+
+# ---- an override held while the consent question is open (final review I2, ruling I2) ------------------------
+
+def question_with_poll(monkeypatch, qtbot, worker, driver, meter, answer, events_during: list, *, timeout_gen=False):
+    """A question that is answered only after a readings poll tick has run to its end while it is open, the way the
+    person's own time at the question does: the poll is the worker's own timer, started and stopped as the panel
+    drives it. `events_during` gets what the override did at that moment. With `timeout_gen` the override's keep
+    timer runs out while the question is open (its release is what `_on_override_timeout` does) before the answer."""
+    asked: list[str] = []
+    paused: list[str] = []
+    worker.readings_paused.connect(paused.append)
+
+    def question(*args, **kwargs):
+        asked.append(args[2])
+        before = len(paused)
+        driver.poll.emit(0.05)
+        try:
+            qtbot.waitUntil(lambda: len(paused) > before, timeout=10000)
+        finally:
+            driver.stop.emit()
+        events_during.append(list(meter.events))
+        if timeout_gen:
+            worker._on_override_timeout(worker._override_gen)    # the keep time runs out while the question waits
+        return answer
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    return asked
+
+
+class PollAndOverrideDriver(OverrideDriver):
+    """The override driver, and the poll's start and stop as the panel makes them."""
+
+    poll = Signal(float)
+    stop = Signal()
+
+
+def overridden_199c_polling(qtbot, library, tmp_path, mode: str):
+    """`overridden_199c`, with a poll driver as well, and the meter's override events kept after a release."""
+    panel, port, worker, meter, _ = overridden_199c(qtbot, library, tmp_path, mode)
+    driver = PollAndOverrideDriver()
+    driver.override.connect(worker.override)
+    driver.poll.connect(worker.poll_readings)
+    driver.stop.connect(worker.stop_polling)
+    return panel, port, worker, meter, driver
+
+
+def test_a_poll_tick_between_the_consent_question_and_yes_does_not_release_the_override(qtbot, library, tmp_path,
+                                                                                      monkeypatch):
+    """I2 (a): the question is open, a readings poll runs (the recording is paused, no QM is sent), and the override
+    is still held. Yes then runs the stopping download under it, and only that download lets it go."""
+    panel, port, worker, meter, driver = overridden_199c_polling(qtbot, library, tmp_path, "trend")
+    events_during: list = []
+    try:
+        driver.override.emit()
+        qtbot.waitUntil(lambda: meter.events == ["override"], timeout=10000)
+        asked = question_with_poll(monkeypatch, qtbot, worker, driver, meter, QMessageBox.StandardButton.Yes, events_during)
+        held_at_save: list[list[str]] = []
+        worker.trend_log_saved.connect(lambda _path: held_at_save.append(list(meter.events)))
+        panel.trend_log_button.click()
+        qtbot.waitUntil(lambda: bool(held_at_save), timeout=60000)
+        assert asked == [DOWNLOAD_QUESTION]
+        assert events_during == [["override"]]          # the poll tick did not let the override go
+        assert held_at_save == [["override"]]           # Yes ran under the override the question was waiting on
+        assert port.stopped_by is not None and not port.recording
+        qtbot.waitUntil(lambda: meter.events == ["override", "release"], timeout=10000)
+    finally:
+        close_overridden(worker, panel, driver)
+
+
+def test_a_poll_tick_between_the_consent_question_and_no_releases_the_override_only_on_no(qtbot, library, tmp_path,
+                                                                                         monkeypatch):
+    """I2 (b): the same poll tick while the question is open leaves the override held; No then lets it go, once, and
+    nothing more is sent to the meter that is still recording."""
+    panel, port, worker, meter, driver = overridden_199c_polling(qtbot, library, tmp_path, "trend")
+    events_during: list = []
+    released: list[bool] = []
+    worker.released.connect(lambda: released.append(True))
+    try:
+        driver.override.emit()
+        qtbot.waitUntil(lambda: meter.events == ["override"], timeout=10000)
+        asked = question_with_poll(monkeypatch, qtbot, worker, driver, meter, QMessageBox.StandardButton.No, events_during)
+        panel.trend_log_button.click()
+        qtbot.waitUntil(lambda: bool(released), timeout=10000)
+        assert asked == [DOWNLOAD_QUESTION]
+        assert events_during == [["override"]]
+        assert meter.events == ["override", "release"]
+        assert port.stopped_by is None and port.recording
+        assert [line for line in port.log if line.split(" ")[0] in ("QM", "QW")] == []
+    finally:
+        close_overridden(worker, panel, driver)
+
+
+def test_the_keep_time_running_out_while_the_question_is_open_releases_it_and_yes_runs_as_an_ordinary_download(
+        qtbot, library, tmp_path, monkeypatch):
+    """I2 (c): the override's keep time runs out while the question waits. The override is released then, and the
+    pending consent is cleared with it. A Yes after that is an ordinary download: it runs, it is not made to act as
+    if the override were still held, and it releases nothing more."""
+    panel, port, worker, meter, driver = overridden_199c_polling(qtbot, library, tmp_path, "trend")
+    events_during: list = []
+    try:
+        driver.override.emit()
+        qtbot.waitUntil(lambda: meter.events == ["override"], timeout=10000)
+        asked = question_with_poll(monkeypatch, qtbot, worker, driver, meter, QMessageBox.StandardButton.Yes,
+                                   events_during, timeout_gen=True)
+        held_at_save: list[list[str]] = []
+        worker.trend_log_saved.connect(lambda _path: held_at_save.append(list(meter.events)))
+        panel.trend_log_button.click()
+        qtbot.waitUntil(lambda: bool(held_at_save), timeout=60000)
+        assert asked == [DOWNLOAD_QUESTION]
+        assert events_during == [["override"]]
+        assert held_at_save == [["override", "release"]]   # the timer released it before Yes ran
+        assert port.stopped_by is not None and not port.recording
+        assert worker._consent_pending is False
+        assert meter.events == ["override", "release"]     # Yes did not release it a second time
+        assert len(saved_logs(tmp_path)) == 1
     finally:
         close_overridden(worker, panel, driver)

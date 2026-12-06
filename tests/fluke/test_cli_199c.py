@@ -482,3 +482,17 @@ def test_direct_takes_the_registry_entrys_port_not_the_service_reported_one(fake
     assert result.exit_code == 0, result.output
     assert opened == [("COM9", PROFILE_199C)], opened
     assert "FAKE199C" not in [name for name, _ in opened]
+
+
+# ---- trend stats: a 199C is told it has no statistics before anything is asked (final review C1) -------------
+
+def test_trend_stats_on_a_stopped_199c_says_it_has_no_statistics_and_asks_it_nothing(fake_199c):
+    """A 199C's readings are R1 and R2, with no TrendPlot statistics to read, and asking whether its TrendPlot is on
+    is a question it hears: `stats` says so first, and sends the meter no IS, QW or QM after its identity."""
+    links = fake_199c("trend_stopped")
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "stats")
+    assert result.exit_code != 0
+    assert "has no TrendPlot statistics to read" in result.output
+    assert "TrendPlot is not on" not in result.output
+    asked = [line for link in links for line in port_of(link).log if line.startswith(("IS", "QW", "QM", "QS"))]
+    assert asked == []

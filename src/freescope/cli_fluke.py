@@ -990,9 +990,12 @@ def _trend_statistics(meter: Fluke123) -> tuple[str, ...]:
 def stats(ctx, meter: Fluke123):
     """TrendPlot's maximum, average and minimum of each input, and when they happened (the times are
     seconds since midnight on the meter's clock)."""
+    # A 199C has no statistics to ask for, and asking whether its TrendPlot is on is a question it hears: it is told
+    # so first, before the meter is asked anything. A 123 and a 190 keep the order they always had.
+    early = _trend_statistics(meter) if meter.profile.queries_stop_recording else None
     if not meter.trend_active():
         raise ProtocolError("TrendPlot is not on")
-    _show_readings(ctx, meter.readings(_trend_statistics(meter)))
+    _show_readings(ctx, meter.readings(early if early is not None else _trend_statistics(meter)))
 
 
 # ---- screen --------------------------------------------------------------------------------------------

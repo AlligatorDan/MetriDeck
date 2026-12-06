@@ -195,6 +195,12 @@ class FlukePanel(QWidget):
         self.paused_label.setWordWrap(True)
         self.paused_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.paused_label.hide()
+        # the settings wait the same way while a 199C's TrendPlot records (`SETTINGS_PAUSED`; ruling P17)
+        self.settings_paused_label = QLabel()
+        self.settings_paused_label.setTextFormat(Qt.PlainText)
+        self.settings_paused_label.setWordWrap(True)
+        self.settings_paused_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.settings_paused_label.hide()
         self.settings_heading = QLabel("Settings")
         if not self.model.decodable_setup:
             self.settings_heading.setText("Settings (not decoded for this meter)")
@@ -265,6 +271,7 @@ class FlukePanel(QWidget):
         controls.addWidget(self.status_label)
         controls.addWidget(self.held_label)
         controls.addWidget(self.paused_label)
+        controls.addWidget(self.settings_paused_label)
         row = QHBoxLayout()
         row.addWidget(self.refresh_button)
         row.addWidget(self.raw_setup_button)
@@ -333,6 +340,8 @@ class FlukePanel(QWidget):
             self.worker.trend.connect(self._on_trend)   # decodes no setup of its own (review I1)
         if hasattr(self.worker, "readings_paused"):     # a 199C's readings wait while its TrendPlot records
             self.worker.readings_paused.connect(self._on_readings_paused)
+        if hasattr(self.worker, "settings_paused"):     # and its settings, which it asks no QS about
+            self.worker.settings_paused.connect(self._on_settings_paused)
         if hasattr(self.worker, "done"):
             self.worker.done.connect(self._on_worker_done)
         # a TrendPlot download is a worker job like any other: its path and anything the meter's clock has
@@ -739,6 +748,7 @@ class FlukePanel(QWidget):
             # this meter's setup is not decoded, so there is nothing to show as decoded: a 123's table
             # wording on a Series II would be a made-up reading of another meter's bytes
             return
+        self.settings_paused_label.hide()     # the settings came back: the meter is not recording them away
         self._settings = {str(key): str(value) for key, value in settings.items()}
         self.settings_table.clearContents()
         self.settings_table.setRowCount(len(self._settings))
@@ -790,6 +800,13 @@ class FlukePanel(QWidget):
         no dialog, no disconnect, and the next Refresh tries again."""
         self.paused_label.setText(why)
         self.paused_label.setVisible(True)
+
+    @Slot(str)
+    def _on_settings_paused(self, why: str) -> None:
+        """The settings wait: the meter is recording a TrendPlot, and a QS would end it. Not an error, as for the
+        readings: no dialog, and the next Refresh tries again. The table keeps the settings read before."""
+        self.settings_paused_label.setText(why)
+        self.settings_paused_label.setVisible(True)
 
     @Slot(bool)
     def _on_trend(self, active: bool) -> None:

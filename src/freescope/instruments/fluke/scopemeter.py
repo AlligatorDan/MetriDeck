@@ -597,17 +597,10 @@ class FlukeScopeMeter:
         if probe == "qw_admin":
             return self._admin_block(self.profile.trend_trace[self.profile.inputs[0]]).is_trend
         if probe == "is_recording":
-            # The 199C says it outright in its status word, asked without a QM or QW, which would end a recording.
-            # Only a meter that is not recording is asked for its record: a refusal then means there is none.
-            if self._word("IS") & _RECORDING:
-                return True
-            first_trend = next(iter(self.profile.trend_trace.values()))
-            try:
-                return self._admin_block(first_trend).is_trend
-            except FlukeRejected as e:
-                if e.ack != _NOT_AVAILABLE:
-                    raise
-                return False
+            # The 199C says it outright in its status word (IS bit 4), and that is all this asks: a `QW` header probe
+            # would end a recording a meter is making, and a stopped record is found by the download itself, which
+            # takes one slot or none (`datalog.trend._records`). So a stopped record reads False here.
+            return bool(self._word("IS") & _RECORDING)
         if probe != "qm13":
             raise self._not_supported(f"the {probe!r} TrendPlot probe")
         statistic = next((name for name in self.profile.reading_fields
@@ -804,12 +797,9 @@ class FlukeScopeMeter:
         if self.profile.framing not in WAVEFORM_FRAMINGS:
             raise self._not_supported(f"the {self.profile.framing!r} block framing")
         parts = {",S": ("administration",), ",V": ("sample",)}.get(part, ("administration", "sample"))
-        if not allow_stop:
-            self._check_not_recording(f"QW {number}{part}")
-        # A 123 that is busy re-acquiring refuses a good QW, then accepts it.
-        # A guarded query is never resent: see `_line` and `_no_resend`.
-        payload = self._link.exchange(f"QW {number}{part}", Reply.BLOCKS,
-                                      retry_rejected=not self.profile.queries_stop_recording)
+        # A 123 that is busy re-acquiring refuses a good QW, then accepts it. A guarded QW (a 199C's) is sent once:
+        # `_query` never resends it (see `SerialLink._transact`).
+        payload = self._query(f"QW {number}{part}", Reply.BLOCKS, retry_rejected=True, allow_stop=allow_stop)
         admin_data, sample_data = split_waveform(payload, framing=self.profile.framing, parts=parts)
         admin = decode_admin(admin_data, framing=self.profile.framing) if admin_data is not None else None
         if admin is not None:
@@ -847,8 +837,7 @@ class FlukeScopeMeter:
         """The meter's screen as a (height x width) bool image, True = ink, its size from the profile.
         The transfer takes about 20 s."""
         fmt, width, height = self.profile.screen
-        return decode_epson(self._link.exchange(f"QP {fmt},0", Reply.SCREEN, retry_rejected=True),
-                            width, height)
+        return decode_epson(self._query(f"QP {fmt},0", Reply.SCREEN, retry_rejected=True), width, height)
 
     def save_screenshot(self, path: str | Path) -> Path:
         """Save the screen as a PNG, adding ".png" to a name without it, and return the file's path.
@@ -867,7 +856,7 @@ class FlukeScopeMeter:
         """The present setup, or the one stored in a register this model has."""
         command = "QS" if register is None else f"QS {self._register(register, self.profile.qs_registers)}"
         try:
-            raw = self._link.exchange(command, Reply.SETUP, retry_rejected=True)
+            raw = self._query(command, Reply.SETUP, retry_rejected=True)
         except FlukeRejected as e:
             # On the bench every empty register answered acknowledge 2 with error word 0. Any other word is a
             # different refusal and keeps the meter's own explanation.
@@ -1075,10 +1064,23 @@ class FlukeScopeMeter:
                 "goes to HOLD). Stop the recording on the meter first, or download the recording with "
                 "stop_recording=True")
 
-    # A resend after a pause (the link's retries, which also resend after an unanswered command) is a second
-    # request that `_check_not_recording` never saw: on a meter whose query ends a recording (`queries_stop_recording`)
-    # a QM or QW is sent once, after its check, and a refusal or silence is reported rather than resent. The 123 and
-    # the 190 keep their retries.
+    def _query(self, command: str, reply: Reply, *, retry_rejected: bool = True, allow_stop: bool = False) -> bytes:
+        """One request that the guard covers (`QM`, `QW`, `QS`, `QP`): sent to every meter as it always was, and on a
+        meter whose query ends a TrendPlot recording (`queries_stop_recording`) checked and sent as one operation.
+
+        The check (`IS`) and the request go out inside `hold()`, so through the service no other program's command can
+        come between them; on a direct link nothing else can. The request itself is sent once: a refused or unanswered
+        one is reported, never resent, because a resend would be a second request the check did not see (`SerialLink.
+        _transact` resends only when `retry_rejected` is set, and the guard turns it off). `allow_stop` is for a
+        download the caller has said may end the recording; nothing else passes it. What remains is the front panel,
+        which can start a recording between the check and the request: `hold()` makes the gap as small as the transport
+        allows, and it cannot close it."""
+        if not self.profile.queries_stop_recording:
+            return self._link.exchange(command, reply, retry_rejected=retry_rejected)
+        with self.hold():
+            if not allow_stop:
+                self._check_not_recording(command)
+            return self._link.exchange(command, reply, retry_rejected=False)
 
     def _do(self, command: str) -> None:
         self._link.exchange(command, Reply.ACK)
@@ -1087,10 +1089,7 @@ class FlukeScopeMeter:
         # Every query here only reads, and a real 123 now and then refuses one (ack 1) that it then
         # accepts, so retrying is safe and the default. ST is the exception: asking again would clear it.
         if command.split(" ", 1)[0] == "QM":
-            self._check_not_recording(command)
-            # A guarded query is never resent by the link either: the check above is made once, and a resend
-            # after a pause would be a second request the check did not see (`_no_resend`).
-            retry_rejected = retry_rejected and not self.profile.queries_stop_recording
+            return self._query(command, Reply.LINE, retry_rejected=retry_rejected).decode("ascii", "replace")
         return self._link.exchange(command, Reply.LINE, retry_rejected=retry_rejected).decode("ascii", "replace")
 
     def _word(self, command: str) -> int:

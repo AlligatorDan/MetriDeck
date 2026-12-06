@@ -33,6 +33,9 @@ POLL_MIN_MS = 50                     # a readings poll may not spin
 # (`FlukeProfile.queries_stop_recording`), so the numbers wait for the recording to stop, or for a download the
 # person has said may stop it.
 READINGS_PAUSED = "Readings paused: TrendPlot is recording, and reading would stop it"
+# The same for the settings: a 199C's `QS` is a question its recording would stop too (ruling P17), so the settings
+# wait while it records, and the panel says so in place of the table.
+SETTINGS_PAUSED = "Settings paused: TrendPlot is recording, and reading would stop it"
 
 # A meter's slot says this when the service it belongs to is going away (`service/slots.py`). Like the shared
 # outage rule of `ScopeWorker`, it means: the connection is finished, the next call makes a new one.
@@ -198,6 +201,7 @@ class FlukeWorker(QObject):
                                              # that decodes no setup (a Fluke 190 Series II) answers that
                                              # question itself, on each Refresh (review I1)
     readings_paused = Signal(str)            # the readings wait: a 199C's TrendPlot is recording (`READINGS_PAUSED`)
+    settings_paused = Signal(str)            # the settings wait the same way (`SETTINGS_PAUSED`)
     download_needs_consent = Signal(str, str)  # a 199C's download would end a recording: the channels and folder,
                                                # which the panel asks the person about before it sends them on
     screenshot_saved = Signal(str)
@@ -257,6 +261,7 @@ class FlukeWorker(QObject):
         self._override_meter: Fluke123 | None = None
         self._override_gen = 0               # generation per override grant; stops/timeouts match only current
         self._override_job = 0               # the action that took the meter; the next one lets it go
+        self._consent_pending = False        # a download's "end the recording?" question is open (ruling I2)
         self._waiting_for_lock = False
         self._overridden_wait = False
         self._override_timer: QTimer | None = None
@@ -533,7 +538,9 @@ class FlukeWorker(QObject):
         finally:
             with self._state_lock:
                 self._waiting_for_lock = False
-                release_override = self._override_held and job != self._override_job
+                # While the consent question is open the override is kept for the download it was taken for (ruling I2):
+            # no other job, a poll tick included, lets it go
+            release_override = self._override_held and job != self._override_job and not self._consent_pending
             if busy:
                 self._emit(self.busy, False)
             # an override is for one action: this job was the action it was granted for, or the next one
@@ -609,13 +616,27 @@ class FlukeWorker(QObject):
             meter = self._ensure()
             self._emit(self.identity, meter.identity)
             if self.model.decodable_setup:
-                self._emit(self.settings, meter.settings())
+                self._read_settings(meter)
             else:
                 self._emit(self.trend, _trend_recording(meter))
             self._read_numbers(meter)
             self._emit(self.clock, meter.clock())
             self._note_held(meter)
         self._run(act, name="refresh")
+
+    def _read_settings(self, meter) -> None:
+        """The meter's decoded settings, or `SETTINGS_PAUSED` while a 199C's TrendPlot records. The recording is asked
+        of IS first, so a Refresh sends no `QS` to a recording meter; a recording that starts after that check is
+        refused by the meter layer's guard, and is said the same way. Neither is an error."""
+        if self._stops_recording and _recording_now(meter):
+            self._emit(self.settings_paused, SETTINGS_PAUSED)
+            return
+        try:
+            settings = meter.settings()
+        except RecordingWouldStop:
+            self._emit(self.settings_paused, SETTINGS_PAUSED)
+            return
+        self._emit(self.settings, settings)
 
     def _read_numbers(self, meter) -> None:
         """The meter's readings, or `READINGS_PAUSED` while its TrendPlot records and a reading would end it. A 199C
@@ -770,7 +791,10 @@ class FlukeWorker(QObject):
     @Slot(str, str)
     def save_trend_log_stopping(self, channels: str, folder: str) -> None:
         """`save_trend_log` for a download the person has agreed may end a 199C's recording (the answer to
-        `download_needs_consent`). Only this request passes `stop_recording`."""
+        `download_needs_consent`). Only this request passes `stop_recording`. The question is answered, so it is no longer
+        pending: an override still held now is the download's own, and this download lets it go when it ends."""
+        with self._state_lock:
+            self._consent_pending = False
         self._save_trend_log(channels, folder, stop_recording=True)
 
     def _save_trend_log(self, channels: str, folder: str, *, stop_recording: bool) -> None:
@@ -799,6 +823,7 @@ class FlukeWorker(QObject):
         taken for: that action is the download the person may answer Yes to, so an override held now passes on to
         the next job, and `_run` lets it go when that job is over. `download_declined` lets it go on No."""
         with self._state_lock:
+            self._consent_pending = True
             if self._override_held:
                 self._override_job = self._job_seq
         self._emit(self.download_needs_consent, str(channels), str(folder))
@@ -807,6 +832,8 @@ class FlukeWorker(QObject):
     def download_declined(self) -> None:
         """The person answered No to a download that would end a recording. Nothing more is sent, and an override
         held for that download is let go at once, not left to its keep time."""
+        with self._state_lock:
+            self._consent_pending = False
         self._release_override()
 
     @Slot()
@@ -899,6 +926,9 @@ class FlukeWorker(QObject):
             release_gen = self._override_gen
             self._override_held = False
             meter, self._override_meter = self._override_meter, None
+            # the override the question was waiting on is gone: the question is cleared with it, so a Yes that comes
+            # later runs as an ordinary download and does not act as if the override were still held (ruling I2)
+            self._consent_pending = False
         if self._override_timer is not None:
             if QThread.currentThread() is self._override_timer.thread():
                 self._ctrl.stop_override_timer(release_gen)

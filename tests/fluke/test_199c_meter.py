@@ -101,8 +101,11 @@ def test_trend_active_in_a_recording_sends_no_query_and_ends_nothing():
     assert port.recording is True and port.stopped_by is None
 
 
-def test_trend_active_is_true_for_a_stopped_record_and_false_off_trendplot():
-    assert FlukeScopeMeter(sim199c.fake_link(mode="trend_stopped")).trend_active() is True
+def test_trend_active_is_true_only_while_recording_and_false_for_a_stopped_record_and_off_trendplot():
+    # Ruling P18 (final review C1/I5): the 199C's probe is IS bit 4 alone. A stopped record is found by the download,
+    # not by a QW header probe, so a stopped record reads False here (this test used to pin True).
+    assert FlukeScopeMeter(sim199c.fake_link(mode="trend")).trend_active() is True
+    assert FlukeScopeMeter(sim199c.fake_link(mode="trend_stopped")).trend_active() is False
     assert FlukeScopeMeter(sim199c.fake_link(mode="scope")).trend_active() is False
     assert FlukeScopeMeter(sim199c.fake_link(mode="meter")).trend_active() is False
 
