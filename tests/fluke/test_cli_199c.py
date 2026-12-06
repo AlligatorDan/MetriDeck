@@ -514,7 +514,12 @@ def test_top_level_direct_dash_i_199c_opens_its_registered_port_with_its_own_pro
         opened.append((name, kwargs.get("profile")))
         return real(name, open_port=lambda *args, **kw: port, **kwargs)
 
+    def no_real_port(name, *args, **kwargs):
+        raise AssertionError(f"a real serial port was opened: {name}")
+
     monkeypatch.setattr(cli_fluke, "SerialLink", serial_link)
+    # any other route (the 123's own connect included) fails here, before the operating system is asked for COM9
+    monkeypatch.setattr(link_module, "_open_serial", no_real_port)
     csv_path = tmp_path / "scope.csv"
     result = run_cli("-i", "fluke199c", "--direct", "capture", "--csv", str(csv_path))
     assert result.exit_code == 0, result.output

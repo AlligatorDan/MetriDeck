@@ -539,13 +539,16 @@ class FlukeWorker(QObject):
             with self._state_lock:
                 self._waiting_for_lock = False
                 # While the consent question is open the override is kept for the download it was taken for (ruling I2):
-            # no other job, a poll tick included, lets it go
-            release_override = self._override_held and job != self._override_job and not self._consent_pending
+                # no other job, a poll tick included, lets it go. The decision is taken under the lock the control
+                # thread grants an override under, and names that override's generation, so an override granted
+                # after this job was decided on stays with the job it was granted for.
+                release_override = self._override_held and job != self._override_job and not self._consent_pending
+                release_gen = self._override_gen
             if busy:
                 self._emit(self.busy, False)
             # an override is for one action: this job was the action it was granted for, or the next one
             if release_override:
-                self._release_override()
+                self._release_override(release_gen)
 
     def _failure(self, e: Exception) -> None:
         if isinstance(e, Cancelled) or self._stopping.is_set():
