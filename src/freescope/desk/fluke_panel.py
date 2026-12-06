@@ -797,9 +797,16 @@ class FlukePanel(QWidget):
     @Slot(str)
     def _on_readings_paused(self, why: str) -> None:
         """The readings wait: the meter is recording a TrendPlot, and a reading would end it. Not an error:
-        no dialog, no disconnect, and the next Refresh tries again."""
+        no dialog, no disconnect, and the next Refresh tries again. The numbers in the table are the ones read
+        before the pause, not the meter's now, so they are cleared until the next successful read (review M2)."""
         self.paused_label.setText(why)
         self.paused_label.setVisible(True)
+        self._readings = {}
+        for row in range(self.readings_table.rowCount()):
+            for column in range(1, self.readings_table.columnCount()):
+                item = self.readings_table.item(row, column)
+                if item is not None:
+                    item.setText("")
 
     @Slot(str)
     def _on_settings_paused(self, why: str) -> None:

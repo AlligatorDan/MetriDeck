@@ -144,7 +144,9 @@ class TrendRecord:
     meter_start: datetime | None
     minimum: np.ndarray             # float; NaN (at both ends) where the meter has no value
     maximum: np.ndarray
-    meter_stamp: datetime | None = None     # the record's own stamp: the time of its newest pair
+    # The record's raw stamp, as the meter sent it. Which step it marks (the first or the newest) depends on the
+    # profile's `trend_stamp`; `meter_start` is the first step's time worked out from it, where the model allows that.
+    meter_stamp: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -1070,11 +1072,11 @@ class FlukeScopeMeter:
 
         The check (`IS`) and the request go out inside `hold()`, so through the service no other program's command can
         come between them; on a direct link nothing else can. The request itself is sent once: a refused or unanswered
-        one is reported, never resent, because a resend would be a second request the check did not see (`SerialLink.
-        _transact` resends only when `retry_rejected` is set, and the guard turns it off). `allow_stop` is for a
-        download the caller has said may end the recording; nothing else passes it. What remains is the front panel,
-        which can start a recording between the check and the request: `hold()` makes the gap as small as the transport
-        allows, and it cannot close it."""
+        one is reported, never resent, because a resend would be a second request the check did not see. The link
+        resends only when `retry_rejected` is set (`SerialLink._transact`), and the guard turns that off. `allow_stop`
+        is for a download the caller has said may end the recording; nothing else passes it. What remains is the front
+        panel, which can start a recording between the check and the request: `hold()` makes the gap as small as the
+        transport allows, and it cannot close it."""
         if not self.profile.queries_stop_recording:
             return self._link.exchange(command, reply, retry_rejected=retry_rejected)
         with self.hold():

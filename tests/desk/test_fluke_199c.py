@@ -625,3 +625,18 @@ def test_the_keep_time_running_out_while_the_question_is_open_releases_it_and_ye
         assert len(saved_logs(tmp_path)) == 1
     finally:
         close_overridden(worker, panel, driver)
+
+
+def test_readings_that_pause_stop_showing_the_numbers_read_before(qtbot, rig):
+    """Review M2: a Refresh reads the two readings; then the meter starts recording and the next Refresh pauses them.
+    The table must not keep those numbers beside the pause notice as if they were the meter's now: they go until the
+    next successful read."""
+    panel, port, worker = rig("trend_stopped")
+    refresh(qtbot, panel, worker)
+    shown = [panel.readings_table.item(row, 1).text() for row in range(panel.readings_table.rowCount())]
+    assert all(shown), shown                              # numbers came back on a stopped meter
+    port.recording = True                                 # the person starts TrendPlot on the meter
+    refresh(qtbot, panel, worker)
+    assert panel.paused_label.text() == PAUSED
+    after = [panel.readings_table.item(row, 1).text() for row in range(panel.readings_table.rowCount())]
+    assert after == ["" for _ in shown], after
