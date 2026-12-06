@@ -1,0 +1,270 @@
+"""`freescope-cli fluke trend ...` and the logs for the Fluke 199C (Task 5): its TrendPlot channels are R1 and R2,
+`--stop-recording` is the only way a recording is downloaded, the download summary's first step is the stamp
+the 199C puts there, and a log that reads a recording 199C keeps recording.
+
+Nothing here touches a serial port, a real meter, the user's instrument registry or a real FreeScope service:
+the meters are `sim199c.fake_link`, the registry is the empty one `tests/fluke/conftest.py` points every test at,
+and the one service a test needs is a `ScopeService` of its own, in this process, on a simulated 199C, stopped
+again at teardown."""
+from __future__ import annotations
+
+import csv
+import json
+import os
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from freescope.cli import main as cli_main
+from freescope.datalog.trend import split_channel_names
+from freescope.instruments.fluke import link as link_module
+from freescope.instruments.fluke import sim199c
+from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+from freescope.instruments.fluke.sim199c import FakeFluke199CPort
+
+_FAKE190_ENV = "FREESCOPE_FAKE_FLUKE190"
+_RECORD_ROWS = 1825                 # the recorded TrendPlot of readings 1 and 2: 1825 steps (fixtures/199c/README.md)
+
+
+@pytest.fixture(autouse=True)
+def no_meter_pauses(monkeypatch):
+    """The pauses a real meter needs, switched off: the simulated one answers as soon as it is asked."""
+    for name in ("_PAUSE_S", "_CHAR_GAP_S", "_SETTLE_S", "_STATUS_PAUSE_S"):
+        monkeypatch.setattr(link_module, name, 0.0)
+    monkeypatch.setattr(link_module, "_RETRY_PAUSES_S", (0.0, 0.0, 0.0))
+
+
+@pytest.fixture
+def fake_199c(monkeypatch):
+    """A FreeScope service of this test's own, serving a simulated 199C in `mode` (`sim199c.fake_link`'s mode:
+    "trend" is recording, "trend_stopped" is not, "scope" has no record). It is the slot
+    `FREESCOPE_FAKE_FLUKE190=199c` gives `freescope-service --fake`, so `-i fluke199c` reaches it the way a
+    configured meter is reached. `make(mode)` returns the list every simulated link the service opens is put in,
+    so a test can read `link._port.stopped_by` after the command has run."""
+    from freescope.desk import config as desk_config
+    from freescope.fake import FakeTransport
+    from freescope.service import app as service_app
+    from freescope.service import launch
+    from freescope.service.endpoint import service_dir
+    from freescope.service.server import ScopeService
+
+    def refuse_start(*args, **kwargs):
+        raise AssertionError("a test tried to start a FreeScope service of its own")
+
+    monkeypatch.setattr(launch, "start_service", refuse_start)
+    monkeypatch.setenv(_FAKE190_ENV, "199c")
+    home = Path(os.environ["FREESCOPE_INSTRUMENTS"]).parent
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
+    monkeypatch.setattr(desk_config, "documents_dir", lambda: home / "Documents")
+
+    started: list = []
+
+    def make(mode: str = "scope") -> list:
+        links: list = []
+        real = sim199c.fake_link
+
+        def served(**kwargs):
+            link = real(mode=mode)
+            links.append(link)
+            return link
+
+        monkeypatch.setattr(sim199c, "fake_link", served)
+        arguments = service_app._instruments(fake=True)
+        service = ScopeService(lambda resource, ms: FakeTransport(), idle_s=None, endpoint_dir=service_dir(),
+                               **arguments)
+        service.start()
+        started.append(service)
+        return links
+
+    try:
+        yield make
+    finally:
+        for service in started:
+            service.stop()
+
+
+def run_cli(*args):
+    """`freescope-cli`, in this process, against the service the test started."""
+    return CliRunner().invoke(cli_main, list(args))
+
+
+def port_of(link):
+    return link._port
+
+
+# ---- split_channel_names -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, names, expected", [
+    ("AB", ("A", "B"), ("A", "B")),
+    ("ab", ("A", "B"), ("A", "B")),
+    ("A", ("A", "B"), ("A",)),
+    ("B", ("A", "B"), ("B",)),
+    ("R1R2", ("R1", "R2"), ("R1", "R2")),
+    ("r1,r2", ("R1", "R2"), ("R1", "R2")),
+    ("R2", ("R1", "R2"), ("R2",)),
+    ("R1", ("R1", "R2"), ("R1",)),
+    ("ABCD", ("A", "B", "C", "D"), ("A", "B", "C", "D")),
+    ("bc", ("A", "B", "C", "D"), ("B", "C")),
+])
+def test_split_channel_names_reads_names_in_the_meters_order(text, names, expected):
+    assert split_channel_names(text, names) == expected
+
+
+@pytest.mark.parametrize("text, names", [
+    ("BA", ("A", "B")),              # out of the meter's order
+    ("AA", ("A", "B")),              # a repeat
+    ("R1R1", ("R1", "R2")),
+    ("R2R1", ("R1", "R2")),
+    ("R3", ("R1", "R2")),            # not a channel of this meter
+    ("A", ("R1", "R2")),
+    ("", ("A", "B")),
+    (",", ("A", "B")),
+])
+def test_split_channel_names_refuses_what_is_not_a_channel_list(text, names):
+    with pytest.raises(ValueError, match="channels must be"):
+        split_channel_names(text, names)
+
+
+def test_split_channel_names_says_the_names_it_has():
+    with pytest.raises(ValueError) as refused:
+        split_channel_names("R3", ("R1", "R2"))
+    assert str(refused.value) == """channels must be "R1", "R2" or "R1R2", not 'R3'"""
+
+
+# ---- the 199C through `-i` ------------------------------------------------------------------------------
+
+def test_dash_i_reaches_the_199c_the_service_serves(fake_199c):
+    """`-i fluke199c fluke trend download R1` is a command to the simulated 199C, not to a 123 nor to nothing:
+    the link the service opened is the 199C's own port, and its profile names R1 and R2."""
+    links = fake_199c("scope")
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "R1")
+    assert result.exit_code == 2, result.output                    # no TrendPlot is on in scope mode
+    assert "Fluke QW 11 rejected" in result.stderr, result.stderr  # the 199C itself refused reading 1's record
+    assert "names no channel" not in result.stderr, result.stderr
+    assert links and isinstance(port_of(links[0]), FakeFluke199CPort)
+
+
+# ---- trend download R1 / R2 ----------------------------------------------------------------------------
+
+def test_stop_recording_downloads_the_recording_of_reading_one(fake_199c, tmp_path):
+    """`trend download R1 --stop-recording --csv x.csv` on a recording 199C writes the whole record: the
+    header and 1825 steps, and the recording is ended by the download, as asked."""
+    links = fake_199c("trend")
+    out = tmp_path / "x.csv"
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "R1", "--stop-recording", "--csv", str(out))
+    assert result.exit_code == 0, result.output
+    with open(out, newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    assert len(rows) - 1 == _RECORD_ROWS, len(rows)
+    assert rows[0][0] == "time_s"
+    assert port_of(links[0]).stopped_by is not None               # the download is what ended it
+
+
+def test_without_stop_recording_a_recording_199c_is_refused_and_not_stopped(fake_199c, tmp_path):
+    """Without `--stop-recording` the refusal says why, and what to add, and the meter's recording goes on."""
+    links = fake_199c("trend")
+    out = tmp_path / "x.csv"
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "R1", "--csv", str(out))
+    assert result.exit_code == 2, result.output
+    assert "--stop-recording" in result.stderr, result.stderr
+    assert "is recording a TrendPlot" in result.stderr, result.stderr
+    assert "(add --stop-recording to download it anyway; the recording ends)" in result.stderr, result.stderr
+    assert port_of(links[0]).stopped_by is None
+    assert port_of(links[0]).recording is True
+    assert not out.exists()
+
+
+def test_a_stopped_199c_downloads_without_stop_recording(fake_199c, tmp_path):
+    """A recording that has ended needs no word from the user: nothing is ended, so nothing is refused."""
+    links = fake_199c("trend_stopped")
+    out = tmp_path / "x.csv"
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "R2", "--csv", str(out))
+    assert result.exit_code == 0, result.output
+    assert port_of(links[0]).stopped_by is None
+
+
+def test_trend_download_a_on_a_199c_names_its_channels(fake_199c):
+    fake_199c("trend")
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "A")
+    assert result.exit_code == 2, result.output
+    assert "R1" in result.stderr and "R2" in result.stderr, result.stderr
+    assert "'A'" in result.stderr, result.stderr
+
+
+def test_trend_download_help_names_the_199c_channels(fake_199c):
+    fake_199c("trend")
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "--help")
+    assert result.exit_code == 0, result.output
+    assert "[R1|R2]" in result.stdout, result.stdout
+    assert "R1|R2|R1R2" in result.stdout, result.stdout
+    assert "--stop-recording" in result.stdout, result.stdout
+
+
+def test_the_199c_summary_gives_the_newest_pair_from_the_first_step(fake_199c):
+    """The 199C's stamp marks the first step, so the newest pair is the first plus pairs-1 steps; the summary
+    says both, as the meter's own times."""
+    fake_199c("trend")
+    record = FlukeScopeMeter(sim199c.fake_link(mode="trend")).trend("R1", stop_recording=True)
+    pairs = len(record.minimum)
+    newest = record.meter_start + timedelta(seconds=(pairs - 1) * record.step_s)
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "R1", "--stop-recording")
+    assert result.exit_code == 0, result.output
+    assert (f"  meter clock: first pair {record.meter_start.isoformat()}, newest pair {newest.isoformat()}"
+            in result.stdout), result.stdout
+
+
+# ---- --log ---------------------------------------------------------------------------------------------
+
+def test_log_of_both_readings_with_stop_recording_writes_both_channels(fake_199c, tmp_path):
+    links = fake_199c("trend")
+    out = tmp_path / "logs"
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "--log", "R1R2", "--stop-recording",
+                     "--out", str(out))
+    assert result.exit_code == 0, result.output
+    csvs = list(out.glob("*.csv"))
+    assert len(csvs) == 1, list(out.iterdir())
+    header = csvs[0].read_text(encoding="utf-8").splitlines()[0].split(",")
+    assert any(".R1." in column for column in header), header
+    assert any(".R2." in column for column in header), header
+    assert port_of(links[0]).stopped_by is not None
+    sidecar = json.loads(csvs[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert set(sidecar["channels"]) == {"R1", "R2"}
+    assert sidecar["channels"]["R1"]["unit"] and sidecar["channels"]["R1"]["step_s"] == 0.2
+
+
+def test_log_without_stop_recording_is_refused_and_writes_nothing(fake_199c, tmp_path):
+    links = fake_199c("trend")
+    out = tmp_path / "logs"
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "--log", "R1R2", "--out", str(out))
+    assert result.exit_code == 2, result.output
+    assert "--stop-recording" in result.stderr, result.stderr
+    assert port_of(links[0]).stopped_by is None
+    assert not out.exists() or not list(out.iterdir())
+
+
+def test_the_log_channel_names_are_read_in_the_meters_order(fake_199c, tmp_path):
+    fake_199c("trend")
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "--log", "R2R1", "--stop-recording",
+                     "--out", str(tmp_path))
+    assert result.exit_code == 2, result.output
+    assert "R1" in result.stderr and "R2" in result.stderr, result.stderr
+
+
+# ---- logs reading a 199C ----------------------------------------------------------------------------------
+
+def test_a_log_reading_a_recording_199c_keeps_it_recording_and_says_why(fake_199c, tmp_path):
+    """`log --read fluke199c:R1` on a 199C that is recording: every `QM` the log sends is refused by the
+    meter's guard, the row says why, and the recording is never stopped (`stopped_by` stays None)."""
+    links = fake_199c("trend")
+    out = tmp_path / "logs"
+    result = run_cli("log", "--read", "fluke199c:R1", "--rows", "1", "--out", str(out))
+    assert port_of(links[0]).stopped_by is None
+    assert port_of(links[0]).recording is True
+    assert result.exit_code == 0, result.output               # a refused sample is a blank row, not a failed log
+    assert "warning row 0 fluke199c.R1: Fluke 199C is recording a TrendPlot" in result.output, result.output
+    assert "RecordingWouldStop" not in result.output          # a message, not a traceback or a class name
+    journal = next(out.glob("*.events.jsonl")).read_text(encoding="utf-8")
+    assert '"kind": "error"' in journal and "is recording a TrendPlot" in journal, journal
+
