@@ -521,7 +521,10 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                                        else records[channel].meter_stamp.isoformat(),
                                        **({} if records[channel].meter_start is not None else {"times": "relative"})}
                              for channel in wanted},
-                "time_source": "relative" if no_absolute is not None else "pc" if synced else "meter",
+                # a log with no exported grid that has a timestamp claims no clock, as a Series II's does
+                "time_source": "relative" if no_absolute is not None or not any(
+                    records[channel].meter_start is not None for channel in wanted)
+                else "pc" if synced else "meter",
                 "time_reason": reason,
                 **({} if no_absolute is None else {"time_note": no_absolute}),
                 "meter_minus_pc_s": meter_minus_pc_s,

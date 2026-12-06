@@ -19,6 +19,7 @@ from click.testing import CliRunner
 
 from freescope.cli import main as cli_main
 from freescope.datalog.trend import split_channel_names
+from freescope.instruments.fluke import Fluke123
 from freescope.instruments.fluke import link as link_module
 from freescope.instruments.fluke import sim199c
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
@@ -36,13 +37,12 @@ def no_meter_pauses(monkeypatch):
     monkeypatch.setattr(link_module, "_RETRY_PAUSES_S", (0.0, 0.0, 0.0))
 
 
-@pytest.fixture
-def fake_199c(monkeypatch):
-    """A FreeScope service of this test's own, serving a simulated 199C in `mode` (`sim199c.fake_link`'s mode:
-    "trend" is recording, "trend_stopped" is not, "scope" has no record). It is the slot
-    `FREESCOPE_FAKE_FLUKE190=199c` gives `freescope-service --fake`, so `-i fluke199c` reaches it the way a
-    configured meter is reached. `make(mode)` returns the list every simulated link the service opens is put in,
-    so a test can read `link._port.stopped_by` after the command has run."""
+def _serve_fakes(monkeypatch, shape: str):
+    """A FreeScope service of this test's own, with the instrument arguments `freescope-service --fake` gives it
+    and `FREESCOPE_FAKE_FLUKE190` set to `shape` (`1` a Series II, `199c` the Fluke 199C). The desk config and
+    the documents folder are redirected, and a test that looks for a service of its own is refused. Returns
+    (`started`, `make`): `make(mode)` starts the service, with `sim199c` links in `mode`, and the list every link
+    the service opens is put in; `started` is stopped at teardown by the fixture that calls this."""
     from freescope.desk import config as desk_config
     from freescope.fake import FakeTransport
     from freescope.service import app as service_app
@@ -54,11 +54,10 @@ def fake_199c(monkeypatch):
         raise AssertionError("a test tried to start a FreeScope service of its own")
 
     monkeypatch.setattr(launch, "start_service", refuse_start)
-    monkeypatch.setenv(_FAKE190_ENV, "199c")
+    monkeypatch.setenv(_FAKE190_ENV, shape)
     home = Path(os.environ["FREESCOPE_INSTRUMENTS"]).parent
     monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
     monkeypatch.setattr(desk_config, "documents_dir", lambda: home / "Documents")
-
     started: list = []
 
     def make(mode: str = "scope") -> list:
@@ -78,6 +77,29 @@ def fake_199c(monkeypatch):
         started.append(service)
         return links
 
+    return started, make
+
+
+@pytest.fixture
+def fake_199c(monkeypatch):
+    """A FreeScope service of this test's own, serving a simulated 199C in `mode` (`sim199c.fake_link`'s mode:
+    "trend" is recording, "trend_stopped" is not, "scope" has no record). It is the slot
+    `FREESCOPE_FAKE_FLUKE190=199c` gives `freescope-service --fake`, so `-i fluke199c` reaches it the way a
+    configured meter is reached. `make(mode)` returns the list every simulated link the service opens is put in,
+    so a test can read `link._port.stopped_by` after the command has run."""
+    started, make = _serve_fakes(monkeypatch, "199c")
+    try:
+        yield make
+    finally:
+        for service in started:
+            service.stop()
+
+
+@pytest.fixture
+def fake_190(monkeypatch):
+    """A FreeScope service of this test's own, serving a simulated Fluke 190 Series II (`FREESCOPE_FAKE_FLUKE190=1`):
+    a service-reported meter, which no instrument registry can hold."""
+    started, make = _serve_fakes(monkeypatch, "1")
     try:
         yield make
     finally:
@@ -314,3 +336,73 @@ def test_direct_dash_i_199c_opens_its_registered_port_with_its_own_profile(monke
     assert opened == [("COM9", PROFILE_199C)], opened
     assert port.stopped_by is not None                              # the download read the recording and ended it
     assert out.exists()
+
+
+# ---- the registered-port route is the registered meters' own; power on is the 123's alone ------------------
+
+def test_a_series_ii_direct_without_a_port_is_still_the_missing_port_usage_error(fake_190, monkeypatch):
+    """`-i fluke190 fluke --direct id` (no --port): a Series II is served, not registered, so `--direct` finds no
+    port of its own - the usage error it gave before the registered-port route existed - and no port is opened."""
+    from freescope import cli_fluke
+
+    fake_190("1")
+
+    def no_port_opened(*args, **kwargs):
+        pytest.fail("a serial port was opened for a Series II with no port given")
+
+    monkeypatch.setattr(cli_fluke, "SerialLink", no_port_opened)
+    result = run_cli("-i", "fluke190", "fluke", "--direct", "id")
+    assert result.exit_code == 2, result.output
+    assert "no meter port: give --port" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("args", [("power", "on"), ("--direct", "power", "on")])
+def test_power_on_is_refused_for_a_named_199c_without_opening_a_port(monkeypatch, args):
+    """`-i fluke199c fluke power on` (with or without --direct): the switch-on is the 123's alone. The 199C's
+    registered port is not used, and nothing reaches `Fluke123.switch_on` or a serial port."""
+    from freescope import cli_fluke
+    from freescope.instruments import registry
+
+    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["FREESCOPE_INSTRUMENTS"]))
+
+    def refuse(*args, **kwargs):
+        pytest.fail("power on reached the meter for a named 199C")
+
+    monkeypatch.setattr(Fluke123, "switch_on", refuse)
+    monkeypatch.setattr(cli_fluke, "SerialLink", refuse)
+    result = run_cli("-i", "fluke199c", "fluke", *args)
+    assert result.exit_code == 2, result.output
+    assert "power on is for the Fluke 123 only" in result.stderr, result.stderr
+
+
+# ---- a 199C whose record stamp cannot be read -------------------------------------------------------------
+
+def test_a_199c_record_without_a_readable_stamp_is_relative_with_no_unknown_placement_notice(
+        fake_199c, monkeypatch, tmp_path):
+    """A single-reading log of a 199C whose stamp the meter could not read: its times are relative (the
+    channel says so, its column is blank), the overall `time_source` is "relative" too - it claims no clock -
+    and the unknown-placement notice is not given, because that sentence is for a Series II, whose stamp
+    placement is unknown, and not for a 199C that simply had no stamp."""
+    import dataclasses
+
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
+
+    fake_199c("trend")
+    real = Meter.trend
+
+    def unstamped(self, channel, **kwargs):
+        return dataclasses.replace(real(self, channel, **kwargs), meter_start=None, meter_stamp=None)
+
+    monkeypatch.setattr(Meter, "trend", unstamped)
+    out = tmp_path / "logs"
+    result = run_cli("-i", "fluke199c", "fluke", "trend", "download", "--log", "R1", "--stop-recording",
+                     "--out", str(out))
+    assert result.exit_code == 0, result.output
+    csv_path = next(out.glob("*.csv"))
+    sidecar = json.loads(csv_path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["time_source"] == "relative", sidecar["time_source"]
+    assert sidecar["channels"]["R1"]["times"] == "relative"
+    assert "time_note" not in sidecar
+    assert "does not say how" not in result.output
+    rows = csv_path.read_text(encoding="utf-8").splitlines()[1:]
+    assert rows and all(row.split(",")[0] == "" for row in rows), rows[:2]

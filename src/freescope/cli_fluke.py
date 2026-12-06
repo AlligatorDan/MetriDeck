@@ -514,9 +514,20 @@ def _open_instrument(ctx: click.Context, config: InstrumentConfig) -> Fluke123:
     return _connect(ctx, config)
 
 
+def _registered_direct(ctx: click.Context) -> bool:
+    """True when `-i` names a meter the instrument registry can hold (`MODELS[...].addable`): a 123 and a 199C, and
+    not a Series II, which only the running service reports. Only such a meter's registered port is used by
+    `--direct`, and only it is opened with its own profile (`_direct_meter`); a Series II behaves as it did before
+    its profile was known to this program."""
+    if ctx.obj["instrument_name"] is None:
+        return False
+    model = MODELS.get(ctx.obj["instrument"].model)
+    return model is not None and model.addable
+
+
 def _direct_port(ctx: click.Context) -> str:
     port, selected = ctx.obj["fluke_port"], ctx.obj["instrument"]
-    if not port and ctx.obj["instrument_name"] is not None and selected.model in PROFILES:
+    if not port and _registered_direct(ctx):
         port = selected.port                                # --direct with -i: the named meter's registered port
     if not port:
         raise click.UsageError(f"no meter port: give --port (for example: freescope-cli fluke --direct --port COM6 "
@@ -588,7 +599,7 @@ def _open(ctx: click.Context) -> Fluke123:
     if instrument is not None:
         return _connect(ctx, instrument)
     profile = _named_fluke_profile(ctx)
-    if profile is PROFILE_123:                              # a 123, or no -i: exactly as it always was
+    if profile is PROFILE_123 or not _registered_direct(ctx):   # a 123, a Series II, or no -i: as it always was
         return Fluke123.connect(direct=True, port=_direct_port(ctx))
     return _direct_meter(_direct_port(ctx), profile)
 
@@ -632,6 +643,11 @@ def _switch_on(ctx: click.Context) -> None:
     if ctx.obj["fluke_fake"]:
         Fluke123.switch_on(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
         return
+    if _registered_direct(ctx) and ctx.obj["instrument"].model != _MODEL:
+        # the switch-on is the 123's alone: a registered 199C, whose port `--direct` would find, is refused here
+        # before any port is looked for, so nothing is sent to it
+        raise click.UsageError(f"power on is for the Fluke 123 only: freescope-cli does not switch on "
+                               f"{MODELS[ctx.obj['instrument'].model].display_name}", ctx)
     if not ctx.obj["fluke_direct"]:
         if ctx.obj["fluke_port"]:
             through_service = _service_instrument(ctx) is not None
