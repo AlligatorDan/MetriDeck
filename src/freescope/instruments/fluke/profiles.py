@@ -220,10 +220,12 @@ PROFILE_190_II_2CH = replace(
 )
 
 
-# The owner's Fluke 199C (`FLUKE 199C;V08.04;2009-11-05`). Every value is read from its recorded replies in
-# `tests/fluke/fixtures/199c/` (the README there says which command and state each one is); the bench findings
-# behind the rules are in the Plan 5 workspace's `199c/findings.md`. Its two inputs are A and B, but its
-# TrendPlot and its readings are named by display slot: `QW 11` and `QW 21` are reading 1 and reading 2.
+# The owner's Fluke 199C (`FLUKE 199C;V08.04;2009-11-05`). Its values come from two sources: the recorded replies in
+# `tests/fluke/fixtures/199c/` (the README there says which command and meter state each one is) and the bench log,
+# `.superpowers/sdd/2026-11-29-fluke-190-and-followups/199c/findings.md`, cited below as "findings.md, <date time>
+# <name>". A value marked "plan setting" comes from neither: it is the plan's choice, not a measurement. A value
+# marked "bench assumption" is one the bench did not settle. Its two inputs are A and B, but its TrendPlot and its
+# readings are named by display slot: `QW 11` and `QW 21` are reading 1 and reading 2.
 PROFILE_199C = FlukeProfile(
     model_id="fluke199c",
     display_name="Fluke 199C",
@@ -231,33 +233,44 @@ PROFILE_199C = FlukeProfile(
 
     inputs=("A", "B"),
     normal_trace={"A": 10, "B": 20},               # QW 10 and QW 20: qw10_scope.bin, qw20_scope.bin
-    minmax_trace={},                               # no min/max record is asked for by number: refused, as on a 190
+    minmax_trace={},                               # plan setting: no min/max record is asked for by number, refused
+                                                   # as on a 190 (not benched)
     trend_trace={"R1": 11, "R2": 21},              # QW 11 and QW 21 are the TrendPlot of readings 1 and 2:
                                                    # qw11_trend.bin, qw21_trend.bin
     reading_fields={"R1": 11, "R2": 21},           # QM 11 and QM 21: qm_table_scope.bin (slots 11 and 21)
-    reading_units={},                              # the unit of each slot is its QM table's to say
-    reading_sources={1: "A", 2: "B", 3: "Meter"},  # 1 (A) and 3 (the meter input) seen on the bench, in
-                                                   # qm_table_meter.bin; 2 (B) is a bench assumption
+    reading_units={},                              # plan setting: no unit is stated here; the QM table says it
+    reading_sources={1: "A", 2: "B", 3: "Meter"},  # 1 (A) and 3 (the meter input): qm_table_meter.bin and
+                                                   # findings.md, 2026-12-05 13:40 meter mode; 2 (B) is a bench
+                                                   # assumption, not seen
 
     framing="190",                                 # the `#0` framing of qw10_scope.bin and qw11_trend.bin
     trend_tuple="min_avg_max",                     # qw11_trend.bin: format 0xE2, signed 16-bit min/avg/max triplets
     trend_stamp="start",                           # qw11_trend.bin: the stamp is the record's FIRST step
-    queries_stop_recording=True,                   # README: while TrendPlot records, a QM or QW puts it in HOLD
+    queries_stop_recording=True,                   # findings.md, 2026-12-05 11:57, 12:15 and 12:18 stop checks: a QM
+                                                   # or QW while recording put the meter in HOLD and ended the recording
     screen=(0, 320, 240),                          # qp_scope.bin: the 320 x 240 picture
-    baud="switch",                                 # the 123's rule, as the brief sets it (no bench fact recorded yet)
-    transfer_baud=19200,
+    baud="switch",                                 # findings.md, 2026-12-05 13:51 command trial: PC 19200 was accepted
+                                                   # at open and IS confirmed it; close() sent PC 1200 and a plain
+                                                   # 1200-baud ID then answered
+    transfer_baud=19200,                           # findings.md, 2026-12-05 13:51 command trial (as above)
 
-    qs_registers=range(1, 16),                     # the registers `QS` reads (brief, Task 1; not yet a bench fact)
-    store_registers=range(1, 16),
-    recall_holds=False,                            # the brief's value: RS does not leave it held (not yet benched)
-    has_hold=True,                                 # status word 12616 = bit 256, in HOLD (README)
-    trend_probe="is_recording",                    # status word 12364 = bit 4, TrendPlot recording (README)
-    b_off_fallback=False,
-    has_cv=True,                                   # it answers CV
-    has_clear_memory=False,                        # FreeScope does not send CM to a meter it does not manage
-    screen_text_in_setup=False,                    # the setup carries no readable screen words here
-    id_model_in_setup=False,                       # its `ID` field is its model name, which the file's `model` says
-    setup_map="199c",                              # setup_map_199c: the scales, the timebase and the trigger
+    qs_registers=range(1, 16),                     # findings.md, 2026-12-05 14:05 setup registers: QS 1 and QS 15
+                                                   # answered a stored setup; QS 16 gave ack 2
+    store_registers=range(1, 16),                  # findings.md, 2026-12-05 14:05 setup registers: SS 1..15 accepted;
+                                                   # SS 0, 16 and 17 gave ack 2
+    recall_holds=False,                            # findings.md, 2026-12-05 14:05: IS showed no HOLD after RS 1
+    has_hold=True,                                 # findings.md, 2026-12-05 13:51: HO set IS bit 256 and AT cleared it
+    trend_probe="is_recording",                    # IS bit 4 = Recording (12364): README and findings.md, 11:57,
+                                                   # 12:15 and 12:18
+    b_off_fallback=False,                          # plan setting, not benched: input B was on throughout. An input
+                                                   # that is off is reported as an error, not guessed as "no trace"
+    has_cv=True,                                   # findings.md, 2026-12-05 13:51 command trial: CV answered "1993.0"
+    has_clear_memory=False,                        # plan setting: CM was never sent to the 199C, and FreeScope does
+                                                   # not manage its memories
+    screen_text_in_setup=False,                    # plan setting, not checked on the bench
+    id_model_in_setup=False,                       # plan setting, not checked on the bench: the file's `model` says it
+    setup_map="199c",                              # setup_map_199c: checked against qs_scope_200us.bin and
+                                                   # qs_scope_1ms.bin
 )
 
 
