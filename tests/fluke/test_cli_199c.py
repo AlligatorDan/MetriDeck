@@ -22,6 +22,7 @@ from freescope.datalog.trend import split_channel_names
 from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke import link as link_module
 from freescope.instruments.fluke import sim199c
+from freescope.instruments.fluke.profiles import PROFILE_199C
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
 from freescope.instruments.fluke.sim199c import FakeFluke199CPort
 
@@ -452,3 +453,32 @@ def test_a_123_without_a_readable_stamp_keeps_its_time_source_pc(tmp_path):
     assert sidecar["time_source"] == "pc", sidecar["time_source"]
     assert sidecar["channels"]["A"]["times"] == "relative"
     assert "time_note" not in sidecar
+
+
+def test_direct_takes_the_registry_entrys_port_not_the_service_reported_one(fake_199c, monkeypatch, tmp_path):
+    """`-i` resolved the service's 199C on FAKE199C, and a registry entry for the same meter on COM9 appears before
+    `--direct` looks for its port (a concurrent `instruments add`). The port opened is the registry entry's, COM9,
+    with the 199C's profile - never the FAKE199C `-i` was resolved to. The serial link is the real `SerialLink`
+    over a simulated 199C, so no real port is opened."""
+    from freescope import cli_fluke
+    from freescope.instruments.registry import InstrumentConfig
+
+    fake_199c("trend")
+    entry = InstrumentConfig("fluke199c", "fluke199c", "COM9")
+    real_load = cli_fluke.load_instruments
+    monkeypatch.setattr(cli_fluke, "load_instruments", lambda *a, **k: [*real_load(*a, **k), entry])
+    port = FakeFluke199CPort(mode="trend")
+    real = link_module.SerialLink
+    opened: list[tuple[str, object]] = []
+
+    def serial_link(name, **kwargs):
+        opened.append((name, kwargs.get("profile")))
+        return real(name, open_port=lambda *args, **kw: port, **kwargs)
+
+    monkeypatch.setattr(cli_fluke, "SerialLink", serial_link)
+    out = tmp_path / "x.csv"
+    result = run_cli("-i", "fluke199c", "fluke", "--direct", "trend", "download", "R1", "--stop-recording",
+                     "--csv", str(out))
+    assert result.exit_code == 0, result.output
+    assert opened == [("COM9", PROFILE_199C)], opened
+    assert "FAKE199C" not in [name for name, _ in opened]
