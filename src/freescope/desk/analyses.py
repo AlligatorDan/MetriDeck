@@ -13,7 +13,7 @@ from datetime import datetime
 import numpy as np
 
 from freescope.analysis import Event, Spectrum, Stats, UnusableSignal
-from freescope.desk.math_channels import MATH_IDS, evaluate, parse_defs, to_json
+from freescope.desk.math_channels import MATH_IDS, MathDef, evaluate, parse_defs, to_json
 from freescope.waveform import Capture, Trace
 
 TOOLS = ("events", "stats", "spectrum", "measurements")
@@ -146,14 +146,18 @@ def run(trace: Trace, tool: str, params: dict) -> AnalysisResult:
         return AnalysisResult(tool, trace.channel, params, {}, error=f"no usable signal on CH{trace.channel}: {e}")
 
 
-def entry(result: AnalysisResult, *, channel: int | str | None = None, math: dict | None = None) -> dict:
+def entry(result: AnalysisResult, *, channel: int | str | None = None, math: dict | None = None,
+          math_inputs: list[dict] | None = None) -> dict:
     """The sidecar form of a result (JSON-serialisable). `channel` overrides the result's (a math id such as
-    "M1" for a math channel); `math` is the definition the result was made from, kept with the entry."""
+    "M1" for a math channel); `math` is the definition the result was made from, and `math_inputs` the
+    definitions of the math channels it is built on (transitively), both kept with the entry."""
     out = {"tool": result.tool, "channel": result.channel if channel is None else channel,
            "params": dict(result.params), "summary": dict(result.summary), "error": result.error,
            "time": datetime.now().astimezone().isoformat(timespec="seconds")}
     if math is not None:
         out["math"] = copy.deepcopy(math)
+    if math_inputs is not None:
+        out["math_inputs"] = copy.deepcopy(list(math_inputs))
     return out
 
 
@@ -184,11 +188,31 @@ def rerun(e: dict, capture: Capture, math: list[dict] = ()) -> AnalysisResult:
     return run(capture.channel(int(e["channel"])), e["tool"], dict(e.get("params") or {}))
 
 
+def _math_inputs(mid: str, defs: list[MathDef]) -> list[dict]:
+    """The definitions of every math channel `mid` is built on, directly or through others (ids not defined
+    are left out: they show as "needs Mk" when evaluated)."""
+    by_id = {d.id: d for d in defs}
+    seen: set[str] = set()
+    stack = [mid]
+    while stack:
+        d = by_id.get(stack.pop())
+        if d is None:
+            continue
+        for a in d.args:
+            ref = a.get("math") if isinstance(a, dict) else None
+            if isinstance(ref, str) and ref != mid and ref not in seen:
+                seen.add(ref)
+                stack.append(ref)
+    return [to_json([by_id[i]])[0] for i in sorted(seen) if i in by_id]
+
+
 def refresh_math_entries(entries: list, math: list[dict], capture: Capture) -> list:
-    """The stored analyses after a change to the math definitions: entries on a math id no longer defined are
-    dropped; those whose stored definition differs from the current one are re-run and kept with the new
-    one; the rest (input channels included) are untouched and keep their order."""
-    current = {d.id: to_json([d])[0] for d in parse_defs(list(math))}
+    """The stored analyses after a change to the math definitions. An entry on a math id no longer defined is
+    dropped. An entry is re-run and kept with the new snapshot when its own definition or the definitions it
+    is built on (directly or through other math channels) differ from the stored ones - so a dependant of a
+    changed or removed definition is re-run too. The rest (input channels included) are untouched, in order."""
+    defs = parse_defs(list(math))
+    current = {d.id: to_json([d])[0] for d in defs}
     out = []
     for e in entries:
         if not (isinstance(e, dict) and _is_math(e.get("channel"))):
@@ -197,10 +221,11 @@ def refresh_math_entries(entries: list, math: list[dict], capture: Capture) -> l
         mid = e["channel"]
         if mid not in current:
             continue
-        if e.get("math") == current[mid]:
+        inputs = _math_inputs(mid, defs)
+        if e.get("math") == current[mid] and e.get("math_inputs", []) == inputs:
             out.append(e)
         else:
-            out.append(entry(rerun(e, capture, math), channel=mid, math=current[mid]))
+            out.append(entry(rerun(e, capture, math), channel=mid, math=current[mid], math_inputs=inputs))
     return out
 
 

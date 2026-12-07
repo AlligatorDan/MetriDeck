@@ -140,3 +140,30 @@ def test_refresh_math_entries():
     assert changed[0]["summary"] != e_m1["summary"]
     assert changed[1] is e_ch
     assert analyses.refresh_math_entries([e_m1, e_ch], [], cap) == [e_ch]
+
+
+M2_INT = {"id": "M2", "expr": {"op": "integrate", "args": [{"math": "M1"}]}}
+
+
+def test_refresh_reruns_a_dependant_of_a_changed_definition():
+    cap = make_capture()
+    defs = [M1_MUL, M2_INT]
+    tr = evaluate(parse_defs(defs), dict(cap.traces))["M2"]
+    e_m2 = analyses.entry(analyses.run(tr, "measurements", {}), channel="M2", math=M2_INT,
+                          math_inputs=[M1_MUL])
+    out = analyses.refresh_math_entries([e_m2], [M1_ADD, M2_INT], cap)
+    assert out[0]["math"] == M2_INT and out[0]["math_inputs"] == [M1_ADD]
+    assert out[0]["summary"] != e_m2["summary"]
+    assert out[0]["summary"] == analyses.rerun(out[0], cap, [M1_ADD, M2_INT]).summary
+
+
+def test_refresh_gives_a_dependant_of_a_removed_definition_an_error():
+    cap = make_capture()
+    tr = evaluate(parse_defs([M1_MUL, M2_INT]), dict(cap.traces))["M2"]
+    e_m2 = analyses.entry(analyses.run(tr, "measurements", {}), channel="M2", math=M2_INT,
+                          math_inputs=[M1_MUL])
+    out = analyses.refresh_math_entries([e_m2], [M2_INT], cap)
+    assert len(out) == 1 and out[0]["channel"] == "M2"
+    assert out[0]["error"] and "M1" in out[0]["error"]
+    assert out[0]["math_inputs"] == []
+    assert analyses.refresh_math_entries([e_m2], [M1_MUL, M2_INT], cap) == [e_m2]
