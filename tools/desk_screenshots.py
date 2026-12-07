@@ -135,12 +135,19 @@ def main() -> int:
                 win.resize(1280, 800)       # both lanes fit cleanly at a standard 1280x800 laptop size
                 _wait(app, lambda: all(lane.settings_label.text() != NOT_READ for lane in bench.lanes.values()),
                       "every bench lane to show its settings")
+                # M1 on the demo Hantek: the scope has only CH1, so a one-input low-pass at 100 Hz (well below the
+                # ~370 Hz square wave on CH1, so the filtered curve shows apart from it). Set before Capture all, so
+                # the capture is saved with it
+                hantek = win.capture_tab
+                hantek.view.edit_math([{"id": "M1", "expr": {"op": "lowpass", "args": [{"ch": 1}],
+                                                             "params": {"fc": 100}}}])
                 bench.capture_button.click()
                 _wait(app, lambda: not bench.running() and bench.manifest is not None,
                       "Capture all to finish", timeout_s=120.0)
                 page.select(BENCH)              # the lanes show what their panels captured
                 _wait(app, lambda: all(lane.shown is not None for lane in bench.lanes.values()),
                       "every lane to have a capture to show")
+                _wait(app, lambda: "M1" in hantek.view.math_traces(), "M1 to be computed on the demo Hantek")
                 _shoot(win, BENCH_SHOT)
 
                 page.open_add_dialog()

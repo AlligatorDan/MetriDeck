@@ -110,3 +110,15 @@ def test_help_describes_math_channels():
     assert "+ Math" in about, about
     assert "M1" in about, about
     assert "Flip" not in help_html(), "the help still describes the removed Flip control"
+
+
+def test_help_names_the_math_methods():
+    """The help says how each math method computes, so a person can read a result: integration is a trapezoidal
+    running sum from the first sample, the derivative is a finite-difference slope, and a filter is a zero-phase
+    FFT filter with reflected padding whose cutoff must lie between 0 and half the sample rate."""
+    about = _bullet("Waveform viewer")
+    lowered = about.lower()
+    assert "trapezoidal" in lowered and "first sample" in lowered, about
+    assert "finite-difference" in lowered, about
+    assert "zero-phase" in lowered and "fft" in lowered and "reflected" in lowered, about
+    assert re.search(r"above 0 and below half the sample rate", about), about
