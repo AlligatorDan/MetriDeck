@@ -719,3 +719,98 @@ def test_stored_analysis_with_a_numeric_string_channel_gets_the_channel_label(ri
     assert any("CHx" in text for text in items)
     assert any("CHTrue" in text for text in items)
     assert any("CH[]" in text for text in items)
+
+
+# ---- math channels ---------------------------------------------------------------------------------
+M1_MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+M1_SUB = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+M1_ADD = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def _save_math(rig, math, name="mathcap"):
+    return rig.win.library.save_capture(make_capture(), name=name, settings={}, math=math)
+
+
+def _picker(rig):
+    return [rig.tab.channel_combo.itemData(i) for i in range(rig.tab.channel_combo.count())]
+
+
+def _pick_channel(rig, ch):
+    rig.tab.channel_combo.setCurrentIndex(_picker(rig).index(ch))
+
+
+def test_analyse_shows_record_math(rig):
+    rig.select(_save_math(rig, [M1_MUL]))
+    assert _picker(rig) == [1, 2, "M1"]
+    assert "M1" in rig.tab.channel_combo.itemText(2)
+    assert "M1" in rig.tab.view.math_traces()
+    assert [d["id"] for d in rig.tab.view.math()] == ["M1"]
+
+
+def test_record_without_math(rig):
+    rig.select(rig.save())
+    assert _picker(rig) == [1, 2]
+    assert rig.tab.view.math() == [] and rig.tab.view.math_traces() == {}
+
+
+def test_math_does_not_leak_to_the_next_capture(rig):
+    with_math = _save_math(rig, [M1_MUL])
+    plain = rig.save(name="plain")
+    rig.select(with_math)
+    rig.select(plain)
+    assert _picker(rig) == [1, 2] and rig.tab.view.math() == []
+
+
+def test_spectrum_on_math_channel(rig):
+    rec = _save_math(rig, [M1_SUB])
+    rig.select(rec)
+    rig.tab.select_tool("spectrum")
+    assert rig.tab.tool_tabs.tabBar().isTabEnabled(3)
+    _pick_channel(rig, "M1")
+    assert rig.tab.tool_tabs.tabBar().isTabEnabled(3)
+    rig.run()
+    assert rig.tab.last_result.spectrum is not None and rig.tab.last_result.channel == "M1"
+    from freescope.desk.library import reload
+    entries = reload(rec).analyses
+    assert [(e["tool"], e["channel"]) for e in entries] == [("spectrum", "M1")]
+    assert entries[0]["math"] == M1_SUB and entries[0]["math_inputs"] == []
+    assert "M1" in rig.tab.stored_list.item(0).text()
+
+
+def test_edit_math_in_analyse_writes_sidecar_only(rig):
+    from freescope.desk.library import reload
+    rec = _save_math(rig, [M1_MUL])
+    rig.select(rec)
+    rig.tab.select_tool("measurements")
+    _pick_channel(rig, "M1")
+    rig.run()
+    before = reload(rec).analyses[0]["summary"]
+    device_math = rig.win.device_math
+    cfg_before = (dict(device_math._config.math), device_math._config.path.exists())
+    rig.tab.view.edit_math([M1_ADD])
+    fresh = reload(rec)
+    assert fresh.math == [M1_ADD]
+    assert len(fresh.analyses) == 1 and fresh.analyses[0]["math"] == M1_ADD
+    assert fresh.analyses[0]["summary"] != before
+    assert (dict(device_math._config.math), device_math._config.path.exists()) == cfg_before
+    assert rig.tab.stored_list.count() == 1
+    assert _picker(rig) == [1, 2, "M1"]
+
+
+def test_removing_math_asks_and_no_restores(rig):
+    from freescope.desk.library import reload
+    rec = _save_math(rig, [M1_MUL])
+    rig.select(rec)
+    _pick_channel(rig, "M1")
+    rig.run()
+    asked = []
+    rig.tab.confirm = lambda text: asked.append(text) or False
+    rig.tab.view.edit_math([])
+    assert len(asked) == 1 and "M1" in asked[0] and "1 stored" in asked[0]
+    assert reload(rec).math == [M1_MUL] and len(reload(rec).analyses) == 1
+    assert rig.tab.view.math() == [M1_MUL]
+    rig.tab.confirm = lambda text: True
+    rig.tab.view.edit_math([])
+    fresh = reload(rec)
+    assert fresh.math == [] and fresh.analyses == []
+    assert _picker(rig) == [1, 2] and rig.tab.stored_list.count() == 0
