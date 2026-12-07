@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import uuid
+from typing import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -435,16 +436,21 @@ class Library:
         rec.analyses[:] = new.analyses
         return new
 
-    def set_math(self, rec: CaptureRecord, math: list[dict], analyses: list[dict] | None = None) -> CaptureRecord:
-        """Store the capture's math-channel definitions (and its analyses, when given) in one write. Each
-        definition is kept as given, so an op this Scope Desk does not know survives the rewrite."""
+    def set_math(self, rec: CaptureRecord, math: list[dict], analyses: list[dict] | None = None, *,
+                 refresh: Callable[[list], list] | None = None) -> CaptureRecord:
+        """Store the capture's math-channel definitions in one write, with the analyses when given. `refresh`
+        maps the analyses read fresh from the sidecar, under the record lock, to the list to store, so an
+        analysis added since the caller read its record is kept. Each definition is kept as given, so an op
+        this Scope Desk does not know survives the rewrite."""
         def change(r: CaptureRecord) -> None:
             r.math = copy.deepcopy(list(math))
             if analyses is not None:
                 r.analyses = copy.deepcopy(list(analyses))
+            elif refresh is not None:
+                r.analyses = copy.deepcopy(list(refresh(r.analyses)))
         new = self._update(rec, change)
         rec.math[:] = new.math
-        if analyses is not None:
+        if analyses is not None or refresh is not None:
             rec.analyses[:] = new.analyses
         return new
 

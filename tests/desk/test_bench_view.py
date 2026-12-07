@@ -1189,3 +1189,19 @@ def test_lane_shows_record_math_read_only(qtbot, desk):
     # a panel with no record yet shows the device's setup; the page's own record's math once it has one
     desk.page.panels[FLUKE.id].view.set_math([mul])
     assert desk.page.panels[FLUKE.id].last_capture_math == [mul]
+
+
+def test_hantek_lane_pairs_the_saved_waveform_with_its_own_math(qtbot, desk):
+    tab, mul = desk.tab, {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    tab.view.set_math([mul])
+    desk.bench.capture_button.click()
+    desk.wait_for_manifest()
+    lane = desk.bench.lanes[HANTEK.id]
+    assert lane.plot.math() == [mul] and lane.shown is tab.last_capture
+    tab.live_button.click()
+    tab._on_live_frame(make_capture(), {}, tab._live_session)    # a live frame is on the page's own plot
+    tab.view.set_math([])                                        # the device's setup changes meanwhile
+    tab.view.math_changed.emit([])
+    desk.page.refresh_bench()
+    assert lane.shown is tab.last_capture                        # still the saved waveform ...
+    assert lane.plot.math() == [mul]                             # ... drawn with the math saved with it

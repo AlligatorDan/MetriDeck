@@ -1,6 +1,7 @@
 """FreeScope's Capture tab: setup panel, capture with progress/cancel, Live, autosave to the library."""
 from __future__ import annotations
 
+import copy
 import re
 from datetime import datetime
 
@@ -319,6 +320,7 @@ class CaptureTab(QWidget):
         self._last_capture = None           # the capture this panel last took, for the bench lane to show
         self._last_capture_name: str | None = None
         self._last_capture_settings: dict | None = None
+        self._last_capture_record = None    # its record, once saved: the math the bench lane draws is this one's
         self._apply.connect(worker.apply_settings)
         if hasattr(worker, "set_live_session"):
             self._live_with_session.connect(worker.set_live_session)
@@ -347,7 +349,7 @@ class CaptureTab(QWidget):
         self.view = WaveformView()
         # the scope's math setup: kept for this device, saved with every capture, rewritten onto the shown one
         self.math_keeper = MathKeeper(self, HANTEK.id, self.view, library, device_math,
-                                      self.message.emit, lambda: bool(self._saving))
+                                      self._math_failed)
         self.ch_boxes: dict[int, QCheckBox] = {}
         self.vdiv_edits: dict[int, StepCombo] = {}
         self.offset_edits: dict[int, QLineEdit] = {}
@@ -933,7 +935,14 @@ class CaptureTab(QWidget):
     @property
     def last_capture_math(self) -> list[dict]:
         """The math the bench lane draws: the saved record's own, else this page's setup."""
-        return self.math_keeper.shown_math()
+        rec = self._last_capture_record
+        return copy.deepcopy(list(rec.math)) if rec is not None else self.view.math()
+
+    def _math_failed(self, text: str) -> None:
+        """A math edit that could not be written onto the shown capture: in the page's error line."""
+        self.error_label.setText(text)
+        self._tone(self.error_label, "red")
+        self.error_label.show()
 
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this scope, in the panel's own words."""
@@ -1018,7 +1027,7 @@ class CaptureTab(QWidget):
         if not self.live_button.isChecked() or session != self._live_session:
             return
         self._current_live = (cap, settings)
-        self.math_keeper.forget()           # a live frame has no file to rewrite
+        self.math_keeper.show(cap)          # a live frame has no file of its own (yet)
         self.view.set_capture_info(None, cap, settings, live=True)
         self.view.show_capture(cap)
         self._update_block()
@@ -1031,6 +1040,7 @@ class CaptureTab(QWidget):
                          notes=self.notes_edit.text(), settings=settings, client=CLIENT,
                          math=self.view.math()))
         self._saving.add(task)
+        self.math_keeper.begin(task, cap)
         self._live_saves.add(task)
         if not self._explicit:
             self._set_capturing(False, saving=True)
@@ -1043,12 +1053,13 @@ class CaptureTab(QWidget):
         if live and hasattr(self.worker, "live_frame"):
             return
         if live:                                # compatibility with older workers
-            self.math_keeper.forget()
+            self.math_keeper.show(cap)
             self.view.set_capture_info(None, cap, settings, live=True)
             self.view.show_capture(cap)
             return
         self._set_capturing(False, saving=True)        # the transfer is over: no Cancel any more
         self._last_capture = cap
+        self._last_capture_record = None
         name = self.name_edit.text().strip() or DEFAULT_NAME
         self._last_capture_name = name
         self._last_capture_settings = dict(settings)
@@ -1060,6 +1071,7 @@ class CaptureTab(QWidget):
                 kwargs["captures_dir"] = self._bench_dir
         task = _SaveTask(self.library, cap, kwargs)
         self._saving.add(task)
+        self.math_keeper.begin(task, cap)
         if self._bench_tag is not None:
             self._bench_saving = task                 # the run waits for the record, not just the capture
         task.signals.done.connect(self._on_saved)
@@ -1082,8 +1094,8 @@ class CaptureTab(QWidget):
         self._live_saves.discard(task)
         self._saving.discard(task)
         shown = not live_save and self._current_live is None
-        if shown:
-            self.math_keeper.show(record, cap)    # before the bench hears: its lane draws this record's math
+        if record is not None and cap is self._last_capture:
+            self._last_capture_record = record    # before the bench hears: its lane draws this record's math
         if task is self._bench_saving:
             self._end_bench(record, error)    # the Capture all hears about this instrument now, exactly once
         if not self._saving and not self._explicit:
@@ -1101,7 +1113,7 @@ class CaptureTab(QWidget):
             self._last_capture_settings = record.settings if record is not None else None
             self.view.set_capture_info(name, cap, record.settings if record is not None else None)
             self.view.show_capture(cap)
-        self.math_keeper.saved(record, cap, shown)
+        self.math_keeper.saved(task, record, cap, shown)
         if record is not None:
             self.capture_saved.emit(record)
 

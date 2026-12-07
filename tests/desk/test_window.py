@@ -1220,3 +1220,27 @@ def test_bench_status_follows_sidebar_order(made, qtbot):
     win.instruments_page.select(BENCH)
     text = win._shown_status().text
     assert text.index("Fluke 199C") < text.index("Fluke 190")
+
+
+# ---- math: one DeviceMath for every page and the Log tab ---------------------------------------------------
+
+def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
+    win, _w, cfg = made
+    mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    sub = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+    add_meters(win, FLUKE)
+    meter = win.instruments_page.panels[FLUKE.id]
+    for view, device in ((win.capture_tab.view, "hantek"), (meter.view, FLUKE.id)):
+        new = [mul]
+        view.set_math(new)
+        view.math_changed.emit(new)
+        assert cfg.math[device] == [mul]                            # kept in the desk config the window owns
+        assert DeskConfig.load(cfg.path).math[device] == [mul]      # and saved with it
+    assert win.log_worker._math_for("hantek") == [mul] and win.log_worker._math_for(FLUKE.id) == [mul]
+    meter.view.set_math([sub])
+    meter.view.math_changed.emit([sub])
+    assert win.log_worker._math_for(FLUKE.id) == [sub] and win.log_worker._math_for("hantek") == [mul]
+    # a panel built later (the list reloaded) starts from the device's setup
+    add_meters(win, FLUKE, InstrumentConfig("fluke123b", "fluke123", "COM7"))
+    assert win.instruments_page.panels[FLUKE.id].view.math() == [sub]
+    assert win.instruments_page.panels["fluke123b"].view.math() == []

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QMessageBox, QWidget
 
 from .analyses import refresh_math_entries
 from .config import DeviceMath
+from .library import reload as reload_record
 from .plot import WaveformView
 
 
@@ -22,23 +23,25 @@ def _ask_remove(parent: QWidget | None, text: str) -> bool:
 
 
 class MathKeeper:
-    """One page's math: `view` is its WaveformView, `device_id` the key in the desk config."""
+    """One page's math: `view` is its WaveformView, `device_id` the key in the desk config.
+
+    An edit rewrites only the capture the page is showing. If that capture's own save is still running, the
+    edit waits for that save (and no other): it is held against the save task, not the page."""
 
     def __init__(self, parent: QWidget, device_id: str, view: WaveformView, library,
-                 device_math: DeviceMath | None, report: Callable[[str], None],
-                 saving: Callable[[], bool]) -> None:
+                 device_math: DeviceMath | None, report: Callable[[str], None]) -> None:
         self.device_id = device_id
         self.view = view
         self.library = library
         self._device_math = device_math
         self._local: list[dict] = []            # a page built without a desk config keeps its math in memory
         self._report = report                   # a failed rewrite: said in the page's own status line
-        self._saving = saving                   # whether any save from this page is still running
-        self._parent = parent
         self.confirm: Callable[[str], bool] = lambda text: _ask_remove(parent, text)
-        self.record = None                      # the saved record this page is showing (None: a live frame)
-        self.capture = None                     # ... and its capture, in memory
-        self._pending: list[dict] | None = None     # the newest edit, waiting for a record still being saved
+        self.record = None                      # the saved record of the capture shown (None: not saved)
+        self.capture = None                     # the capture shown, in memory (a live frame included)
+        self._shown_task = None                 # the save that is writing the shown capture's record
+        self._tasks: list = []                  # saves in flight, oldest first
+        self._pending: dict = {}                # save task -> the newest edit waiting for its record
         view.set_math(self.setup())
         self._last = view.math()
         view.math_changed.connect(self._on_changed)
@@ -55,35 +58,37 @@ class MathKeeper:
         else:
             self._device_math.set(self.device_id, math)
 
-    def current(self) -> list[dict]:
-        """What a capture saved now carries."""
-        return self.view.math()
+    # ---- what the page shows and saves ---------------------------------------------------------------
+    def begin(self, task, capture) -> None:
+        """A save of `capture` has started. If that capture is the one shown, it is the one an edit waits for."""
+        self._tasks.append(task)
+        if self.capture is capture and self.record is None:
+            self._shown_task = task
 
-    def shown_math(self) -> list[dict]:
-        """The math of what this page shows: its saved record's own, else the device's setup."""
-        if self.record is not None:
-            return copy.deepcopy(list(self.record.math))
-        return self.current()
-
-    # ---- what the page shows -------------------------------------------------------------------------
-    def show(self, record, capture) -> None:
-        self.record, self.capture = record, capture
+    def show(self, capture, record=None) -> None:
+        """The page now shows `capture`: a saved record's, or (no record) a live frame / an unsaved capture."""
+        self.capture, self.record = capture, record
+        if record is not None or capture is None:
+            self._shown_task = None
 
     def forget(self) -> None:
-        """The page shows something with no file (a live frame): there is nothing to rewrite."""
-        self.record = self.capture = None
+        self.capture = self.record = self._shown_task = None
 
-    def saved(self, record, capture, shown: bool) -> None:
-        """A save from this page finished. A record that is now shown takes an edit made while it was saving."""
-        if shown:
-            self.show(record, capture)          # a capture whose save failed has no file to rewrite
-        if self._pending is None:
+    def saved(self, task, record, capture, shown: bool) -> None:
+        """A save finished. `shown`: the page now shows this capture because of it. A frame that was already
+        on show (a saved Live frame) is shown too."""
+        if task in self._tasks:
+            self._tasks.remove(task)
+        pending = self._pending.pop(task, None)
+        displayed = shown or capture is self.capture
+        if not displayed:
             return
-        math = self._pending
-        if not self._saving():
-            self._pending = None                # the last save in flight: nothing more is waiting
-        if record is not None and shown and record.math != math:
-            self._rewrite(math)
+        if shown:
+            self.show(capture, record)
+        elif record is not None:
+            self.record, self._shown_task = record, None
+        if pending is not None and record is not None and record.math != pending:
+            self._rewrite(pending)
 
     # ---- an edit through the math bar ----------------------------------------------------------------
     def _on_changed(self, new: list) -> None:
@@ -101,18 +106,24 @@ class MathKeeper:
         self._store(new)
         if self.record is not None:
             self._rewrite(new)
-        if self._saving():
-            self._pending = new
+        elif self._shown_task is not None:
+            self._pending[self._shown_task] = new
+        elif self.capture is None and self._tasks:
+            self._pending[self._tasks[-1]] = new    # nothing shown yet: the capture about to be
 
     def _stored_on(self, mid: str) -> int:
+        """Stored analyses on `mid` in the shown capture's sidecar, read now (not as the page last saw it)."""
         if self.record is None:
             return 0
-        return sum(1 for e in self.record.analyses if isinstance(e, dict) and e.get("channel") == mid)
+        try:
+            entries = reload_record(self.record).analyses
+        except Exception:  # noqa: BLE001
+            entries = self.record.analyses
+        return sum(1 for e in entries if isinstance(e, dict) and e.get("channel") == mid)
 
     def _rewrite(self, math: list[dict]) -> None:
-        rec = self.record
+        rec, cap = self.record, self.capture
         try:
-            analyses = refresh_math_entries(rec.analyses, math, self.capture)
-            self.library.set_math(rec, math, analyses)
+            self.library.set_math(rec, math, refresh=lambda entries: refresh_math_entries(entries, math, cap))
         except Exception as e:  # noqa: BLE001 - the page says so and keeps the device's setup
             self._report(f"Math not saved to {rec.name}: {e}")

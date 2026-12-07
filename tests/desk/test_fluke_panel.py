@@ -1286,3 +1286,42 @@ def test_removing_a_math_channel_with_stored_analyses_asks_first(qtbot, library,
     edit_math(panel, [])
     assert device_math.get(FLUKE.id) == [] and sidecar_math(record) == []
     assert json.loads(record.sidecar.read_text(encoding="utf-8")).get("analyses") == []
+
+
+def test_math_edit_while_a_second_capture_saves_rewrites_only_the_shown_one(qtbot, library, tmp_path, monkeypatch):
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    first, = capture_and_wait(qtbot, panel, library, 1)
+    release = threading.Event()
+    real_save = library.save_capture
+    monkeypatch.setattr(library, "save_capture", lambda *a, **k: (release.wait(10), real_save(*a, **k))[1])
+    panel.meta.name_edit.setText("Second")
+    try:
+        panel.capture_ab_button.click()
+        qtbot.waitUntil(lambda: panel.saves_pending(), timeout=10000)
+        edit_math(panel, [SUB])                 # the plot still shows the first capture
+    finally:
+        release.set()
+    until(qtbot, lambda: not panel.saves_pending())
+    by_name = {r.name: r for r in library.list_captures()}
+    assert sidecar_math(by_name[first.name]) == [SUB]
+    assert sidecar_math(by_name["Second"]) == [MUL]       # one edit, one sidecar
+
+
+def test_math_rewrite_keeps_an_analysis_added_since_the_page_read_its_record(qtbot, library, tmp_path):
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    capture_and_wait(qtbot, panel, library, 1)
+    other = reload(panel.math_keeper.record)                  # another tool's own instance of the record
+    entry = {"tool": "stats", "channel": 1, "params": {}, "result": {}}
+    library.add_analysis(other, entry)
+    assert panel.math_keeper.record.analyses == []            # the page's copy never heard of it
+    edit_math(panel, [SUB])
+    assert reload(panel.math_keeper.record).analyses == [entry]
+    assert sidecar_math(panel.math_keeper.record) == [SUB]
+    # and the removal question counts what the sidecar holds now, not what the page remembers
+    library.add_analysis(other, {"tool": "stats", "channel": "M1", "params": {}, "result": {}})
+    asked = []
+    panel.math_keeper.confirm = lambda text: asked.append(text) or False
+    edit_math(panel, [])
+    assert asked == ["Remove M1? 1 stored analyses on M1 in this capture will be removed too."]
