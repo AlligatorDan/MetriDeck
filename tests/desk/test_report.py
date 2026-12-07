@@ -3,7 +3,7 @@ from datetime import datetime
 import numpy as np
 import pytest
 
-from freescope.desk import analyses, report
+from freescope.desk import analyses, colours, report
 from freescope.desk.library import Library
 from freescope.waveform import Capture, Trace
 
@@ -581,3 +581,80 @@ def test_report_section_wording():
     assert report.SECTIONS["waveform_overlay"][0] == "All channels in one chart"
     assert report.SECTIONS["setup"][0] == "Instrument setup (inputs, timebase, trigger)"
     assert report.SECTIONS["generator"][0] == "Generator settings (Hantek only)"
+
+
+M1_PRODUCT = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def _math_cap():
+    """CH1 0-5 V square, CH2 a 1 V sine measured in amps: M1 = CH1 x CH2 is in watts."""
+    cap = make_capture()
+    cap.traces[2] = Trace(2, cap.traces[2].volts, 1e6, 1.0, 0.0, unit="A")
+    return cap
+
+
+def test_report_includes_math_channel(tmp_path):
+    import zipfile
+
+    cap = _math_cap()
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.set_math(rec, [M1_PRODUCT])
+    out = report.export_report([rec], name="math", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    xlsx = next(out.glob("*.xlsx"))
+    wb = openpyxl.load_workbook(xlsx)
+    labels = [c.value for r in wb["Summary"].iter_rows() for c in r if isinstance(c.value, str)]
+    row = next(c.row for r in wb["Summary"].iter_rows() for c in r
+               if isinstance(c.value, str) and c.value.startswith("M1 CH1 × CH2"))
+    assert wb["Summary"].cell(row, 1).value == "M1 CH1 × CH2 (W)"   # mixed units: the unit is shown
+    vpp = wb["Summary"].cell(row, 3).value                         # the peak-to-peak column
+    assert vpp == pytest.approx(np.ptp(cap.traces[1].volts * cap.traces[2].volts), rel=0.05)
+    with zipfile.ZipFile(xlsx) as z:
+        charts = "".join(z.read(n).decode("utf-8") for n in z.namelist() if n.startswith("xl/charts/"))
+    assert "M1 CH1 × CH2" in charts and colours.math_colour("M1", False)[1:].lower() in charts.lower()
+    csv = out / f"{rec.npz.stem}_m1.csv"
+    assert csv.exists()
+    lines = csv.read_text("utf-8").splitlines()
+    assert lines[0] == "time_s,value_W"
+    assert len(lines) == cap.traces[1].volts.size + 1
+    got = np.array([float(x.split(",")[1]) for x in lines[1:11]])
+    assert np.allclose(got, cap.traces[1].volts[:10] * cap.traces[2].volts[:10], atol=1e-6)
+
+
+def test_report_unavailable_math_skipped(tmp_path):
+    lib, rec = _record(tmp_path, cap=make_capture(channels=(1,)))
+    rec = lib.set_math(rec, [M1_PRODUCT])
+    out = report.export_report([rec], name="math", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert "M1" not in txt and "Could not" not in txt
+    finally:
+        wb.close()
+    assert not list(out.glob("*_m1.csv"))
+
+
+def test_report_math_analysis_entry(tmp_path):
+    cap = _math_cap()
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.set_math(rec, [M1_PRODUCT])
+    res = analyses.rerun({"channel": "M1", "tool": "measurements", "params": {}}, cap, [M1_PRODUCT])
+    assert res.error is None
+    rec = lib.add_analysis(rec, analyses.entry(res, channel="M1", math=M1_PRODUCT))
+    out = report.export_report([rec], name="math", sections=report.selection({"analyses": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    _, txt = _text(next(out.glob("*.xlsx")))
+    assert "M1 CH1 × CH2" in txt and "Peak-to-peak" in txt
+    assert "Could not run" not in txt
+
+
+def test_report_math_analysis_without_its_definition_says_why(tmp_path):
+    cap = _math_cap()
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.add_analysis(rec, analyses.entry(analyses.rerun({"channel": "M1", "tool": "measurements",
+                                                               "params": {}}, cap, [M1_PRODUCT]),
+                                               channel="M1", math=M1_PRODUCT))
+    out = report.export_report([rec], name="math", sections=report.selection({"analyses": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    _, txt = _text(next(out.glob("*.xlsx")))
+    assert "M1 is not defined" in txt

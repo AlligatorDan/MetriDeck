@@ -15,6 +15,7 @@ from freescope.waveform import Capture, Trace
 from . import analyses, colours
 from . import quantities as qty
 from .library import CaptureRecord, reload, safe_name
+from .math_channels import MATH_IDS, all_traces, display_name, parse_defs
 
 SECTIONS: dict[str, tuple[str, bool]] = {
     "details": ("Capture details", True),
@@ -271,7 +272,7 @@ class _Book:
         key = (fmt, ch)
         if key not in self.nums:
             props = {"num_format": fmt}
-            if ch in _TRACE_CHANNELS:
+            if _light(ch):
                 props["bg_color"] = _row_tint(ch)
             self.nums[key] = self.wb.add_format(props)
         return self.nums[key]
@@ -283,7 +284,7 @@ class _Book:
 
     def chan(self, ch: int):
         """A key-number row's channel name: bold, in the channel's colour, on its row tint."""
-        return self._cached(("chan", ch), {"bold": True, "font_color": colours.text(ch, False),
+        return self._cached(("chan", ch), {"bold": True, "font_color": _text_colour(ch),
                                            "bg_color": _row_tint(ch)})
 
     def tint(self, ch: int):
@@ -292,9 +293,9 @@ class _Book:
 
     def chan_title(self, ch):
         """A per-channel analysis heading in the channel's colour (plain bold for no or another channel)."""
-        if ch not in _TRACE_CHANNELS:
+        if not _light(ch):
             return self.bold
-        return self._cached(("title", ch), {"bold": True, "font_color": colours.text(ch, False)})
+        return self._cached(("title", ch), {"bold": True, "font_color": _text_colour(ch)})
 
     def keep(self, row: int, height: int) -> None:
         """Start a new printed page at `row` if a block `height` rows tall would not fit on the current one.
@@ -384,14 +385,37 @@ def _link(book: _Book, row: int, fname: str) -> None:
     book.summary.write_url(row, 0, f"external:{fname}", book.link, string=fname)
 
 
-def _row_tint(ch: int) -> str:
+def _light(ch) -> str | None:
+    """A channel's light-theme colour: the trace colour of a waveform channel, the curve colour of a math
+    channel ('M1'..'M4'); None for anything else."""
+    if isinstance(ch, str):
+        return colours.math_colour(ch, False) if ch in MATH_IDS else None
+    return colours.trace(ch, False) if ch in _TRACE_CHANNELS else None
+
+
+def _text_colour(ch) -> str:
+    """A channel's text colour on the report's white (the trace colour's darker partner)."""
+    return colours.math_colour(ch, False) if isinstance(ch, str) else colours.text(ch, False)
+
+
+def _row_tint(ch) -> str:
     """A very light tint of the channel colour (the channel text stays >= 4.5:1 on it)."""
-    return colours.blend(colours.trace(ch, False), "#ffffff", colours.REPORT_TINT)
+    return colours.blend(_light(ch), "#ffffff", colours.REPORT_TINT)
 
 
 def _chart_colour(ch, default: str | None = None) -> str | None:
-    """A channel's chart colour: the app's light-theme trace colour (`default` for any other channel)."""
-    return colours.trace(ch, False) if ch in _TRACE_CHANNELS else default
+    """A channel's chart colour: its light-theme colour (`default` for any other channel)."""
+    return _light(ch) or default
+
+
+def _ordered(traces: dict) -> list:
+    """Waveform channels 1 to 4, then the math channels by id."""
+    return sorted(traces, key=lambda k: (isinstance(k, str), k))
+
+
+def _tag(ch) -> str:
+    """A channel's file-name tag: 'ch1' for a waveform channel, 'm1' for a math channel."""
+    return ch.lower() if isinstance(ch, str) else f"ch{ch}"
 
 
 def _result_rows(res, trace_unit: str = "V") -> list[tuple[str, object, str]]:
@@ -443,18 +467,30 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
     first_tr = cap.traces[min(cap.traces)]
     t = first_tr.time_from_trigger
     t_scale, t_unit = time_unit(float(t[-1] - t[0]) / 2 if len(t) > 1 else 1.0)
-    units = {tr.unit for tr in cap.traces.values()}
-    shared_unit = units.pop() if len(units) == 1 else None
+    defs = parse_defs(rec.math)
+    by_id = {d.id: d for d in defs}
 
-    def name_of(ch: int) -> str:
-        """The channel as this capture names it: 'CH1' on the scope, 'A' on a meter."""
+    def input_name(ch: int) -> str:
+        """The input channel as this capture names it: 'CH1' on the scope, 'A' on a meter."""
         unit = cap.traces[ch].unit if ch in cap.traces else "V"
         return qty.short_channel_label(ch, rec.settings, unit=unit)
 
-    def cell_of(ch: int) -> str:
+    def name_of(ch) -> str:
+        """…and a math channel as its id and name: 'M1 CH1 × CH2'."""
+        if isinstance(ch, str):
+            d = by_id.get(ch)
+            return ch if d is None else f"{ch} {display_name(d, input_name)}"
+        return input_name(ch)
+
+    traces = all_traces(cap.traces, defs, input_name)   # the inputs, then the math channels that are available
+    keys = _ordered(traces)
+    units = {tr.unit for tr in traces.values()}
+    shared_unit = units.pop() if len(units) == 1 else None
+
+    def cell_of(ch) -> str:
         """…and with its unit when the channels do not all measure the same thing."""
         name = name_of(ch)
-        return f"{name} ({cap.traces[ch].unit})" if shared_unit is None else name
+        return f"{name} ({traces[ch].unit})" if shared_unit is None else name
 
     if any(tr.envelope is not None for tr in cap.traces.values()):
         ws.write_string(row, 0, "This record holds min/max pairs, so the numbers below are computed on the "
@@ -488,21 +524,21 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 row += 1
         row += 1
     if sections["key_numbers"]:
-        book.keep(row, 3 + len(cap.traces))
+        book.keep(row, 3 + len(traces))
         ws.write(row, 0, "Key numbers per channel", book.h)
         row += 1
         ws.write(row, 0, "Channel", book.bold)
         for j, lab in enumerate(_key_headers(shared_unit), 1):
             ws.write(row, j, lab, book.bold)
         row += 1
-        for ch, tr in sorted(cap.traces.items()):
-            kn = analyses.key_numbers(tr)
-            ws.write_string(row, 0, cell_of(ch), book.chan(ch) if ch in _TRACE_CHANNELS else None)
+        for ch in keys:
+            kn = analyses.key_numbers(traces[ch])
+            ws.write_string(row, 0, cell_of(ch), book.chan(ch) if _light(ch) else None)
             for j, (k, _lab, scale, fmt) in enumerate(_KEY_COLS, 1):
                 if kn.get(k) is not None:
                     ws.write_number(row, j, kn[k] * scale, book.num(fmt, ch))
                 else:
-                    ws.write_string(row, j, "–", book.tint(ch) if ch in _TRACE_CHANNELS else None)
+                    ws.write_string(row, j, "–", book.tint(ch) if _light(ch) else None)
             row += 1
         row += 1
     if sections["setup"]:
@@ -550,27 +586,26 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             row += 1
         row += 1
     csv_names: list[str] = []
-    for ch, tr in sorted(cap.traces.items()):
-        name = f"{stem}_ch{ch}.csv"
-        write_trace_csv(folder / name, tr)
+    for ch in keys:
+        name = f"{stem}_{_tag(ch)}.csv"
+        write_trace_csv(folder / name, traces[ch])
         csv_names.append(name)
     x_title = f"Time ({t_unit}, 0 = trigger)"
-    thinned = {ch: thin_minmax(tr.time_from_trigger, tr.volts) for ch, tr in cap.traces.items()}
+    thinned = {ch: thin_minmax(tr.time_from_trigger, tr.volts) for ch, tr in traces.items()}
     if sections["waveform_chart"]:
-        book.keep(row, _CHART_ROWS * len(cap.traces))          # the charts of one capture stay together
-        for ch in sorted(cap.traces):
+        book.keep(row, _CHART_ROWS * len(traces))              # the charts of one capture stay together
+        for ch in keys:
             x, y = thinned[ch]
             row = book.chart(row, f"{name_of(ch)} waveform", f"{stem} {name_of(ch)}", x * t_scale, y, x_title,
-                             qty.axis_title(cap.traces[ch].unit), colour=_chart_colour(ch))
-    if sections.get("waveform_overlay") and len(cap.traces) > 1:
-        chs = sorted(cap.traces)
-        x, y = thinned[chs[0]]
+                             qty.axis_title(traces[ch].unit), colour=_chart_colour(ch))
+    if sections.get("waveform_overlay") and len(traces) > 1:
+        x, y = thinned[keys[0]]
         extra = [(name_of(c), thinned[c][0] * t_scale, thinned[c][1],
-                  f"{name_of(c)} ({cap.traces[c].unit})", _chart_colour(c, "#555555"))
-                 for c in chs[1:]]
-        row = book.chart(row, "All channels", name_of(chs[0]), x * t_scale, y, x_title,
-                         f"{name_of(chs[0])} ({cap.traces[chs[0]].unit})",
-                         extra=extra, colour=_chart_colour(chs[0]))
+                  f"{name_of(c)} ({traces[c].unit})", _chart_colour(c, "#555555"))
+                 for c in keys[1:]]
+        row = book.chart(row, "All channels", name_of(keys[0]), x * t_scale, y, x_title,
+                         f"{name_of(keys[0])} ({traces[keys[0]].unit})",
+                         extra=extra, colour=_chart_colour(keys[0]))
     tables = []
     if sections["analyses"] and rec.analyses:
         heading = True
@@ -584,14 +619,14 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 row += 2
                 continue
             raw_ch = e.get("channel")
-            ch = qty.normalize_channel(raw_ch)
-            is_int_ch = ch is not None
+            ch = raw_ch if raw_ch in MATH_IDS else qty.normalize_channel(raw_ch)
+            is_int_ch = ch is not None                 # an input channel or a math id
             res, problem = None, None
-            trace_unit = cap.traces[ch].unit if is_int_ch and ch in cap.traces else "V"
+            trace_unit = traces[ch].unit if is_int_ch and ch in traces else "V"
             try:
                 if not is_int_ch:
                     raise ValueError(f"invalid channel {raw_ch!r}")
-                res = analyses.rerun(e, cap)
+                res = analyses.rerun(e, cap, rec.math)
                 problem = res.error
             except Exception as ex:          # one bad entry must not stop the export
                 missing = name_of(ch) if is_int_ch else f"CH{raw_ch}"
@@ -636,7 +671,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                         ws.write_string(row, 1, value, book.left)
                     ws.write_string(row, 2, u)
                     row += 1
-            base = f"{stem}_ch{ch}_{res.tool}_{i}"
+            base = f"{stem}_{_tag(ch)}_{res.tool}_{i}"
             if res.events is not None:
                 _write_events_csv(folder / f"{base}.csv", res.events)
                 csv_names.append(f"{base}.csv")
