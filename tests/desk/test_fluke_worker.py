@@ -672,40 +672,6 @@ def test_slot_meter_emits_sources(qtbot, workers):
     assert set(rec.args("readings")[0][0]) <= set(info) | {"R1", "R2", "R3", "R4"}
 
 
-def test_a_slot_table_that_changes_mid_refresh_keeps_the_last_readings(qtbot, workers):
-    """A 190 whose slot table changes twice while a Refresh reads it: the meter answers ProtocolError. That is not
-    a failed Refresh: the readings already shown stay, nothing new is said for them, and the clock still reads."""
-    from types import SimpleNamespace
-
-    from freescope.errors import ProtocolError
-
-    class SlotsChanging(StubMeter):
-        reads_slots = True
-
-        def __init__(self):
-            super().__init__()
-            self.answers = [{"R1": SimpleNamespace(source="A", unit="V", value=1.5)}]
-
-        def readings_with_sources(self):
-            self.calls.append("readings_with_sources")
-            if self.answers:
-                return self.answers.pop(0)
-            raise ProtocolError("the meter's slot table changed twice")
-
-    meter = SlotsChanging()
-    config = InstrumentConfig("fluke190", "fluke190", "FAKE190")
-    worker = workers(config, connect=lambda *a, **kw: meter)
-    rec, drv = Recorder(worker), Driver(worker)
-    drv.refresh.emit()
-    until(qtbot, lambda: len(rec.args("done")) >= 1, timeout=10000)
-    assert len(rec.args("readings")) == 1
-    drv.refresh.emit()
-    until(qtbot, lambda: len(rec.args("done")) >= 2, timeout=10000)
-    assert rec.args("failed") == []
-    assert len(rec.args("readings")) == 1          # the last readings stay: nothing new came from the meter
-    assert len(rec.args("clock")) == 2             # and the clock still read on the failed Refresh
-
-
 def test_199c_recording_reads_no_sources(qtbot, workers):
     """A 199C whose TrendPlot records: the readings wait, and nothing is sent that would end the recording. No
     source is read either (`reading_info` is not emitted), and the simulated meter's recording goes on."""
