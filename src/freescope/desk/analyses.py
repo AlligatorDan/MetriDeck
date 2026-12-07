@@ -5,6 +5,7 @@ parameter is a caller bug and raises ValueError.
 """
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,6 +13,7 @@ from datetime import datetime
 import numpy as np
 
 from freescope.analysis import Event, Spectrum, Stats, UnusableSignal
+from freescope.desk.math_channels import MATH_IDS, evaluate, parse_defs, to_json
 from freescope.waveform import Capture, Trace
 
 TOOLS = ("events", "stats", "spectrum", "measurements")
@@ -144,16 +146,62 @@ def run(trace: Trace, tool: str, params: dict) -> AnalysisResult:
         return AnalysisResult(tool, trace.channel, params, {}, error=f"no usable signal on CH{trace.channel}: {e}")
 
 
-def entry(result: AnalysisResult) -> dict:
-    """The sidecar form of a result (JSON-serialisable)."""
-    return {"tool": result.tool, "channel": result.channel, "params": dict(result.params),
-            "summary": dict(result.summary), "error": result.error,
-            "time": datetime.now().astimezone().isoformat(timespec="seconds")}
+def entry(result: AnalysisResult, *, channel: int | str | None = None, math: dict | None = None) -> dict:
+    """The sidecar form of a result (JSON-serialisable). `channel` overrides the result's (a math id such as
+    "M1" for a math channel); `math` is the definition the result was made from, kept with the entry."""
+    out = {"tool": result.tool, "channel": result.channel if channel is None else channel,
+           "params": dict(result.params), "summary": dict(result.summary), "error": result.error,
+           "time": datetime.now().astimezone().isoformat(timespec="seconds")}
+    if math is not None:
+        out["math"] = copy.deepcopy(math)
+    return out
 
 
-def rerun(e: dict, capture: Capture) -> AnalysisResult:
-    """Re-run a stored entry's tool and params on `capture`."""
+def _is_math(channel: object) -> bool:
+    """A stored channel that names a math channel ("M1"..."M4"); anything else is an input channel as before."""
+    return isinstance(channel, str) and channel in MATH_IDS
+
+
+def _math_rerun(e: dict, capture: Capture, math: list[dict]) -> AnalysisResult:
+    mid, tool, params = e["channel"], e["tool"], dict(e.get("params") or {})
+    res = evaluate(parse_defs(list(math)), dict(capture.traces)).get(mid)
+    if res is None:
+        return AnalysisResult(tool, mid, params, {}, error=f"{mid} is not defined")
+    if not isinstance(res, Trace):
+        return AnalysisResult(tool, mid, params, {}, error=res)
+    out = run(res, tool, params)
+    out.channel = mid
+    if out.error:                               # the math trace's own number is a placeholder: name the math id
+        out.error = out.error.replace("CH0", mid)
+    return out
+
+
+def rerun(e: dict, capture: Capture, math: list[dict] = ()) -> AnalysisResult:
+    """Re-run a stored entry's tool and params on `capture`. A math channel ("M1") is evaluated from `math`
+    first; one that is unavailable comes back as an error result."""
+    if _is_math(e["channel"]):
+        return _math_rerun(e, capture, list(math))
     return run(capture.channel(int(e["channel"])), e["tool"], dict(e.get("params") or {}))
+
+
+def refresh_math_entries(entries: list, math: list[dict], capture: Capture) -> list:
+    """The stored analyses after a change to the math definitions: entries on a math id no longer defined are
+    dropped; those whose stored definition differs from the current one are re-run and kept with the new
+    one; the rest (input channels included) are untouched and keep their order."""
+    current = {d.id: to_json([d])[0] for d in parse_defs(list(math))}
+    out = []
+    for e in entries:
+        if not (isinstance(e, dict) and _is_math(e.get("channel"))):
+            out.append(e)
+            continue
+        mid = e["channel"]
+        if mid not in current:
+            continue
+        if e.get("math") == current[mid]:
+            out.append(e)
+        else:
+            out.append(entry(rerun(e, capture, math), channel=mid, math=current[mid]))
+    return out
 
 
 def key_numbers(trace: Trace) -> dict[str, float | None]:

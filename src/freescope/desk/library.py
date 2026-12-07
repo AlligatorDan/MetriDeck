@@ -1,6 +1,7 @@
 """The capture library: one .npz per capture plus a .json sidecar with name, notes, settings, analyses."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from ..waveform import Capture
 from . import trash
 from ._record_lock import record_lock
 from .config import atomic_write_text
+from .math_channels import parse_defs, to_json
 
 READ_TRIES, READ_DELAY = 5, 0.1
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -111,6 +113,7 @@ class CaptureRecord:
                                  # "instruments"}, or a log's - the same shape, plus "log": the CSV that log
                                  # was written to, wherever `--out` or `logs_dir` put it
     warning: str | None = None
+    math: list[dict] = field(default_factory=list)   # the math-channel definitions, raw JSON form
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -147,6 +150,8 @@ def _write_sidecar(rec: CaptureRecord) -> None:
             "channels": rec.channels, "settings": rec.settings, "client": rec.client, "analyses": rec.analyses}
     if rec.group is not None:
         data["group"] = rec.group
+    if rec.math:
+        data["math"] = rec.math
     atomic_write_text(rec.sidecar, json.dumps(data, indent=2))
 
 
@@ -169,7 +174,8 @@ def _parse_sidecar(npz: Path, raw: bytes) -> CaptureRecord:
         int(d["points"]), [int(c) for c in d["channels"]],
         {str(k): str(v) for k, v in dict(d.get("settings", {})).items()}, str(d.get("client", "")),
         list(d.get("analyses", [])),
-        group=dict(d["group"]) if isinstance(d.get("group"), dict) else None)
+        group=dict(d["group"]) if isinstance(d.get("group"), dict) else None,
+        math=to_json(parse_defs(d.get("math", []))))
 
 
 def _file_version(npz: Path) -> tuple[int, int, int, int]:
@@ -250,6 +256,7 @@ class Library:
 
     def save_capture(self, cap: Capture, *, name: str, notes: str = "", settings: dict[str, str],
                      client: str = "FreeScope", group: dict | None = None,
+                     math: list[dict] | None = None,
                      captures_dir: Path | None = None) -> CaptureRecord:
         """Writes the record, with `group` if it is one instrument's part of a Capture all: the id of the
         bench run, when it started and which instruments were in it. A log groups the waveforms it saved the
@@ -279,6 +286,7 @@ class Library:
                 rec = CaptureRecord(npz, name, notes, cap.timestamp, cap.points, sorted(cap.traces),
                                     dict(settings), client, [],
                                     group=dict(group) if group is not None else None,
+                                    math=to_json(parse_defs(math or [])),
                                     _file_version=_file_version(npz))
                 try:
                     _write_sidecar(rec)
@@ -425,6 +433,19 @@ class Library:
                 r.analyses[same] = entry
         new = self._update(rec, change)
         rec.analyses[:] = new.analyses
+        return new
+
+    def set_math(self, rec: CaptureRecord, math: list[dict], analyses: list[dict] | None = None) -> CaptureRecord:
+        """Store the capture's math-channel definitions (and its analyses, when given) in one write. Each
+        definition is kept as given, so an op this Scope Desk does not know survives the rewrite."""
+        def change(r: CaptureRecord) -> None:
+            r.math = copy.deepcopy(list(math))
+            if analyses is not None:
+                r.analyses = copy.deepcopy(list(analyses))
+        new = self._update(rec, change)
+        rec.math[:] = new.math
+        if analyses is not None:
+            rec.analyses[:] = new.analyses
         return new
 
     def remove_analysis(self, rec: CaptureRecord, entry: dict) -> CaptureRecord:

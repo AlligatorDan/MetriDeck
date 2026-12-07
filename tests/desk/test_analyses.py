@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from freescope.desk import analyses
+from freescope.desk.math_channels import evaluate, parse_defs
 from freescope.waveform import Trace
 from .conftest import make_capture
 
@@ -102,3 +103,40 @@ def test_frequency_digits_follow_the_capture_length():
 def test_key_numbers_frequency_has_the_same_digits_as_measurements():
     tr = make_capture(4000, 1234.5678).traces[1]
     assert analyses.key_numbers(tr)["freq"] == analyses.run(tr, "measurements", {}).summary["freq"]
+
+
+M1_MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+M1_ADD = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def _math_trace(defn, cap):
+    return evaluate(parse_defs([defn]), dict(cap.traces))["M1"]
+
+
+def test_entry_and_rerun_on_math():
+    cap = make_capture()
+    res = analyses.run(_math_trace(M1_MUL, cap), "measurements", {})
+    e = analyses.entry(res, channel="M1", math=M1_MUL)
+    assert e["channel"] == "M1" and e["math"] == M1_MUL
+    assert analyses.rerun(e, cap, [M1_MUL]).summary == res.summary
+    missing = analyses.rerun(e, cap, [])
+    assert missing.error and not missing.summary
+
+
+def test_entry_without_math_keeps_its_keys():
+    e = analyses.entry(analyses.run(make_capture().ch1, "measurements", {}))
+    assert "math" not in e and e["channel"] == 1
+
+
+def test_refresh_math_entries():
+    cap = make_capture()
+    e_m1 = analyses.entry(analyses.run(_math_trace(M1_MUL, cap), "measurements", {}), channel="M1", math=M1_MUL)
+    e_ch = analyses.entry(analyses.run(cap.channel(1), "measurements", {}))
+    same = analyses.refresh_math_entries([e_m1, e_ch], [M1_MUL], cap)
+    assert same[0] is e_m1 and same[1] is e_ch
+    changed = analyses.refresh_math_entries([e_m1, e_ch], [M1_ADD], cap)
+    assert changed[0]["math"] == M1_ADD and changed[0]["channel"] == "M1"
+    assert changed[0]["summary"] == analyses.rerun(changed[0], cap, [M1_ADD]).summary
+    assert changed[0]["summary"] != e_m1["summary"]
+    assert changed[1] is e_ch
+    assert analyses.refresh_math_entries([e_m1, e_ch], [], cap) == [e_ch]

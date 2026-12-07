@@ -559,3 +559,32 @@ def test_only_the_stem_a_log_names_its_files_by_is_labelled_a_log(tmp_path):
     for stem in (first, second):
         assert library.is_log_group({"id": stem}) is True, stem
         assert library.group_mark({"id": stem}) == f"Log {stem}", stem
+
+
+MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+UNKNOWN_OP = {"id": "M2", "expr": {"op": "fft3d", "args": [{"ch": 1}], "x": 1}}
+
+
+def test_math_round_trip(tmp_path):
+    lib = Library(tmp_path)
+    lib.save_capture(make_capture(), name="with", settings={}, math=[MUL])
+    lib.save_capture(make_capture(), name="without", settings={})
+    recs = {r.name: r for r in lib.list_captures()}
+    assert recs["with"].math == [MUL]
+    assert recs["without"].math == []
+    assert "math" not in json.loads(recs["without"].sidecar.read_text(encoding="utf-8"))
+
+
+def test_set_math_keeps_unknown_op(tmp_path):
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="a", notes="n", settings={}, math=[MUL, UNKNOWN_OP])
+    entry = {"tool": "stats", "channel": 1, "params": {}, "summary": {}}
+    lib.add_analysis(rec, entry)
+    new_mul = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    lib.set_math(rec, [new_mul, UNKNOWN_OP])
+    raw = json.loads(rec.sidecar.read_text(encoding="utf-8"))
+    assert raw["math"][0] == new_mul
+    assert raw["math"][1] == UNKNOWN_OP
+    assert (raw["name"], raw["notes"], raw["analyses"]) == ("a", "n", [entry])
+    assert rec.math == [new_mul, UNKNOWN_OP]
+    assert lib.list_captures()[0].math == [new_mul, UNKNOWN_OP]
