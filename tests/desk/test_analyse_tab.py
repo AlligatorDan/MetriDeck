@@ -195,11 +195,13 @@ def test_saved_capture_does_not_steal_a_pick(rig, qtbot):
     rig.tab.refresh()
     rig.win.lister.wait()
     _pick(rig, picked)
-    with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
-        rig.win.worker.captured.emit(make_capture(), {}, False)
-    rig.win.lister.wait()
-    rig.idle()
-    assert rig.tab.capture_combo.currentData().npz == picked.npz
+    for _ in range(2):
+        with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
+            rig.win.worker.captured.emit(make_capture(), {}, False)
+        rig.win.lister.wait()
+        rig.idle()
+        assert rig.tab.capture_combo.currentData().npz == picked.npz
+        assert rig.tab._pinned
 
 
 def test_saved_capture_followed_when_on_latest(rig, qtbot):
@@ -213,8 +215,45 @@ def test_saved_capture_followed_when_on_latest(rig, qtbot):
     assert combo.currentData().npz == rig.win.current_record.npz
 
 
+def test_pinned_pick_of_the_current_capture_stays_on_its_library_row(rig, qtbot):
+    with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
+        rig.win.worker.captured.emit(make_capture(), {}, False)
+    rig.win.lister.wait()
+    rig.idle()
+    cur = rig.win.current_record
+    combo = rig.tab.capture_combo
+    i = next(i for i in range(1, combo.count()) if combo.itemData(i).npz == cur.npz)   # its Library row
+    combo.setCurrentIndex(i)
+    combo.activated.emit(i)
+    rig.idle()
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    rig.idle()
+    assert combo.currentIndex() == i and combo.currentData().npz == cur.npz
+    assert rig.tab._pinned
+
+
+def test_deleted_pick_is_dropped_and_the_next_save_is_followed(rig, qtbot):
+    picked = rig.save(name="picked")
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    _pick(rig, picked)
+    picked.npz.unlink()
+    picked.sidecar.unlink()
+    rig.win._on_record_deleted(picked)
+    rig.win.lister.wait()
+    assert not rig.tab._pinned
+    with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
+        rig.win.worker.captured.emit(make_capture(), {}, False)
+    rig.win.lister.wait()
+    rig.idle()
+    combo = rig.tab.capture_combo
+    assert combo.currentIndex() == 0 and combo.currentData().npz == rig.win.current_record.npz
+
+
 def test_latest_label_names_client_and_time():
-    from datetime import datetime
+    from dataclasses import replace
+    from datetime import datetime, timezone
     from pathlib import Path
 
     from freescope.desk.analyse_tab import _latest_label
@@ -226,6 +265,29 @@ def test_latest_label_names_client_and_time():
     rec.client = ""
     assert _latest_label(rec) == "Latest saved capture – Fluke 123 1 (09:05:07)"
     assert _latest_label(None) == "Latest saved capture"
+
+
+def test_latest_label_time_for_naive_and_aware_and_legacy_dates():
+    import re
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from freescope.desk.analyse_tab import _latest_label
+    from freescope.desk.library import CaptureRecord
+
+    base = CaptureRecord(npz=Path("a.npz"), name="n", notes="", created=datetime(2026, 12, 6, 9, 5, 7),
+                         points=1, channels=[1], settings={}, client="")
+    # a naive legacy time is shown as it was saved
+    assert _latest_label(replace(base, created=datetime(2026, 12, 6, 9, 5, 7))).endswith("(09:05:07)")
+    # an aware one is shown in local time
+    aware = datetime(2026, 12, 6, 9, 5, 7, tzinfo=timezone.utc)
+    assert _latest_label(replace(base, created=aware)).endswith(f"({aware.astimezone().strftime('%H:%M:%S')})")
+    # dates Windows cannot convert to local time still give a label, without raising
+    old = datetime(1900, 1, 1, 8, 30, 15)
+    assert _latest_label(replace(base, created=old)).endswith("(08:30:15)")
+    old_aware = datetime(1900, 1, 1, 8, 30, 15, tzinfo=timezone.utc)
+    assert re.search(r"\(\d\d:\d\d:\d\d\)$", _latest_label(replace(base, created=old_aware)))
 
 
 def test_broken_capture_listed_disabled(rig):

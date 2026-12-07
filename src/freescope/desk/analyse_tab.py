@@ -39,11 +39,21 @@ _EVENT_COLUMNS = {"pulses": ("Width", "Level"), "gaps": ("Length", "Level"), "ru
                   "outside": ("Width", "Peak"), "period_outliers": ("Period", "Level")}
 
 
+def _clock(when: datetime) -> str:
+    """HH:MM:SS: a naive (legacy) time as it was saved, an aware one in local time."""
+    if when.tzinfo is not None:
+        try:
+            when = when.astimezone()
+        except (OSError, OverflowError, ValueError):
+            pass      # Windows cannot convert some old dates to local time: show the clock time they carry
+    return when.strftime("%H:%M:%S")
+
+
 def _latest_label(rec: CaptureRecord | None) -> str:
-    """The picker's first row: the newest saved capture, named with its client and local save time."""
+    """The picker's first row: the newest saved capture, named with its client and save time."""
     if rec is None:
         return "Latest saved capture"
-    when = datetime.fromtimestamp(rec.created_epoch_seconds).strftime("%H:%M:%S")
+    when = _clock(rec.created)
     who = f"{rec.client}, {when}" if rec.client else when
     return f"Latest saved capture – {rec.name} ({who})"
 
@@ -381,8 +391,13 @@ class AnalyseTab(QWidget):
             model.item(i).setEnabled(rec is not None and rec.error is None)
             if rec is not None and rec.error:
                 combo.setItemData(i, rec.error, Qt.ToolTipRole)
-        pick = next((i for i, (_t, r) in enumerate(entries) if r is not None and r.npz == keep and not r.error), -1)
+        def usable(i: int) -> bool:
+            r = entries[i][1]
+            return r is not None and r.npz == keep and not r.error
+        # a pinned pick is a Library row, even when row 0 is the same capture
+        pick = next((i for i in (range(1, len(entries)) if self._pinned else range(len(entries))) if usable(i)), -1)
         if pick < 0:
+            self._pinned = False          # the picked record is gone or unusable: follow saves again
             pick = next((i for i in range(combo.count()) if model.item(i).isEnabled()), -1)
         combo.setCurrentIndex(pick)
         combo.blockSignals(False)
