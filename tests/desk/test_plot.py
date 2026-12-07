@@ -1585,3 +1585,35 @@ def test_title_has_timestamp_for_hantek():
     from freescope.desk.plot import capture_title
     cap = Capture({1: Trace(1, np.zeros(10), 1e6, 1.0, 0.0)}, True)
     assert capture_title("Capture 1", cap, {}).endswith(f"{cap.timestamp.astimezone():%Y-%m-%d %H:%M:%S}")
+
+
+def test_diff_on_left_names_visible_c_and_d(qtbot):
+    """A hidden and A - B on: the left axis still names the visible C and D, with the difference after
+    them; with C and D hidden too, the difference alone keeps today's label."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture())
+    v.set_channel_visible(1, False)
+    v.diff_button.click()
+    assert v.plot.getAxis("left").labelText.startswith("C, D (V) \u00b7 A \u2212 B")
+    v.set_channel_visible(3, False)
+    v.set_channel_visible(4, False)
+    assert v.plot.getAxis("left").labelText == "A \u2212 B (V)"
+
+
+def test_lone_c_is_plain_and_ch1_and_ch2_keep_their_detail(qtbot):
+    """V/div and coupling on the axis belong to CH1 and CH2 alone; a lone C (or D) is its name and unit."""
+    settings = {":CHANnel1:SCALe": 2.0, ":CHANnel1:COUPling": "DC",
+                ":CHANnel2:SCALe": 0.5, ":CHANnel2:COUPling": "DC",
+                ":CHANnel3:SCALe": 2.0, ":CHANnel3:COUPling": "DC"}
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.set_info(None, settings)
+    v.show_capture(_four_channel_capture(visible=(3,)))
+    assert v.plot.getAxis("left").labelText == "C (V)"
+    v.show_capture(_four_channel_capture(visible=(1,)))
+    assert "2 V/div" in v.plot.getAxis("left").labelText
+    v.show_capture(_four_channel_capture(visible=(2,)))
+    assert v.plot.getAxis("right").labelText.startswith("B (V) \u00b7 500 mV/div")

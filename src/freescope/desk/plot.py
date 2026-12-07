@@ -1044,6 +1044,14 @@ class WaveformView(QWidget):
             if self.diff_curve is not None:
                 self.diff_curve.setVisible(False)
 
+    def _names_header(self, chs: list[int]) -> str:
+        """'A, C, D (V)': the channels' names with their shared unit (each with its own when units differ)."""
+        units = {self._traces[ch].unit for ch in chs}
+        if len(units) == 1:
+            return _channel_header(", ".join(self._channel_name(ch) for ch in chs), units.pop())
+        return ", ".join(_channel_header(self._channel_name(ch, self._traces[ch].unit), self._traces[ch].unit)
+                         for ch in chs)
+
     def _label_axes(self) -> None:
         diff_shown = self._diff_active()
         ch1_shown = 1 in self._traces and self.channel_visible(1)
@@ -1056,6 +1064,11 @@ class WaveformView(QWidget):
             if side == "left" and not ch1_shown and diff_shown and self._diff_trace is not None:
                 dc = diff_colour(self._dark)
                 ax.setStyle(showValues=True)
+                if chs:                                            # 'C, D (V) · A − B': the others stay named
+                    ax.setLabel(f"{self._names_header(chs)} · {self._diff_label()}", color=self._fg)
+                    ax.setPen(pg.mkPen(self._fg))
+                    ax.setTextPen(pg.mkPen(self._fg))
+                    continue
                 ax.setLabel(_channel_header(self._diff_label(), self._diff_trace.unit), color=dc)
                 ax.setPen(pg.mkPen(self._fg))
                 ax.setTextPen(pg.mkPen(dc))
@@ -1066,19 +1079,16 @@ class WaveformView(QWidget):
                 ax.setPen(pg.mkPen(self._fg))                      # the grid follows the axis pen: keep it neutral
                 ax.setTextPen(pg.mkPen(self._fg))
                 continue
-            units = {self._traces[ch].unit for ch in chs}
             if len(chs) == 1:
                 ch = chs[0]
                 unit = self._traces[ch].unit
-                text = channel_label(ch, self._settings, unit=unit, name=self._channel_name(ch, unit))
+                if ch in (1, 2):                                   # V/div and coupling: CH1 and CH2 alone
+                    text = channel_label(ch, self._settings, unit=unit, name=self._channel_name(ch, unit))
+                else:
+                    text = _channel_header(self._channel_name(ch, unit), unit)
                 colour = self.colours.get(ch, self._fg)
-            elif len(units) == 1:                                  # 'A, C, D (V)'
-                unit = units.pop()
-                text = _channel_header(", ".join(self._channel_name(ch, unit) for ch in chs), unit)
-                colour = self._fg
-            else:                                                  # mixed units: each name with its own
-                text = ", ".join(_channel_header(self._channel_name(ch, self._traces[ch].unit),
-                                                 self._traces[ch].unit) for ch in chs)
+            else:                                                  # 'A, C, D (V)'
+                text = self._names_header(chs)
                 colour = self._fg
             ax.setStyle(showValues=True)
             ax.setLabel(text, color=colour)
