@@ -399,13 +399,6 @@ def test_capture_bar_restyles_with_the_theme(qtbot, library):
     assert "1f6fbf" in panel.primary_capture_button.styleSheet().lower()
 
 
-def _saved_records(qtbot, panel, library, count: int):
-    saved: list = []
-    panel.capture_saved.connect(saved.append)
-    until(qtbot, lambda: len(saved) == count)
-    return saved
-
-
 def test_fluke_capture_uses_typed_name_and_notes(qtbot, library):
     panel, _ = build(qtbot, library)
     panel.meta.name_edit.setText("Bench run 7")
