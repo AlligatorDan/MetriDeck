@@ -26,6 +26,7 @@ from ..units import eng_scale
 from ..waveform import Capture, Trace
 from . import colours
 from . import math_channels as mc
+from .math_bar import MathBar
 from .colours import math_colour, trace_colours
 from .quantities import NO_PREFIX_UNITS, eng, is_fluke_settings, points, short_channel_label
 
@@ -392,6 +393,8 @@ class _BottomBarLayout(QLayout):
         row_w = 0
         for it in vis:
             sz = it.sizeHint().expandedTo(it.minimumSize())
+            if rect.width() > 0 and sz.width() > rect.width():      # a group that can shrink (the math chips)
+                sz.setWidth(max(rect.width(), it.minimumSize().width()))
             needed = sz.width() if not row else row_w + self._spacing + sz.width()
             if row and rect.width() > 0 and needed > rect.width():
                 rows.append(row)
@@ -707,6 +710,10 @@ class WaveformView(QWidget):
         math_group.setContentsMargins(0, 0, 0, 0)
         math_group.setSpacing(4)
         math_group.addWidget(self._math_label)
+        self.math_bar = MathBar()
+        self.math_bar.changed.connect(self.edit_math)
+        self.math_bar.visibility_changed.connect(self.set_math_visible)
+        math_group.addWidget(self.math_bar)
         toggle = QHBoxLayout()
         toggle.setContentsMargins(0, 0, 0, 0)
         toggle.setSpacing(0)
@@ -782,6 +789,7 @@ class WaveformView(QWidget):
         self._style_channel_buttons()
         self._sync_button_widths()
         self._style_math_curves()
+        self.math_bar.apply_theme(self._dark)
         self.set_emphasis(self._emphasis)
         self._label_axes()
         self._place_level_marker()
@@ -844,6 +852,17 @@ class WaveformView(QWidget):
         self._recompute_math()
         self._refresh_math_view()
 
+    def set_math_editable(self, editable: bool) -> None:
+        """Show or hide the + Math button and the chips' edit menus (a Bench lane is not editable)."""
+        self.math_bar.set_editable(editable)
+
+    def _sync_math_bar(self) -> None:
+        bar = getattr(self, "math_bar", None)
+        if bar is not None:
+            bar.set_state(self._math_raw, self.math_status(),
+                          {ch: (self._name_of(ch), tr.unit) for ch, tr in sorted(self._traces.items())},
+                          {mid: self.math_visible(mid) for mid in self._math_results})
+
     def edit_math(self, math_defs: list[dict]) -> None:
         """A user's edit: as `set_math`, and tell whoever saves the definitions."""
         self.set_math(math_defs)
@@ -883,6 +902,7 @@ class WaveformView(QWidget):
             curve.setData(t, v)
         self._style_math_curves()
         self._math_cost = max(0.0, self._clock() - t0)
+        self._sync_math_bar()
 
     def _refresh_math_view(self) -> None:
         """Visibility, names, axes, scaling and readout after the math channels or their visibility changed."""
@@ -894,6 +914,7 @@ class WaveformView(QWidget):
         if self._traces:
             self._scale_vertical(channels=(1,))
         self._update_readout()
+        self._sync_math_bar()
 
     def set_channel_names(self, names: dict[int, str]) -> None:
         """The names of the channels a capture's settings do not name (a meter's inputs: A to D)."""
