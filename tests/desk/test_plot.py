@@ -1619,10 +1619,43 @@ def test_live_skip_rule(qtbot, monkeypatch):
     v.show_capture(cap3)                            # the last evaluation (5 s) outlasts half the gap: skipped
     np.testing.assert_allclose(v.math_traces()["M1"].volts, 7.0 * cap2.traces[2].volts)
 
+    cap4 = _vi_capture()
+    cap4.traces[1].volts[:] = 11.0                  # a frame no earlier one holds: set_info cannot precompute it
     now[0] += 0.1
-    v.set_capture_info("saved", cap3, None)         # a saved capture always recomputes
-    v.show_capture(cap3)
-    np.testing.assert_allclose(v.math_traces()["M1"].volts, 9.0 * cap3.traces[2].volts)
+    v.set_capture_info("saved", cap4, None)         # a saved capture always recomputes
+    v.show_capture(cap4)
+    np.testing.assert_allclose(v.math_traces()["M1"].volts, 11.0 * cap4.traces[2].volts)
+
+
+def test_live_skip_recovers_at_a_steady_cadence(qtbot, monkeypatch):
+    """One slow evaluation must not freeze the math: at most one frame in a row is skipped, and the cost
+    is measured again each time it evaluates."""
+    from freescope.desk import math_channels, plot
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    now = [0.0]
+    v._clock = lambda: now[0]
+    cost = [5.0]
+    real = math_channels.evaluate
+
+    def evaluate(*a, **k):
+        now[0] += cost[0]
+        return real(*a, **k)
+
+    monkeypatch.setattr(plot.mc, "evaluate", evaluate)
+    v.set_math([_math("mul")])
+    shown = []
+    for i in range(1, 9):
+        if i == 3:
+            cost[0] = 0.0                           # the slow spell is over
+        cap = _vi_capture()
+        cap.traces[1].volts[:] = float(i)
+        now[0] += 1.0                               # a steady one-second cadence
+        v.set_capture_info(None, cap, None, live=True)
+        v.show_capture(cap)
+        shown.append(round(float(v.math_traces()["M1"].volts[0] / cap.traces[2].volts[0])))
+    assert shown == [1, 1, 3, 4, 5, 6, 7, 8]        # frame 2 skipped once, then every frame evaluates
 
 
 def test_math_names_follow_channel_names(qtbot):
@@ -1664,3 +1697,34 @@ def test_clear_keeps_math_definitions(qtbot):
     v.clear()
     assert v.math() == [_math()] and v.math_traces() == {}
     assert not v._math_curves["M1"].isVisible()
+
+
+def test_math_in_other_units_keeps_a_coloured_axis_label(qtbot):
+    from freescope.desk.colours import math_colour
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(_vi_capture())
+    v.set_math([_math("mul")])                      # W, with CH1 (V) visible on the left axis
+    label = v.plot.getAxis("left").labelText
+    assert "M1 CH1 × CH2 (W)" in label and math_colour("M1", True) in label
+    assert label.startswith("CH1")
+    v.set_channel_visible(1, False)                 # nothing left but the math channel
+    assert v.plot.getAxis("left").labelText == "M1 CH1 × CH2 (W)"
+    v.set_math([_math("sub", 1, 1)])                # same unit as CH1 (V): not added while CH1 is shown
+    v.set_channel_visible(1, True)
+    assert "M1" not in v.plot.getAxis("left").labelText
+
+
+def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
+    from freescope.desk.colours import math_colour
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture())
+    v.set_math([{"id": "M1", "expr": {"op": "integrate", "args": [{"ch": 1}]}}])      # V·s
+    v.set_channel_visible(1, False)
+    label = v.plot.getAxis("left").labelText
+    assert label.startswith("C, D (V) \u00b7 ") and "M1 \u222b A (V·s)" in label
+    assert math_colour("M1", True) in label

@@ -626,6 +626,7 @@ class WaveformView(QWidget):
         self._live = False
         self._last_frame: float | None = None            # when the previous show_capture began
         self._math_cost = 0.0                            # how long the last math evaluation took (s)
+        self._math_skipped = False                       # the previous live frame kept its math curves
         self.fitted = False                             # False: the scope's divisions; True: fitted to signals
         self.trigger_marker = pg.InfiniteLine(pos=0, angle=90, movable=False,
                                               pen=pg.mkPen("#888888", style=Qt.DashLine))
@@ -986,15 +987,9 @@ class WaveformView(QWidget):
         right_chs = [2] if ch2_shown else []
         for side, chs in (("left", left_chs), ("right", right_chs)):
             ax = self.plot.getAxis(side)
-            if side == "left" and not ch1_shown and math_shown:
+            if side == "left" and math_shown and not chs:          # the math channels alone on the left axis
                 ax.setStyle(showValues=True)
-                if chs:                                            # 'C, D (V) · M1 A − B': the others stay named
-                    names = " · ".join(self._math_header(m) for m in math_ids)
-                    ax.setLabel(f"{self._names_header(chs)} · {names}", color=self._fg)
-                    ax.setPen(pg.mkPen(self._fg))
-                    ax.setTextPen(pg.mkPen(self._fg))
-                    continue
-                if len(math_ids) == 1:                             # the math channel alone, in its colour
+                if len(math_ids) == 1:                             # one: in its colour
                     mid = math_ids[0]
                     dc = math_colour(mid, self._dark)
                     ax.setLabel(_channel_header(self._math_header(mid), self._math_results[mid].unit), color=dc)
@@ -1022,6 +1017,21 @@ class WaveformView(QWidget):
             else:                                                  # 'A, C, D (V)'
                 text = self._names_header(chs)
                 colour = self._fg
+            if side == "left" and math_shown:
+                if not ch1_shown:                                  # 'C, D (V) · M1 A − B': the others stay named
+                    text, colour = self._names_header(chs), self._fg
+                units = {self._traces[ch].unit for ch in chs}
+                parts = []
+                for mid in math_ids:
+                    unit = self._math_results[mid].unit
+                    if unit in units:                              # same unit: named only when CH1 is hidden
+                        if not ch1_shown:
+                            parts.append(self._math_header(mid))
+                    else:                                          # its own unit: named in its own colour
+                        parts.append(f"<span style='color: {math_colour(mid, self._dark)}'>"
+                                     f"{_channel_header(self._math_header(mid), unit)}</span>")
+                if parts:
+                    text = " · ".join([text, *parts])
             ax.setStyle(showValues=True)
             ax.setLabel(text, color=colour)
             ax.setPen(pg.mkPen(self._fg))                          # the grid follows the axis pen: keep it neutral
@@ -1149,6 +1159,7 @@ class WaveformView(QWidget):
         self._traces = {}
         self._envelope = {}
         self._last_frame = None
+        self._math_skipped = False
         self._recompute_math()                          # no inputs: nothing available, curves emptied
         self._sync_channel_buttons()
         self._limit_time(None)
@@ -1159,14 +1170,18 @@ class WaveformView(QWidget):
 
     def _skip_math_now(self, cap: Capture, started: float) -> bool:
         """Live frames only: when the last evaluation took longer than half the time since the previous frame,
-        this frame keeps the previous math curves (the plot would fall behind the instrument otherwise)."""
+        this frame keeps the previous math curves (the plot would fall behind the instrument otherwise).
+        Never two frames in a row: the next frame evaluates and re-measures the cost, so a one-off slow
+        evaluation cannot freeze the math for the rest of the session."""
         gap = None if self._last_frame is None else started - self._last_frame
-        return bool(self._live and gap is not None and gap > 0 and self._math_cost > gap / 2
+        return bool(self._live and not self._math_skipped and gap is not None and gap > 0
+                    and self._math_cost > gap / 2
                     and set(cap.traces) == set(self._traces) and self._math_results)
 
     def show_capture(self, cap: Capture) -> None:
         started = self._clock()
         skip_math = self._skip_math_now(cap, started)
+        self._math_skipped = skip_math
         self._last_frame = started
         for ch in [c for c in self.curves if c not in cap.traces]:
             curve = self.curves.pop(ch)
