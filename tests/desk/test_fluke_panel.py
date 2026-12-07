@@ -17,7 +17,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
-from PySide6.QtWidgets import QMessageBox, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
 from freescope.desk.fluke_panel import CONTROLS_MAX_W, FlukePanel  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
@@ -485,9 +485,15 @@ def test_bench_capture_does_not_count_the_name_up(qtbot, library):
     InstrumentConfig("fluke199c", "fluke199c", "COM9"),
 ], ids=["123", "190", "199C"])
 def test_controls_column_starts_at_most_360_px(qtbot, library, config):
-    """The left column's starting width, exactly as the constructor sets it, is at most CONTROLS_MAX_W."""
+    """On a 1280 x 800 window, once laid out, the controls column is at most CONTROLS_MAX_W wide: the width the
+    splitter actually gives it, not the value the constructor asked for."""
     panel, _ = build(qtbot, library, config=config)
-    assert panel.controls_width <= CONTROLS_MAX_W, (config.id, panel.controls_width)
+    panel.resize(1280, 800)
+    panel.show()
+    qtbot.waitExposed(panel)
+    qtbot.waitUntil(lambda: panel.splitter.sizes()[0] > 0, timeout=5000)
+    QApplication.processEvents()
+    assert 0 < panel.splitter.sizes()[0] <= CONTROLS_MAX_W, (config.id, panel.splitter.sizes())
 
 
 # ---- the TrendPlot recording -------------------------------------------------------------------------

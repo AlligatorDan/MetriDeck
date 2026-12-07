@@ -352,7 +352,6 @@ class FlukePanel(QWidget):
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 3)
         controls_w = max(box.sizeHint().width() + scroll.verticalScrollBar().sizeHint().width() + 8, 320)
-        self.controls_width = controls_w    # where the controls column starts: at most CONTROLS_MAX_W
         split.setSizes([controls_w, max(900 - controls_w, 500)])
         self.splitter = split
         layout = QHBoxLayout(self)

@@ -27,6 +27,7 @@ pytest.importorskip("pytestqt")
 
 from freescope.desk import report  # noqa: E402
 from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
@@ -554,7 +555,12 @@ def test_190_settings_note_wraps_and_does_not_widen_the_controls(qtbot, library,
     """The long note wraps, and its width does not drive the controls pane: the 190's controls start no wider
     than 360 px (the limit, not the 123's width)."""
     assert panel_190.settings_heading.wordWrap()
-    assert panel_190.controls_width <= 360, panel_190.controls_width
+    panel_190.resize(1280, 800)
+    panel_190.show()
+    qtbot.waitExposed(panel_190)
+    qtbot.waitUntil(lambda: panel_190.splitter.sizes()[0] > 0, timeout=5000)
+    QApplication.processEvents()
+    assert 0 < panel_190.splitter.sizes()[0] <= 360, panel_190.splitter.sizes()
 
 
 def test_190_capture_bar_fits_a_1280_window_without_scrolling(qtbot, library, panel_190):
