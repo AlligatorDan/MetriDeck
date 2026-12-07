@@ -39,6 +39,7 @@ PRINT_SCALE = 90
 _ROW_PT = 15
 _PAGE_ROWS = 36
 _LAST_COL = 6                   # the Summary sheet uses columns A..G
+_TRACE_CHANNELS = tuple(sorted(colours.trace_colours(False)))   # the channels a scope or meter can have (1 to 4)
 _FREQ_FORMAT = '[>=1000000]0,," MHz";[>=1000]0," kHz";0" Hz"'     # the axis is on decades: no '1. kHz'
 
 
@@ -270,7 +271,7 @@ class _Book:
         key = (fmt, ch)
         if key not in self.nums:
             props = {"num_format": fmt}
-            if ch in (1, 2):
+            if ch in _TRACE_CHANNELS:
                 props["bg_color"] = _row_tint(ch)
             self.nums[key] = self.wb.add_format(props)
         return self.nums[key]
@@ -291,7 +292,7 @@ class _Book:
 
     def chan_title(self, ch):
         """A per-channel analysis heading in the channel's colour (plain bold for no or another channel)."""
-        if ch not in (1, 2):
+        if ch not in _TRACE_CHANNELS:
             return self.bold
         return self._cached(("title", ch), {"bold": True, "font_color": colours.text(ch, False)})
 
@@ -390,7 +391,7 @@ def _row_tint(ch: int) -> str:
 
 def _chart_colour(ch, default: str | None = None) -> str | None:
     """A channel's chart colour: the app's light-theme trace colour (`default` for any other channel)."""
-    return colours.trace(ch, False) if ch in (1, 2) else default
+    return colours.trace(ch, False) if ch in _TRACE_CHANNELS else default
 
 
 def _result_rows(res, trace_unit: str = "V") -> list[tuple[str, object, str]]:
@@ -496,12 +497,12 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         row += 1
         for ch, tr in sorted(cap.traces.items()):
             kn = analyses.key_numbers(tr)
-            ws.write_string(row, 0, cell_of(ch), book.chan(ch) if ch in (1, 2) else None)
+            ws.write_string(row, 0, cell_of(ch), book.chan(ch) if ch in _TRACE_CHANNELS else None)
             for j, (k, _lab, scale, fmt) in enumerate(_KEY_COLS, 1):
                 if kn.get(k) is not None:
                     ws.write_number(row, j, kn[k] * scale, book.num(fmt, ch))
                 else:
-                    ws.write_string(row, j, "–", book.tint(ch) if ch in (1, 2) else None)
+                    ws.write_string(row, j, "–", book.tint(ch) if ch in _TRACE_CHANNELS else None)
             row += 1
         row += 1
     if sections["setup"]:

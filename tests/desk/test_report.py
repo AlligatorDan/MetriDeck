@@ -331,6 +331,32 @@ def test_key_numbers_and_headings_in_channel_colours(tmp_path):
     assert plain.font.b and (plain.font.color is None or plain.font.color.type == "theme")      # default colour
 
 
+def test_four_channel_report_colours_c_and_d(tmp_path):
+    """A four-input capture: C and D get their own colours in the key-number rows (the name, the tint of the
+    row) and in the charts' series, as A and B do. Only the channels the app colours are tinted."""
+    import zipfile
+
+    from freescope.desk import colours
+    lib, rec = _record(tmp_path, cap=make_capture(channels=(1, 2, 3, 4)))
+    out = report.export_report([rec], name="four", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    xlsx = next(out.glob("*.xlsx"))
+    ws = openpyxl.load_workbook(xlsx)["Summary"]
+    start = next(row[0].row for row in ws.iter_rows(max_col=1) if row[0].value == "Key numbers per channel")
+    for ch in (3, 4):
+        cell = next(ws.cell(r, 1) for r in range(start, start + 6) if ws.cell(r, 1).value == f"CH{ch}")
+        tint = _hex(colours.blend(colours.trace(ch, False), "#ffffff", colours.REPORT_TINT))
+        assert cell.font.b and _hex(cell.font.color.rgb) == _hex(colours.text(ch, False))
+        assert _hex(cell.fill.fgColor.rgb) == tint
+        nums = [ws.cell(cell.row, c) for c in range(2, 8) if isinstance(ws.cell(cell.row, c).value, (int, float))]
+        assert nums and all(_hex(n.fill.fgColor.rgb) == tint for n in nums)
+    with zipfile.ZipFile(xlsx) as z:
+        chart_xml = "\n".join(z.read(n).decode("utf-8") for n in z.namelist()
+                              if n.startswith("xl/charts/chart") and n.endswith(".xml")).upper()
+    for ch in (3, 4):
+        assert _hex(colours.trace(ch, False)) in chart_xml
+
+
 # ---- units, A/B labels, envelopes ----------------------------------------------------------------
 
 METER_SETTINGS = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
