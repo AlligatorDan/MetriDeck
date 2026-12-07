@@ -795,6 +795,16 @@ def test_fluke_channel_buttons_hide_all_emphasis_and_theme(qtbot):
     assert not v.curves[2].isVisible()
 
 
+def test_grid_stays_on_the_left_axis_when_only_c_and_d_are_on_it(qtbot):
+    """A hidden and B, C and D shown: C and D share the left axis, so the one horizontal grid is there too."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture(channels=(1, 2, 3, 4)))
+    v.set_channel_visible(1, False)
+    assert v.plot.getAxis("left").grid and not v.plot.getAxis("right").grid
+    assert v.plot.getAxis("left").labelText.startswith("C")
+
+
 # ---- D2: CH1/CH2 difference trace ---------------------------------------------------------------------
 
 def test_diff_trace_values_flip_and_fluke_labels(qtbot):

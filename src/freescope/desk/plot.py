@@ -1098,8 +1098,8 @@ class WaveformView(QWidget):
             curve.opts["name"] = self._channel_name(ch, self._traces[ch].unit if ch in self._traces else "V")
         if self.diff_curve is not None:
             self.diff_curve.opts["name"] = self._diff_label()
-        # one horizontal grid: left axis when CH1 or diff is shown (or nothing is), else CH2
-        left_active = ch1_shown or diff_shown
+        # one horizontal grid: left axis when a channel on it or the diff is shown (or nothing is), else CH2
+        left_active = bool(left_chs) or diff_shown       # C and D share the left axis too
         grid_ch = 1 if left_active or not ch2_shown else 2
         self.plot.getAxis("left").setGrid(int(0.25 * 255) if grid_ch == 1 else False)
         self.plot.getAxis("right").setGrid(int(0.25 * 255) if grid_ch == 2 else False)

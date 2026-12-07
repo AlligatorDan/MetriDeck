@@ -208,6 +208,9 @@ class BenchView(QWidget):
             lane = self.lanes.get(config.id)
             if lane is None:
                 lane = Lane(config.id, display_name(config.id, config), self._dark)
+                if config.id != HANTEK.id:          # a meter's inputs are named A, B, ... as its own panel names them
+                    lane.plot.set_channel_names({n: letter for n, letter in enumerate(MODELS[config.model].channels,
+                                                                                      start=1)})
                 lane.selected.connect(self.selected)
                 self.lanes[config.id] = lane
                 self._lane_layout.insertWidget(position, lane, 1)
