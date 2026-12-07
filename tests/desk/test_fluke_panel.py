@@ -374,6 +374,101 @@ def test_capture_saved_once_and_the_panel_can_capture_again(qtbot, library):
     assert len(library.list_captures()) == 2
 
 
+# ---- the capture bar: above the plot, with Name and notes ---------------------------------------------
+
+def test_capture_bar_above_plot(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.primary_capture_button.text() == "Capture A+B"
+    assert "1f6fbf" in panel.primary_capture_button.styleSheet().lower()      # CAPTURE_FILL
+    assert panel.primary_capture_button is panel.capture_ab_button
+    # the bar and the plot share the right-hand column; the bar is not in the left scroll area
+    assert panel.primary_capture_button.parentWidget() is panel.view.parentWidget()
+    assert panel.trend_log_button.parentWidget() is panel.view.parentWidget()
+    assert panel.meta.parentWidget() is panel.view.parentWidget()
+    assert not panel.primary_capture_button.isAncestorOf(panel.scroll)
+    assert panel.scroll.widget().isAncestorOf(panel.auto_set_button)
+    assert not panel.scroll.widget().isAncestorOf(panel.primary_capture_button)
+    assert panel.meta.name_edit.text() == "Fluke 123 1"
+
+
+def test_capture_bar_restyles_with_the_theme(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel.apply_theme(False)
+    assert "1f6fbf" in panel.primary_capture_button.styleSheet().lower()
+    panel.apply_theme(True)
+    assert "1f6fbf" in panel.primary_capture_button.styleSheet().lower()
+
+
+def _saved_records(qtbot, panel, library, count: int):
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    until(qtbot, lambda: len(saved) == count)
+    return saved
+
+
+def test_fluke_capture_uses_typed_name_and_notes(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel.meta.name_edit.setText("Bench run 7")
+    panel.meta.notes_edit.setText("probe x10")
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    panel.capture("A+B")
+    until(qtbot, lambda: len(saved) == 1)
+    record = saved[0]
+    assert record.name == "Bench run 7" and record.notes == "probe x10"
+    assert panel.meta.name_edit.text() == "Bench run 8"
+
+
+def test_name_snapshot_at_request(qtbot, library):
+    """Editing the field after Capture does not rename that capture, and does not count the field up."""
+    panel, _ = build(qtbot, library)
+    panel.meta.name_edit.setText("Run 3")
+    panel.meta.notes_edit.setText("first")
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    panel.capture("A+B")
+    panel.meta.name_edit.setText("Typed later")
+    panel.meta.notes_edit.setText("second")
+    until(qtbot, lambda: len(saved) == 1)
+    assert saved[0].name == "Run 3" and saved[0].notes == "first"
+    assert panel.meta.name_edit.text() == "Typed later"
+    assert panel.meta.notes_edit.text() == "second"
+
+
+def test_failed_capture_keeps_typed_name(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.capture_error = RuntimeError("refused")
+    panel.meta.name_edit.setText("Keep me")
+    panel.capture("A+B")
+    assert panel.meta.name_edit.text() == "Keep me"
+    assert library.list_captures() == []
+
+
+def test_bench_capture_name_unchanged(qtbot, library):
+    """Capture all keeps today's name for its captures: the panel's label, and no notes."""
+    panel, _ = build(qtbot, library)
+    panel.meta.name_edit.setText("Typed name")
+    panel.meta.notes_edit.setText("typed notes")
+    done: list = []
+    panel.bench_capture_done.connect(lambda tag, record, reason: done.append((tag, record, reason)))
+    panel.request_bench_capture("tag-1")
+    until(qtbot, lambda: done)
+    record = done[0][1]
+    assert record is not None and record.name == "Fluke 123 A+B" and record.notes == ""
+    assert panel.meta.name_edit.text() == "Typed name"
+
+
+def test_bench_capture_does_not_count_the_name_up(qtbot, library):
+    """A Capture all capture is not the person's: even a Name field that shows its name stays as it is."""
+    panel, _ = build(qtbot, library)
+    panel.meta.name_edit.setText("Fluke 123 A+B")
+    done: list = []
+    panel.bench_capture_done.connect(lambda tag, record, reason: done.append((tag, record, reason)))
+    panel.request_bench_capture("tag-2")
+    until(qtbot, lambda: done and done[0][1] is not None)
+    assert panel.meta.name_edit.text() == "Fluke 123 A+B"
+
+
 # ---- the TrendPlot recording -------------------------------------------------------------------------
 
 
@@ -662,14 +757,19 @@ def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, li
     hbar = scroll.horizontalScrollBar()
     assert not hbar.isVisible() or hbar.maximum() == 0
     vp = scroll.viewport().rect()
-    for btn in (panel.capture_a_button, panel.capture_b_button, panel.capture_ab_button,
-                panel.minmax_check, panel.auto_set_button, panel.arm_button,
+    for btn in (panel.auto_set_button, panel.arm_button,
                 panel.force_trigger_button, panel.screenshot_button, panel.clock_button,
                 panel.keypad_button, panel.save_setup_button, panel.load_setup_button,
                 panel.meter_button):
         top_left = btn.mapTo(scroll.viewport(), QPoint(0, 0))
         bottom_right = btn.mapTo(scroll.viewport(), QPoint(btn.width() - 1, btn.height() - 1))
         assert vp.contains(top_left) and vp.contains(bottom_right), f"{btn.text()} clipped: {top_left}..{bottom_right} vs {vp}"
+    # the capture bar is above the plot, not in the controls: it fits the panel, with no scrolling
+    for btn in (panel.capture_a_button, panel.capture_b_button, panel.capture_ab_button, panel.minmax_check,
+                panel.trend_log_button):
+        top_left = btn.mapTo(panel, QPoint(0, 0))
+        bottom_right = btn.mapTo(panel, QPoint(btn.width() - 1, btn.height() - 1))
+        assert panel.rect().contains(top_left) and panel.rect().contains(bottom_right), btn.text()
 
     # Unlock keypad text is wider: panel still fits without horizontal scrollbar or clipping
     panel.keypad_button.click()

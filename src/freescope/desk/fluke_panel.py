@@ -23,6 +23,8 @@ from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig
 from . import colours
 from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an instrument it does not hold
+from .capture_bar import CaptureMeta
+from .capture_tab import capture_style
 from .library import Library
 from .plot import WaveformView
 from .quantities import format_fluke_identity
@@ -41,7 +43,6 @@ POWER_ON_TIP = ("A meter that is off cannot be reached through the FreeScope ser
 NO_METER = "not read yet"
 DOWNLOAD_QUESTION = "Downloading stops the meter's TrendPlot recording. Download anyway?"   # a 199C, while it records
 MISSING = "–"                       # a value the meter did not give (en dash)
-CAPTURE_COLUMNS = 3                 # capture buttons to a row in the controls column
 
 
 def _number(value: float | None) -> str:
@@ -162,7 +163,10 @@ class FlukePanel(QWidget):
         self._failure: str | None = None
         self._busy = False
         self._saving: set = set()
-        self._pending: dict[object, tuple[str, dict | None]] = {}
+        # tag -> (label, group, captures_dir, name, notes): name and notes are None for a Capture all request,
+        # whose captures keep the panel's own name and no notes
+        self._pending: dict[object, tuple[str, dict | None, object, str | None, str | None]] = {}
+        self._meta_saves: dict[object, str] = {}     # save task -> the name typed for it (advance on success)
         self._bench_tag: object = None      # Capture all: the request that has not been answered yet
         self._bench_saving: object = None   # its save task, while that record is being written
         self._last_capture = None           # the capture this panel took last, for the bench lane to show
@@ -242,6 +246,8 @@ class FlukePanel(QWidget):
         self._combo_label = "+".join(self._inputs)
         self._add_capture_button(self._combo_label, "".join(self._inputs))
         self._name_123_buttons()
+        self.primary_capture_button = self.capture_buttons[self._combo_label]   # A+B / A+B+C+D, the bar's first
+        self.meta = CaptureMeta(f"{self.display} 1")
         self.minmax_check = QCheckBox("Min/Max (deep)")
         self.minmax_check.setToolTip("Ask for the min/max record as well, the meter's deepest capture")
         if "minmax" not in self.model.captures:     # a meter with no min/max record has nothing to ask for
@@ -291,13 +297,6 @@ class FlukePanel(QWidget):
         clock_row.addWidget(self.clock_label, 1)
         clock_row.addWidget(self.clock_button)
         controls.addLayout(clock_row)
-        capture = QGridLayout()             # three to a row: a four-input meter's six buttons would widen the pane
-        for index, button in enumerate(self.capture_buttons.values()):
-            capture.addWidget(button, index // CAPTURE_COLUMNS, index % CAPTURE_COLUMNS)
-        rows = -(-len(self.capture_buttons) // CAPTURE_COLUMNS)
-        capture.addWidget(self.minmax_check, rows, 0, 1, CAPTURE_COLUMNS)
-        capture.addWidget(self.trend_log_button, rows + 1, 0, 1, CAPTURE_COLUMNS)
-        controls.addLayout(capture)
         actions = QGridLayout()
         actions.addWidget(self.auto_set_button, 0, 0)
         actions.addWidget(self.arm_button, 0, 1)
@@ -322,9 +321,32 @@ class FlukePanel(QWidget):
         self.view.set_channel_names({n: letter for n, letter in enumerate(self._inputs, start=1)})
         self.view.set_empty_text(f"{self.display} on {config.port}: capture {', '.join(self._inputs)} "
                                  f"or {self._combo_label}.")
+        # the right-hand column: the capture bar above the plot, as on the Hantek's Capture tab. The bar's rows
+        # belong to this column itself, so the buttons are its children, not a widget of their own.
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.primary_capture_button.setMinimumWidth(110)
+        self.primary_capture_button.setStyleSheet(capture_style(self._dark))
+        # two rows of options, not one: a four-input meter's six capture buttons plus Min/Max and Download
+        # recording would need ~970 px, and that width would squeeze the controls column out of a 1280 px window
+        captures = QHBoxLayout()
+        captures.addWidget(self.primary_capture_button)
+        for button in self.capture_buttons.values():
+            if button is not self.primary_capture_button:
+                captures.addWidget(button)
+        captures.addStretch(1)
+        rl.addLayout(captures)
+        options = QHBoxLayout()
+        options.addWidget(self.minmax_check)
+        options.addStretch(1)
+        options.addWidget(self.trend_log_button)
+        rl.addLayout(options)
+        rl.addWidget(self.meta)
+        rl.addWidget(self.view, 1)
         split = QSplitter(Qt.Horizontal)
         split.addWidget(scroll)
-        split.addWidget(self.view)
+        split.addWidget(right)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 3)
         controls_w = max(box.sizeHint().width() + scroll.verticalScrollBar().sizeHint().width() + 8, 320)
@@ -590,7 +612,8 @@ class FlukePanel(QWidget):
             return
         self._request += 1
         tag = self._request
-        self._pending[tag] = (label, None, None)
+        name, notes = self.meta.take()
+        self._pending[tag] = (label, None, None, name, notes)
         self._ask_capture.emit(self._capture_channels[label], self.minmax_check.isChecked(), tag, None)
         self._paint_controls()
 
@@ -605,7 +628,7 @@ class FlukePanel(QWidget):
             self.bench_capture_done.emit(tag, None, "this meter is already capturing")
             return
         self._bench_tag = tag
-        self._pending[tag] = (self._combo_label, group, captures_dir)
+        self._pending[tag] = (self._combo_label, group, captures_dir, None, None)
         self._ask_capture.emit("", False, tag, BENCH_WAIT_S)
         self._paint_controls()
 
@@ -860,18 +883,24 @@ class FlukePanel(QWidget):
 
     @Slot(object, dict, object)
     def _on_captured(self, capture, settings: dict, tag: object) -> None:
-        label, group, captures_dir = self._pending.pop(tag, (self._combo_label, None, None))
+        label, group, captures_dir, name, notes = self._pending.pop(
+            tag, (self._combo_label, None, None, None, None))
         label = _capture_label(capture, settings, label, self._inputs)
         self._last_capture = capture
         saved = dict(settings, **({"Serial port": self.config.port} if self.config.port else {}))
-        self._last_capture_name = f"{self.display} {label}"
+        typed = name is not None          # a capture the person asked for, not a Capture all's
+        if not typed:                     # a Capture all's capture: today's name, no notes
+            name, notes = f"{self.display} {label}", ""
+        self._last_capture_name = name
         self._last_capture_settings = saved
-        kwargs = dict(name=f"{self.display} {label}", notes="", settings=saved, client=self.display)
+        kwargs = dict(name=name, notes=notes, settings=saved, client=self.display)
         if group is not None:
             kwargs["group"] = group       # one record, written once, already knowing the run it belongs to
         if captures_dir is not None:
             kwargs["captures_dir"] = captures_dir
         task = self._save(capture, kwargs)
+        if typed:
+            self._meta_saves[task] = name  # the Name field counts up once this one is saved
         if tag == self._bench_tag:
             self._bench_saving = task     # the run waits for that record, not just for the capture
 
@@ -946,6 +975,9 @@ class FlukePanel(QWidget):
     @Slot(object, object, object, object)
     def _on_saved(self, capture, record, error, task) -> None:
         self._saving.discard(task)
+        counts_up = self._meta_saves.pop(task, None) is not None
+        if counts_up and error is None and record is not None:
+            self.meta.advance(record.name)      # only now: a failed save keeps the name the person typed
         if error is not None:
             self._failure = f"Could not save the capture: {error}"
             self._tell(self._failure)
@@ -1067,6 +1099,7 @@ class FlukePanel(QWidget):
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
         self.view.apply_theme(dark)
+        self.primary_capture_button.setStyleSheet(capture_style(dark))
         self._paint_status()
         self._paint_clock()                 # the clock button's mark follows the theme too
 

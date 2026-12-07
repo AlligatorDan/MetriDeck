@@ -560,6 +560,17 @@ def test_190_settings_note_wraps_and_does_not_widen_the_controls(qtbot, library,
     assert w190 <= 360 or w190 <= w123, (w190, w123)
 
 
+def test_190_capture_bar_fits_a_1280_window_without_scrolling(qtbot, library, panel_190):
+    """Five capture buttons plus Min/Max and Download recording sit in the right-hand column: the controls
+    column keeps its width, and nothing scrolls sideways at 1280 px."""
+    panel_190.resize(1280, 800)
+    panel_190.show()
+    qtbot.waitExposed(panel_190)
+    assert panel_190.primary_capture_button.text() == "Capture A+B+C+D"
+    assert panel_190.primary_capture_button.parentWidget() is panel_190.view.parentWidget()
+    assert panel_190.scroll.horizontalScrollBar().maximum() == 0
+
+
 def test_190_readings_sit_directly_under_the_settings_note(qtbot, panel_190):
     """With no settings table, the readings follow the note, not the bottom of the controls column."""
     panel_190.resize(900, 700)
