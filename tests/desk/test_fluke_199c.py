@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -103,7 +104,7 @@ def test_the_199c_panel_shows_two_readings_and_its_five_decoded_settings(qtbot, 
     refresh(qtbot, panel, worker)
     rows = [panel.readings_table.item(row, 0).text() for row in range(panel.readings_table.rowCount())]
     assert rows == ["R1", "R2"]
-    assert panel.reading_values()["R1"] not in ("", "-")
+    assert panel.reading_values()["R1"] not in ("", "–")
     assert len(panel.setting_values()) == 5
     assert panel.last_failure is None
 
@@ -163,7 +164,7 @@ def test_readings_come_back_once_the_meter_stops_recording(qtbot, rig):
     port.recording = False                       # the person stopped the recording at the meter
     refresh(qtbot, panel, worker)
     assert panel.paused_label.isHidden()
-    assert panel.reading_values()["R1"] not in ("", "-")
+    assert panel.reading_values()["R1"] not in ("", "–")
 
 
 # ---- "Download recording" on a 199C ------------------------------------------------------------------
@@ -642,3 +643,27 @@ def test_readings_that_pause_stop_showing_the_numbers_read_before(qtbot, rig):
     assert panel.paused_label.text() == PAUSED
     after = [panel.readings_table.item(row, 1).text() for row in range(panel.readings_table.rowCount())]
     assert after == ["" for _ in shown], after
+
+
+# ---- wording that follows the meter: its registers, its raw setup, its bench summary ----------------
+
+@pytest.fixture
+def panel_199c(qtbot, library):
+    panel = FlukePanel(FLUKE199C, library, StubFlukeWorker(FLUKE199C))
+    qtbot.addWidget(panel)
+    return panel
+
+
+def test_register_wording_follows_profile(qtbot, library, panel_199c):
+    """The 199C has 15 setup registers and the 123 has 10: each meter's own count, in the tooltip of its Meter
+    button (the Clear memories prompt is built from the same count)."""
+    assert "15 setup registers" in panel_199c.meter_button.toolTip()
+    panel123 = FlukePanel(InstrumentConfig("fluke123", "fluke123", "COM6"), library,
+                          StubFlukeWorker("fluke123"))
+    qtbot.addWidget(panel123)
+    assert "10 setup registers" in panel123.meter_button.toolTip()
+
+
+def test_raw_setup_title_names_meter(panel_199c):
+    panel_199c._on_setup_block(SimpleNamespace(raw=b"\x00", text="", nodes=()))
+    assert panel_199c._raw_dialog.windowTitle() == "Fluke 199C setup, as the meter sent it"

@@ -34,21 +34,23 @@ TIMED = {"max": "max_time", "avg": "avg_time", "min": "min_time"}
 CHANNELS = {"A": "A", "B": "B", "A+B": "AB"}
 REFRESH_AFTER = ("auto_set", "default_setup", "recall_setup", "load_setup", "reset")
 CLOCK_OFF_S = 60                    # more than this off the PC's clock: offer to sync the meter
+BENCH_KEYS = ("Timebase", "A range", "B range", "C range", "D range", "Trigger source")   # a bench lane's settings
 SAVE_WAIT_MS = 60_000               # a save is compressing a record: as long as CaptureTab waits
 POWER_ON_TIP = ("A meter that is off cannot be reached through the FreeScope service: switch it on with "
                 "its power button")
 NO_METER = "not read yet"
 DOWNLOAD_QUESTION = "Downloading stops the meter's TrendPlot recording. Download anyway?"   # a 199C, while it records
+MISSING = "–"                       # a value the meter did not give (en dash)
 
 
 def _number(value: float | None) -> str:
-    return "-" if value is None else f"{value:g}"
+    return MISSING if value is None else f"{value:g}"
 
 
 def _reading(value: float | None, at: float | None) -> str:
     """A reading, with the time the meter took it when it keeps one (TrendPlot max, avg and min)."""
     if value is None:
-        return "-"
+        return MISSING
     return _number(value) if at is None else f"{_number(value)} (at {_number(at)} s)"
 
 
@@ -59,7 +61,11 @@ def _clock_off(then: datetime) -> str:
         return ""
     if seconds < 5400:
         return f"{seconds / 60:.0f} minutes"
-    return f"{seconds / 3600:.1f} hours"
+    if seconds < 48 * 3600:
+        return f"{seconds / 3600:.1f} hours"
+    if seconds < 730 * 86400:
+        return f"{seconds / 86400:.0f} days"
+    return f"{seconds / (365.25 * 86400):.1f} years"
 
 
 def _dated_filename(instrument_id: str, suffix: str, now: datetime | None = None) -> str:
@@ -202,9 +208,12 @@ class FlukePanel(QWidget):
         self.settings_paused_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.settings_paused_label.hide()
         self.settings_heading = QLabel("Settings")
-        if not self.model.decodable_setup:
-            self.settings_heading.setText("Settings (not decoded for this meter)")
         self.settings_table = self._table(0, ("Setting", "Value"))
+        if not self.model.decodable_setup:
+            # no decoded setup to show, so no empty table: the heading says why, and Raw setup shows the bytes
+            self.settings_heading.setText(
+                "Settings: not decoded for this meter (Raw setup… shows the meter's own bytes)")
+            self.settings_table.hide()
         reading_columns = ("Reading", "Value") if self._slot_readings else ("Reading", "A", "B")
         self.readings_table = self._table(len(self._reading_rows), reading_columns)
         self.readings_table.verticalHeader().setVisible(False)
@@ -256,14 +265,7 @@ class FlukePanel(QWidget):
         self.meter_button = QPushButton("Meter")
         self.meter_button.setMenu(self.meter_menu)
 
-        self.clock_sync_bar = QWidget(self)
-        bar = QHBoxLayout(self.clock_sync_bar)
-        bar.setContentsMargins(0, 0, 0, 0)
-        self.sync_clock_button = QPushButton("Sync meter clock")
-        self.sync_clock_button.clicked.connect(self.sync_clock)
-        bar.addWidget(self.sync_clock_button)
-        bar.addStretch(1)
-        self.clock_sync_bar.hide()
+        self.sync_clock_button = self.clock_button      # one button: the clock's own, marked when the meter is off
 
         # ---- the layout ---------------------------------------------------------------------------
         controls = QVBoxLayout()
@@ -279,10 +281,14 @@ class FlukePanel(QWidget):
         controls.addLayout(row)
         controls.addWidget(self.settings_heading)
         controls.addWidget(self.settings_table, 1)
+        if not self.model.decodable_setup:
+            controls.addStretch(1)                  # no table to fill the space: the readings sit under it
         controls.addWidget(QLabel("Readings"))
         controls.addWidget(self.readings_table)
-        controls.addWidget(self.clock_label)
-        controls.addWidget(self.clock_sync_bar)
+        clock_row = QHBoxLayout()
+        clock_row.addWidget(self.clock_label, 1)
+        clock_row.addWidget(self.clock_button)
+        controls.addLayout(clock_row)
         capture = QGridLayout()
         for column, button in enumerate(self.capture_buttons.values()):
             capture.addWidget(button, 0, column)
@@ -295,11 +301,10 @@ class FlukePanel(QWidget):
         actions.addWidget(self.arm_button, 0, 1)
         actions.addWidget(self.force_trigger_button, 0, 2)
         actions.addWidget(self.screenshot_button, 1, 0)
-        actions.addWidget(self.clock_button, 1, 1)
-        actions.addWidget(self.keypad_button, 1, 2)
+        actions.addWidget(self.keypad_button, 1, 1)
+        actions.addWidget(self.meter_button, 1, 2)
         actions.addWidget(self.save_setup_button, 2, 0)
         actions.addWidget(self.load_setup_button, 2, 1)
-        actions.addWidget(self.meter_button, 2, 2)
         controls.addLayout(actions)
         box = QWidget()
         box.setLayout(controls)
@@ -444,8 +449,8 @@ class FlukePanel(QWidget):
             "Reset the meter", "Reset the meter? It stops what it is doing and starts again.")))
         if self._profile is None or self._profile.has_clear_memory:
             self._menu_action("Clear memories…", lambda: self.run_action("clear_memory", confirm=(
-                "Clear memories", "Clear the meter's memories? This wipes its 10 saved setups, the waveforms "
-                "it has captured and its saved screens.")))
+                "Clear memories", f"Clear the meter's memories? This wipes its {len(self._store_registers())} "
+                "saved setups, the waveforms it has captured and its saved screens.")))
 
     def _store_registers(self) -> range:
         """The setup registers to offer: the ones this meter's profile has - 1 to 15 for a Fluke 190 Series
@@ -639,11 +644,17 @@ class FlukePanel(QWidget):
         return self._last_capture_settings
 
     def bench_summary(self) -> str:
-        """The few settings a bench lane shows for this meter, in the words its own panel uses."""
-        values = list(self.setting_values().items())
+        """The few settings a bench lane shows for this meter, in the words its own panel uses: the timebase, the
+        ranges and the trigger source where the meter has them, else its first four settings."""
+        if not self.model.decodable_setup:
+            return "settings not decoded for this meter"
+        values = self.setting_values()
         if not values:
             return ""
-        return "  ".join(f"{name} {value}" for name, value in values[:4])
+        picked = [(name, values[name]) for name in BENCH_KEYS if name in values]
+        if not picked:
+            picked = list(values.items())[:4]
+        return "  ".join(f"{name} {value}" for name, value in picked)
 
     def run_action(self, name: str, confirm: tuple[str, str] | None = None) -> None:
         """One of the meter's actions. The ones that destroy something or change its setup are asked about
@@ -833,7 +844,7 @@ class FlukePanel(QWidget):
             lines.append(f"the meter's own words: {text}")
         for node in getattr(block, "nodes", ()):
             lines.append(f"node {node.id}: 0x{node.data.hex()}  ({len(node.data)} bytes)")
-        dialog = _RawSetup(self, "\n".join(lines))
+        dialog = _RawSetup(self, "\n".join(lines), f"{self.display} setup, as the meter sent it")
         self._raw_dialog = dialog
         dialog.show()
 
@@ -1009,12 +1020,12 @@ class FlukePanel(QWidget):
             (self.screenshot_button, "Save a PNG of the meter's screen"),
             (self.trend_log_button, "Download the meter's TrendPlot recording as a log in the log folder"),
             (self.clock_button, "Set the meter's clock to this PC's time"),
-            (self.sync_clock_button, "Set the meter's clock to this PC's time"),
             (self.keypad_button, "Lock or unlock the meter's front-panel buttons"),
             (self.save_setup_button, "Save the meter's setup to a file"),
             (self.load_setup_button, "Program a saved setup file into the meter"),
             (self.raw_setup_button, "See the setup exactly as the meter sent it"),
-            (self.meter_button, "Default setup, the meter's 10 setup registers, power off and resets"),
+            (self.meter_button, f"Default setup, the meter's {len(self._store_registers())} setup registers, "
+                                "power off and resets"),
         ]
 
     def _paint_controls(self) -> None:
@@ -1039,18 +1050,20 @@ class FlukePanel(QWidget):
     def _paint_clock(self) -> None:
         if self._clock is None:
             self.clock_label.setText("Meter clock: not read yet")
-            self.clock_sync_bar.hide()
+            self.clock_button.setStyleSheet("")
             return
         off = _clock_off(self._clock)
         self.clock_label.setText(f"Meter clock: {self._clock:%Y-%m-%d %H:%M:%S}"
                                  + (f" ({off} off this PC)" if off else ""))
-        self.clock_sync_bar.setVisible(bool(off))
+        # the button is marked (amber) while the meter is off: the one thing on this row that asks for a change
+        self.clock_button.setStyleSheet(colours.style("amber", self._dark) if off else "")
 
     # ---- theme and closing -------------------------------------------------------------------------
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
         self.view.apply_theme(dark)
         self._paint_status()
+        self._paint_clock()                 # the clock button's mark follows the theme too
 
     def shutdown(self) -> bool:
         """Let the saves this panel started finish (the window calls this when it closes, after it has
@@ -1067,9 +1080,9 @@ class _RawSetup(QDialog):
     """The setup block as the meter sent it: node ids and their bytes. Not modal - the panel and the meter
     stay usable behind it - because reading a setup costs the meter nothing."""
 
-    def __init__(self, parent: QWidget, text: str) -> None:
+    def __init__(self, parent: QWidget, text: str, title: str) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Fluke 123 setup, as the meter sent it")
+        self.setWindowTitle(title)
         self.resize(520, 400)
         layout = QVBoxLayout(self)
         self.box = QPlainTextEdit()

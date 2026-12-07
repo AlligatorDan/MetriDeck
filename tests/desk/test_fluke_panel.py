@@ -17,7 +17,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
-from PySide6.QtWidgets import QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QMessageBox, QPushButton  # noqa: E402
 
 from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
@@ -214,7 +214,7 @@ def test_refresh_shows_the_meter_its_settings_and_its_numbers(qtbot, library):
     assert "FLUKE 123" in panel.identity_label.text()
     assert panel.setting_values()["Timebase"] == "1 ms/div"
     assert panel.reading_values()["A.main"] == "1.5"
-    assert panel.reading_values()["B.main"] == "-"          # a reading the meter does not have
+    assert panel.reading_values()["B.main"] == "–"          # a reading the meter does not have
 
 
 def test_error_status_leaves_only_refresh(qtbot, library):
@@ -257,20 +257,64 @@ def test_raw_setup_shows_the_nodes_and_their_hex(qtbot, library):
     assert "111" in text and "0x000f" in text
 
 
-def test_clock_is_shown_and_sync_offered_only_when_the_meter_is_off(qtbot, library):
+def test_clock_is_shown_and_sync_marked_only_when_the_meter_is_off(qtbot, library):
     panel, worker = build(qtbot, library)
-    assert panel.clock_sync_bar.isHidden()
+    assert not panel.clock_button.isHidden()                # always there, in a row with the clock
     assert panel.clock_label.text() == "Meter clock: not read yet"
     worker.clock_value = datetime.now() - timedelta(minutes=5)     # the meter says it is five minutes off
     panel.refresh_button.click()                                   # a refresh is what reads its clock
     assert f"{worker.clock_value:%Y-%m-%d %H:%M:%S}" in panel.clock_label.text()
-    assert not panel.clock_sync_bar.isHidden()
+    assert "color" in panel.clock_button.styleSheet()              # marked: the meter is off
     panel.sync_clock_button.click()
     assert "sync_clock" in worker.calls
-    assert panel.clock_sync_bar.isHidden()                  # the meter answers that it agrees now
-    worker.clock_value = datetime.now() + timedelta(seconds=10)    # still close: no bar after the next refresh
+    assert panel.clock_button.styleSheet() == ""            # the meter answers that it agrees now
+    worker.clock_value = datetime.now() + timedelta(seconds=10)    # still close: no mark after the next refresh
     panel.refresh_button.click()
-    assert panel.clock_sync_bar.isHidden()
+    assert panel.clock_button.styleSheet() == ""
+
+
+def test_one_clock_button(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.clock_button is panel.sync_clock_button
+    assert panel.clock_button.text() == "Sync clock"
+    texts = [b.text() for b in panel.findChildren(QPushButton)]
+    assert texts.count("Sync clock") == 1 and "Sync meter clock" not in texts
+
+
+def test_clock_button_marked_when_off(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_clock(datetime.now() - timedelta(hours=3))
+    assert "color" in panel.clock_button.styleSheet()
+    panel._on_clock(datetime.now())
+    assert panel.clock_button.styleSheet() == ""
+
+
+def test_clock_off_words():
+    from freescope.desk.fluke_panel import _clock_off
+
+    now = datetime.now()
+    assert _clock_off(now - timedelta(hours=3)) == "3.0 hours"
+    assert _clock_off(now - timedelta(days=5)) == "5 days"
+    assert _clock_off(now - timedelta(days=4000)) == "11.0 years"
+
+
+def test_missing_reading_is_en_dash():
+    from freescope.desk.fluke_panel import _number, _reading
+
+    assert _reading(None, None) == "–" and _number(None) == "–"
+
+
+def test_bench_summary_prefers_timebase_and_ranges(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_settings({"A": "on", "A coupling": "DC", "A range": "500 mV/div", "B range": "2 V/div",
+                        "Timebase": "500 µs/div", "Trigger source": "A"})
+    assert panel.bench_summary() == "Timebase 500 µs/div  A range 500 mV/div  B range 2 V/div  Trigger source A"
+
+
+def test_bench_summary_falls_back_to_the_first_settings(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_settings({"Input": "A DC coupled", "Probe": "1:1", "Slope": "rising", "Mode": "auto", "Extra": "x"})
+    assert panel.bench_summary() == "Input A DC coupled  Probe 1:1  Slope rising  Mode auto"
 
 
 # ---- captures ---------------------------------------------------------------------------------------
@@ -495,7 +539,7 @@ def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
     assert rig.meter_status()["state"] == "error"
     panel.refresh_button.click()
     until(qtbot, lambda: "V02.04" in panel.identity_label.text(), timeout=10000)
-    until(qtbot, lambda: panel.reading_values()["A.main"] not in (None, "", "-"))
+    until(qtbot, lambda: panel.reading_values()["A.main"] not in (None, "", "–"))
     until(qtbot, lambda: "not read yet" not in panel.clock_label.text(), timeout=10000)   # its clock too
     after = rig.meter_status()
     assert after["state"] in ("open", "closed") and after["error"] is None, after

@@ -528,3 +528,21 @@ def test_report_renders_four_channel_headings(tmp_path):
     for ch in (1, 2, 3, 4):
         csv = next(p for p in out.iterdir() if p.name.endswith(f"_ch{ch}.csv"))
         assert csv.read_bytes().startswith(b"time_s,volts\n")     # four per-channel CSVs
+
+
+# ---- the 190's settings and bench lane say what is not decoded -------------------------------------
+
+@pytest.fixture
+def panel_190(qtbot, library):
+    panel, _worker = build_panel(qtbot, library, FLUKE190)
+    return panel
+
+
+def test_bench_summary_undecoded(panel_190):
+    """A 190's setup is not decoded, so its bench lane says so - it does not say the settings were not read."""
+    assert panel_190.bench_summary() == "settings not decoded for this meter"
+
+
+def test_undecoded_settings_table_hidden(panel_190):
+    assert panel_190.settings_table.isHidden()
+    assert "Raw setup" in panel_190.settings_heading.text()
