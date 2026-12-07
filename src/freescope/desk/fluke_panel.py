@@ -43,6 +43,8 @@ POWER_ON_TIP = ("A meter that is off cannot be reached through the FreeScope ser
 NO_METER = "not read yet"
 DOWNLOAD_QUESTION = "Downloading stops the meter's TrendPlot recording. Download anyway?"   # a 199C, while it records
 MISSING = "–"                       # a value the meter did not give (en dash)
+ACTION_COLUMNS = 2                  # the meter's action buttons to a row in the controls column
+CONTROLS_MAX_W = 360                # the controls column starts no wider than this (px)
 
 
 def _number(value: float | None) -> str:
@@ -192,6 +194,8 @@ class FlukePanel(QWidget):
         self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        # two lines always: the column is narrow, and "in use by ..." wraps, so the line never jumps in height
+        self.status_label.setMinimumHeight(2 * self.status_label.fontMetrics().lineSpacing())
         # The meter's own HOLD (not the meter lock): shown while its status says `display_held`, hidden
         # when it clears. A meter with no HOLD never shows it: its worker never says it is held.
         self.held_label = QLabel(HELD_MESSAGE)
@@ -279,6 +283,7 @@ class FlukePanel(QWidget):
 
         # ---- the layout ---------------------------------------------------------------------------
         controls = QVBoxLayout()
+        controls.setContentsMargins(6, 6, 6, 6)     # the column's own margins count in its width (CONTROLS_MAX_W)
         controls.addWidget(self.identity_label)
         controls.addWidget(self.status_label)
         controls.addWidget(self.held_label)
@@ -297,15 +302,12 @@ class FlukePanel(QWidget):
         clock_row.addWidget(self.clock_label, 1)
         clock_row.addWidget(self.clock_button)
         controls.addLayout(clock_row)
-        actions = QGridLayout()
-        actions.addWidget(self.auto_set_button, 0, 0)
-        actions.addWidget(self.arm_button, 0, 1)
-        actions.addWidget(self.force_trigger_button, 0, 2)
-        actions.addWidget(self.screenshot_button, 1, 0)
-        actions.addWidget(self.keypad_button, 1, 1)
-        actions.addWidget(self.meter_button, 1, 2)
-        actions.addWidget(self.save_setup_button, 2, 0)
-        actions.addWidget(self.load_setup_button, 2, 1)
+        actions = QGridLayout()             # two to a row: three columns would make the controls column ~490 px
+        actions.setHorizontalSpacing(4)
+        for index, button in enumerate((self.auto_set_button, self.arm_button, self.force_trigger_button,
+                                        self.screenshot_button, self.keypad_button, self.meter_button,
+                                        self.save_setup_button, self.load_setup_button)):
+            actions.addWidget(button, index // ACTION_COLUMNS, index % ACTION_COLUMNS)
         controls.addLayout(actions)
         if not self.model.decodable_setup:
             controls.addStretch(1)      # no settings table to fill the column: the spare room goes below the controls
@@ -350,6 +352,7 @@ class FlukePanel(QWidget):
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 3)
         controls_w = max(box.sizeHint().width() + scroll.verticalScrollBar().sizeHint().width() + 8, 320)
+        self.controls_width = controls_w    # where the controls column starts: at most CONTROLS_MAX_W
         split.setSizes([controls_w, max(900 - controls_w, 500)])
         self.splitter = split
         layout = QHBoxLayout(self)

@@ -19,7 +19,7 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
 from PySide6.QtWidgets import QMessageBox, QPushButton  # noqa: E402
 
-from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
+from freescope.desk.fluke_panel import CONTROLS_MAX_W, FlukePanel  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
 from freescope.errors import DsoError, FlukeRejected  # noqa: E402
@@ -413,15 +413,19 @@ def test_fluke_capture_uses_typed_name_and_notes(qtbot, library):
 
 
 def test_name_snapshot_at_request(qtbot, library):
-    """Editing the field after Capture does not rename that capture, and does not count the field up."""
-    panel, _ = build(qtbot, library)
+    """The name and notes are read when Capture is pressed: the reply arrives later, and editing the fields
+    while the meter is still transferring does not rename that capture."""
+    panel, worker = build(qtbot, library)
+    worker.answer_captures = False              # the meter holds its reply: the transfer is still running
     panel.meta.name_edit.setText("Run 3")
     panel.meta.notes_edit.setText("first")
     saved: list = []
     panel.capture_saved.connect(saved.append)
     panel.capture("A+B")
+    tag = panel._request
     panel.meta.name_edit.setText("Typed later")
     panel.meta.notes_edit.setText("second")
+    worker.captured.emit(make_capture(channels=(1, 2)), dict(worker.capture_settings), tag)
     until(qtbot, lambda: len(saved) == 1)
     assert saved[0].name == "Run 3" and saved[0].notes == "first"
     assert panel.meta.name_edit.text() == "Typed later"
@@ -434,6 +438,19 @@ def test_failed_capture_keeps_typed_name(qtbot, library):
     panel.meta.name_edit.setText("Keep me")
     panel.capture("A+B")
     assert panel.meta.name_edit.text() == "Keep me"
+    assert library.list_captures() == []
+
+
+def test_tagged_capture_failure_keeps_typed_name_and_clears_the_pending_capture(qtbot, library):
+    """The meter refuses this capture by its tag: the typed name stays, and nothing is left pending."""
+    panel, worker = build(qtbot, library)
+    worker.answer_captures = False
+    panel.meta.name_edit.setText("Keep me")
+    panel.capture("A+B")
+    assert panel.capture_in_progress()
+    worker.capture_failed.emit(panel._request, "refused")
+    assert panel.meta.name_edit.text() == "Keep me"
+    assert not panel.capture_in_progress()
     assert library.list_captures() == []
 
 
@@ -460,6 +477,17 @@ def test_bench_capture_does_not_count_the_name_up(qtbot, library):
     panel.request_bench_capture("tag-2")
     until(qtbot, lambda: done and done[0][1] is not None)
     assert panel.meta.name_edit.text() == "Fluke 123 A+B"
+
+
+@pytest.mark.parametrize("config", [
+    InstrumentConfig("fluke123", "fluke123", "COM6"),
+    InstrumentConfig("fluke190", "fluke190", "FAKE190"),        # four inputs: the widest action grid
+    InstrumentConfig("fluke199c", "fluke199c", "COM9"),
+], ids=["123", "190", "199C"])
+def test_controls_column_starts_at_most_360_px(qtbot, library, config):
+    """The left column's starting width, exactly as the constructor sets it, is at most CONTROLS_MAX_W."""
+    panel, _ = build(qtbot, library, config=config)
+    assert panel.controls_width <= CONTROLS_MAX_W, (config.id, panel.controls_width)
 
 
 # ---- the TrendPlot recording -------------------------------------------------------------------------

@@ -551,13 +551,10 @@ def test_undecoded_settings_table_hidden(panel_190):
 
 
 def test_190_settings_note_wraps_and_does_not_widen_the_controls(qtbot, library, panel_190):
-    """The long note wraps, and its width does not drive the controls pane: the 190's controls are no wider
-    than the 123's, and never wider than 360 px."""
+    """The long note wraps, and its width does not drive the controls pane: the 190's controls start no wider
+    than 360 px (the limit, not the 123's width)."""
     assert panel_190.settings_heading.wordWrap()
-    panel123, _ = build_panel(qtbot, library, FLUKE123)
-    w190 = panel_190.scroll.widget().sizeHint().width()
-    w123 = panel123.scroll.widget().sizeHint().width()
-    assert w190 <= 360 or w190 <= w123, (w190, w123)
+    assert panel_190.controls_width <= 360, panel_190.controls_width
 
 
 def test_190_capture_bar_fits_a_1280_window_without_scrolling(qtbot, library, panel_190):

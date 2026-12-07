@@ -279,6 +279,17 @@ def test_the_download_button_is_available_on_a_199c_before_any_refresh(qtbot, ri
     assert panel.trend_log_button.isEnabled()
 
 
+def test_199c_download_recording_is_in_the_capture_bar(qtbot, rig):
+    """Task 4: the Download recording button sits in the capture bar with the capture buttons, on the plot's
+    side of the panel and not in the controls, and it stays enabled as it was (the meter is free, a log folder
+    is set)."""
+    panel, _port, _worker = rig("scope")
+    assert panel.trend_log_button.parentWidget() is panel.primary_capture_button.parentWidget()
+    assert panel.trend_log_button.parentWidget() is panel.view.parentWidget()
+    assert not panel.scroll.widget().isAncestorOf(panel.trend_log_button)
+    assert panel.trend_log_button.isEnabled()
+
+
 def test_a_recording_that_starts_after_refresh_asks_before_it_is_ended(qtbot, rig, monkeypatch, tmp_path):
     """Review I3: the decision is taken at download time, from a fresh IS. The meter was not recording at the
     Refresh; a recording that started after it is asked about, and No leaves it running with nothing sent
