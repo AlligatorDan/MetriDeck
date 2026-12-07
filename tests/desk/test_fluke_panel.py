@@ -1028,10 +1028,10 @@ def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtb
     assert hbar.maximum() == 0
     assert panel.splitter.sizes()[0] >= empty_left_w
 
-    # Turn difference on
-    panel.view.diff_button.click()
+    # Turn a math channel (A - B) on
+    panel.view.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
     QApplication.processEvents()
-    assert panel.view.diff_curve is not None and panel.view.diff_curve.isVisible()
+    assert panel.view._math_curves["M1"].isVisible()
     assert hbar.maximum() == 0
     assert panel.splitter.sizes()[0] >= empty_left_w
 

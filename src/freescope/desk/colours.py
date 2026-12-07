@@ -60,6 +60,22 @@ def trace_colours(dark: bool) -> dict[int, str]:
     return {ch: trace(ch, dark) for ch in (1, 2, 3, 4)}
 
 
+# the four math channels' curve colours (dark, light): M1 is the colour the old A - B curve had; none is a
+# channel or cursor colour, and each stands out from the plot background (3:1 or better)
+MATH_COLOURS = {
+    "M1": ("#e070d8", "#8a2585"),
+    "M2": ("#b48cff", "#6a3fc0"),
+    "M3": ("#ff6f91", "#b3264f"),
+    "M4": ("#7ee8d0", "#0f7a6a"),
+}
+
+
+def math_colour(mid: str, dark: bool) -> str:
+    """The curve (and column header) colour of math channel `mid`; grey for an unknown id."""
+    c = MATH_COLOURS.get(mid)
+    return c[0 if dark else 1] if c else GREY
+
+
 def style(key, dark: bool) -> str:
     """A label stylesheet in `key`'s text colour; 'muted' is the quiet grey, None no colour at all."""
     if key is None:

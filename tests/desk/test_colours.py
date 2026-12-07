@@ -74,3 +74,18 @@ def test_four_trace_colours_distinct():
 def test_channel_3_and_4_text_readable_on_window(dark):
     for ch in (3, 4):
         assert c.contrast(c.text(ch, dark), c.WINDOW[dark]) >= 4.5, ch
+
+
+@pytest.mark.parametrize("dark", [True, False])
+def test_math_colours_contrast(dark):
+    from freescope.desk.plot import CURSOR_COLOURS, _THEMES
+
+    bg = _THEMES[dark][0]
+    mine = [c.math_colour(m, dark) for m in ("M1", "M2", "M3", "M4")]
+    assert len(set(mine)) == 4
+    others = list(c.trace_colours(dark).values()) + list(CURSOR_COLOURS[dark])
+    for m in mine:
+        assert c.contrast(m, bg) >= 3.0, m
+        assert m not in others, m
+    assert mine[0] == ("#e070d8" if dark else "#8a2585")
+    assert c.math_colour("M9", dark) == c.GREY

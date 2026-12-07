@@ -10,11 +10,13 @@ trace (a Fluke envelope) draws its band as well as the midpoint line, and Fit sc
 """
 from __future__ import annotations
 
+import copy
 import math
+import time
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLayoutItem,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
@@ -23,7 +25,8 @@ from pyqtgraph.graphicsItems.PlotDataItem import PlotDataset
 from ..units import eng_scale
 from ..waveform import Capture, Trace
 from . import colours
-from .colours import trace_colours
+from . import math_channels as mc
+from .colours import math_colour, trace_colours
 from .quantities import NO_PREFIX_UNITS, eng, is_fluke_settings, points, short_channel_label
 
 CH_COLOURS = trace_colours(True)                       # on the dark plot background
@@ -269,49 +272,6 @@ def trace_colours(dark: bool) -> dict[int, str]:
     return CH_COLOURS if dark else CH_COLOURS_LIGHT
 
 
-DIFF_COLOURS = {True: "#e070d8", False: "#8a2585"}       # distinct from CH1, CH2 and cursors (>= 3:1 contrast)
-
-
-def diff_colour(dark: bool) -> str:
-    return DIFF_COLOURS[bool(dark)]
-
-
-_DIFF_COL = "diff"
-
-
-def _compute_diff_trace(tr1: Trace, tr2: Trace, *, flipped: bool = False) -> Trace:
-    """Compute CH1 - CH2 (or CH2 - CH1 when `flipped`) on `tr1`'s time grid.
-
-    Samples outside the common time span, or with NaN in either input, become NaN.
-    Min/max records use their midpoint (`volts`) and carry no envelope band.
-    """
-    n1, n2 = len(tr1.volts), len(tr2.volts)
-    if n1 == 0:
-        volts = np.array([], dtype=float)
-    elif n2 == 0 or tr1.srate <= 0 or tr2.srate <= 0:
-        volts = np.full(n1, np.nan, dtype=float)
-    elif tr1.srate == tr2.srate and tr1.trigger_index == tr2.trigger_index and n1 == n2:
-        v1 = tr1.volts.astype(float, copy=False)
-        v2 = tr2.volts.astype(float, copy=False)
-        volts = (v2 - v1) if flipped else (v1 - v2)
-    else:
-        t1 = (np.arange(n1) - tr1.trigger_index) / tr1.srate
-        t2 = (np.arange(n2) - tr2.trigger_index) / tr2.srate
-        v1 = tr1.volts.astype(float, copy=False)
-        v2 = np.interp(t1, t2, tr2.volts.astype(float, copy=False), left=np.nan, right=np.nan)
-        volts = (v2 - v1) if flipped else (v1 - v2)
-    return Trace(
-        channel=0,
-        volts=volts,
-        srate=tr1.srate,
-        vdiv=tr1.vdiv,
-        offset=tr1.offset,
-        trigger_offset=tr1.trigger_offset,
-        sample_resolution=tr1.sample_resolution,
-        unit=tr1.unit,
-    )
-
-
 def _check_button_style(dark: bool, accent: str, text_colour: str) -> str:
     """Compact checkable button: coloured border and text when checked, muted when unchecked."""
     on_fill = colours.TOGGLE_OFF[dark][0]
@@ -324,31 +284,6 @@ def _check_button_style(dark: bool, accent: str, text_colour: str) -> str:
             f"QPushButton:hover {{ background-color: {hover}; }}"
             f"QPushButton:checked {{ background-color: {on_fill}; color: {text_colour}; "
             f"border: 1px solid {accent}; font-weight: 600; }}"
-            f"QPushButton:focus {{ border: 1px solid {colours.CAPTURE_FILL}; }}"
-            f"QPushButton:disabled, QPushButton:checked:disabled {{ background-color: {off_fill}; "
-            f"color: {muted_txt}; border-color: {border}; font-weight: normal; }}")
-
-
-def _diff_toggle_style(dark: bool, side: str) -> str:
-    """One half ('left' = difference toggle, 'right' = Flip) of the joined Math control."""
-    dc = diff_colour(dark)
-    on_fill = colours.TOGGLE_OFF[dark][0]
-    off_fill, off_text, border = colours.WINDOW[dark], colours.TOGGLE_OFF[dark][1], colours.TOGGLE_OFF[dark][2]
-    hover = colours.TOGGLE_HOVER[dark]
-    muted_txt = colours.muted(dark)
-    if side == "left":
-        corners = "border-top-left-radius: 3px; border-bottom-left-radius: 3px; border-right: none;"
-        base_color = muted_txt
-        extra = (f"QPushButton:checked {{ background-color: {on_fill}; color: {dc}; "
-                 f"border: 1px solid {dc}; border-right: none; font-weight: 600; }}")
-    else:
-        corners = "border-top-right-radius: 3px; border-bottom-right-radius: 3px;"
-        base_color = off_text
-        extra = f"QPushButton:pressed {{ background-color: {on_fill}; }}"
-    return (f"QPushButton {{ background-color: {off_fill}; color: {base_color}; border: 1px solid {dc}; "
-            f"padding: 4px 6px; {corners} }}"
-            f"QPushButton:hover {{ background-color: {hover}; }}"
-            f"{extra}"
             f"QPushButton:focus {{ border: 1px solid {colours.CAPTURE_FILL}; }}"
             f"QPushButton:disabled, QPushButton:checked:disabled {{ background-color: {off_fill}; "
             f"color: {muted_txt}; border-color: {border}; font-weight: normal; }}")
@@ -651,6 +586,8 @@ class _CompactPlotWidget(pg.PlotWidget):
 
 
 class WaveformView(QWidget):
+    math_changed = Signal(list)          # the math definitions after a user edit (set_math never emits)
+
     def __init__(self, *, compact: bool = False) -> None:
         super().__init__()
         self._compact = bool(compact)
@@ -678,13 +615,17 @@ class WaveformView(QWidget):
         self._envelope: dict[int, tuple[float, float]] = {}    # the whole record's min and max per channel
         self._settings: dict = {}
         self._channel_names: dict[int, str] = {1: "CH1", 2: "CH2"}   # what a capture's settings do not name
-        self._emphasis: int | None = None
+        self._emphasis: int | str | None = None
         self._hidden_channels: set[int] = set()
         self.channel_buttons: dict[int, QPushButton] = {}
-        self._diff_on = False
-        self._diff_flipped = False
-        self._diff_trace: Trace | None = None
-        self.diff_curve: pg.PlotDataItem | None = None
+        self._math_raw: list[dict] = []                 # the definitions, in their saved (JSON) form
+        self._math_results: dict[str, Trace | str] = {}  # each id's result, or the reason it has none
+        self._math_curves: dict[str, pg.PlotDataItem] = {}
+        self._math_hidden: set[str] = set()              # view-only: not saved anywhere
+        self._clock = time.perf_counter                  # injectable, for the live skip rule
+        self._live = False
+        self._last_frame: float | None = None            # when the previous show_capture began
+        self._math_cost = 0.0                            # how long the last math evaluation took (s)
         self.fitted = False                             # False: the scope's divisions; True: fitted to signals
         self.trigger_marker = pg.InfiniteLine(pos=0, angle=90, movable=False,
                                               pen=pg.mkPen("#888888", style=Qt.DashLine))
@@ -737,13 +678,6 @@ class WaveformView(QWidget):
         self._math_sep.setFixedWidth(9)
         self._math_sep.hide()
         self._math_label = QLabel("Math:")
-        self.diff_button = QPushButton(self._diff_label(False))
-        self.diff_button.setCheckable(True)
-        self.diff_button.setChecked(False)
-        self.diff_button.toggled.connect(self._on_diff_toggled)
-        self.flip_button = QPushButton("Flip")
-        self.flip_button.clicked.connect(self._on_flip_clicked)
-        self.flip_button.installEventFilter(self)
         # one two-way toggle: the filled side is the vertical scaling in use (clicking it again shows the
         # whole capture once more)
         self.reset_button = QPushButton("Scope view")
@@ -772,11 +706,6 @@ class WaveformView(QWidget):
         math_group.setContentsMargins(0, 0, 0, 0)
         math_group.setSpacing(4)
         math_group.addWidget(self._math_label)
-        math_toggle = QHBoxLayout()
-        math_toggle.setSpacing(0)
-        math_toggle.addWidget(self.diff_button)
-        math_toggle.addWidget(self.flip_button)
-        math_group.addLayout(math_toggle)
         toggle = QHBoxLayout()
         toggle.setContentsMargins(0, 0, 0, 0)
         toggle.setSpacing(0)
@@ -789,7 +718,6 @@ class WaveformView(QWidget):
         lay.addLayout(bottom)
         self.apply_theme(True)
         self._sync_channel_buttons()
-        self._sync_diff_buttons()
         self._label_axes()
         self._show_empty()
 
@@ -806,16 +734,8 @@ class WaveformView(QWidget):
         super().changeEvent(event)
         if event.type() in (QEvent.FontChange, QEvent.StyleChange):
             self._sync_readout_height()
-            if hasattr(self, "flip_button"):
-                self._update_flip_text()
             if hasattr(self, "reset_button"):
                 self._sync_button_widths()
-
-    def eventFilter(self, obj, event: QEvent) -> bool:
-        if obj is getattr(self, "flip_button", None) and event.type() in (QEvent.FontChange, QEvent.StyleChange):
-            self._update_flip_text()
-            self._sync_button_widths()
-        return super().eventFilter(obj, event)
 
     def set_empty_text(self, text: str) -> None:
         self.empty_label.setText(text)
@@ -859,9 +779,8 @@ class WaveformView(QWidget):
             f"margin: 2px 4px; }}"
         )
         self._style_channel_buttons()
-        self._style_diff_buttons()
         self._sync_button_widths()
-        self._style_diff_curve()
+        self._style_math_curves()
         self.set_emphasis(self._emphasis)
         self._label_axes()
         self._place_level_marker()
@@ -874,42 +793,113 @@ class WaveformView(QWidget):
             text_col = colours.text(ch, self._dark) if ch in self.colours else self._fg
             btn.setStyleSheet(_check_button_style(self._dark, accent, text_col))
 
-    def _style_diff_buttons(self) -> None:
-        self.diff_button.setStyleSheet(_diff_toggle_style(self._dark, "left"))
-        self.flip_button.setStyleSheet(_diff_toggle_style(self._dark, "right"))
-
     def _sync_button_widths(self) -> None:
         _fit_checked_width(self.reset_button, 26)
         _fit_checked_width(self.fit_button, 28)
-        _fit_checked_width(self.diff_button, 16, self._diff_label(False), self._diff_label(True))
         for btn in self.channel_buttons.values():
             _fit_checked_width(btn, 16)
 
-    def _style_diff_curve(self) -> None:
-        if self.diff_curve is not None:
-            self.diff_curve.setPen(pg.mkPen(diff_colour(self._dark), width=1, style=Qt.DashLine))
+    def _math_colour(self, mid: str) -> QColor:
+        colour = QColor(math_colour(mid, self._dark))
+        if self._emphasis is not None and mid != self._emphasis:
+            colour = _blend(colour.name(), self._bg, self._dim())
+        return colour
 
-    def _diff_available(self) -> bool:
-        return 1 in self._traces and 2 in self._traces and self._traces[1].unit == self._traces[2].unit
+    def _style_math_curves(self) -> None:
+        for mid, curve in self._math_curves.items():
+            curve.setPen(pg.mkPen(self._math_colour(mid), width=1, style=Qt.DashLine))
 
-    def _diff_active(self) -> bool:
-        return self._diff_on and self._diff_available()
+    # ---- math channels ------------------------------------------------------------------------
+    def _name_of(self, ch: int) -> str:
+        tr = self._traces.get(ch)
+        return self._channel_name(ch, tr.unit if tr is not None else "V")
 
-    def _diff_label(self, flipped: bool | None = None) -> str:
-        f = self._diff_flipped if flipped is None else flipped
-        u1 = self._traces[1].unit if 1 in self._traces else "V"
-        u2 = self._traces[2].unit if 2 in self._traces else "V"
-        n1 = self._channel_name(1, u1)
-        n2 = self._channel_name(2, u2)
-        return f"{n2} \u2212 {n1}" if f else f"{n1} \u2212 {n2}"
+    def math(self) -> list[dict]:
+        """The definitions, in their saved (JSON) form."""
+        return copy.deepcopy(self._math_raw)
+
+    def math_traces(self) -> dict[str, Trace]:
+        """The results that exist (the available math channels), by id."""
+        return {mid: r for mid, r in sorted(self._math_results.items()) if isinstance(r, Trace)}
+
+    def math_status(self) -> dict[str, str | None]:
+        """Each defined id: None when it has a result, else why it has none."""
+        return {mid: (None if isinstance(r, Trace) else r) for mid, r in sorted(self._math_results.items())}
+
+    def math_visible(self, mid: str) -> bool:
+        return mid not in self._math_hidden
+
+    def set_math_visible(self, mid: str, visible: bool) -> None:
+        """Show or hide a math channel (a view-only choice that is not saved)."""
+        if visible:
+            self._math_hidden.discard(mid)
+        else:
+            self._math_hidden.add(mid)
+        self._refresh_math_view()
+
+    def set_math(self, math_defs: list[dict]) -> None:
+        """Replace the definitions (saved form), recompute and redraw. Does not emit `math_changed`."""
+        self._math_raw = copy.deepcopy(list(math_defs))
+        self._recompute_math()
+        self._refresh_math_view()
+
+    def edit_math(self, math_defs: list[dict]) -> None:
+        """A user's edit: as `set_math`, and tell whoever saves the definitions."""
+        self.set_math(math_defs)
+        self.math_changed.emit(self.math())
+
+    def _math_shown(self) -> list[str]:
+        """The ids drawn and listed: available and not hidden."""
+        return [mid for mid, r in sorted(self._math_results.items())
+                if isinstance(r, Trace) and self.math_visible(mid)]
+
+    def _math_header(self, mid: str) -> str:
+        defs = {d.id: d for d in mc.parse_defs(self._math_raw)}
+        d = defs.get(mid)
+        return mid if d is None else f"{mid} {mc.display_name(d, self._name_of)}"
+
+    def _recompute_math(self) -> None:
+        """Evaluate every definition on the current traces and bring the curves in line (not the axes)."""
+        t0 = self._clock()
+        defs = mc.parse_defs(self._math_raw)
+        self._math_results = mc.evaluate(defs, self._traces, self._name_of) if defs else {}
+        for mid in [m for m in self._math_curves if m not in self._math_results]:
+            self._views[1].removeItem(self._math_curves.pop(mid))
+        for mid, res in self._math_results.items():
+            curve = self._math_curves.get(mid)
+            if not isinstance(res, Trace):
+                if curve is not None:
+                    curve.setData([], [])
+                    curve.setVisible(False)
+                continue
+            if curve is None:
+                curve = _PeakPlotDataItem(connect="finite")
+                curve.setDownsampling(auto=True, method="peak")
+                curve.setClipToView(True)
+                self._views[1].addItem(curve)
+                self._math_curves[mid] = curve
+            t, v = _display_data(res)
+            curve.setData(t, v)
+        self._style_math_curves()
+        self._math_cost = max(0.0, self._clock() - t0)
+
+    def _refresh_math_view(self) -> None:
+        """Visibility, names, axes, scaling and readout after the math channels or their visibility changed."""
+        shown = set(self._math_shown())
+        for mid, curve in self._math_curves.items():
+            curve.setVisible(mid in shown)
+            curve.opts["name"] = self._math_header(mid)
+        self._label_axes()
+        if self._traces:
+            self._scale_vertical(channels=(1,))
+        self._update_readout()
 
     def set_channel_names(self, names: dict[int, str]) -> None:
         """The names of the channels a capture's settings do not name (a meter's inputs: A to D)."""
         self._channel_names = {int(ch): str(name) for ch, name in names.items()}
         self._sync_channel_buttons()
-        self._sync_diff_buttons()
-        self._label_axes()
-        self._update_readout()
+        self._recompute_math()
+        self._refresh_math_view()
 
     def _channel_name(self, ch: int, unit: str = "V") -> str:
         """'CH1' or 'A': an explicit label in the settings, a Fluke capture's inputs A and B, else the names
@@ -945,24 +935,6 @@ class WaveformView(QWidget):
     def _on_channel_toggled(self, ch: int, checked: bool) -> None:
         self.set_channel_visible(ch, checked)
 
-    def _on_diff_toggled(self, checked: bool) -> None:
-        self._diff_on = bool(checked)
-        self._update_diff_trace()
-        self._label_axes()
-        if self._traces:
-            self._scale_vertical(channels=(1,))
-        self._update_readout()
-
-    def _on_flip_clicked(self) -> None:
-        self._diff_flipped = not self._diff_flipped
-        self._sync_diff_buttons()
-        if self._diff_active():
-            self._update_diff_trace()
-            self._label_axes()
-            if self._traces:
-                self._scale_vertical(channels=(1,))
-            self._update_readout()
-
     def _sync_channel_buttons(self) -> None:
         channels = sorted(self._traces)
         if list(self.channel_buttons) != channels:
@@ -990,59 +962,11 @@ class WaveformView(QWidget):
         self._style_channel_buttons()
         self._sync_button_widths()
 
-    def _flip_text(self) -> str:
-        candidate = "\u21c5 Flip"
-        fm = QFontMetrics(self.flip_button.font())
-        return candidate if all(fm.inFontUcs4(ord(ch)) for ch in candidate) else "Flip"
-
-    def _update_flip_text(self) -> None:
-        text = self._flip_text()
-        if self.flip_button.text() != text:
-            self.flip_button.setText(text)
-
-    def _sync_diff_buttons(self) -> None:
-        avail = self._diff_available()
-        cur = self._diff_label()
-        nxt = self._diff_label(not self._diff_flipped)
-        self.diff_button.blockSignals(True)
-        self.diff_button.setChecked(self._diff_on)
-        self.diff_button.blockSignals(False)
-        self.diff_button.setText(cur)
-        self._update_flip_text()
-        self.diff_button.setEnabled(avail)
-        self.flip_button.setEnabled(avail)
-        if avail:
-            self.diff_button.setToolTip(f"Show or hide {cur}")
-            self.flip_button.setToolTip(f"Swap the order: {nxt}")
-        else:
-            tip = "Needs both channels in the same unit"
-            self.diff_button.setToolTip(tip)
-            self.flip_button.setToolTip(tip)
-        self._sync_button_widths()
-
     def _apply_visibility(self) -> None:
         for ch, curve in self.curves.items():
             curve.setVisible(self.channel_visible(ch))
         for ch, band in self.bands.items():
             band.setVisible(self.channel_visible(ch))
-
-    def _update_diff_trace(self) -> None:
-        if self._diff_active():
-            self._diff_trace = _compute_diff_trace(self._traces[1], self._traces[2], flipped=self._diff_flipped)
-            if self.diff_curve is None:
-                self.diff_curve = _PeakPlotDataItem(connect="finite")
-                self.diff_curve.setDownsampling(auto=True, method="peak")
-                self.diff_curve.setClipToView(True)
-                self._views[1].addItem(self.diff_curve)
-            self._style_diff_curve()
-            t, v = _display_data(self._diff_trace)
-            self.diff_curve.setData(t, v)
-            self.diff_curve.opts["name"] = self._diff_label()
-            self.diff_curve.setVisible(True)
-        else:
-            self._diff_trace = None
-            if self.diff_curve is not None:
-                self.diff_curve.setVisible(False)
 
     def _names_header(self, chs: list[int]) -> str:
         """'A, C, D (V)': the channels' names with their shared unit (each with its own when units differ)."""
@@ -1053,7 +977,8 @@ class WaveformView(QWidget):
                          for ch in chs)
 
     def _label_axes(self) -> None:
-        diff_shown = self._diff_active()
+        math_ids = self._math_shown()
+        math_shown = bool(math_ids)
         ch1_shown = 1 in self._traces and self.channel_visible(1)
         ch2_shown = 2 in self._traces and self.channel_visible(2)
         # the left axis carries CH1 and every channel above 2 (they share its view); the right one CH2
@@ -1061,15 +986,22 @@ class WaveformView(QWidget):
         right_chs = [2] if ch2_shown else []
         for side, chs in (("left", left_chs), ("right", right_chs)):
             ax = self.plot.getAxis(side)
-            if side == "left" and not ch1_shown and diff_shown and self._diff_trace is not None:
-                dc = diff_colour(self._dark)
+            if side == "left" and not ch1_shown and math_shown:
                 ax.setStyle(showValues=True)
-                if chs:                                            # 'C, D (V) · A − B': the others stay named
-                    ax.setLabel(f"{self._names_header(chs)} · {self._diff_label()}", color=self._fg)
+                if chs:                                            # 'C, D (V) · M1 A − B': the others stay named
+                    names = " · ".join(self._math_header(m) for m in math_ids)
+                    ax.setLabel(f"{self._names_header(chs)} · {names}", color=self._fg)
                     ax.setPen(pg.mkPen(self._fg))
                     ax.setTextPen(pg.mkPen(self._fg))
                     continue
-                ax.setLabel(_channel_header(self._diff_label(), self._diff_trace.unit), color=dc)
+                if len(math_ids) == 1:                             # the math channel alone, in its colour
+                    mid = math_ids[0]
+                    dc = math_colour(mid, self._dark)
+                    ax.setLabel(_channel_header(self._math_header(mid), self._math_results[mid].unit), color=dc)
+                else:                                              # 'M1 A − B, M2 A + B'
+                    dc = self._fg
+                    ax.setLabel(", ".join(_channel_header(self._math_header(m), self._math_results[m].unit)
+                                          for m in math_ids), color=dc)
                 ax.setPen(pg.mkPen(self._fg))
                 ax.setTextPen(pg.mkPen(dc))
                 continue
@@ -1096,10 +1028,10 @@ class WaveformView(QWidget):
             ax.setTextPen(pg.mkPen(colour))
         for ch, curve in self.curves.items():                      # the trace's name follows the capture too
             curve.opts["name"] = self._channel_name(ch, self._traces[ch].unit if ch in self._traces else "V")
-        if self.diff_curve is not None:
-            self.diff_curve.opts["name"] = self._diff_label()
-        # one horizontal grid: left axis when a channel on it or the diff is shown (or nothing is), else CH2
-        left_active = bool(left_chs) or diff_shown       # C and D share the left axis too
+        for mid, curve in self._math_curves.items():
+            curve.opts["name"] = self._math_header(mid)
+        # one horizontal grid: left axis when a channel on it or math is shown (or nothing is), else CH2
+        left_active = bool(left_chs) or math_shown       # C and D share the left axis too
         grid_ch = 1 if left_active or not ch2_shown else 2
         self.plot.getAxis("left").setGrid(int(0.25 * 255) if grid_ch == 1 else False)
         self.plot.getAxis("right").setGrid(int(0.25 * 255) if grid_ch == 2 else False)
@@ -1113,7 +1045,8 @@ class WaveformView(QWidget):
         self.plot.getPlotItem().titleLabel.setToolTip("")
         self._settings = dict(settings or {})
         self._sync_channel_buttons()
-        self._sync_diff_buttons()
+        if not self._live:                              # a live frame's show_capture follows at once
+            self._recompute_math()
         self._label_axes()
         self._place_level_marker()
         if self._traces:
@@ -1122,6 +1055,7 @@ class WaveformView(QWidget):
 
     def set_capture_info(self, name: str | None, cap: Capture, panel_settings: dict | None = None,
                          *, live: bool = False) -> None:
+        self._live = bool(live)
         fluke = is_fluke_settings(panel_settings)
         title = capture_title(name, cap, panel_settings)
         if live:
@@ -1156,8 +1090,9 @@ class WaveformView(QWidget):
     def title(self) -> str:
         return self.plot.getPlotItem().titleLabel.text
 
-    def set_emphasis(self, channel: int | None) -> None:
-        """Dim every channel but `channel` (None: all at full strength), its trigger-level line included."""
+    def set_emphasis(self, channel: int | str | None) -> None:
+        """Dim every channel (and math channel) but `channel` (None: all at full strength), its trigger-level
+        line included. A math channel is named by its id ('M1')."""
         self._emphasis = channel
         for ch, curve in self.curves.items():
             colour = QColor(self.colours.get(ch, "#888888"))
@@ -1170,6 +1105,7 @@ class WaveformView(QWidget):
                 fill = _blend(fill.name(), self._bg, self._dim())
             fill.setAlpha(70)                     # a pale band: the line and the other channel stay readable
             band.setBrush(pg.mkBrush(fill))
+        self._style_math_curves()
         self._colour_level()
 
     def _dim(self) -> float:
@@ -1212,19 +1148,26 @@ class WaveformView(QWidget):
             self._views.get(ch, self._views[1]).removeItem(self.bands.pop(ch))
         self._traces = {}
         self._envelope = {}
-        self._diff_trace = None
-        if self.diff_curve is not None:
-            self.diff_curve.setData([], [])
-            self.diff_curve.setVisible(False)
+        self._last_frame = None
+        self._recompute_math()                          # no inputs: nothing available, curves emptied
         self._sync_channel_buttons()
-        self._sync_diff_buttons()
         self._limit_time(None)
         self.plot.setTitle(None)
         self._label_axes()
         self._place_level_marker()
         self._show_empty()
 
+    def _skip_math_now(self, cap: Capture, started: float) -> bool:
+        """Live frames only: when the last evaluation took longer than half the time since the previous frame,
+        this frame keeps the previous math curves (the plot would fall behind the instrument otherwise)."""
+        gap = None if self._last_frame is None else started - self._last_frame
+        return bool(self._live and gap is not None and gap > 0 and self._math_cost > gap / 2
+                    and set(cap.traces) == set(self._traces) and self._math_results)
+
     def show_capture(self, cap: Capture) -> None:
+        started = self._clock()
+        skip_math = self._skip_math_now(cap, started)
+        self._last_frame = started
         for ch in [c for c in self.curves if c not in cap.traces]:
             curve = self.curves.pop(ch)
             self._views.get(ch, self._views[1]).removeItem(curve)
@@ -1269,9 +1212,13 @@ class WaveformView(QWidget):
                 bx, by, band_finite = _band_polygon(bt, blo, bhi)
                 band.setData(bx, by, skipFiniteCheck=band_finite)
         self._sync_channel_buttons()
-        self._sync_diff_buttons()
-        self._update_diff_trace()
+        if not skip_math:
+            self._recompute_math()
         self._apply_visibility()
+        shown = set(self._math_shown())
+        for mid, curve in self._math_curves.items():
+            curve.setVisible(mid in shown)
+            curve.opts["name"] = self._math_header(mid)
         self.set_emphasis(self._emphasis)
         self._scale_vertical()
         if cap.traces:
@@ -1303,20 +1250,20 @@ class WaveformView(QWidget):
     def _scale_vertical(self, channels: tuple[int, ...] = (1, 2)) -> None:
         """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions.
         Channels above 2 share the left view, so a change to one rescales CH1's side."""
-        diff_shown = self._diff_active()
+        math_shown = bool(self._math_shown())
         for ch in dict.fromkeys(1 if c > 2 else c for c in channels):
             side = _AXIS.get(ch)
             if side is None:
                 continue
             ax, vb, tr = self.plot.getAxis(side), self._views[ch], self._traces.get(ch)
             ch_shown = tr is not None and self.channel_visible(ch)
-            left_with_diff = (ch == 1 and diff_shown)
+            left_with_math = (ch == 1 and math_shown)
             extra = [c for c in sorted(self._traces) if c > 2 and self.channel_visible(c)] if ch == 1 else []
-            if not ch_shown and not left_with_diff and not extra:
+            if not ch_shown and not left_with_math and not extra:
                 ax.setTicks(None)
                 continue
             rng = (division_range(tr, self._settings)
-                   if tr is not None and not self.fitted and (ch_shown or left_with_diff) else None)
+                   if tr is not None and not self.fitted and (ch_shown or left_with_math) else None)
             if rng is None:                             # fitted, or the scale is unknown
                 ax.setTicks(None)
                 envs: list[tuple[float, float]] = []
@@ -1328,10 +1275,11 @@ class WaveformView(QWidget):
                     env = self._fit_envelope(c, self._traces[c])
                     if env is not None:
                         envs.append(env)
-                if left_with_diff and self._diff_trace is not None and len(self._diff_trace.volts):
-                    finite_d = self._diff_trace.volts[np.isfinite(self._diff_trace.volts)]
-                    if len(finite_d):
-                        envs.append((float(finite_d.min()), float(finite_d.max())))
+                if left_with_math:
+                    for res in (self._math_results[m] for m in self._math_shown()):
+                        finite_m = res.volts[np.isfinite(res.volts)]
+                        if len(finite_m):
+                            envs.append((float(finite_m.min()), float(finite_m.max())))
                 if envs:
                     lo = min(a for a, _ in envs)
                     hi = max(b for _, b in envs)
@@ -1439,15 +1387,10 @@ class WaveformView(QWidget):
 
     def _style_readout_headers(self) -> None:
         for ch, lbl in self._readout_headers.items():
-            colour = diff_colour(self._dark) if ch == _DIFF_COL else self.colours.get(ch, self._fg)
+            colour = math_colour(ch, self._dark) if isinstance(ch, str) else self.colours.get(ch, self._fg)
             lbl.setStyleSheet(f"color: {colour};")
 
     def _readout_col_width(self, ch: int | str, name: str, u: str, hdr_font: QFont) -> int:
-        if ch == _DIFF_COL:
-            return max(
-                _column_width((u,), _channel_header(self._diff_label(False), u), self._readout_value_font, hdr_font),
-                _column_width((u,), _channel_header(self._diff_label(True), u), self._readout_value_font, hdr_font),
-            )
         return _column_width((u,), _channel_header(name, u), self._readout_value_font, hdr_font)
 
     def _rebuild_readout(self, cols: tuple[tuple[int | str, str, str], ...]) -> None:
@@ -1459,7 +1402,7 @@ class WaveformView(QWidget):
         total_cols = 2 + len(cols)
         rows: list[list[QLabel | None]] = [[None] * total_cols for _ in range(5)]
 
-        # Header row: Time + one per shown channel (and diff if active)
+        # Header row: Time + one per shown channel (and one per shown math channel)
         time_hdr = self._make_readout_label("Time", Qt.AlignRight | Qt.AlignVCenter, min_width=time_w)
         self._readout_grid.addWidget(time_hdr, 0, 1)
         rows[0][1] = time_hdr
@@ -1521,8 +1464,8 @@ class WaveformView(QWidget):
             for ch, tr in sorted(self._traces.items())
             if self.channel_visible(ch)
         ]
-        if self._diff_active() and self._diff_trace is not None:
-            col_list.append((_DIFF_COL, self._diff_label(), self._diff_trace.unit))
+        for mid in self._math_shown():
+            col_list.append((mid, self._math_header(mid), self._math_results[mid].unit))
         cols = tuple(col_list)
         if cols != self._readout_cols:
             self._rebuild_readout(cols)
@@ -1533,8 +1476,8 @@ class WaveformView(QWidget):
         self._readout_cells[(3, 1)].setText(_fmt_cursor(dt, "s"))
         self._readout_cells[(4, 1)].setText(_fmt_cursor(abs(1 / dt), "Hz") if dt else "–")
         for idx, (ch, _name, u) in enumerate(cols):
-            tr = self._diff_trace if ch == _DIFF_COL else self._traces[ch]
-            assert tr is not None
+            tr = self._math_results[ch] if isinstance(ch, str) else self._traces[ch]
+            assert isinstance(tr, Trace)
             a, b = self._value_at(tr, t1), self._value_at(tr, t2)
             col = 2 + idx
             self._readout_cells[(1, col)].setText(_fmt_cursor(a, u))

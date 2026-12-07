@@ -1025,7 +1025,8 @@ def test_fluke_bench_lane_shows_ab_names_scale_and_zero_position(qtbot, make_des
     panel = desk.panel(FLUKE.id)
     assert lane.plot.plot.getAxis("left").labelText.startswith("A (V)")
     assert lane.plot.plot.getAxis("right").labelText.startswith("B (V)")
-    assert lane.plot.diff_button.text() == "A − B"
+    lane.plot.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+    assert "M1 A − B (V)" in lane.plot.readout_text()
     assert "A (V)" in lane.plot.readout_text() and "B (V)" in lane.plot.readout_text()
     assert lane.plot.plot.getPlotItem().vb.viewRange()[1] == pytest.approx(
         panel.view.plot.getPlotItem().vb.viewRange()[1]
@@ -1039,11 +1040,15 @@ def test_fluke_bench_lane_shows_ab_names_scale_and_zero_position(qtbot, make_des
 
 
 def test_an_empty_meter_lane_names_its_inputs_not_ch1_and_ch2(qtbot, desk):
-    """Before any capture, a meter's lane names its difference A - B, as the meter's own panel does."""
+    """Before any capture, a meter's lane names its inputs A and B in a math channel's reason, as the meter's
+    own panel does; the Hantek's lane keeps CH1 and CH2."""
     lane = desk.bench.lanes[FLUKE.id]
     assert not lane.plot.curves
-    assert lane.plot.diff_button.text() == "A − B"
-    assert desk.bench.lanes[HANTEK.id].plot.diff_button.text() == "CH1 − CH2"
+    lane.plot.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+    assert lane.plot.math_status()["M1"] == "needs A"
+    h_plot = desk.bench.lanes[HANTEK.id].plot
+    h_plot.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+    assert h_plot.math_status()["M1"] == "needs CH1"
 
 
 def test_bench_lane_clears_waveform_when_reassigned_or_cleared(qtbot, make_desk):
@@ -1154,8 +1159,6 @@ def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_de
             lane.plot.plot,
             lane.plot.reset_button,
             lane.plot.fit_button,
-            lane.plot.diff_button,
-            lane.plot.flip_button,
             lane.plot.channel_buttons[1],
             lane.plot.channel_buttons[2],
         ):
