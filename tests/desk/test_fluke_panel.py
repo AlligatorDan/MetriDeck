@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import datetime, timedelta
 
 import pytest
@@ -107,7 +108,9 @@ class StubFlukeWorker(QObject):
     def capture(self, channels: str, minmax: bool, tag: object = None, hold_wait_s: object = None) -> None:
         self.calls.append(f"capture {channels} minmax={minmax} hold={hold_wait_s}")
         if self.capture_error is not None:
-            self.failed.emit(str(self.capture_error))
+            if tag is not None:                          # as the real worker: the tag answers the capture,
+                self.capture_failed.emit(tag, str(self.capture_error))
+            self.failed.emit(str(self.capture_error))    # and then the bare failure it also raises
             return
         if not self.answer_captures:
             return                                       # a 20 s transfer: the panel stays busy
@@ -233,7 +236,7 @@ def test_rejected_reading_is_shown_in_the_panel_never_a_traceback(qtbot, library
     panel, worker = build(qtbot, library)
     worker.readings_error = FlukeRejected("QM 11", 2, 8, "not valid in the meter's present state")
     panel.refresh_button.click()
-    shown = panel.status_label.text()
+    shown = panel.status_row.label.text()
     assert "not valid in the meter's present state" in shown
     assert "Traceback" not in shown and ".py" not in shown
     assert any("not valid in the meter's present state" in m for m in panel.messages)
@@ -243,7 +246,7 @@ def test_a_refused_waveform_query_saves_nothing(qtbot, library):
     panel, worker = build(qtbot, library)
     worker.capture_error = FlukeRejected("QW 11", 2, 8, "not valid in the meter's present state")
     panel.capture_a_button.click()
-    assert "not valid in the meter's present state" in panel.status_label.text()
+    assert "not valid in the meter's present state" in panel.status_row.label.text()
     assert library.list_captures() == []
     assert panel.capture_a_button.isEnabled()               # the panel is ready for the next try
 
@@ -358,6 +361,7 @@ def test_minmax_and_the_two_inputs_are_the_meter_options(qtbot, library):
     panel, worker = build(qtbot, library)
     panel.minmax_check.setChecked(True)
     panel.capture_a_button.click()
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=10000)   # the next capture waits for A's save
     panel.capture_b_button.click()
     assert worker.calls[-2:] == ["capture A minmax=True hold=None", "capture B minmax=True hold=None"]
 
@@ -452,6 +456,60 @@ def test_tagged_capture_failure_keeps_typed_name_and_clears_the_pending_capture(
     assert panel.meta.name_edit.text() == "Keep me"
     assert not panel.capture_in_progress()
     assert library.list_captures() == []
+
+
+def test_bare_failure_keeps_a_typed_capture_name_and_notes(qtbot, library):
+    """A worker that answers captures by tag: a bare `failed` is some other read that went wrong. The typed
+    capture still waits for its own answer, and the name and notes the person gave it are kept."""
+    panel, worker = build(qtbot, library)
+    worker.answer_captures = False
+    panel.meta.name_edit.setText("probe X")
+    panel.meta.notes_edit.setText("n")
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    panel.capture("A+B")
+    tag = panel._request
+    worker.failed.emit("a read went wrong")
+    assert panel.capture_in_progress()
+    worker.captured.emit(make_capture(channels=(1, 2)), dict(worker.capture_settings), tag)
+    until(qtbot, lambda: len(saved) == 1)
+    assert saved[0].name == "probe X" and saved[0].notes == "n"
+
+
+def test_capture_buttons_stay_off_until_the_typed_save_is_done(qtbot, library, monkeypatch):
+    """While a typed capture is still being saved, its buttons (and so Space) stay off, so a second press
+    cannot reuse the automatic name. Once the save is done the buttons are back and the name has counted up."""
+    panel, _ = build(qtbot, library)
+    release = threading.Event()
+    real_save = library.save_capture
+
+    def held_save(*args, **kwargs):
+        release.wait(10)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(library, "save_capture", held_save)
+    panel.meta.name_edit.setText("Run 3")
+    try:
+        panel.capture("A+B")
+        qtbot.waitUntil(lambda: panel.saves_pending(), timeout=10000)
+        assert panel._meta_saves
+        for button in panel.capture_buttons.values():
+            assert not button.isEnabled()
+    finally:
+        release.set()
+    until(qtbot, lambda: not panel.saves_pending())
+    for button in panel.capture_buttons.values():
+        assert button.isEnabled()
+    assert panel.meta.name_edit.text() == "Run 4"
+
+
+def test_a_failure_shows_once_in_the_status_row_and_the_status_line_stays_out(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_failed("meter refused")
+    assert panel.status_row.label.text() == "meter refused"
+    assert panel.status_label.text() == ""
+    assert panel.status_label.isHidden()
+    assert not panel.status_label.sizePolicy().retainSizeWhenHidden()
 
 
 def test_bench_capture_name_unchanged(qtbot, library):
@@ -687,8 +745,8 @@ def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
     panel, _ = real_panel
     rig.bench.failures = [DsoError("no meter on COM6")]
     panel.refresh_button.click()
-    until(qtbot, lambda: panel.status_label.text())
-    assert "no meter on COM6" in panel.status_label.text()
+    until(qtbot, lambda: "no meter on COM6" in panel.status_row.label.text())
+    assert "no meter on COM6" in panel.status_row.label.text()
     slot_state = rig.meter_status()
     assert slot_state["state"] == "error"
     panel.set_status(slot_state, ME)
@@ -913,7 +971,7 @@ def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, libr
 
     panel.capture("B")
     assert worker.calls == []
-    assert "Input B is off" in panel.status_label.text()
+    assert "Input B is off" in panel.status_row.label.text()
     panel.capture("A+B")
     assert worker.calls == []
     assert library.list_captures() == []
@@ -925,7 +983,7 @@ def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, libr
     assert "Input A is off" in panel.capture_a_button.toolTip()
     panel.capture("A")
     assert worker.calls == []
-    assert "Input A is off" in panel.status_label.text()
+    assert "Input A is off" in panel.status_row.label.text()
 
     worker.settings.emit({"A": "off", "B": "off"})
     assert not panel.capture_a_button.isEnabled()
@@ -1010,19 +1068,19 @@ def test_fluke_panel_status_line_does_not_jump_between_free_and_in_use(qtbot, li
 
     panel.set_status(free, ME)
     QApplication.processEvents()
-    free_h = panel.status_label.height()
-    free_table_y = panel.settings_table.y()
+    plot_free = panel.view.geometry()
+    bar_free = panel.status_row.geometry()
 
     panel.set_status(held, ME)
     QApplication.processEvents()
     assert "In use by notebook" in panel.status_label.text() and "since" in panel.status_label.text()
-    assert panel.status_label.height() == free_h
-    assert panel.settings_table.y() == free_table_y
+    assert panel.view.geometry() == plot_free
+    assert panel.status_row.geometry() == bar_free
 
     panel.set_status(free, ME)
     QApplication.processEvents()
-    assert panel.status_label.height() == free_h
-    assert panel.settings_table.y() == free_table_y
+    assert panel.view.geometry() == plot_free
+    assert panel.status_row.geometry() == bar_free
 
 
 # ---- the status row, the read-at header, and no duplicate Free -----------------------------------------
@@ -1084,7 +1142,7 @@ def test_free_not_repeated_in_panel(qtbot, library):
     panel, _ = build(qtbot, library)
     panel.set_status(slot(state="closed"), ME)
     assert panel.status_label.isHidden()               # green "Free" lives in the status bar only
-    assert panel.status_label.sizePolicy().retainSizeWhenHidden()
+    assert not panel.status_label.sizePolicy().retainSizeWhenHidden()     # and takes no room hidden
 
 
 def test_in_use_still_shown(qtbot, library):

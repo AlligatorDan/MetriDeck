@@ -195,11 +195,9 @@ class FlukePanel(QWidget):
         self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        # two lines always: the column is narrow, and "in use by ..." wraps, so the line never jumps in height
+        # two lines while it shows: the column is narrow, and "in use by ..." wraps, so the line does not
+        # jump in height. Hidden (green), it takes no room: the status row under the capture bar owns failures.
         self.status_label.setMinimumHeight(2 * self.status_label.fontMetrics().lineSpacing())
-        status_policy = self.status_label.sizePolicy()
-        status_policy.setRetainSizeWhenHidden(True)     # hidden when green: its two lines stay reserved
-        self.status_label.setSizePolicy(status_policy)
         # The meter's own HOLD (not the meter lock): shown while its status says `display_held`, hidden
         # when it clears. A meter with no HOLD never shows it: its worker never says it is held.
         self.held_label = QLabel(HELD_MESSAGE)
@@ -774,14 +772,12 @@ class FlukePanel(QWidget):
 
         With a worker that reports a failed capture by its tag - every real one - a bare `failed` is not that
         capture's answer: it is something else the meter was doing, a read that went wrong on the way. So it
-        drops the requests that have no answer of their own, and leaves the Capture all's request, and its
-        pending capture, exactly as they were: `capture_failed`, `capture_skipped` or the capture itself
-        answers that one."""
+        leaves every pending capture, typed or a Capture all's, exactly as it was: `capture_failed`,
+        `capture_skipped` or the capture itself answers that one, and keeps its name and notes."""
         self._failure = why
         outstanding = list(self._pending)
-        for tag in outstanding:
-            if not (self._tagged_failures and tag == self._bench_tag):
-                self._pending.pop(tag, None)
+        if not self._tagged_failures:
+            self._pending.clear()           # no tags: a bare failure is the answer to what was asked
         self._tell(why)
         self._paint_status()
         self._paint_controls()
@@ -936,6 +932,7 @@ class FlukePanel(QWidget):
             self._meta_saves[task] = name  # the Name field counts up once this one is saved
         if tag == self._bench_tag:
             self._bench_saving = task     # the run waits for that record, not just for the capture
+        self._paint_controls()            # after the save is registered: the capture buttons stay off for it
 
     @Slot(object, str)
     def _on_capture_skipped(self, tag: object, why: str) -> None:
@@ -1061,12 +1058,12 @@ class FlukePanel(QWidget):
         return self._reason is not None
 
     def _paint_status(self) -> None:
-        shown = self._failure or (self._status.text if self._status is not None else "")
-        self.status_label.setText(shown)
-        colour = "red" if self._failure else (self._status.color if self._status is not None else "green")
+        """The meter's service or holder status, when it is not green. A failure is the status row's alone."""
+        colour = self._status.color if self._status is not None else "green"
+        self.status_label.setText(self._status.text if self._status is not None else "")
         self.status_label.setStyleSheet(colours.style(colour, self._dark))
-        # green and no failure: the status bar says "Free"; the panel does not repeat it (its space stays)
-        self.status_label.setVisible(bool(self._failure) or colour != "green")
+        # green: the status bar says "Free"; the panel does not repeat it, and the line takes no room
+        self.status_label.setVisible(colour != "green")
 
     def _mark_read(self) -> None:
         self._read_at = datetime.now()
@@ -1121,8 +1118,12 @@ class FlukePanel(QWidget):
     def _paint_controls(self) -> None:
         """One request at a time per meter, and nothing but Refresh while its slot says it cannot be used."""
         free = not self._busy and not self._pending and not self._blocked()
+        # a capture the person asked for keeps the capture buttons (and Space) off until its record is saved,
+        # because the name only counts up once that save has gone through
+        capture_free = free and not self._meta_saves
+        capture_widgets = set(self.capture_buttons.values())
         for widget, tip in self._paintable():
-            widget.setEnabled(free)
+            widget.setEnabled(capture_free if widget in capture_widgets else free)
             widget.setToolTip(self._reason or tip)
         if free:
             for label, button in self.capture_buttons.items():
