@@ -842,15 +842,35 @@ def test_late_run_does_not_undo_a_math_edit(rig, new):
     rig.select(rec)
     rig.tab.select_tool("measurements")
     _pick_channel(rig, "M1")
+    rig.run()                                        # an analysis on M1 is already stored
+    rig.tab.select_tool("stats")
     hold = _Hold(rig.tab)
     rig.tab.run_button.click()                       # queued behind the hold, with the old definition
     rig.tab.confirm = lambda text: True
     rig.tab.view.edit_math(new)
+    after_edit = (rec.sidecar.read_bytes(), rec.sidecar.stat().st_mtime_ns)
     hold.release()
     rig.qtbot.waitUntil(lambda: not rig.tab._tasks)
+    assert (rec.sidecar.read_bytes(), rec.sidecar.stat().st_mtime_ns) == after_edit   # nothing rewritten
     fresh = reload(rec)
     assert fresh.math == new
-    assert fresh.analyses == []                      # the old result was not stored
-    assert rig.tab.stored_list.count() == 0
-    assert not any(k[1] == "M1" for k in rig.tab._results)
-    assert rig.tab.last_result is None
+    assert [e["tool"] for e in fresh.analyses] == (["measurements"] if new else [])
+    if new:
+        assert fresh.analyses[0]["math"] == M1_ADD
+    assert rig.tab.stored_list.count() == len(fresh.analyses)
+    assert rig.tab.last_result is None or rig.tab.last_result.tool != "stats"
+
+
+def test_stale_worker_failure_shows_no_error(rig, monkeypatch):
+    rec = _save_math(rig, [M1_MUL])
+    rig.select(rec)
+    rig.tab.select_tool("measurements")
+    _pick_channel(rig, "M1")
+    monkeypatch.setattr("freescope.desk.analyse_tab.analyses.run",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("worker blew up")))
+    hold = _Hold(rig.tab)
+    rig.tab.run_button.click()
+    rig.tab.view.edit_math([M1_ADD])
+    hold.release()
+    rig.qtbot.waitUntil(lambda: not rig.tab._tasks)
+    assert rig.tab.message_label.isHidden()

@@ -679,18 +679,23 @@ class AnalyseTab(QWidget):
         same_view = (shown and self._cap is not None
                      and task.channel == self.channel_combo.currentData()
                      and task.tool == TAB_TOOLS[self.tool_tabs.currentIndex()])
+        stale = task.math_gen != self._math_gen         # the math was edited while it ran
+        if stale and _is_math_id(task.channel):
+            if value is not None and value[2] is not None and self._rec is not None                     and self._rec.npz == value[2].npz:
+                self._rec = reload_record(self._rec)    # the run's record predates the edit
+                self._fill_stored()
+                self.record_updated.emit(self._rec)
+            return                                      # a result (or failure) of the old definition: dropped
         if error is not None:                           # a bad parameter: nothing ran
             if same_view:
                 self._show_error(error)
             return
         result, srate, fresh, record_error = value      # always saved to the record it was run on
-        if task.math_gen != self._math_gen:             # the math was edited while it ran
+        if stale:
             if fresh is not None and self._rec is not None and self._rec.npz == fresh.npz:
-                self._rec = reload_record(self._rec)    # the run's record predates the edit
+                self._rec = reload_record(self._rec)
                 self._fill_stored()
                 self.record_updated.emit(self._rec)
-            if _is_math_id(task.channel):
-                return                                  # a result of the old definition: not shown, not kept
             fresh = None
         if fresh is not None:
             if self._rec is not None and self._rec.npz == fresh.npz:

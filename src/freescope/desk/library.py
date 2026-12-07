@@ -408,7 +408,8 @@ class Library:
                 raise OSError(f"{rec.npz.name} is an empty capture. If it is still saving, wait and try again.")
             new = self._fresh(rec)
             new = replace(new, analyses=list(new.analyses))
-            change(new)
+            if change(new) is False:       # the change found nothing to do: no rewrite
+                return new
             _check_current(rec)            # also catch changes by programs outside FreeScope
             try:
                 _write_sidecar(new)
@@ -428,9 +429,9 @@ class Library:
         """Record a run. A stored run of the same tool, channel and parameters is replaced (re-running a
         tool doesn't pile up copies in the report), keeping its place in the list. `still_valid` is asked of
         the record as stored now, under the record lock: when it says no, nothing is stored."""
-        def change(r: CaptureRecord) -> None:
+        def change(r: CaptureRecord) -> bool | None:
             if still_valid is not None and not still_valid(r):
-                return
+                return False
             same = next((i for i, e in enumerate(r.analyses) if isinstance(e, dict) and _same_run(e, entry)), None)
             if same is None:
                 r.analyses.append(entry)
