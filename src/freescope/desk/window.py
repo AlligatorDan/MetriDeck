@@ -732,7 +732,7 @@ class MainWindow(QMainWindow):
             self.show_message(f"Not a usable capture: {record.error}")
             return
         self.current_record = record
-        self.analyse_tab.on_capture_saved(record)       # makes it the "Current capture" in Analyse
+        self.analyse_tab.show_latest(record)            # makes it the latest saved capture in Analyse
         self.tabs.setCurrentWidget(self.analyse_tab)
 
     def _on_add_to_report(self, record: CaptureRecord) -> None:

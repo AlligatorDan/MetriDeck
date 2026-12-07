@@ -92,6 +92,27 @@ def made(qtbot, tmp_path):
     apply_dark(QApplication.instance())
 
 
+def test_open_shows_latest_and_resumes_following(made, qtbot):
+    win, w, _cfg = made
+    picked = win.library.save_capture(make_capture(), name="picked", settings={})
+    opened = win.library.save_capture(make_capture(), name="opened", settings={})
+    win.analyse_tab.refresh()
+    win.lister.wait()
+    combo = win.analyse_tab.capture_combo
+    i = next(i for i in range(combo.count()) if combo.itemData(i) is not None and combo.itemData(i).npz == picked.npz)
+    combo.setCurrentIndex(i)
+    combo.activated.emit(i)
+    win._on_open_external(opened)
+    win.lister.wait()
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    assert combo.currentIndex() == 0 and combo.currentData().npz == opened.npz
+    with qtbot.waitSignal(win.capture_tab.capture_saved):
+        w.captured.emit(make_capture(), {}, False)
+    win.lister.wait()
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    assert combo.currentIndex() == 0 and combo.currentData().npz == win.current_record.npz
+
+
 def test_dark_by_default(made):
     win, w, cfg = made
     assert QApplication.instance().palette().color(QPalette.Window).lightness() < 80

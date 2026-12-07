@@ -174,11 +174,58 @@ def test_new_capture_appears_in_picker(rig, qtbot):
     with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
         rig.win.worker.captured.emit(make_capture(), {}, False)
     combo = rig.tab.capture_combo
-    assert combo.itemText(0).startswith("Current capture") and combo.currentIndex() == 0   # at once
+    assert combo.itemText(0).startswith("Latest saved capture") and combo.currentIndex() == 0   # at once
     rig.win.lister.wait()
-    assert combo.itemText(0).startswith("Current capture")
+    assert combo.itemText(0).startswith("Latest saved capture")
     assert combo.currentData().npz == rig.win.current_record.npz
     assert combo.count() == 2 and combo.itemData(1).npz == rig.win.current_record.npz
+
+
+def _pick(rig, rec):
+    """A user pick: select the row by index and emit `activated`, as a click does."""
+    combo = rig.tab.capture_combo
+    i = next(i for i in range(combo.count()) if combo.itemData(i) is not None and combo.itemData(i).npz == rec.npz)
+    combo.setCurrentIndex(i)
+    combo.activated.emit(i)
+    rig.idle()
+
+
+def test_saved_capture_does_not_steal_a_pick(rig, qtbot):
+    picked = rig.save(name="picked")
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    _pick(rig, picked)
+    with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
+        rig.win.worker.captured.emit(make_capture(), {}, False)
+    rig.win.lister.wait()
+    rig.idle()
+    assert rig.tab.capture_combo.currentData().npz == picked.npz
+
+
+def test_saved_capture_followed_when_on_latest(rig, qtbot):
+    for _ in range(2):
+        with qtbot.waitSignal(rig.win.capture_tab.capture_saved):
+            rig.win.worker.captured.emit(make_capture(), {}, False)
+        rig.win.lister.wait()
+        rig.idle()
+    combo = rig.tab.capture_combo
+    assert combo.currentIndex() == 0
+    assert combo.currentData().npz == rig.win.current_record.npz
+
+
+def test_latest_label_names_client_and_time():
+    from datetime import datetime
+    from pathlib import Path
+
+    from freescope.desk.analyse_tab import _latest_label
+    from freescope.desk.library import CaptureRecord
+
+    rec = CaptureRecord(npz=Path("a.npz"), name="Fluke 123 1", notes="", created=datetime(2026, 12, 6, 9, 5, 7),
+                        points=1, channels=[1], settings={}, client="Fluke 123")
+    assert _latest_label(rec) == "Latest saved capture – Fluke 123 1 (Fluke 123, 09:05:07)"
+    rec.client = ""
+    assert _latest_label(rec) == "Latest saved capture – Fluke 123 1 (09:05:07)"
+    assert _latest_label(None) == "Latest saved capture"
 
 
 def test_broken_capture_listed_disabled(rig):
@@ -197,7 +244,7 @@ def test_current_and_library_runs_both_recorded(rig, qtbot):
         rig.win.worker.captured.emit(make_capture(), {}, False)
     rig.idle()
     rig.tab.select_tool("measurements")
-    rig.run()                                           # on "Current capture"
+    rig.run()                                           # on "Latest saved capture"
     rig.tab.capture_combo.setCurrentIndex(1)            # the same npz via the library record
     rig.idle()
     rig.tab.select_tool("stats")                        # another run (the same one would replace the first)

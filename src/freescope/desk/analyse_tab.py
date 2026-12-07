@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime
 
 import numpy as np
 import pyqtgraph as pg
@@ -36,6 +37,15 @@ NO_CAPTURES = "No captures yet. Go to the Capture tab and press Capture (or open
 # events: what the width and value columns mean for each kind
 _EVENT_COLUMNS = {"pulses": ("Width", "Level"), "gaps": ("Length", "Level"), "runts": ("Width", "Peak"),
                   "outside": ("Width", "Peak"), "period_outliers": ("Period", "Level")}
+
+
+def _latest_label(rec: CaptureRecord | None) -> str:
+    """The picker's first row: the newest saved capture, named with its client and local save time."""
+    if rec is None:
+        return "Latest saved capture"
+    when = datetime.fromtimestamp(rec.created_epoch_seconds).strftime("%H:%M:%S")
+    who = f"{rec.client}, {when}" if rec.client else when
+    return f"Latest saved capture – {rec.name} ({who})"
 
 
 class _FreqAxis(pg.AxisItem):
@@ -76,6 +86,7 @@ class AnalyseTab(QWidget):
     def __init__(self, library: Library, current_record, lister: CaptureLister | None = None) -> None:
         super().__init__()
         self.library, self._current = library, current_record
+        self._pinned = False          # the person picked a Library record: a new save does not move the picker
         self.lister = lister if lister is not None else CaptureLister(library, self)
         self.lister.listed.connect(self._rebuild)
         self._pool = QThreadPool(self)                  # one thread: loads and runs finish in order
@@ -180,6 +191,7 @@ class AnalyseTab(QWidget):
 
         self.run_button.clicked.connect(self._on_run)
         self.capture_combo.currentIndexChanged.connect(self._on_pick)
+        self.capture_combo.activated.connect(self._on_activated)
         self.channel_combo.currentIndexChanged.connect(self._on_channel)
         self.tool_tabs.currentChanged.connect(self._on_tool)
         self.apply_theme(True)
@@ -356,13 +368,13 @@ class AnalyseTab(QWidget):
         self.lister.refresh()
 
     def _rebuild(self, recs: list) -> None:
-        """The picker: Current capture, then the library newest first, keeping the selection."""
+        """The picker: the latest saved capture, then the library newest first, keeping the selection."""
         keep = self._rec.npz if self._rec else None
         combo, model = self.capture_combo, self.capture_combo.model()
         combo.blockSignals(True)
         combo.clear()
         cur = self._current()
-        entries = [("Current capture" + (f" – {cur.name}" if cur else ""), cur)]
+        entries = [(_latest_label(cur), cur)]
         entries += [(f"{r.name}  ({r.created_label})", r) for r in recs]
         for i, (text, rec) in enumerate(entries):
             combo.addItem(text, rec)
@@ -381,11 +393,24 @@ class AnalyseTab(QWidget):
 
     def on_capture_saved(self, _rec) -> None:
         self.refresh()
-        if self.capture_combo.itemData(0) is not None:      # the new capture is the "Current capture"
+        if not self._pinned:
+            self._select_latest()
+
+    def show_latest(self, _rec) -> None:
+        """Open: show the first entry and follow new saves again (drops a Library pick)."""
+        self._pinned = False
+        self.on_capture_saved(_rec)
+
+    def _select_latest(self) -> None:
+        if self.capture_combo.itemData(0) is not None:      # the new capture is the latest saved one
             self.capture_combo.setCurrentIndex(0)
 
     def _on_pick(self, _i: int) -> None:
         self._select(self.capture_combo.currentData())
+
+    def _on_activated(self, i: int) -> None:
+        """Only a person's click pins: a Library row stays put when a capture is saved; row 0 follows saves."""
+        self._pinned = i > 0
 
     def _select(self, rec: CaptureRecord | None) -> None:
         self._gen += 1
