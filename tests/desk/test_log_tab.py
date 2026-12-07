@@ -1042,3 +1042,24 @@ def test_the_refusal_names_what_the_fields_actually_hold(qtbot, tmp_path):
     assert tab.duration_spin.decimals() == log_tab_mod.DURATION_PLACES
     assert (tab.rows_spin.minimum(), tab.rows_spin.maximum()) == (1, log_tab_mod.MAX_ROWS)
     assert (tab.waveform_spin.minimum(), tab.waveform_spin.maximum()) == (0, log_tab_mod.MAX_WAVEFORM_ROWS)
+
+
+def _picker_header(tab: LogTab, column: int) -> str:
+    return tab._picker_layout.itemAtPosition(0, column).widget().text()
+
+
+def test_log_tab_headers_and_labels(qtbot, tmp_path):
+    """The model's name heads its column and the readings say what they are; the keys stay the readings' own
+    names, so a preset or a CSV written from them does not change."""
+    tab = preset_tab(tmp_path, instruments=(("fluke123", "fluke123"),))
+    assert _picker_header(tab, 0) == "Fluke 123"
+    assert tab.reading_checks["fluke123:A.main"].text() == "A Main"
+    assert tab.reading_checks["fluke123:A.max_time"].text() == "A Maximum time"
+
+
+def test_log_tab_two_same_models_keep_ids(qtbot, tmp_path):
+    """Two instruments of one model are told apart by their ids in the headers, and nothing else changes."""
+    tab = preset_tab(tmp_path, instruments=(("bench-a", "fluke123"), ("bench-b", "fluke123")))
+    assert _picker_header(tab, 0) == "Fluke 123 (bench-a)"
+    assert _picker_header(tab, 1) == "Fluke 123 (bench-b)"
+    assert "bench-a:A.main" in tab.reading_checks and "bench-b:A.main" in tab.reading_checks

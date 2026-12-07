@@ -380,3 +380,25 @@ def points(n: int) -> str:
     if n >= 1000 and n % 1000 == 0:
         return f"{n // 1000} k"
     return str(n)
+
+
+# How a reading's name reads in words: 'A.max_time' is 'A Maximum time'. A name without one of these after its
+# input ('R1', or a scope's 'ch1.freq') is shown as it is.
+_READING_WORDS = {"main": "Main", "sub": "Sub", "max": "Maximum", "avg": "Average", "min": "Minimum",
+                  "max_time": "Maximum time", "avg_time": "Average time", "min_time": "Minimum time"}
+_MISSING = "–"
+
+
+def reading_label(name: str) -> str:
+    """A reading's name for a person: 'A.main' -> 'A Main', 'B.avg' -> 'B Average', 'R2' -> 'R2'."""
+    channel, dot, key = name.partition(".")
+    if dot and key in _READING_WORDS:
+        return f"{channel} {_READING_WORDS[key]}"
+    return name
+
+
+def reading_text(value: float | None, unit: str | None) -> str:
+    """One reading's value for display: '0.699 V', '1000 Hz', '3' when it has no unit, '–' when there is none."""
+    if value is None:
+        return _MISSING
+    return f"{value:g} {unit}" if unit else f"{value:g}"

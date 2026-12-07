@@ -24,7 +24,8 @@ from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.worker import ScopeWorker  # noqa: E402
 from freescope.errors import DsoError, FlukeRejected  # noqa: E402
 from freescope.fake import FakeTransport  # noqa: E402
-from freescope.instruments.fluke import Fluke123  # noqa: E402
+from freescope.instruments.fluke import Fluke123, sim190, sim199c  # noqa: E402
+from freescope.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
 from freescope.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
 from freescope.service.endpoint import read_endpoint, service_dir  # noqa: E402
 from freescope.waveform import Capture  # noqa: E402
@@ -38,9 +39,11 @@ remote = test_slots.remote
 FLUKE, FLUKE2 = test_slots.FLUKE, test_slots.FLUKE2
 
 METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig` has its slots
-SIGNALS = ("busy", "failed", "identity", "settings", "setup_block", "readings", "clock", "captured",
-           "capture_skipped", "capture_failed", "screenshot_saved", "setup_saved", "done", "released",
-           "trend_log_saved", "trend_log_notice")
+SIGNALS = ("busy", "failed", "identity", "settings", "setup_block", "readings", "reading_info", "readings_paused",
+           "clock", "captured", "capture_skipped", "capture_failed", "screenshot_saved", "setup_saved", "done",
+           "released", "trend_log_saved", "trend_log_notice")
+FLUKE190_CONFIG = InstrumentConfig("fluke190", "fluke190", "FAKE190")
+FLUKE199C_CONFIG = InstrumentConfig("fluke199c", "fluke199c", "COM9")
 
 
 @pytest.fixture(autouse=True)
@@ -114,6 +117,8 @@ class Recorder(QObject):
     def _on_setup_block(self, v): self.events.append(("setup_block", (v,)))
     @Slot(dict)
     def _on_readings(self, v): self.events.append(("readings", (v,)))
+    def _on_reading_info(self, v): self.events.append(("reading_info", (v,)))
+    def _on_readings_paused(self, v): self.events.append(("readings_paused", (v,)))
     @Slot(object)
     def _on_clock(self, v): self.events.append(("clock", (v,)))
     @Slot(object, dict, object)
@@ -153,6 +158,8 @@ class StubMeter:
     def settings(self) -> dict:
         self.calls.append("settings")
         return {"Input": "A DC coupled"}
+
+    reads_slots = False                  # named by input, as a 123 is
 
     def readings(self) -> dict:
         self.calls.append("readings")
@@ -647,6 +654,41 @@ def test_poll_readings_repeats_until_stopped(qtbot, workers):
     assert len(rec.args("readings")) == n
     assert rec.args("failed") == []
     assert rec.args("busy") == [(True,), (False,)]            # only that job spoke: polling never says "busy"
+
+
+# ---- a slot meter's readings: what each slot holds, and what it reads in ----------------------------------
+
+def test_slot_meter_emits_sources(qtbot, workers):
+    """A 190 Series II names its readings by display slot, so the worker reads them with their sources and units
+    (`readings_with_sources`): what each slot holds is said before the values, and the values come as before."""
+    meter = FlukeScopeMeter(sim190.fake_link(model="fluke190", mode="scope"))
+    worker = workers(FLUKE190_CONFIG, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("readings") or rec.args("failed"), timeout=20000)
+    assert rec.args("failed") == []
+    info = rec.args("reading_info")[0][0]
+    assert info["R1"][0] == "A"
+    assert set(rec.args("readings")[0][0]) <= set(info) | {"R1", "R2", "R3", "R4"}
+
+
+def test_199c_recording_reads_no_sources(qtbot, workers):
+    """A 199C whose TrendPlot records: the readings wait, and nothing is sent that would end the recording. No
+    source is read either (`reading_info` is not emitted), and the simulated meter's recording goes on."""
+    link = sim199c.fake_link(mode="trend")
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    mark = len(port.log)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=20000)
+    assert rec.args("failed") == []
+    assert rec.args("readings_paused")
+    assert rec.args("reading_info") == [] and rec.args("readings") == []
+    sent = [line.split(" ")[0] for line in port.log[mark:]]
+    assert not [command for command in sent if command in ("QM", "QW")], sent
+    assert port.recording and port.stopped_by is None
 
 
 # ---- closing it --------------------------------------------------------------------------------

@@ -204,3 +204,14 @@ def test_short_channel_label_fluke_fallback_without_both_channel_labels():
     assert q.short_channel_label(1, {"Channel 2 label": "B"}) == "A"
     assert q.short_channel_label(2, {"Channel 1 label": "A"}) == "B"
     assert q.short_channel_label(1, {"Instrument": "Hantek DSO2D15"}) == "CH1"
+
+
+def test_reading_label_names_inputs_and_slots_in_words():
+    assert q.reading_label("A.main") == "A Main" and q.reading_label("B.avg") == "B Average"
+    assert q.reading_label("A.max_time") == "A Maximum time"
+    assert q.reading_label("R2") == "R2"
+
+
+def test_reading_text_shows_unit_or_dash():
+    assert q.reading_text(None, "V") == "–" and q.reading_text(0.699, "V") == "0.699 V"
+    assert q.reading_text(3.0, None) == "3" and q.reading_text(1000.0, "Hz") == "1000 Hz"

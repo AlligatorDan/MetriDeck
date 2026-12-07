@@ -22,6 +22,7 @@ from ..instruments.models import MODELS
 from .config import DeskConfig
 from .library import Library
 from .log_worker import LogWorker
+from .quantities import reading_label
 
 log = logging.getLogger("freescope.desk")
 
@@ -235,14 +236,19 @@ class LogTab(QWidget):
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.reading_checks = {}
-        for column, (ident, model) in enumerate(self._instruments):
-            description = MODELS.get(model)
+        described = [(ident, MODELS.get(model)) for ident, model in self._instruments]
+        names = [description.display_name for _ident, description in described if description is not None]
+        for column, (ident, description) in enumerate(described):
             if description is None:
                 continue
-            self._picker_layout.addWidget(QLabel(f"{description.display_name} ({ident})"), 0, column)
+            # the model's name, and the id only where two offered instruments would otherwise share a name
+            header = description.display_name
+            if names.count(header) > 1:
+                header = f"{header} ({ident})"
+            self._picker_layout.addWidget(QLabel(header), 0, column)
             for row, reading in enumerate(description.readings, start=1):
-                key = f"{ident}:{reading}"
-                box = QCheckBox(reading)
+                key = f"{ident}:{reading}"        # the key is the reading's own name: presets and CSVs use it
+                box = QCheckBox(reading_label(reading))
                 box.setChecked(checked.get(key, False))
                 self._picker_layout.addWidget(box, row, column)
                 self.reading_checks[key] = box

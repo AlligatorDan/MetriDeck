@@ -108,7 +108,7 @@ def test_the_199c_panel_shows_two_readings_and_its_five_decoded_settings(qtbot, 
     panel, _port, worker = rig("scope")
     refresh(qtbot, panel, worker)
     rows = [panel.readings_table.item(row, 0).text() for row in range(panel.readings_table.rowCount())]
-    assert rows == ["R1", "R2"]
+    assert rows == ["R1 · A", "R2 · A"]          # each slot's row names its source once the meter says it
     assert panel.reading_values()["R1"] not in ("", "–")
     assert len(panel.setting_values()) == 5
     assert panel.last_failure is None
@@ -757,3 +757,16 @@ def test_space_on_a_recording_199c_with_the_real_worker_sends_no_query_that_stop
             assert worker.shutdown(5.0) is True
         if panel is not None:
             panel.shutdown()
+
+
+def test_slot_panel_shows_source_and_unit(panel_199c):
+    panel_199c._on_reading_info({"R1": ("A", "V"), "R2": ("B", "Hz")})
+    panel_199c._on_readings({"R1": 0.699, "R2": 1000.0})
+    assert panel_199c.reading_values() == {"R1": "0.699 V", "R2": "1000 Hz"}
+    assert panel_199c.readings_table.item(0, 0).text() == "R1 · A"
+
+
+def test_slot_panel_without_sources_keeps_plain_slot_names(panel_199c):
+    panel_199c._on_readings({"R1": None, "R2": 2.0})
+    assert panel_199c.reading_values() == {"R1": "–", "R2": "2"}
+    assert panel_199c.readings_table.item(0, 0).text() == "R1"

@@ -27,7 +27,7 @@ from .capture_bar import CaptureMeta, StatusRow
 from .capture_tab import capture_style
 from .library import Library
 from .plot import WaveformView
-from .quantities import format_fluke_identity
+from .quantities import format_fluke_identity, reading_text
 from .status import StatusView, instrument_view
 
 CLIENT = "Fluke 123"
@@ -54,9 +54,8 @@ def _number(value: float | None) -> str:
 
 def _reading(value: float | None, at: float | None) -> str:
     """A reading, with the time the meter took it when it keeps one (TrendPlot max, avg and min)."""
-    if value is None:
-        return MISSING
-    return _number(value) if at is None else f"{_number(value)} (at {_number(at)} s)"
+    text = reading_text(value, None)
+    return text if at is None or value is None else f"{text} (at {_number(at)} s)"
 
 
 def _clock_off(then: datetime) -> str:
@@ -160,6 +159,7 @@ class FlukePanel(QWidget):
         self._dark = True
         self._settings: dict[str, str] = {}
         self._readings: dict[str, float | None] = {}
+        self._reading_info: dict[str, tuple[str, str | None]] = {}   # a slot meter: {slot: (source, unit)}
         self._clock: datetime | None = None
         self._status: StatusView | None = None
         self._reason: str | None = None
@@ -383,6 +383,8 @@ class FlukePanel(QWidget):
             self.worker.held.connect(self._on_held)
         if hasattr(self.worker, "trend"):               # whether a TrendPlot is recording, for a meter that
             self.worker.trend.connect(self._on_trend)   # decodes no setup of its own (review I1)
+        if hasattr(self.worker, "reading_info"):        # what each display slot holds, and its unit (a slot meter)
+            self.worker.reading_info.connect(self._on_reading_info)
         if hasattr(self.worker, "readings_paused"):     # a 199C's readings wait while its TrendPlot records
             self.worker.readings_paused.connect(self._on_readings_paused)
         if hasattr(self.worker, "settings_paused"):     # and its settings, which it asks no QS about
@@ -813,16 +815,31 @@ class FlukePanel(QWidget):
         self.settings_changed.emit()          # whatever shows these settings, the bench lane among them
 
     @Slot(dict)
+    def _on_reading_info(self, info: dict) -> None:
+        """What each display slot holds and in what unit, from the meter's own table: the slot's row says its
+        source ('R1 · A') and its values carry the unit ('0.699 V')."""
+        self._reading_info = {str(key): (str(source), None if unit is None else str(unit))
+                              for key, (source, unit) in info.items()}
+        if self._slot_readings:
+            for row, (slot, _key) in enumerate(self._reading_rows):
+                self.readings_table.item(row, 0).setText(self._slot_label(slot))   # made with the table
+
+    def _slot_label(self, slot: str) -> str:
+        """A display slot's row name: 'R1 · A' once the meter has said what the slot holds, else 'R1'."""
+        source = self._reading_info.get(slot, (None, None))[0]
+        return slot if source is None else f"{slot} · {source}"
+
+    @Slot(dict)
     def _on_readings(self, readings: dict) -> None:
         self.paused_label.hide()              # numbers came back: the meter is not recording a reading away
         self._mark_read()
         self._readings = {str(key): value for key, value in readings.items()}
         if self._slot_readings:
-            # the Series II's own display slots: one row each, the reading named for the slot
+            # the Series II's own display slots: one row each, the reading named for the slot, in its unit
             for row, (_label, key) in enumerate(self._reading_rows):
-                text = _reading(self._readings.get(key), None)
+                unit = self._reading_info.get(key, (None, None))[1]
                 item = self.readings_table.item(row, 1) or QTableWidgetItem()
-                item.setText(text)
+                item.setText(reading_text(self._readings.get(key), unit))
                 self.readings_table.setItem(row, 1, item)
         else:
             for row, (_label, key) in enumerate(self._reading_rows):
