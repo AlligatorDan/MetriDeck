@@ -19,10 +19,11 @@ STATUS_HEIGHT = 44      # the progress / message row never changes height: the p
 
 
 def next_name(name: str) -> str:
-    """The name after `name`: 'Capture 1' -> 'Capture 2', 'run 009' -> 'run 010', 'scope' -> 'scope 2'."""
+    """The name after `name`: 'Capture 1' -> 'Capture 2', 'run 009' -> 'run 010'. A name with no number at its
+    end does not count up ('scope' stays 'scope'), on the Hantek's page and on a meter's alike."""
     m = re.match(r"^(.*?)(\d+)$", name)
     if not m:
-        return f"{name} 2" if name else DEFAULT_NAME
+        return name
     head, num = m.groups()
     return f"{head}{int(num) + 1:0{len(num)}d}"
 

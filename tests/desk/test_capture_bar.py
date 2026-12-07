@@ -17,7 +17,7 @@ from freescope.desk import colours  # noqa: E402
 def test_next_name_moved():
     assert capture_bar.next_name("Capture 1") == "Capture 2"
     assert capture_bar.next_name("run 009") == "run 010"
-    assert capture_bar.next_name("scope") == "scope 2"
+    assert capture_bar.next_name("scope") == "scope"        # a name with no number at its end does not count up
     assert capture_tab.next_name is capture_bar.next_name
     assert capture_tab.DEFAULT_NAME == capture_bar.DEFAULT_NAME == "Capture 1"
 
@@ -28,6 +28,15 @@ def test_meta_take_and_advance(qtbot):
     assert m.take() == ("Fluke 123 1", "")
     m.advance("Fluke 123 1")
     assert m.name_edit.text() == "Fluke 123 2"
+
+
+def test_a_name_without_a_number_does_not_count_up_on_a_meter_page(qtbot):
+    """The Hantek's page counts up only a name that ends in a digit; a meter's name follows the same rule."""
+    m = CaptureMeta("scope")
+    qtbot.addWidget(m)
+    m.advance("scope")
+    assert m.name_edit.text() == "scope"
+    assert capture_tab.next_name is capture_bar.next_name
 
 
 def test_meta_take_strips_and_defaults_when_blank(qtbot):
