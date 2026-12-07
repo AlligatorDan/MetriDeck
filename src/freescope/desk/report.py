@@ -1,6 +1,8 @@
 """Qt-free report export: an Excel summary workbook with native charts plus full-resolution CSVs, in one folder."""
 from __future__ import annotations
 
+import csv
+import io
 import math
 import shutil
 from datetime import datetime, timezone
@@ -178,20 +180,30 @@ def selection(saved: dict[str, bool]) -> dict[str, bool]:
     return out
 
 
+def _cells(a: np.ndarray) -> list:
+    """The values as sheet cells: a non-finite sample (NaN, inf) is left blank, which a chart shows as a gap."""
+    return [v if math.isfinite(v) else None for v in np.asarray(a, dtype=float).tolist()]
+
+
 def thin_minmax(t: np.ndarray, v: np.ndarray, max_points: int = 5000) -> tuple[np.ndarray, np.ndarray]:
-    """Unchanged if short; else max_points // 2 buckets, each keeping its min and max in time order."""
+    """Unchanged if short; else max_points // 2 buckets, each keeping its min and max in time order. A bucket's
+    first non-finite sample is kept too, so a gap in the trace survives the thinning."""
     n = len(v)
     if n <= max_points:
         return t, v
     buckets = max(max_points // 2, 1)
     edges = np.linspace(0, n, buckets + 1).astype(np.int64)
-    idx = np.empty(2 * buckets, dtype=np.int64)
+    keep: list[int] = []
     for b in range(buckets):
-        lo, hi = edges[b], max(edges[b + 1], edges[b] + 1)
-        seg = v[lo:hi]
-        i, j = lo + int(np.argmin(seg)), lo + int(np.argmax(seg))
-        idx[2 * b], idx[2 * b + 1] = (i, j) if i <= j else (j, i)
-    idx = np.unique(idx)
+        lo, hi = int(edges[b]), max(int(edges[b + 1]), int(edges[b]) + 1)
+        seg = np.asarray(v[lo:hi], dtype=float)
+        ok = np.isfinite(seg)
+        if not ok.all():
+            keep.append(lo + int(np.flatnonzero(~ok)[0]))
+        if ok.any():
+            f = np.where(ok, seg, np.nan)
+            keep += [lo + int(np.nanargmin(f)), lo + int(np.nanargmax(f))]
+    idx = np.unique(np.array(keep, dtype=np.int64))
     return t[idx], v[idx]
 
 
@@ -209,10 +221,17 @@ def _write_columns(path: Path, header: str, columns: list[np.ndarray]) -> None:
             np.savetxt(f, block, fmt="%.9g", delimiter=",")
 
 
+def _csv_line(fields: list[str]) -> str:
+    """One CSV header line, quoted as the csv module quotes it ('value_m,s' stays one field)."""
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="").writerow(fields)
+    return buf.getvalue()
+
+
 def trace_csv_header(trace: Trace) -> str:
     """The per-channel CSV header: 'time_s,volts' for a volts trace (as today), 'time_s,value_A' for a
     meter's unit. 'value_' rather than a bare unit: a header cell must not read as a number ('s')."""
-    return "time_s,volts" if trace.unit == "V" else f"time_s,value_{trace.unit}"
+    return _csv_line(["time_s", "volts" if trace.unit == "V" else f"value_{trace.unit}"])
 
 
 def write_trace_csv(path: Path, trace: Trace) -> None:
@@ -325,15 +344,16 @@ class _Book:
         self.col += 2
         self.data.write(0, c, f"{label} {xh}", self.bold)
         self.data.write(0, c + 1, f"{label} {yh}", self.bold)
-        self.data.write_column(1, c, x.tolist())
-        self.data.write_column(1, c + 1, y.tolist())
+        self.data.write_column(1, c, _cells(x))
+        self.data.write_column(1, c + 1, _cells(y))
         n = len(x)
         return ["Chart data", 1, c, n, c], ["Chart data", 1, c + 1, n, c + 1]
 
     def chart(self, row: int, title: str, label: str, x: np.ndarray, y: np.ndarray, xt: str, yt: str,
               log_x: bool = False, kind: str = "scatter", extra: list | None = None, x_min: float | None = None,
-              x_format: str | None = None, colour: str | None = None) -> int:
-        """One chart at `row`. `extra`: more series [(label, x, y, y title, colour)] on a secondary Y axis."""
+              x_format: str | None = None, colour: str | None = None, y2_title: str | None = None) -> int:
+        """One chart at `row`. `extra`: more series [(label, x, y, colour)] on one secondary Y axis, titled
+        `y2_title` (set once, so the axis carries the unit only when the series on it share one)."""
         cats, vals = self.series(label, xt, yt, x, y)
         line = {"width": 1.0, **({"color": colour} if colour else {})}
         if kind == "scatter":
@@ -346,11 +366,12 @@ class _Book:
             if colour:
                 series["fill"] = {"color": colour}
             ch.add_series(series)
-        for lab2, x2, y2, yt2, col2 in extra or []:
-            c2, v2 = self.series(lab2, xt, yt2, x2, y2)
+        for lab2, x2, y2, col2 in extra or []:
+            c2, v2 = self.series(lab2, xt, y2_title or "", x2, y2)
             ch.add_series({"name": lab2, "categories": c2, "values": v2, "marker": {"type": "none"},
                            "line": {"width": 1.0, "color": col2}, "y2_axis": True})
-            ch.set_y2_axis({"name": yt2})
+        if extra and y2_title:
+            ch.set_y2_axis({"name": y2_title})
         ch.set_title({"name": title})
         # axes cross at the minimum: the labels sit at the left and bottom edge, not through the trace
         xa = {"name": xt, "crossing": "min", "label_position": "low"}
@@ -358,10 +379,11 @@ class _Book:
             xa["log_base"] = 10
         if x_min is not None:
             xa["min"] = x_min
-        if len(x):
-            xa.setdefault("max", float(np.max(x)))
+        fin = x[np.isfinite(x)]                     # a gap (NaN) in the samples must not set the axis
+        if len(fin):
+            xa.setdefault("max", float(np.max(fin)))
             if not log_x:                           # round out to whole ticks: '-4 … 3', not '-3.99984 … 3.00016'
-                lo, hi = float(np.min(x)), float(np.max(x))
+                lo, hi = float(np.min(fin)), float(np.max(fin))
                 step = _nice_step((hi - lo) / 8)
                 if step:
                     # a hair past a tick (8.0004 divisions) is not a whole extra tick
@@ -600,12 +622,18 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                              qty.axis_title(traces[ch].unit), colour=_chart_colour(ch))
     if sections.get("waveform_overlay") and len(traces) > 1:
         x, y = thinned[keys[0]]
-        extra = [(name_of(c), thinned[c][0] * t_scale, thinned[c][1],
-                  f"{name_of(c)} ({traces[c].unit})", _chart_colour(c, "#555555"))
+
+        def legend(c) -> str:
+            """Each series names its unit in the legend, as the axes can carry only one unit each."""
+            return f"{name_of(c)} ({traces[c].unit})"
+
+        rest_units = {traces[c].unit for c in keys[1:]}
+        y2_title = qty.axis_title(next(iter(rest_units))) if len(rest_units) == 1 else "Other channels"
+        extra = [(legend(c), thinned[c][0] * t_scale, thinned[c][1], _chart_colour(c, "#555555"))
                  for c in keys[1:]]
-        row = book.chart(row, "All channels", name_of(keys[0]), x * t_scale, y, x_title,
-                         f"{name_of(keys[0])} ({traces[keys[0]].unit})",
-                         extra=extra, colour=_chart_colour(keys[0]))
+        row = book.chart(row, "All channels", legend(keys[0]), x * t_scale, y, x_title,
+                         qty.axis_title(traces[keys[0]].unit), extra=extra,
+                         y2_title=y2_title, colour=_chart_colour(keys[0]))
     tables = []
     if sections["analyses"] and rec.analyses:
         heading = True
@@ -680,7 +708,8 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                                    res.events, trace_unit))
             if res.spectrum is not None:
                 sp = res.spectrum
-                _write_columns(folder / f"{base}.csv", f"freq_hz,amplitude_{sp.unit}", [sp.freq, sp.amplitude])
+                _write_columns(folder / f"{base}.csv", _csv_line(["freq_hz", f"amplitude_{sp.unit}"]),
+                               [sp.freq, sp.amplitude])
                 csv_names.append(f"{base}.csv")
                 if sections["spectrum_chart"] and len(sp.freq) > 1:
                     x, y = thin_log(sp.freq[1:], sp.amplitude[1:])         # bin 0 (DC) cannot sit on a log axis
@@ -690,7 +719,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                                      x_format=_FREQ_FORMAT, colour=_chart_colour(ch))
             if res.histogram is not None:
                 edges, counts = np.asarray(res.histogram[0], float), np.asarray(res.histogram[1], float)
-                bin_head = "bin_start_v,count" if trace_unit == "V" else f"bin_start_{trace_unit},count"
+                bin_head = _csv_line(["bin_start_v" if trace_unit == "V" else f"bin_start_{trace_unit}", "count"])
                 _write_columns(folder / f"{base}.csv", bin_head, [edges[:-1], counts])
                 csv_names.append(f"{base}.csv")
                 if sections["histogram_chart"]:

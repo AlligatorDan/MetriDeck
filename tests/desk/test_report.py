@@ -1,9 +1,10 @@
+import math
 from datetime import datetime
 
 import numpy as np
 import pytest
 
-from freescope.desk import analyses, colours, report
+from freescope.desk import analyses, colours, quantities as qty, report
 from freescope.desk.library import Library
 from freescope.waveform import Capture, Trace
 
@@ -658,3 +659,84 @@ def test_report_math_analysis_without_its_definition_says_why(tmp_path):
                                reports_dir=tmp_path / "rep", now=NOW)
     _, txt = _text(next(out.glob("*.xlsx")))
     assert "M1 is not defined" in txt
+
+
+def _xlsx_chart_texts(xlsx, chart_title):
+    """The text runs of the chart whose title is `chart_title` (its axis titles and title)."""
+    import re
+    import zipfile
+
+    with zipfile.ZipFile(xlsx) as z:
+        for n in z.namelist():
+            if n.startswith("xl/charts/"):
+                xml = z.read(n).decode("utf-8")
+                if f"<a:t>{chart_title}</a:t>" in xml:
+                    return xml, re.findall(r"<a:t>(.*?)</a:t>", xml)
+    raise AssertionError(f"no chart titled {chart_title!r}")
+
+
+def test_non_finite_math_samples_export_as_gaps(tmp_path):
+    """M1 = CH1 / CH2 is 0/0 (NaN) where both inputs are zero, and inf where only CH2 is. The charts (single
+    and overlay) and the long trace that gets thinned must export as blanks, not abort the workbook."""
+    cap = make_capture(points=12_000)
+    cap.traces[2] = Trace(2, cap.traces[2].volts, 1e6, 1.0, 0.0, unit="A")
+    cap.traces[1].volts[::100] = 0.0
+    cap.traces[2].volts[::100] = 0.0
+    cap.traces[2].volts[50::100] = 0.0            # CH1 non-zero there: a division by zero (inf)
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.set_math(rec, [{"id": "M1", "expr": {"op": "div", "args": [{"ch": 1}, {"ch": 2}]}}])
+    out = report.export_report([rec], name="nan", sections=report.selection({"waveform_overlay": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    xlsx = next(out.glob("*.xlsx"))
+    wb = openpyxl.load_workbook(xlsx)
+    data = wb["Chart data"]
+    values = [c.value for r in data.iter_rows() for c in r]
+    assert not [v for v in values if isinstance(v, float) and not math.isfinite(v)]
+    m1_cols = [c.column for c in data[1] if isinstance(c.value, str) and c.value.startswith("M1 ")
+               and "Time" not in c.value]
+    assert m1_cols
+    blanks = [data.cell(r, col).value for col in m1_cols for r in range(2, data.max_row + 1)]
+    assert None in blanks                          # the non-finite samples are gaps
+    _xlsx_chart_texts(xlsx, "All channels")        # the overlay chart is there
+    _xlsx_chart_texts(xlsx, "M1 CH1 ÷ CH2 waveform")
+
+
+def test_overlay_secondary_axis_title_and_legend_units(tmp_path):
+    """CH1 in volts, CH2 in amps, M1 = CH1 x CH2 in watts: one secondary axis that cannot carry three units,
+    so it has no unit in its title; the legend names each series' unit."""
+    cap = _math_cap()
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.set_math(rec, [M1_PRODUCT])
+    out = report.export_report([rec], name="math", sections=report.selection({"waveform_overlay": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    xml, titles = _xlsx_chart_texts(next(out.glob("*.xlsx")), "All channels")
+    assert titles.count("Other channels") == 1
+    assert qty.axis_title("V") in titles
+    assert not [t for t in titles if "CH2" in t or "M1" in t or "W)" in t or "A)" in t]
+    for legend in ("CH1 (V)", "CH2 (A)", "M1 CH1 × CH2 (W)"):
+        assert f"<c:v>{legend}</c:v>" in xml
+
+
+def test_overlay_secondary_axis_carries_a_shared_unit(tmp_path):
+    lib, rec = _record(tmp_path, cap=make_capture())
+    out = report.export_report([rec], name="v", sections=report.selection({"waveform_overlay": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    _, titles = _xlsx_chart_texts(next(out.glob("*.xlsx")), "All channels")
+    assert qty.axis_title("V") in titles and "Other channels" not in titles
+
+
+def test_custom_unit_csv_header_is_two_fields(tmp_path):
+    import csv
+
+    volts = np.linspace(0, 1, 5)
+    p = tmp_path / "custom.csv"
+    report.write_trace_csv(p, Trace(1, volts, 1e6, 1.0, 0.0, unit="m,s"))
+    with open(p, encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["time_s", "value_m,s"]
+    assert len(rows) == len(volts) + 1 and all(len(r) == 2 for r in rows)
+    q = tmp_path / "ohm.csv"
+    report.write_trace_csv(q, Trace(1, volts, 1e6, 1.0, 0.0, unit="Ω"))
+    assert q.read_bytes().startswith(b"\xef\xbb\xbf")          # non-ASCII header: UTF-8 with a BOM
+    with open(q, encoding="utf-8-sig") as f:
+        assert next(csv.reader(f)) == ["time_s", "value_Ω"]
