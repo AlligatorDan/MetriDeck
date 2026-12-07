@@ -1038,6 +1038,14 @@ def test_fluke_bench_lane_shows_ab_names_scale_and_zero_position(qtbot, make_des
     assert h_lane.plot.plot.getAxis("right").labelText.startswith("CH2 (V)")
 
 
+def test_an_empty_meter_lane_names_its_inputs_not_ch1_and_ch2(qtbot, desk):
+    """Before any capture, a meter's lane names its difference A - B, as the meter's own panel does."""
+    lane = desk.bench.lanes[FLUKE.id]
+    assert not lane.plot.curves
+    assert lane.plot.diff_button.text() == "A − B"
+    assert desk.bench.lanes[HANTEK.id].plot.diff_button.text() == "CH1 − CH2"
+
+
 def test_bench_lane_clears_waveform_when_reassigned_or_cleared(qtbot, make_desk):
     desk = make_desk(FLUKE)
     desk.bench.capture_button.click()

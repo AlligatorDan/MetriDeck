@@ -29,7 +29,7 @@ def test_status_texts(monkeypatch):
     monkeypatch.setattr(time, "localtime", time.gmtime)        # "since" shown in local time: pin it to UTC
 
     free = view(_status(), ME)
-    assert free == StatusView("green", "Scope free", None, True, None, None)
+    assert free == StatusView("green", "Free", None, True, None, None)
 
     holder = {**_client("pytest", 4120), "since": SINCE, "activity": "capture 37 %"}
     held = view(_status(holder, [_client("pytest", 4120)]), ME)
@@ -122,3 +122,7 @@ def test_instrument_view_states(monkeypatch):
         free = instrument_view(_slot_public(state=state), ME)
         assert (free.color, free.text) == ("green", "Free")
         assert free.can_use_scope is True and free.reason is None and free.holder is None
+
+
+def test_hantek_free_reads_free():
+    assert view({"holder": None, "usb": "ok", "clients": []}, 1).text == "Free"

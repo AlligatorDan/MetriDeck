@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime
 
 import numpy as np
 import pyqtgraph as pg
@@ -36,6 +37,25 @@ NO_CAPTURES = "No captures yet. Go to the Capture tab and press Capture (or open
 # events: what the width and value columns mean for each kind
 _EVENT_COLUMNS = {"pulses": ("Width", "Level"), "gaps": ("Length", "Level"), "runts": ("Width", "Peak"),
                   "outside": ("Width", "Peak"), "period_outliers": ("Period", "Level")}
+
+
+def _clock(when: datetime) -> str:
+    """HH:MM:SS: a naive (legacy) time as it was saved, an aware one in local time."""
+    if when.tzinfo is not None:
+        try:
+            when = when.astimezone()
+        except (OSError, OverflowError, ValueError):
+            pass      # Windows cannot convert some old dates to local time: show the clock time they carry
+    return when.strftime("%H:%M:%S")
+
+
+def _latest_label(rec: CaptureRecord | None) -> str:
+    """The picker's first row: the newest saved capture, named with its client and save time."""
+    if rec is None:
+        return "Latest saved capture"
+    when = _clock(rec.created)
+    who = f"{rec.client}, {when}" if rec.client else when
+    return f"Latest saved capture – {rec.name} ({who})"
 
 
 class _FreqAxis(pg.AxisItem):
@@ -76,6 +96,9 @@ class AnalyseTab(QWidget):
     def __init__(self, library: Library, current_record, lister: CaptureLister | None = None) -> None:
         super().__init__()
         self.library, self._current = library, current_record
+        self._pinned = False          # the person picked a Library record: a new save does not move the picker
+        self._opened: CaptureRecord | None = None   # a record opened from outside the Library listing (its own row)
+        self._want: str | None = None               # the .npz the next rebuild must select (set by show_record)
         self.lister = lister if lister is not None else CaptureLister(library, self)
         self.lister.listed.connect(self._rebuild)
         self._pool = QThreadPool(self)                  # one thread: loads and runs finish in order
@@ -180,6 +203,7 @@ class AnalyseTab(QWidget):
 
         self.run_button.clicked.connect(self._on_run)
         self.capture_combo.currentIndexChanged.connect(self._on_pick)
+        self.capture_combo.activated.connect(self._on_activated)
         self.channel_combo.currentIndexChanged.connect(self._on_channel)
         self.tool_tabs.currentChanged.connect(self._on_tool)
         self.apply_theme(True)
@@ -356,36 +380,71 @@ class AnalyseTab(QWidget):
         self.lister.refresh()
 
     def _rebuild(self, recs: list) -> None:
-        """The picker: Current capture, then the library newest first, keeping the selection."""
-        keep = self._rec.npz if self._rec else None
+        """The picker: the latest saved capture, an opened record from outside the Library (if any), then the
+        library newest first, keeping the selection."""
+        shown = self._rec.npz if self._rec else None
+        keep = self._want if self._want is not None else shown
+        self._want = None
         combo, model = self.capture_combo, self.capture_combo.model()
         combo.blockSignals(True)
         combo.clear()
         cur = self._current()
-        entries = [("Current capture" + (f" – {cur.name}" if cur else ""), cur)]
+        entries = [(_latest_label(cur), cur)]
+        opened = self._opened
+        if opened is not None and all(r.npz != opened.npz for r in recs):
+            entries.append((f"Opened – {opened.name}", opened))
         entries += [(f"{r.name}  ({r.created_label})", r) for r in recs]
         for i, (text, rec) in enumerate(entries):
             combo.addItem(text, rec)
             model.item(i).setEnabled(rec is not None and rec.error is None)
             if rec is not None and rec.error:
                 combo.setItemData(i, rec.error, Qt.ToolTipRole)
-        pick = next((i for i, (_t, r) in enumerate(entries) if r is not None and r.npz == keep and not r.error), -1)
+        def usable(i: int) -> bool:
+            r = entries[i][1]
+            return r is not None and r.npz == keep and not r.error
+        # a pinned pick is a Library row, even when row 0 is the same capture
+        pick = next((i for i in (range(1, len(entries)) if self._pinned else range(len(entries))) if usable(i)), -1)
         if pick < 0:
+            self._pinned = False          # the picked record is gone or unusable: follow saves again
             pick = next((i for i in range(combo.count()) if model.item(i).isEnabled()), -1)
         combo.setCurrentIndex(pick)
         combo.blockSignals(False)
         self.hint_label.setVisible(pick < 0)
         rec = combo.currentData() if pick >= 0 else None
-        if rec is None or keep is None or rec.npz != keep:
+        if rec is None or rec.npz != shown:
             self._select(rec)
 
     def on_capture_saved(self, _rec) -> None:
         self.refresh()
-        if self.capture_combo.itemData(0) is not None:      # the new capture is the "Current capture"
+        if not self._pinned:
+            self._select_latest()
+
+    def show_latest(self, _rec) -> None:
+        """Show the first entry and follow new saves again (drops a Library pick and an opened record's row)."""
+        self._pinned = False
+        self._opened = None
+        self.on_capture_saved(_rec)
+
+    def show_record(self, rec: CaptureRecord) -> None:
+        """A record opened from the Library or from outside it: shown and pinned, as a pick in the picker is, so
+        a later save does not move the picker off it. The Library's own row is selected; a record the Library
+        does not list gets a row of its own, right after the latest saved capture."""
+        listed = any(r.npz == rec.npz for r in (self.lister.records or []))
+        self._opened = None if listed else rec
+        self._pinned = True
+        self._want = rec.npz
+        self.refresh()
+
+    def _select_latest(self) -> None:
+        if self.capture_combo.itemData(0) is not None:      # the new capture is the latest saved one
             self.capture_combo.setCurrentIndex(0)
 
     def _on_pick(self, _i: int) -> None:
         self._select(self.capture_combo.currentData())
+
+    def _on_activated(self, i: int) -> None:
+        """Only a person's click pins: a Library row stays put when a capture is saved; row 0 follows saves."""
+        self._pinned = i > 0
 
     def _select(self, rec: CaptureRecord | None) -> None:
         self._gen += 1

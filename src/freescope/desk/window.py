@@ -208,7 +208,8 @@ class MainWindow(QMainWindow):
         self._settings_asked = False            # the setup panel is filled once, when the scope is first usable
         self.library = Library(config.captures_dir)
         self.lister = CaptureLister(self.library, self)     # one background listing, shared by the tabs
-        self.current_record: CaptureRecord | None = None
+        self.current_record: CaptureRecord | None = None     # Report's current record: the latest saved, or the last opened
+        self.latest_saved: CaptureRecord | None = None       # the newest capture this Desk saved (Analyse's first row)
 
         self.tabs = QTabWidget()
         for name in TABS:
@@ -229,7 +230,7 @@ class MainWindow(QMainWindow):
         self.log_tab = LogTab(self.library, config, self.log_worker)
         self.tabs.removeTab(1)
         self.tabs.insertTab(1, self.log_tab, TABS[1])
-        self.analyse_tab = AnalyseTab(self.library, lambda: self.current_record, self.lister)
+        self.analyse_tab = AnalyseTab(self.library, lambda: self.latest_saved, self.lister)
         self.tabs.removeTab(2)
         self.tabs.insertTab(2, self.analyse_tab, TABS[2])
         self.report_tab = ReportTab(self.library, config, lambda: self.current_record, self.lister)
@@ -382,17 +383,16 @@ class MainWindow(QMainWindow):
         self._act(file, "&Quit", self.close, "Ctrl+Q")
         cap = bar.addMenu("&Capture")
         ct = self.capture_tab
-        # Capture and Live work from the Hantek's page only: a key press never takes the scope for another
-        # instrument, and not while a meter or the bench view is showing
-        self._hantek_actions = [
-            self._act(cap, "&Capture", lambda: ct.capture_button.isEnabled() and ct.capture_button.click(), "Space",
-                      "Take one capture (Hantek page only)"),
-            self._act(cap, "&Live on/off", lambda: ct.live_button.isEnabled() and ct.live_button.toggle(), "L",
-                      "Show the signal continuously (Hantek page only)"),
-            # a settings read takes about 25 s of the scope's time, so it is the scope's too: a key press
-            # must not start one while a meter or the bench view is showing
-            self._act(cap, "&Read settings", lambda: ct.read_button.isEnabled() and ct.read_button.click(),
-                      "Ctrl+Shift+R", "Read the scope's settings (Hantek page only)")]
+        # Capture and Read settings act on the instrument page that is showing (the Hantek's or a meter's), never
+        # on the bench view or another outer tab. Live is the Hantek's only.
+        self.capture_action = self._act(cap, "&Capture", self._capture_shown, "Space",
+                                        "Take one capture of the instrument shown")
+        self.live_action = self._act(cap, "&Live on/off", lambda: ct.live_button.isEnabled() and ct.live_button.toggle(),
+                                     "L", "Show the signal continuously (Hantek page only)")
+        # Ctrl+Shift+R reads the shown instrument again: the Hantek's settings (about 25 s of the scope's time)
+        # or a meter panel's Refresh, which is that panel's own read on its own button
+        self.read_action = self._act(cap, "&Read settings", self._read_shown, "Ctrl+Shift+R",
+                                     "Read the shown instrument's settings again")
         # Cancel is not one of them: a scope capture that is running stays cancellable whatever is showing,
         # and cancelling asks nothing new of the scope.
         self._act(cap, "C&ancel the capture",
@@ -443,10 +443,47 @@ class MainWindow(QMainWindow):
             f"Activity: {phase}\nLast error category: {self._diagnostic_error}")
         self.show_message("Diagnostics copied to clipboard.")
 
-    def _update_hantek_actions(self) -> None:
-        """Space and L are the scope's: they work only while the Hantek's page is what is showing."""
-        for a in getattr(self, "_hantek_actions", ()):
-            a.setEnabled(self._hantek_visible())
+    def _update_instrument_actions(self) -> None:
+        """Capture and Read settings work while the Hantek's page or a meter's page is showing on the Capture tab;
+        Live is the Hantek's only. The bench view and the other tabs take no instrument key."""
+        if not hasattr(self, "capture_action"):
+            return
+        on_capture_tab = self.tabs.currentWidget() is self.instruments_page
+        shown = on_capture_tab and (self._hantek_visible() or self._meter_panel() is not None)
+        self.capture_action.setEnabled(shown)
+        self.read_action.setEnabled(shown)
+        self.live_action.setEnabled(self._hantek_visible())
+
+    def _capture_shown(self) -> None:
+        """Space: one capture of the instrument page that is showing. A meter's capture is its own panel's
+        guarded request (the button), so the window never sends a meter a query itself."""
+        if self._hantek_visible():
+            button = self.capture_tab.capture_button
+        else:
+            panel = self._meter_panel()
+            if panel is None:
+                return
+            button = panel.primary_capture_button
+            if not button.isEnabled():
+                # A+B is off only because one of its inputs is off: the input that is on is what Space captures
+                # (the panel's own button, never a query the window sends)
+                on = [b for b in panel.capture_buttons.values() if b is not button and b.isEnabled()]
+                if len(on) == 1:
+                    button = on[0]
+        if button.isEnabled():
+            button.click()
+
+    def _read_shown(self) -> None:
+        """Ctrl+Shift+R: the Hantek's settings read, or a meter panel's Refresh (the panel's own read)."""
+        if self._hantek_visible():
+            button = self.capture_tab.read_button
+        else:
+            panel = self._meter_panel()
+            if panel is None:
+                return
+            button = panel.refresh_button
+        if button.isEnabled():
+            button.click()
 
     def _plot(self):
         page = self.tabs.currentWidget()
@@ -482,7 +519,9 @@ class MainWindow(QMainWindow):
         box.setReadOnly(True)
         box.setPlainText("\n".join(self.shortcut_lines() + [
             "", "Library: double-click = Analyse, F2 = rename, Delete = delete.",
-            "Space and L work on the Capture tab only. Space ticks a focused check box.",
+            "Space and Ctrl+Shift+R act on the instrument page that is showing; L (Live) is the Hantek's only. "
+            "Nothing starts from the All instruments page.",
+            "Space ticks a focused check box.",
             "Space, L and F type into a focused text field, list or table instead."]))
         mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         mono.setFamilies(["Consolas", "Cascadia Mono", "Courier New", mono.family()])
@@ -640,7 +679,7 @@ class MainWindow(QMainWindow):
         if ident == BENCH:
             instruments = (self._service_status or {}).get("instruments") or {}
             shown = [(MODELS[HANTEK.model].display_name, self._view or st.view(self._service_status, self._me_pid))]
-            for panel_ident, panel in sorted(self.instruments_page.panels.items()):
+            for panel_ident in self.instruments_page.ordered_ids():     # the sidebar's order, Hantek first
                 if panel_ident != HANTEK.id:
                     label = self.instruments_page.display_name(panel_ident)
                     shown.append((label, st.instrument_view(instruments.get(panel_ident), self._me_pid)))
@@ -679,7 +718,7 @@ class MainWindow(QMainWindow):
     def _on_instrument_changed(self) -> None:
         if not self._capturing:
             self._paint_status_bar()
-        self._update_hantek_actions()
+        self._update_instrument_actions()
 
     def _start_read(self) -> None:
         """A settings read starts: the panel says so (and can recover from a failed read), then the
@@ -689,10 +728,11 @@ class MainWindow(QMainWindow):
 
     def _on_capture_saved(self, record: CaptureRecord) -> None:
         self.current_record = record
+        self.latest_saved = record
 
     def _on_tab_changed(self, _i: int) -> None:
         w = self.tabs.currentWidget()
-        self._update_hantek_actions()
+        self._update_instrument_actions()
         if w is self.report_tab or w is self.library_tab:
             w.activated()
 
@@ -701,7 +741,7 @@ class MainWindow(QMainWindow):
             self.show_message(f"Not a usable capture: {record.error}")
             return
         self.current_record = record
-        self.analyse_tab.on_capture_saved(record)       # makes it the "Current capture" in Analyse
+        self.analyse_tab.show_record(record)            # shown and pinned in Analyse; the first row stays the latest save
         self.tabs.setCurrentWidget(self.analyse_tab)
 
     def _on_add_to_report(self, record: CaptureRecord) -> None:
@@ -711,6 +751,8 @@ class MainWindow(QMainWindow):
     def _on_record_deleted(self, record: CaptureRecord) -> None:
         if self.current_record is not None and self.current_record.npz == record.npz:
             self.current_record = None
+        if self.latest_saved is not None and self.latest_saved.npz == record.npz:
+            self.latest_saved = None
         self.analyse_tab.refresh()
         self.report_tab.refresh()
 
@@ -721,6 +763,8 @@ class MainWindow(QMainWindow):
     def _on_record_updated(self, record: CaptureRecord) -> None:
         if self.current_record is not None and self.current_record.npz == record.npz:
             self.current_record = record
+        if self.latest_saved is not None and self.latest_saved.npz == record.npz:
+            self.latest_saved = record
 
     def _on_progress(self, done: int, total: int) -> None:
         self._capturing = True

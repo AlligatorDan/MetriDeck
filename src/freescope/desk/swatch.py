@@ -33,14 +33,15 @@ def channel_icon(ch: int | None, dark: bool) -> QIcon:
     return QIcon() if ch is None else swatch_icon([colours.trace(ch, dark)])
 
 
-def channels_icon(chs: list[int], dark: bool) -> QIcon:
-    """Two slots, CH1's then CH2's, so rows line up whichever channels they have. Any other channel takes
-    the first free slot, in grey."""
-    slots: list[str | None] = [None, None]
+def channel_slots(chs: list[int], dark: bool) -> list[str | None]:
+    """Two slots when every channel is 1 or 2, else four: each channel in the slot of its own number, so a
+    row's swatches line up whichever channels it has. Empty slots are None."""
+    slots: list[str | None] = [None] * (2 if all(ch <= 2 for ch in chs) else 4)
     for ch in chs:
-        if ch in (1, 2):
+        if 1 <= ch <= len(slots):
             slots[ch - 1] = colours.trace(ch, dark)
-    for ch in chs:
-        if ch not in (1, 2) and None in slots:
-            slots[slots.index(None)] = colours.trace(ch, dark)
-    return swatch_icon(slots)
+    return slots
+
+
+def channels_icon(chs: list[int], dark: bool) -> QIcon:
+    return swatch_icon(channel_slots(chs, dark))

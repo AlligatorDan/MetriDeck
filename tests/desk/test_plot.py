@@ -795,6 +795,16 @@ def test_fluke_channel_buttons_hide_all_emphasis_and_theme(qtbot):
     assert not v.curves[2].isVisible()
 
 
+def test_grid_stays_on_the_left_axis_when_only_c_and_d_are_on_it(qtbot):
+    """A hidden and B, C and D shown: C and D share the left axis, so the one horizontal grid is there too."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture(channels=(1, 2, 3, 4)))
+    v.set_channel_visible(1, False)
+    assert v.plot.getAxis("left").grid and not v.plot.getAxis("right").grid
+    assert v.plot.getAxis("left").labelText.startswith("C")
+
+
 # ---- D2: CH1/CH2 difference trace ---------------------------------------------------------------------
 
 def test_diff_trace_values_flip_and_fluke_labels(qtbot):
@@ -1521,3 +1531,99 @@ def test_deep_record_decimation_bounded_time_and_memory(qtbot):
     assert tm_band < 64.0, f"_band_data tracemalloc peaked at {tm_band:.1f} MiB"
     assert t_disp < 20.0, f"_display_data took {t_disp:.2f} s"
     assert t_band < 20.0, f"_band_data took {t_band:.2f} s"
+
+
+# ---- channel names, four channels, one title format (GUI consistency task 3) -------------------------
+
+def _four_channel_capture(a_volts: float = 1.0, c_volts: float = 5.0, *, visible=(1, 2, 3, 4)) -> Capture:
+    """A ±a V on channel 1 and ±c V on channel 3 (the Fluke 190's C), with channels 2 and 4 as 0.5 V sines."""
+    srate = 1e6
+    t = np.arange(400) / srate
+    sine = np.sin(2 * np.pi * 1e4 * t)
+    traces = {1: Trace(1, a_volts * sine, srate, 0.0, 0.0),
+              2: Trace(2, 0.5 * sine, srate, 0.0, 0.0),
+              3: Trace(3, c_volts * sine, srate, 0.0, 0.0),
+              4: Trace(4, 0.5 * sine, srate, 0.0, 0.0)}
+    return Capture({ch: traces[ch] for ch in visible}, True, datetime(2026, 12, 6, 10, 0, 0))
+
+
+def test_empty_meter_plot_names_inputs(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    assert v.diff_button.text() == "CH1 \u2212 CH2"            # the Hantek's names until told otherwise
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    assert v.diff_button.text() == "A \u2212 B"
+
+
+def test_channel_names_reach_buttons_and_flipped_diff(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture())
+    assert [v.channel_buttons[ch].text() for ch in (1, 2, 3, 4)] == ["A", "B", "C", "D"]
+    v.diff_button.click()
+    v.flip_button.click()
+    assert v.diff_button.text() == "B \u2212 A"
+
+
+def test_fit_includes_c_and_d(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(600, 400)
+    v.show()
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture(a_volts=1.0, c_volts=5.0))
+    v.fit()
+    lo, hi = v._views[1].viewRange()[1]
+    assert lo <= -5 and hi >= 5
+
+
+def test_left_axis_names_shared_channels(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture(visible=(1, 2, 3, 4)))
+    v.set_channel_visible(2, False)
+    assert v.plot.getAxis("left").labelText.startswith("A, C, D (V)")
+    assert v.plot.getAxis("right").labelText == ""
+    v.set_channel_visible(3, False)
+    v.set_channel_visible(4, False)
+    assert v.plot.getAxis("left").labelText.startswith("A (V)")
+
+
+def test_title_has_timestamp_for_hantek():
+    from freescope.desk.plot import capture_title
+    cap = Capture({1: Trace(1, np.zeros(10), 1e6, 1.0, 0.0)}, True)
+    assert capture_title("Capture 1", cap, {}).endswith(f"{cap.timestamp.astimezone():%Y-%m-%d %H:%M:%S}")
+
+
+def test_diff_on_left_names_visible_c_and_d(qtbot):
+    """A hidden and A - B on: the left axis still names the visible C and D, with the difference after
+    them; with C and D hidden too, the difference alone keeps today's label."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture())
+    v.set_channel_visible(1, False)
+    v.diff_button.click()
+    assert v.plot.getAxis("left").labelText.startswith("C, D (V) \u00b7 A \u2212 B")
+    v.set_channel_visible(3, False)
+    v.set_channel_visible(4, False)
+    assert v.plot.getAxis("left").labelText == "A \u2212 B (V)"
+
+
+def test_lone_c_is_plain_and_ch1_and_ch2_keep_their_detail(qtbot):
+    """V/div and coupling on the axis belong to CH1 and CH2 alone; a lone C (or D) is its name and unit."""
+    settings = {":CHANnel1:SCALe": 2.0, ":CHANnel1:COUPling": "DC",
+                ":CHANnel2:SCALe": 0.5, ":CHANnel2:COUPling": "DC",
+                ":CHANnel3:SCALe": 2.0, ":CHANnel3:COUPling": "DC"}
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.set_info(None, settings)
+    v.show_capture(_four_channel_capture(visible=(3,)))
+    assert v.plot.getAxis("left").labelText == "C (V)"
+    v.show_capture(_four_channel_capture(visible=(1,)))
+    assert "2 V/div" in v.plot.getAxis("left").labelText
+    v.show_capture(_four_channel_capture(visible=(2,)))
+    assert v.plot.getAxis("right").labelText.startswith("B (V) \u00b7 500 mV/div")

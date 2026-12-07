@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import datetime, timedelta
 
 import pytest
@@ -17,9 +18,9 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
-from PySide6.QtWidgets import QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
-from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
+from freescope.desk.fluke_panel import CONTROLS_MAX_W, FlukePanel  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
 from freescope.errors import DsoError, FlukeRejected  # noqa: E402
@@ -107,7 +108,9 @@ class StubFlukeWorker(QObject):
     def capture(self, channels: str, minmax: bool, tag: object = None, hold_wait_s: object = None) -> None:
         self.calls.append(f"capture {channels} minmax={minmax} hold={hold_wait_s}")
         if self.capture_error is not None:
-            self.failed.emit(str(self.capture_error))
+            if tag is not None:                          # as the real worker: the tag answers the capture,
+                self.capture_failed.emit(tag, str(self.capture_error))
+            self.failed.emit(str(self.capture_error))    # and then the bare failure it also raises
             return
         if not self.answer_captures:
             return                                       # a 20 s transfer: the panel stays busy
@@ -214,7 +217,7 @@ def test_refresh_shows_the_meter_its_settings_and_its_numbers(qtbot, library):
     assert "FLUKE 123" in panel.identity_label.text()
     assert panel.setting_values()["Timebase"] == "1 ms/div"
     assert panel.reading_values()["A.main"] == "1.5"
-    assert panel.reading_values()["B.main"] == "-"          # a reading the meter does not have
+    assert panel.reading_values()["B.main"] == "–"          # a reading the meter does not have
 
 
 def test_error_status_leaves_only_refresh(qtbot, library):
@@ -233,7 +236,7 @@ def test_rejected_reading_is_shown_in_the_panel_never_a_traceback(qtbot, library
     panel, worker = build(qtbot, library)
     worker.readings_error = FlukeRejected("QM 11", 2, 8, "not valid in the meter's present state")
     panel.refresh_button.click()
-    shown = panel.status_label.text()
+    shown = panel.status_row.label.text()
     assert "not valid in the meter's present state" in shown
     assert "Traceback" not in shown and ".py" not in shown
     assert any("not valid in the meter's present state" in m for m in panel.messages)
@@ -243,7 +246,7 @@ def test_a_refused_waveform_query_saves_nothing(qtbot, library):
     panel, worker = build(qtbot, library)
     worker.capture_error = FlukeRejected("QW 11", 2, 8, "not valid in the meter's present state")
     panel.capture_a_button.click()
-    assert "not valid in the meter's present state" in panel.status_label.text()
+    assert "not valid in the meter's present state" in panel.status_row.label.text()
     assert library.list_captures() == []
     assert panel.capture_a_button.isEnabled()               # the panel is ready for the next try
 
@@ -257,20 +260,85 @@ def test_raw_setup_shows_the_nodes_and_their_hex(qtbot, library):
     assert "111" in text and "0x000f" in text
 
 
-def test_clock_is_shown_and_sync_offered_only_when_the_meter_is_off(qtbot, library):
+def test_clock_is_shown_and_sync_marked_only_when_the_meter_is_off(qtbot, library):
     panel, worker = build(qtbot, library)
-    assert panel.clock_sync_bar.isHidden()
+    assert not panel.clock_button.isHidden()                # always there, in a row with the clock
     assert panel.clock_label.text() == "Meter clock: not read yet"
     worker.clock_value = datetime.now() - timedelta(minutes=5)     # the meter says it is five minutes off
     panel.refresh_button.click()                                   # a refresh is what reads its clock
     assert f"{worker.clock_value:%Y-%m-%d %H:%M:%S}" in panel.clock_label.text()
-    assert not panel.clock_sync_bar.isHidden()
+    assert "color" in panel.clock_button.styleSheet()              # marked: the meter is off
     panel.sync_clock_button.click()
     assert "sync_clock" in worker.calls
-    assert panel.clock_sync_bar.isHidden()                  # the meter answers that it agrees now
-    worker.clock_value = datetime.now() + timedelta(seconds=10)    # still close: no bar after the next refresh
+    assert panel.clock_button.styleSheet() == ""            # the meter answers that it agrees now
+    worker.clock_value = datetime.now() + timedelta(seconds=10)    # still close: no mark after the next refresh
     panel.refresh_button.click()
-    assert panel.clock_sync_bar.isHidden()
+    assert panel.clock_button.styleSheet() == ""
+
+
+def test_clock_mark_boundary_is_strictly_more_than_clock_off_s(qtbot, library, monkeypatch):
+    """Amber only when the meter is MORE than CLOCK_OFF_S (60 s) off: exactly 60 s is not marked, 61 s is."""
+    from freescope.desk import fluke_panel as fp
+
+    fixed = datetime(2026, 12, 6, 10, 0, 0)
+
+    class _FixedDatetime:
+        @staticmethod
+        def now():
+            return fixed
+
+    monkeypatch.setattr("freescope.desk.fluke_panel.datetime", _FixedDatetime)
+    assert fp._clock_off(fixed - timedelta(seconds=60)) == ""
+    assert fp._clock_off(fixed - timedelta(seconds=61)) != ""
+    panel, _ = build(qtbot, library)
+    panel._on_clock(fixed - timedelta(seconds=60))
+    assert panel.clock_button.styleSheet() == ""
+    panel._on_clock(fixed - timedelta(seconds=61))
+    assert "color" in panel.clock_button.styleSheet()
+
+
+def test_one_clock_button(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.clock_button is panel.sync_clock_button
+    assert panel.clock_button.text() == "Sync clock"
+    texts = [b.text() for b in panel.findChildren(QPushButton)]
+    assert texts.count("Sync clock") == 1 and "Sync meter clock" not in texts
+
+
+def test_clock_button_marked_when_off(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_clock(datetime.now() - timedelta(hours=3))
+    assert "color" in panel.clock_button.styleSheet()
+    panel._on_clock(datetime.now())
+    assert panel.clock_button.styleSheet() == ""
+
+
+def test_clock_off_words():
+    from freescope.desk.fluke_panel import _clock_off
+
+    now = datetime.now()
+    assert _clock_off(now - timedelta(hours=3)) == "3.0 hours"
+    assert _clock_off(now - timedelta(days=5)) == "5 days"
+    assert _clock_off(now - timedelta(days=4000)) == "11.0 years"
+
+
+def test_missing_reading_is_en_dash():
+    from freescope.desk.fluke_panel import _number, _reading
+
+    assert _reading(None, None) == "–" and _number(None) == "–"
+
+
+def test_bench_summary_prefers_timebase_and_ranges(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_settings({"A": "on", "A coupling": "DC", "A range": "500 mV/div", "B range": "2 V/div",
+                        "Timebase": "500 µs/div", "Trigger source": "A"})
+    assert panel.bench_summary() == "Timebase 500 µs/div  A range 500 mV/div  B range 2 V/div  Trigger source A"
+
+
+def test_bench_summary_falls_back_to_the_first_settings(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_settings({"Input": "A DC coupled", "Probe": "1:1", "Slope": "rising", "Mode": "auto", "Extra": "x"})
+    assert panel.bench_summary() == "Input A DC coupled  Probe 1:1  Slope rising  Mode auto"
 
 
 # ---- captures ---------------------------------------------------------------------------------------
@@ -293,6 +361,7 @@ def test_minmax_and_the_two_inputs_are_the_meter_options(qtbot, library):
     panel, worker = build(qtbot, library)
     panel.minmax_check.setChecked(True)
     panel.capture_a_button.click()
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=10000)   # the next capture waits for A's save
     panel.capture_b_button.click()
     assert worker.calls[-2:] == ["capture A minmax=True hold=None", "capture B minmax=True hold=None"]
 
@@ -307,6 +376,198 @@ def test_capture_saved_once_and_the_panel_can_capture_again(qtbot, library):
     panel.capture_ab_button.click()
     until(qtbot, lambda: len(saved) == 2)
     assert len(library.list_captures()) == 2
+
+
+# ---- the capture bar: above the plot, with Name and notes ---------------------------------------------
+
+def test_capture_bar_above_plot(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.primary_capture_button.text() == "Capture A+B"
+    assert "1f6fbf" in panel.primary_capture_button.styleSheet().lower()      # CAPTURE_FILL
+    assert panel.primary_capture_button is panel.capture_ab_button
+    # the bar and the plot share the right-hand column; the bar is not in the left scroll area
+    assert panel.primary_capture_button.parentWidget() is panel.view.parentWidget()
+    assert panel.trend_log_button.parentWidget() is panel.view.parentWidget()
+    assert panel.meta.parentWidget() is panel.view.parentWidget()
+    assert not panel.primary_capture_button.isAncestorOf(panel.scroll)
+    assert panel.scroll.widget().isAncestorOf(panel.auto_set_button)
+    assert not panel.scroll.widget().isAncestorOf(panel.primary_capture_button)
+    assert panel.meta.name_edit.text() == "Fluke 123 1"
+
+
+def test_capture_bar_restyles_with_the_theme(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel.apply_theme(False)
+    assert "1f6fbf" in panel.primary_capture_button.styleSheet().lower()
+    panel.apply_theme(True)
+    assert "1f6fbf" in panel.primary_capture_button.styleSheet().lower()
+
+
+def test_fluke_capture_uses_typed_name_and_notes(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel.meta.name_edit.setText("Bench run 7")
+    panel.meta.notes_edit.setText("probe x10")
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    panel.capture("A+B")
+    until(qtbot, lambda: len(saved) == 1)
+    record = saved[0]
+    assert record.name == "Bench run 7" and record.notes == "probe x10"
+    assert panel.meta.name_edit.text() == "Bench run 8"
+
+
+def test_name_snapshot_at_request(qtbot, library):
+    """The name and notes are read when Capture is pressed: the reply arrives later, and editing the fields
+    while the meter is still transferring does not rename that capture."""
+    panel, worker = build(qtbot, library)
+    worker.answer_captures = False              # the meter holds its reply: the transfer is still running
+    panel.meta.name_edit.setText("Run 3")
+    panel.meta.notes_edit.setText("first")
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    panel.capture("A+B")
+    tag = panel._request
+    panel.meta.name_edit.setText("Typed later")
+    panel.meta.notes_edit.setText("second")
+    worker.captured.emit(make_capture(channels=(1, 2)), dict(worker.capture_settings), tag)
+    until(qtbot, lambda: len(saved) == 1)
+    assert saved[0].name == "Run 3" and saved[0].notes == "first"
+    assert panel.meta.name_edit.text() == "Typed later"
+    assert panel.meta.notes_edit.text() == "second"
+
+
+def test_failed_capture_keeps_typed_name(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.capture_error = RuntimeError("refused")
+    panel.meta.name_edit.setText("Keep me")
+    panel.capture("A+B")
+    assert panel.meta.name_edit.text() == "Keep me"
+    assert library.list_captures() == []
+
+
+def test_tagged_capture_failure_keeps_typed_name_and_clears_the_pending_capture(qtbot, library):
+    """The meter refuses this capture by its tag: the typed name stays, and nothing is left pending."""
+    panel, worker = build(qtbot, library)
+    worker.answer_captures = False
+    panel.meta.name_edit.setText("Keep me")
+    panel.capture("A+B")
+    assert panel.capture_in_progress()
+    worker.capture_failed.emit(panel._request, "refused")
+    assert panel.meta.name_edit.text() == "Keep me"
+    assert not panel.capture_in_progress()
+    assert library.list_captures() == []
+
+
+def test_bare_failure_keeps_a_typed_capture_name_and_notes(qtbot, library):
+    """A worker that answers captures by tag: a bare `failed` is some other read that went wrong. The typed
+    capture still waits for its own answer, and the name and notes the person gave it are kept."""
+    panel, worker = build(qtbot, library)
+    worker.answer_captures = False
+    panel.meta.name_edit.setText("probe X")
+    panel.meta.notes_edit.setText("n")
+    saved: list = []
+    panel.capture_saved.connect(saved.append)
+    panel.capture("A+B")
+    tag = panel._request
+    worker.failed.emit("a read went wrong")
+    assert panel.capture_in_progress()
+    worker.captured.emit(make_capture(channels=(1, 2)), dict(worker.capture_settings), tag)
+    until(qtbot, lambda: len(saved) == 1)
+    assert saved[0].name == "probe X" and saved[0].notes == "n"
+
+
+def test_capture_buttons_stay_off_until_the_typed_save_is_done(qtbot, library, monkeypatch):
+    """While a typed capture is still being saved, its buttons (and so Space) stay off, so a second press
+    cannot reuse the automatic name. Once the save is done the buttons are back and the name has counted up."""
+    panel, _ = build(qtbot, library)
+    release = threading.Event()
+    real_save = library.save_capture
+
+    def held_save(*args, **kwargs):
+        release.wait(10)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(library, "save_capture", held_save)
+    panel.meta.name_edit.setText("Run 3")
+    try:
+        panel.capture("A+B")
+        qtbot.waitUntil(lambda: panel.saves_pending(), timeout=10000)
+        assert panel._meta_saves
+        for button in panel.capture_buttons.values():
+            assert not button.isEnabled()
+    finally:
+        release.set()
+    until(qtbot, lambda: not panel.saves_pending())
+    for button in panel.capture_buttons.values():
+        assert button.isEnabled()
+    assert panel.meta.name_edit.text() == "Run 4"
+
+
+def test_a_failure_shows_once_in_the_status_row_and_the_status_line_stays_out(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_failed("meter refused")
+    assert panel.status_row.label.text() == "meter refused"
+    assert panel.status_label.text() == ""
+    assert panel.status_label.isHidden()
+    assert not panel.status_label.sizePolicy().retainSizeWhenHidden()
+
+
+def test_bench_capture_name_unchanged(qtbot, library):
+    """Capture all keeps today's name for its captures: the panel's label, and no notes."""
+    panel, _ = build(qtbot, library)
+    panel.meta.name_edit.setText("Typed name")
+    panel.meta.notes_edit.setText("typed notes")
+    done: list = []
+    panel.bench_capture_done.connect(lambda tag, record, reason: done.append((tag, record, reason)))
+    panel.request_bench_capture("tag-1")
+    until(qtbot, lambda: done)
+    record = done[0][1]
+    assert record is not None and record.name == "Fluke 123 A+B" and record.notes == ""
+    assert panel.meta.name_edit.text() == "Typed name"
+
+
+def test_bench_capture_does_not_count_the_name_up(qtbot, library):
+    """A Capture all capture is not the person's: even a Name field that shows its name stays as it is."""
+    panel, _ = build(qtbot, library)
+    panel.meta.name_edit.setText("Fluke 123 A+B")
+    done: list = []
+    panel.bench_capture_done.connect(lambda tag, record, reason: done.append((tag, record, reason)))
+    panel.request_bench_capture("tag-2")
+    until(qtbot, lambda: done and done[0][1] is not None)
+    assert panel.meta.name_edit.text() == "Fluke 123 A+B"
+
+
+@pytest.mark.parametrize("config", [
+    InstrumentConfig("fluke123", "fluke123", "COM6"),
+    InstrumentConfig("fluke190", "fluke190", "FAKE190"),        # four inputs: the widest action grid
+    InstrumentConfig("fluke199c", "fluke199c", "COM9"),
+], ids=["123", "190", "199C"])
+def test_controls_column_starts_at_most_360_px(qtbot, library, config):
+    """On a 1280 x 800 window, once laid out, the controls column is at most CONTROLS_MAX_W wide: the width the
+    splitter actually gives it, not the value the constructor asked for."""
+    panel, _ = build(qtbot, library, config=config)
+    panel.resize(1280, 800)
+    panel.show()
+    qtbot.waitExposed(panel)
+    qtbot.waitUntil(lambda: panel.splitter.sizes()[0] > 0, timeout=5000)
+    QApplication.processEvents()
+    assert 0 < panel.splitter.sizes()[0] <= CONTROLS_MAX_W, (config.id, panel.splitter.sizes())
+
+
+# ---- a 123's readings: the value, the time the meter keeps for it, and the dash for none ---------------
+
+def test_123_readings_show_value_with_its_time_and_dash_for_none(qtbot, library):
+    """A 123 reads by input. A reading the meter keeps a time for (TrendPlot maximum, average, minimum) shows that
+    time in brackets after its value; a reading with no value, or none sent, shows the dash."""
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.max": 2.0, "A.max_time": 12.5,
+                          "B.main": None, "B.max": None, "B.max_time": None})
+    table = panel.readings_table
+    assert table.item(0, 1).text() == "1.5"                     # A Main
+    assert table.item(2, 1).text() == "2 (at 12.5 s)"          # A Maximum, with the time the meter took it
+    assert table.item(1, 1).text() == "–"                       # A Sub: not sent at all
+    assert table.item(0, 2).text() == "–"                       # B Main: sent as None
+    assert table.item(2, 2).text() == "–"                       # B Maximum: no value, so no time either
 
 
 # ---- the TrendPlot recording -------------------------------------------------------------------------
@@ -484,8 +745,8 @@ def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
     panel, _ = real_panel
     rig.bench.failures = [DsoError("no meter on COM6")]
     panel.refresh_button.click()
-    until(qtbot, lambda: panel.status_label.text())
-    assert "no meter on COM6" in panel.status_label.text()
+    until(qtbot, lambda: "no meter on COM6" in panel.status_row.label.text())
+    assert "no meter on COM6" in panel.status_row.label.text()
     slot_state = rig.meter_status()
     assert slot_state["state"] == "error"
     panel.set_status(slot_state, ME)
@@ -495,7 +756,7 @@ def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
     assert rig.meter_status()["state"] == "error"
     panel.refresh_button.click()
     until(qtbot, lambda: "V02.04" in panel.identity_label.text(), timeout=10000)
-    until(qtbot, lambda: panel.reading_values()["A.main"] not in (None, "", "-"))
+    until(qtbot, lambda: panel.reading_values()["A.main"] not in (None, "", "–"))
     until(qtbot, lambda: "not read yet" not in panel.clock_label.text(), timeout=10000)   # its clock too
     after = rig.meter_status()
     assert after["state"] in ("open", "closed") and after["error"] is None, after
@@ -597,14 +858,19 @@ def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, li
     hbar = scroll.horizontalScrollBar()
     assert not hbar.isVisible() or hbar.maximum() == 0
     vp = scroll.viewport().rect()
-    for btn in (panel.capture_a_button, panel.capture_b_button, panel.capture_ab_button,
-                panel.minmax_check, panel.auto_set_button, panel.arm_button,
+    for btn in (panel.auto_set_button, panel.arm_button,
                 panel.force_trigger_button, panel.screenshot_button, panel.clock_button,
                 panel.keypad_button, panel.save_setup_button, panel.load_setup_button,
                 panel.meter_button):
         top_left = btn.mapTo(scroll.viewport(), QPoint(0, 0))
         bottom_right = btn.mapTo(scroll.viewport(), QPoint(btn.width() - 1, btn.height() - 1))
         assert vp.contains(top_left) and vp.contains(bottom_right), f"{btn.text()} clipped: {top_left}..{bottom_right} vs {vp}"
+    # the capture bar is above the plot, not in the controls: it fits the panel, with no scrolling
+    for btn in (panel.capture_a_button, panel.capture_b_button, panel.capture_ab_button, panel.minmax_check,
+                panel.trend_log_button):
+        top_left = btn.mapTo(panel, QPoint(0, 0))
+        bottom_right = btn.mapTo(panel, QPoint(btn.width() - 1, btn.height() - 1))
+        assert panel.rect().contains(top_left) and panel.rect().contains(bottom_right), btn.text()
 
     # Unlock keypad text is wider: panel still fits without horizontal scrollbar or clipping
     panel.keypad_button.click()
@@ -705,7 +971,7 @@ def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, libr
 
     panel.capture("B")
     assert worker.calls == []
-    assert "Input B is off" in panel.status_label.text()
+    assert "Input B is off" in panel.status_row.label.text()
     panel.capture("A+B")
     assert worker.calls == []
     assert library.list_captures() == []
@@ -717,7 +983,7 @@ def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, libr
     assert "Input A is off" in panel.capture_a_button.toolTip()
     panel.capture("A")
     assert worker.calls == []
-    assert "Input A is off" in panel.status_label.text()
+    assert "Input A is off" in panel.status_row.label.text()
 
     worker.settings.emit({"A": "off", "B": "off"})
     assert not panel.capture_a_button.isEnabled()
@@ -802,16 +1068,105 @@ def test_fluke_panel_status_line_does_not_jump_between_free_and_in_use(qtbot, li
 
     panel.set_status(free, ME)
     QApplication.processEvents()
-    free_h = panel.status_label.height()
-    free_table_y = panel.settings_table.y()
+    plot_free = panel.view.geometry()
+    bar_free = panel.status_row.geometry()
 
     panel.set_status(held, ME)
     QApplication.processEvents()
     assert "In use by notebook" in panel.status_label.text() and "since" in panel.status_label.text()
-    assert panel.status_label.height() == free_h
-    assert panel.settings_table.y() == free_table_y
+    assert panel.view.geometry() == plot_free
+    assert panel.status_row.geometry() == bar_free
 
     panel.set_status(free, ME)
     QApplication.processEvents()
-    assert panel.status_label.height() == free_h
-    assert panel.settings_table.y() == free_table_y
+    assert panel.view.geometry() == plot_free
+    assert panel.status_row.geometry() == bar_free
+
+
+# ---- the status row, the read-at header, and no duplicate Free -----------------------------------------
+
+def test_fluke_busy_shows_capturing(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.answer_captures = False                      # a capture the meter has not answered yet
+    panel.capture("A+B")
+    panel._on_busy(True)
+    assert panel.status_row.label.text() == "Capturing…"
+    assert panel.status_row.progress.maximum() == 0    # indeterminate while the meter works
+
+
+def test_fluke_busy_other_work_says_working(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_busy(True)
+    assert panel.status_row.label.text() == "Working…"
+    panel._on_busy(False)
+    assert panel.status_row.label.text() == ""
+
+
+def test_fluke_saving_says_saving(qtbot, library):
+    from .conftest import make_capture
+    panel, _ = build(qtbot, library)
+    panel._on_captured(make_capture(channels=(1, 2)), {"Instrument": "Fluke 123"}, 7)
+    assert panel.saves_pending()
+    assert panel.status_row.label.text() == "Saving capture…"
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=10000)
+
+
+def test_failure_in_status_row(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_failed("meter refused")
+    assert "meter refused" in panel.status_row.label.text()
+    assert not panel.status_row.progress.isVisible()
+
+
+def test_status_row_sits_under_the_name_row(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.status_row.parentWidget() is panel.meta.parentWidget()
+    assert panel.status_row.height() == panel.status_row.minimumHeight() == 44
+
+
+def test_read_at_label_before_and_after_a_read(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.read_at_label.text() == "Not read yet"
+    panel._on_settings({"A": "on"})
+    assert panel.read_at_label.text().startswith("Read from the meter at ")
+
+
+def test_read_at_label_wraps_and_does_not_drive_width(qtbot, library):
+    from PySide6.QtWidgets import QSizePolicy
+    panel, _ = build(qtbot, library)
+    assert panel.read_at_label.wordWrap()
+    assert panel.read_at_label.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
+
+
+def test_free_not_repeated_in_panel(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel.set_status(slot(state="closed"), ME)
+    assert panel.status_label.isHidden()               # green "Free" lives in the status bar only
+    assert not panel.status_label.sizePolicy().retainSizeWhenHidden()     # and takes no room hidden
+
+
+def test_in_use_still_shown(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel.set_status(slot(state="open", holder={"name": "notebook", "pid": 99, "kind": "client"},
+                          since=1_700_000_000.0), ME)
+    assert not panel.status_label.isHidden()
+    assert "In use by notebook" in panel.status_label.text()
+
+
+def test_override_done_clears_an_idle_failure_from_the_status_row(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel._on_failed("x")                               # idle: no busy transition, no pending request
+    assert panel.status_row.label.text() == "x"
+    worker.done.emit("override")                        # the worker's override answer, with no busy change
+    assert panel.last_failure is None
+    assert panel.status_row.label.text() == ""
+    assert panel.status_label.isHidden()
+
+
+def test_identity_clears_an_idle_failure_from_the_status_row(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel._on_failed("x")
+    assert panel.status_row.label.text() == "x"
+    worker.identity.emit(panel.identity_label.text())   # a meter that answers again clears its failure
+    assert panel.last_failure is None
+    assert panel.status_row.label.text() == ""

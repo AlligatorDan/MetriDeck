@@ -26,6 +26,9 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from freescope.desk import report  # noqa: E402
+from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
 from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.instruments_page import InstrumentsPage  # noqa: E402
@@ -528,3 +531,92 @@ def test_report_renders_four_channel_headings(tmp_path):
     for ch in (1, 2, 3, 4):
         csv = next(p for p in out.iterdir() if p.name.endswith(f"_ch{ch}.csv"))
         assert csv.read_bytes().startswith(b"time_s,volts\n")     # four per-channel CSVs
+
+
+# ---- the 190's settings and bench lane say what is not decoded -------------------------------------
+
+@pytest.fixture
+def panel_190(qtbot, library):
+    panel, _worker = build_panel(qtbot, library, FLUKE190)
+    return panel
+
+
+def test_bench_summary_undecoded(panel_190):
+    """A 190's setup is not decoded, so its bench lane says so - it does not say the settings were not read."""
+    assert panel_190.bench_summary() == "settings not decoded for this meter"
+
+
+def test_undecoded_settings_table_hidden(panel_190):
+    assert panel_190.settings_table.isHidden()
+    assert "Raw setup" in panel_190.settings_heading.text()
+
+
+def test_190_settings_note_wraps_and_does_not_widen_the_controls(qtbot, library, panel_190):
+    """The long note wraps, and its width does not drive the controls pane: the 190's controls start no wider
+    than 360 px (the limit, not the 123's width)."""
+    assert panel_190.settings_heading.wordWrap()
+    panel_190.resize(1280, 800)
+    panel_190.show()
+    qtbot.waitExposed(panel_190)
+    qtbot.waitUntil(lambda: panel_190.splitter.sizes()[0] > 0, timeout=5000)
+    QApplication.processEvents()
+    assert 0 < panel_190.splitter.sizes()[0] <= 360, panel_190.splitter.sizes()
+
+
+def test_190_capture_bar_fits_a_1280_window_without_scrolling(qtbot, library, panel_190):
+    """Five capture buttons plus Min/Max and Download recording sit in the right-hand column: the controls
+    column keeps its width, and nothing scrolls sideways at 1280 px."""
+    panel_190.resize(1280, 800)
+    panel_190.show()
+    qtbot.waitExposed(panel_190)
+    assert panel_190.primary_capture_button.text() == "Capture A+B+C+D"
+    assert panel_190.primary_capture_button.parentWidget() is panel_190.view.parentWidget()
+    assert panel_190.scroll.horizontalScrollBar().maximum() == 0
+
+
+def test_190_readings_sit_directly_under_the_settings_note(qtbot, panel_190):
+    """With no settings table, the readings follow the note, not the bottom of the controls column."""
+    panel_190.resize(900, 700)
+    panel_190.show()
+    qtbot.waitExposed(panel_190)
+    heading = panel_190.settings_heading
+    heading_bottom = heading.mapTo(panel_190, QPoint(0, heading.height())).y()
+    readings_top = panel_190.readings_table.mapTo(panel_190, QPoint(0, 0)).y()
+    action_top = panel_190.auto_set_button.mapTo(panel_190, QPoint(0, 0)).y()
+    assert heading_bottom <= readings_top < heading_bottom + 80, (heading_bottom, readings_top)
+    assert readings_top < action_top
+
+
+def test_190_refresh_through_the_real_worker_shows_source_and_unit(qtbot, library):
+    """A Series II refreshed through the real FlukeWorker on the simulated meter: each display slot's row says
+    which input it reads, and each value carries the unit the meter's own table gives for that slot."""
+    from freescope.instruments.fluke import sim190
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    meter = FlukeScopeMeter(sim190.fake_link(model="fluke190", mode="scope"))
+    worker = FlukeWorker(FLUKE190, connect=lambda *a, **kw: meter).start()
+    panel = FlukePanel(FLUKE190, library, worker)
+    qtbot.addWidget(panel)
+    try:
+        with qtbot.waitSignal(worker.done, timeout=20000):
+            panel.refresh_button.click()
+        qtbot.waitUntil(lambda: panel.readings_table.item(3, 1).text() != "", timeout=10000)
+        assert reading_rows(panel) == ["R1 · A", "R2 · B", "R3 · C", "R4 · D"]
+        assert [panel.readings_table.item(row, 1).text() for row in range(4)] == ["1 V", "2 V", "3 V", "4 V"]
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_190_panel_names_its_inputs_on_the_plot(qtbot, library):
+    """The plot names the meter's inputs before any capture: the Series II's A-D on its channel buttons
+    and in its A - B math, the two-channel model's A and B."""
+    panel, _ = build_panel(qtbot, library, FLUKE190)
+    assert panel.view.diff_button.text() == "A \u2212 B"
+    panel2, _ = build_panel(qtbot, library, FLUKE190_2CH)
+    assert panel2.view.diff_button.text() == "A \u2212 B"
+    assert panel2.view.diff_button.text() == panel.view.diff_button.text()
+    panel.view.show_capture(Capture({1: Trace(1, np.zeros(8), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
+                                     3: Trace(3, np.ones(8), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")},
+                                    True, NOW, fresh=None))
+    assert [panel.view.channel_buttons[ch].text() for ch in (1, 3)] == ["A", "C"]

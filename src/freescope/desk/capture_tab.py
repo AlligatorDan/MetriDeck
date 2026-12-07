@@ -14,6 +14,7 @@ from ..features import FEATURES
 from ..features import TRIGGER_MODES as SCPI_TRIGGER_MODES
 from ..triggers import MODE_ROWS
 from ..units import format_eng, parse_eng
+from .capture_bar import DEFAULT_NAME, STATUS_HEIGHT, next_name   # re-exported: the Hantek's tab and its tests
 from .changes import TRIGGER_MODES
 from .library import Library
 from .plot import WaveformView
@@ -29,11 +30,9 @@ WAITING = "Waiting for the scope (it is finishing another job, e.g. reading the 
 ONE_CHANNEL = "8 M is one channel only"
 READING = "Reading the settings from the scope (about 5 s)…"
 SENDING = "Sending the change to the scope…"
-DEFAULT_NAME = "Capture 1"
 FLASH_MS = 1500
 _OK_STYLE = "background-color: rgba(60, 180, 75, 90);"
 _DIFF_STYLE = "background-color: rgba(245, 166, 35, 110);"
-STATUS_HEIGHT = 44                          # the progress / message row never changes height: the plot doesn't jump
 SAVE_WAIT_MS = 60_000                       # a save is compressing a record: the window waits this long
 SLOPES = ("rise", "fall", "either")
 SWEEPS = ("auto", "normal", "single")
@@ -75,15 +74,6 @@ def advise(message: str) -> str:
 
 def _points_label(n: int) -> str:
     return points_text(n)
-
-
-def next_name(name: str) -> str:
-    """The name after `name`: 'Capture 1' -> 'Capture 2', 'run 009' -> 'run 010', 'scope' -> 'scope 2'."""
-    m = re.match(r"^(.*?)(\d+)$", name)
-    if not m:
-        return f"{name} 2" if name else DEFAULT_NAME
-    head, num = m.groups()
-    return f"{head}{int(num) + 1:0{len(num)}d}"
 
 
 def step_values(kind: str, probe: float = 1.0) -> tuple[float, ...]:

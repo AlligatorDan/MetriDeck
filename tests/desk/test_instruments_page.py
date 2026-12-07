@@ -19,6 +19,7 @@ from freescope.desk.instruments_page import (ADD_LABEL, BENCH, BENCH_LABEL, WORK
 from freescope.desk.library import Library  # noqa: E402
 from freescope.desk.plot import WaveformView  # noqa: E402
 from freescope.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
+from freescope.desk.instruments_page import LIST_WIDTH  # noqa: E402
 
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 
@@ -365,7 +366,7 @@ def test_instrument_list_is_resizable_in_a_splitter_with_narrow_default(qtbot, m
     assert splitter.indexOf(w.instrument_list) == 0 and splitter.indexOf(w.stack) == 1
     assert 110 <= w.instrument_list.minimumWidth() <= 140
     assert w.instrument_list.maximumWidth() > 200          # not fixed at 200 px
-    assert 130 <= w.instrument_list.width() <= 170         # default around 150 px
+    assert 195 <= w.instrument_list.width() <= 215         # default around 205 px
     splitter.setSizes([240, 1040])
     qtbot.wait(20)
     assert w.instrument_list.width() >= 220                # user can drag it wider
@@ -580,3 +581,21 @@ def test_status_arriving_mid_teardown_is_deferred_until_reload_finishes(qtbot, m
                     and page.widget.panels[FLUKE.id].config.port == "COM9", timeout=5000)
     assert page.widget.current() == FLUKE.id
     assert page.widget.stack.currentWidget() is page.panel(FLUKE.id)
+
+
+FLUKE199C = InstrumentConfig("fluke199c", "fluke199c", "COM8")
+
+
+def test_ordered_ids_are_the_sidebar_top_to_bottom_hantek_first(make_page):
+    page = make_page(FLUKE199C, FLUKE)                       # sorted by id this would be fluke123 first
+    assert page.widget.ordered_ids() == [HANTEK.id, FLUKE199C.id, FLUKE.id]
+
+
+def test_sidebar_is_wide_enough_and_every_row_says_its_full_name(make_page):
+    page = make_page(FLUKE199C, FLUKE)
+    assert LIST_WIDTH >= 205
+    lst = page.widget.instrument_list
+    rows = [(row, ident) for row, ident in enumerate(lst.ids()) if ident not in (BENCH, None)]
+    assert rows
+    for row, _ident in rows:                                 # before any status has arrived, too
+        assert lst.item(row).toolTip().startswith(lst.item(row).text())

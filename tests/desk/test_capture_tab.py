@@ -217,7 +217,7 @@ def test_controls_disabled_when_locked(rig):
     t = rig.tab
     assert not t.capture_button.isEnabled() and not t.live_button.isEnabled()
     assert not t.vdiv_edits[1].isEnabled() and not t.sweep_combo.isEnabled() and not t.gen_on.isEnabled()
-    rig.worker.status_changed.emit(StatusView("green", "Scope free", None, True, None, "x (PID 5)"))
+    rig.worker.status_changed.emit(StatusView("green", "Free", None, True, None, "x (PID 5)"))
     assert t.capture_button.isEnabled() and not t.vdiv_edits[1].isEnabled()
 
 

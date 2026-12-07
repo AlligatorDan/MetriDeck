@@ -322,7 +322,7 @@ def exercise(win):
             dlg.close()
 
         # 2. Verify status connects to isolated fake service and Copy diagnostics is sanitized
-        spin_until(lambda: win.desk_status.text() == "Scope free", "simulator connection")
+        spin_until(lambda: win.desk_status.text() == "Free", "simulator connection")
         win.copy_diagnostics()
         diag = QApplication.clipboard().text()
         assert "FreeScope version:" in diag

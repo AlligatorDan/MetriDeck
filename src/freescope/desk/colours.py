@@ -9,8 +9,10 @@ from __future__ import annotations
 _COLOURS = {
     "ch1": (("#f2c744", "#b8860b"), ("#f2c744", "#8a6500")),
     "ch2": (("#3fc1f5", "#0077aa"), ("#3fc1f5", "#00628c")),
+    "ch3": (("#5fd38d", "#1d8a4c"), ("#5fd38d", "#17703d")),     # a meter's C (a four-input meter)
+    "ch4": (("#ff8c69", "#c2502b"), ("#ff8c69", "#a3411f")),     # a meter's D
     "gen": (("#e070d8", "#a0309a"), ("#e070d8", "#8a2585")),
-    "green": (("#3cb44b", "#3cb44b"), ("#5cd06a", "#186a3a")),     # scope free / Live running
+    "green": (("#3cb44b", "#3cb44b"), ("#5cd06a", "#186a3a")),     # free / Live running
     "amber": (("#f5a623", "#f5a623"), ("#f5a623", "#8a5a00")),     # in use / warning
     "red": (("#dc3c3c", "#dc3c3c"), ("#ff8080", "#a8321f")),       # not running / not connected / error
 }
@@ -54,7 +56,8 @@ def muted(dark: bool) -> str:
 
 
 def trace_colours(dark: bool) -> dict[int, str]:
-    return {1: trace(1, dark), 2: trace(2, dark)}
+    """The line colour of each channel a scope or meter can have (1 to 4)."""
+    return {ch: trace(ch, dark) for ch in (1, 2, 3, 4)}
 
 
 def style(key, dark: bool) -> str:

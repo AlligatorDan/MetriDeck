@@ -192,6 +192,7 @@ class FlukeWorker(QObject):
     settings = Signal(dict)                  # the meter's settings, as its panel shows them
     setup_block = Signal(object)             # the raw setup block (Plan 1 `SetupBlock`)
     readings = Signal(dict)
+    reading_info = Signal(dict)              # for a meter that names its readings by slot: {name: (source, unit)}
     held = Signal(bool)                      # the meter's own display HOLD, as its status word says it
     clock = Signal(object)                   # the meter's own clock, as a datetime
     captured = Signal(object, dict, object)  # Capture, the settings at that moment, the caller's tag
@@ -650,7 +651,13 @@ class FlukeWorker(QObject):
             self._emit(self.readings_paused, READINGS_PAUSED)
             return
         try:
-            readings = meter.readings()
+            if meter.reads_slots:
+                # a slot meter says what each slot holds, and its unit, with the values (one acquisition)
+                found = meter.readings_with_sources()
+                self._emit(self.reading_info, {name: (r.source, r.unit) for name, r in found.items()})
+                readings = {name: r.value for name, r in found.items()}
+            else:
+                readings = meter.readings()
         except RecordingWouldStop:
             self._emit(self.readings_paused, READINGS_PAUSED)
             return

@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,8 +36,12 @@ from freescope.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
 from freescope.instruments.models import MODELS  # noqa: E402
 from freescope.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
 
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.window import MainWindow  # noqa: E402
+
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 from .test_instruments_page import StubCaptureTab  # noqa: E402
+from .test_window import GREEN, StubWorker, add_meters  # noqa: E402
 
 FLUKE199C = InstrumentConfig("fluke199c", "fluke199c", "COM9")
 PAUSED = "Readings paused: TrendPlot is recording, and reading would stop it"
@@ -102,8 +108,8 @@ def test_the_199c_panel_shows_two_readings_and_its_five_decoded_settings(qtbot, 
     panel, _port, worker = rig("scope")
     refresh(qtbot, panel, worker)
     rows = [panel.readings_table.item(row, 0).text() for row in range(panel.readings_table.rowCount())]
-    assert rows == ["R1", "R2"]
-    assert panel.reading_values()["R1"] not in ("", "-")
+    assert rows == ["R1 · A", "R2 · A"]          # each slot's row names its source once the meter says it
+    assert panel.reading_values()["R1"] not in ("", "–")
     assert len(panel.setting_values()) == 5
     assert panel.last_failure is None
 
@@ -163,7 +169,7 @@ def test_readings_come_back_once_the_meter_stops_recording(qtbot, rig):
     port.recording = False                       # the person stopped the recording at the meter
     refresh(qtbot, panel, worker)
     assert panel.paused_label.isHidden()
-    assert panel.reading_values()["R1"] not in ("", "-")
+    assert panel.reading_values()["R1"] not in ("", "–")
 
 
 # ---- "Download recording" on a 199C ------------------------------------------------------------------
@@ -275,6 +281,17 @@ def test_the_download_button_is_available_on_a_199c_before_any_refresh(qtbot, ri
     """Review I1: the download asks the meter itself at download time, so the button needs no earlier Refresh
     to say whether a recording exists - it is available as soon as the meter is connected."""
     panel, _port, _worker = rig("scope")
+    assert panel.trend_log_button.isEnabled()
+
+
+def test_199c_download_recording_is_in_the_capture_bar(qtbot, rig):
+    """Task 4: the Download recording button sits in the capture bar with the capture buttons, on the plot's
+    side of the panel and not in the controls, and it stays enabled as it was (the meter is free, a log folder
+    is set)."""
+    panel, _port, _worker = rig("scope")
+    assert panel.trend_log_button.parentWidget() is panel.primary_capture_button.parentWidget()
+    assert panel.trend_log_button.parentWidget() is panel.view.parentWidget()
+    assert not panel.scroll.widget().isAncestorOf(panel.trend_log_button)
     assert panel.trend_log_button.isEnabled()
 
 
@@ -487,18 +504,35 @@ def test_a_held_override_is_released_at_once_when_the_download_is_declined(qtbot
 
 # ---- a Refresh on a recording 199C sends no QS, QM, QW or QP (final review I1, ruling P17) ---------------------
 
-def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings_paused(qtbot, rig):
+def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings_paused(qtbot, rig, monkeypatch):
     """The Refresh checks the recording with IS first and then asks for nothing that would end it: no QS for the
     settings, no QM or QW for the readings, no QP. The settings view says why it has no table, in the words the
-    readings use, with no error dialog; nothing the Refresh sent ended the recording."""
-    panel, port, worker = rig("trend")
+    readings use, with no error dialog; nothing the Refresh sent ended the recording. The header keeps the time of
+    the last successful read: the paused Refresh does not stamp it again (the clock here is controlled, so a wrong
+    re-stamp would show 10:05:00, not the same second)."""
+    from freescope.desk import fluke_panel as fluke_panel_module
+    now = [datetime(2026, 12, 7, 10, 0, 0)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0]
+
+    monkeypatch.setattr(fluke_panel_module, "datetime", Clock)
+    panel, port, worker = rig("trend_stopped")
+    refresh(qtbot, panel, worker)                       # a successful read at 10:00:00
+    assert panel.read_at_label.text() == "Read from the meter at 10:00:00"
+    port.recording = True                               # the person started a TrendPlot after that read
+    now[0] = datetime(2026, 12, 7, 10, 5, 0)
+    mark = len(port.log)
     refresh(qtbot, panel, worker)
-    sent = [line for line in port.log if line.split(" ")[0] in ("QS", "QM", "QW", "QP")]
+    sent = [line for line in port.log[mark:] if line.split(" ")[0] in ("QS", "QM", "QW", "QP")]
     assert sent == []
     assert port.stopped_by is None and port.recording
     assert not panel.settings_paused_label.isHidden()
     assert panel.settings_paused_label.text() == SETTINGS_PAUSED
     assert panel.last_failure is None
+    assert panel.read_at_label.text() == "Read from the meter at 10:00:00"
 
 
 def test_a_refresh_on_a_199c_that_stops_recording_reads_its_settings_again(qtbot, rig):
@@ -642,3 +676,97 @@ def test_readings_that_pause_stop_showing_the_numbers_read_before(qtbot, rig):
     assert panel.paused_label.text() == PAUSED
     after = [panel.readings_table.item(row, 1).text() for row in range(panel.readings_table.rowCount())]
     assert after == ["" for _ in shown], after
+
+
+# ---- wording that follows the meter: its registers, its raw setup, its bench summary ----------------
+
+@pytest.fixture
+def panel_199c(qtbot, library):
+    panel = FlukePanel(FLUKE199C, library, StubFlukeWorker(FLUKE199C))
+    qtbot.addWidget(panel)
+    return panel
+
+
+def test_register_wording_follows_profile(qtbot, library, panel_199c):
+    """The 199C has 15 setup registers and the 123 has 10: each meter's own count, in the tooltip of its Meter
+    button (the Clear memories prompt is built from the same count)."""
+    assert "15 setup registers" in panel_199c.meter_button.toolTip()
+    panel123 = FlukePanel(InstrumentConfig("fluke123", "fluke123", "COM6"), library,
+                          StubFlukeWorker("fluke123"))
+    qtbot.addWidget(panel123)
+    assert "10 setup registers" in panel123.meter_button.toolTip()
+
+
+def test_raw_setup_title_names_meter(panel_199c):
+    panel_199c._on_setup_block(SimpleNamespace(raw=b"\x00", text="", nodes=()))
+    assert panel_199c._raw_dialog.windowTitle() == "Fluke 199C setup, as the meter sent it"
+
+
+def test_space_on_199c_panel_uses_guarded_capture(qtbot, tmp_path):
+    """Space on a 199C's page emits the same capture request its own button does: the window calls no meter."""
+    hantek = StubWorker()
+    win = MainWindow(DeskConfig(path=tmp_path / "cfg.json"), hantek, make_fluke_worker=StubFlukeWorker)
+    qtbot.addWidget(win)
+    add_meters(win, FLUKE199C)
+    hantek.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE199C.id)
+    panel = win.instruments_page.panels[FLUKE199C.id]
+    asked = []
+    panel._ask_capture.connect(lambda *args: asked.append(args))
+    win.capture_action.trigger()
+    assert len(asked) == 1
+    assert asked[0][0] == panel._capture_channels[panel._combo_label]
+    assert "capture" not in hantek.calls
+
+
+def test_space_on_a_recording_199c_with_the_real_worker_sends_no_query_that_stops_it(qtbot, tmp_path):
+    """The window's Space action on a 199C whose TrendPlot is recording, with the REAL FlukeWorker on the
+    simulated meter: the recording goes on (`stopped_by` is None) and the action sends no QS, QM, QW or QP
+    (an IS is allowed). The routing test above pins which request the action makes; this one pins what the
+    meter receives."""
+    link = sim199c.fake_link(mode="trend")
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    workers: list[FlukeWorker] = []
+
+    def make_worker(instrument):
+        worker = FlukeWorker(instrument, connect=lambda *a, **kw: meter).start()
+        workers.append(worker)
+        return worker
+
+    hantek = StubWorker()
+    win = MainWindow(DeskConfig(path=tmp_path / "cfg.json"), hantek, make_fluke_worker=make_worker)
+    qtbot.addWidget(win)
+    panel = None
+    try:
+        add_meters(win, FLUKE199C)
+        hantek.status_changed.emit(GREEN)
+        win.instruments_page.select(FLUKE199C.id)
+        panel = win.instruments_page.panels[FLUKE199C.id]
+        asked: list[tuple] = []
+        panel._ask_capture.connect(lambda *args: asked.append(args))
+        mark = len(port.log)
+        win.capture_action.trigger()
+        qtbot.waitUntil(lambda: not panel.capture_in_progress(), timeout=20000)
+        assert len(asked) == 1, "the Space action did not reach the panel's worker"
+        sent = [line for line in port.log[mark:] if line.split(" ")[0] in ("QS", "QM", "QW", "QP")]
+        assert sent == []
+        assert port.stopped_by is None and port.recording
+    finally:
+        for worker in workers:
+            assert worker.shutdown(5.0) is True
+        if panel is not None:
+            panel.shutdown()
+
+
+def test_slot_panel_shows_source_and_unit(panel_199c):
+    panel_199c._on_reading_info({"R1": ("A", "V"), "R2": ("B", "Hz")})
+    panel_199c._on_readings({"R1": 0.699, "R2": 1000.0})
+    assert panel_199c.reading_values() == {"R1": "0.699 V", "R2": "1000 Hz"}
+    assert panel_199c.readings_table.item(0, 0).text() == "R1 · A"
+
+
+def test_slot_panel_without_sources_keeps_plain_slot_names(panel_199c):
+    panel_199c._on_readings({"R1": None, "R2": 2.0})
+    assert panel_199c.reading_values() == {"R1": "–", "R2": "2"}
+    assert panel_199c.readings_table.item(0, 0).text() == "R1"

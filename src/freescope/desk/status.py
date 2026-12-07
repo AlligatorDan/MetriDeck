@@ -48,7 +48,7 @@ def view(status: dict | None, me_pid: int) -> StatusView:
     if status.get("usb") == "error":
         return StatusView("red", "Scope not connected", holder, False, SCOPE_DOWN, locked)
     if holder is None:
-        return StatusView("green", "Scope free", None, True, None, locked)
+        return StatusView("green", FREE, None, True, None, locked)
     name = holder.get("name", "?")
     text = f"In use by {name} (PID {holder.get('pid', '?')})"
     if holder.get("since") is not None:

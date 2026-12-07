@@ -553,12 +553,13 @@ def _setting(settings: dict, key: str):
         return None
 
 
-def channel_label(ch: int, settings: dict | None, *, unit: str = "V") -> str:
+def channel_label(ch: int, settings: dict | None, *, unit: str = "V", name: str | None = None) -> str:
     """'CH1 (V) · 2 V/div · DC' (just 'CH1 (V)' when the settings are unknown).
 
-    A capture that names its inputs, and a trace that is not in volts, say so: 'A (A) · DC'."""
+    A capture that names its inputs, and a trace that is not in volts, say so: 'A (A) · DC'. `name` (the
+    view's own name for the channel) wins over the settings' name."""
     s = settings or {}
-    parts = [_channel_header(short_channel_label(ch, s, unit=unit), unit)]
+    parts = [_channel_header(name or short_channel_label(ch, s, unit=unit), unit)]
     vdiv = _setting(s, f":CHANnel{ch}:SCALe")
     if vdiv is not None:
         parts.append(f"{eng(vdiv, 'V')}/div")
@@ -580,10 +581,9 @@ def capture_title(name: str | None, cap: Capture, settings: dict | None = None) 
     bits.append(f"{points(cap.points)} points")
     if first is not None:
         bits.append(f"{eng(first.srate, 'Sa/s')}")
-    if is_fluke_settings(settings):
-        bits.append(_local_timestamp(cap))
-    elif cap.fresh is not True:
+    if not is_fluke_settings(settings) and cap.fresh is not True:
         bits.append(cap.freshness_label)
+    bits.append(_local_timestamp(cap))
     return " · ".join(bits)
 
 
@@ -677,6 +677,7 @@ class WaveformView(QWidget):
         self._traces: dict[int, Trace] = {}
         self._envelope: dict[int, tuple[float, float]] = {}    # the whole record's min and max per channel
         self._settings: dict = {}
+        self._channel_names: dict[int, str] = {1: "CH1", 2: "CH2"}   # what a capture's settings do not name
         self._emphasis: int | None = None
         self._hidden_channels: set[int] = set()
         self.channel_buttons: dict[int, QPushButton] = {}
@@ -736,7 +737,7 @@ class WaveformView(QWidget):
         self._math_sep.setFixedWidth(9)
         self._math_sep.hide()
         self._math_label = QLabel("Math:")
-        self.diff_button = QPushButton("CH1 \u2212 CH2")
+        self.diff_button = QPushButton(self._diff_label(False))
         self.diff_button.setCheckable(True)
         self.diff_button.setChecked(False)
         self.diff_button.toggled.connect(self._on_diff_toggled)
@@ -870,7 +871,7 @@ class WaveformView(QWidget):
     def _style_channel_buttons(self) -> None:
         for ch, btn in self.channel_buttons.items():
             accent = self.colours.get(ch, self._fg)
-            text_col = colours.text(ch, self._dark) if ch in (1, 2) else self._fg
+            text_col = colours.text(ch, self._dark) if ch in self.colours else self._fg
             btn.setStyleSheet(_check_button_style(self._dark, accent, text_col))
 
     def _style_diff_buttons(self) -> None:
@@ -898,9 +899,25 @@ class WaveformView(QWidget):
         f = self._diff_flipped if flipped is None else flipped
         u1 = self._traces[1].unit if 1 in self._traces else "V"
         u2 = self._traces[2].unit if 2 in self._traces else "V"
-        n1 = short_channel_label(1, self._settings, unit=u1)
-        n2 = short_channel_label(2, self._settings, unit=u2)
+        n1 = self._channel_name(1, u1)
+        n2 = self._channel_name(2, u2)
         return f"{n2} \u2212 {n1}" if f else f"{n1} \u2212 {n2}"
+
+    def set_channel_names(self, names: dict[int, str]) -> None:
+        """The names of the channels a capture's settings do not name (a meter's inputs: A to D)."""
+        self._channel_names = {int(ch): str(name) for ch, name in names.items()}
+        self._sync_channel_buttons()
+        self._sync_diff_buttons()
+        self._label_axes()
+        self._update_readout()
+
+    def _channel_name(self, ch: int, unit: str = "V") -> str:
+        """'CH1' or 'A': an explicit label in the settings, a Fluke capture's inputs A and B, else the names
+        set for this view (CH1 and CH2 on a scope)."""
+        explicit = str(self._settings.get(f"Channel {ch} label") or "").strip()
+        if explicit or (ch in (1, 2) and is_fluke_settings(self._settings)):
+            return short_channel_label(ch, self._settings, unit=unit)
+        return self._channel_names.get(ch, f"CH{ch}")
 
     def channel_visible(self, ch: int) -> bool:
         return ch not in self._hidden_channels
@@ -962,7 +979,7 @@ class WaveformView(QWidget):
                 self._channel_buttons_layout.addWidget(btn)
                 self.channel_buttons[ch] = btn
         for ch, btn in self.channel_buttons.items():
-            name = short_channel_label(ch, self._settings, unit=self._traces[ch].unit)
+            name = self._channel_name(ch, self._traces[ch].unit)
             btn.setText(name)
             btn.setToolTip(f"Show or hide {name}")
             btn.blockSignals(True)
@@ -1027,32 +1044,62 @@ class WaveformView(QWidget):
             if self.diff_curve is not None:
                 self.diff_curve.setVisible(False)
 
+    def _names_header(self, chs: list[int]) -> str:
+        """'A, C, D (V)': the channels' names with their shared unit (each with its own when units differ)."""
+        units = {self._traces[ch].unit for ch in chs}
+        if len(units) == 1:
+            return _channel_header(", ".join(self._channel_name(ch) for ch in chs), units.pop())
+        return ", ".join(_channel_header(self._channel_name(ch, self._traces[ch].unit), self._traces[ch].unit)
+                         for ch in chs)
+
     def _label_axes(self) -> None:
         diff_shown = self._diff_active()
         ch1_shown = 1 in self._traces and self.channel_visible(1)
         ch2_shown = 2 in self._traces and self.channel_visible(2)
-        for ch, side in _AXIS.items():
+        # the left axis carries CH1 and every channel above 2 (they share its view); the right one CH2
+        left_chs = [ch for ch in sorted(self._traces) if ch != 2 and self.channel_visible(ch)]
+        right_chs = [2] if ch2_shown else []
+        for side, chs in (("left", left_chs), ("right", right_chs)):
             ax = self.plot.getAxis(side)
-            shown = ch in self._traces and self.channel_visible(ch)
-            if ch == 1 and not shown and diff_shown and self._diff_trace is not None:
+            if side == "left" and not ch1_shown and diff_shown and self._diff_trace is not None:
                 dc = diff_colour(self._dark)
                 ax.setStyle(showValues=True)
+                if chs:                                            # 'C, D (V) · A − B': the others stay named
+                    ax.setLabel(f"{self._names_header(chs)} · {self._diff_label()}", color=self._fg)
+                    ax.setPen(pg.mkPen(self._fg))
+                    ax.setTextPen(pg.mkPen(self._fg))
+                    continue
                 ax.setLabel(_channel_header(self._diff_label(), self._diff_trace.unit), color=dc)
                 ax.setPen(pg.mkPen(self._fg))
                 ax.setTextPen(pg.mkPen(dc))
                 continue
-            unit = self._traces[ch].unit if ch in self._traces else "V"
-            ax.setStyle(showValues=shown)
-            ax.setLabel(channel_label(ch, self._settings, unit=unit) if shown else "",
-                        color=self.colours.get(ch, self._fg) if shown else self._fg)
+            if not chs:
+                ax.setStyle(showValues=False)
+                ax.setLabel("", color=self._fg)
+                ax.setPen(pg.mkPen(self._fg))                      # the grid follows the axis pen: keep it neutral
+                ax.setTextPen(pg.mkPen(self._fg))
+                continue
+            if len(chs) == 1:
+                ch = chs[0]
+                unit = self._traces[ch].unit
+                if ch in (1, 2):                                   # V/div and coupling: CH1 and CH2 alone
+                    text = channel_label(ch, self._settings, unit=unit, name=self._channel_name(ch, unit))
+                else:
+                    text = _channel_header(self._channel_name(ch, unit), unit)
+                colour = self.colours.get(ch, self._fg)
+            else:                                                  # 'A, C, D (V)'
+                text = self._names_header(chs)
+                colour = self._fg
+            ax.setStyle(showValues=True)
+            ax.setLabel(text, color=colour)
             ax.setPen(pg.mkPen(self._fg))                          # the grid follows the axis pen: keep it neutral
-            ax.setTextPen(pg.mkPen(self.colours.get(ch, self._fg) if shown else self._fg))
-            if ch in self.curves:                                  # the trace's name follows the capture too
-                self.curves[ch].opts["name"] = short_channel_label(ch, self._settings, unit=unit)
+            ax.setTextPen(pg.mkPen(colour))
+        for ch, curve in self.curves.items():                      # the trace's name follows the capture too
+            curve.opts["name"] = self._channel_name(ch, self._traces[ch].unit if ch in self._traces else "V")
         if self.diff_curve is not None:
             self.diff_curve.opts["name"] = self._diff_label()
-        # one horizontal grid: left axis when CH1 or diff is shown (or nothing is), else CH2
-        left_active = ch1_shown or diff_shown
+        # one horizontal grid: left axis when a channel on it or the diff is shown (or nothing is), else CH2
+        left_active = bool(left_chs) or diff_shown       # C and D share the left axis too
         grid_ch = 1 if left_active or not ch2_shown else 2
         self.plot.getAxis("left").setGrid(int(0.25 * 255) if grid_ch == 1 else False)
         self.plot.getAxis("right").setGrid(int(0.25 * 255) if grid_ch == 2 else False)
@@ -1191,7 +1238,8 @@ class WaveformView(QWidget):
             view = self._views.get(ch, self._views[1])
             curve = self.curves.get(ch)
             if curve is None:
-                curve = _PeakPlotDataItem(pen=pg.mkPen(self.colours.get(ch, "#888888"), width=1), name=f"CH{ch}",
+                curve = _PeakPlotDataItem(pen=pg.mkPen(self.colours.get(ch, "#888888"), width=1),
+                                          name=self._channel_name(ch, tr.unit),
                                           connect="finite")
                 curve.setDownsampling(auto=True, method="peak")
                 curve.setClipToView(True)
@@ -1253,24 +1301,31 @@ class WaveformView(QWidget):
         return env
 
     def _scale_vertical(self, channels: tuple[int, ...] = (1, 2)) -> None:
-        """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions."""
+        """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions.
+        Channels above 2 share the left view, so a change to one rescales CH1's side."""
         diff_shown = self._diff_active()
-        for ch in channels:
+        for ch in dict.fromkeys(1 if c > 2 else c for c in channels):
             side = _AXIS.get(ch)
             if side is None:
                 continue
             ax, vb, tr = self.plot.getAxis(side), self._views[ch], self._traces.get(ch)
             ch_shown = tr is not None and self.channel_visible(ch)
             left_with_diff = (ch == 1 and diff_shown)
-            if not ch_shown and not left_with_diff:
+            extra = [c for c in sorted(self._traces) if c > 2 and self.channel_visible(c)] if ch == 1 else []
+            if not ch_shown and not left_with_diff and not extra:
                 ax.setTicks(None)
                 continue
-            rng = division_range(tr, self._settings) if tr is not None and not self.fitted else None
+            rng = (division_range(tr, self._settings)
+                   if tr is not None and not self.fitted and (ch_shown or left_with_diff) else None)
             if rng is None:                             # fitted, or the scale is unknown
                 ax.setTicks(None)
                 envs: list[tuple[float, float]] = []
                 if ch_shown:
                     env = self._fit_envelope(ch, tr)
+                    if env is not None:
+                        envs.append(env)
+                for c in extra:
+                    env = self._fit_envelope(c, self._traces[c])
                     if env is not None:
                         envs.append(env)
                 if left_with_diff and self._diff_trace is not None and len(self._diff_trace.volts):
@@ -1462,7 +1517,7 @@ class WaveformView(QWidget):
             self._clear_readout()
             return
         col_list: list[tuple[int | str, str, str]] = [
-            (ch, short_channel_label(ch, self._settings, unit=tr.unit), tr.unit)
+            (ch, self._channel_name(ch, tr.unit), tr.unit)
             for ch, tr in sorted(self._traces.items())
             if self.channel_visible(ch)
         ]

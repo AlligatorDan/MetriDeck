@@ -10,7 +10,7 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtGui import QPalette  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QPlainTextEdit, QPushButton  # noqa: E402
 
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
@@ -74,7 +74,7 @@ class StubWorker(QObject):
     def shutdown(self): self.calls.append("shutdown")
 
 
-GREEN = StatusView("green", "Scope free", None, True, None, None)
+GREEN = StatusView("green", "Free", None, True, None, None)
 HOLDER = {"name": "pytest", "pid": 4242, "kind": "client"}
 AMBER = StatusView("amber", "In use by pytest (PID 4242)", HOLDER, False, "waiting for pytest",
                    "pytest (PID 4242)")
@@ -90,6 +90,53 @@ def made(qtbot, tmp_path):
     qtbot.addWidget(win)
     yield win, w, cfg
     apply_dark(QApplication.instance())
+
+
+def test_open_keeps_the_opened_record_selected_while_saves_come_in(made, qtbot):
+    """A record opened from the Library stays selected when captures are saved; the first row keeps meaning
+    the latest saved capture, and follows each save."""
+    win, w, _cfg = made
+    picked = win.library.save_capture(make_capture(), name="picked", settings={})
+    opened = win.library.save_capture(make_capture(), name="opened", settings={})
+    win.analyse_tab.refresh()
+    win.lister.wait()
+    combo = win.analyse_tab.capture_combo
+    i = next(i for i in range(combo.count()) if combo.itemData(i) is not None and combo.itemData(i).npz == picked.npz)
+    combo.setCurrentIndex(i)
+    combo.activated.emit(i)
+    win._on_open_external(opened)
+    win.lister.wait()
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    assert combo.currentIndex() > 0 and combo.currentData().npz == opened.npz
+    assert combo.itemText(0) == "Latest saved capture"        # nothing saved yet: row 0 is not the opened one
+    for _ in range(2):
+        with qtbot.waitSignal(win.capture_tab.capture_saved):
+            w.captured.emit(make_capture(), {}, False)
+        win.lister.wait()
+        qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    assert combo.currentIndex() > 0 and combo.currentData().npz == opened.npz
+    assert combo.itemData(0).npz == win.latest_saved.npz
+    assert win.latest_saved.name in combo.itemText(0)
+
+
+def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):
+    from freescope.desk.library import Library
+
+    win, w, _cfg = made
+    outside = Library(tmp_path / "elsewhere").save_capture(make_capture(), name="outside", settings={})
+    win._on_open_external(outside)
+    win.lister.wait()
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    combo = win.analyse_tab.capture_combo
+    assert combo.itemText(0) == "Latest saved capture"
+    assert combo.itemText(1) == "Opened – outside"
+    assert combo.currentIndex() == 1 and combo.currentData().npz == outside.npz
+    with qtbot.waitSignal(win.capture_tab.capture_saved):
+        w.captured.emit(make_capture(), {}, False)
+    win.lister.wait()
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    assert combo.currentIndex() == 1 and combo.currentData().npz == outside.npz
+    assert combo.itemText(1) == "Opened – outside"
 
 
 def test_dark_by_default(made):
@@ -210,7 +257,7 @@ def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
     win.show()
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
-    assert win.desk_status.text() == "Scope free" and win.desk_status.color() == "green"
+    assert win.desk_status.text() == "Free" and win.desk_status.color() == "green"
     free = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM6", "state": "closed", "error": None,
             "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
     held = dict(free, state="open", holder={"name": "notebook", "pid": 99, "kind": "client"})
@@ -448,17 +495,20 @@ def test_fit_and_scope_view_act_on_the_visible_plot(made, monkeypatch):
     assert seen == ["analyse"]
 
 
-def test_hantek_actions_only_on_the_hantek_page(made):
+def test_instrument_actions_follow_the_page_shown(made):
+    """Capture and Read settings act on the Hantek's page or a meter's page; Live is the Hantek's only; nothing
+    starts from the bench view or from another outer tab."""
     win, worker, _ = made
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
-    actions = win._hantek_actions
-    assert any("Read settings" in a.text() for a in actions), \
-        "Ctrl+Shift+R would start a 25 s scope read while a meter is showing"
+    actions = (win.capture_action, win.read_action, win.live_action)
+    assert any("Read settings" in a.text() for a in actions)
     assert all(a.isEnabled() for a in actions)
-    for select in (FLUKE.id, BENCH):                    # another instrument: no scope keys, no scope menu
-        win.instruments_page.select(select)
-        assert not any(a.isEnabled() for a in actions), select
+    win.instruments_page.select(FLUKE.id)
+    assert win.capture_action.isEnabled() and win.read_action.isEnabled()
+    assert not win.live_action.isEnabled()
+    win.instruments_page.select(BENCH)                  # the bench view: no instrument keys at all
+    assert not any(a.isEnabled() for a in actions)
     win.instruments_page.select("hantek")
     assert all(a.isEnabled() for a in actions)
     for tab in (win.analyse_tab, win.report_tab, win.library_tab):      # or on another outer tab
@@ -466,6 +516,82 @@ def test_hantek_actions_only_on_the_hantek_page(made):
         assert not any(a.isEnabled() for a in actions), tab
     win.tabs.setCurrentWidget(win.instruments_page)
     assert all(a.isEnabled() for a in actions)
+
+
+def test_space_captures_on_the_meter_page(made):
+    """Space on a meter's page asks that meter's own panel for its capture; the scope's worker hears nothing."""
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE.id)
+    panel = win.instruments_page.panels[FLUKE.id]
+    asked = []
+    panel._ask_capture.connect(lambda *args: asked.append(args))
+    scope_before = worker.calls.count("capture")
+    win.capture_action.trigger()
+    assert len(asked) == 1, "the panel did not ask its worker for a capture"
+    assert worker.calls.count("capture") == scope_before, "the Hantek worker received a capture"
+
+
+def test_space_captures_the_one_input_that_is_on(made):
+    """A 123 with input A off: A+B is off, so Space takes B through the panel's own B button, and nothing else."""
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE.id)
+    panel = win.instruments_page.panels[FLUKE.id]
+    asked = []
+    panel._ask_capture.connect(lambda *args: asked.append(args))
+    panel.worker.settings.emit({"A": "off", "B": "on"})
+    win.capture_action.trigger()
+    assert [args[0] for args in asked] == ["B"]
+    panel.worker.settings.emit({"A": "off", "B": "off"})
+    win.capture_action.trigger()
+    assert len(asked) == 1                              # both inputs off: nothing is asked
+
+
+def test_space_does_nothing_on_the_bench(made):
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(BENCH)
+    assert not win.capture_action.isEnabled()
+    before = worker.calls.count("capture")
+    win.capture_action.trigger()
+    assert worker.calls.count("capture") == before
+
+
+def test_ctrl_shift_r_refreshes_the_meter_shown(made):
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE.id)
+    panel = win.instruments_page.panels[FLUKE.id]
+    refreshes = []
+    panel.refresh_button.clicked.connect(lambda: refreshes.append(1))
+    scope_before = worker.calls.count("read_settings")
+    win.read_action.trigger()
+    assert refreshes == [1]
+    assert worker.calls.count("read_settings") == scope_before
+
+
+def test_l_stays_hantek_only(made):
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE.id)
+    assert not win.live_action.isEnabled()
+    win.live_action.trigger()
+    assert not win.capture_tab.live_button.isChecked()
+
+
+def test_shortcut_dialog_says_which_page_the_keys_act_on(made, qtbot):
+    win, *_ = made
+    dlg = win.show_shortcuts()
+    qtbot.addWidget(dlg)
+    text = dlg.findChild(QPlainTextEdit).toPlainText()
+    assert ("Space and Ctrl+Shift+R act on the instrument page that is showing; L (Live) is the Hantek's only. "
+            "Nothing starts from the All instruments page.") in text
 
 
 def test_a_meter_panel_reloads_when_its_entry_changes(made):
@@ -585,7 +711,7 @@ def test_status_bar_states(made):
     win.register_settings_control(set_btn)
     sb = win.desk_status
     w.status_changed.emit(GREEN)
-    assert sb.text() == "Scope free" and sb.color() == "green"
+    assert sb.text() == "Free" and sb.color() == "green"
     assert scope_btn.isEnabled() and set_btn.isEnabled()
     assert not sb.ask_button.isVisible() and not sb.override_button.isVisible()
     w.status_changed.emit(AMBER)
@@ -597,7 +723,7 @@ def test_status_bar_states(made):
     assert not sb.ask_button.isVisible()
     w.status_changed.emit(RED_USB)                 # recoverable too: the next capture reconnects
     assert sb.color() == "red" and scope_btn.isEnabled()
-    w.status_changed.emit(StatusView("green", "Scope free", None, True, None, "x (PID 5)"))
+    w.status_changed.emit(StatusView("green", "Free", None, True, None, "x (PID 5)"))
     assert scope_btn.isEnabled() and scope_btn.toolTip() == ""
     assert not set_btn.isEnabled() and set_btn.toolTip() == "settings locked by x (PID 5)"
 
@@ -645,12 +771,12 @@ def test_capture_progress_and_failed(made):
     assert win.desk_status.text() == "Capturing… 25 %"
     w.captured.emit(make_capture(), {}, False)
     w.capture_finished.emit(True, "")
-    assert win.desk_status.text() == "Scope free"
+    assert win.desk_status.text() == "Free"
     w.progress.emit(100, 100)
     w.failed.emit("boom")
     assert win.statusBar().currentMessage() == "boom"
     w.capture_finished.emit(False, "boom")
-    assert win.desk_status.text() == "Scope free"
+    assert win.desk_status.text() == "Free"
 
 
 def test_close_saves_geometry_and_shuts_down(made):
@@ -1080,3 +1206,17 @@ def test_desk_status_bar_keeps_height_when_buttons_toggle(made, qtbot):
     assert win.centralWidget().height() == central_h
     assert win.statusBar().height() == bar_h
     assert win.desk_status.height() == desk_h
+
+
+def test_bench_status_follows_sidebar_order(made, qtbot):
+    win, worker, _ = made
+    win.show()
+    fluke199c = InstrumentConfig("fluke199c", "fluke199c", "COM8")
+    add_meters(win, FLUKE, fluke199c)                        # the list: 123, 199C; a service-only 190 comes after
+    slot = {"id": "fluke190", "model": "fluke190", "port": "COM9", "state": "closed", "error": None,
+            "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
+    worker.service_status.emit({"instruments": {"fluke190": slot}, "usb": "ok", "holder": None, "clients": []})
+    qtbot.waitUntil(lambda: "fluke190" in win.instruments_page.panels, timeout=5000)
+    win.instruments_page.select(BENCH)
+    text = win._shown_status().text
+    assert text.index("Fluke 199C") < text.index("Fluke 190")
