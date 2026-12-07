@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -499,30 +500,35 @@ def test_a_held_override_is_released_at_once_when_the_download_is_declined(qtbot
 
 # ---- a Refresh on a recording 199C sends no QS, QM, QW or QP (final review I1, ruling P17) ---------------------
 
-def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings_paused(qtbot, rig):
+def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings_paused(qtbot, rig, monkeypatch):
     """The Refresh checks the recording with IS first and then asks for nothing that would end it: no QS for the
     settings, no QM or QW for the readings, no QP. The settings view says why it has no table, in the words the
-    readings use, with no error dialog; nothing the Refresh sent ended the recording."""
-    panel, port, worker = rig("trend")
+    readings use, with no error dialog; nothing the Refresh sent ended the recording. The header keeps the time of
+    the last successful read: the paused Refresh does not stamp it again (the clock here is controlled, so a wrong
+    re-stamp would show 10:05:00, not the same second)."""
+    from freescope.desk import fluke_panel as fluke_panel_module
+    now = [datetime(2026, 12, 7, 10, 0, 0)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0]
+
+    monkeypatch.setattr(fluke_panel_module, "datetime", Clock)
+    panel, port, worker = rig("trend_stopped")
+    refresh(qtbot, panel, worker)                       # a successful read at 10:00:00
+    assert panel.read_at_label.text() == "Read from the meter at 10:00:00"
+    port.recording = True                               # the person started a TrendPlot after that read
+    now[0] = datetime(2026, 12, 7, 10, 5, 0)
+    mark = len(port.log)
     refresh(qtbot, panel, worker)
-    sent = [line for line in port.log if line.split(" ")[0] in ("QS", "QM", "QW", "QP")]
+    sent = [line for line in port.log[mark:] if line.split(" ")[0] in ("QS", "QM", "QW", "QP")]
     assert sent == []
     assert port.stopped_by is None and port.recording
     assert not panel.settings_paused_label.isHidden()
     assert panel.settings_paused_label.text() == SETTINGS_PAUSED
     assert panel.last_failure is None
-
-
-def test_a_paused_refresh_keeps_the_last_read_time_in_the_header(qtbot, rig):
-    """A successful read stamps the header; a Refresh that then finds the recording running keeps that stamp."""
-    panel, port, worker = rig("trend_stopped")
-    refresh(qtbot, panel, worker)
-    read_at = panel.read_at_label.text()
-    assert read_at.startswith("Read from the meter at ")
-    port.recording = True                               # the person started a TrendPlot after that read
-    refresh(qtbot, panel, worker)
-    assert not panel.settings_paused_label.isHidden()
-    assert panel.read_at_label.text() == read_at
+    assert panel.read_at_label.text() == "Read from the meter at 10:00:00"
 
 
 def test_a_refresh_on_a_199c_that_stops_recording_reads_its_settings_again(qtbot, rig):
