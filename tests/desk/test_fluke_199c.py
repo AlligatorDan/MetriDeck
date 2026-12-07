@@ -717,3 +717,43 @@ def test_space_on_199c_panel_uses_guarded_capture(qtbot, tmp_path):
     assert len(asked) == 1
     assert asked[0][0] == panel._capture_channels[panel._combo_label]
     assert "capture" not in hantek.calls
+
+
+def test_space_on_a_recording_199c_with_the_real_worker_sends_no_query_that_stops_it(qtbot, tmp_path):
+    """The window's Space action on a 199C whose TrendPlot is recording, with the REAL FlukeWorker on the
+    simulated meter: the recording goes on (`stopped_by` is None) and the action sends no QS, QM, QW or QP
+    (an IS is allowed). The routing test above pins which request the action makes; this one pins what the
+    meter receives."""
+    link = sim199c.fake_link(mode="trend")
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    workers: list[FlukeWorker] = []
+
+    def make_worker(instrument):
+        worker = FlukeWorker(instrument, connect=lambda *a, **kw: meter).start()
+        workers.append(worker)
+        return worker
+
+    hantek = StubWorker()
+    win = MainWindow(DeskConfig(path=tmp_path / "cfg.json"), hantek, make_fluke_worker=make_worker)
+    qtbot.addWidget(win)
+    panel = None
+    try:
+        add_meters(win, FLUKE199C)
+        hantek.status_changed.emit(GREEN)
+        win.instruments_page.select(FLUKE199C.id)
+        panel = win.instruments_page.panels[FLUKE199C.id]
+        asked: list[tuple] = []
+        panel._ask_capture.connect(lambda *args: asked.append(args))
+        mark = len(port.log)
+        win.capture_action.trigger()
+        qtbot.waitUntil(lambda: not panel.capture_in_progress(), timeout=20000)
+        assert len(asked) == 1, "the Space action did not reach the panel's worker"
+        sent = [line for line in port.log[mark:] if line.split(" ")[0] in ("QS", "QM", "QW", "QP")]
+        assert sent == []
+        assert port.stopped_by is None and port.recording
+    finally:
+        for worker in workers:
+            assert worker.shutdown(5.0) is True
+        if panel is not None:
+            panel.shutdown()
