@@ -273,6 +273,27 @@ def test_clock_is_shown_and_sync_marked_only_when_the_meter_is_off(qtbot, librar
     assert panel.clock_button.styleSheet() == ""
 
 
+def test_clock_mark_boundary_is_strictly_more_than_clock_off_s(qtbot, library, monkeypatch):
+    """Amber only when the meter is MORE than CLOCK_OFF_S (60 s) off: exactly 60 s is not marked, 61 s is."""
+    from freescope.desk import fluke_panel as fp
+
+    fixed = datetime(2026, 12, 6, 10, 0, 0)
+
+    class _FixedDatetime:
+        @staticmethod
+        def now():
+            return fixed
+
+    monkeypatch.setattr("freescope.desk.fluke_panel.datetime", _FixedDatetime)
+    assert fp._clock_off(fixed - timedelta(seconds=60)) == ""
+    assert fp._clock_off(fixed - timedelta(seconds=61)) != ""
+    panel, _ = build(qtbot, library)
+    panel._on_clock(fixed - timedelta(seconds=60))
+    assert panel.clock_button.styleSheet() == ""
+    panel._on_clock(fixed - timedelta(seconds=61))
+    assert "color" in panel.clock_button.styleSheet()
+
+
 def test_one_clock_button(qtbot, library):
     panel, _ = build(qtbot, library)
     assert panel.clock_button is panel.sync_clock_button

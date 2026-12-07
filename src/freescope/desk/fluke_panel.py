@@ -41,6 +41,7 @@ POWER_ON_TIP = ("A meter that is off cannot be reached through the FreeScope ser
 NO_METER = "not read yet"
 DOWNLOAD_QUESTION = "Downloading stops the meter's TrendPlot recording. Download anyway?"   # a 199C, while it records
 MISSING = "–"                       # a value the meter did not give (en dash)
+CAPTURE_COLUMNS = 3                 # capture buttons to a row in the controls column
 
 
 def _number(value: float | None) -> str:
@@ -57,7 +58,7 @@ def _reading(value: float | None, at: float | None) -> str:
 def _clock_off(then: datetime) -> str:
     """How far the meter's clock is from this PC, in words a person can act on."""
     seconds = abs((datetime.now() - then).total_seconds())
-    if seconds < CLOCK_OFF_S:
+    if seconds <= CLOCK_OFF_S:          # off by more than CLOCK_OFF_S is what is worth a word (and the amber mark)
         return ""
     if seconds < 5400:
         return f"{seconds / 60:.0f} minutes"
@@ -208,6 +209,9 @@ class FlukePanel(QWidget):
         self.settings_paused_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.settings_paused_label.hide()
         self.settings_heading = QLabel("Settings")
+        self.settings_heading.setTextFormat(Qt.PlainText)
+        self.settings_heading.setWordWrap(True)     # the 190's note is long: it wraps, and does not widen the pane
+        self.settings_heading.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.settings_table = self._table(0, ("Setting", "Value"))
         if not self.model.decodable_setup:
             # no decoded setup to show, so no empty table: the heading says why, and Raw setup shows the bytes
@@ -281,20 +285,18 @@ class FlukePanel(QWidget):
         controls.addLayout(row)
         controls.addWidget(self.settings_heading)
         controls.addWidget(self.settings_table, 1)
-        if not self.model.decodable_setup:
-            controls.addStretch(1)                  # no table to fill the space: the readings sit under it
         controls.addWidget(QLabel("Readings"))
         controls.addWidget(self.readings_table)
         clock_row = QHBoxLayout()
         clock_row.addWidget(self.clock_label, 1)
         clock_row.addWidget(self.clock_button)
         controls.addLayout(clock_row)
-        capture = QGridLayout()
-        for column, button in enumerate(self.capture_buttons.values()):
-            capture.addWidget(button, 0, column)
-        span = max(len(self.capture_buttons), 3)
-        capture.addWidget(self.minmax_check, 1, 0, 1, span)
-        capture.addWidget(self.trend_log_button, 2, 0, 1, span)
+        capture = QGridLayout()             # three to a row: a four-input meter's six buttons would widen the pane
+        for index, button in enumerate(self.capture_buttons.values()):
+            capture.addWidget(button, index // CAPTURE_COLUMNS, index % CAPTURE_COLUMNS)
+        rows = -(-len(self.capture_buttons) // CAPTURE_COLUMNS)
+        capture.addWidget(self.minmax_check, rows, 0, 1, CAPTURE_COLUMNS)
+        capture.addWidget(self.trend_log_button, rows + 1, 0, 1, CAPTURE_COLUMNS)
         controls.addLayout(capture)
         actions = QGridLayout()
         actions.addWidget(self.auto_set_button, 0, 0)
@@ -306,6 +308,8 @@ class FlukePanel(QWidget):
         actions.addWidget(self.save_setup_button, 2, 0)
         actions.addWidget(self.load_setup_button, 2, 1)
         controls.addLayout(actions)
+        if not self.model.decodable_setup:
+            controls.addStretch(1)      # no settings table to fill the column: the spare room goes below the controls
         box = QWidget()
         box.setLayout(controls)
         scroll = QScrollArea()

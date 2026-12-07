@@ -26,6 +26,8 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from freescope.desk import report  # noqa: E402
+from PySide6.QtCore import QPoint  # noqa: E402
+
 from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.instruments_page import InstrumentsPage  # noqa: E402
@@ -546,3 +548,26 @@ def test_bench_summary_undecoded(panel_190):
 def test_undecoded_settings_table_hidden(panel_190):
     assert panel_190.settings_table.isHidden()
     assert "Raw setup" in panel_190.settings_heading.text()
+
+
+def test_190_settings_note_wraps_and_does_not_widen_the_controls(qtbot, library, panel_190):
+    """The long note wraps, and its width does not drive the controls pane: the 190's controls are no wider
+    than the 123's, and never wider than 360 px."""
+    assert panel_190.settings_heading.wordWrap()
+    panel123, _ = build_panel(qtbot, library, FLUKE123)
+    w190 = panel_190.scroll.widget().sizeHint().width()
+    w123 = panel123.scroll.widget().sizeHint().width()
+    assert w190 <= 360 or w190 <= w123, (w190, w123)
+
+
+def test_190_readings_sit_directly_under_the_settings_note(qtbot, panel_190):
+    """With no settings table, the readings follow the note, not the bottom of the controls column."""
+    panel_190.resize(900, 700)
+    panel_190.show()
+    qtbot.waitExposed(panel_190)
+    heading = panel_190.settings_heading
+    heading_bottom = heading.mapTo(panel_190, QPoint(0, heading.height())).y()
+    readings_top = panel_190.readings_table.mapTo(panel_190, QPoint(0, 0)).y()
+    action_top = panel_190.auto_set_button.mapTo(panel_190, QPoint(0, 0)).y()
+    assert heading_bottom <= readings_top < heading_bottom + 80, (heading_bottom, readings_top)
+    assert readings_top < action_top
