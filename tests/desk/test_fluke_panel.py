@@ -1288,7 +1288,7 @@ def test_removing_a_math_channel_with_stored_analyses_asks_first(qtbot, library,
     assert json.loads(record.sidecar.read_text(encoding="utf-8")).get("analyses") == []
 
 
-def test_math_edit_while_a_second_capture_saves_rewrites_only_the_shown_one(qtbot, library, tmp_path, monkeypatch):
+def test_math_edit_while_a_second_capture_saves_rewrites_the_shown_one_and_the_new_one_follows_the_setup(qtbot, library, tmp_path, monkeypatch):
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     first, = capture_and_wait(qtbot, panel, library, 1)
     release = threading.Event()
@@ -1304,7 +1304,10 @@ def test_math_edit_while_a_second_capture_saves_rewrites_only_the_shown_one(qtbo
     until(qtbot, lambda: not panel.saves_pending())
     by_name = {r.name: r for r in library.list_captures()}
     assert sidecar_math(by_name[first.name]) == [SUB]
-    assert sidecar_math(by_name["Second"]) == [MUL]       # one edit, one sidecar
+    # the new capture is shown with the device's setup, and its file says so (the setup is the page's truth)
+    assert sidecar_math(by_name["Second"]) == [SUB]
+    assert panel.view.math() == [SUB]
+    assert device_math.get(FLUKE.id) == [SUB]
 
 
 def test_math_rewrite_keeps_an_analysis_added_since_the_page_read_its_record(qtbot, library, tmp_path):

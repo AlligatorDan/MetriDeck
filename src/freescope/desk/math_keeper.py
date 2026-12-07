@@ -67,28 +67,33 @@ class MathKeeper:
 
     def show(self, capture, record=None) -> None:
         """The page now shows `capture`: a saved record's, or (no record) a live frame / an unsaved capture."""
+        if capture is not self.capture:
+            self._shown_task = None             # another capture on show: an edit no longer waits for that save
         self.capture, self.record = capture, record
-        if record is not None or capture is None:
+        if record is not None:
             self._shown_task = None
 
     def forget(self) -> None:
         self.capture = self.record = self._shown_task = None
 
     def saved(self, task, record, capture, shown: bool) -> None:
-        """A save finished. `shown`: the page now shows this capture because of it. A frame that was already
-        on show (a saved Live frame) is shown too."""
+        """A save finished. `shown`: the page now shows this capture because of it; a frame that was already
+        on show (a saved Live frame) is shown too. A shown record ends with the device's current setup. A
+        record no longer shown still gets the edit that was made while it was (held against its save)."""
         if task in self._tasks:
             self._tasks.remove(task)
         pending = self._pending.pop(task, None)
         displayed = shown or capture is self.capture
-        if not displayed:
+        if displayed:
+            if shown:
+                self.show(capture, record)
+            elif record is not None:
+                self.record, self._shown_task = record, None
+        if record is None:
             return
-        if shown:
-            self.show(capture, record)
-        elif record is not None:
-            self.record, self._shown_task = record, None
-        if pending is not None and record is not None and record.math != pending:
-            self._rewrite(pending)
+        target = self._last if displayed else pending
+        if target is not None and record.math != target:
+            self._rewrite(target, record, capture)
 
     # ---- an edit through the math bar ----------------------------------------------------------------
     def _on_changed(self, new: list) -> None:
@@ -105,7 +110,7 @@ class MathKeeper:
         self._last = new
         self._store(new)
         if self.record is not None:
-            self._rewrite(new)
+            self._rewrite(new, self.record, self.capture)
         elif self._shown_task is not None:
             self._pending[self._shown_task] = new
         elif self.capture is None and self._tasks:
@@ -121,8 +126,7 @@ class MathKeeper:
             entries = self.record.analyses
         return sum(1 for e in entries if isinstance(e, dict) and e.get("channel") == mid)
 
-    def _rewrite(self, math: list[dict]) -> None:
-        rec, cap = self.record, self.capture
+    def _rewrite(self, math: list[dict], rec, cap) -> None:
         try:
             self.library.set_math(rec, math, refresh=lambda entries: refresh_math_entries(entries, math, cap))
         except Exception as e:  # noqa: BLE001 - the page says so and keeps the device's setup

@@ -1230,6 +1230,11 @@ def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
     sub = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
     add_meters(win, FLUKE)
     meter = win.instruments_page.panels[FLUKE.id]
+    shared = win.device_math
+    assert win.capture_tab.math_keeper._device_math is shared      # the very same object everywhere
+    assert meter.math_keeper._device_math is shared
+    assert win.log_worker._math_for.__self__ is shared
+    assert win.instruments_page._device_math is shared
     for view, device in ((win.capture_tab.view, "hantek"), (meter.view, FLUKE.id)):
         new = [mul]
         view.set_math(new)

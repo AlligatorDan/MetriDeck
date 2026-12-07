@@ -865,3 +865,25 @@ def test_math_not_saved_shows_in_the_page_error_line(qtbot, tmp_path):
     assert tab.error_label.text().startswith("Math not saved to ") and tab.error_label.text().endswith("locked")
     assert not tab.error_label.isHidden()
     assert win.device_math.get("hantek") == [MUL]
+
+
+def test_math_edit_on_a_frame_is_applied_when_its_save_lands_after_a_newer_frame(qtbot, tmp_path, monkeypatch):
+    import threading
+    win, worker = _hantek_with_live_frame(qtbot, tmp_path)
+    tab = win.capture_tab
+    release = threading.Event()
+    real = tab.library.save_capture
+    monkeypatch.setattr(tab.library, "save_capture", lambda *a, **k: (release.wait(10), real(*a, **k))[1])
+    tab.live_button.click()
+    tab._on_live_frame(make_capture(), {}, tab._live_session)       # frame A is shown
+    try:
+        tab.save_frame_button.click()
+        tab.view.set_math([MUL])                                    # the edit is made on A ...
+        tab.view.math_changed.emit([MUL])
+        tab._on_live_frame(make_capture(), {}, tab._live_session)   # ... then frame B replaces it on screen
+    finally:
+        release.set()
+    with qtbot.waitSignal(tab.capture_saved, timeout=10000):
+        pass
+    rec, = tab.library.list_captures()
+    assert rec.math == [MUL]                                        # A's own save still got it

@@ -1194,6 +1194,7 @@ def test_lane_shows_record_math_read_only(qtbot, desk):
 def test_hantek_lane_pairs_the_saved_waveform_with_its_own_math(qtbot, desk):
     tab, mul = desk.tab, {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
     tab.view.set_math([mul])
+    tab.view.math_changed.emit([mul])
     desk.bench.capture_button.click()
     desk.wait_for_manifest()
     lane = desk.bench.lanes[HANTEK.id]
