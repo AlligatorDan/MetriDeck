@@ -587,6 +587,27 @@ def test_190_readings_sit_directly_under_the_settings_note(qtbot, panel_190):
     assert readings_top < action_top
 
 
+def test_190_refresh_through_the_real_worker_shows_source_and_unit(qtbot, library):
+    """A Series II refreshed through the real FlukeWorker on the simulated meter: each display slot's row says
+    which input it reads, and each value carries the unit the meter's own table gives for that slot."""
+    from freescope.instruments.fluke import sim190
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    meter = FlukeScopeMeter(sim190.fake_link(model="fluke190", mode="scope"))
+    worker = FlukeWorker(FLUKE190, connect=lambda *a, **kw: meter).start()
+    panel = FlukePanel(FLUKE190, library, worker)
+    qtbot.addWidget(panel)
+    try:
+        with qtbot.waitSignal(worker.done, timeout=20000):
+            panel.refresh_button.click()
+        qtbot.waitUntil(lambda: panel.readings_table.item(3, 1).text() != "", timeout=10000)
+        assert reading_rows(panel) == ["R1 · A", "R2 · B", "R3 · C", "R4 · D"]
+        assert [panel.readings_table.item(row, 1).text() for row in range(4)] == ["1 V", "2 V", "3 V", "4 V"]
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
 def test_190_panel_names_its_inputs_on_the_plot(qtbot, library):
     """The plot names the meter's inputs before any capture: the Series II's A-D on its channel buttons
     and in its A - B math, the two-channel model's A and B."""

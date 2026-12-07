@@ -496,6 +496,22 @@ def test_controls_column_starts_at_most_360_px(qtbot, library, config):
     assert 0 < panel.splitter.sizes()[0] <= CONTROLS_MAX_W, (config.id, panel.splitter.sizes())
 
 
+# ---- a 123's readings: the value, the time the meter keeps for it, and the dash for none ---------------
+
+def test_123_readings_show_value_with_its_time_and_dash_for_none(qtbot, library):
+    """A 123 reads by input. A reading the meter keeps a time for (TrendPlot maximum, average, minimum) shows that
+    time in brackets after its value; a reading with no value, or none sent, shows the dash."""
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.max": 2.0, "A.max_time": 12.5,
+                          "B.main": None, "B.max": None, "B.max_time": None})
+    table = panel.readings_table
+    assert table.item(0, 1).text() == "1.5"                     # A Main
+    assert table.item(2, 1).text() == "2 (at 12.5 s)"          # A Maximum, with the time the meter took it
+    assert table.item(1, 1).text() == "–"                       # A Sub: not sent at all
+    assert table.item(0, 2).text() == "–"                       # B Main: sent as None
+    assert table.item(2, 2).text() == "–"                       # B Maximum: no value, so no time either
+
+
 # ---- the TrendPlot recording -------------------------------------------------------------------------
 
 
