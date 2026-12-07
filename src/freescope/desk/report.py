@@ -222,10 +222,12 @@ def _write_columns(path: Path, header: str, columns: list[np.ndarray]) -> None:
 
 
 def _csv_line(fields: list[str]) -> str:
-    """One CSV header line, quoted as the csv module quotes it ('value_m,s' stays one field)."""
+    """One CSV header record, quoted as the csv module quotes it: a field with a comma, quote, CR or LF stays
+    one field. The writer's terminator is CRLF (both characters count as special, so both get quoted); only
+    that trailing terminator is stripped."""
     buf = io.StringIO()
-    csv.writer(buf, lineterminator="").writerow(fields)
-    return buf.getvalue()
+    csv.writer(buf, lineterminator="\r\n").writerow(fields)
+    return buf.getvalue()[:-2]
 
 
 def trace_csv_header(trace: Trace) -> str:
