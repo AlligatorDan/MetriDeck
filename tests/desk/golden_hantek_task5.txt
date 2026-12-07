@@ -6,7 +6,7 @@
 left=CH1 (V) · 2 V/div · DC
 right=CH2 (V) · 500 mV/div
 bottom=Time, 0 = trigger
-title=bench · 4 k points · 1 MSa/s
+title=bench · 4 k points · 1 MSa/s · 2026-11-18 09:30:15
 curves=CH1, CH2
 readout=Δt = 799.8 µs (1/Δt = 1.25 kHz)   A = -399.9 µs, B = 399.9 µs   CH1 ΔV = 5 V (A 0 V, B 5 V)   CH2 ΔV = 1.176 V (A -587.8 mV, B 587.8 mV)
 

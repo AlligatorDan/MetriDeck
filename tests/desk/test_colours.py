@@ -11,8 +11,8 @@ def test_spec_values():
     assert [c.text(k, True) for k in KEYS] == ["#f2c744", "#3fc1f5", "#e070d8", "#5cd06a", "#f5a623", "#ff8080"]
     assert [c.text(k, False) for k in KEYS] == ["#8a6500", "#00628c", "#8a2585", "#186a3a", "#8a5a00", "#a8321f"]
     assert c.text(1, True) == "#f2c744" and c.trace(2, False) == "#0077aa"
-    assert c.trace_colours(True) == {1: "#f2c744", 2: "#3fc1f5"}
-    assert c.trace_colours(False) == {1: "#b8860b", 2: "#0077aa"}
+    assert c.trace_colours(True) == {1: "#f2c744", 2: "#3fc1f5", 3: "#5fd38d", 4: "#ff8c69"}
+    assert c.trace_colours(False) == {1: "#b8860b", 2: "#0077aa", 3: "#1d8a4c", 4: "#c2502b"}
 
 
 def test_contrast_maths():
@@ -56,8 +56,21 @@ def test_styles():
 
 
 def test_unknown_channel_is_grey():
-    assert c.trace(3, True) == c.GREY and c.text(3, False) == c.muted(False)
+    assert c.trace(5, True) == c.GREY and c.text(5, False) == c.muted(False)
 
 
 def test_malformed_key_is_grey():
     assert c.trace([1], True) == c.GREY and c.text({"a": 1}, False) == c.muted(False)
+
+
+def test_four_trace_colours_distinct():
+    for dark in (True, False):
+        colours = c.trace_colours(dark)
+        assert set(colours) == {1, 2, 3, 4}
+        assert len(set(colours.values())) == 4 and c.GREY not in colours.values()
+
+
+@pytest.mark.parametrize("dark", [True, False])
+def test_channel_3_and_4_text_readable_on_window(dark):
+    for ch in (3, 4):
+        assert c.contrast(c.text(ch, dark), c.WINDOW[dark]) >= 4.5, ch

@@ -571,3 +571,17 @@ def test_190_readings_sit_directly_under_the_settings_note(qtbot, panel_190):
     action_top = panel_190.auto_set_button.mapTo(panel_190, QPoint(0, 0)).y()
     assert heading_bottom <= readings_top < heading_bottom + 80, (heading_bottom, readings_top)
     assert readings_top < action_top
+
+
+def test_190_panel_names_its_inputs_on_the_plot(qtbot, library):
+    """The plot names the meter's inputs before any capture: the Series II's A-D on its channel buttons
+    and in its A - B math, the two-channel model's A and B."""
+    panel, _ = build_panel(qtbot, library, FLUKE190)
+    assert panel.view.diff_button.text() == "A \u2212 B"
+    panel2, _ = build_panel(qtbot, library, FLUKE190_2CH)
+    assert panel2.view.diff_button.text() == "A \u2212 B"
+    assert panel2.view.diff_button.text() == panel.view.diff_button.text()
+    panel.view.show_capture(Capture({1: Trace(1, np.zeros(8), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
+                                     3: Trace(3, np.ones(8), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")},
+                                    True, NOW, fresh=None))
+    assert [panel.view.channel_buttons[ch].text() for ch in (1, 3)] == ["A", "C"]

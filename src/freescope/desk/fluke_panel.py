@@ -319,6 +319,7 @@ class FlukePanel(QWidget):
         self.scroll = scroll
 
         self.view = WaveformView()
+        self.view.set_channel_names({n: letter for n, letter in enumerate(self._inputs, start=1)})
         self.view.set_empty_text(f"{self.display} on {config.port}: capture {', '.join(self._inputs)} "
                                  f"or {self._combo_label}.")
         split = QSplitter(Qt.Horizontal)

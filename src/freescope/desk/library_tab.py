@@ -262,7 +262,7 @@ class LibraryTab(QWidget):
         self.captures_table.setHorizontalHeaderLabels(CAPTURE_HEADERS)
         self.captures_table.horizontalHeaderItem(4).setToolTip(
             "Panel reading for reference. The settings at acquisition may differ.")
-        self.captures_table.setIconSize(QSize(24, 10))          # two channel swatches, the same width on every row
+        self.captures_table.setIconSize(QSize(48, 10))          # up to four channel swatches, the same width on every row
         self._dark = True                                       # the theme (apply_theme)
         self.captures_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.captures_table.setSelectionMode(QAbstractItemView.SingleSelection)

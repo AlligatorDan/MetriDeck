@@ -1521,3 +1521,67 @@ def test_deep_record_decimation_bounded_time_and_memory(qtbot):
     assert tm_band < 64.0, f"_band_data tracemalloc peaked at {tm_band:.1f} MiB"
     assert t_disp < 20.0, f"_display_data took {t_disp:.2f} s"
     assert t_band < 20.0, f"_band_data took {t_band:.2f} s"
+
+
+# ---- channel names, four channels, one title format (GUI consistency task 3) -------------------------
+
+def _four_channel_capture(a_volts: float = 1.0, c_volts: float = 5.0, *, visible=(1, 2, 3, 4)) -> Capture:
+    """A ±a V on channel 1 and ±c V on channel 3 (the Fluke 190's C), with channels 2 and 4 as 0.5 V sines."""
+    srate = 1e6
+    t = np.arange(400) / srate
+    sine = np.sin(2 * np.pi * 1e4 * t)
+    traces = {1: Trace(1, a_volts * sine, srate, 0.0, 0.0),
+              2: Trace(2, 0.5 * sine, srate, 0.0, 0.0),
+              3: Trace(3, c_volts * sine, srate, 0.0, 0.0),
+              4: Trace(4, 0.5 * sine, srate, 0.0, 0.0)}
+    return Capture({ch: traces[ch] for ch in visible}, True, datetime(2026, 12, 6, 10, 0, 0))
+
+
+def test_empty_meter_plot_names_inputs(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    assert v.diff_button.text() == "CH1 \u2212 CH2"            # the Hantek's names until told otherwise
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    assert v.diff_button.text() == "A \u2212 B"
+
+
+def test_channel_names_reach_buttons_and_flipped_diff(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture())
+    assert [v.channel_buttons[ch].text() for ch in (1, 2, 3, 4)] == ["A", "B", "C", "D"]
+    v.diff_button.click()
+    v.flip_button.click()
+    assert v.diff_button.text() == "B \u2212 A"
+
+
+def test_fit_includes_c_and_d(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(600, 400)
+    v.show()
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture(a_volts=1.0, c_volts=5.0))
+    v.fit()
+    lo, hi = v._views[1].viewRange()[1]
+    assert lo <= -5 and hi >= 5
+
+
+def test_left_axis_names_shared_channels(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture(visible=(1, 2, 3, 4)))
+    v.set_channel_visible(2, False)
+    assert v.plot.getAxis("left").labelText.startswith("A, C, D (V)")
+    assert v.plot.getAxis("right").labelText == ""
+    v.set_channel_visible(3, False)
+    v.set_channel_visible(4, False)
+    assert v.plot.getAxis("left").labelText.startswith("A (V)")
+
+
+def test_title_has_timestamp_for_hantek():
+    from freescope.desk.plot import capture_title
+    cap = Capture({1: Trace(1, np.zeros(10), 1e6, 1.0, 0.0)}, True)
+    assert capture_title("Capture 1", cap, {}).endswith(f"{cap.timestamp.astimezone():%Y-%m-%d %H:%M:%S}")

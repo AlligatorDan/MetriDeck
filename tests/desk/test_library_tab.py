@@ -387,7 +387,7 @@ def test_channels_column_has_swatches(rig):
     rig.tab.refresh()
     rig.win.lister.wait()
     t = rig.tab.captures_table
-    assert t.iconSize() == QSize(24, 10)
+    assert t.iconSize() == QSize(48, 10)            # room for four channel swatches
     row = {t.item(r, 1).text(): r for r in range(t.rowCount())}
     col = lt.CHANNELS_COL
     both = t.item(row["both"], col)
