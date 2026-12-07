@@ -887,3 +887,25 @@ def test_math_edit_on_a_frame_is_applied_when_its_save_lands_after_a_newer_frame
         pass
     rec, = tab.library.list_captures()
     assert rec.math == [MUL]                                        # A's own save still got it
+
+
+def test_math_edit_with_nothing_shown_does_not_follow_a_save_that_ends_off_screen(qtbot, tmp_path, monkeypatch):
+    import threading
+    win, worker = _hantek_with_live_frame(qtbot, tmp_path)
+    tab = win.capture_tab
+    release = threading.Event()
+    real = tab.library.save_capture
+    monkeypatch.setattr(tab.library, "save_capture", lambda *a, **k: (release.wait(10), real(*a, **k))[1])
+    try:
+        worker.captured.emit(make_capture(), {}, False)             # a first capture; its save is held
+        tab.view.set_math([MUL])                                    # edited with an empty plot
+        tab.view.math_changed.emit([MUL])
+        tab.live_button.click()
+        tab._on_live_frame(make_capture(), {}, tab._live_session)   # a Live frame takes the plot
+    finally:
+        release.set()
+    with qtbot.waitSignal(tab.capture_saved, timeout=10000):
+        pass
+    rec, = tab.library.list_captures()
+    assert rec.math == []                                           # never shown: the edit only changed the setup
+    assert win.device_math.get("hantek") == [MUL]

@@ -113,8 +113,6 @@ class MathKeeper:
             self._rewrite(new, self.record, self.capture)
         elif self._shown_task is not None:
             self._pending[self._shown_task] = new
-        elif self.capture is None and self._tasks:
-            self._pending[self._tasks[-1]] = new    # nothing shown yet: the capture about to be
 
     def _stored_on(self, mid: str) -> int:
         """Stored analyses on `mid` in the shown capture's sidecar, read now (not as the page last saw it)."""

@@ -1247,5 +1247,7 @@ def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
     assert win.log_worker._math_for(FLUKE.id) == [sub] and win.log_worker._math_for("hantek") == [mul]
     # a panel built later (the list reloaded) starts from the device's setup
     add_meters(win, FLUKE, InstrumentConfig("fluke123b", "fluke123", "COM7"))
+    for panel in win.instruments_page.panels.values():
+        assert panel.math_keeper._device_math is shared         # every page, the new panels too
     assert win.instruments_page.panels[FLUKE.id].view.math() == [sub]
     assert win.instruments_page.panels["fluke123b"].view.math() == []
