@@ -130,7 +130,8 @@ def test_entry_without_math_keeps_its_keys():
 
 def test_refresh_math_entries():
     cap = make_capture()
-    e_m1 = analyses.entry(analyses.run(_math_trace(M1_MUL, cap), "measurements", {}), channel="M1", math=M1_MUL)
+    e_m1 = analyses.entry(analyses.run(_math_trace(M1_MUL, cap), "measurements", {}), channel="M1", math=M1_MUL,
+                          math_inputs=analyses.math_inputs_for("M1", [M1_MUL]))
     e_ch = analyses.entry(analyses.run(cap.channel(1), "measurements", {}))
     same = analyses.refresh_math_entries([e_m1, e_ch], [M1_MUL], cap)
     assert same[0] is e_m1 and same[1] is e_ch
@@ -150,7 +151,7 @@ def test_refresh_reruns_a_dependant_of_a_changed_definition():
     defs = [M1_MUL, M2_INT]
     tr = evaluate(parse_defs(defs), dict(cap.traces))["M2"]
     e_m2 = analyses.entry(analyses.run(tr, "measurements", {}), channel="M2", math=M2_INT,
-                          math_inputs=[M1_MUL])
+                          math_inputs=analyses.math_inputs_for("M2", [M1_MUL, M2_INT]))
     out = analyses.refresh_math_entries([e_m2], [M1_ADD, M2_INT], cap)
     assert out[0]["math"] == M2_INT and out[0]["math_inputs"] == [M1_ADD]
     assert out[0]["summary"] != e_m2["summary"]
@@ -161,9 +162,34 @@ def test_refresh_gives_a_dependant_of_a_removed_definition_an_error():
     cap = make_capture()
     tr = evaluate(parse_defs([M1_MUL, M2_INT]), dict(cap.traces))["M2"]
     e_m2 = analyses.entry(analyses.run(tr, "measurements", {}), channel="M2", math=M2_INT,
-                          math_inputs=[M1_MUL])
+                          math_inputs=analyses.math_inputs_for("M2", [M1_MUL, M2_INT]))
     out = analyses.refresh_math_entries([e_m2], [M2_INT], cap)
     assert len(out) == 1 and out[0]["channel"] == "M2"
     assert out[0]["error"] and "M1" in out[0]["error"]
     assert out[0]["math_inputs"] == []
     assert analyses.refresh_math_entries([e_m2], [M1_MUL, M2_INT], cap) == [e_m2]
+
+
+def test_refresh_reruns_a_math_entry_saved_without_its_snapshot():
+    """An entry made without `math_inputs` is of unknown age: M1 removed -> its error; kept -> re-run once."""
+    cap = make_capture()
+    e_m2 = analyses.entry(analyses.run(evaluate(parse_defs([M1_MUL, M2_INT]), dict(cap.traces))["M2"],
+                                       "measurements", {}), channel="M2", math=M2_INT)
+    assert "math_inputs" not in e_m2
+    removed = analyses.refresh_math_entries([e_m2], [M2_INT], cap)
+    assert removed[0]["error"] and "M1" in removed[0]["error"]
+    kept = analyses.refresh_math_entries([e_m2], [M1_MUL, M2_INT], cap)
+    assert kept[0] is not e_m2 and kept[0]["summary"] == e_m2["summary"]
+    assert kept[0]["math_inputs"] == analyses.math_inputs_for("M2", [M1_MUL, M2_INT])
+
+
+def test_unrelated_edit_leaves_a_snapshotted_entry_untouched():
+    cap = make_capture()
+    m3 = {"id": "M3", "expr": {"op": "neg", "args": [{"ch": 1}]}}
+    before = [M1_MUL, M2_INT]
+    tr = evaluate(parse_defs(before), dict(cap.traces))["M2"]
+    e_m2 = analyses.entry(analyses.run(tr, "measurements", {}), channel="M2", math=M2_INT,
+                          math_inputs=analyses.math_inputs_for("M2", before))
+    e_ch = analyses.entry(analyses.run(cap.channel(1), "measurements", {}))
+    out = analyses.refresh_math_entries([e_ch, e_m2], before + [m3], cap)
+    assert out[0] is e_ch and out[1] is e_m2

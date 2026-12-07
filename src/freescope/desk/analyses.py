@@ -150,7 +150,8 @@ def entry(result: AnalysisResult, *, channel: int | str | None = None, math: dic
           math_inputs: list[dict] | None = None) -> dict:
     """The sidecar form of a result (JSON-serialisable). `channel` overrides the result's (a math id such as
     "M1" for a math channel); `math` is the definition the result was made from, and `math_inputs` the
-    definitions of the math channels it is built on (transitively), both kept with the entry."""
+    definitions of the math channels it is built on (see `math_inputs_for`), both kept with the entry.
+    A math entry should always carry `math_inputs`: one without it is re-run by `refresh_math_entries`."""
     out = {"tool": result.tool, "channel": result.channel if channel is None else channel,
            "params": dict(result.params), "summary": dict(result.summary), "error": result.error,
            "time": datetime.now().astimezone().isoformat(timespec="seconds")}
@@ -188,9 +189,10 @@ def rerun(e: dict, capture: Capture, math: list[dict] = ()) -> AnalysisResult:
     return run(capture.channel(int(e["channel"])), e["tool"], dict(e.get("params") or {}))
 
 
-def _math_inputs(mid: str, defs: list[MathDef]) -> list[dict]:
-    """The definitions of every math channel `mid` is built on, directly or through others (ids not defined
-    are left out: they show as "needs Mk" when evaluated)."""
+def math_inputs_for(mid: str, math: list[dict]) -> list[dict]:
+    """The definitions of every math channel `mid` is built on, directly or through others, in the form
+    `refresh_math_entries` compares (sorted by id). Ids not defined are left out: they show as "needs Mk"."""
+    defs = parse_defs(list(math))
     by_id = {d.id: d for d in defs}
     seen: set[str] = set()
     stack = [mid]
@@ -211,8 +213,7 @@ def refresh_math_entries(entries: list, math: list[dict], capture: Capture) -> l
     dropped. An entry is re-run and kept with the new snapshot when its own definition or the definitions it
     is built on (directly or through other math channels) differ from the stored ones - so a dependant of a
     changed or removed definition is re-run too. The rest (input channels included) are untouched, in order."""
-    defs = parse_defs(list(math))
-    current = {d.id: to_json([d])[0] for d in defs}
+    current = {d.id: to_json([d])[0] for d in parse_defs(list(math))}
     out = []
     for e in entries:
         if not (isinstance(e, dict) and _is_math(e.get("channel"))):
@@ -221,8 +222,9 @@ def refresh_math_entries(entries: list, math: list[dict], capture: Capture) -> l
         mid = e["channel"]
         if mid not in current:
             continue
-        inputs = _math_inputs(mid, defs)
-        if e.get("math") == current[mid] and e.get("math_inputs", []) == inputs:
+        inputs = math_inputs_for(mid, math)
+        # a math entry saved without its snapshot is of unknown age: it is re-run once
+        if "math_inputs" in e and e.get("math") == current[mid] and e["math_inputs"] == inputs:
             out.append(e)
         else:
             out.append(entry(rerun(e, capture, math), channel=mid, math=current[mid], math_inputs=inputs))
