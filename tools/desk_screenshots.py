@@ -121,6 +121,10 @@ def main() -> int:
                 panel.capture_ab_button.click()
                 _wait(app, lambda: panel.last_capture is not None and not panel.capture_in_progress()
                       and bool(panel.view.curves), "the meter panel to show its capture")
+                # M1 = A - B on the shown meter, through the panel view's own edit path (the setup is saved to
+                # the temporary config like any other edit), so the picture shows a math chip and its curve
+                panel.view.edit_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+                _wait(app, lambda: "M1" in panel.view.math_traces(), "M1 to be computed on the meter panel")
                 for _ in range(5):
                     app.processEvents()
                     time.sleep(0.02)

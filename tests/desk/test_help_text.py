@@ -101,3 +101,12 @@ def test_the_help_says_the_same_about_its_waveforms_field():
     about = _bullet("Waveforms")
     assert re.search(r"first instrument", about.lower()), about
     assert "reading" in about.lower(), about
+
+
+def test_help_describes_math_channels():
+    """Math channels replaced the old A - B toggle: the help's waveform entry names the `+ Math` button and
+    the M1 channel it makes, and no longer describes the Flip control that went with the toggle."""
+    about = _bullet("Waveform viewer")
+    assert "+ Math" in about, about
+    assert "M1" in about, about
+    assert "Flip" not in help_html(), "the help still describes the removed Flip control"
