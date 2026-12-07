@@ -9,8 +9,8 @@ import copy
 import math
 from typing import Callable
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QStandardItemModel
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QFont, QFontMetrics, QStandardItemModel
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QToolButton, QVBoxLayout, QWidget)
 
@@ -89,6 +89,7 @@ class MathEditor(QDialog):
         cur = own[0] if own and own[0].id == mid else None
         cur_op = cur.op if cur is not None else mc.default_def(mid, {}).op
         self._unknown_op = cur.op if cur is not None and cur.op not in mc.OPS else None
+        self._stored_op = cur.op if cur is not None else None
         self._missing: set[int | str] = set()
         self._stored: dict[int, int | str] = {}
         self._lower = [d.id for d in defs if d.id < mid]
@@ -117,8 +118,9 @@ class MathEditor(QDialog):
         self.fc_edit = QLineEdit()
         self.fc_edit.setPlaceholderText("e.g. 1k")
         self.label_edit = QLineEdit(cur.label if cur is not None else "")
-        self.label_edit.setPlaceholderText("leave empty for the generated name")
+        self.label_edit.setPlaceholderText("empty = generated name")
         self.remove_button = QPushButton("Remove")
+        self.remove_button.setVisible(self._current is not None)
         self.error_label = QLabel()
         self.error_label.setWordWrap(True)
 
@@ -280,7 +282,7 @@ class MathEditor(QDialog):
                 return "No input" if i == 0 else "No second input"
             refs.append(combo.currentData())
         stored = [self._stored.get(i) for i in range(arity)]
-        if refs != stored:                       # a changed pairing: every operand available and compatible
+        if (self._op(), refs) != (self._stored_op, stored):  # a changed op or pairing: every operand available and compatible
             for i, ref in enumerate(refs):
                 if ref in self._missing:
                     return f"{self.input_combos[i].currentText()} is not available; pick another input"
@@ -334,16 +336,33 @@ class MathEditor(QDialog):
         return self._removed
 
 
+class _ChipToggle(QPushButton):
+    """A checkable button whose `sizeHint` fits bold text (up to _CHIP_MAX_W) without inflating minimumWidth."""
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._preferred_w = 56
+        self.setMinimumWidth(56)
+        self.setMaximumWidth(_CHIP_MAX_W)
+
+    def sizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        return QSize(min(_CHIP_MAX_W, max(sh.width(), self._preferred_w)), sh.height())
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().minimumSizeHint()
+        return QSize(min(sh.width(), 56), sh.height())
+
+
 class MathChip(QWidget):
     """One math channel: a checkable show/hide button in its colour, and a menu button that opens its editor."""
 
     def __init__(self, mid: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.mid = mid
-        self.toggle = QPushButton(mid)
+        self.toggle = _ChipToggle(mid)
         self.toggle.setCheckable(True)
         self.toggle.setChecked(True)
-        self.toggle.setMinimumWidth(56)         # the text is clipped, not the window made wider
         self.menu_button = QToolButton()
         self.menu_button.setText("▾")
         self.menu_button.setToolTip(f"Edit or remove {mid}")
@@ -370,6 +389,8 @@ class MathChip(QWidget):
 class MathBar(QWidget):
     changed = Signal(list)                      # the new definitions (saved form) after an edit
     visibility_changed = Signal(str, bool)
+    edit_started = Signal()
+    edit_rejected = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -430,10 +451,11 @@ class MathBar(QWidget):
             chip = self.chips[d.id]
             reason = self._status.get(d.id)
             unit = "" if reason is not None else (mc.result_unit(d, unit_of) or "")
-            chip.toggle.setText(f"{d.id}  {mc.display_name(d, name_of)}  {unit}".rstrip())
+            full_text = f"{d.id}  {mc.display_name(d, name_of)}  {unit}".rstrip()
+            _fit_chip_toggle(chip.toggle, full_text)
             chip.toggle.setEnabled(reason is None)
             chip.toggle.setToolTip(reason if reason is not None
-                                   else f"{chip.toggle.text()}" + chr(10) + f"Show or hide {d.id}")
+                                   else f"{full_text}\nShow or hide {d.id}")
             chip.toggle.blockSignals(True)
             chip.toggle.setChecked(self._visible.get(d.id, True))
             chip.toggle.blockSignals(False)
@@ -477,7 +499,10 @@ class MathBar(QWidget):
             return
         traces = {ch: _UnitOnly(unit) for ch, (_, unit) in self._inputs.items()}
         d = mc.default_def(mid, traces)           # type: ignore[arg-type]
-        self._open(mid, mc.to_json([d])[0], new=True)
+        out = [copy.deepcopy(m) for m in self._math]
+        out.append(mc.to_json([d])[0])
+        out.sort(key=lambda m: str(m.get("id", "")) if isinstance(m, dict) else "")
+        self.changed.emit(out)
 
     def _edit(self, mid: str) -> None:
         cur = next((m for m in self._math if isinstance(m, dict) and m.get("id") == mid), None)
@@ -485,10 +510,12 @@ class MathBar(QWidget):
             self._open(mid, cur, new=False)
 
     def _open(self, mid: str, current: dict, new: bool) -> None:
+        self.edit_started.emit()
         ed = self.make_editor(mid, current, copy.deepcopy(self._math),
                               dict(self._inputs), self)
         ed.setModal(True)
         ed.accepted.connect(lambda: self._done(ed, mid))
+        ed.rejected.connect(self.edit_rejected.emit)
         ed.finished.connect(lambda _=0: ed.deleteLater())
         ed.open()
 
@@ -513,3 +540,28 @@ class _UnitOnly:
 
     def __init__(self, unit: str) -> None:
         self.unit = unit
+
+
+_CHIP_MAX_W = 240
+_CHIP_CHROME = 16
+
+
+def _fit_chip_toggle(btn: _ChipToggle, full_text: str) -> None:
+    """Size a math chip's toggle from bold font metrics, eliding in the middle above _CHIP_MAX_W."""
+    base = btn.font()
+    max_w = 0
+    for weight in (QFont.Weight.DemiBold, QFont.Weight.Bold):
+        bf = QFont(base)
+        bf.setWeight(weight)
+        max_w = max(max_w, QFontMetrics(bf).horizontalAdvance(full_text))
+    cap = _CHIP_MAX_W - _CHIP_CHROME
+    if max_w > cap:
+        bf = QFont(base)
+        bf.setWeight(QFont.Weight.Bold)
+        shown = QFontMetrics(bf).elidedText(full_text, Qt.ElideMiddle, cap)
+        btn._preferred_w = _CHIP_MAX_W
+    else:
+        shown = full_text
+        btn._preferred_w = max(56, max_w + _CHIP_CHROME)
+    btn.setText(shown)
+    btn.updateGeometry()

@@ -58,8 +58,7 @@ def test_add_math_presets_subtract(qtbot):
     got = []
     v.math_changed.connect(got.append)
     v.math_bar.add_button.click()
-    assert len(made) == 1
-    made[0].accept()
+    assert made == []
     assert len(got) == 1
     assert got[0] == [{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}]
     assert v.math() == got[0]
@@ -69,12 +68,14 @@ def test_add_math_presets_subtract(qtbot):
 
 def test_cancel_changes_nothing(qtbot):
     v = _view(qtbot)
+    v.set_math([_def("M1", "sub", 1, 2)])
     made = _intercept(v)
     got = []
     v.math_changed.connect(got.append)
-    v.math_bar.add_button.click()
+    v.math_bar.chips["M1"].menu_button.click()
+    assert len(made) == 1
     made[0].reject()
-    assert got == [] and v.math() == []
+    assert got == [] and v.math() == [_def("M1", "sub", 1, 2)]
 
 
 def test_add_disabled_at_four(qtbot):
@@ -302,3 +303,42 @@ def test_swap_with_a_missing_operand(qtbot):
     ed.label_edit.setText("x")
     ed.accept()
     assert ed.result()["expr"]["args"] == [{"ch": 1}, {"ch": 2}]
+
+
+def test_switching_saved_mul_to_add_on_mismatched_units_disables_ok(qtbot):
+    d = _def("M1", "mul", 1, 2)
+    ed = MathEditor("M1", d, [d], {1: ("CH1", "V"), 2: ("CH2", "A")})
+    qtbot.addWidget(ed)
+    assert ed.ok_button.isEnabled()
+    ed.function_combo.setCurrentIndex(ed.function_combo.findData("add"))
+    assert not ed.ok_button.isEnabled()
+    assert "different units" in ed.error_label.text()
+
+
+def test_checked_chip_width_fits_bold_text(qtbot):
+    from PySide6.QtGui import QFont, QFontMetrics
+    from PySide6.QtWidgets import QApplication
+
+    v = _view(qtbot)
+    v.resize(900, 500)
+    v.show()
+    d = {"id": "M4", "expr": {"op": "scale", "args": [{"ch": 1}], "params": {"a": 10, "b": 0, "unit": "A"}}}
+    long_d = {"id": "M1", "label": "very long custom math channel name", "expr": {"op": "neg", "args": [{"ch": 1}]}}
+    v.set_math([long_d, d])
+    QApplication.processEvents()
+    chip = v.math_bar.chips["M4"]
+    bf = QFont(chip.toggle.font())
+    bf.setWeight(QFont.Weight.Bold)
+    text_w = QFontMetrics(bf).horizontalAdvance(chip.toggle.text())
+    assert chip.toggle.sizeHint().width() >= text_w + 16
+    assert chip.toggle.width() >= text_w + 16
+    long_chip = v.math_bar.chips["M1"]
+    assert long_chip.toggle.maximumWidth() <= 240
+    assert "very long custom math channel name" in long_chip.toggle.toolTip()
+
+
+def test_add_dialog_hides_remove_and_shortens_placeholder(qtbot):
+    ed = MathEditor("M1", None, [], {1: ("CH1", "V")})
+    qtbot.addWidget(ed)
+    assert ed.remove_button.isHidden()
+    assert ed.label_edit.placeholderText() == "empty = generated name"

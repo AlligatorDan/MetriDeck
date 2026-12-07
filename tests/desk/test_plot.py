@@ -1728,3 +1728,32 @@ def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
     label = v.plot.getAxis("left").labelText
     assert label.startswith("C, D (V) \u00b7 ") and "M1 \u222b A (V·s)" in label
     assert math_colour("M1", True) in label
+
+
+def test_show_saved_capture_evaluates_math_once(qtbot, monkeypatch):
+    from freescope.desk import math_channels, plot
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_math([_math("mul")])
+    calls = 0
+    real = math_channels.evaluate
+
+    def counted(*a, **k):
+        nonlocal calls
+        calls += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(plot.mc, "evaluate", counted)
+    cap = _vi_capture()
+    v.set_capture_info("saved", cap, None)
+    v.show_capture(cap)
+    assert calls == 1
+
+
+def test_non_editable_view_hides_math_separator(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_math_editable(False)
+    v.show_capture(_vi_capture())
+    assert v._math_sep.isHidden()

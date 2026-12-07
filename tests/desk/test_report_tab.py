@@ -245,3 +245,19 @@ def test_current_capture_prechecked_when_the_listing_arrives_after_the_switch(ri
     gate.set()
     rig.win.lister.wait()
     rig.qtbot.waitUntil(lambda: [r.npz for r in rig.tab._checked()] == [rec.npz])
+
+
+def test_report_tab_lists_math_ids_and_counts_their_charts(rig):
+    rig.win.library.save_capture(make_capture(), name="with_math", settings={}, math=[
+        {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}},
+        {"id": "M2", "expr": {"op": "neg", "args": [{"ch": 3}]}},  # CH3 not in capture -> excluded
+    ])
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    row_text = rig.tab.capture_list.item(0).text()
+    assert "CH1, CH2, M1" in row_text and "M2" not in row_text
+    rig.tab.capture_list.item(0).setCheckState(Qt.Checked)
+    # 2 input channels + M1 = 3 waveform charts (overlay unchecked by default -> 3, checked -> 4)
+    assert "3 charts" in rig.tab.summary_label.text()
+    rig.tab.section_boxes["waveform_overlay"].setChecked(True)
+    assert "4 charts" in rig.tab.summary_label.text()

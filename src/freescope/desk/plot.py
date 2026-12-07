@@ -854,8 +854,10 @@ class WaveformView(QWidget):
 
     def set_math_editable(self, editable: bool) -> None:
         """Show or hide the + Math button and the chips' edit menus (a Bench lane is not editable)."""
+        self._math_editable = bool(editable)
         self.math_bar.set_editable(editable)
-        self._math_label.setVisible(bool(editable))
+        self._math_label.setVisible(self._math_editable)
+        self._math_sep.setVisible(bool(self.channel_buttons) and self._math_editable)
         if not editable and self._math_hidden:      # no controls to bring a hidden math channel back
             self._math_hidden.clear()
             self._refresh_math_view()
@@ -984,7 +986,7 @@ class WaveformView(QWidget):
             btn.setChecked(self.channel_visible(ch))
             btn.blockSignals(False)
         self._show_label.setVisible(bool(channels))
-        self._math_sep.setVisible(bool(channels))
+        self._math_sep.setVisible(bool(channels) and getattr(self, "_math_editable", True))
         self._style_channel_buttons()
         self._sync_button_widths()
 
@@ -1074,13 +1076,14 @@ class WaveformView(QWidget):
     def set_title(self, title: str | None) -> None:
         self.plot.setTitle(title or None, color=self._fg, size="10pt")
 
-    def set_info(self, title: str | None = None, settings: dict | None = None) -> None:
+    def set_info(self, title: str | None = None, settings: dict | None = None, *,
+                 recompute: bool = True) -> None:
         """Set the plot title and the reference settings used to draw it."""
         self.set_title(title)
         self.plot.getPlotItem().titleLabel.setToolTip("")
         self._settings = dict(settings or {})
         self._sync_channel_buttons()
-        if not self._live:                              # a live frame's show_capture follows at once
+        if recompute and not self._live:                # a live frame's show_capture follows at once
             self._recompute_math()
         self._label_axes()
         self._place_level_marker()
@@ -1100,7 +1103,7 @@ class WaveformView(QWidget):
             for ch, trace in cap.traces.items():
                 if trace.vdiv > 0:
                     settings[f":CHANnel{ch}:SCALe"] = trace.vdiv
-            self.set_info(title, settings)
+            self.set_info(title, settings, recompute=False)
             self.plot.getPlotItem().titleLabel.setToolTip(f"Meter capture taken {_local_timestamp(cap)}.")
             return
         reference = panel_settings if cap.fresh is True else None
@@ -1110,7 +1113,7 @@ class WaveformView(QWidget):
                 settings[f":CHANnel{ch}:SCALe"] = trace.vdiv
         if reference:
             title += " · Panel reference"
-        self.set_info(title, settings)
+        self.set_info(title, settings, recompute=False)
         if reference:
             tip = ("Coupling and trigger level are panel readings and may differ from acquisition settings. "
                    "Sample rate and V/div come from the waveform.")
