@@ -793,6 +793,7 @@ class FlukePanel(QWidget):
         self.identity_label.setText(format_fluke_identity(identity))
         self.identity_label.setToolTip(identity)
         self._paint_status()
+        self._paint_controls()              # the status row too: it shows the failure it has just lost
 
     @Slot(dict)
     def _on_settings(self, settings: dict) -> None:
@@ -958,6 +959,7 @@ class FlukePanel(QWidget):
         if name == "override":
             self._failure = None
             self._paint_status()
+            self._paint_controls()          # the status row too: it shows the failure it has just lost
 
     # ---- saving, exactly as CaptureTab does ---------------------------------------------------------
     class _SaveDone(QObject):

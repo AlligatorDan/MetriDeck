@@ -513,6 +513,18 @@ def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings
     assert panel.last_failure is None
 
 
+def test_a_paused_refresh_keeps_the_last_read_time_in_the_header(qtbot, rig):
+    """A successful read stamps the header; a Refresh that then finds the recording running keeps that stamp."""
+    panel, port, worker = rig("trend_stopped")
+    refresh(qtbot, panel, worker)
+    read_at = panel.read_at_label.text()
+    assert read_at.startswith("Read from the meter at ")
+    port.recording = True                               # the person started a TrendPlot after that read
+    refresh(qtbot, panel, worker)
+    assert not panel.settings_paused_label.isHidden()
+    assert panel.read_at_label.text() == read_at
+
+
 def test_a_refresh_on_a_199c_that_stops_recording_reads_its_settings_again(qtbot, rig):
     """Once the recording has stopped on the meter, the next Refresh reads the settings and hides the pause."""
     panel, port, worker = rig("trend_stopped")

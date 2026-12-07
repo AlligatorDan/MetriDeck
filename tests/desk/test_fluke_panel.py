@@ -1077,3 +1077,22 @@ def test_in_use_still_shown(qtbot, library):
                           since=1_700_000_000.0), ME)
     assert not panel.status_label.isHidden()
     assert "In use by notebook" in panel.status_label.text()
+
+
+def test_override_done_clears_an_idle_failure_from_the_status_row(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel._on_failed("x")                               # idle: no busy transition, no pending request
+    assert panel.status_row.label.text() == "x"
+    worker.done.emit("override")                        # the worker's override answer, with no busy change
+    assert panel.last_failure is None
+    assert panel.status_row.label.text() == ""
+    assert panel.status_label.isHidden()
+
+
+def test_identity_clears_an_idle_failure_from_the_status_row(qtbot, library):
+    panel, worker = build(qtbot, library)
+    panel._on_failed("x")
+    assert panel.status_row.label.text() == "x"
+    worker.identity.emit(panel.identity_label.text())   # a meter that answers again clears its failure
+    assert panel.last_failure is None
+    assert panel.status_row.label.text() == ""
