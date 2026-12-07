@@ -65,7 +65,7 @@ CH2
 1
 50
 296
-Scope setup
+Instrument setup
 CH1
 CH2
 Displayed
