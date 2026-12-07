@@ -1170,3 +1170,119 @@ def test_identity_clears_an_idle_failure_from_the_status_row(qtbot, library):
     worker.identity.emit(panel.identity_label.text())   # a meter that answers again clears its failure
     assert panel.last_failure is None
     assert panel.status_row.label.text() == ""
+
+
+# ---- math: the page keeps its setup, saves it, and rewrites the capture it shows ---------------------------
+
+MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+SUB = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def build_math(qtbot, library, tmp_path, config=FLUKE, math=None):
+    from freescope.desk.config import DeskConfig, DeviceMath
+
+    desk = DeskConfig(path=tmp_path / "cfg.json", math=math or {})
+    device_math = DeviceMath(desk)
+    worker = StubFlukeWorker(config.id)
+    panel = FlukePanel(config, library, worker, device_math=device_math)
+    qtbot.addWidget(panel)
+    return panel, worker, device_math
+
+
+def edit_math(panel, new):
+    """The person's edit through the math bar: the view takes it, then says so."""
+    panel.view.set_math(new)
+    panel.view.math_changed.emit(new)
+
+
+def sidecar_math(record) -> list:
+    return json.loads(record.sidecar.read_text(encoding="utf-8")).get("math", [])
+
+
+def capture_and_wait(qtbot, panel, library, count):
+    panel.capture_ab_button.click()
+    until(qtbot, lambda: len(library.list_captures()) == count and not panel.saves_pending())
+    return sorted(library.list_captures(), key=lambda r: r.npz.name)
+
+
+def test_math_edit_rewrites_shown_capture(qtbot, library, tmp_path):
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    assert panel.view.math() == [MUL]
+    older, = capture_and_wait(qtbot, panel, library, 1)
+    assert sidecar_math(older) == [MUL]                       # the setup is saved with the capture
+    panel.meta.name_edit.setText("Second")
+    first, second = capture_and_wait(qtbot, panel, library, 2)
+    shown = second if second.name == "Second" else first
+    other = first if shown is second else second
+    edit_math(panel, [SUB])
+    assert device_math.get(FLUKE.id) == [SUB]
+    assert sidecar_math(shown) == [SUB]
+    assert sidecar_math(other) == [MUL]                       # an older capture is never touched
+
+
+def test_math_edit_during_save_waits(qtbot, library, tmp_path, monkeypatch):
+    panel, _, device_math = build_math(qtbot, library, tmp_path)
+    release = threading.Event()
+    real_save = library.save_capture
+
+    def held_save(*args, **kwargs):
+        release.wait(10)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(library, "save_capture", held_save)
+    try:
+        panel.capture_ab_button.click()
+        qtbot.waitUntil(lambda: panel.saves_pending(), timeout=10000)
+        edit_math(panel, [SUB])
+    finally:
+        release.set()
+    until(qtbot, lambda: not panel.saves_pending())
+    record, = library.list_captures()
+    assert device_math.get(FLUKE.id) == [SUB]
+    assert sidecar_math(record) == [SUB]
+
+
+def test_math_rewrite_failure_message(qtbot, library, tmp_path, monkeypatch):
+    panel, _, device_math = build_math(qtbot, library, tmp_path)
+    capture_and_wait(qtbot, panel, library, 1)
+
+    def locked(*args, **kwargs):
+        raise OSError("locked")
+
+    monkeypatch.setattr(library, "set_math", locked)
+    edit_math(panel, [SUB])
+    shown = panel.status_row.label.text()
+    assert shown.startswith("Math not saved to ") and shown.endswith("locked")
+    assert device_math.get(FLUKE.id) == [SUB]                 # the device setup still changed
+
+
+def test_math_setup_is_per_device(qtbot, library, tmp_path):
+    from freescope.desk.config import DeskConfig, DeviceMath
+
+    device_math = DeviceMath(DeskConfig(path=tmp_path / "cfg.json"))
+    other = InstrumentConfig("fluke123b", "fluke123", "COM7")
+    panels = []
+    for config in (FLUKE, other):
+        panel = FlukePanel(config, library, StubFlukeWorker(config.id), device_math=device_math)
+        qtbot.addWidget(panel)
+        panels.append(panel)
+    edit_math(panels[0], [SUB])
+    assert panels[0].view.math() == [SUB] and panels[1].view.math() == []
+    assert device_math.get(FLUKE.id) == [SUB] and device_math.get(other.id) == []
+
+
+def test_removing_a_math_channel_with_stored_analyses_asks_first(qtbot, library, tmp_path):
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    capture_and_wait(qtbot, panel, library, 1)
+    record = panel.math_keeper.record                         # the record the page shows
+    library.set_math(record, [MUL], [{"tool": "stats", "channel": "M1", "params": {}, "result": {}}])
+    asked = []
+    panel.math_keeper.confirm = lambda text: asked.append(text) or False
+    edit_math(panel, [])
+    assert asked == ["Remove M1? 1 stored analyses on M1 in this capture will be removed too."]
+    assert panel.view.math() == [MUL] and device_math.get(FLUKE.id) == [MUL]
+    assert sidecar_math(record) == [MUL] and len(record.analyses) == 1
+    panel.math_keeper.confirm = lambda text: True
+    edit_math(panel, [])
+    assert device_math.get(FLUKE.id) == [] and sidecar_math(record) == []
+    assert json.loads(record.sidecar.read_text(encoding="utf-8")).get("analyses") == []

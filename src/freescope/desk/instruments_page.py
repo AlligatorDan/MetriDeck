@@ -163,9 +163,11 @@ class InstrumentsPage(QWidget):
     add_requested = Signal()
 
     def __init__(self, capture_tab, library, make_fluke_worker: Callable[[InstrumentConfig], object],
-                 logs_dir: Path | str | None = None, parent: QWidget | None = None) -> None:
+                 logs_dir: Path | str | None = None, parent: QWidget | None = None,
+                 device_math=None) -> None:
         super().__init__(parent)
         self.capture_tab = capture_tab
+        self._device_math = device_math              # each meter's math setup, by its instrument id
         self.library = library
         self._make_worker = make_fluke_worker
         # the folder a meter panel downloads a TrendPlot recording into: the desk's log folder, the same one
@@ -370,7 +372,8 @@ class InstrumentsPage(QWidget):
 
     def _add_panel(self, config: InstrumentConfig) -> None:
         worker = self._make_worker(config)
-        panel = FlukePanel(config, self.library, worker, logs_dir=self._logs_dir)
+        panel = FlukePanel(config, self.library, worker, logs_dir=self._logs_dir,
+                          device_math=self._device_math)
         # a TrendPlot downloaded from this meter is a log like any other: whoever lists logs should hear
         if hasattr(worker, "trend_log_saved"):
             worker.trend_log_saved.connect(self.trend_log_saved)

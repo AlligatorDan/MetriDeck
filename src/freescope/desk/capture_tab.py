@@ -11,12 +11,14 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 
 from .. import hardware as hw
 from ..features import FEATURES
+from ..instruments.registry import HANTEK
 from ..features import TRIGGER_MODES as SCPI_TRIGGER_MODES
 from ..triggers import MODE_ROWS
 from ..units import format_eng, parse_eng
 from .capture_bar import DEFAULT_NAME, STATUS_HEIGHT, next_name   # re-exported: the Hantek's tab and its tests
 from .changes import TRIGGER_MODES
 from .library import Library
+from .math_keeper import MathKeeper
 from .plot import WaveformView
 from . import colours
 from .quantities import eng, parse_typed, points as points_text
@@ -300,7 +302,8 @@ class CaptureTab(QWidget):
     _live = Signal(bool)
     _live_with_session = Signal(bool, int)
 
-    def __init__(self, worker, library: Library, register_scope, register_settings) -> None:
+    def __init__(self, worker, library: Library, register_scope, register_settings,
+                 device_math=None) -> None:
         super().__init__()
         self.worker, self.library = worker, library
         self._explicit = False              # a Capture click is running: from the click to capture_finished
@@ -342,6 +345,9 @@ class CaptureTab(QWidget):
         self._trigger_mode = "edge"
 
         self.view = WaveformView()
+        # the scope's math setup: kept for this device, saved with every capture, rewritten onto the shown one
+        self.math_keeper = MathKeeper(self, HANTEK.id, self.view, library, device_math,
+                                      self.message.emit, lambda: bool(self._saving))
         self.ch_boxes: dict[int, QCheckBox] = {}
         self.vdiv_edits: dict[int, StepCombo] = {}
         self.offset_edits: dict[int, QLineEdit] = {}
@@ -924,6 +930,11 @@ class CaptureTab(QWidget):
     def last_capture_settings(self) -> dict | None:
         return self._last_capture_settings
 
+    @property
+    def last_capture_math(self) -> list[dict]:
+        """The math the bench lane draws: the saved record's own, else this page's setup."""
+        return self.math_keeper.shown_math()
+
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this scope, in the panel's own words."""
         parts = []
@@ -1007,6 +1018,7 @@ class CaptureTab(QWidget):
         if not self.live_button.isChecked() or session != self._live_session:
             return
         self._current_live = (cap, settings)
+        self.math_keeper.forget()           # a live frame has no file to rewrite
         self.view.set_capture_info(None, cap, settings, live=True)
         self.view.show_capture(cap)
         self._update_block()
@@ -1016,7 +1028,8 @@ class CaptureTab(QWidget):
             return
         cap, settings = self._current_live
         task = _SaveTask(self.library, cap, dict(name=self.name_edit.text().strip() or DEFAULT_NAME,
-                         notes=self.notes_edit.text(), settings=settings, client=CLIENT))
+                         notes=self.notes_edit.text(), settings=settings, client=CLIENT,
+                         math=self.view.math()))
         self._saving.add(task)
         self._live_saves.add(task)
         if not self._explicit:
@@ -1030,6 +1043,7 @@ class CaptureTab(QWidget):
         if live and hasattr(self.worker, "live_frame"):
             return
         if live:                                # compatibility with older workers
+            self.math_keeper.forget()
             self.view.set_capture_info(None, cap, settings, live=True)
             self.view.show_capture(cap)
             return
@@ -1038,7 +1052,8 @@ class CaptureTab(QWidget):
         name = self.name_edit.text().strip() or DEFAULT_NAME
         self._last_capture_name = name
         self._last_capture_settings = dict(settings)
-        kwargs = dict(name=name, notes=self.notes_edit.text(), settings=settings, client=CLIENT)
+        kwargs = dict(name=name, notes=self.notes_edit.text(), settings=settings, client=CLIENT,
+                      math=self.view.math())
         if self._bench_tag is not None:
             kwargs["group"] = self._bench_group       # one record, written once, already knowing its group
             if self._bench_dir is not None:
@@ -1066,6 +1081,9 @@ class CaptureTab(QWidget):
         live_save = task in self._live_saves
         self._live_saves.discard(task)
         self._saving.discard(task)
+        shown = not live_save and self._current_live is None
+        if shown:
+            self.math_keeper.show(record, cap)    # before the bench hears: its lane draws this record's math
         if task is self._bench_saving:
             self._end_bench(record, error)    # the Capture all hears about this instrument now, exactly once
         if not self._saving and not self._explicit:
@@ -1078,11 +1096,12 @@ class CaptureTab(QWidget):
         name = record.name if record is not None else "Not saved"
         if record is not None:
             self._next_name(record.name)      # only now: a failed save keeps the name the user typed
-        if not live_save and self._current_live is None:
+        if shown:
             self._last_capture_name = name
             self._last_capture_settings = record.settings if record is not None else None
             self.view.set_capture_info(name, cap, record.settings if record is not None else None)
             self.view.show_capture(cap)
+        self.math_keeper.saved(record, cap, shown)
         if record is not None:
             self.capture_saved.emit(record)
 

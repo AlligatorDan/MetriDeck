@@ -1174,3 +1174,18 @@ def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_de
     QApplication.processEvents()
     assert desk.page.current() == FLUKE.id
     assert desk.panel(FLUKE.id).view._readout_scroll.isVisible()
+
+
+def test_lane_shows_record_math_read_only(qtbot, desk):
+    mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    lane = desk.bench.lanes[FLUKE.id]
+    assert not lane.plot.math_bar.isVisibleTo(lane.plot) or not lane.plot.math_bar.add_button.isVisibleTo(lane.plot)
+    lane.show_capture(make_capture(), name="x", math=[mul])
+    assert lane.plot.math() == [mul]
+    assert "M1" in lane.plot.math_traces()
+    assert not lane.plot.math_bar.add_button.isVisibleTo(lane.plot)
+    lane.show_capture(make_capture(), name="x", math=[])        # a record without math shows none
+    assert lane.plot.math() == [] and lane.plot.math_traces() == {}
+    # a panel with no record yet shows the device's setup; the page's own record's math once it has one
+    desk.page.panels[FLUKE.id].view.set_math([mul])
+    assert desk.page.panels[FLUKE.id].last_capture_math == [mul]

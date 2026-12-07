@@ -26,6 +26,7 @@ from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an ins
 from .capture_bar import CaptureMeta, StatusRow
 from .capture_tab import capture_style
 from .library import Library
+from .math_keeper import MathKeeper
 from .plot import WaveformView
 from .quantities import format_fluke_identity, reading_text
 from .status import StatusView, instrument_view
@@ -129,7 +130,7 @@ class FlukePanel(QWidget):
     _to_override = Signal()
 
     def __init__(self, config: InstrumentConfig, library: Library, worker,
-                 logs_dir: Path | str | None = None, parent: QWidget | None = None):
+                 logs_dir: Path | str | None = None, parent: QWidget | None = None, device_math=None):
         super().__init__(parent)
         self.config = config
         self.library = library
@@ -329,6 +330,9 @@ class FlukePanel(QWidget):
 
         self.view = WaveformView()
         self.view.set_channel_names({n: letter for n, letter in enumerate(self._inputs, start=1)})
+        # this meter's math setup, by its instrument id: saved with every capture, rewritten onto the shown one
+        self.math_keeper = MathKeeper(self, config.id, self.view, library, device_math,
+                                      self._math_failed, lambda: bool(self._saving))
         self.view.set_empty_text(f"{self.display} on {config.port}: capture {', '.join(self._inputs)} "
                                  f"or {self._combo_label}.")
         # the right-hand column: the capture bar above the plot, as on the Hantek's Capture tab. The bar's rows
@@ -684,6 +688,11 @@ class FlukePanel(QWidget):
     def last_capture_settings(self) -> dict | None:
         return self._last_capture_settings
 
+    @property
+    def last_capture_math(self) -> list[dict]:
+        """The math the bench lane draws: the saved record's own, else this page's setup."""
+        return self.math_keeper.shown_math()
+
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this meter, in the words its own panel uses: the timebase, the
         ranges and the trigger source where the meter has them, else its first four settings."""
@@ -922,7 +931,7 @@ class FlukePanel(QWidget):
             name, notes = f"{self.display} {label}", ""
         self._last_capture_name = name
         self._last_capture_settings = saved
-        kwargs = dict(name=name, notes=notes, settings=saved, client=self.display)
+        kwargs = dict(name=name, notes=notes, settings=saved, client=self.display, math=self.view.math())
         if group is not None:
             kwargs["group"] = group       # one record, written once, already knowing the run it belongs to
         if captures_dir is not None:
@@ -1003,15 +1012,24 @@ class FlukePanel(QWidget):
         self._paint_controls()
         return task
 
+    def _math_failed(self, text: str) -> None:
+        """A math edit that could not be written onto the shown capture: in the status row; the setup still changed."""
+        self._failure = text
+        self._tell(text)
+        self._paint_controls()
+
     @Slot(object, object, object, object)
     def _on_saved(self, capture, record, error, task) -> None:
         self._saving.discard(task)
+        if error is None:
+            self.math_keeper.show(record, capture)      # before the bench hears: its lane draws this record's math
         counts_up = self._meta_saves.pop(task, None) is not None
         if counts_up and error is None and record is not None:
             self.meta.advance(record.name)      # only now: a failed save keeps the name the person typed
         if error is not None:
             self._failure = f"Could not save the capture: {error}"
             self._tell(self._failure)
+            self.math_keeper.saved(None, capture, False)
         else:
             self._failure = None
             if getattr(record, "warning", None):
@@ -1020,6 +1038,7 @@ class FlukePanel(QWidget):
             self._last_capture_settings = record.settings
             self.view.set_capture_info(record.name, capture, record.settings)
             self.view.show_capture(capture)
+            self.math_keeper.saved(record, capture, True)
             self.capture_saved.emit(record)
         self._paint_status()
         self._paint_controls()

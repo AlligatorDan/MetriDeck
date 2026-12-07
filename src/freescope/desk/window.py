@@ -25,7 +25,7 @@ from . import colours
 from . import status as st
 from .analyse_tab import AnalyseTab
 from .capture_tab import CaptureTab
-from .config import DeskConfig
+from .config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
 from .library import CaptureRecord, Library
 from .library_tab import LibraryTab
@@ -216,17 +216,18 @@ class MainWindow(QMainWindow):
             self.tabs.addTab(self._placeholder(name), name)
         self.setCentralWidget(self.tabs)
         QApplication.instance().installEventFilter(self)   # single-key shortcuts vs type-ahead, see eventFilter
+        self.device_math = DeviceMath(config)       # each instrument page's math setup, kept in the desk config
         self.capture_tab = CaptureTab(worker, self.library, self.register_scope_control,
-                                      self.register_settings_control)
+                                      self.register_settings_control, device_math=self.device_math)
         # The Capture tab is the instrument list on the left and the page of the instrument it shows: the
         # Hantek's page is today's CaptureTab, unchanged, and every meter in the instrument list gets its own.
         self.instruments_page = InstrumentsPage(self.capture_tab, self.library, self._make_fluke_worker,
-                                                logs_dir=config.logs_dir)
+                                                logs_dir=config.logs_dir, device_math=self.device_math)
         self.tabs.removeTab(0)
         self.tabs.insertTab(0, self.instruments_page, TABS[0])
         # The Log tab is the desk's own log: its worker runs the log on a thread of its own, and saves any
         # waveforms it takes into this window's Library.
-        self.log_worker = LogWorker(library=self.library)
+        self.log_worker = LogWorker(library=self.library, math_for=self.device_math.get)
         self.log_tab = LogTab(self.library, config, self.log_worker)
         self.tabs.removeTab(1)
         self.tabs.insertTab(1, self.log_tab, TABS[1])

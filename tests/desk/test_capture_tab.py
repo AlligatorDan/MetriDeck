@@ -764,3 +764,28 @@ def test_manual_save_leaves_newer_live_frame_displayed(rig, qtbot):
     assert tab._current_live[0] is newer
     assert tab.view.title().startswith("Live")
     assert tab.save_frame_button.isEnabled()
+
+
+# ---- math: the page keeps its setup and saves it with every capture ---------------------------------------
+
+MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def test_capture_saves_device_math(qtbot, tmp_path):
+    worker = StubWorker()
+    win = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                                math={"hantek": [MUL]}), worker)
+    qtbot.addWidget(win)
+    tab = win.capture_tab
+    worker.status_changed.emit(GREEN)
+    worker.settings_read.emit({})
+    assert tab.view.math() == [MUL]
+    with qtbot.waitSignal(tab.capture_saved) as saved:
+        worker.captured.emit(make_capture(), {}, False)
+    assert saved.args[0].math == [MUL]
+    assert tab.last_capture_math == [MUL]
+    tab.live_button.click()
+    tab._on_live_frame(make_capture(), {"reference": "live"}, tab._live_session)
+    with qtbot.waitSignal(tab.capture_saved) as live:
+        tab.save_frame_button.click()
+    assert live.args[0].math == [MUL]

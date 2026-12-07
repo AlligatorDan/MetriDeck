@@ -101,9 +101,11 @@ class LogWorker(QObject):
 
     def __init__(self, *, library: Library | None = None,
                  connect_hantek: Callable = open_hantek,
-                 connect_fluke: Callable = open_fluke) -> None:
+                 connect_fluke: Callable = open_fluke,
+                 math_for: Callable[[str], list[dict]] | None = None) -> None:
         super().__init__()
         self.library = library
+        self._math_for = math_for                  # an instrument's math setup, saved with its waveforms
         self._connect = {"dso2d15": connect_hantek, "fluke123": connect_fluke}
         self.qthread: QThread | None = None
         # the log's one stop token: the connects cancel on it and the runner stops on it
@@ -397,9 +399,19 @@ class LogWorker(QObject):
             warning too when the Library had to keep the capture without its metadata."""
             saved = self.library.save_capture(
                 capture, name=f"{definition.name} row {row} {instrument}", settings=settings,
-                client=CLIENT, group=group)
+                client=CLIENT, group=group, math=self._math_of(instrument))
             return Waveform(saved.npz, saved.warning)
         return save
+
+    def _math_of(self, instrument: str) -> list[dict] | None:
+        """The math setup of the page that instrument belongs to; a log never fails over it."""
+        if self._math_for is None:
+            return None
+        try:
+            return self._math_for(instrument)
+        except Exception:  # noqa: BLE001
+            log.warning("could not read the math channels for %s", instrument, exc_info=True)
+            return None
 
     def _on_row(self, row: dict) -> None:
         """A committed row: the view wants the newest one, and nothing else this row published."""
