@@ -33,6 +33,15 @@ def test_round_trip_keeps_unknown_op():
         {"id": "M2", "expr": {"op": "fft3d", "args": [{"ch": 1}], "x": 1}},
     ]
     assert to_json(parse_defs(raw)) == raw
+
+
+def test_round_trip_keeps_empty_label_and_extra_keys():
+    raw = [
+        {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}, "label": ""},
+        {"id": "M2", "expr": {"op": "fft3d", "args": [{"ch": 1}]}, "note": "keep me", "label": ""},
+        {"id": "M3", "expr": {"op": "neg", "args": [{"ch": 1}]}, "label": 7},
+    ]
+    assert to_json(parse_defs(raw)) == raw
     unknown = parse_defs(raw)[1]
     assert unknown.op == "fft3d"
 
@@ -207,3 +216,37 @@ def test_default_def():
     d = default_def("M1", {1: v, 2: _tr(2, [1.0], unit="A"), 3: _tr(3, [1.0])})
     assert d.op == "sub" and [a["ch"] for a in d.args] == [1, 3]
     assert set(OPS) >= {"sub", "scale"}
+
+
+def test_out_of_range_channel_is_invalid_and_does_not_abort():
+    names = {1: "CH1", 2: "CH2"}                     # dict-backed: name_of(5) raises KeyError
+
+    def strict_name(ch: int) -> str:
+        return names[ch]
+
+    traces = {1: _tr(1, [1.0, 2.0]), 2: _tr(2, [3.0, 4.0])}
+    defs = [
+        _d("M1", "mul", [{"ch": 1}, {"ch": 5}]),
+        _d("M2", "add", [{"ch": 0}, {"ch": 1}]),
+        _d("M3", "neg", [{"ch": 1}]),
+    ]
+    res = evaluate(defs, traces, strict_name)
+    assert res["M1"] == "invalid args"
+    assert res["M2"] == "invalid args"
+    assert isinstance(res["M3"], Trace)
+    assert display_name(defs[0], strict_name) == "CH1 × ?"
+
+
+def test_oversized_integer_parameter_is_invalid():
+    huge = 10 ** 400
+    traces = {1: _tr(1, [1.0, 2.0])}
+    defs = [
+        _d("M1", "scale", [{"ch": 1}], {"a": huge, "b": 0, "unit": ""}),
+        _d("M2", "scale", [{"ch": 1}], {"a": 1, "b": -huge, "unit": ""}),
+        _d("M3", "lowpass", [{"ch": 1}], {"fc": huge}),
+    ]
+    res = evaluate(defs, traces, name_of)
+    assert res["M1"] == "invalid a"
+    assert res["M2"] == "invalid b"
+    assert res["M3"] == "invalid fc"
+    assert display_name(defs[2], name_of) == "LP ? CH1"

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
@@ -19,6 +19,7 @@ from .quantities import eng
 MATH_IDS = ("M1", "M2", "M3", "M4")
 MAX_MATH = 4
 UNIT_MAX = 8
+INPUT_CHANNELS = (1, 2, 3, 4)
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,8 @@ class MathDef:
     id: str
     expr: dict
     label: str = ""
+    label_key: bool = False                   # the stored entry had a "label" key (even if empty)
+    extra: dict = field(default_factory=dict)  # other top-level keys, kept verbatim for newer readers
 
     @property
     def op(self) -> str:
@@ -87,7 +90,11 @@ def parse_defs(raw: object) -> list[MathDef]:
         if not isinstance(mid, str) or mid not in MATH_IDS or mid in seen or not isinstance(expr, dict):
             continue
         label = item.get("label", "")
-        seen[mid] = MathDef(id=mid, expr=copy.deepcopy(expr), label=label if isinstance(label, str) else "")
+        label_ok = isinstance(label, str)
+        extra = {k: copy.deepcopy(v) for k, v in item.items()
+                 if k not in ("id", "expr") and not (k == "label" and label_ok)}
+        seen[mid] = MathDef(id=mid, expr=copy.deepcopy(expr), label=label if label_ok else "",
+                            label_key=label_ok and "label" in item, extra=extra)
     return sorted(seen.values(), key=lambda d: d.id)
 
 
@@ -95,8 +102,9 @@ def to_json(defs: list[MathDef]) -> list[dict]:
     out = []
     for d in defs:
         item: dict = {"id": d.id, "expr": copy.deepcopy(d.expr)}
-        if d.label:
+        if d.label or d.label_key:
             item["label"] = d.label
+        item.update(copy.deepcopy(d.extra))
         out.append(item)
     return out
 
@@ -107,7 +115,8 @@ def _ref(arg: object) -> int | str | None:
         return None
     if "ch" in arg:
         ch = arg["ch"]
-        return ch if isinstance(ch, int) and not isinstance(ch, bool) else None
+        ok = isinstance(ch, int) and not isinstance(ch, bool) and ch in INPUT_CHANNELS
+        return ch if ok else None
     if "math" in arg:
         mid = arg["math"]
         return mid if isinstance(mid, str) else None
@@ -124,7 +133,10 @@ def _number(params: dict, key: str) -> float | None:
     v = params.get(key)
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    v = float(v)
+    try:
+        v = float(v)
+    except OverflowError:
+        return None
     return v if math.isfinite(v) else None
 
 
