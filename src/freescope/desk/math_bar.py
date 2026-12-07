@@ -60,7 +60,12 @@ def _as_ref(arg: object) -> int | str | None:
 def _fmt(v: object, default: str) -> str:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return default
-    v = float(v)
+    try:
+        v = float(v)
+    except OverflowError:
+        return default
+    if not math.isfinite(v):
+        return str(v)                           # 'inf' / 'nan': shown so it can be corrected (OK stays blocked)
     return str(int(v)) if v == int(v) and abs(v) < 1e15 else repr(v)      # reads back as the same number
 
 
@@ -84,7 +89,7 @@ class MathEditor(QDialog):
         cur = own[0] if own and own[0].id == mid else None
         cur_op = cur.op if cur is not None else mc.default_def(mid, {}).op
         self._unknown_op = cur.op if cur is not None and cur.op not in mc.OPS else None
-        self._missing: set[tuple[int, int | str]] = set()
+        self._missing: set[int | str] = set()
         self._stored: dict[int, int | str] = {}
         self._lower = [d.id for d in defs if d.id < mid]
 
@@ -118,17 +123,16 @@ class MathEditor(QDialog):
         self.error_label.setWordWrap(True)
 
         if cur is not None and cur.op in mc.OPS:
-            for combo, arg in zip(self.input_combos, cur.args):
-                ref = _as_ref(arg)
-                if ref is None:
-                    continue
-                i = combo.findData(ref)
-                if i < 0:                       # a stored operand that is not offered now: kept, but unavailable
-                    combo.addItem(f"{ref if isinstance(ref, str) else self._name(ref)} (not available)", ref)
-                    i = combo.count() - 1
-                    self._missing.add((self.input_combos.index(combo), ref))
-                combo.setCurrentIndex(i)
-                self._stored[self.input_combos.index(combo)] = ref
+            refs = [_as_ref(a) for a in cur.args]
+            for ref in refs:                    # a stored operand that is not offered now: kept, but unavailable
+                if ref is not None and self.input_combos[0].findData(ref) < 0:
+                    self._missing.add(ref)
+                    for combo in self.input_combos:
+                        combo.addItem(f"{ref if isinstance(ref, str) else self._name(ref)} (not available)", ref)
+            for i, (combo, ref) in enumerate(zip(self.input_combos, refs)):
+                if ref is not None:
+                    combo.setCurrentIndex(combo.findData(ref))
+                    self._stored[i] = ref
             p = cur.params
             self.a_edit.setText(_fmt(p.get("a"), "1"))
             self.b_edit.setText(_fmt(p.get("b"), "0"))
@@ -205,11 +209,11 @@ class MathEditor(QDialog):
 
     def _swap(self) -> None:
         c0, c1 = self.input_combos
-        a, b = c0.currentIndex(), c1.currentIndex()
+        a, b = c0.currentData(), c1.currentData()          # by operand, not by row
         c0.blockSignals(True)
         c1.blockSignals(True)
-        c0.setCurrentIndex(b)
-        c1.setCurrentIndex(a)
+        c0.setCurrentIndex(max(0, c0.findData(b)))
+        c1.setCurrentIndex(max(0, c1.findData(a)))
         c0.blockSignals(False)
         c1.blockSignals(False)
         self._refresh()
@@ -237,13 +241,13 @@ class MathEditor(QDialog):
             item = model.item(i)
             unit = self._unit_of(c1.itemData(i))
             clash = op in ("add", "sub") and first is not None and unit is not None and unit != first
-            gone = (1, c1.itemData(i)) in self._missing
+            gone = c1.itemData(i) in self._missing
             item.setEnabled(not clash and not gone)
             item.setToolTip(f"{c0.currentText()} and {c1.itemText(i)} are in different units" if clash
                             else "No longer available" if gone else "")
         m0 = c0.model()
         for i in range(c0.count()):
-            gone = (0, c0.itemData(i)) in self._missing
+            gone = c0.itemData(i) in self._missing
             m0.item(i).setEnabled(not gone)
             m0.item(i).setToolTip("No longer available" if gone else "")
         error = self._error()
@@ -268,14 +272,23 @@ class MathEditor(QDialog):
     def _error(self) -> str:
         if self._op() not in mc.OPS:
             return ""
-        for i in range(self._arity()):           # a changed operand must be an available one
+        arity = self._arity()
+        refs = []
+        for i in range(arity):
             combo = self.input_combos[i]
             if combo.currentIndex() < 0:
                 return "No input" if i == 0 else "No second input"
-            ref = combo.currentData()
-            if not combo.model().item(combo.currentIndex()).isEnabled() and self._stored.get(i) != ref:
-                return ("The two inputs are in different units" if i == 1 and (1, ref) not in self._missing
-                        else f"{combo.currentText()} is not available; pick another input")
+            refs.append(combo.currentData())
+        stored = [self._stored.get(i) for i in range(arity)]
+        if refs != stored:                       # a changed pairing: every operand available and compatible
+            for i, ref in enumerate(refs):
+                if ref in self._missing:
+                    return f"{self.input_combos[i].currentText()} is not available; pick another input"
+            if self._op() in ("add", "sub"):
+                u0, u1 = self._unit_of(refs[0]), self._unit_of(refs[1])
+                if u0 is not None and u1 is not None and u0 != u1:
+                    return (f"{self.input_combos[0].currentText()} and {self.input_combos[1].currentText()} "
+                            "are in different units")
         return self._numbers()[1]
 
     # ---- result --------------------------------------------------------------------------------

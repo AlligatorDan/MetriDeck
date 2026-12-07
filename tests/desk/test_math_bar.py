@@ -259,3 +259,46 @@ def test_overflowing_number_refused(qtbot):
     assert not ed.ok_button.isEnabled()
     ed.a_edit.setText("2")
     assert ed.ok_button.isEnabled()
+
+
+def test_changing_one_operand_of_a_stored_pair_to_a_mismatch_refused(qtbot):
+    d = _def("M1", "sub", 1, 2)
+    ed = MathEditor("M1", d, [d], {1: ("CH1", "V"), 2: ("CH2", "V"), 3: ("CH3", "A")})
+    qtbot.addWidget(ed)
+    assert ed.ok_button.isEnabled()
+    ed.input_combos[0].setCurrentIndex(ed.input_combos[0].findData(3))
+    assert not ed.ok_button.isEnabled()
+    ed.input_combos[0].setCurrentIndex(ed.input_combos[0].findData(1))
+    assert ed.ok_button.isEnabled()
+
+
+def test_changing_the_second_to_a_missing_operand_refused(qtbot):
+    d = _def("M1", "sub", 1, 2)
+    ed = MathEditor("M1", d, [d], {1: ("CH1", "V"), 3: ("CH3", "V")})
+    qtbot.addWidget(ed)
+    assert ed.ok_button.isEnabled()                       # unchanged
+    ed.input_combos[0].setCurrentIndex(ed.input_combos[0].findData(3))
+    assert not ed.ok_button.isEnabled()                   # CH3 − CH2 uses a missing CH2
+
+
+def test_saved_non_finite_parameter_opens_and_blocks_ok(qtbot):
+    d = _def("M1", "scale", 1, a=1e309, b=0, unit="")
+    ed = MathEditor("M1", d, [d], {1: ("CH1", "V")})
+    qtbot.addWidget(ed)
+    assert ed.a_edit.text() == "inf"
+    assert not ed.ok_button.isEnabled()
+    ed.a_edit.setText("2")
+    assert ed.ok_button.isEnabled()
+
+
+def test_swap_with_a_missing_operand(qtbot):
+    d = _def("M1", "sub", 1, 2)
+    ed = MathEditor("M1", d, [d], {1: ("CH1", "V")})
+    qtbot.addWidget(ed)
+    ed.swap_button.click()
+    assert [c.currentData() for c in ed.input_combos] == [2, 1]
+    ed.swap_button.click()
+    assert [c.currentData() for c in ed.input_combos] == [1, 2]
+    ed.label_edit.setText("x")
+    ed.accept()
+    assert ed.result()["expr"]["args"] == [{"ch": 1}, {"ch": 2}]
