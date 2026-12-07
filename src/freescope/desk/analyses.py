@@ -208,6 +208,15 @@ def math_inputs_for(mid: str, math: list[dict]) -> list[dict]:
     return [to_json([by_id[i]])[0] for i in sorted(seen) if i in by_id]
 
 
+def math_entry_current(e: dict, math: list[dict]) -> bool:
+    """True when math entry `e` was made from the definition of its channel (and of the channels that is built
+    on) as they are in `math` now: a result of an older definition must not be stored."""
+    mid = e.get("channel")
+    current = {d.id: to_json([d])[0] for d in parse_defs(list(math))}
+    return (mid in current and e.get("math") == current[mid]
+            and e.get("math_inputs") == math_inputs_for(mid, math))
+
+
 def refresh_math_entries(entries: list, math: list[dict], capture: Capture) -> list:
     """The stored analyses after a change to the math definitions. An entry on a math id no longer defined is
     dropped. An entry is re-run and kept with the new snapshot when its own definition or the definitions it

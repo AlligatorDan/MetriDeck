@@ -423,10 +423,14 @@ class Library:
     def set_notes(self, rec: CaptureRecord, notes: str) -> CaptureRecord:
         return self._update(rec, lambda r: setattr(r, "notes", notes))
 
-    def add_analysis(self, rec: CaptureRecord, entry: dict) -> CaptureRecord:
+    def add_analysis(self, rec: CaptureRecord, entry: dict, *,
+                     still_valid: Callable[[CaptureRecord], bool] | None = None) -> CaptureRecord:
         """Record a run. A stored run of the same tool, channel and parameters is replaced (re-running a
-        tool doesn't pile up copies in the report), keeping its place in the list."""
+        tool doesn't pile up copies in the report), keeping its place in the list. `still_valid` is asked of
+        the record as stored now, under the record lock: when it says no, nothing is stored."""
         def change(r: CaptureRecord) -> None:
+            if still_valid is not None and not still_valid(r):
+                return
             same = next((i for i, e in enumerate(r.analyses) if isinstance(e, dict) and _same_run(e, entry)), None)
             if same is None:
                 r.analyses.append(entry)

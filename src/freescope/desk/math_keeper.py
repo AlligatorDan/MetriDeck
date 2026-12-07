@@ -16,10 +16,33 @@ from .library import reload as reload_record
 from .plot import WaveformView
 
 
-def _ask_remove(parent: QWidget | None, text: str) -> bool:
+def ask_remove(parent: QWidget | None, text: str) -> bool:
     answer = QMessageBox.question(parent, "Remove math channel", text,
                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
     return answer == QMessageBox.Yes
+
+
+def confirm_removal(old: list, new: list, stored_on: Callable[[str], int],
+                    confirm: Callable[[str], bool]) -> bool:
+    """False when an id in `old` is missing from `new`, analyses are stored on it and the person says No."""
+    gone = sorted({d.get("id") for d in old if isinstance(d, dict)} -
+                  {d.get("id") for d in new if isinstance(d, dict)})
+    for mid in gone:
+        n = stored_on(mid)
+        if n and not confirm(f"Remove {mid}? {n} stored analyses on {mid} in this capture will be removed too."):
+            return False
+    return True
+
+
+def stored_count(rec, mid: str) -> int:
+    """Stored analyses on `mid` in `rec`'s sidecar, read now (not as the caller last saw it)."""
+    if rec is None:
+        return 0
+    try:
+        entries = reload_record(rec).analyses
+    except Exception:  # noqa: BLE001
+        entries = rec.analyses
+    return sum(1 for e in entries if isinstance(e, dict) and e.get("channel") == mid)
 
 
 class MathKeeper:
@@ -36,7 +59,7 @@ class MathKeeper:
         self._device_math = device_math
         self._local: list[dict] = []            # a page built without a desk config keeps its math in memory
         self._report = report                   # a failed rewrite: said in the page's own status line
-        self.confirm: Callable[[str], bool] = lambda text: _ask_remove(parent, text)
+        self.confirm: Callable[[str], bool] = lambda text: ask_remove(parent, text)
         self.record = None                      # the saved record of the capture shown (None: not saved)
         self.capture = None                     # the capture shown, in memory (a live frame included)
         self._shown_task = None                 # the save that is writing the shown capture's record
@@ -99,14 +122,9 @@ class MathKeeper:
     def _on_changed(self, new: list) -> None:
         new = copy.deepcopy(list(new))
         old = self._last
-        gone = sorted({d.get("id") for d in old if isinstance(d, dict)} -
-                      {d.get("id") for d in new if isinstance(d, dict)})
-        for mid in gone:
-            n = self._stored_on(mid)
-            if n and not self.confirm(f"Remove {mid}? {n} stored analyses on {mid} in this capture "
-                                      "will be removed too."):
-                self.view.set_math(old)         # does not emit: nothing is written, the setup is unchanged
-                return
+        if not confirm_removal(old, new, self._stored_on, self.confirm):
+            self.view.set_math(old)             # does not emit: nothing is written, the setup is unchanged
+            return
         self._last = new
         self._store(new)
         if self.record is not None:
@@ -116,13 +134,7 @@ class MathKeeper:
 
     def _stored_on(self, mid: str) -> int:
         """Stored analyses on `mid` in the shown capture's sidecar, read now (not as the page last saw it)."""
-        if self.record is None:
-            return 0
-        try:
-            entries = reload_record(self.record).analyses
-        except Exception:  # noqa: BLE001
-            entries = self.record.analyses
-        return sum(1 for e in entries if isinstance(e, dict) and e.get("channel") == mid)
+        return stored_count(self.record, mid)
 
     def _rewrite(self, math: list[dict], rec, cap) -> None:
         try:

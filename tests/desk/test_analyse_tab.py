@@ -814,3 +814,43 @@ def test_removing_math_asks_and_no_restores(rig):
     fresh = reload(rec)
     assert fresh.math == [] and fresh.analyses == []
     assert _picker(rig) == [1, 2] and rig.tab.stored_list.count() == 0
+
+
+class _Hold:
+    """Occupies the tab's one worker thread, so a run clicked now waits until `release()`."""
+
+    def __init__(self, tab):
+        import threading
+        from PySide6.QtCore import QRunnable
+        self.go = threading.Event()
+        go = self.go
+
+        class _Block(QRunnable):
+            def run(self):
+                go.wait(10)
+        self._block = _Block()
+        tab._pool.start(self._block)
+
+    def release(self):
+        self.go.set()
+
+
+@pytest.mark.parametrize("new", [[M1_ADD], []], ids=["edit", "removal"])
+def test_late_run_does_not_undo_a_math_edit(rig, new):
+    from freescope.desk.library import reload
+    rec = _save_math(rig, [M1_MUL])
+    rig.select(rec)
+    rig.tab.select_tool("measurements")
+    _pick_channel(rig, "M1")
+    hold = _Hold(rig.tab)
+    rig.tab.run_button.click()                       # queued behind the hold, with the old definition
+    rig.tab.confirm = lambda text: True
+    rig.tab.view.edit_math(new)
+    hold.release()
+    rig.qtbot.waitUntil(lambda: not rig.tab._tasks)
+    fresh = reload(rec)
+    assert fresh.math == new
+    assert fresh.analyses == []                      # the old result was not stored
+    assert rig.tab.stored_list.count() == 0
+    assert not any(k[1] == "M1" for k in rig.tab._results)
+    assert rig.tab.last_result is None

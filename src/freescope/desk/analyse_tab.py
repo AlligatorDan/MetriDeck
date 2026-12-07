@@ -8,7 +8,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QStandardItemModel
-from PySide6.QtWidgets import (QAbstractItemView, QMessageBox, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QPushButton, QSpinBox, QSplitter, QStackedWidget,
                                QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
@@ -19,6 +19,7 @@ from . import analyses, colours, math_channels as mc
 from . import quantities as qty
 from .library import CaptureRecord, Library, reload as reload_record
 from .listing import CaptureLister
+from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours
 from .swatch import channel_icon, swatch_icon
 
@@ -29,10 +30,6 @@ def _is_math_id(ch: object) -> bool:
     return isinstance(ch, str) and ch in mc.MATH_IDS
 
 
-def _ask_remove(parent, text: str) -> bool:
-    answer = QMessageBox.question(parent, "Remove math channel", text,
-                                  QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-    return answer == QMessageBox.Yes
 # event kind -> [(param name, label, unit, required)]; empty optional fields are left out of the call
 EVENT_FIELDS = {
     "pulses": [("width_lt", "Narrower than", "s", False), ("width_gt", "Wider than", "s", False),
@@ -117,8 +114,9 @@ class AnalyseTab(QWidget):
         self._pool.setMaxThreadCount(1)
         self._tasks: set = set()                        # kept alive until they report
         self._cap = None
+        self._math_gen = 0                              # bumped by every saved math edit: older runs are dropped
         self._math_last: list[dict] = []                # the shown capture's math, as last saved
-        self.confirm = lambda text: _ask_remove(self, text)   # overridable: the removal question
+        self.confirm = lambda text: ask_remove(self, text)   # overridable: the removal question
         self._gen = 0                                   # bumped on every picker change
         self._srate = None                              # sample rate of the shown result's channel
         self._rec: CaptureRecord | None = None
@@ -592,6 +590,7 @@ class AnalyseTab(QWidget):
     # ---- background work -------------------------------------------------------------------------
     def _start(self, kind: str, fn, *, tool=None, channel=None) -> None:
         task = _Task(kind, fn, self._rec, self._gen)
+        task.math_gen = self._math_gen
         task.tool, task.channel = tool, channel
         self._tasks.add(task)
         task.signals.done.connect(self._on_done)
@@ -665,9 +664,12 @@ class AnalyseTab(QWidget):
                     result.error = result.error.replace("CH0", ch)
             if result.error:                # nothing useful to put in a report: not recorded
                 return result, trace.srate, None, None
+            entry = analyses.entry(result, channel=ch if math_def is not None else None,
+                                   math=math_def, math_inputs=math_inputs)
+            valid = ((lambda r: analyses.math_entry_current(entry, r.math)) if math_def is not None else None)
             try:        # recorded here, off the GUI thread: a run that ends while the window closes still counts
-                fresh, error = library.add_analysis(rec, analyses.entry(result, channel=ch if math_def is not None else None,
-                                                             math=math_def, math_inputs=math_inputs)), None
+                fresh, error = (library.add_analysis(rec, entry, still_valid=valid) if valid is not None
+                              else library.add_analysis(rec, entry)), None
             except Exception as e:  # noqa: BLE001
                 fresh, error = None, str(e) or type(e).__name__
             return result, trace.srate, fresh, error
@@ -682,6 +684,14 @@ class AnalyseTab(QWidget):
                 self._show_error(error)
             return
         result, srate, fresh, record_error = value      # always saved to the record it was run on
+        if task.math_gen != self._math_gen:             # the math was edited while it ran
+            if fresh is not None and self._rec is not None and self._rec.npz == fresh.npz:
+                self._rec = reload_record(self._rec)    # the run's record predates the edit
+                self._fill_stored()
+                self.record_updated.emit(self._rec)
+            if _is_math_id(task.channel):
+                return                                  # a result of the old definition: not shown, not kept
+            fresh = None
         if fresh is not None:
             if self._rec is not None and self._rec.npz == fresh.npz:
                 self._rec = fresh
@@ -802,18 +812,9 @@ class AnalyseTab(QWidget):
         if rec is None or cap is None:
             self.view.set_math(old)
             return
-        gone = sorted({d.get("id") for d in old if isinstance(d, dict)} -
-                      {d.get("id") for d in new if isinstance(d, dict)})
-        for mid in gone:
-            try:
-                entries = reload_record(rec).analyses
-            except Exception:  # noqa: BLE001
-                entries = rec.analyses
-            n = sum(1 for e in entries if isinstance(e, dict) and e.get("channel") == mid)
-            if n and not self.confirm(f"Remove {mid}? {n} stored analyses on {mid} in this capture "
-                                      "will be removed too."):
-                self.view.set_math(old)         # does not emit: nothing is written
-                return
+        if not confirm_removal(old, new, lambda mid: stored_count(rec, mid), self.confirm):
+            self.view.set_math(old)             # does not emit: nothing is written
+            return
         try:
             fresh = self.library.set_math(rec, new, refresh=lambda es: analyses.refresh_math_entries(es, new, cap))
         except Exception as e:  # noqa: BLE001
@@ -821,6 +822,7 @@ class AnalyseTab(QWidget):
             self._show_error(f"Math not saved to {rec.name}: {e}")
             return
         self._math_last = new
+        self._math_gen += 1
         self._rec = fresh
         self._results = {k: v for k, v in self._results.items() if not (k[0] == fresh.npz and _is_math_id(k[1]))}
         self._fill_channels(self.channel_combo.currentData())
