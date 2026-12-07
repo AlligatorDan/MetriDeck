@@ -389,7 +389,8 @@ class MainWindow(QMainWindow):
                                         "Take one capture of the instrument shown")
         self.live_action = self._act(cap, "&Live on/off", lambda: ct.live_button.isEnabled() and ct.live_button.toggle(),
                                      "L", "Show the signal continuously (Hantek page only)")
-        # a settings read takes about 25 s of the scope's time: a key press starts one only on the Hantek's page
+        # Ctrl+Shift+R reads the shown instrument again: the Hantek's settings (about 25 s of the scope's time)
+        # or a meter panel's Refresh, which is that panel's own read on its own button
         self.read_action = self._act(cap, "&Read settings", self._read_shown, "Ctrl+Shift+R",
                                      "Read the shown instrument's settings again")
         # Cancel is not one of them: a scope capture that is running stays cancellable whatever is showing,
@@ -463,6 +464,12 @@ class MainWindow(QMainWindow):
             if panel is None:
                 return
             button = panel.primary_capture_button
+            if not button.isEnabled():
+                # A+B is off only because one of its inputs is off: the input that is on is what Space captures
+                # (the panel's own button, never a query the window sends)
+                on = [b for b in panel.capture_buttons.values() if b is not button and b.isEnabled()]
+                if len(on) == 1:
+                    button = on[0]
         if button.isEnabled():
             button.click()
 

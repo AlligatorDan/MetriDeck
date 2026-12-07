@@ -533,6 +533,23 @@ def test_space_captures_on_the_meter_page(made):
     assert worker.calls.count("capture") == scope_before, "the Hantek worker received a capture"
 
 
+def test_space_captures_the_one_input_that_is_on(made):
+    """A 123 with input A off: A+B is off, so Space takes B through the panel's own B button, and nothing else."""
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE.id)
+    panel = win.instruments_page.panels[FLUKE.id]
+    asked = []
+    panel._ask_capture.connect(lambda *args: asked.append(args))
+    panel.worker.settings.emit({"A": "off", "B": "on"})
+    win.capture_action.trigger()
+    assert [args[0] for args in asked] == ["B"]
+    panel.worker.settings.emit({"A": "off", "B": "off"})
+    win.capture_action.trigger()
+    assert len(asked) == 1                              # both inputs off: nothing is asked
+
+
 def test_space_does_nothing_on_the_bench(made):
     win, worker, _ = made
     add_meters(win, FLUKE)
