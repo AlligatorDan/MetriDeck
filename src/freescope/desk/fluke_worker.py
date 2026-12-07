@@ -661,6 +661,11 @@ class FlukeWorker(QObject):
         except RecordingWouldStop:
             self._emit(self.readings_paused, READINGS_PAUSED)
             return
+        except ProtocolError as e:
+            # a slot table that changed while it was read: the readings the panel has stay, and the Refresh goes on
+            # to the clock and HOLD (a display change is not a failed Refresh)
+            log.warning("fluke readings not read: %s", e)
+            return
         self._emit(self.readings, readings)
 
     def _note_held(self, meter) -> None:
