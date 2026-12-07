@@ -36,8 +36,12 @@ from freescope.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
 from freescope.instruments.models import MODELS  # noqa: E402
 from freescope.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
 
+from freescope.desk.config import DeskConfig  # noqa: E402
+from freescope.desk.window import MainWindow  # noqa: E402
+
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 from .test_instruments_page import StubCaptureTab  # noqa: E402
+from .test_window import GREEN, StubWorker, add_meters  # noqa: E402
 
 FLUKE199C = InstrumentConfig("fluke199c", "fluke199c", "COM9")
 PAUSED = "Readings paused: TrendPlot is recording, and reading would stop it"
@@ -696,3 +700,20 @@ def test_register_wording_follows_profile(qtbot, library, panel_199c):
 def test_raw_setup_title_names_meter(panel_199c):
     panel_199c._on_setup_block(SimpleNamespace(raw=b"\x00", text="", nodes=()))
     assert panel_199c._raw_dialog.windowTitle() == "Fluke 199C setup, as the meter sent it"
+
+
+def test_space_on_199c_panel_uses_guarded_capture(qtbot, tmp_path):
+    """Space on a 199C's page emits the same capture request its own button does: the window calls no meter."""
+    hantek = StubWorker()
+    win = MainWindow(DeskConfig(path=tmp_path / "cfg.json"), hantek, make_fluke_worker=StubFlukeWorker)
+    qtbot.addWidget(win)
+    add_meters(win, FLUKE199C)
+    hantek.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE199C.id)
+    panel = win.instruments_page.panels[FLUKE199C.id]
+    asked = []
+    panel._ask_capture.connect(lambda *args: asked.append(args))
+    win.capture_action.trigger()
+    assert len(asked) == 1
+    assert asked[0][0] == panel._capture_channels[panel._combo_label]
+    assert "capture" not in hantek.calls

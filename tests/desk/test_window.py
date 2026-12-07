@@ -10,7 +10,7 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtGui import QPalette  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QPlainTextEdit, QPushButton  # noqa: E402
 
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
@@ -448,17 +448,20 @@ def test_fit_and_scope_view_act_on_the_visible_plot(made, monkeypatch):
     assert seen == ["analyse"]
 
 
-def test_hantek_actions_only_on_the_hantek_page(made):
+def test_instrument_actions_follow_the_page_shown(made):
+    """Capture and Read settings act on the Hantek's page or a meter's page; Live is the Hantek's only; nothing
+    starts from the bench view or from another outer tab."""
     win, worker, _ = made
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
-    actions = win._hantek_actions
-    assert any("Read settings" in a.text() for a in actions), \
-        "Ctrl+Shift+R would start a 25 s scope read while a meter is showing"
+    actions = (win.capture_action, win.read_action, win.live_action)
+    assert any("Read settings" in a.text() for a in actions)
     assert all(a.isEnabled() for a in actions)
-    for select in (FLUKE.id, BENCH):                    # another instrument: no scope keys, no scope menu
-        win.instruments_page.select(select)
-        assert not any(a.isEnabled() for a in actions), select
+    win.instruments_page.select(FLUKE.id)
+    assert win.capture_action.isEnabled() and win.read_action.isEnabled()
+    assert not win.live_action.isEnabled()
+    win.instruments_page.select(BENCH)                  # the bench view: no instrument keys at all
+    assert not any(a.isEnabled() for a in actions)
     win.instruments_page.select("hantek")
     assert all(a.isEnabled() for a in actions)
     for tab in (win.analyse_tab, win.report_tab, win.library_tab):      # or on another outer tab
@@ -466,6 +469,65 @@ def test_hantek_actions_only_on_the_hantek_page(made):
         assert not any(a.isEnabled() for a in actions), tab
     win.tabs.setCurrentWidget(win.instruments_page)
     assert all(a.isEnabled() for a in actions)
+
+
+def test_space_captures_on_the_meter_page(made):
+    """Space on a meter's page asks that meter's own panel for its capture; the scope's worker hears nothing."""
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE.id)
+    panel = win.instruments_page.panels[FLUKE.id]
+    asked = []
+    panel._ask_capture.connect(lambda *args: asked.append(args))
+    scope_before = worker.calls.count("capture")
+    win.capture_action.trigger()
+    assert len(asked) == 1, "the panel did not ask its worker for a capture"
+    assert worker.calls.count("capture") == scope_before, "the Hantek worker received a capture"
+
+
+def test_space_does_nothing_on_the_bench(made):
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(BENCH)
+    assert not win.capture_action.isEnabled()
+    before = worker.calls.count("capture")
+    win.capture_action.trigger()
+    assert worker.calls.count("capture") == before
+
+
+def test_ctrl_shift_r_refreshes_the_meter_shown(made):
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE.id)
+    panel = win.instruments_page.panels[FLUKE.id]
+    refreshes = []
+    panel.refresh_button.clicked.connect(lambda: refreshes.append(1))
+    scope_before = worker.calls.count("read_settings")
+    win.read_action.trigger()
+    assert refreshes == [1]
+    assert worker.calls.count("read_settings") == scope_before
+
+
+def test_l_stays_hantek_only(made):
+    win, worker, _ = made
+    add_meters(win, FLUKE)
+    worker.status_changed.emit(GREEN)
+    win.instruments_page.select(FLUKE.id)
+    assert not win.live_action.isEnabled()
+    win.live_action.trigger()
+    assert not win.capture_tab.live_button.isChecked()
+
+
+def test_shortcut_dialog_says_which_page_the_keys_act_on(made, qtbot):
+    win, *_ = made
+    dlg = win.show_shortcuts()
+    qtbot.addWidget(dlg)
+    text = dlg.findChild(QPlainTextEdit).toPlainText()
+    assert ("Space and Ctrl+Shift+R act on the instrument page that is showing; L (Live) is the Hantek's only. "
+            "Nothing starts from the All instruments page.") in text
 
 
 def test_a_meter_panel_reloads_when_its_entry_changes(made):
