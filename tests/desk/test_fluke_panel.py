@@ -1007,3 +1007,73 @@ def test_fluke_panel_status_line_does_not_jump_between_free_and_in_use(qtbot, li
     QApplication.processEvents()
     assert panel.status_label.height() == free_h
     assert panel.settings_table.y() == free_table_y
+
+
+# ---- the status row, the read-at header, and no duplicate Free -----------------------------------------
+
+def test_fluke_busy_shows_capturing(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.answer_captures = False                      # a capture the meter has not answered yet
+    panel.capture("A+B")
+    panel._on_busy(True)
+    assert panel.status_row.label.text() == "Capturing…"
+    assert panel.status_row.progress.maximum() == 0    # indeterminate while the meter works
+
+
+def test_fluke_busy_other_work_says_working(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_busy(True)
+    assert panel.status_row.label.text() == "Working…"
+    panel._on_busy(False)
+    assert panel.status_row.label.text() == ""
+
+
+def test_fluke_saving_says_saving(qtbot, library):
+    from .conftest import make_capture
+    panel, _ = build(qtbot, library)
+    panel._on_captured(make_capture(channels=(1, 2)), {"Instrument": "Fluke 123"}, 7)
+    assert panel.saves_pending()
+    assert panel.status_row.label.text() == "Saving capture…"
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=10000)
+
+
+def test_failure_in_status_row(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel._on_failed("meter refused")
+    assert "meter refused" in panel.status_row.label.text()
+    assert not panel.status_row.progress.isVisible()
+
+
+def test_status_row_sits_under_the_name_row(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.status_row.parentWidget() is panel.meta.parentWidget()
+    assert panel.status_row.height() == panel.status_row.minimumHeight() == 44
+
+
+def test_read_at_label_before_and_after_a_read(qtbot, library):
+    panel, _ = build(qtbot, library)
+    assert panel.read_at_label.text() == "Not read yet"
+    panel._on_settings({"A": "on"})
+    assert panel.read_at_label.text().startswith("Read from the meter at ")
+
+
+def test_read_at_label_wraps_and_does_not_drive_width(qtbot, library):
+    from PySide6.QtWidgets import QSizePolicy
+    panel, _ = build(qtbot, library)
+    assert panel.read_at_label.wordWrap()
+    assert panel.read_at_label.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
+
+
+def test_free_not_repeated_in_panel(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel.set_status(slot(state="closed"), ME)
+    assert panel.status_label.isHidden()               # green "Free" lives in the status bar only
+    assert panel.status_label.sizePolicy().retainSizeWhenHidden()
+
+
+def test_in_use_still_shown(qtbot, library):
+    panel, _ = build(qtbot, library)
+    panel.set_status(slot(state="open", holder={"name": "notebook", "pid": 99, "kind": "client"},
+                          since=1_700_000_000.0), ME)
+    assert not panel.status_label.isHidden()
+    assert "In use by notebook" in panel.status_label.text()

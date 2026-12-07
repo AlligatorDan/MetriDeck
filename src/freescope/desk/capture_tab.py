@@ -14,7 +14,7 @@ from ..features import FEATURES
 from ..features import TRIGGER_MODES as SCPI_TRIGGER_MODES
 from ..triggers import MODE_ROWS
 from ..units import format_eng, parse_eng
-from .capture_bar import DEFAULT_NAME, next_name   # re-exported: the Hantek's tab and its tests
+from .capture_bar import DEFAULT_NAME, STATUS_HEIGHT, next_name   # re-exported: the Hantek's tab and its tests
 from .changes import TRIGGER_MODES
 from .library import Library
 from .plot import WaveformView
@@ -33,7 +33,6 @@ SENDING = "Sending the change to the scope…"
 FLASH_MS = 1500
 _OK_STYLE = "background-color: rgba(60, 180, 75, 90);"
 _DIFF_STYLE = "background-color: rgba(245, 166, 35, 110);"
-STATUS_HEIGHT = 44                          # the progress / message row never changes height: the plot doesn't jump
 SAVE_WAIT_MS = 60_000                       # a save is compressing a record: the window waits this long
 SLOPES = ("rise", "fall", "either")
 SWEEPS = ("auto", "normal", "single")

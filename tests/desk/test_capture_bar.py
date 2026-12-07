@@ -11,6 +11,7 @@ pytest.importorskip("pytestqt")
 
 from freescope.desk import capture_bar, capture_tab  # noqa: E402
 from freescope.desk.capture_bar import CaptureMeta  # noqa: E402
+from freescope.desk import colours  # noqa: E402
 
 
 def test_next_name_moved():
@@ -52,3 +53,32 @@ def test_meta_placeholder_and_tooltip(qtbot):
     qtbot.addWidget(m)
     assert m.notes_edit.placeholderText() == "notes (optional)"
     assert "counts up" in m.name_edit.toolTip()
+
+
+def test_status_height_is_shared_with_the_hantek_tab(qtbot):
+    assert capture_tab.STATUS_HEIGHT is capture_bar.STATUS_HEIGHT == 44
+
+
+def test_status_row_busy_and_clear(qtbot):
+    from freescope.desk.capture_bar import StatusRow
+    r = StatusRow()
+    qtbot.addWidget(r)
+    r.show()
+    assert r.minimumHeight() == r.maximumHeight() == capture_bar.STATUS_HEIGHT    # fixed: the plot never jumps
+    r.show_busy("Capturing…")
+    assert r.progress.isVisible() and r.label.text() == "Capturing…"
+    assert r.progress.maximum() == 0 and r.progress.minimum() == 0      # indeterminate while busy
+    r.clear()
+    assert not r.progress.isVisible() and r.label.text() == ""
+
+
+def test_status_row_error_has_no_progress(qtbot):
+    from freescope.desk.capture_bar import StatusRow
+    r = StatusRow()
+    qtbot.addWidget(r)
+    r.show()
+    r.show_busy("Working…")
+    r.show_error("meter refused")
+    assert r.label.text() == "meter refused" and not r.progress.isVisible()
+    r.apply_theme(False)
+    assert r.label.styleSheet() == colours.style("red", False)

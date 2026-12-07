@@ -23,7 +23,7 @@ from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig
 from . import colours
 from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an instrument it does not hold
-from .capture_bar import CaptureMeta
+from .capture_bar import CaptureMeta, StatusRow
 from .capture_tab import capture_style
 from .library import Library
 from .plot import WaveformView
@@ -41,6 +41,7 @@ SAVE_WAIT_MS = 60_000               # a save is compressing a record: as long as
 POWER_ON_TIP = ("A meter that is off cannot be reached through the FreeScope service: switch it on with "
                 "its power button")
 NO_METER = "not read yet"
+NOT_READ_YET = "Not read yet"     # the header, until the meter has been read
 DOWNLOAD_QUESTION = "Downloading stops the meter's TrendPlot recording. Download anyway?"   # a 199C, while it records
 MISSING = "–"                       # a value the meter did not give (en dash)
 ACTION_COLUMNS = 2                  # the meter's action buttons to a row in the controls column
@@ -196,6 +197,9 @@ class FlukePanel(QWidget):
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         # two lines always: the column is narrow, and "in use by ..." wraps, so the line never jumps in height
         self.status_label.setMinimumHeight(2 * self.status_label.fontMetrics().lineSpacing())
+        status_policy = self.status_label.sizePolicy()
+        status_policy.setRetainSizeWhenHidden(True)     # hidden when green: its two lines stay reserved
+        self.status_label.setSizePolicy(status_policy)
         # The meter's own HOLD (not the meter lock): shown while its status says `display_held`, hidden
         # when it clears. A meter with no HOLD never shows it: its worker never says it is held.
         self.held_label = QLabel(HELD_MESSAGE)
@@ -237,6 +241,12 @@ class FlukePanel(QWidget):
         self.clock_label.setTextFormat(Qt.PlainText)
         self.clock_label.setWordWrap(True)
         self.clock_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.read_at_label = QLabel(NOT_READ_YET)       # when the meter was last read, as the Hantek's header says
+        self.read_at_label.setTextFormat(Qt.PlainText)
+        self.read_at_label.setWordWrap(True)
+        self.read_at_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._read_at: datetime | None = None
+        self.status_row = StatusRow()                   # busy, saving or failed: the bar's last row
 
         # ---- what the panel asks for ---------------------------------------------------------------
         self.refresh_button = QPushButton("Refresh")
@@ -290,9 +300,9 @@ class FlukePanel(QWidget):
         controls.addWidget(self.paused_label)
         controls.addWidget(self.settings_paused_label)
         row = QHBoxLayout()
+        row.addWidget(self.read_at_label, 1)
         row.addWidget(self.refresh_button)
         row.addWidget(self.raw_setup_button)
-        row.addStretch(1)
         controls.addLayout(row)
         controls.addWidget(self.settings_heading)
         controls.addWidget(self.settings_table, 1)
@@ -345,6 +355,7 @@ class FlukePanel(QWidget):
         options.addWidget(self.trend_log_button)
         rl.addLayout(options)
         rl.addWidget(self.meta)
+        rl.addWidget(self.status_row)
         rl.addWidget(self.view, 1)
         split = QSplitter(Qt.Horizontal)
         split.addWidget(scroll)
@@ -790,6 +801,7 @@ class FlukePanel(QWidget):
             # wording on a Series II would be a made-up reading of another meter's bytes
             return
         self.settings_paused_label.hide()     # the settings came back: the meter is not recording them away
+        self._mark_read()
         self._settings = {str(key): str(value) for key, value in settings.items()}
         self.settings_table.clearContents()
         self.settings_table.setRowCount(len(self._settings))
@@ -802,6 +814,7 @@ class FlukePanel(QWidget):
     @Slot(dict)
     def _on_readings(self, readings: dict) -> None:
         self.paused_label.hide()              # numbers came back: the meter is not recording a reading away
+        self._mark_read()
         self._readings = {str(key): value for key, value in readings.items()}
         if self._slot_readings:
             # the Series II's own display slots: one row each, the reading named for the slot
@@ -1033,6 +1046,25 @@ class FlukePanel(QWidget):
         self.status_label.setText(shown)
         colour = "red" if self._failure else (self._status.color if self._status is not None else "green")
         self.status_label.setStyleSheet(colours.style(colour, self._dark))
+        # green and no failure: the status bar says "Free"; the panel does not repeat it (its space stays)
+        self.status_label.setVisible(bool(self._failure) or colour != "green")
+
+    def _mark_read(self) -> None:
+        self._read_at = datetime.now()
+        self.read_at_label.setText(f"Read from the meter at {self._read_at:%H:%M:%S}")
+
+    def _paint_status_row(self) -> None:
+        """What the bar's status row says now: the busiest thing first, then a failure, else nothing."""
+        if self._busy and any(tag != self._bench_tag for tag in self._pending):
+            self.status_row.show_busy("Capturing…")
+        elif self._saving:
+            self.status_row.show_busy("Saving capture…")
+        elif self._busy:
+            self.status_row.show_busy("Working…")
+        elif self._failure:
+            self.status_row.show_error(self._failure)
+        else:
+            self.status_row.clear()
 
     def _capture_tips(self) -> list[tuple[QPushButton, str]]:
         """The capture buttons, each with the tip it has when all is well. The 123's wording is the one
@@ -1085,6 +1117,7 @@ class FlukePanel(QWidget):
                 self.trend_log_button.setToolTip(why)
         self.refresh_button.setEnabled(True)
         self.refresh_button.setToolTip("Read the meter again (this is how a meter panel retries)")
+        self._paint_status_row()
 
     def _paint_clock(self) -> None:
         if self._clock is None:
@@ -1102,6 +1135,7 @@ class FlukePanel(QWidget):
         self._dark = dark
         self.view.apply_theme(dark)
         self.primary_capture_button.setStyleSheet(capture_style(dark))
+        self.status_row.apply_theme(dark)
         self._paint_status()
         self._paint_clock()                 # the clock button's mark follows the theme too
 
