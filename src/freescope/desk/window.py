@@ -208,7 +208,8 @@ class MainWindow(QMainWindow):
         self._settings_asked = False            # the setup panel is filled once, when the scope is first usable
         self.library = Library(config.captures_dir)
         self.lister = CaptureLister(self.library, self)     # one background listing, shared by the tabs
-        self.current_record: CaptureRecord | None = None
+        self.current_record: CaptureRecord | None = None     # Report's current record: the latest saved, or the last opened
+        self.latest_saved: CaptureRecord | None = None       # the newest capture this Desk saved (Analyse's first row)
 
         self.tabs = QTabWidget()
         for name in TABS:
@@ -229,7 +230,7 @@ class MainWindow(QMainWindow):
         self.log_tab = LogTab(self.library, config, self.log_worker)
         self.tabs.removeTab(1)
         self.tabs.insertTab(1, self.log_tab, TABS[1])
-        self.analyse_tab = AnalyseTab(self.library, lambda: self.current_record, self.lister)
+        self.analyse_tab = AnalyseTab(self.library, lambda: self.latest_saved, self.lister)
         self.tabs.removeTab(2)
         self.tabs.insertTab(2, self.analyse_tab, TABS[2])
         self.report_tab = ReportTab(self.library, config, lambda: self.current_record, self.lister)
@@ -720,6 +721,7 @@ class MainWindow(QMainWindow):
 
     def _on_capture_saved(self, record: CaptureRecord) -> None:
         self.current_record = record
+        self.latest_saved = record
 
     def _on_tab_changed(self, _i: int) -> None:
         w = self.tabs.currentWidget()
@@ -732,7 +734,7 @@ class MainWindow(QMainWindow):
             self.show_message(f"Not a usable capture: {record.error}")
             return
         self.current_record = record
-        self.analyse_tab.show_latest(record)            # makes it the latest saved capture in Analyse
+        self.analyse_tab.show_record(record)            # shown and pinned in Analyse; the first row stays the latest save
         self.tabs.setCurrentWidget(self.analyse_tab)
 
     def _on_add_to_report(self, record: CaptureRecord) -> None:
@@ -742,6 +744,8 @@ class MainWindow(QMainWindow):
     def _on_record_deleted(self, record: CaptureRecord) -> None:
         if self.current_record is not None and self.current_record.npz == record.npz:
             self.current_record = None
+        if self.latest_saved is not None and self.latest_saved.npz == record.npz:
+            self.latest_saved = None
         self.analyse_tab.refresh()
         self.report_tab.refresh()
 
@@ -752,6 +756,8 @@ class MainWindow(QMainWindow):
     def _on_record_updated(self, record: CaptureRecord) -> None:
         if self.current_record is not None and self.current_record.npz == record.npz:
             self.current_record = record
+        if self.latest_saved is not None and self.latest_saved.npz == record.npz:
+            self.latest_saved = record
 
     def _on_progress(self, done: int, total: int) -> None:
         self._capturing = True

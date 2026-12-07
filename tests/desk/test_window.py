@@ -92,7 +92,9 @@ def made(qtbot, tmp_path):
     apply_dark(QApplication.instance())
 
 
-def test_open_shows_latest_and_resumes_following(made, qtbot):
+def test_open_keeps_the_opened_record_selected_while_saves_come_in(made, qtbot):
+    """A record opened from the Library stays selected when captures are saved; the first row keeps meaning
+    the latest saved capture, and follows each save."""
     win, w, _cfg = made
     picked = win.library.save_capture(make_capture(), name="picked", settings={})
     opened = win.library.save_capture(make_capture(), name="opened", settings={})
@@ -105,12 +107,36 @@ def test_open_shows_latest_and_resumes_following(made, qtbot):
     win._on_open_external(opened)
     win.lister.wait()
     qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
-    assert combo.currentIndex() == 0 and combo.currentData().npz == opened.npz
+    assert combo.currentIndex() > 0 and combo.currentData().npz == opened.npz
+    assert combo.itemText(0) == "Latest saved capture"        # nothing saved yet: row 0 is not the opened one
+    for _ in range(2):
+        with qtbot.waitSignal(win.capture_tab.capture_saved):
+            w.captured.emit(make_capture(), {}, False)
+        win.lister.wait()
+        qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    assert combo.currentIndex() > 0 and combo.currentData().npz == opened.npz
+    assert combo.itemData(0).npz == win.latest_saved.npz
+    assert win.latest_saved.name in combo.itemText(0)
+
+
+def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):
+    from freescope.desk.library import Library
+
+    win, w, _cfg = made
+    outside = Library(tmp_path / "elsewhere").save_capture(make_capture(), name="outside", settings={})
+    win._on_open_external(outside)
+    win.lister.wait()
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    combo = win.analyse_tab.capture_combo
+    assert combo.itemText(0) == "Latest saved capture"
+    assert combo.itemText(1) == "Opened – outside"
+    assert combo.currentIndex() == 1 and combo.currentData().npz == outside.npz
     with qtbot.waitSignal(win.capture_tab.capture_saved):
         w.captured.emit(make_capture(), {}, False)
     win.lister.wait()
     qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
-    assert combo.currentIndex() == 0 and combo.currentData().npz == win.current_record.npz
+    assert combo.currentIndex() == 1 and combo.currentData().npz == outside.npz
+    assert combo.itemText(1) == "Opened – outside"
 
 
 def test_dark_by_default(made):

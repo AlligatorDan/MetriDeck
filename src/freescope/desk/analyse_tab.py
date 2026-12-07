@@ -97,6 +97,8 @@ class AnalyseTab(QWidget):
         super().__init__()
         self.library, self._current = library, current_record
         self._pinned = False          # the person picked a Library record: a new save does not move the picker
+        self._opened: CaptureRecord | None = None   # a record opened from outside the Library listing (its own row)
+        self._want: str | None = None               # the .npz the next rebuild must select (set by show_record)
         self.lister = lister if lister is not None else CaptureLister(library, self)
         self.lister.listed.connect(self._rebuild)
         self._pool = QThreadPool(self)                  # one thread: loads and runs finish in order
@@ -378,13 +380,19 @@ class AnalyseTab(QWidget):
         self.lister.refresh()
 
     def _rebuild(self, recs: list) -> None:
-        """The picker: the latest saved capture, then the library newest first, keeping the selection."""
-        keep = self._rec.npz if self._rec else None
+        """The picker: the latest saved capture, an opened record from outside the Library (if any), then the
+        library newest first, keeping the selection."""
+        shown = self._rec.npz if self._rec else None
+        keep = self._want if self._want is not None else shown
+        self._want = None
         combo, model = self.capture_combo, self.capture_combo.model()
         combo.blockSignals(True)
         combo.clear()
         cur = self._current()
         entries = [(_latest_label(cur), cur)]
+        opened = self._opened
+        if opened is not None and all(r.npz != opened.npz for r in recs):
+            entries.append((f"Opened – {opened.name}", opened))
         entries += [(f"{r.name}  ({r.created_label})", r) for r in recs]
         for i, (text, rec) in enumerate(entries):
             combo.addItem(text, rec)
@@ -403,7 +411,7 @@ class AnalyseTab(QWidget):
         combo.blockSignals(False)
         self.hint_label.setVisible(pick < 0)
         rec = combo.currentData() if pick >= 0 else None
-        if rec is None or keep is None or rec.npz != keep:
+        if rec is None or rec.npz != shown:
             self._select(rec)
 
     def on_capture_saved(self, _rec) -> None:
@@ -412,9 +420,20 @@ class AnalyseTab(QWidget):
             self._select_latest()
 
     def show_latest(self, _rec) -> None:
-        """Open: show the first entry and follow new saves again (drops a Library pick)."""
+        """Show the first entry and follow new saves again (drops a Library pick and an opened record's row)."""
         self._pinned = False
+        self._opened = None
         self.on_capture_saved(_rec)
+
+    def show_record(self, rec: CaptureRecord) -> None:
+        """A record opened from the Library or from outside it: shown and pinned, as a pick in the picker is, so
+        a later save does not move the picker off it. The Library's own row is selected; a record the Library
+        does not list gets a row of its own, right after the latest saved capture."""
+        listed = any(r.npz == rec.npz for r in (self.lister.records or []))
+        self._opened = None if listed else rec
+        self._pinned = True
+        self._want = rec.npz
+        self.refresh()
 
     def _select_latest(self) -> None:
         if self.capture_combo.itemData(0) is not None:      # the new capture is the latest saved one
