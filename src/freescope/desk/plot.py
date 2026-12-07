@@ -855,6 +855,10 @@ class WaveformView(QWidget):
     def set_math_editable(self, editable: bool) -> None:
         """Show or hide the + Math button and the chips' edit menus (a Bench lane is not editable)."""
         self.math_bar.set_editable(editable)
+        self._math_label.setVisible(bool(editable))
+        if not editable and self._math_hidden:      # no controls to bring a hidden math channel back
+            self._math_hidden.clear()
+            self._refresh_math_view()
 
     def _sync_math_bar(self) -> None:
         bar = getattr(self, "math_bar", None)

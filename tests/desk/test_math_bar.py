@@ -142,14 +142,17 @@ def test_unavailable_chip_disabled_with_reason(qtbot):
     assert chip.toggle.toolTip() == "CH1 and CH2 are in different units"
 
 
-def test_not_editable_hides_menus(qtbot):
+def test_not_editable_hides_all_math_controls_and_shows_curves(qtbot):
     v = _view(qtbot)
     v.set_math([_def("M1", "sub", 1, 2)])
     v.show()
+    v.set_math_visible("M1", False)
     v.set_math_editable(False)
+    assert not v.math_bar.isVisible()
     assert not v.math_bar.add_button.isVisible()
-    assert not v.math_bar.chips["M1"].menu_button.isVisible()
-    assert v.math_bar.chips["M1"].toggle.isVisible()
+    assert not v.math_bar.chips["M1"].toggle.isVisible()
+    assert not v._math_label.isVisible()
+    assert v.math_visible("M1") and v._math_curves["M1"].isVisible()
     v.set_math_editable(True)
     assert v.math_bar.add_button.isVisible()
     assert v.math_bar.chips["M1"].menu_button.isVisible()
@@ -200,3 +203,59 @@ def test_unknown_op_kept_verbatim(qtbot):
     qtbot.addWidget(ed)
     ed.accept()
     assert ed.result() == d
+
+
+def test_missing_operand_is_kept_not_replaced(qtbot):
+    d = _def("M1", "sub", 1, 2)
+    ed = MathEditor("M1", d, [d], {1: ("CH1", "V")})
+    qtbot.addWidget(ed)
+    ed.label_edit.setText("x")
+    ed.accept()
+    assert ed.result()["expr"]["args"] == [{"ch": 1}, {"ch": 2}]
+    # the stored-but-missing entry is shown disabled; choosing another input is a normal edit
+    ed2 = MathEditor("M1", d, [d], {1: ("CH1", "V")})
+    qtbot.addWidget(ed2)
+    assert not ed2.input_combos[1].model().item(1).isEnabled()
+    ed2.input_combos[1].setCurrentIndex(0)
+    assert ed2.result() is None and ed2.ok_button.isEnabled()
+
+
+def test_mismatched_stored_pair_is_kept(qtbot):
+    d = _def("M1", "add", 1, 2)
+    ed = MathEditor("M1", d, [d], {1: ("CH1", "V"), 2: ("CH2", "A")})
+    qtbot.addWidget(ed)
+    assert ed.input_combos[1].currentData() == 2
+    ed.label_edit.setText("x")
+    ed.accept()
+    assert ed.result()["expr"]["args"] == [{"ch": 1}, {"ch": 2}]
+
+
+def test_changed_pair_to_mismatch_refused(qtbot):
+    ed = MathEditor("M1", _def("M1", "add", 1, 1), [], {1: ("CH1", "V"), 2: ("CH2", "A")})
+    qtbot.addWidget(ed)
+    ed.input_combos[1].setCurrentIndex(1)      # CH2 (A): disabled for programmatic selection too
+    assert not ed.ok_button.isEnabled()
+
+
+def test_untouched_numbers_round_trip(qtbot):
+    d = _def("M1", "scale", 1, a=1.23456789, b=-0.000123456789, unit="V")
+    ed = MathEditor("M1", d, [d], {1: ("CH1", "V")})
+    qtbot.addWidget(ed)
+    ed.label_edit.setText("x")
+    ed.accept()
+    p = ed.result()["expr"]["params"]
+    assert p["a"] == 1.23456789 and p["b"] == -0.000123456789
+
+
+def test_overflowing_number_refused(qtbot):
+    ed = MathEditor("M1", None, [], {1: ("CH1", "V")})
+    qtbot.addWidget(ed)
+    ed.function_combo.setCurrentIndex(ed.function_combo.findData("lowpass"))
+    for text in ("1e309", "-1e309"):
+        ed.fc_edit.setText(text)
+        assert not ed.ok_button.isEnabled()
+    ed.function_combo.setCurrentIndex(ed.function_combo.findData("scale"))
+    ed.a_edit.setText("1e309")
+    assert not ed.ok_button.isEnabled()
+    ed.a_edit.setText("2")
+    assert ed.ok_button.isEnabled()

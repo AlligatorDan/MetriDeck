@@ -6,6 +6,7 @@ them (`WaveformView.edit_math`). Nothing here talks to an instrument.
 from __future__ import annotations
 
 import copy
+import math
 from typing import Callable
 
 from PySide6.QtCore import Qt, Signal
@@ -59,7 +60,8 @@ def _as_ref(arg: object) -> int | str | None:
 def _fmt(v: object, default: str) -> str:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return default
-    return format(float(v), "g")
+    v = float(v)
+    return str(int(v)) if v == int(v) and abs(v) < 1e15 else repr(v)      # reads back as the same number
 
 
 class MathEditor(QDialog):
@@ -82,6 +84,8 @@ class MathEditor(QDialog):
         cur = own[0] if own and own[0].id == mid else None
         cur_op = cur.op if cur is not None else mc.default_def(mid, {}).op
         self._unknown_op = cur.op if cur is not None and cur.op not in mc.OPS else None
+        self._missing: set[tuple[int, int | str]] = set()
+        self._stored: dict[int, int | str] = {}
         self._lower = [d.id for d in defs if d.id < mid]
 
         self.function_combo = QComboBox()
@@ -116,9 +120,15 @@ class MathEditor(QDialog):
         if cur is not None and cur.op in mc.OPS:
             for combo, arg in zip(self.input_combos, cur.args):
                 ref = _as_ref(arg)
-                i = combo.findData(ref) if ref is not None else -1
-                if i >= 0:
-                    combo.setCurrentIndex(i)
+                if ref is None:
+                    continue
+                i = combo.findData(ref)
+                if i < 0:                       # a stored operand that is not offered now: kept, but unavailable
+                    combo.addItem(f"{ref if isinstance(ref, str) else self._name(ref)} (not available)", ref)
+                    i = combo.count() - 1
+                    self._missing.add((self.input_combos.index(combo), ref))
+                combo.setCurrentIndex(i)
+                self._stored[self.input_combos.index(combo)] = ref
             p = cur.params
             self.a_edit.setText(_fmt(p.get("a"), "1"))
             self.b_edit.setText(_fmt(p.get("b"), "0"))
@@ -181,13 +191,17 @@ class MathEditor(QDialog):
         return mc.OPS[op].arity if op in mc.OPS else 0
 
     def _on_function(self) -> None:
+        self._refresh()
         if self._arity() == 2:                   # a second input that differs from the first, when it can
             c0, c1 = self.input_combos
-            if c1.currentIndex() == c0.currentIndex() and c1.count() > 1:
-                c1.blockSignals(True)
-                c1.setCurrentIndex(next(i for i in range(c1.count()) if i != c0.currentIndex()))
-                c1.blockSignals(False)
-        self._refresh()
+            if c1.currentIndex() == c0.currentIndex():
+                m = c1.model()
+                pick = next((i for i in range(c1.count()) if i != c0.currentIndex() and m.item(i).isEnabled()), None)
+                if pick is not None:
+                    c1.blockSignals(True)
+                    c1.setCurrentIndex(pick)
+                    c1.blockSignals(False)
+                    self._refresh()
 
     def _swap(self) -> None:
         c0, c1 = self.input_combos
@@ -223,15 +237,15 @@ class MathEditor(QDialog):
             item = model.item(i)
             unit = self._unit_of(c1.itemData(i))
             clash = op in ("add", "sub") and first is not None and unit is not None and unit != first
-            item.setEnabled(not clash)
-            item.setToolTip(f"{c0.currentText()} and {c1.itemText(i)} are in different units" if clash else "")
-        cur_item = model.item(c1.currentIndex()) if c1.currentIndex() >= 0 else None
-        if op in ("add", "sub") and cur_item is not None and not cur_item.isEnabled():
-            ok_idx = next((i for i in range(c1.count()) if model.item(i).isEnabled()), None)
-            if ok_idx is not None:
-                c1.blockSignals(True)
-                c1.setCurrentIndex(ok_idx)
-                c1.blockSignals(False)
+            gone = (1, c1.itemData(i)) in self._missing
+            item.setEnabled(not clash and not gone)
+            item.setToolTip(f"{c0.currentText()} and {c1.itemText(i)} are in different units" if clash
+                            else "No longer available" if gone else "")
+        m0 = c0.model()
+        for i in range(c0.count()):
+            gone = (0, c0.itemData(i)) in self._missing
+            m0.item(i).setEnabled(not gone)
+            m0.item(i).setToolTip("No longer available" if gone else "")
         error = self._error()
         self.error_label.setText(error)
         self.ok_button.setEnabled(not error)
@@ -245,6 +259,8 @@ class MathEditor(QDialog):
                 out[key] = parse_eng(edit.text().strip())
             except ValueError:
                 return {}, f"{key}: not a number (examples: 2.5, 500u, 1k)"
+            if not math.isfinite(out[key]):
+                return {}, f"{key}: too large"
         if "fc" in out and out["fc"] <= 0:
             return {}, "The cutoff must be above 0 Hz"
         return out, ""
@@ -252,14 +268,14 @@ class MathEditor(QDialog):
     def _error(self) -> str:
         if self._op() not in mc.OPS:
             return ""
-        if self._arity() == 2:
-            if self.input_combos[1].count() == 0:
-                return "No second input"
-            c1 = self.input_combos[1]
-            if not c1.model().item(c1.currentIndex()).isEnabled():
-                return "The two inputs are in different units"
-        if self.input_combos[0].count() == 0:
-            return "No input"
+        for i in range(self._arity()):           # a changed operand must be an available one
+            combo = self.input_combos[i]
+            if combo.currentIndex() < 0:
+                return "No input" if i == 0 else "No second input"
+            ref = combo.currentData()
+            if not combo.model().item(combo.currentIndex()).isEnabled() and self._stored.get(i) != ref:
+                return ("The two inputs are in different units" if i == 1 and (1, ref) not in self._missing
+                        else f"{combo.currentText()} is not available; pick another input")
         return self._numbers()[1]
 
     # ---- result --------------------------------------------------------------------------------
@@ -414,6 +430,7 @@ class MathBar(QWidget):
         self._editable = bool(editable)
         for chip in self.chips.values():
             chip.menu_button.setVisible(self._editable)
+        self.setVisible(self._editable)             # a read-only view has no math controls at all
         self._refresh_add()
 
     def apply_theme(self, dark: bool) -> None:
