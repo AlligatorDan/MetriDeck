@@ -264,6 +264,9 @@ class MainWindow(QMainWindow):
         self.instruments_page.capture_saved.connect(self.library_tab.on_capture_saved)
         self.instruments_page.capture_saved.connect(self.analyse_tab.on_capture_saved)
         self.instruments_page.capture_saved.connect(self.report_tab.on_capture_saved)
+        self.instruments_page.record_changed.connect(self._on_record_updated)
+        self.instruments_page.record_changed.connect(self.analyse_tab.on_record_changed)
+        self.instruments_page.record_changed.connect(lambda _r: self.report_tab.refresh())
         self.instruments_page.group_finished.connect(lambda _manifest: self.lister.refresh())
         self.instruments_page.message.connect(self.show_message)
         # a TrendPlot recording downloaded from a meter is a log like any other: the Library lists it as

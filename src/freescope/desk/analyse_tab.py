@@ -115,6 +115,7 @@ class AnalyseTab(QWidget):
         self._tasks: set = set()                        # kept alive until they report
         self._cap = None
         self._math_gen = 0                              # bumped by every saved math edit: older runs are dropped
+        self._edit_anchor: tuple | None = None          # (npz, _gen, _math_gen) when the math editor opened
         self._math_last: list[dict] = []                # the shown capture's math, as last saved
         self.confirm = lambda text: ask_remove(self, text)   # overridable: the removal question
         self._gen = 0                                   # bumped on every picker change
@@ -215,6 +216,8 @@ class AnalyseTab(QWidget):
 
         self.run_button.clicked.connect(self._on_run)
         self.view.math_changed.connect(self._on_math_changed)
+        self.view.math_bar.edit_started.connect(self._on_edit_started)
+        self.view.math_bar.edit_rejected.connect(self._on_edit_rejected)
         self.capture_combo.currentIndexChanged.connect(self._on_pick)
         self.capture_combo.activated.connect(self._on_activated)
         self.channel_combo.currentIndexChanged.connect(self._on_channel)
@@ -410,12 +413,12 @@ class AnalyseTab(QWidget):
         for kind, specs in EVENT_FIELDS.items():
             for name, label, field_unit, required in specs:
                 shown = u if field_unit == "V" else field_unit
-                self.field_caps[(kind, name)].setText(label + (f" ({u})" if shown != "V" and field_unit == "V"
+                self.field_caps[(kind, name)].setText(label + (f" ({u})" if shown != "V" and field_unit == "V" and u
                                                                else "") + (" *" if required else ""))
                 self.fields[kind][name].setPlaceholderText((shown or "number")
                                                            + ("" if required else " (optional)"))
-        self.level_cap.setText("Level" if u == "V" else f"Level ({u})")
-        self.level_edit.setPlaceholderText("V (optional)" if u == "V" else f"{u} (optional)")
+        self.level_cap.setText("Level" if u in ("V", "") else f"Level ({u})")
+        self.level_edit.setPlaceholderText("V (optional)" if u == "V" else (f"{u} (optional)" if u else "number (optional)"))
         self._update_spectrum_tab()
 
     def _update_spectrum_tab(self) -> None:
@@ -424,8 +427,9 @@ class AnalyseTab(QWidget):
         index = TAB_TOOLS.index("spectrum")
         bar = self.tool_tabs.tabBar()
         bar.setTabEnabled(index, u == "V")
-        bar.setTabToolTip(index, "" if u == "V" else "A spectrum (dBV, Vrms or V) is only for voltage traces "
-                                                     f"(this input is in {u})")
+        what = "dimensionless" if not u else f"in {u}"
+        bar.setTabToolTip(index, "" if u == "V" else f"A spectrum (dBV, Vrms or V) is only for voltage traces "
+                                                     f"(this input is {what})")
 
     # ---- picker --------------------------------------------------------------------------------
     def refresh(self) -> None:
@@ -467,6 +471,8 @@ class AnalyseTab(QWidget):
         rec = combo.currentData() if pick >= 0 else None
         if rec is None or rec.npz != shown:
             self._select(rec)
+        elif self._rec is not None and (rec.math != self._rec.math or rec.analyses != self._rec.analyses):
+            self.on_record_changed(rec)
 
     def on_capture_saved(self, _rec) -> None:
         self.refresh()
@@ -635,8 +641,10 @@ class AnalyseTab(QWidget):
             self._show_error("This capture has no channels")
             return
         if tool == "spectrum" and self._unit(ch) != "V":
+            u = self._unit(ch)
+            what = "dimensionless" if not u else f"in {u}"
             self._show_error(f"A spectrum (dBV, Vrms or V) is only for voltage traces "
-                             f"(this input is in {self._unit(ch)}).")
+                             f"(this input is {what}).")
             return
         try:
             params = self._params(tool)
@@ -808,20 +816,57 @@ class AnalyseTab(QWidget):
     def _colour(self, ch) -> str:
         return colours.math_colour(ch, self._dark) if _is_math_id(ch) else self._colours.get(ch, "#888888")
 
+    def _on_edit_started(self) -> None:
+        self._edit_anchor = (self._rec.npz if self._rec else None, self._gen, self._math_gen)
+
+    def _on_edit_rejected(self) -> None:
+        self._edit_anchor = None
+
+    def on_record_changed(self, rec: CaptureRecord) -> None:
+        """A page rewrote `rec`'s math: keep Analyse in sync when it shows that capture."""
+        if self._opened is not None and self._opened.npz == rec.npz:
+            self._opened = rec
+        if self._rec is None or self._rec.npz != rec.npz:
+            return
+        self._rec = rec
+        self._math_last = copy.deepcopy(list(rec.math))
+        self.view.set_math(self._math_last)
+        self._math_gen += 1
+        self._results = {k: v for k, v in self._results.items() if not (k[0] == rec.npz and _is_math_id(k[1]))}
+        self._fill_channels(self.channel_combo.currentData())
+        self.view.set_emphasis(self.channel_combo.currentData())
+        self._apply_units()
+        self._fill_stored()
+        self._on_tool()
+
     # ---- editing this capture's math -------------------------------------------------------------
     def _on_math_changed(self, new: list) -> None:
         """An edit in the math bar: saved with this capture only (never the device's setup), with its stored
         analyses re-run. A removal that would drop stored analyses is confirmed first; No puts the old math back."""
+        anchor = self._edit_anchor
+        self._edit_anchor = None
         new, old = copy.deepcopy(list(new)), self._math_last
         rec, cap = self._rec, self._cap
+        if anchor is not None and (rec.npz if rec else None, self._gen, self._math_gen) != anchor:
+            self.view.set_math(old)
+            self._show_error("The capture changed while the math editor was open; nothing was changed.")
+            return
         if rec is None or cap is None:
             self.view.set_math(old)
             return
+        snap = (rec.npz, self._gen, self._math_gen)
         if not confirm_removal(old, new, lambda mid: stored_count(rec, mid), self.confirm):
             self.view.set_math(old)             # does not emit: nothing is written
             return
+        if (self._rec.npz if self._rec else None, self._gen, self._math_gen) != snap:
+            self.view.set_math(self._math_last)
+            self._show_error("The capture changed while the math editor was open; nothing was changed.")
+            return
         try:
-            fresh = self.library.set_math(rec, new, refresh=lambda es: analyses.refresh_math_entries(es, new, cap))
+            name_of = lambda ch: qty.short_channel_label(ch, rec.settings)
+            fresh = self.library.set_math(rec, new,
+                                          refresh=lambda es: analyses.refresh_math_entries(es, new, cap,
+                                                                                           name_of=name_of))
         except Exception as e:  # noqa: BLE001
             self.view.set_math(old)
             self._show_error(f"Math not saved to {rec.name}: {e}")

@@ -32,6 +32,31 @@ class Event:
     value: float
 
 
+def trim_nonfinite(volts, trigger_index: int | None = None) -> tuple[np.ndarray, int]:
+    """Trim leading and trailing non-finite samples, adjusting `trigger_index` so times stay unchanged."""
+    v = np.asarray(volts, dtype=float)
+    tref = _tref(len(v), trigger_index)
+    finite = np.isfinite(v)
+    if finite.all():
+        return v, tref
+    if not finite.any():
+        return np.zeros(0, dtype=float), 0
+    first = int(np.argmax(finite))
+    last = len(v) - 1 - int(np.argmax(finite[::-1]))
+    return v[first:last + 1], tref - first
+
+
+def _contiguous(volts, trigger_index: int | None = None) -> tuple[np.ndarray, int]:
+    """Trim outer non-finite tails and require a gap-free interior signal."""
+    v, tref = trim_nonfinite(volts, trigger_index)
+    if len(v) == 0:
+        raise UnusableSignal("signal has no finite samples")
+    if not np.isfinite(v).all():
+        raise UnusableSignal("has gaps (division by zero or no data) inside the capture; "
+                             "timing, events and Spectrum need a gap-free signal")
+    return v, tref
+
+
 # ---------------------------------------------------------------- edges
 
 def _thresholds(v: np.ndarray, level, hysteresis, count, min_counts_span):
@@ -77,7 +102,7 @@ def edges(volts, level: float | None = None, hysteresis: float | None = None, *,
     span. `count` is one ADC count in volts: with it, a signal spanning under 3 counts (or an explicit hysteresis
     under 3 counts) raises ValueError, as does a level outside the signal.
     """
-    v = np.asarray(volts, dtype=float)
+    v, _ = _contiguous(volts)
     _, hi, lo = _thresholds(v, level, hysteresis, count, min_counts_span)
     return _edges_at(v, hi, lo)
 
@@ -88,11 +113,11 @@ def _edges_at(v: np.ndarray, hi: float, lo: float) -> tuple[np.ndarray, np.ndarr
     return np.flatnonzero(d == 2) + 1, np.flatnonzero(d == -2) + 1
 
 
-def _edges_and_level(v, level, count):
-    v = np.asarray(v, dtype=float)
+def _edges_and_level(v, level, count, trigger_index: int | None = None):
+    v, tref = _contiguous(v, trigger_index)
     lvl, hi, lo = _thresholds(v, level, None, count, MIN_COUNTS)
     r, f = _edges_at(v, hi, lo)
-    return v, lvl, r, f
+    return v, lvl, r, f, tref
 
 
 def _tref(n: int, trigger_index: int | None) -> int:
@@ -133,7 +158,7 @@ def pulses(volts, srate: float, *, trigger_index: int | None = None, polarity: s
         both = [pulses(volts, srate, trigger_index=trigger_index, polarity=p, width_lt=width_lt,
                        width_gt=width_gt, level=level, count=count) for p in ("positive", "negative")]
         return sorted(both[0] + both[1], key=lambda e: e.index)
-    v, lvl, r, f = _edges_and_level(volts, level, count)
+    v, lvl, r, f, tref = _edges_and_level(volts, level, count, trigger_index)
     start, end = (r, f) if polarity == "positive" else (f, r)
     j = np.searchsorted(end, start, side="right")
     ok = j < len(end)
@@ -144,7 +169,7 @@ def pulses(volts, srate: float, *, trigger_index: int | None = None, polarity: s
         keep &= w < width_lt
     if width_gt is not None:
         keep &= w > width_gt
-    return _events("pulse", start[keep], w[keep], lvl, srate, _tref(len(v), trigger_index))
+    return _events("pulse", start[keep], w[keep], lvl, srate, tref)
 
 
 def gaps(volts, srate: float, *, longer_than: float, trigger_index: int | None = None,
@@ -155,7 +180,7 @@ def gaps(volts, srate: float, *, longer_than: float, trigger_index: int | None =
     unless `include_ends=False`: the record is centred on the trigger, so its ends hold no edges whenever the
     signal's half-period is longer than half the record - a stretch there says nothing about the signal.
     """
-    v, lvl, r, f = _edges_and_level(volts, level, count)
+    v, lvl, r, f, tref = _edges_and_level(volts, level, count, trigger_index)
     e = np.sort(np.concatenate([r, f]))
     bounds = np.concatenate([[0], e, [len(v)]])
     w = np.diff(bounds) / srate
@@ -163,7 +188,7 @@ def gaps(volts, srate: float, *, longer_than: float, trigger_index: int | None =
     if not include_ends:
         keep[0] = False                 # the record's ends are not a dropout between two edges
         keep[-1] = False
-    return _events("gap", bounds[:-1][keep], w[keep], lvl, srate, _tref(len(v), trigger_index))
+    return _events("gap", bounds[:-1][keep], w[keep], lvl, srate, tref)
 
 
 def _span_check(v: np.ndarray, count: float | None) -> None:
@@ -184,7 +209,7 @@ def runts(volts, srate: float, *, low: float, high: float, polarity: str = "posi
         raise ValueError(f"low ({low:g}) must be below high ({high:g})")
     if polarity not in ("positive", "negative"):
         raise ValueError(f"polarity must be 'positive' or 'negative', not {polarity!r}")
-    v = np.asarray(volts, dtype=float)
+    v, tref = _contiguous(volts, trigger_index)
     _span_check(v, count)
     edge = low if polarity == "positive" else high
     if not v.min() < edge < v.max():
@@ -200,7 +225,7 @@ def runts(volts, srate: float, *, low: float, high: float, polarity: str = "posi
     masked = np.where(mask, v, -np.inf if polarity == "positive" else np.inf)
     peak = (np.maximum.reduceat(masked, s) if polarity == "positive" else np.minimum.reduceat(masked, s))
     bad = peak < high if polarity == "positive" else peak > low
-    return _events("runt", s[bad], (e - s)[bad] / srate, peak[bad], srate, _tref(len(v), trigger_index))
+    return _events("runt", s[bad], (e - s)[bad] / srate, peak[bad], srate, tref)
 
 
 def outside(volts, srate: float, *, lo: float, hi: float, trigger_index: int | None = None,
@@ -209,14 +234,14 @@ def outside(volts, srate: float, *, lo: float, hi: float, trigger_index: int | N
     With `count`, a signal spanning under 3 ADC counts (no signal) raises UnusableSignal."""
     if not lo < hi:
         raise ValueError(f"lo ({lo:g}) must be below hi ({hi:g})")
-    v = np.asarray(volts, dtype=float)
+    v, tref = _contiguous(volts, trigger_index)
     _span_check(v, count)
     out = []
     for mask, red, fill in ((v > hi, np.maximum, -np.inf), (v < lo, np.minimum, np.inf)):
         s, e = _runs(mask)
         if len(s):
             peak = red.reduceat(np.where(mask, v, fill), s)
-            out += _events("outside", s, (e - s) / srate, peak, srate, _tref(len(v), trigger_index))
+            out += _events("outside", s, (e - s) / srate, peak, srate, tref)
     return sorted(out, key=lambda ev: ev.index)
 
 
@@ -225,13 +250,13 @@ def period_outliers(volts, srate: float, *, tol: float = 0.02, expected: float |
                     count: float | None = None) -> list[Event]:
     """Cycles (rising edge to rising edge) whose period differs from `expected` (default: the median period)
     by more than `tol` (relative). `width` is the cycle's period."""
-    v, lvl, r, _f = _edges_and_level(volts, level, count)
+    v, lvl, r, _f, tref = _edges_and_level(volts, level, count, trigger_index)
     if len(r) < 2:
         return []
     p = np.diff(r) / srate
     ref = float(np.median(p)) if expected is None else float(expected)
     bad = np.abs(p - ref) > tol * ref
-    return _events("period", r[:-1][bad], p[bad], lvl, srate, _tref(len(v), trigger_index))
+    return _events("period", r[:-1][bad], p[bad], lvl, srate, tref)
 
 
 # ---------------------------------------------------------------- cycle statistics
@@ -266,7 +291,7 @@ def describe(values) -> Stats:
 
 
 def cycles(volts, srate: float, *, level: float | None = None, count: float | None = None) -> Cycles:
-    _v, _lvl, r, f = _edges_and_level(volts, level, count)
+    _v, _lvl, r, f, _tref = _edges_and_level(volts, level, count)
     if len(r) < 2:
         empty = np.zeros(0)
         return Cycles(np.zeros(0, dtype=np.int64), empty, empty, empty, empty)
@@ -283,7 +308,10 @@ def cycles(volts, srate: float, *, level: float | None = None, count: float | No
 def histogram(volts, *, bins: int | None = None, count: float | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(bin edges, counts). Default: one bin per ADC count (centred on the count) when `count` is given,
     else 256 bins over the range."""
-    v = np.asarray(volts, dtype=float)
+    v, _ = trim_nonfinite(volts)
+    v = v[np.isfinite(v)]
+    if len(v) == 0:
+        raise UnusableSignal("signal has no finite samples")
     if bins is None and count:
         lo = np.floor(v.min() / count + 0.5) - 0.5
         hi = np.floor(v.max() / count + 0.5) + 0.5
@@ -419,7 +447,7 @@ def spectrum(volts, srate: float, *, window: str = "hann", unit: str = "dBV", re
         raise ValueError(f"unknown window {window!r}; choose from {', '.join(WINDOWS)}")
     if unit not in UNITS:
         raise ValueError(f"unknown unit {unit!r}; choose from {', '.join(UNITS)}")
-    v = np.asarray(volts, dtype=float)
+    v, _ = _contiguous(volts)
     if remove_dc:
         v = v - v.mean()
     w = _window(window, len(v))

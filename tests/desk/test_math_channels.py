@@ -250,3 +250,66 @@ def test_oversized_integer_parameter_is_invalid():
     assert res["M2"] == "invalid b"
     assert res["M3"] == "invalid fc"
     assert display_name(defs[2], name_of) == "LP ? CH1"
+
+
+def test_filters_at_cutoff_dc_and_tiny_fc():
+    import warnings
+    srate = 100_000.0
+    n = 4096
+    fc = 1000.0
+    t = np.arange(n) / srate
+    sine = np.sin(2 * np.pi * fc * t)
+    tr = Trace(1, sine, srate, 1.0, 0.0)
+    lp_def, hp_def = parse_defs([
+        {"id": "M1", "expr": {"op": "lowpass", "args": [{"ch": 1}], "params": {"fc": fc}}},
+        {"id": "M2", "expr": {"op": "highpass", "args": [{"ch": 1}], "params": {"fc": fc}}},
+    ])
+    res = evaluate([lp_def, hp_def], {1: tr})
+    mid = slice(n // 4, 3 * n // 4)
+    gain_lp = np.std(res["M1"].volts[mid]) / np.std(sine[mid])
+    gain_hp = np.std(res["M2"].volts[mid]) / np.std(sine[mid])
+    assert abs(gain_lp - 0.7071) < 0.01
+    assert abs(gain_hp - 0.7071) < 0.01
+
+    dc_tr = Trace(1, np.full(n, 2.5), srate, 1.0, 0.0)
+    hp_dc = evaluate([hp_def], {1: dc_tr})["M2"]
+    assert np.allclose(hp_dc.volts, 0.0, atol=1e-9)
+
+    tiny = parse_defs([
+        {"id": "M1", "expr": {"op": "lowpass", "args": [{"ch": 1}], "params": {"fc": 1e-300}}},
+        {"id": "M2", "expr": {"op": "highpass", "args": [{"ch": 1}], "params": {"fc": 1e-300}}},
+    ])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tiny_res = evaluate(tiny, {1: tr})
+    assert not any(issubclass(w.category, RuntimeWarning) for w in caught)
+    assert np.isfinite(tiny_res["M1"].volts).all() and np.isfinite(tiny_res["M2"].volts).all()
+
+
+def test_math_trace_has_no_adc_scale_and_empty_unit_factors():
+    srate = 100_000.0
+    t = np.arange(1000) / srate
+    tr1 = Trace(1, np.sin(2 * np.pi * 1000 * t), srate, 1.0, 0.0, sample_resolution=0.04, unit="V")
+    tr2 = Trace(2, np.ones(1000), srate, 1.0, 0.0, sample_resolution=0.04, unit="V")
+    defs = parse_defs([
+        {"id": "M1", "expr": {"op": "div", "args": [{"ch": 1}, {"ch": 2}]}},
+        {"id": "M2", "expr": {"op": "mul", "args": [{"math": "M1"}, {"ch": 1}]}},
+        {"id": "M3", "expr": {"op": "div", "args": [{"math": "M1"}, {"ch": 1}]}},
+        {"id": "M4", "expr": {"op": "integrate", "args": [{"math": "M1"}]}},
+    ])
+    res = evaluate(defs, {1: tr1, 2: tr2})
+    assert res["M1"].vdiv == 0.0 and res["M1"].offset == 0.0
+    assert res["M1"].sample_resolution is None and res["M1"].count == 0.0
+    assert res["M1"].unit == ""
+    assert res["M2"].unit == "V"
+    assert res["M3"].unit == "1/V"
+    assert res["M4"].unit == "s"
+
+    deriv = parse_defs([{"id": "M1", "expr": {"op": "derivative", "args": [{"ch": 1}]}}])
+    # derivative of "" (via div): 1/s
+    deriv_dimless = parse_defs([
+        {"id": "M1", "expr": {"op": "div", "args": [{"ch": 1}, {"ch": 2}]}},
+        {"id": "M2", "expr": {"op": "derivative", "args": [{"math": "M1"}]}},
+    ])
+    assert evaluate(deriv_dimless, {1: tr1, 2: tr2})["M2"].unit == "1/s"
+    assert evaluate(deriv, {1: tr1})["M1"].unit == "V/s"

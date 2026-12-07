@@ -293,6 +293,7 @@ class TriggerModeDialog(QDialog):
 
 class CaptureTab(QWidget):
     capture_saved = Signal(object)          # CaptureRecord
+    record_changed = Signal(object)         # CaptureRecord (math rewritten on the shown capture)
     message = Signal(str)
     bench_capture_done = Signal(object, object, object)   # Capture all: tag, CaptureRecord | None, reason
     controls_changed = Signal()
@@ -349,7 +350,7 @@ class CaptureTab(QWidget):
         self.view = WaveformView()
         # the scope's math setup: kept for this device, saved with every capture, rewritten onto the shown one
         self.math_keeper = MathKeeper(self, HANTEK.id, self.view, library, device_math,
-                                      self._math_failed)
+                                      self._math_failed, on_rewritten=self._on_math_rewritten)
         self.ch_boxes: dict[int, QCheckBox] = {}
         self.vdiv_edits: dict[int, StepCombo] = {}
         self.offset_edits: dict[int, QLineEdit] = {}
@@ -943,6 +944,11 @@ class CaptureTab(QWidget):
         self.error_label.setText(text)
         self._tone(self.error_label, "red")
         self.error_label.show()
+
+    def _on_math_rewritten(self, fresh) -> None:
+        if self._last_capture_record is not None and self._last_capture_record.npz == fresh.npz:
+            self._last_capture_record = fresh
+        self.record_changed.emit(fresh)
 
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this scope, in the panel's own words."""

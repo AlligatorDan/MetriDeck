@@ -249,28 +249,42 @@ class Trace:
     @property
     def clipped(self) -> bool:
         """Check the Hantek ADC rails. Other instrument decoders validate their own overload markers."""
-        if self.sample_resolution is not None or self.unit != "V":
+        if self.sample_resolution is not None or self.unit != "V" or not self.vdiv or self.vdiv <= 0:
             return False
         step = self.vdiv / hw.COUNTS_PER_DIV
         hi = hw.ADC_MAX * step - self.offset
         lo = hw.ADC_MIN * step - self.offset
-        return bool(self.volts.max() >= hi - step / 2 or self.volts.min() <= lo + step / 2)
+        v = self._finite_volts()
+        if not len(v):
+            return False
+        return bool(v.max() >= hi - step / 2 or v.min() <= lo + step / 2)
+
+    def _finite_volts(self) -> np.ndarray:
+        """Finite samples only; fast-path returns `self.volts` when all samples are finite."""
+        v = self.volts
+        if np.isfinite(v).all():
+            return v
+        return v[np.isfinite(v)]
 
     # ---- voltage measurements (always defined) ----
     def vmax(self) -> float:
-        return float(self.volts.max())
+        v = self._finite_volts()
+        return float(v.max()) if len(v) else float("nan")
 
     def vmin(self) -> float:
-        return float(self.volts.min())
+        v = self._finite_volts()
+        return float(v.min()) if len(v) else float("nan")
 
     def vpp(self) -> float:
         return self.vmax() - self.vmin()
 
     def mean(self) -> float:
-        return float(self.volts.mean())
+        v = self._finite_volts()
+        return float(v.mean()) if len(v) else float("nan")
 
     def rms(self) -> float:
-        return float(np.sqrt(np.mean(self.volts ** 2)))
+        v = self._finite_volts()
+        return float(np.sqrt(np.mean(v ** 2))) if len(v) else float("nan")
 
     # ---- time measurements (None = unmeasurable / no signal) ----
     def _edges(self):
@@ -320,8 +334,8 @@ class Trace:
         """The median 10-90 % time over `edges`: the time from 10 % to 90 % of the swing (falling: 90 % to 10 %)."""
         if edges is None or len(edges) == 0:
             return None
-        v = self.volts
-        lo, hi = self.vmin(), self.vmax()
+        v, _ = analysis.trim_nonfinite(self.volts, self.trigger_index)
+        lo, hi = float(v.min()), float(v.max())
         l10, l90 = lo + 0.1 * (hi - lo), lo + 0.9 * (hi - lo)
         if rising:
             below = np.flatnonzero(v <= l10)      # start: last sample at/below 10 % at or before the edge
@@ -353,7 +367,8 @@ class Trace:
     def spectrum(self, window: str = "hann", unit: str = "dBV") -> analysis.Spectrum:
         """Amplitude spectrum of a voltage trace (every `unit` choice here is a voltage one)."""
         if self.unit != "V":
-            raise ValueError(f"A spectrum (dBV, Vrms or V) is only for voltage traces (this trace is in {self.unit})")
+            what = "dimensionless" if not self.unit else f"in {self.unit}"
+            raise ValueError(f"A spectrum (dBV, Vrms or V) is only for voltage traces (this trace is {what})")
         return analysis.spectrum(self.volts, self.srate, window=window, unit=unit)
 
     def window(self, at, before: float, after: float) -> "Trace":

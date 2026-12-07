@@ -874,3 +874,32 @@ def test_stale_worker_failure_shows_no_error(rig, monkeypatch):
     hold.release()
     rig.qtbot.waitUntil(lambda: not rig.tab._tasks)
     assert rig.tab.message_label.isHidden()
+
+
+def test_editor_rollover_to_new_capture_drops_edit(rig):
+    from freescope.desk.library import reload
+
+    rec_a = _save_math(rig, [M1_MUL], name="A")
+    rig.select(rec_a)
+    opened = []
+    real_make = rig.tab.view.math_bar.make_editor
+
+    def capture_editor(*a, **kw):
+        ed = real_make(*a, **kw)
+        opened.append(ed)
+        return ed
+
+    rig.tab.view.math_bar.make_editor = capture_editor
+    rig.tab.view.math_bar.chips["M1"].menu_button.click()
+    ed = opened[0]
+
+    # Capture B finishes saving while A's editor is open
+    rec_b = _save_math(rig, [], name="B")
+    rig.win.latest_saved = rec_b
+    rig.tab.on_capture_saved(rec_b)
+    rig.qtbot.waitUntil(lambda: rig.tab._cap is not None and rig.tab._rec.npz == rec_b.npz)
+
+    ed.accept()
+    assert reload(rec_b).math == []
+    assert reload(rec_a).math == [M1_MUL]
+    assert "changed while the math editor was open" in rig.tab.message_label.text()

@@ -156,6 +156,7 @@ class InstrumentsPage(QWidget):
     """The Capture tab: the list, and the page of whichever instrument it shows."""
 
     capture_saved = Signal(object)          # whatever the visible page saved
+    record_changed = Signal(object)         # a page rewrote the shown capture's math
     group_finished = Signal(object)         # Capture all manifest was written
     message = Signal(str)
     trend_log_saved = Signal(str)           # a meter's TrendPlot, saved as a log: the Library lists it
@@ -218,6 +219,8 @@ class InstrumentsPage(QWidget):
         capture_tab.capture_saved.connect(lambda _rec: self.refresh_bench())
         capture_tab.controls_changed.connect(self.refresh_bench)
         capture_tab.capture_saved.connect(self.capture_saved)
+        if hasattr(capture_tab, "record_changed"):
+            capture_tab.record_changed.connect(self._on_record_changed)
         capture_tab.message.connect(self.message)
         self.reload()
         self.select(HANTEK.id)
@@ -378,6 +381,7 @@ class InstrumentsPage(QWidget):
         if hasattr(worker, "trend_log_saved"):
             worker.trend_log_saved.connect(self.trend_log_saved)
         panel.capture_saved.connect(self.capture_saved)
+        panel.record_changed.connect(self._on_record_changed)
         panel.message.connect(self.message)
         # a lane shows what its own panel shows, so it follows what that panel reads and saves
         panel.capture_saved.connect(lambda _rec: self.refresh_bench())
@@ -388,6 +392,10 @@ class InstrumentsPage(QWidget):
         panel.set_status(((self._service or {}).get("instruments") or {}).get(config.id), self._me_pid)
         self.panels[config.id] = panel
         self.stack.addWidget(panel)
+
+    def _on_record_changed(self, rec) -> None:
+        self.refresh_bench()
+        self.record_changed.emit(rec)
 
     def _close_panel(self, ident: str) -> None:
         """Take one instrument's page away, mid-Capture all or not.

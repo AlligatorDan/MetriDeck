@@ -193,3 +193,88 @@ def test_unrelated_edit_leaves_a_snapshotted_entry_untouched():
     e_ch = analyses.entry(analyses.run(cap.channel(1), "measurements", {}))
     out = analyses.refresh_math_entries([e_ch, e_m2], before + [m3], cap)
     assert out[0] is e_ch and out[1] is e_m2
+
+
+def test_math_derivative_histogram_and_tiny_scale_measurements():
+    srate = 100_000.0
+    t = np.arange(1000) / srate
+    # 10 kV/s slope derivative on a trace with fine sample_resolution
+    tr = Trace(1, np.sin(2 * np.pi * 1000 * t), srate, 0.5, 0.0, sample_resolution=0.02, unit="V")
+    defs = parse_defs([
+        {"id": "M1", "expr": {"op": "derivative", "args": [{"ch": 1}]}},
+        {"id": "M2", "expr": {"op": "scale", "args": [{"ch": 1}], "params": {"a": 0.01, "b": 0.0, "unit": ""}}},
+    ])
+    res = evaluate(defs, {1: tr})
+    hist = analyses.run(res["M1"], "stats", {"kind": "histogram"})
+    assert hist.error is None and hist.summary["bins"] <= 256
+    meas = analyses.run(res["M2"], "measurements", {})
+    assert meas.error is None and meas.summary["freq"] is not None
+    assert abs(meas.summary["freq"] - 1000.0) < 20.0
+
+
+def test_nan_tails_and_interior_gaps_in_analyses():
+    srate = 100_000.0
+    n = 1000
+    t = (np.arange(n) - 500) / srate
+    clean = np.sin(2 * np.pi * 1000.0 * t)
+
+    # Leading and trailing NaNs only: every analysis succeeds and times match
+    tailed = clean.copy()
+    tailed[:50] = np.nan
+    tailed[-50:] = np.nan
+    tr_tail = Trace(0, tailed, srate, 0.0, 0.0, trigger_offset=500, unit="V")
+
+    kn_tail = analyses.key_numbers(tr_tail)
+    assert kn_tail["freq"] is not None and abs(kn_tail["freq"] - 1000.0) < 20.0
+    assert kn_tail["vpp"] is not None and kn_tail["vpp"] > 1.9
+    meas_tail = analyses.run(tr_tail, "measurements", {})
+    assert meas_tail.error is None and meas_tail.summary["freq"] is not None
+    hist_tail = analyses.run(tr_tail, "stats", {"kind": "histogram"})
+    assert hist_tail.error is None and hist_tail.summary["bins"] > 0
+    per_tail = analyses.run(tr_tail, "stats", {"kind": "periods"})
+    assert per_tail.error is None and per_tail.summary["count"] > 0
+    ev_tail = analyses.run(tr_tail, "events", {"kind": "pulses", "width_lt": 0.002})
+    assert ev_tail.error is None and ev_tail.summary["count"] > 0
+    sp_tail = analyses.run(tr_tail, "spectrum", {"unit": "dBV"})
+    assert sp_tail.error is None and np.isfinite(sp_tail.spectrum.amplitude).all()
+
+    # Interior NaN gap: amplitude + histogram work; timing/events/spectrum report gap error or None
+    gapped = tailed.copy()
+    gapped[400:405] = np.nan
+    tr_gap = Trace(0, gapped, srate, 0.0, 0.0, trigger_offset=500, unit="V")
+
+    kn_gap = analyses.key_numbers(tr_gap)
+    assert kn_gap["vpp"] is not None and kn_gap["vmin"] is not None and kn_gap["vmax"] is not None
+    assert kn_gap["freq"] is None and kn_gap["duty"] is None and kn_gap["rise_time"] is None
+    meas_gap = analyses.run(tr_gap, "measurements", {})
+    assert meas_gap.error is None and meas_gap.summary["vpp"] is not None
+    assert meas_gap.summary["freq"] is None and meas_gap.summary["period"] is None
+    hist_gap = analyses.run(tr_gap, "stats", {"kind": "histogram"})
+    assert hist_gap.error is None and hist_gap.summary["bins"] > 0
+    for tool, params in (("stats", {"kind": "periods"}),
+                         ("events", {"kind": "pulses", "width_lt": 0.002}),
+                         ("spectrum", {"unit": "dBV"})):
+        r = analyses.run(tr_gap, tool, params)
+        assert r.error is not None and "gaps" in r.error
+
+
+def test_refresh_math_entries_stores_unit_error_instead_of_raising():
+    cap = make_capture()
+    m1_v = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+    m1_a = {"id": "M1", "expr": {"op": "scale", "args": [{"ch": 1}], "params": {"a": 1.0, "b": 0.0, "unit": "A"}}}
+    tr_v = evaluate(parse_defs([m1_v]), dict(cap.traces))["M1"]
+    sp_entry = analyses.entry(analyses.run(tr_v, "spectrum", {"unit": "dBV"}), channel="M1", math=m1_v,
+                              math_inputs=[])
+    refreshed = analyses.refresh_math_entries([sp_entry], [m1_a], cap)
+    assert len(refreshed) == 1
+    assert refreshed[0]["error"] and "voltage" in refreshed[0]["error"]
+    assert refreshed[0]["summary"] == {}
+
+
+def test_math_rerun_uses_capture_native_channel_names():
+    from freescope.waveform import Capture
+    cap = Capture({1: make_capture().traces[1]}, triggered=True)
+    m1 = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+    e = {"tool": "measurements", "channel": "M1", "params": {}}
+    res = analyses.rerun(e, cap, [m1], name_of=lambda ch: {1: "A", 2: "B"}.get(ch, f"CH{ch}"))
+    assert res.error == "needs B"

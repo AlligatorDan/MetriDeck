@@ -775,3 +775,43 @@ def test_line_break_in_unit_stays_one_header_record(tmp_path, unit):
         rows = list(csv.reader(f))
     assert rows[0] == ["time_s", f"value_{unit}"]
     assert len(rows) == len(volts) + 1 and all(len(r) == 2 for r in rows)
+
+
+def test_dimensionless_csv_header_and_no_empty_parens(tmp_path):
+    import csv
+    volts = np.linspace(-0.5, 0.5, 4)
+    p = tmp_path / "dimless.csv"
+    report.write_trace_csv(p, Trace(0, volts, 1e6, 0.0, 0.0, unit=""))
+    with open(p, encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["time_s", "value"]
+
+
+def test_export_report_bundles_same_sidecar_it_rendered(tmp_path, monkeypatch):
+    import json
+    from freescope.desk import library, report
+    from freescope.waveform import Capture
+
+    lib = library.Library(tmp_path / "lib")
+    t = np.arange(200) / 1e5
+    cap = Capture({1: Trace(1, np.sin(2 * np.pi * 1000 * t), 1e5, 1.0, 0.0, unit="V"),
+                   2: Trace(2, np.cos(2 * np.pi * 1000 * t), 1e5, 0.5, 0.0, unit="A")}, triggered=True)
+    rec = lib.save_capture(cap, name="cap", settings={})
+    m1_mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    m1_sub = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 1}]}}
+    rec = lib.set_math(rec, [m1_mul])
+
+    orig_block = report._record_block
+    injected = False
+
+    def rewrite_during_render(book, r, folder, sections, row, *, first=False):
+        nonlocal injected
+        if not injected:
+            injected = True
+            lib.set_math(r, [m1_sub])
+        return orig_block(book, r, folder, sections, row, first=first)
+
+    monkeypatch.setattr(report, "_record_block", rewrite_during_render)
+    out = report.export_report([rec], name="rep", sections={"details": True}, reports_dir=tmp_path / "reports")
+    bundled = json.loads((out / rec.sidecar.name).read_text(encoding="utf-8"))
+    assert bundled["math"] == [m1_mul]

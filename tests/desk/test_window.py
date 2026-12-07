@@ -1251,3 +1251,26 @@ def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
         assert panel.math_keeper._device_math is shared         # every page, the new panels too
     assert win.instruments_page.panels[FLUKE.id].view.math() == [sub]
     assert win.instruments_page.panels["fluke123b"].view.math() == []
+
+
+def test_page_math_edit_syncs_analyse_report_and_bench_and_survives_analyse_edit(made, qtbot):
+    from freescope.desk.library import reload
+    win, w, cfg = made
+    mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    neg = {"id": "M2", "expr": {"op": "neg", "args": [{"ch": 1}]}}
+    cap = make_capture()
+    rec = win.library.save_capture(cap, name="cap1", settings={})
+    win.capture_tab.view.show_capture(cap)
+    win.capture_tab.math_keeper.show(cap, rec)
+    win.analyse_tab.show_record(rec)
+    qtbot.waitUntil(lambda: win.analyse_tab._cap is not None)
+
+    # Edit on the Hantek page: adds M1
+    win.capture_tab.view.edit_math([mul])
+    assert reload(rec).math == [mul]
+    assert win.analyse_tab.view.math() == [mul]
+    assert win.analyse_tab._rec.math == [mul]
+
+    # Subsequent edit in Analyse (adding M2) keeps M1 from the page edit
+    win.analyse_tab.view.edit_math([mul, neg])
+    assert reload(rec).math == [mul, neg]

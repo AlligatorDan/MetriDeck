@@ -16,7 +16,7 @@ from freescope.waveform import Capture, Trace
 
 from . import analyses, colours
 from . import quantities as qty
-from .library import CaptureRecord, reload, safe_name
+from .library import CaptureRecord, snapshot_sidecar, safe_name
 from .math_channels import MATH_IDS, all_traces, display_name, parse_defs
 
 SECTIONS: dict[str, tuple[str, bool]] = {
@@ -233,7 +233,7 @@ def _csv_line(fields: list[str]) -> str:
 def trace_csv_header(trace: Trace) -> str:
     """The per-channel CSV header: 'time_s,volts' for a volts trace (as today), 'time_s,value_A' for a
     meter's unit. 'value_' rather than a bare unit: a header cell must not read as a number ('s')."""
-    return _csv_line(["time_s", "volts" if trace.unit == "V" else f"value_{trace.unit}"])
+    return _csv_line(["time_s", "volts" if trace.unit == "V" else (f"value_{trace.unit}" if trace.unit else "value")])
 
 
 def write_trace_csv(path: Path, trace: Trace) -> None:
@@ -514,7 +514,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
     def cell_of(ch) -> str:
         """…and with its unit when the channels do not all measure the same thing."""
         name = name_of(ch)
-        return f"{name} ({traces[ch].unit})" if shared_unit is None else name
+        return f"{name} ({traces[ch].unit})" if shared_unit is None and traces[ch].unit else name
 
     if any(tr.envelope is not None for tr in cap.traces.values()):
         ws.write_string(row, 0, "This record holds min/max pairs, so the numbers below are computed on the "
@@ -627,7 +627,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
 
         def legend(c) -> str:
             """Each series names its unit in the legend, as the axes can carry only one unit each."""
-            return f"{name_of(c)} ({traces[c].unit})"
+            return f"{name_of(c)} ({traces[c].unit})" if traces[c].unit else name_of(c)
 
         rest_units = {traces[c].unit for c in keys[1:]}
         y2_title = qty.axis_title(next(iter(rest_units))) if len(rest_units) == 1 else "Other channels"
@@ -656,7 +656,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             try:
                 if not is_int_ch:
                     raise ValueError(f"invalid channel {raw_ch!r}")
-                res = analyses.rerun(e, cap, rec.math)
+                res = analyses.rerun(e, cap, rec.math, name_of=name_of)
                 problem = res.error
             except Exception as ex:          # one bad entry must not stop the export
                 missing = name_of(ch) if is_int_ch else f"CH{raw_ch}"
@@ -747,7 +747,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         ws.write_string(row, 0, title, book.h)
         row += 1
         ws.write_row(row, 0, ["Kind", "Sample index", f"Time ({t_unit})", f"Width / length ({w_unit})",
-                              f"Level / peak ({unit})"], book.bold)
+                              f"Level / peak ({unit})" if unit else "Level / peak"], book.bold)
         row += 1
         for ev in shown:
             ws.write_string(row, 0, str(ev.kind))
@@ -777,10 +777,11 @@ def export_report(records: list[CaptureRecord], *, name: str, sections: dict[str
         book.summary.write(1, 0, f"Report created {now:%Y-%m-%d %H:%M}")
         row = 3
         for n, rec in enumerate(records):
-            rec = reload(rec)              # the sidecar as it is now: analyses run since the list was made count
-            for src in (rec.npz, rec.sidecar):
-                if src.exists():
-                    shutil.copy2(src, folder / src.name)
+            rec, sidecar_bytes = snapshot_sidecar(rec)
+            if rec.npz.exists():
+                shutil.copy2(rec.npz, folder / rec.npz.name)
+            if sidecar_bytes is not None:
+                (folder / rec.sidecar.name).write_bytes(sidecar_bytes)
             row = _record_block(book, rec, folder, sections, row, first=n == 0)
         try:
             book.close()

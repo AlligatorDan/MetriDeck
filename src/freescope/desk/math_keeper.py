@@ -14,6 +14,7 @@ from .analyses import refresh_math_entries
 from .config import DeviceMath
 from .library import reload as reload_record
 from .plot import WaveformView
+from .quantities import short_channel_label
 
 
 def ask_remove(parent: QWidget | None, text: str) -> bool:
@@ -52,13 +53,15 @@ class MathKeeper:
     edit waits for that save (and no other): it is held against the save task, not the page."""
 
     def __init__(self, parent: QWidget, device_id: str, view: WaveformView, library,
-                 device_math: DeviceMath | None, report: Callable[[str], None]) -> None:
+                 device_math: DeviceMath | None, report: Callable[[str], None],
+                 on_rewritten: Callable[[object], None] | None = None) -> None:
         self.device_id = device_id
         self.view = view
         self.library = library
         self._device_math = device_math
         self._local: list[dict] = []            # a page built without a desk config keeps its math in memory
         self._report = report                   # a failed rewrite: said in the page's own status line
+        self._on_rewritten = on_rewritten
         self.confirm: Callable[[str], bool] = lambda text: ask_remove(parent, text)
         self.record = None                      # the saved record of the capture shown (None: not saved)
         self.capture = None                     # the capture shown, in memory (a live frame included)
@@ -138,6 +141,12 @@ class MathKeeper:
 
     def _rewrite(self, math: list[dict], rec, cap) -> None:
         try:
-            self.library.set_math(rec, math, refresh=lambda entries: refresh_math_entries(entries, math, cap))
+            name_of = lambda ch: short_channel_label(ch, rec.settings)
+            fresh = self.library.set_math(rec, math,
+                                          refresh=lambda entries: refresh_math_entries(entries, math, cap,
+                                                                                       name_of=name_of))
         except Exception as e:  # noqa: BLE001 - the page says so and keeps the device's setup
             self._report(f"Math not saved to {rec.name}: {e}")
+            return
+        if self._on_rewritten is not None:
+            self._on_rewritten(fresh)

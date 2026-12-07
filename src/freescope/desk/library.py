@@ -222,6 +222,20 @@ def reload(rec: CaptureRecord) -> CaptureRecord:
     return rec if fresh.error else fresh
 
 
+def snapshot_sidecar(rec: CaptureRecord) -> tuple[CaptureRecord, bytes | None]:
+    """Read `rec`'s sidecar bytes and parsed record together under `record_lock`."""
+    if rec.error or not rec.npz.exists():
+        return rec, None
+    with record_lock(rec.sidecar):
+        if rec.sidecar.exists():
+            raw = rec.sidecar.read_bytes()
+            try:
+                return _parse_sidecar(rec.npz, raw), raw
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return reload(rec), raw
+        return reload(rec), None
+
+
 def _reserved(npz: Path) -> bool:
     try:
         return npz.stat().st_size == 0 and not npz.with_suffix(".json").exists()

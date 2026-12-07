@@ -9,11 +9,12 @@ import copy
 import math
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Callable
 
 import numpy as np
 
 from freescope.analysis import Event, Spectrum, Stats, UnusableSignal
-from freescope.desk.math_channels import MATH_IDS, MathDef, evaluate, parse_defs, to_json
+from freescope.desk.math_channels import MATH_IDS, MathDef, _default_name, evaluate, parse_defs, to_json
 from freescope.waveform import Capture, Trace
 
 TOOLS = ("events", "stats", "spectrum", "measurements")
@@ -167,25 +168,30 @@ def _is_math(channel: object) -> bool:
     return isinstance(channel, str) and channel in MATH_IDS
 
 
-def _math_rerun(e: dict, capture: Capture, math: list[dict]) -> AnalysisResult:
+def _math_rerun(e: dict, capture: Capture, math: list[dict],
+                name_of: Callable[[int], str] = _default_name) -> AnalysisResult:
     mid, tool, params = e["channel"], e["tool"], dict(e.get("params") or {})
-    res = evaluate(parse_defs(list(math)), dict(capture.traces)).get(mid)
+    res = evaluate(parse_defs(list(math)), dict(capture.traces), name_of=name_of).get(mid)
     if res is None:
         return AnalysisResult(tool, mid, params, {}, error=f"{mid} is not defined")
     if not isinstance(res, Trace):
         return AnalysisResult(tool, mid, params, {}, error=res)
-    out = run(res, tool, params)
+    try:
+        out = run(res, tool, params)
+    except ValueError as err:
+        return AnalysisResult(tool, mid, params, {}, error=str(err))
     out.channel = mid
     if out.error:                               # the math trace's own number is a placeholder: name the math id
         out.error = out.error.replace("CH0", mid)
     return out
 
 
-def rerun(e: dict, capture: Capture, math: list[dict] = ()) -> AnalysisResult:
+def rerun(e: dict, capture: Capture, math: list[dict] = (),
+          name_of: Callable[[int], str] = _default_name) -> AnalysisResult:
     """Re-run a stored entry's tool and params on `capture`. A math channel ("M1") is evaluated from `math`
     first; one that is unavailable comes back as an error result."""
     if _is_math(e["channel"]):
-        return _math_rerun(e, capture, list(math))
+        return _math_rerun(e, capture, list(math), name_of=name_of)
     return run(capture.channel(int(e["channel"])), e["tool"], dict(e.get("params") or {}))
 
 
@@ -217,7 +223,8 @@ def math_entry_current(e: dict, math: list[dict]) -> bool:
             and e.get("math_inputs") == math_inputs_for(mid, math))
 
 
-def refresh_math_entries(entries: list, math: list[dict], capture: Capture) -> list:
+def refresh_math_entries(entries: list, math: list[dict], capture: Capture,
+                         name_of: Callable[[int], str] = _default_name) -> list:
     """The stored analyses after a change to the math definitions. An entry on a math id no longer defined is
     dropped. An entry is re-run and kept with the new snapshot when its own definition or the definitions it
     is built on (directly or through other math channels) differ from the stored ones - so a dependant of a
@@ -236,7 +243,8 @@ def refresh_math_entries(entries: list, math: list[dict], capture: Capture) -> l
         if "math_inputs" in e and e.get("math") == current[mid] and e["math_inputs"] == inputs:
             out.append(e)
         else:
-            out.append(entry(rerun(e, capture, math), channel=mid, math=current[mid], math_inputs=inputs))
+            out.append(entry(rerun(e, capture, math, name_of=name_of),
+                             channel=mid, math=current[mid], math_inputs=inputs))
     return out
 
 

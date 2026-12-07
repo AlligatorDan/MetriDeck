@@ -588,3 +588,13 @@ def test_set_math_keeps_unknown_op(tmp_path):
     assert (raw["name"], raw["notes"], raw["analyses"]) == ("a", "n", [entry])
     assert rec.math == [new_mul, UNKNOWN_OP]
     assert lib.list_captures()[0].math == [new_mul, UNKNOWN_OP]
+
+
+def test_save_with_math_stores_only_input_channels_in_npz(tmp_path):
+    import numpy as np
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="a", settings={}, math=[MUL])
+    with np.load(rec.npz) as data:
+        files = set(data.files)
+    assert "ch1_volts" in files and "ch2_volts" in files
+    assert not any("M1" in f or "math" in f for f in files)

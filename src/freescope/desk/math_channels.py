@@ -202,14 +202,26 @@ def result_unit(d: MathDef, unit_of: Callable[[int | str], str | None]) -> str |
     if op in ("add", "sub"):
         return u1 if units[1] == u1 else None
     if op == "mul":
+        if not u1:
+            return units[1]
+        if not units[1]:
+            return u1
         return _MUL_UNITS.get((u1, units[1]), f"{u1}·{units[1]}")
     if op == "div":
         if u1 == units[1]:
             return ""
+        if not units[1]:
+            return u1
+        if not u1:
+            return f"1/{units[1]}"
         return _DIV_UNITS.get((u1, units[1]), f"{u1}/{units[1]}")
     if op == "integrate":
+        if not u1:
+            return "s"
         return _INTEGRAL_UNITS.get(u1, f"{u1}·s")
     if op == "derivative":
+        if not u1:
+            return "1/s"
         return f"{u1}/s"
     if op == "scale":
         return _scale_unit(d.params) or u1
@@ -266,8 +278,9 @@ def _filter(x: np.ndarray, srate: float, fc: float, highpass: bool) -> np.ndarra
     padded = np.pad(v, pad, mode="reflect" if n > 1 else "edge")
     size = padded.size
     f = np.fft.rfftfreq(size, d=1.0 / srate)
-    lowpass = 1.0 / np.sqrt(1.0 + (f / fc) ** 4)
-    gain = 1.0 - lowpass if highpass else lowpass
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        ratio = (fc / f) if highpass else (f / fc)
+        gain = 1.0 / np.sqrt(1.0 + ratio ** 4)
     y = np.fft.irfft(np.fft.rfft(padded) * gain, n=size)[pad:pad + n]
     y[gaps] = np.nan
     return y
@@ -346,9 +359,9 @@ def _evaluate_one(d: MathDef, traces: dict[int, Trace], results: dict[str, Trace
             return f"{names[0]} and {names[1]} are in different units"
         return "invalid args"
     first = inputs[0]
-    return Trace(channel=0, volts=_compute(d, inputs), srate=first.srate, vdiv=first.vdiv,
-                 offset=first.offset, trigger_offset=first.trigger_offset,
-                 sample_resolution=first.sample_resolution, unit=unit)
+    return Trace(channel=0, volts=_compute(d, inputs), srate=first.srate, vdiv=0.0,
+                 offset=0.0, trigger_offset=first.trigger_offset,
+                 sample_resolution=None, unit=unit)
 
 
 def evaluate(defs: list[MathDef], traces: dict[int, Trace],
@@ -388,6 +401,22 @@ def next_free_id(defs: list[MathDef]) -> str | None:
 def users_of(defs: list[MathDef], mid: str) -> list[str]:
     """The ids of the definitions that take `mid` directly as an input."""
     return [d.id for d in sorted(defs, key=lambda d: d.id) if any(_ref(a) == mid for a in d.args)]
+
+
+def available_math_ids(raw_math: object, channels: list[int] | set[int]) -> list[str]:
+    """Math ids (in order) whose op is known and whose leaf inputs are all present in `channels`."""
+    ch_set = set(channels)
+    avail: set[str] = set()
+    out: list[str] = []
+    for d in parse_defs(raw_math):
+        spec = OPS.get(d.op)
+        if spec is None or len(d.args) != spec.arity:
+            continue
+        refs = [_ref(a) for a in d.args]
+        if all((isinstance(r, int) and r in ch_set) or (isinstance(r, str) and r in avail) for r in refs):
+            avail.add(d.id)
+            out.append(d.id)
+    return out
 
 
 def default_def(mid: str, traces: dict[int, Trace]) -> MathDef:

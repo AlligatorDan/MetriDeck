@@ -114,6 +114,7 @@ class FlukePanel(QWidget):
     saves_finished = Signal()               # no save tasks remain in flight on this panel
 
     _ask_refresh = Signal()
+    record_changed = Signal(object)         # CaptureRecord (math rewritten on the shown capture)
     _ask_read_setup = Signal()
     _ask_capture = Signal(str, bool, object, object)
     _ask_action = Signal(str)
@@ -334,7 +335,7 @@ class FlukePanel(QWidget):
         self.view.set_channel_names({n: letter for n, letter in enumerate(self._inputs, start=1)})
         # this meter's math setup, by its instrument id: saved with every capture, rewritten onto the shown one
         self.math_keeper = MathKeeper(self, config.id, self.view, library, device_math,
-                                      self._math_failed)
+                                      self._math_failed, on_rewritten=self._on_math_rewritten)
         self.view.set_empty_text(f"{self.display} on {config.port}: capture {', '.join(self._inputs)} "
                                  f"or {self._combo_label}.")
         # the right-hand column: the capture bar above the plot, as on the Hantek's Capture tab. The bar's rows
@@ -695,6 +696,11 @@ class FlukePanel(QWidget):
         """The math the bench lane draws: the saved record's own, else this page's setup."""
         rec = self._last_capture_record
         return copy.deepcopy(list(rec.math)) if rec is not None else self.view.math()
+
+    def _on_math_rewritten(self, fresh) -> None:
+        if self._last_capture_record is not None and self._last_capture_record.npz == fresh.npz:
+            self._last_capture_record = fresh
+        self.record_changed.emit(fresh)
 
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this meter, in the words its own panel uses: the timebase, the
