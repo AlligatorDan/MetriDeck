@@ -135,12 +135,10 @@ def main() -> int:
                 win.resize(1280, 800)       # both lanes fit cleanly at a standard 1280x800 laptop size
                 _wait(app, lambda: all(lane.settings_label.text() != NOT_READ for lane in bench.lanes.values()),
                       "every bench lane to show its settings")
-                # M1 on the demo Hantek: the scope has only CH1, so a one-input low-pass at 100 Hz (well below the
-                # ~370 Hz square wave on CH1, so the filtered curve shows apart from it). Set before Capture all, so
-                # the capture is saved with it
+                # M1 on the demo Hantek: the scope has only CH1, so invert it (−CH1) so the math curve is clearly
+                # distinct from CH1 on the square wave. Set before Capture all, so the capture is saved with it
                 hantek = win.capture_tab
-                hantek.view.edit_math([{"id": "M1", "expr": {"op": "lowpass", "args": [{"ch": 1}],
-                                                             "params": {"fc": 100}}}])
+                hantek.view.edit_math([{"id": "M1", "expr": {"op": "neg", "args": [{"ch": 1}]}}])
                 bench.capture_button.click()
                 _wait(app, lambda: not bench.running() and bench.manifest is not None,
                       "Capture all to finish", timeout_s=120.0)
