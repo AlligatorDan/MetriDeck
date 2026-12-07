@@ -10,7 +10,7 @@ _COLOURS = {
     "ch1": (("#f2c744", "#b8860b"), ("#f2c744", "#8a6500")),
     "ch2": (("#3fc1f5", "#0077aa"), ("#3fc1f5", "#00628c")),
     "gen": (("#e070d8", "#a0309a"), ("#e070d8", "#8a2585")),
-    "green": (("#3cb44b", "#3cb44b"), ("#5cd06a", "#186a3a")),     # scope free / Live running
+    "green": (("#3cb44b", "#3cb44b"), ("#5cd06a", "#186a3a")),     # free / Live running
     "amber": (("#f5a623", "#f5a623"), ("#f5a623", "#8a5a00")),     # in use / warning
     "red": (("#dc3c3c", "#dc3c3c"), ("#ff8080", "#a8321f")),       # not running / not connected / error
 }

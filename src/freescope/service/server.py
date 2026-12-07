@@ -679,7 +679,7 @@ class ScopeService:
                 if any(other.slot is None for other in self._conns):
                     return
             # Keep "error" sticky until a subsequent USB open succeeds so the tray and GUI stay red
-            # while the scope is unplugged instead of flashing green "Scope free".
+            # while the scope is unplugged instead of flashing green "Free".
             self._close_usb("error" if self._usb == "error" else "closed")
 
     def _close_usb(self, state: str) -> None:

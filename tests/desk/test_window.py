@@ -74,7 +74,7 @@ class StubWorker(QObject):
     def shutdown(self): self.calls.append("shutdown")
 
 
-GREEN = StatusView("green", "Scope free", None, True, None, None)
+GREEN = StatusView("green", "Free", None, True, None, None)
 HOLDER = {"name": "pytest", "pid": 4242, "kind": "client"}
 AMBER = StatusView("amber", "In use by pytest (PID 4242)", HOLDER, False, "waiting for pytest",
                    "pytest (PID 4242)")
@@ -210,7 +210,7 @@ def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
     win.show()
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
-    assert win.desk_status.text() == "Scope free" and win.desk_status.color() == "green"
+    assert win.desk_status.text() == "Free" and win.desk_status.color() == "green"
     free = {"id": FLUKE.id, "model": FLUKE.model, "port": "COM6", "state": "closed", "error": None,
             "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
     held = dict(free, state="open", holder={"name": "notebook", "pid": 99, "kind": "client"})
@@ -585,7 +585,7 @@ def test_status_bar_states(made):
     win.register_settings_control(set_btn)
     sb = win.desk_status
     w.status_changed.emit(GREEN)
-    assert sb.text() == "Scope free" and sb.color() == "green"
+    assert sb.text() == "Free" and sb.color() == "green"
     assert scope_btn.isEnabled() and set_btn.isEnabled()
     assert not sb.ask_button.isVisible() and not sb.override_button.isVisible()
     w.status_changed.emit(AMBER)
@@ -597,7 +597,7 @@ def test_status_bar_states(made):
     assert not sb.ask_button.isVisible()
     w.status_changed.emit(RED_USB)                 # recoverable too: the next capture reconnects
     assert sb.color() == "red" and scope_btn.isEnabled()
-    w.status_changed.emit(StatusView("green", "Scope free", None, True, None, "x (PID 5)"))
+    w.status_changed.emit(StatusView("green", "Free", None, True, None, "x (PID 5)"))
     assert scope_btn.isEnabled() and scope_btn.toolTip() == ""
     assert not set_btn.isEnabled() and set_btn.toolTip() == "settings locked by x (PID 5)"
 
@@ -645,12 +645,12 @@ def test_capture_progress_and_failed(made):
     assert win.desk_status.text() == "Capturing… 25 %"
     w.captured.emit(make_capture(), {}, False)
     w.capture_finished.emit(True, "")
-    assert win.desk_status.text() == "Scope free"
+    assert win.desk_status.text() == "Free"
     w.progress.emit(100, 100)
     w.failed.emit("boom")
     assert win.statusBar().currentMessage() == "boom"
     w.capture_finished.emit(False, "boom")
-    assert win.desk_status.text() == "Scope free"
+    assert win.desk_status.text() == "Free"
 
 
 def test_close_saves_geometry_and_shuts_down(made):
@@ -1080,3 +1080,17 @@ def test_desk_status_bar_keeps_height_when_buttons_toggle(made, qtbot):
     assert win.centralWidget().height() == central_h
     assert win.statusBar().height() == bar_h
     assert win.desk_status.height() == desk_h
+
+
+def test_bench_status_follows_sidebar_order(made, qtbot):
+    win, worker, _ = made
+    win.show()
+    fluke199c = InstrumentConfig("fluke199c", "fluke199c", "COM8")
+    add_meters(win, FLUKE, fluke199c)                        # the list: 123, 199C; a service-only 190 comes after
+    slot = {"id": "fluke190", "model": "fluke190", "port": "COM9", "state": "closed", "error": None,
+            "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
+    worker.service_status.emit({"instruments": {"fluke190": slot}, "usb": "ok", "holder": None, "clients": []})
+    qtbot.waitUntil(lambda: "fluke190" in win.instruments_page.panels, timeout=5000)
+    win.instruments_page.select(BENCH)
+    text = win._shown_status().text
+    assert text.index("Fluke 199C") < text.index("Fluke 190")

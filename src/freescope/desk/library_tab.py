@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,7 @@ from .listing import CaptureLister
 from .quantities import eng, points, short_channel_label
 from .swatch import channels_icon
 
-CAPTURE_HEADERS = ("Time", "Name", "Points", "Channels", "Panel timebase", "Analyses", "Group", "Notes")
+CAPTURE_HEADERS = ("Time", "Name", "Points", "Channels", "Timebase", "Analyses", "Group", "Notes")
 NAME_COL, NOTES_COL = 1, 7
 GROUP_COL = CAPTURE_HEADERS.index("Group")
 CHANNELS_COL = CAPTURE_HEADERS.index("Channels")
@@ -52,10 +53,23 @@ class _OpenTask(QRunnable):
         self.signals.done.emit(record, error, self)
 
 
+_FLUKE_TIMEBASE = re.compile(r"^\s*([0-9.]+)\s*([pnuµm]?)s/div\s*$")
+_PREFIX = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0}
+
+
 def _timebase(settings: dict) -> float | None:
+    """Seconds per division: the Hantek's setting, else a Fluke's "Timebase" text ("500 µs/div"); None if neither."""
+    settings = settings or {}
     try:
-        return float((settings or {})[":TIMebase:SCALe"])
+        return float(settings[":TIMebase:SCALe"])
     except (KeyError, TypeError, ValueError):
+        pass
+    m = _FLUKE_TIMEBASE.match(str(settings.get("Timebase", "")))
+    if m is None:
+        return None
+    try:
+        return float(m.group(1)) * _PREFIX[m.group(2)]
+    except ValueError:                               # "1.2.3" is not a number
         return None
 
 

@@ -678,3 +678,15 @@ def test_a_log_waveform_says_which_log_it_came_from(rig):
     t = rig.tab.captures_table
     assert t.item(0, lt.GROUP_COL).text() == f"Log {stem}"
     assert stem in t.item(0, lt.GROUP_COL).toolTip()
+
+
+def test_timebase_from_hantek_or_fluke_setting():
+    assert lt._timebase({":TIMebase:SCALe": "0.005"}) == pytest.approx(0.005)
+    assert lt._timebase({"Timebase": "500 µs/div"}) == pytest.approx(500e-6)
+    assert lt._timebase({"Timebase": "2 ms/div"}) == pytest.approx(2e-3)
+    assert lt._timebase({"Timebase": "garbage"}) is None
+    assert lt._timebase({}) is None
+
+
+def test_library_header_says_timebase():
+    assert lt.CAPTURE_HEADERS[4] == "Timebase"

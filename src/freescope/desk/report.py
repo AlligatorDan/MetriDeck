@@ -18,16 +18,16 @@ from .library import CaptureRecord, reload, safe_name
 
 SECTIONS: dict[str, tuple[str, bool]] = {
     "details": ("Capture details", True),
-    "setup": ("Scope setup (channels, timebase, trigger)", True),
+    "setup": ("Instrument setup (inputs, timebase, trigger)", True),
     "key_numbers": ("Key numbers per channel", True),
     "waveform_chart": ("Waveform chart per channel", True),
-    "waveform_overlay": ("Both channels in one chart", False),
+    "waveform_overlay": ("All channels in one chart", False),
     "analyses": ("Analysis results", True),
     "spectrum_chart": ("Spectrum chart", True),
     "links": ("Links to data files", True),
     "histogram_chart": ("Histogram chart", False),
     "full_events": ("Full event list in the workbook", False),
-    "generator": ("Generator settings", False),
+    "generator": ("Generator settings (Hantek only)", False),
 }
 
 _CHUNK = 100_000
@@ -522,7 +522,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         else:
             chans, other = setup_rows(rec.settings)
             book.keep(row, 3 + len(chans) + len(other) if rec.settings else 3)
-            ws.write(row, 0, "Scope setup", book.h)
+            ws.write(row, 0, "Instrument setup", book.h)
             row += 1
             if not rec.settings:
                 ws.write_string(row, 0, "(no settings were recorded with this capture)")
@@ -567,7 +567,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         extra = [(name_of(c), thinned[c][0] * t_scale, thinned[c][1],
                   f"{name_of(c)} ({cap.traces[c].unit})", _chart_colour(c, "#555555"))
                  for c in chs[1:]]
-        row = book.chart(row, "Both channels", name_of(chs[0]), x * t_scale, y, x_title,
+        row = book.chart(row, "All channels", name_of(chs[0]), x * t_scale, y, x_title,
                          f"{name_of(chs[0])} ({cap.traces[chs[0]].unit})",
                          extra=extra, colour=_chart_colour(chs[0]))
     tables = []

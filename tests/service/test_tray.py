@@ -54,7 +54,7 @@ def test_tray_tooltip_follows_status(qtbot, fake_service):
     service, fake, ep = fake_service
     tray = ServiceTray(service, QApplication.instance())
     try:
-        assert tray.tooltip() == "Scope free"
+        assert tray.tooltip() == "Free"
         # a lifetime client (kind client, not share) holds the scope for as long as it is connected
         with raw_client(ep, name="pytest", pid=4):
             qtbot.waitUntil(lambda: tray.tooltip() == "In use by pytest (PID 4)", timeout=3000)
@@ -188,9 +188,9 @@ def test_tray_hantek_only_unchanged(qtbot, fake_service):
     service, fake, ep = fake_service
     tray = ServiceTray(service, QApplication.instance())
     try:
-        shows(qtbot, tray, "green", "Scope free")
+        shows(qtbot, tray, "green", "Free")
         sock = raw_client(ep, name="pytest", pid=12, share=True, protocol=2)
-        shows(qtbot, tray, "green", "Scope free")
+        shows(qtbot, tray, "green", "Free")
         ok(call(sock, {"op": "acquire"}))
         shows(qtbot, tray, "amber", "In use by pytest (PID 12)")
         service._usb = "error"
@@ -253,7 +253,7 @@ def test_tray_follows_a_reload(qtbot, metered):
         shows(qtbot, tray, "green", "Hantek DSO2D15: free", "Fluke 123 (COM6): free")
         del registry[1]
         service.reload_instruments()
-        shows(qtbot, tray, "green", "Scope free")             # only the Hantek: as it always was
+        shows(qtbot, tray, "green", "Free")             # only the Hantek: as it always was
     finally:
         tray.close()
 

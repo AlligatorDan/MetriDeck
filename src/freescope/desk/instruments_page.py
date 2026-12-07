@@ -25,7 +25,7 @@ from .status import StatusView, instrument_view, view
 BENCH = "*bench*"                 # the selection that means "show every instrument"; no registry id has a *
 BENCH_LABEL = "All instruments"
 ADD_LABEL = "+ Add instrument…"
-LIST_WIDTH = 150                  # default width: fits "Fluke 123 · COM6" and "+ Add instrument…"
+LIST_WIDTH = 205                  # default width: fits "Fluke 199C · COM6" and "+ Add instrument…"
 LIST_MIN_WIDTH = 110              # floor when dragging the splitter so the list cannot vanish
 WORKER_WAIT_S = 2.0               # one try at stopping a meter thread before trying again
 WORKER_TRIES = 4                  # then the window closes anyway: a stuck thread is logged, not waited on
@@ -101,6 +101,11 @@ class InstrumentList(QListWidget):
                 self._views[ident] = instrument_view(instruments.get(ident), me_pid)
         self._repaint_rows()
 
+    def ids_in_order(self) -> list[str]:
+        """The instrument ids top to bottom: the Hantek first, then the rest in the list's order."""
+        ids = [ident for ident in self.ids() if ident not in (BENCH, None)]
+        return [HANTEK.id] + [ident for ident in ids if ident != HANTEK.id]
+
     def state_of(self, ident: str) -> str:
         return self._views[ident].color if ident in self._views else "green"
 
@@ -126,7 +131,7 @@ class InstrumentList(QListWidget):
             shown = self._views.get(ident)
             if shown is None:
                 item.setIcon(QIcon(_dot_pixmap("green", self._dark)))
-                item.setToolTip("")
+                item.setToolTip(item.text())         # the full name, even before a status says more
                 continue
             item.setIcon(QIcon(_dot_pixmap(shown.color, self._dark)))
             item.setToolTip(f"{item.text()}: {shown.text}")
@@ -218,6 +223,10 @@ class InstrumentsPage(QWidget):
     # ---- what is showing ---------------------------------------------------------------------------
     def current(self) -> str:
         return self._selected
+
+    def ordered_ids(self) -> list[str]:
+        """The sidebar's instrument ids top to bottom, Hantek first; no bench or add rows."""
+        return self.instrument_list.ids_in_order()
 
     def select(self, ident: str) -> None:
         page = self.bench_page if ident == BENCH else self.panels.get(ident)

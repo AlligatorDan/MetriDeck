@@ -640,7 +640,7 @@ class MainWindow(QMainWindow):
         if ident == BENCH:
             instruments = (self._service_status or {}).get("instruments") or {}
             shown = [(MODELS[HANTEK.model].display_name, self._view or st.view(self._service_status, self._me_pid))]
-            for panel_ident, panel in sorted(self.instruments_page.panels.items()):
+            for panel_ident in self.instruments_page.ordered_ids():     # the sidebar's order, Hantek first
                 if panel_ident != HANTEK.id:
                     label = self.instruments_page.display_name(panel_ident)
                     shown.append((label, st.instrument_view(instruments.get(panel_ident), self._me_pid)))

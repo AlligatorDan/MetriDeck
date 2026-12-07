@@ -1020,7 +1020,7 @@ def test_status_changed_still_carries_statusview(qtbot, desk):
     until(qtbot, lambda: rec.captured, timeout=10000)
     assert rec.views and all(isinstance(v, StatusView) for v in rec.views)
     assert w.last_view is rec.views[-1]
-    assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Scope free")
+    assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Free")
     until(qtbot, lambda: rec.service_statuses and "instruments" in rec.service_statuses[-1])
     assert w.last_service_status == rec.service_statuses[-1]
 
@@ -1085,7 +1085,7 @@ def test_hantek_against_v1_service_unchanged(qtbot, v1_service, desk):
     drv.capture.emit(None)
     until(qtbot, lambda: rec.captured, timeout=10000)
     assert rec.failed == []
-    assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Scope free")
+    assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Free")
     assert rec.service_statuses
     assert all("instruments" not in s and "protocol" not in s for s in rec.service_statuses)
     assert set(rec.service_statuses[-1]) == {"usb", "resource", "holder", "waiting", "clients"}

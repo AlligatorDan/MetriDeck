@@ -41,7 +41,7 @@ def _summary(status: dict) -> tuple[str, str]:
             return "red", "Scope not connected"
         if holder is not None:
             return "amber", f"In use by {holder['name']} (PID {holder['pid']})"
-        return "green", "Scope free"
+        return "green", "Free"
     lines, in_error, held = [], False, False
     for ident, entry in instruments.items():
         if ident == HANTEK.id:                   # its entry says how USB is, and gives no message

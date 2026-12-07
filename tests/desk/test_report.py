@@ -235,7 +235,7 @@ def test_setup_section_and_number_formats(tmp_path):
     out = report.export_report([rec], name="a", sections=report.selection({}), reports_dir=tmp_path / "rep",
                                now=NOW)
     wb, txt = _text(next(out.glob("*.xlsx")))
-    for text in ("Scope setup", "2 V/div", "10×", "500 µs/div", "2.48 V", "rising", "auto", "4 k"):
+    for text in ("Instrument setup", "2 V/div", "10×", "500 µs/div", "2.48 V", "rising", "auto", "4 k"):
         assert text in txt, text
     ws = wb["Summary"]
     cap_cell = next(c for r in ws.iter_rows() for c in r if c.value == "Captured")
@@ -549,3 +549,9 @@ def test_numeric_string_channel_in_saved_analysis_runs_like_the_int(tmp_path):
         assert "Could not run: ValueError: invalid channel []" in txt
     finally:
         wb.close()
+
+
+def test_report_section_wording():
+    assert report.SECTIONS["waveform_overlay"][0] == "All channels in one chart"
+    assert report.SECTIONS["setup"][0] == "Instrument setup (inputs, timebase, trigger)"
+    assert report.SECTIONS["generator"][0] == "Generator settings (Hantek only)"
