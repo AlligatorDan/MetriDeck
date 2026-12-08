@@ -344,8 +344,8 @@ def test_setup_rejects_bad_framing(change, match):
 
 def test_build_setup_round_trips_every_recorded_block():
     tests_fluke = Path(__file__).resolve().parent
-    blocks = sorted((tests_fluke / "setup_map").glob("*.bin")) + sorted(
-        p for p in (tests_fluke / "fixtures").rglob("qs*.bin") if p.read_bytes().startswith(b"#0")
+    blocks = sorted((tests_fluke / "setup_map").rglob("*.bin")) + sorted(
+        (tests_fluke / "fixtures").rglob("qs*.bin")
     )
     assert blocks
     for path in blocks:
@@ -354,10 +354,12 @@ def test_build_setup_round_trips_every_recorded_block():
 
 
 def test_edit_setup_changes_one_node_and_its_checksum():
-    raw = (Path(__file__).resolve().parent / "fixtures/199c/qs_scope_200us.bin").read_bytes()
+    raw = (Path(__file__).resolve().parent / "fixtures/199c/qs_scope_1ms.bin").read_bytes()
     new_value = bytes.fromhex("00000018fc")
-    edited = edit_setup(raw, {111: new_value})
     orig_nodes = parse_setup(raw)
+    orig_111 = next(node.data for node in orig_nodes if node.id == 111)
+    assert orig_111 != new_value
+    edited = edit_setup(raw, {111: new_value})
     new_nodes = parse_setup(edited)
     assert len(new_nodes) == len(orig_nodes)
     for orig, updated in zip(orig_nodes, new_nodes):
