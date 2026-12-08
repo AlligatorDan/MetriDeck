@@ -1,7 +1,7 @@
 # Fluke 123 and 199C settings control: design
 
 - **Date:** 2026-12-07.
-- **Status:** awaiting the owner's approval.
+- **Status:** approved by the owner on 2026-12-07.
 - **Repo:** FreeScope ("Scope Desk Public Snapshot"), branch `feat/fluke-settings` from `main` b69395c.
 
 ## Intent
