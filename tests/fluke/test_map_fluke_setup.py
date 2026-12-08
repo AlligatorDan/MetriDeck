@@ -583,12 +583,26 @@ def test_watch_command_stream_is_strictly_readonly_including_refused_qs(tmp_path
 
     assert "ST" in port.commands
     assert sum(1 for c in port.commands if c == "QS") >= 3
-    for cmd in port.commands:
+    first_qs = next(i for i, c in enumerate(port.commands) if c == "QS" or c.startswith("QS "))
+    last_qs = max(i for i, c in enumerate(port.commands) if c == "QS" or c.startswith("QS "))
+    start_phase = port.commands[:first_qs]
+    polling_phase = port.commands[first_qs : last_qs + 1]
+    end_phase = port.commands[last_qs + 1 :]
+
+    for cmd in start_phase + end_phase:
         allowed = (
-            cmd in {"ID", "CV", "IS", "QS", "QS 0", "ST"}
+            cmd in {"ID", "CV", "IS"}
             or re.fullmatch(r"PC \d+", cmd) is not None
         )
-        assert allowed, f"disallowed command sent during watch session: {cmd!r}"
+        assert allowed, f"disallowed command in start/end phase: {cmd!r}"
+
+    for idx, cmd in enumerate(polling_phase):
+        assert re.fullmatch(r"PC \d+", cmd) is None, f"PC not allowed during polling: {cmd!r}"
+        assert cmd in {"QS", "QS 0", "IS", "ST"}, f"disallowed command during polling: {cmd!r}"
+        if cmd == "ST":
+            assert idx > 0 and polling_phase[idx - 1] == "QS", (
+                f"ST must only follow a refused command, got {polling_phase[idx - 1]!r}"
+            )
 
 
 def test_write_and_check_123_always_ignores_17_and_27(tmp_path: Path):
@@ -686,3 +700,202 @@ def test_cli_invalid_ignore_and_forbid_exit_2_without_connecting(tmp_path: Path,
             "--node", "14", "--value", "v1=01", "--forbid", "130,bad", "--yes-write",
         ])
     assert exc2.value.code == 2
+
+
+@pytest.mark.parametrize("stage", ["ps", "qs", "qp"])
+def test_write_and_check_recovers_and_reraises_on_keyboard_interrupt(
+    tmp_path: Path, monkeypatch, stage: str
+):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name=f"test_c1_ki_{stage}")
+        try:
+            orig_setup = port.setup
+            orig_nodes = {n.id: n.data for n in parse_setup(orig_setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+            v2 = bytes([(orig_nodes[node_id][0] ^ 0x02)]) + orig_nodes[node_id][1:]
+
+            if stage == "ps":
+                real_ps = meter._link.program_setup
+                ps_calls = 0
+
+                def ki_on_first_ps(block: bytes) -> None:
+                    nonlocal ps_calls
+                    ps_calls += 1
+                    if ps_calls == 1:
+                        raise KeyboardInterrupt
+                    return real_ps(block)
+
+                monkeypatch.setattr(meter._link, "program_setup", ki_on_first_ps)
+            elif stage == "qs":
+                real_setup = meter.setup
+                qs_calls = 0
+
+                def ki_on_readback(*args, **kwargs):
+                    nonlocal qs_calls
+                    qs_calls += 1
+                    if qs_calls >= 2:
+                        raise KeyboardInterrupt
+                    return real_setup(*args, **kwargs)
+
+                monkeypatch.setattr(meter, "setup", ki_on_readback)
+            else:
+                def ki_on_qp(*args, **kwargs):
+                    raise KeyboardInterrupt
+
+                monkeypatch.setattr(meter, "save_screenshot", ki_on_qp)
+
+            out = tmp_path / f"c1_ki_{stage}"
+            with pytest.raises(KeyboardInterrupt):
+                mod.write_and_check(
+                    meter, out, node_id, [("first", v1), ("second", v2)], ignore=set(), screenshot=True
+                )
+
+            assert port.ps_blocks[-1] == orig_setup
+            jsonl = [json.loads(line) for line in (out / "write.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(jsonl) == 1
+            assert "surprise" in jsonl[0]
+            assert jsonl[0]["restored"] is True
+            assert (out / jsonl[0]["backup"]).is_file()
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_and_check_writes_journal_when_restore_interrupted(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_c1_ki_restore")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+
+            real_setup = meter.setup
+            qs_calls = 0
+
+            def fail_readback(*args, **kwargs):
+                nonlocal qs_calls
+                qs_calls += 1
+                if qs_calls >= 2:
+                    raise DsoError("readback failed")
+                return real_setup(*args, **kwargs)
+
+            monkeypatch.setattr(meter, "setup", fail_readback)
+
+            real_ps = meter._link.program_setup
+            ps_calls = 0
+
+            def ki_on_restore_ps(block: bytes) -> None:
+                nonlocal ps_calls
+                ps_calls += 1
+                if ps_calls >= 2:
+                    raise KeyboardInterrupt
+                return real_ps(block)
+
+            monkeypatch.setattr(meter._link, "program_setup", ki_on_restore_ps)
+
+            out = tmp_path / "c1_ki_restore"
+            with pytest.raises(KeyboardInterrupt):
+                mod.write_and_check(
+                    meter, out, node_id, [("first", v1)], ignore=set(), screenshot=False
+                )
+
+            jsonl = [json.loads(line) for line in (out / "write.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(jsonl) == 1
+            assert "readback failed" in jsonl[0]["surprise"]
+            assert jsonl[0]["restored"] is False
+            assert jsonl[0]["restore_outcome"] == "restore interrupted"
+            assert (out / jsonl[0]["backup"]).is_file()
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_and_check_restores_backup_when_success_journal_append_fails(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_c1_journal_fail")
+        try:
+            orig_setup = port.setup
+            orig_nodes = {n.id: n.data for n in parse_setup(orig_setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+
+            def fail_journal(path: Path, entry: dict) -> None:
+                raise OSError("disk full")
+
+            monkeypatch.setattr(mod, "_append_jsonl", fail_journal)
+
+            out = tmp_path / "c1_journal_fail"
+            with pytest.raises(OSError, match="disk full"):
+                mod.write_and_check(
+                    meter, out, node_id, [("first", v1)], ignore=set(), screenshot=False
+                )
+
+            assert len(port.ps_blocks) == 2
+            assert port.ps_blocks[-1] == orig_setup
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_concurrent_index_reservation_avoids_collision(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_i4_collision")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+
+            out = tmp_path / "i4_write"
+            out.mkdir()
+            existing_backup = out / "01_step1_backup.fluke-setup.json"
+            existing_backup.write_text("EXISTING_BACKUP", encoding="utf-8")
+            existing_readback = out / "01_step1_readback.bin"
+            existing_readback.write_bytes(b"EXISTING_READBACK")
+            existing_png = out / "01_step1.png"
+            existing_png.write_bytes(b"EXISTING_PNG")
+
+            # Simulate another concurrent run having scanned the directory before 01_* existed.
+            monkeypatch.setattr(mod, "_next_index", lambda _out: 1)
+
+            lines = mod.write_and_check(
+                meter, out, node_id, [("step1", v1)], ignore=set(), screenshot=True
+            )
+            assert len(lines) == 1
+            assert existing_backup.read_text(encoding="utf-8") == "EXISTING_BACKUP"
+            assert existing_readback.read_bytes() == b"EXISTING_READBACK"
+            assert existing_png.read_bytes() == b"EXISTING_PNG"
+            assert lines[0]["backup"] != existing_backup.name
+            assert lines[0]["readback"] != existing_readback.name
+            assert lines[0]["screenshot"] != existing_png.name
+            assert (out / lines[0]["backup"]).is_file()
+            assert (out / lines[0]["readback"]).is_file()
+            assert (out / lines[0]["screenshot"]).is_file()
+
+            watch_out = tmp_path / "i4_watch"
+            watch_out.mkdir()
+            existing_base = watch_out / "00_baseline.bin"
+            existing_base.write_bytes(b"EXISTING_BASELINE")
+            monkeypatch.setattr(mod, "_next_index", lambda _out: 0)
+
+            def stop_immediately(_seconds: float) -> None:
+                raise KeyboardInterrupt
+
+            mod.watch(meter, watch_out, period_s=0.01, label=lambda: "x", sleep=stop_immediately)
+            assert existing_base.read_bytes() == b"EXISTING_BASELINE"
+            assert (watch_out / "01_baseline.bin").is_file()
+        finally:
+            meter.close()
+    finally:
+        svc.stop()

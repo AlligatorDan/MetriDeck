@@ -69,6 +69,29 @@ def _next_index(out: Path) -> int:
     return highest + 1
 
 
+def _reserve_indexed_file(out: Path, start_idx: int, suffix: str) -> tuple[int, Path]:
+    """Atomically reserve `<out>/<idx:02d>_<suffix>` with O_EXCL, advancing `idx` on collision."""
+    idx = start_idx
+    while True:
+        candidate = out / f"{idx:02d}_{suffix}"
+        try:
+            with candidate.open("x", encoding="utf-8"):
+                pass
+            return idx, candidate
+        except FileExistsError:
+            idx += 1
+
+
+def _unlink_if_empty(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        if path.exists() and path.stat().st_size == 0:
+            path.unlink()
+    except OSError:
+        pass
+
+
 def watch(
     meter: FlukeScopeMeter,
     out: Path,
@@ -85,8 +108,7 @@ def watch(
     out.mkdir(parents=True, exist_ok=True)
     meter._check_not_recording("QS")
     prev_raw = meter.setup().raw
-    base_idx = _next_index(out)
-    baseline = out / f"{base_idx:02d}_baseline.bin"
+    base_idx, baseline = _reserve_indexed_file(out, _next_index(out), "baseline.bin")
     baseline.write_bytes(prev_raw)
     print(f"baseline saved to {baseline.name} ({len(prev_raw)} bytes)")
 
@@ -107,8 +129,9 @@ def watch(
                 print(f"  node {node_id}: {before_bytes.hex(' ')} -> {after_bytes.hex(' ')}")
             print("label: ", end="", flush=True)
             raw_label = label()
-            filename = f"{index:02d}_{_safe_label(raw_label)}.bin"
-            (out / filename).write_bytes(raw)
+            index, target = _reserve_indexed_file(out, index, f"{_safe_label(raw_label)}.bin")
+            filename = target.name
+            target.write_bytes(raw)
             _append_jsonl(
                 out / "watch.jsonl",
                 {
@@ -161,13 +184,19 @@ def write_and_check(
     jsonl_path = out / "write.jsonl"
     lines: list[dict] = []
     ignored = set(ignore) | set(MANDATORY_IGNORE.get(meter.profile.model_id, ()))
-    start_idx = max(1, _next_index(out))
+    next_idx = max(1, _next_index(out))
 
-    for idx, (label, data) in enumerate(values, start=start_idx):
+    for label, data in values:
         safe = _safe_label(label)
         with meter.hold():
             meter._check_not_recording("QS")
-            backup_path = meter.save_setup(out / f"{idx:02d}_{safe}_backup")
+            idx, reserved_backup = _reserve_indexed_file(out, next_idx, f"{safe}_backup.fluke-setup.json")
+            next_idx = idx + 1
+            try:
+                backup_path = meter.save_setup(reserved_backup)
+            except BaseException:
+                _unlink_if_empty(reserved_backup)
+                raise
             backup_raw = bytes.fromhex(json.loads(backup_path.read_text(encoding="utf-8"))["raw_hex"])
 
             edited = edit_setup(backup_raw, {node: data})
@@ -176,11 +205,13 @@ def write_and_check(
             readback_name: str | None = None
             png_name: str | None = None
             surprise: str | None = None
+            fatal_exc: BaseException | None = None
+            reserved_png: Path | None = None
             try:
                 meter._link.program_setup(edited)
                 meter._check_not_recording("QS")
                 readback = meter.setup().raw
-                readback_path = out / f"{idx:02d}_{safe}_readback.bin"
+                readback_path = _reserve_indexed_file(out, idx, f"{safe}_readback.bin")[1]
                 readback_path.write_bytes(readback)
                 readback_name = readback_path.name
 
@@ -198,43 +229,64 @@ def write_and_check(
 
                 if surprise is None and screenshot:
                     meter._check_not_recording("QP")
-                    png_path = meter.save_screenshot(out / f"{idx:02d}_{safe}.png")
+                    reserved_png = _reserve_indexed_file(out, idx, f"{safe}.png")[1]
+                    png_path = meter.save_screenshot(reserved_png)
                     png_name = png_path.name
+
+                if surprise is None:
+                    entry = {
+                        "index": idx,
+                        "label": label,
+                        "node": node,
+                        "value_hex": data.hex(" "),
+                        "backup": backup_path.name,
+                        "readback": readback_name,
+                        "screenshot": png_name,
+                        "time": datetime.now().isoformat(timespec="seconds"),
+                    }
+                    try:
+                        _append_jsonl(jsonl_path, entry)
+                    except BaseException as exc:
+                        surprise = f"journal write failed after PS: {exc}"
+                        fatal_exc = exc
+                    else:
+                        lines.append(entry)
+                        print(f"[{idx}] {label}: node {node} = {data.hex(' ')} ok")
             except (FlukeRejected, DsoError, OSError) as exc:
                 surprise = f"failed after PS: {exc}"
+            except BaseException as exc:
+                detail = f": {exc}" if str(exc) else ""
+                surprise = f"interrupted after PS: {type(exc).__name__}{detail}"
+                fatal_exc = exc
 
             if surprise is not None:
-                restored, restore_outcome = _restore_backup(meter, backup_raw)
-                entry = {
-                    "index": idx,
-                    "label": label,
-                    "node": node,
-                    "value_hex": data.hex(" "),
-                    "backup": backup_path.name,
-                    "readback": readback_name,
-                    "screenshot": None,
-                    "surprise": surprise,
-                    "restored": restored,
-                    "restore_outcome": restore_outcome,
-                    "time": datetime.now().isoformat(timespec="seconds"),
-                }
-                lines.append(entry)
-                _append_jsonl(jsonl_path, entry)
+                _unlink_if_empty(reserved_png)
+                restored = False
+                restore_outcome = "restore interrupted"
+                try:
+                    restored, restore_outcome = _restore_backup(meter, backup_raw)
+                finally:
+                    entry = {
+                        "index": idx,
+                        "label": label,
+                        "node": node,
+                        "value_hex": data.hex(" "),
+                        "backup": backup_path.name,
+                        "readback": readback_name,
+                        "screenshot": png_name,
+                        "surprise": surprise,
+                        "restored": restored,
+                        "restore_outcome": restore_outcome,
+                        "time": datetime.now().isoformat(timespec="seconds"),
+                    }
+                    lines.append(entry)
+                    try:
+                        _append_jsonl(jsonl_path, entry)
+                    except Exception as journal_exc:
+                        print(f"warning: failed to write {jsonl_path}: {journal_exc}", file=sys.stderr)
+                if fatal_exc is not None:
+                    raise fatal_exc
                 return lines
-
-            entry = {
-                "index": idx,
-                "label": label,
-                "node": node,
-                "value_hex": data.hex(" "),
-                "backup": backup_path.name,
-                "readback": readback_name,
-                "screenshot": png_name,
-                "time": datetime.now().isoformat(timespec="seconds"),
-            }
-            lines.append(entry)
-            _append_jsonl(jsonl_path, entry)
-            print(f"[{idx}] {label}: node {node} = {data.hex(' ')} ok")
 
     return lines
 
