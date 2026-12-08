@@ -11,7 +11,7 @@ from importlib.resources import files
 import pytest
 
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
-from freescope.instruments.fluke.codec import split_waveform
+from freescope.instruments.fluke.codec import edit_setup, split_waveform
 from freescope.instruments.fluke.link import _CHAR_GAP_S, _PAUSE_S, _QUIET_S, _SETTLE_S, Reply, SerialLink
 from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
 
@@ -684,14 +684,19 @@ def test_other_replies_have_a_ten_second_deadline():
 
 # ---- program_setup and resync -------------------------------------------------------------------------
 
+def _after_ps(block):
+    return edit_setup(block, {17: b"\x00\x01\x00\x99\x99\xb1", 27: b"\x00\x01\x00\x99\x99\xb1"})
+
+
 def test_program_setup_sends_the_block_unchanged_and_settles(clock):
     link = fake_link()
     port = link._port
     block = sim_data("qs_trend.bin")
     start = clock.now
     link.program_setup(block)
-    assert port.setup == block and clock.now - start >= 2.0
-    assert link.exchange("QS", Reply.SETUP) == block
+    expected = _after_ps(block)
+    assert port.setup == expected and clock.now - start >= 2.0
+    assert link.exchange("QS", Reply.SETUP) == expected
     assert port.first_command_after_block_ack_s() >= 2.0
 
 
@@ -737,7 +742,7 @@ def test_program_setup_honours_the_meters_xoff(reaches_host):
     port.xon_xoff_reaches_host = reaches_host               # whether the driver hides them or passes them on
     write_timeout = port.write_timeout
     link.program_setup(sim_data("qs_trend.bin"))
-    assert port.block_flow_control == [True] and port.setup == sim_data("qs_trend.bin")
+    assert port.block_flow_control == [True] and port.setup == _after_ps(sim_data("qs_trend.bin"))
     assert port.xonxoff is False and port.write_timeout == write_timeout
     assert link.exchange("IS", Reply.LINE).isdigit()
 
@@ -854,7 +859,7 @@ def test_ctrl_c_at_the_ps_block_acknowledge_waits_out_the_settle_before_anything
         link.program_setup(block)
     assert port.first_command_after_block_ack_s() >= 2.0
     assert bool(fired) == second_ctrl_c
-    assert port.log.count("PS") == 1 and port.setup == block        # the action ran once, and was not repeated
+    assert port.log.count("PS") == 1 and port.setup == _after_ps(block)        # the action ran once, and was not repeated
     monkeypatch.setattr(time, "sleep", clock.sleep)
     assert link.exchange("IS", Reply.LINE).isdigit()
     link.close()

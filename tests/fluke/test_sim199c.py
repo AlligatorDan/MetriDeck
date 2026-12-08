@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from freescope.errors import FlukeRejected
+from freescope.instruments.fluke.codec import edit_setup
 from freescope.instruments.fluke.link import Reply
 from freescope.instruments.fluke.profiles import PROFILE_199C
 from freescope.instruments.fluke.sim199c import fake_link
@@ -189,3 +190,10 @@ def test_qs_16_is_acknowledge_2_as_recorded():
     with pytest.raises(FlukeRejected) as refused:
         fake_link(mode="scope").exchange("QS 16", Reply.SETUP)
     assert refused.value.ack == 2
+
+
+def test_sim199c_ps_keeps_edited_block():
+    link = fake_link(mode="scope")
+    edited = edit_setup(fixture("qs_scope_200us.bin"), {111: bytes.fromhex("0000001800")})
+    link.program_setup(edited)
+    assert link.exchange("QS", Reply.SETUP) == edited

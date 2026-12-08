@@ -14,7 +14,7 @@ import pytest
 
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import parse_setup
+from freescope.instruments.fluke.codec import edit_setup, parse_setup
 from freescope.instruments.fluke.setup_map_123 import decode_settings
 
 from .wire import sent
@@ -251,10 +251,11 @@ def test_save_then_load_sends_identical_bytes(meter, wire, saved):
     wire.clear()
     meter.load_setup(str(saved))
     assert sent(wire) == [b"\x11PS\r", SCOPE]               # the recorded block, byte for byte, and no more
-    assert port.setup == SCOPE
+    expected = edit_setup(SCOPE, {17: bytes.fromhex("0001009999b1"), 27: bytes.fromhex("0001009999b1")})
+    assert port.setup == expected
     meter.status()
     assert port.first_command_after_block_ack_s() >= 2.0
-    assert meter.setup().raw == SCOPE
+    assert meter.setup().raw == expected
 
 
 @pytest.mark.parametrize("model", ["Fluke 124", "FLUKE 190-104", "", None])
@@ -365,3 +366,16 @@ def test_a_register_refusal_with_another_acknowledge_is_not_called_empty(meter, 
     with pytest.raises(FlukeRejected) as e:
         meter.setup(4)
     assert "empty" not in str(e.value) and e.value.ack == ack
+
+
+def test_sim123_ps_bumps_nodes_17_and_27(meter):
+    edited = edit_setup(SCOPE, {17: bytes.fromhex("0002009999b1")})
+    meter._link.program_setup(edited)
+    expected_nodes = {
+        node.id: node.data
+        for node in parse_setup(edited)
+    }
+    expected_nodes[17] = bytes.fromhex("0003009999b1")
+    expected_nodes[27] = bytes.fromhex("0001009999b1")
+    actual = {node.id: node.data for node in meter.setup().nodes}
+    assert actual == expected_nodes

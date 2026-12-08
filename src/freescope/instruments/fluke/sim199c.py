@@ -47,6 +47,8 @@ class FakeFluke199CPort(FakeFluke123Port):
     is recording, from the start) or `"trend_stopped"` (a TrendPlot record that is not recording). `stopped_by`
     names the `QM` or `QW` request that ended a recording, in the text the host sent."""
 
+    _PS_BUMP_NODES: tuple[int, ...] = ()           # 199C stores a received PS block unchanged
+
     def __init__(self, *, mode: str = "scope", **port_kwargs: Any):
         if mode not in ("scope", "meter", "trend", "trend_stopped"):
             raise ValueError(f"a simulated 199C is in 'scope', 'meter', 'trend' or 'trend_stopped', not {mode!r}")

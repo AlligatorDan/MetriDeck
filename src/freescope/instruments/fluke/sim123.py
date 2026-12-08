@@ -12,7 +12,7 @@ from importlib.resources import files
 from typing import Any
 
 from ...errors import ProtocolError
-from .codec import parse_setup
+from .codec import edit_setup, parse_setup
 from .link import SerialLink
 
 _DATA = files("freescope.instruments.fluke") / "sim_data/123"
@@ -45,6 +45,8 @@ def _number(text: str, allowed: Any) -> int:
 
 class FakeFluke123Port:
     """The part of `serial.Serial` that `SerialLink` uses, with a meter behind it."""
+
+    _PS_BUMP_NODES: tuple[int, ...] = (17, 27)     # F5a: 123 bumps the second byte of these nodes on PS
 
     def __init__(self, *, meter_baud: int = 1200, mode: str = "scope", pace_s: float = 0.0,
                  reset_resets_baud: bool = False, drop_ack_after_baud_change: bool = False,
@@ -423,11 +425,24 @@ class FakeFluke123Port:
 
     def _receive_block(self, data: bytes) -> None:
         self._block += data
+        raw = bytes(self._block)
         try:
-            parse_setup(bytes(self._block))
+            nodes = parse_setup(raw)
         except ProtocolError:
             return                                  # still waiting for a whole, sound block
-        self.setup, self._block = bytes(self._block), None
+        if self._PS_BUMP_NODES:
+            changes = {
+                node.id: (
+                    b"\x00\x01\x00\x99\x99\xb1"
+                    if node.data == b"\x00\x00\x00\x00\x00\x00"
+                    else node.data[:1] + bytes([(node.data[1] + 1) & 0xFF]) + node.data[2:]
+                )
+                for node in nodes
+                if node.id in self._PS_BUMP_NODES and len(node.data) >= 2
+            }
+            if changes:
+                raw = edit_setup(raw, changes)
+        self.setup, self._block = raw, None
         self.block_flow_control.append(self.xonxoff)
         if not self.xonxoff or self.xon_xoff_reaches_host:
             self._output += b""              # the real meter paces a block with XOFF, XON

@@ -15,6 +15,7 @@ from click.testing import CliRunner
 from freescope import cli_fluke
 from freescope.cli import main
 from freescope.instruments.fluke import Fluke123, sim123
+from freescope.instruments.fluke.codec import edit_setup
 from freescope.waveform import Capture
 
 
@@ -749,7 +750,7 @@ def test_fluke_setup_save_load_roundtrip(ports, tmp_path):
     raw = bytes.fromhex(json.loads(path.read_text(encoding="utf-8"))["raw_hex"])
     assert run_json("setup", "load", str(path)) == {"loaded": str(path)}
     assert ports[-1].log.count("PS") == 1
-    assert ports[-1].setup == raw
+    assert ports[-1].setup == edit_setup(raw, {17: b"\x00\x01\x00\x99\x99\xb1", 27: b"\x00\x01\x00\x99\x99\xb1"})
     assert_closed(ports)
 
 
