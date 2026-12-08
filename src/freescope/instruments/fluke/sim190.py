@@ -156,6 +156,8 @@ class FakeFluke190Port(FakeFluke123Port):
     is acknowledged and ignored, as the reference says it is not used with a Series II (p. 25), so the meter
     never moves off 1200 baud."""
 
+    _PS_BUMP_NODES: tuple[int, ...] = ()           # 190 Series II stores a received PS block unchanged
+
     def __init__(self, *, channels: int = 4, identity: str | None = None, meter_baud: int = 1200,
                  mode: str = "scope", acquisition: str = "normal", unavailable: tuple[int, ...] = (),
                  trend_steps: tuple[tuple[int, ...], ...] = _TREND_STEPS, table_changes: int = 0,

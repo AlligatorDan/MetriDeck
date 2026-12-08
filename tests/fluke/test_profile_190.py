@@ -22,9 +22,12 @@ from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
 from freescope.instruments.fluke import profiles
 from freescope.instruments.fluke.codec import (
     ReadingInfo,
+    SetupNode,
+    build_setup,
     decode_admin,
     decode_samples,
     parse_reading_table,
+    parse_setup,
     split_waveform,
     status_flags,
     waveform_framing,
@@ -966,3 +969,11 @@ def test_the_fake_keeps_the_time_like_a_190():
         assert meter.clock() == datetime(2012, 3, 14, 10, 11, 12)
         meter.sync_clock(datetime(2026, 12, 3, 9, 8, 7))
         assert meter.clock() == datetime(2026, 12, 3, 9, 8, 7)
+
+
+def test_sim190_ps_keeps_node_17_unchanged():
+    link = fake_link()
+    nodes = parse_setup(link.exchange("QS", Reply.SETUP))
+    block = build_setup([SetupNode(17, b"\x00\x02\x00\x99\x99\xb1", last=False), *nodes])
+    link.program_setup(block)
+    assert link.exchange("QS", Reply.SETUP) == block

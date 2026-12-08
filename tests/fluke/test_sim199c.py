@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from freescope.errors import FlukeRejected
-from freescope.instruments.fluke.codec import edit_setup
+from freescope.instruments.fluke.codec import SetupNode, build_setup, edit_setup, parse_setup
 from freescope.instruments.fluke.link import Reply
 from freescope.instruments.fluke.profiles import PROFILE_199C
 from freescope.instruments.fluke.sim199c import fake_link
@@ -195,5 +195,6 @@ def test_qs_16_is_acknowledge_2_as_recorded():
 def test_sim199c_ps_keeps_edited_block():
     link = fake_link(mode="scope")
     edited = edit_setup(fixture("qs_scope_200us.bin"), {111: bytes.fromhex("0000001800")})
-    link.program_setup(edited)
-    assert link.exchange("QS", Reply.SETUP) == edited
+    with_sentinel = build_setup([SetupNode(17, b"\x00\x02\x00\x99\x99\xb1", last=False), *parse_setup(edited)])
+    link.program_setup(with_sentinel)
+    assert link.exchange("QS", Reply.SETUP) == with_sentinel
