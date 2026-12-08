@@ -182,7 +182,7 @@ def write_and_check(
 
     out.mkdir(parents=True, exist_ok=True)
     jsonl_path = out / "write.jsonl"
-    lines: list[dict] = []
+    lines: list[dict] = list()
     ignored = set(ignore) | set(MANDATORY_IGNORE.get(meter.profile.model_id, ()))
     next_idx = max(1, _next_index(out))
 
@@ -207,6 +207,7 @@ def write_and_check(
             surprise: str | None = None
             fatal_exc: BaseException | None = None
             reserved_png: Path | None = None
+            entry: dict | None = None
             try:
                 meter._link.program_setup(edited)
                 meter._check_not_recording("QS")
@@ -249,8 +250,6 @@ def write_and_check(
                     except BaseException as exc:
                         surprise = f"journal write failed after PS: {exc}"
                         fatal_exc = exc
-                    else:
-                        lines.append(entry)
             except (FlukeRejected, DsoError, OSError) as exc:
                 surprise = f"failed after PS: {exc}"
             except BaseException as exc:
@@ -263,10 +262,6 @@ def write_and_check(
                 restore_outcome = "restore interrupted"
                 try:
                     restored, restore_outcome = _restore_backup(meter, backup_raw)
-                    try:
-                        _unlink_if_empty(reserved_png)
-                    except OSError:
-                        pass
                 finally:
                     entry = {
                         "index": idx,
@@ -286,10 +281,16 @@ def write_and_check(
                         _append_jsonl(jsonl_path, entry)
                     except Exception as journal_exc:
                         print(f"warning: failed to write {jsonl_path}: {journal_exc}", file=sys.stderr)
+                    try:
+                        _unlink_if_empty(reserved_png)
+                    except OSError:
+                        pass
                 if fatal_exc is not None:
                     raise fatal_exc
                 return lines
 
+            assert entry is not None
+            lines.append(entry)
             print(f"[{idx}] {label}: node {node} = {data.hex(' ')} ok")
 
     return lines

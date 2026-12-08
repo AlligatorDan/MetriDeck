@@ -987,3 +987,37 @@ def test_write_and_check_success_print_failure_does_not_restore(
             meter.close()
     finally:
         svc.stop()
+
+
+def test_write_and_check_success_list_append_failure_does_not_restore(
+    tmp_path: Path, monkeypatch
+):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_i5_list_append_fail")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+
+            class RaisingList(list):
+                def append(self, item):
+                    raise RuntimeError("list append failed")
+
+            monkeypatch.setattr(mod, "list", RaisingList, raising=False)
+
+            out = tmp_path / "i5_list_append_fail"
+            with pytest.raises(RuntimeError, match="list append failed"):
+                mod.write_and_check(
+                    meter, out, node_id, [("first", v1)], ignore=set(), screenshot=False
+                )
+
+            assert len(port.ps_blocks) == 1
+            jsonl = [json.loads(line) for line in (out / "write.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(jsonl) == 1
+            assert "surprise" not in jsonl[0]
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
