@@ -121,6 +121,10 @@ def main() -> int:
                 panel.capture_ab_button.click()
                 _wait(app, lambda: panel.last_capture is not None and not panel.capture_in_progress()
                       and bool(panel.view.curves), "the meter panel to show its capture")
+                # M1 = A - B on the shown meter, through the panel view's own edit path (the setup is saved to
+                # the temporary config like any other edit), so the picture shows a math chip and its curve
+                panel.view.edit_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+                _wait(app, lambda: "M1" in panel.view.math_traces(), "M1 to be computed on the meter panel")
                 for _ in range(5):
                     app.processEvents()
                     time.sleep(0.02)
@@ -131,12 +135,17 @@ def main() -> int:
                 win.resize(1280, 800)       # both lanes fit cleanly at a standard 1280x800 laptop size
                 _wait(app, lambda: all(lane.settings_label.text() != NOT_READ for lane in bench.lanes.values()),
                       "every bench lane to show its settings")
+                # M1 on the demo Hantek: the scope has only CH1, so invert it (−CH1) so the math curve is clearly
+                # distinct from CH1 on the square wave. Set before Capture all, so the capture is saved with it
+                hantek = win.capture_tab
+                hantek.view.edit_math([{"id": "M1", "expr": {"op": "neg", "args": [{"ch": 1}]}}])
                 bench.capture_button.click()
                 _wait(app, lambda: not bench.running() and bench.manifest is not None,
                       "Capture all to finish", timeout_s=120.0)
                 page.select(BENCH)              # the lanes show what their panels captured
                 _wait(app, lambda: all(lane.shown is not None for lane in bench.lanes.values()),
                       "every lane to have a capture to show")
+                _wait(app, lambda: "M1" in hantek.view.math_traces(), "M1 to be computed on the demo Hantek")
                 _shoot(win, BENCH_SHOT)
 
                 page.open_add_dialog()

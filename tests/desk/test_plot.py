@@ -16,6 +16,17 @@ from freescope.waveform import Capture, Trace  # noqa: E402
 from .conftest import make_capture  # noqa: E402
 
 
+def _math(op="sub", a=1, b=2, mid="M1"):
+    args = [{"ch": a}] if b is None else [{"ch": a}, {"ch": b}]
+    return {"id": mid, "expr": {"op": op, "args": args}}
+
+
+def _diff(v, a=1, b=2):
+    """M1 = a - b, the old A - B toggle."""
+    v.set_math([_math("sub", a, b)])
+
+
+
 def test_big_capture_view_is_responsive(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
@@ -805,102 +816,76 @@ def test_grid_stays_on_the_left_axis_when_only_c_and_d_are_on_it(qtbot):
     assert v.plot.getAxis("left").labelText.startswith("C")
 
 
-# ---- D2: CH1/CH2 difference trace ---------------------------------------------------------------------
+# ---- math channels: M1 = CH1 - CH2 (what the A - B toggle used to be) ----------------------------------
 
-def test_diff_trace_values_flip_and_fluke_labels(qtbot):
+def test_math_sub_values_and_fluke_labels(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
     t1 = Trace(1, np.array([1.0, 3.0, 5.0, 2.0]), 1e6, 2.0, 0.0, trigger_offset=1)
     t2 = Trace(2, np.array([0.5, 1.0, 2.0, 4.0]), 1e6, 2.0, 0.0, trigger_offset=1)
     v.show_capture(Capture({1: t1, 2: t2}, True))
+    assert "M1" not in v.readout_text()
+    assert v.math() == [] and v.math_status() == {}
 
-    assert v.diff_button.isCheckable() and not v.diff_button.isChecked()
-    assert v.diff_button.isEnabled() and v.flip_button.isEnabled()
-    assert v.diff_button.text() == "CH1 − CH2"
-    assert v.flip_button.text() == "Flip"
-    assert v.flip_button.toolTip() == "Swap the order: CH2 − CH1"
-    assert "CH1 − CH2 (V)" not in v.readout_text()
-
-    # Turn on difference
-    v.diff_button.click()
-    assert v.diff_button.isChecked()
-    assert v.diff_curve is not None and v.diff_curve.isVisible()
+    _diff(v)
+    assert v._math_curves["M1"].isVisible()
     v.set_cursors(0.0, 1e-6)  # sample 1: 3.0 - 1.0 = 2.0; sample 2: 5.0 - 2.0 = 3.0; delta = 1.0
     lines = v.readout_text().splitlines()
-    assert lines[0].split("\t") == ["", "Time", "CH1 (V)", "CH2 (V)", "CH1 − CH2 (V)"]
+    assert lines[0].split("\t") == ["", "Time", "CH1 (V)", "CH2 (V)", "M1 CH1 − CH2 (V)"]
     assert lines[1].split("\t")[-1] == "2.000 V"
     assert lines[2].split("\t")[-1] == "3.000 V"
     assert lines[3].split("\t")[-1] == "1.000 V"
 
-    # Flip polarity
-    v.flip_button.click()
-    assert v.diff_button.text() == "CH2 − CH1"
-    assert v.flip_button.toolTip() == "Swap the order: CH1 − CH2"
+    _diff(v, 2, 1)                                   # the other order is its own definition now
     lines = v.readout_text().splitlines()
-    assert lines[0].split("\t")[-1] == "CH2 − CH1 (V)"
+    assert lines[0].split("\t")[-1] == "M1 CH2 − CH1 (V)"
     assert lines[1].split("\t")[-1] == "-2.000 V"
     assert lines[2].split("\t")[-1] == "-3.000 V"
     assert lines[3].split("\t")[-1] == "-1.000 V"
 
-    # Fluke A/B labels
-    v.flip_button.click()  # back to A - B
+    _diff(v)                                         # Fluke A/B labels
     v.set_info("meter", FLUKE_SETTINGS)
-    assert v.diff_button.text() == "A − B"
-    assert v.flip_button.toolTip() == "Swap the order: B − A"
-    assert v.readout_text().splitlines()[0].split("\t")[-1] == "A − B (V)"
+    assert v.readout_text().splitlines()[0].split("\t")[-1] == "M1 A − B (V)"
 
 
-def test_diff_colour_contrast_and_distinct(qtbot):
+def test_math_colour_curve_dashed_and_follows_theme(qtbot):
     from PySide6.QtCore import Qt
-    from freescope.desk import colours
-    from freescope.desk.plot import _DIFF_COL, _THEMES, CURSOR_COLOURS, diff_colour, trace_colours
-
-    for dark in (True, False):
-        bg = _THEMES[dark][0]
-        dc = diff_colour(dark)
-        assert dc not in trace_colours(dark).values()
-        assert dc not in CURSOR_COLOURS[dark]
-        assert colours.contrast(dc, bg) >= 3.0
+    from freescope.desk.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
     v.show_capture(make_capture())
-    v.diff_button.click()
-    pen = v.diff_curve.opts["pen"]
-    assert pen.color().name() == diff_colour(True)
-    assert pen.style() == Qt.DashLine or pen.widthF() < 1.0
-    assert diff_colour(True) in v._readout_headers[_DIFF_COL].styleSheet()
+    _diff(v)
+    pen = v._math_curves["M1"].opts["pen"]
+    assert pen.color().name() == math_colour("M1", True) == "#e070d8"
+    assert pen.style() == Qt.DashLine
+    assert math_colour("M1", True) in v._readout_headers["M1"].styleSheet()
     v.apply_theme(False)
-    assert v.diff_curve.opts["pen"].color().name() == diff_colour(False)
-    assert diff_colour(False) in v._readout_headers[_DIFF_COL].styleSheet()
+    assert v._math_curves["M1"].opts["pen"].color().name() == math_colour("M1", False) == "#8a2585"
+    assert math_colour("M1", False) in v._readout_headers["M1"].styleSheet()
 
 
-def test_diff_disabled_for_mismatched_units_or_single_channel(qtbot):
+def test_math_unavailable_for_mismatched_units_or_single_channel(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
-    v.diff_button.setChecked(True)  # even if previously toggled on
+    _diff(v)                                         # defined before any capture
 
-    # Mismatched units (V and A)
     cap_mismatch = Capture({
         1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0, unit="V"),
         2: Trace(2, np.array([0.5, 1.0]), 1e6, 1.0, 0.0, unit="A"),
     }, True)
     v.show_capture(cap_mismatch)
-    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
-    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
-    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
-    assert v.diff_curve is None or not v.diff_curve.isVisible()
+    assert v.math_status()["M1"] == "CH1 and CH2 are in different units"
+    assert v.math_traces() == {}
+    assert "M1" not in v._math_curves or not v._math_curves["M1"].isVisible()
     assert "−" not in v.readout_text().splitlines()[0]
 
-    # Single-channel capture
     v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0, unit="V")}, True))
-    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
-    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
-    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
-    assert v.diff_curve is None or not v.diff_curve.isVisible()
+    assert v.math_status()["M1"] == "needs CH2"
+    assert "M1" not in v._math_curves or not v._math_curves["M1"].isVisible()
 
 
-def test_diff_different_srate_interpolation_and_nan(qtbot):
+def test_math_different_srate_interpolation_and_nan(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
     # CH1 at 2 MSa/s: [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0] us
@@ -908,14 +893,14 @@ def test_diff_different_srate_interpolation_and_nan(qtbot):
     tr1 = Trace(1, np.array([0.0, 1.0, 5.0, 6.0, 7.0, 8.0, 9.0]), 2e6, 2.0, 0.0, trigger_offset=2)
     tr2 = Trace(2, np.array([1.0, 3.0]), 1e6, 2.0, 0.0, trigger_offset=0)
     v.show_capture(Capture({1: tr1, 2: tr2}, True))
-    v.diff_button.click()
+    _diff(v)
     v.set_cursors(0.5e-6, 1.5e-6)  # 0.5 us is in common span (6.0 - 2.0 = 4.0 V); 1.5 us is outside tr2 -> '–'
     lines = v.readout_text().splitlines()
     assert lines[1].split("\t")[-1] == "4.000 V"
     assert lines[2].split("\t")[-1] == "–"
     assert lines[3].split("\t")[-1] == "–"
 
-    # NaN in either input gives NaN -> '–', and min/max envelopes use midpoints with no diff band
+    # NaN in either input gives NaN -> '–', and min/max envelopes use midpoints with no math band
     lo1, hi1 = np.array([1.0, 2.0, 3.0]), np.array([3.0, 4.0, 5.0])
     lo2, hi2 = np.array([0.0, np.nan, 1.0]), np.array([2.0, np.nan, 3.0])
     env_cap = Capture({
@@ -931,7 +916,7 @@ def test_diff_different_srate_interpolation_and_nan(qtbot):
     assert lines[3].split("\t")[-1] == "–"
 
 
-def test_diff_persists_across_captures_and_when_channels_hidden(qtbot):
+def test_math_persists_across_captures_and_when_channels_hidden(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
     cap1 = Capture({
@@ -939,28 +924,26 @@ def test_diff_persists_across_captures_and_when_channels_hidden(qtbot):
         2: Trace(2, np.array([1.0, 1.0, 1.0]), 1e6, 1.0, 0.0, trigger_offset=1),
     }, True)
     v.show_capture(cap1)
-    v.diff_button.click()
-    v.flip_button.click()
+    _diff(v, 2, 1)
 
     # Survives a new capture (even after an intermediate 1-ch capture)
     v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0)}, True))
-    assert not v.diff_button.isEnabled()
+    assert v.math_status()["M1"] == "needs CH2"
     cap2 = Capture({
         1: Trace(1, np.array([0.0, 5.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1),
         2: Trace(2, np.array([0.0, 1.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1),
     }, True)
     v.show_capture(cap2)
-    assert v.diff_button.isEnabled() and v.diff_button.isChecked()
-    assert v.diff_button.text() == "CH2 − CH1"
-    assert v.diff_curve.isVisible()
+    assert v.math_status()["M1"] is None
+    assert v._math_curves["M1"].isVisible()
     v.set_cursors(0.0, 1e-6)
     assert v.readout_text().splitlines()[1].split("\t")[-1] == "-4.000 V"
 
-    # Hiding CH1 and CH2 keeps diff visible and in readout; Scope view keeps CH1's divisions, Fit fits to diff
+    # Hiding CH1 and CH2 keeps math visible and in readout; Scope view keeps CH1's divisions, Fit fits to it
     v.set_channel_visible(1, False)
     v.set_channel_visible(2, False)
-    assert v.diff_curve.isVisible()
-    assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "CH2 − CH1 (V)"]
+    assert v._math_curves["M1"].isVisible()
+    assert v.readout_text().splitlines()[0].split("\t") == ["", "Time", "M1 CH2 − CH1 (V)"]
     y_scope = v.plot.getPlotItem().vb.viewRange()[1]
     assert y_scope[0] <= -8.0 and y_scope[1] >= 8.0  # CH1's 8 divisions (2 V/div -> -8..8 V)
     v.fit()
@@ -968,37 +951,32 @@ def test_diff_persists_across_captures_and_when_channels_hidden(qtbot):
     assert y_fit[0] < -4.0 and y_fit[1] > 0.0 and y_fit[1] < 2.0
 
 
-def test_diff_readout_geometry_stable_across_polarity_flip(qtbot):
-    from PySide6.QtGui import QFontMetrics
-    from PySide6.QtWidgets import QApplication
+def test_math_bottom_bar_order_and_math_group_is_only_its_label(qtbot):
+    from PySide6.QtWidgets import QApplication, QLabel
+
     v = WaveformView()
     qtbot.addWidget(v)
     v.resize(900, 500)
     v.show()
     v.show_capture(make_capture())
-    v.diff_button.click()
-    v.set_cursors(-1e-6, 1e-6)
     QApplication.processEvents()
-    before_geom = [(c.x(), c.width()) for c in v.readout_value_cells()]
-    v.flip_button.click()
-    QApplication.processEvents()
-    assert [(c.x(), c.width()) for c in v.readout_value_cells()] == before_geom
-
-    # Bottom bar ordering and flip button fit
-    assert v.channel_buttons[1].x() < v.channel_buttons[2].x() < v.diff_button.x()
-    assert v.diff_button.x() < v.flip_button.x() < v.reset_button.x() < v.fit_button.x()
-    fm = QFontMetrics(v.flip_button.font())
-    assert v.flip_button.width() >= fm.horizontalAdvance(v.flip_button.text())
+    math_labels = [lbl for lbl in v.findChildren(QLabel) if lbl.text() == "Math:"]
+    assert len(math_labels) == 1
+    math_label = math_labels[0]
+    assert math_label.isVisible()
+    assert math_label.styleSheet() == v._show_label.styleSheet()
+    assert v.channel_buttons[1].x() < v.channel_buttons[2].x() < math_label.x() < v.reset_button.x() < v.fit_button.x()
+    assert not hasattr(v, "diff_button") and not hasattr(v, "flip_button")
 
 
-def test_diff_fit_covers_ch1_and_diff(qtbot):
+def test_math_fit_covers_ch1_and_math(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
-    # CH1 in [0, 2] V, CH2 = 10 V -> diff = [-10, -8] V; Fit must cover [-10, 2] V
+    # CH1 in [0, 2] V, CH2 = 10 V -> M1 = [-10, -8] V; Fit must cover [-10, 2] V
     tr1 = Trace(1, np.array([0.0, 2.0, 0.0]), 1e6, 2.0, 0.0, trigger_offset=1)
     tr2 = Trace(2, np.array([10.0, 10.0, 10.0]), 1e6, 5.0, 0.0, trigger_offset=1)
     v.show_capture(Capture({1: tr1, 2: tr2}, True))
-    v.diff_button.click()
+    _diff(v)
     v.fit()
     y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
     assert y0 <= -10.0 and y1 >= 2.0
@@ -1006,7 +984,7 @@ def test_diff_fit_covers_ch1_and_diff(qtbot):
 
 # ---- Z3 & R2/R3: Fluke zero-marker positions and review fixes -----------------------------------------
 
-def test_fluke_scope_view_follows_zero_markers_and_diff_uses_ch1_divisions(qtbot):
+def test_fluke_scope_view_follows_zero_markers_and_math_uses_ch1_divisions(qtbot):
     from freescope.desk.plot import division_range
 
     tr1 = Trace(1, np.array([0.1, 0.6, 1.1, 0.6]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
@@ -1036,21 +1014,21 @@ def test_fluke_scope_view_follows_zero_markers_and_diff_uses_ch1_divisions(qtbot
     assert -0.25 <= left_lo <= -0.19 and 1.39 <= left_hi <= 1.45
     assert -10.4 <= right_lo <= -9.9 and 5.9 <= right_hi <= 6.4
 
-    # Difference trace in Scope view uses CH1's shifted divisions (even with A hidden)
-    v.diff_button.click()
+    # A math trace in Scope view uses CH1's shifted divisions (even with A hidden)
+    _diff(v)
     v.set_channel_visible(1, False)
     diff_lo, diff_hi = v.plot.getPlotItem().vb.viewRange()[1]
     assert diff_lo == pytest.approx(left_lo) and diff_hi == pytest.approx(left_hi)
 
     # Fit signals is unaffected by zero-marker positions
     v.set_channel_visible(1, True)
-    v.diff_button.click()
+    v.set_math([])
     v.fit()
     fit_lo, fit_hi = v.plot.getPlotItem().vb.viewRange()[1]
     assert fit_lo > 0.0 and fit_hi < 1.3
 
 
-def test_unknown_channel_visibility_and_diff_curve_name_after_set_info(qtbot):
+def test_unknown_channel_visibility_and_math_curve_name_after_set_info(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
     v.show_capture(make_capture())
@@ -1059,13 +1037,13 @@ def test_unknown_channel_visibility_and_diff_curve_name_after_set_info(qtbot):
     v.set_channel_visible(3, False)
     v.set_channel_visible(3, True)
 
-    # R3: diff_curve.opts["name"] updates when set_info() changes channel labels
-    v.diff_button.click()
-    assert v.diff_curve.opts["name"] == "CH1 − CH2"
+    # R3: the math curve's name updates when set_info() changes channel labels
+    _diff(v)
+    assert v._math_curves["M1"].opts["name"] == "M1 CH1 − CH2"
     v.set_info("meter", FLUKE_SETTINGS)
-    assert v.diff_curve.opts["name"] == "A − B"
-    v.flip_button.click()
-    assert v.diff_curve.opts["name"] == "B − A"
+    assert v._math_curves["M1"].opts["name"] == "M1 A − B"
+    _diff(v, 2, 1)
+    assert v._math_curves["M1"].opts["name"] == "M1 B − A"
 
 
 # ---- Fix 5 (S1–S4 & checked toggle width) -------------------------------------------------------------
@@ -1091,8 +1069,8 @@ def test_readout_grid_stays_compact_on_left_at_wide_width(qtbot):
     assert cells[-1].x() + cells[-1].width() < 0.6 * v.width()
     three_col_right = cells[-1].x() + cells[-1].width()
 
-    # Toggling diff on and off keeps the compact left-aligned grid and does not inflate minimum width
-    v.diff_button.click()
+    # Adding and removing math keeps the compact left-aligned grid and does not inflate minimum width
+    _diff(v)
     QApplication.processEvents()
     assert v.minimumSizeHint().width() <= min_w_two_ch + 20
     diff_cells = [w for w in v._readout_rows[1][1:] if w is not None]
@@ -1103,7 +1081,7 @@ def test_readout_grid_stays_compact_on_left_at_wide_width(qtbot):
     assert abs((diff_cells[-1].x() + diff_cells[-1].width()) - (three_col_right + diff_cells[-1].minimumWidth() + spacing)) <= 1
     assert v._readout_scroll.horizontalScrollBar().maximum() == 0
 
-    # At minimum width with a wider readout (diff on), horizontal scrollbar appears without squeezing columns
+    # At minimum width with a wider readout (math on), horizontal scrollbar appears without squeezing columns
     v.resize(v.minimumSizeHint().width(), 500)
     QApplication.processEvents()
     assert v._readout_scroll.horizontalScrollBar().maximum() > 0
@@ -1111,7 +1089,7 @@ def test_readout_grid_stays_compact_on_left_at_wide_width(qtbot):
         assert c.width() >= c.minimumWidth()
 
     v.resize(1300, 700)
-    v.diff_button.click()
+    v.set_math([])
     QApplication.processEvents()
     cells_after = [w for w in v._readout_rows[1][1:] if w is not None]
     assert len(cells_after) == 3
@@ -1151,20 +1129,19 @@ def test_fluke_division_range_snaps_to_screen_pixel_and_clean_ticks(qtbot):
     assert division_range(tr_a, s_a) == pytest.approx((-4.35, 3.65))
 
 
-def test_b_only_fluke_record_names_diff_button_a_minus_b(qtbot):
+def test_b_only_fluke_record_names_the_missing_input(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
     cap_b = _meter_capture(unit="V", channels=(2,))
     s_b_only = {"Instrument": "Fluke 123", "Channel 2 label": "B", ":CHANnel2:SCALe": "2.0"}
+    v.set_math([_math("sub", 1, 2)])
     v.set_capture_info("Fluke 123 B", cap_b, s_b_only)
     v.show_capture(cap_b)
-    assert not v.diff_button.isEnabled()
-    assert v.diff_button.text() == "A − B"
+    assert v.math_status()["M1"] == "needs A"
 
     # Even without "Instrument", a single Fluke channel label identifies Fluke settings
     v.set_info("meter", {"Channel 2 label": "B"})
-    assert not v.diff_button.isEnabled()
-    assert v.diff_button.text() == "A − B"
+    assert v.math_status()["M1"] == "needs A"
 
 
 def test_bottom_bar_glyphs_and_checked_button_widths(qtbot):
@@ -1188,16 +1165,10 @@ def test_bottom_bar_glyphs_and_checked_button_widths(qtbot):
             v.setFont(QFont("Segoe UI", 9))
         v.resize(1300, 700)
         v.show_capture(make_capture())
-        v.diff_button.click()
         v.show()
         QApplication.processEvents()
 
-        # S4: every character of flip_button has a real glyph in the button's font
-        assert v.flip_button.text() == "Flip"
-        fm_flip = QFontMetrics(v.flip_button.font())
-        assert all(fm_flip.inFontUcs4(ord(ch)) for ch in v.flip_button.text())
-
-        # Also: checked buttons with font-weight: 600 must fit their bold text inside padding + border
+        # checked buttons with font-weight: 600 must fit their bold text inside padding + border
         def assert_bold_fits(btn, chrome: int) -> None:
             for weight in (QFont.Weight.DemiBold, QFont.Weight.Bold):
                 bf = QFont(btn.font())
@@ -1211,126 +1182,10 @@ def test_bottom_bar_glyphs_and_checked_button_widths(qtbot):
         v.fit()
         QApplication.processEvents()
         assert_bold_fits(v.fit_button, 26)
-        assert_bold_fits(v.diff_button, 14)
         assert_bold_fits(v.channel_buttons[1], 14)
         assert_bold_fits(v.channel_buttons[2], 14)
     finally:
         for fid in added_ids:
-            QFontDatabase.removeApplicationFont(fid)
-
-
-# ---- Fix 6: Math group (joined diff + Flip control) ----------------------------------------------------
-
-def test_math_group_joined_control_geometry_and_width_stability(qtbot):
-    from PySide6.QtWidgets import QApplication, QLabel
-
-    v = WaveformView()
-    qtbot.addWidget(v)
-    v.resize(900, 500)
-    v.show()
-    v.show_capture(make_capture())
-    QApplication.processEvents()
-
-    math_labels = [lbl for lbl in v.findChildren(QLabel) if lbl.text() == "Math:"]
-    assert len(math_labels) == 1
-    math_label = math_labels[0]
-    assert math_label.isVisible()
-    assert math_label.styleSheet() == v._show_label.styleSheet()
-    assert v.channel_buttons[2].x() < math_label.x() < v.diff_button.x()
-
-    # The two halves are adjacent with no spacing between them
-    assert abs(v.flip_button.geometry().left() - (v.diff_button.geometry().right() + 1)) <= 1
-    assert not v.flip_button.isCheckable()
-
-    # Total width stays identical across polarity flip and diff on/off
-    total_w = v.diff_button.width() + v.flip_button.width()
-    v.flip_button.click()  # flip while diff is off
-    QApplication.processEvents()
-    assert v.diff_button.text() == "CH2 − CH1"
-    assert v.diff_button.width() + v.flip_button.width() == total_w
-    assert abs(v.flip_button.geometry().left() - (v.diff_button.geometry().right() + 1)) <= 1
-
-    v.diff_button.click()  # turn diff on
-    QApplication.processEvents()
-    assert v.diff_button.width() + v.flip_button.width() == total_w
-
-    v.flip_button.click()  # flip while diff is on
-    QApplication.processEvents()
-    assert v.diff_button.text() == "CH1 − CH2"
-    assert v.diff_button.width() + v.flip_button.width() == total_w
-
-    v.diff_button.click()  # turn diff off
-    QApplication.processEvents()
-    assert v.diff_button.width() + v.flip_button.width() == total_w
-
-
-def test_math_group_disabled_together_and_styled_as_one_control(qtbot):
-    from freescope.desk.plot import diff_colour
-
-    v = WaveformView()
-    qtbot.addWidget(v)
-    v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0)}, True))
-    assert not v.diff_button.isEnabled() and not v.flip_button.isEnabled()
-    assert v.diff_button.toolTip() == "Needs both channels in the same unit"
-    assert v.flip_button.toolTip() == "Needs both channels in the same unit"
-
-    for dark in (True, False):
-        v.apply_theme(dark)
-        dc = diff_colour(dark)
-        diff_ss = v.diff_button.styleSheet()
-        flip_ss = v.flip_button.styleSheet()
-        assert "border-top-left-radius" in diff_ss and "border-bottom-left-radius" in diff_ss
-        assert "border-top-right-radius" not in diff_ss and "border-right: none" in diff_ss
-        assert "border-top-right-radius" in flip_ss and "border-bottom-right-radius" in flip_ss
-        assert "border-top-left-radius" not in flip_ss
-        assert dc in diff_ss and dc in flip_ss
-
-
-def test_flip_button_uses_glyph_only_when_font_supports_it(qtbot):
-    import os
-    from pathlib import Path
-    from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics
-    from PySide6.QtWidgets import QApplication
-
-    fonts_dir = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
-    added: list[int] = []
-    sym_family = None
-    for face in ("seguisym.ttf", "arial.ttf"):
-        p = fonts_dir / face
-        if p.is_file():
-            fid = QFontDatabase.addApplicationFont(str(p))
-            if fid >= 0:
-                added.append(fid)
-                fams = QFontDatabase.applicationFontFamilies(fid)
-                if fams and QFontMetrics(QFont(fams[0], 9)).inFontUcs4(0x21C5):
-                    sym_family = fams[0]
-                    break
-    ui_family = None
-    p_ui = fonts_dir / "segoeui.ttf"
-    if p_ui.is_file():
-        fid = QFontDatabase.addApplicationFont(str(p_ui))
-        if fid >= 0:
-            added.append(fid)
-            fams = QFontDatabase.applicationFontFamilies(fid)
-            if fams and not QFontMetrics(QFont(fams[0], 9)).inFontUcs4(0x21C5):
-                ui_family = fams[0]
-
-    try:
-        v = WaveformView()
-        qtbot.addWidget(v)
-        v.show_capture(make_capture())
-        if sym_family is not None:
-            v.flip_button.setFont(QFont(sym_family, 9))
-            QApplication.processEvents()
-            assert v.flip_button.text() == "\u21c5 Flip"
-            fm = QFontMetrics(v.flip_button.font())
-            assert all(fm.inFontUcs4(ord(ch)) for ch in v.flip_button.text())
-        if ui_family is not None:
-            v.flip_button.setFont(QFont(ui_family, 9))
-            QApplication.processEvents()
-            assert v.flip_button.text() == "Flip"
-    finally:
-        for fid in added:
             QFontDatabase.removeApplicationFont(fid)
 
 
@@ -1365,7 +1220,7 @@ def test_band_decimation_includes_final_partial_block_and_nan_blocks(qtbot):
     assert y0 <= -12.0 and y1 >= 42.0
 
 
-def test_diff_decimation_includes_final_partial_block_and_nan_extrema(qtbot):
+def test_math_decimation_includes_final_partial_block_and_nan_extrema(qtbot):
     from freescope.desk.plot import MAX_PAIRS
 
     n = 2 * MAX_PAIRS + 1                           # 40,001: k=3, m=13,333, rem=2
@@ -1382,10 +1237,10 @@ def test_diff_decimation_includes_final_partial_block_and_nan_extrema(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
     v.show_capture(cap)
-    v.diff_button.click()
+    _diff(v)
     v.fit()
 
-    _dx, dy = v.diff_curve.getData()
+    _dx, dy = v._math_curves["M1"].getData()
     assert np.isnan(dy).any()
     finite_dy = dy[np.isfinite(dy)]
     assert finite_dy.max() == 99.0
@@ -1431,7 +1286,7 @@ def _shown_view(qtbot, cap):
 
 
 def test_gaps_survive_the_pixel_downsample_on_a_shown_trace(qtbot):
-    """N4: a 40,001-sample difference trace. A 3-sample gap sits exactly in one k=3 block: the first
+    """N4: a 40,001-sample math trace (M1 = CH1 − CH2). A 3-sample gap sits exactly in one k=3 block: the first
     pass keeps it as two NaNs, but the custom pixel pass (ds~7) saw only mixed blocks and bridged it,
     leaving zero NaNs in what is rendered. The rendered data must still break at the gap, and the
     extrema and Fit must stay right (the F8 checks)."""
@@ -1448,11 +1303,11 @@ def test_gaps_survive_the_pixel_downsample_on_a_shown_trace(qtbot):
     cap = Capture({1: Trace(1, v1, 1e6, 1.0, 0.0, unit="V"),
                    2: Trace(2, v2, 1e6, 1.0, 0.0, unit="V")}, True)
     v = _shown_view(qtbot, cap)
-    v.diff_button.click()
+    _diff(v)
     v.fit()
     QApplication.processEvents()
 
-    _dx, dy = v.diff_curve.getData()                 # what is actually rendered, after both passes
+    _dx, dy = v._math_curves["M1"].getData()                 # what is actually rendered, after both passes
     assert np.isnan(dy).any(), "the pixel pass bridged the NaN gap"
     finite = dy[np.isfinite(dy)]
     assert finite.max() == 99.0 and 77.0 in finite
@@ -1550,20 +1405,20 @@ def _four_channel_capture(a_volts: float = 1.0, c_volts: float = 5.0, *, visible
 def test_empty_meter_plot_names_inputs(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
-    assert v.diff_button.text() == "CH1 \u2212 CH2"            # the Hantek's names until told otherwise
+    _diff(v)
+    assert v.math_status()["M1"] == "needs CH1"                # the Hantek's names until told otherwise
     v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
-    assert v.diff_button.text() == "A \u2212 B"
+    assert v.math_status()["M1"] == "needs A"
 
 
-def test_channel_names_reach_buttons_and_flipped_diff(qtbot):
+def test_channel_names_reach_buttons_and_math(qtbot):
     v = WaveformView()
     qtbot.addWidget(v)
     v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
     v.show_capture(_four_channel_capture())
     assert [v.channel_buttons[ch].text() for ch in (1, 2, 3, 4)] == ["A", "B", "C", "D"]
-    v.diff_button.click()
-    v.flip_button.click()
-    assert v.diff_button.text() == "B \u2212 A"
+    _diff(v, 2, 1)
+    assert v.readout_text().splitlines()[0].split("\t")[-1] == "M1 B \u2212 A (V)"
 
 
 def test_fit_includes_c_and_d(qtbot):
@@ -1597,19 +1452,19 @@ def test_title_has_timestamp_for_hantek():
     assert capture_title("Capture 1", cap, {}).endswith(f"{cap.timestamp.astimezone():%Y-%m-%d %H:%M:%S}")
 
 
-def test_diff_on_left_names_visible_c_and_d(qtbot):
-    """A hidden and A - B on: the left axis still names the visible C and D, with the difference after
-    them; with C and D hidden too, the difference alone keeps today's label."""
+def test_math_on_left_names_visible_c_and_d(qtbot):
+    """A hidden and M1 = A - B on: the left axis still names the visible C and D, with the math channel after
+    them; with C and D hidden too, the math channel alone keeps today's label."""
     v = WaveformView()
     qtbot.addWidget(v)
     v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
     v.show_capture(_four_channel_capture())
     v.set_channel_visible(1, False)
-    v.diff_button.click()
-    assert v.plot.getAxis("left").labelText.startswith("C, D (V) \u00b7 A \u2212 B")
+    _diff(v)
+    assert v.plot.getAxis("left").labelText.startswith("C, D (V) \u00b7 M1 A \u2212 B")
     v.set_channel_visible(3, False)
     v.set_channel_visible(4, False)
-    assert v.plot.getAxis("left").labelText == "A \u2212 B (V)"
+    assert v.plot.getAxis("left").labelText == "M1 A \u2212 B (V)"
 
 
 def test_lone_c_is_plain_and_ch1_and_ch2_keep_their_detail(qtbot):
@@ -1627,3 +1482,278 @@ def test_lone_c_is_plain_and_ch1_and_ch2_keep_their_detail(qtbot):
     assert "2 V/div" in v.plot.getAxis("left").labelText
     v.show_capture(_four_channel_capture(visible=(2,)))
     assert v.plot.getAxis("right").labelText.startswith("B (V) \u00b7 500 mV/div")
+
+
+# ---- math channels (task 3) ---------------------------------------------------------------------------
+
+def _vi_capture(points=200):
+    """CH1 in volts, CH2 in amps, on the same grid."""
+    t = np.arange(points) / 1e6
+    v1 = 2.0 + np.sin(2 * np.pi * 1e4 * t)
+    v2 = 0.5 + 0.25 * np.cos(2 * np.pi * 1e4 * t)
+    return Capture({1: Trace(1, v1, 1e6, 1.0, 0.0, unit="V", trigger_offset=0),
+                    2: Trace(2, v2, 1e6, 0.5, 0.0, unit="A", trigger_offset=0)}, True)
+
+
+def test_set_math_draws_curve_and_readout(qtbot):
+    from freescope.desk.colours import math_colour
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    cap = _vi_capture()
+    v.show_capture(cap)
+    v.set_math([_math("mul")])
+    assert v.math_status() == {"M1": None}
+    np.testing.assert_allclose(v.math_traces()["M1"].volts, cap.traces[1].volts * cap.traces[2].volts)
+    assert v.math_traces()["M1"].unit == "W"
+    assert v._math_curves["M1"].opts["pen"].color().name() == math_colour("M1", True)
+    assert v._math_curves["M1"] in v._views[1].addedItems
+    text = v.readout_text()
+    assert "M1 CH1 × CH2 (W)" in text
+    assert " W" in text.splitlines()[1]
+    assert v.math() == [_math("mul")]
+
+
+def test_set_math_does_not_emit_but_edit_math_does(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(_vi_capture())
+    seen = []
+    v.math_changed.connect(seen.append)
+    v.set_math([_math("mul")])
+    assert seen == []
+    v.edit_math([_math("div")])
+    assert seen == [[_math("div")]] and v.math() == [_math("div")]
+
+
+def test_math_survives_show_capture(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(_vi_capture())
+    v.set_math([_math("mul")])
+    cap2 = _vi_capture()
+    cap2.traces[1].volts[:] = 10.0
+    v.show_capture(cap2)
+    assert v.math() == [_math("mul")]
+    np.testing.assert_allclose(v.math_traces()["M1"].volts, 10.0 * cap2.traces[2].volts)
+    assert v._math_curves["M1"].isVisible()
+
+
+def test_unavailable_math_has_no_curve(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: Trace(1, np.array([1.0, 2.0]), 1e6, 1.0, 0.0)}, True))
+    v.set_math([_math("mul")])
+    assert v.math_status()["M1"] == "needs CH2"
+    assert v.math_traces() == {}
+    assert "M1" not in v._math_curves or not v._math_curves["M1"].isVisible()
+    assert "M1" not in v.readout_text()
+    assert "M1" not in v._readout_headers
+
+
+def test_all_nan_math_fit_does_not_raise(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    zero = Trace(2, np.zeros(50), 1e6, 1.0, 0.0, unit="V", trigger_offset=0)
+    one = Trace(1, np.linspace(0, 1, 50), 1e6, 1.0, 0.0, unit="V", trigger_offset=0)
+    v.show_capture(Capture({1: one, 2: zero}, True))
+    v.set_math([_math("div")])
+    assert np.isnan(v.math_traces()["M1"].volts).all()
+    v.fit()
+    v.reset_view()
+    v.set_channel_visible(1, False)
+    v.fit()
+    v.reset_view()
+    v.set_cursors(0.0, 1e-5)
+    assert v.readout_text().splitlines()[1].split("\t")[-1] == "–"
+
+
+def test_math_visible_toggle(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+    _diff(v)
+    assert v.math_visible("M1")
+    v.set_math_visible("M1", False)
+    assert not v.math_visible("M1")
+    assert not v._math_curves["M1"].isVisible()
+    assert "M1" not in v.readout_text() and "M1" not in v._readout_headers
+    v.set_math_visible("M1", True)
+    assert v._math_curves["M1"].isVisible() and "M1 CH1 − CH2 (V)" in v.readout_text()
+    v.set_math_visible("M1", False)
+    v.show_capture(make_capture())                  # a view-only choice that outlives a capture
+    assert not v.math_visible("M1") and not v._math_curves["M1"].isVisible()
+
+
+def test_live_skip_rule(qtbot, monkeypatch):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    now = [0.0]
+    v._clock = lambda: now[0]
+    cap = _vi_capture()
+    v.set_capture_info(None, cap, None, live=True)
+    v.show_capture(cap)
+    v.set_math([_math("mul")])
+    first = v.math_traces()["M1"].volts.copy()
+
+    def slow_evaluate(*a, **k):
+        now[0] += 5.0                               # one evaluation "takes" 5 s
+        return real(*a, **k)
+
+    from freescope.desk import math_channels, plot
+    real = math_channels.evaluate
+    monkeypatch.setattr(plot.mc, "evaluate", slow_evaluate)
+
+    cap2 = _vi_capture()
+    cap2.traces[1].volts[:] = 7.0
+    now[0] += 0.1
+    v.set_capture_info(None, cap2, None, live=True)
+    v.show_capture(cap2)                            # the previous evaluation was quick: recomputed, now 5 s
+    np.testing.assert_allclose(v.math_traces()["M1"].volts, 7.0 * cap2.traces[2].volts)
+    assert not np.allclose(first, v.math_traces()["M1"].volts)
+
+    cap3 = _vi_capture()
+    cap3.traces[1].volts[:] = 9.0
+    now[0] += 0.1
+    v.set_capture_info(None, cap3, None, live=True)
+    v.show_capture(cap3)                            # the last evaluation (5 s) outlasts half the gap: skipped
+    np.testing.assert_allclose(v.math_traces()["M1"].volts, 7.0 * cap2.traces[2].volts)
+
+    cap4 = _vi_capture()
+    cap4.traces[1].volts[:] = 11.0                  # a frame no earlier one holds: set_info cannot precompute it
+    now[0] += 0.1
+    v.set_capture_info("saved", cap4, None)         # a saved capture always recomputes
+    v.show_capture(cap4)
+    np.testing.assert_allclose(v.math_traces()["M1"].volts, 11.0 * cap4.traces[2].volts)
+
+
+def test_live_skip_recovers_at_a_steady_cadence(qtbot, monkeypatch):
+    """One slow evaluation must not freeze the math: at most one frame in a row is skipped, and the cost
+    is measured again each time it evaluates."""
+    from freescope.desk import math_channels, plot
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    now = [0.0]
+    v._clock = lambda: now[0]
+    cost = [5.0]
+    real = math_channels.evaluate
+
+    def evaluate(*a, **k):
+        now[0] += cost[0]
+        return real(*a, **k)
+
+    monkeypatch.setattr(plot.mc, "evaluate", evaluate)
+    v.set_math([_math("mul")])
+    shown = []
+    for i in range(1, 9):
+        if i == 3:
+            cost[0] = 0.0                           # the slow spell is over
+        cap = _vi_capture()
+        cap.traces[1].volts[:] = float(i)
+        now[0] += 1.0                               # a steady one-second cadence
+        v.set_capture_info(None, cap, None, live=True)
+        v.show_capture(cap)
+        shown.append(round(float(v.math_traces()["M1"].volts[0] / cap.traces[2].volts[0])))
+    assert shown == [1, 1, 3, 4, 5, 6, 7, 8]        # frame 2 skipped once, then every frame evaluates
+
+
+def test_math_names_follow_channel_names(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B"})
+    v.show_capture(make_capture())
+    v.set_math([_math("mul")])
+    assert "M1 A × B" in v.readout_text().splitlines()[0]
+
+
+def test_math_emphasis_and_four_channels(qtbot):
+    from freescope.desk.colours import math_colour
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+    v.set_math([_math("sub", 1, 2, "M1"), _math("add", 1, 2, "M2"),
+                {"id": "M3", "expr": {"op": "neg", "args": [{"math": "M1"}]}},
+                {"id": "M4", "expr": {"op": "abs", "args": [{"math": "M3"}]}}])
+    assert set(v._math_curves) == {"M1", "M2", "M3", "M4"}
+    assert [v._readout_headers[m].text() for m in ("M1", "M2", "M3", "M4")][2] == "M3 −M1 (V)"
+    v.set_emphasis("M2")
+    assert v._math_curves["M2"].opts["pen"].color().name() == math_colour("M2", True)
+    assert v._math_curves["M1"].opts["pen"].color().name() != math_colour("M1", True)
+    v.set_emphasis(1)
+    assert v._math_curves["M2"].opts["pen"].color().name() != math_colour("M2", True)
+    v.set_emphasis(None)
+    assert v._math_curves["M4"].opts["pen"].color().name() == math_colour("M4", True)
+    v.set_math([_math("sub", 1, 2, "M1")])         # removed ids lose their curve
+    assert set(v._math_curves) == {"M1"}
+
+
+def test_clear_keeps_math_definitions(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(make_capture())
+    _diff(v)
+    v.clear()
+    assert v.math() == [_math()] and v.math_traces() == {}
+    assert not v._math_curves["M1"].isVisible()
+
+
+def test_math_in_other_units_keeps_a_coloured_axis_label(qtbot):
+    from freescope.desk.colours import math_colour
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(_vi_capture())
+    v.set_math([_math("mul")])                      # W, with CH1 (V) visible on the left axis
+    label = v.plot.getAxis("left").labelText
+    assert "M1 CH1 × CH2 (W)" in label and math_colour("M1", True) in label
+    assert label.startswith("CH1")
+    v.set_channel_visible(1, False)                 # nothing left but the math channel
+    assert v.plot.getAxis("left").labelText == "M1 CH1 × CH2 (W)"
+    v.set_math([_math("sub", 1, 1)])                # same unit as CH1 (V): not added while CH1 is shown
+    v.set_channel_visible(1, True)
+    assert "M1" not in v.plot.getAxis("left").labelText
+
+
+def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
+    from freescope.desk.colours import math_colour
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_channel_names({1: "A", 2: "B", 3: "C", 4: "D"})
+    v.show_capture(_four_channel_capture())
+    v.set_math([{"id": "M1", "expr": {"op": "integrate", "args": [{"ch": 1}]}}])      # V·s
+    v.set_channel_visible(1, False)
+    label = v.plot.getAxis("left").labelText
+    assert label.startswith("C, D (V) \u00b7 ") and "M1 \u222b A (V·s)" in label
+    assert math_colour("M1", True) in label
+
+
+def test_show_saved_capture_evaluates_math_once(qtbot, monkeypatch):
+    from freescope.desk import math_channels, plot
+
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_math([_math("mul")])
+    calls = 0
+    real = math_channels.evaluate
+
+    def counted(*a, **k):
+        nonlocal calls
+        calls += 1
+        return real(*a, **k)
+
+    monkeypatch.setattr(plot.mc, "evaluate", counted)
+    cap = _vi_capture()
+    v.set_capture_info("saved", cap, None)
+    v.show_capture(cap)
+    assert calls == 1
+
+
+def test_non_editable_view_hides_math_separator(qtbot):
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.set_math_editable(False)
+    v.show_capture(_vi_capture())
+    assert v._math_sep.isHidden()

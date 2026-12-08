@@ -1324,3 +1324,18 @@ def test_data_that_arrives_after_a_take_wakes_the_view_again(qtbot, worker, tmp_
     finally:
         w.stop_log()
         assert w.shutdown(5.0)
+
+
+def test_logged_waveform_carries_device_math(qtbot, worker, tmp_path):
+    from freescope.desk.library import Library
+
+    mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    library = Library(tmp_path / "captures")
+    asked: list[str] = []
+    w = worker(library=library, math_for=lambda ident: asked.append(ident) or [mul])
+    rec = Recorder(w)
+    w.start_log(definition(waveform_every=2, max_rows=4), tmp_path / "logs")
+    qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
+    records = library.list_captures()
+    assert records and all(r.math == [mul] for r in records)
+    assert set(asked) == {"hantek"}

@@ -764,3 +764,148 @@ def test_manual_save_leaves_newer_live_frame_displayed(rig, qtbot):
     assert tab._current_live[0] is newer
     assert tab.view.title().startswith("Live")
     assert tab.save_frame_button.isEnabled()
+
+
+# ---- math: the page keeps its setup and saves it with every capture ---------------------------------------
+
+MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def test_capture_saves_device_math(qtbot, tmp_path):
+    worker = StubWorker()
+    win = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                                math={"hantek": [MUL]}), worker)
+    qtbot.addWidget(win)
+    tab = win.capture_tab
+    worker.status_changed.emit(GREEN)
+    worker.settings_read.emit({})
+    assert tab.view.math() == [MUL]
+    with qtbot.waitSignal(tab.capture_saved) as saved:
+        worker.captured.emit(make_capture(), {}, False)
+    assert saved.args[0].math == [MUL]
+    assert tab.last_capture_math == [MUL]
+    tab.live_button.click()
+    tab._on_live_frame(make_capture(), {"reference": "live"}, tab._live_session)
+    with qtbot.waitSignal(tab.capture_saved) as live:
+        tab.save_frame_button.click()
+    assert live.args[0].math == [MUL]
+
+
+def _hantek_with_live_frame(qtbot, tmp_path, math=None):
+    worker = StubWorker()
+    win = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                                math={"hantek": math or []}), worker)
+    qtbot.addWidget(win)
+    worker.status_changed.emit(GREEN)
+    worker.settings_read.emit({})
+    return win, worker
+
+
+def test_math_edit_during_live_save_lands_on_the_frame_still_shown(qtbot, tmp_path, monkeypatch):
+    import threading
+    win, worker = _hantek_with_live_frame(qtbot, tmp_path)
+    tab = win.capture_tab
+    release = threading.Event()
+    real = tab.library.save_capture
+
+    def held(*a, **k):
+        release.wait(10)
+        return real(*a, **k)
+
+    monkeypatch.setattr(tab.library, "save_capture", held)
+    tab.live_button.click()
+    tab._on_live_frame(make_capture(), {}, tab._live_session)
+    try:
+        tab.save_frame_button.click()
+        new = [MUL]
+        tab.view.set_math(new)
+        tab.view.math_changed.emit(new)
+    finally:
+        release.set()
+    with qtbot.waitSignal(tab.capture_saved, timeout=10000):
+        pass
+    rec, = tab.library.list_captures()
+    assert rec.math == [MUL]                    # the frame is still on show: the edit reached its record
+
+
+def test_math_edit_after_a_newer_live_frame_does_not_reach_the_old_save(qtbot, tmp_path, monkeypatch):
+    import threading
+    win, worker = _hantek_with_live_frame(qtbot, tmp_path)
+    tab = win.capture_tab
+    release = threading.Event()
+    real = tab.library.save_capture
+    monkeypatch.setattr(tab.library, "save_capture", lambda *a, **k: (release.wait(10), real(*a, **k))[1])
+    tab.live_button.click()
+    tab._on_live_frame(make_capture(), {}, tab._live_session)
+    try:
+        tab.save_frame_button.click()
+        tab._on_live_frame(make_capture(), {}, tab._live_session)     # a newer frame replaces it on screen
+        tab.view.set_math([MUL])
+        tab.view.math_changed.emit([MUL])
+    finally:
+        release.set()
+    with qtbot.waitSignal(tab.capture_saved, timeout=10000):
+        pass
+    rec, = tab.library.list_captures()
+    assert rec.math == []
+
+
+def test_math_not_saved_shows_in_the_page_error_line(qtbot, tmp_path):
+    win, worker = _hantek_with_live_frame(qtbot, tmp_path)
+    tab = win.capture_tab
+    with qtbot.waitSignal(tab.capture_saved):
+        worker.captured.emit(make_capture(), {}, False)
+
+    def locked(*a, **k):
+        raise OSError("locked")
+
+    tab.library.set_math = locked
+    tab.view.set_math([MUL])
+    tab.view.math_changed.emit([MUL])
+    assert tab.error_label.text().startswith("Math not saved to ") and tab.error_label.text().endswith("locked")
+    assert not tab.error_label.isHidden()
+    assert win.device_math.get("hantek") == [MUL]
+
+
+def test_math_edit_on_a_frame_is_applied_when_its_save_lands_after_a_newer_frame(qtbot, tmp_path, monkeypatch):
+    import threading
+    win, worker = _hantek_with_live_frame(qtbot, tmp_path)
+    tab = win.capture_tab
+    release = threading.Event()
+    real = tab.library.save_capture
+    monkeypatch.setattr(tab.library, "save_capture", lambda *a, **k: (release.wait(10), real(*a, **k))[1])
+    tab.live_button.click()
+    tab._on_live_frame(make_capture(), {}, tab._live_session)       # frame A is shown
+    try:
+        tab.save_frame_button.click()
+        tab.view.set_math([MUL])                                    # the edit is made on A ...
+        tab.view.math_changed.emit([MUL])
+        tab._on_live_frame(make_capture(), {}, tab._live_session)   # ... then frame B replaces it on screen
+    finally:
+        release.set()
+    with qtbot.waitSignal(tab.capture_saved, timeout=10000):
+        pass
+    rec, = tab.library.list_captures()
+    assert rec.math == [MUL]                                        # A's own save still got it
+
+
+def test_math_edit_with_nothing_shown_does_not_follow_a_save_that_ends_off_screen(qtbot, tmp_path, monkeypatch):
+    import threading
+    win, worker = _hantek_with_live_frame(qtbot, tmp_path)
+    tab = win.capture_tab
+    release = threading.Event()
+    real = tab.library.save_capture
+    monkeypatch.setattr(tab.library, "save_capture", lambda *a, **k: (release.wait(10), real(*a, **k))[1])
+    try:
+        worker.captured.emit(make_capture(), {}, False)             # a first capture; its save is held
+        tab.view.set_math([MUL])                                    # edited with an empty plot
+        tab.view.math_changed.emit([MUL])
+        tab.live_button.click()
+        tab._on_live_frame(make_capture(), {}, tab._live_session)   # a Live frame takes the plot
+    finally:
+        release.set()
+    with qtbot.waitSignal(tab.capture_saved, timeout=10000):
+        pass
+    rec, = tab.library.list_captures()
+    assert rec.math == []                                           # never shown: the edit only changed the setup
+    assert win.device_math.get("hantek") == [MUL]

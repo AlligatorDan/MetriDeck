@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from freescope.desk import analyses
+from freescope.desk.math_channels import evaluate, parse_defs
 from freescope.waveform import Trace
 from .conftest import make_capture
 
@@ -102,3 +103,178 @@ def test_frequency_digits_follow_the_capture_length():
 def test_key_numbers_frequency_has_the_same_digits_as_measurements():
     tr = make_capture(4000, 1234.5678).traces[1]
     assert analyses.key_numbers(tr)["freq"] == analyses.run(tr, "measurements", {}).summary["freq"]
+
+
+M1_MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+M1_ADD = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def _math_trace(defn, cap):
+    return evaluate(parse_defs([defn]), dict(cap.traces))["M1"]
+
+
+def test_entry_and_rerun_on_math():
+    cap = make_capture()
+    res = analyses.run(_math_trace(M1_MUL, cap), "measurements", {})
+    e = analyses.entry(res, channel="M1", math=M1_MUL)
+    assert e["channel"] == "M1" and e["math"] == M1_MUL
+    assert analyses.rerun(e, cap, [M1_MUL]).summary == res.summary
+    missing = analyses.rerun(e, cap, [])
+    assert missing.error and not missing.summary
+
+
+def test_entry_without_math_keeps_its_keys():
+    e = analyses.entry(analyses.run(make_capture().ch1, "measurements", {}))
+    assert "math" not in e and e["channel"] == 1
+
+
+def test_refresh_math_entries():
+    cap = make_capture()
+    e_m1 = analyses.entry(analyses.run(_math_trace(M1_MUL, cap), "measurements", {}), channel="M1", math=M1_MUL,
+                          math_inputs=analyses.math_inputs_for("M1", [M1_MUL]))
+    e_ch = analyses.entry(analyses.run(cap.channel(1), "measurements", {}))
+    same = analyses.refresh_math_entries([e_m1, e_ch], [M1_MUL], cap)
+    assert same[0] is e_m1 and same[1] is e_ch
+    changed = analyses.refresh_math_entries([e_m1, e_ch], [M1_ADD], cap)
+    assert changed[0]["math"] == M1_ADD and changed[0]["channel"] == "M1"
+    assert changed[0]["summary"] == analyses.rerun(changed[0], cap, [M1_ADD]).summary
+    assert changed[0]["summary"] != e_m1["summary"]
+    assert changed[1] is e_ch
+    assert analyses.refresh_math_entries([e_m1, e_ch], [], cap) == [e_ch]
+
+
+M2_INT = {"id": "M2", "expr": {"op": "integrate", "args": [{"math": "M1"}]}}
+
+
+def test_refresh_reruns_a_dependant_of_a_changed_definition():
+    cap = make_capture()
+    defs = [M1_MUL, M2_INT]
+    tr = evaluate(parse_defs(defs), dict(cap.traces))["M2"]
+    e_m2 = analyses.entry(analyses.run(tr, "measurements", {}), channel="M2", math=M2_INT,
+                          math_inputs=analyses.math_inputs_for("M2", [M1_MUL, M2_INT]))
+    out = analyses.refresh_math_entries([e_m2], [M1_ADD, M2_INT], cap)
+    assert out[0]["math"] == M2_INT and out[0]["math_inputs"] == [M1_ADD]
+    assert out[0]["summary"] != e_m2["summary"]
+    assert out[0]["summary"] == analyses.rerun(out[0], cap, [M1_ADD, M2_INT]).summary
+
+
+def test_refresh_gives_a_dependant_of_a_removed_definition_an_error():
+    cap = make_capture()
+    tr = evaluate(parse_defs([M1_MUL, M2_INT]), dict(cap.traces))["M2"]
+    e_m2 = analyses.entry(analyses.run(tr, "measurements", {}), channel="M2", math=M2_INT,
+                          math_inputs=analyses.math_inputs_for("M2", [M1_MUL, M2_INT]))
+    out = analyses.refresh_math_entries([e_m2], [M2_INT], cap)
+    assert len(out) == 1 and out[0]["channel"] == "M2"
+    assert out[0]["error"] and "M1" in out[0]["error"]
+    assert out[0]["math_inputs"] == []
+    assert analyses.refresh_math_entries([e_m2], [M1_MUL, M2_INT], cap) == [e_m2]
+
+
+def test_refresh_reruns_a_math_entry_saved_without_its_snapshot():
+    """An entry made without `math_inputs` is of unknown age: M1 removed -> its error; kept -> re-run once."""
+    cap = make_capture()
+    e_m2 = analyses.entry(analyses.run(evaluate(parse_defs([M1_MUL, M2_INT]), dict(cap.traces))["M2"],
+                                       "measurements", {}), channel="M2", math=M2_INT)
+    assert "math_inputs" not in e_m2
+    removed = analyses.refresh_math_entries([e_m2], [M2_INT], cap)
+    assert removed[0]["error"] and "M1" in removed[0]["error"]
+    kept = analyses.refresh_math_entries([e_m2], [M1_MUL, M2_INT], cap)
+    assert kept[0] is not e_m2 and kept[0]["summary"] == e_m2["summary"]
+    assert kept[0]["math_inputs"] == analyses.math_inputs_for("M2", [M1_MUL, M2_INT])
+
+
+def test_unrelated_edit_leaves_a_snapshotted_entry_untouched():
+    cap = make_capture()
+    m3 = {"id": "M3", "expr": {"op": "neg", "args": [{"ch": 1}]}}
+    before = [M1_MUL, M2_INT]
+    tr = evaluate(parse_defs(before), dict(cap.traces))["M2"]
+    e_m2 = analyses.entry(analyses.run(tr, "measurements", {}), channel="M2", math=M2_INT,
+                          math_inputs=analyses.math_inputs_for("M2", before))
+    e_ch = analyses.entry(analyses.run(cap.channel(1), "measurements", {}))
+    out = analyses.refresh_math_entries([e_ch, e_m2], before + [m3], cap)
+    assert out[0] is e_ch and out[1] is e_m2
+
+
+def test_math_derivative_histogram_and_tiny_scale_measurements():
+    srate = 100_000.0
+    t = np.arange(1000) / srate
+    # 10 kV/s slope derivative on a trace with fine sample_resolution
+    tr = Trace(1, np.sin(2 * np.pi * 1000 * t), srate, 0.5, 0.0, sample_resolution=0.02, unit="V")
+    defs = parse_defs([
+        {"id": "M1", "expr": {"op": "derivative", "args": [{"ch": 1}]}},
+        {"id": "M2", "expr": {"op": "scale", "args": [{"ch": 1}], "params": {"a": 0.01, "b": 0.0, "unit": ""}}},
+    ])
+    res = evaluate(defs, {1: tr})
+    hist = analyses.run(res["M1"], "stats", {"kind": "histogram"})
+    assert hist.error is None and hist.summary["bins"] <= 256
+    meas = analyses.run(res["M2"], "measurements", {})
+    assert meas.error is None and meas.summary["freq"] is not None
+    assert abs(meas.summary["freq"] - 1000.0) < 20.0
+
+
+def test_nan_tails_and_interior_gaps_in_analyses():
+    srate = 100_000.0
+    n = 1000
+    t = (np.arange(n) - 500) / srate
+    clean = np.sin(2 * np.pi * 1000.0 * t)
+
+    # Leading and trailing NaNs only: every analysis succeeds and times match
+    tailed = clean.copy()
+    tailed[:50] = np.nan
+    tailed[-50:] = np.nan
+    tr_tail = Trace(0, tailed, srate, 0.0, 0.0, trigger_offset=500, unit="V")
+
+    kn_tail = analyses.key_numbers(tr_tail)
+    assert kn_tail["freq"] is not None and abs(kn_tail["freq"] - 1000.0) < 20.0
+    assert kn_tail["vpp"] is not None and kn_tail["vpp"] > 1.9
+    meas_tail = analyses.run(tr_tail, "measurements", {})
+    assert meas_tail.error is None and meas_tail.summary["freq"] is not None
+    hist_tail = analyses.run(tr_tail, "stats", {"kind": "histogram"})
+    assert hist_tail.error is None and hist_tail.summary["bins"] > 0
+    per_tail = analyses.run(tr_tail, "stats", {"kind": "periods"})
+    assert per_tail.error is None and per_tail.summary["count"] > 0
+    ev_tail = analyses.run(tr_tail, "events", {"kind": "pulses", "width_lt": 0.002})
+    assert ev_tail.error is None and ev_tail.summary["count"] > 0
+    sp_tail = analyses.run(tr_tail, "spectrum", {"unit": "dBV"})
+    assert sp_tail.error is None and np.isfinite(sp_tail.spectrum.amplitude).all()
+
+    # Interior NaN gap: amplitude + histogram work; timing/events/spectrum report gap error or None
+    gapped = tailed.copy()
+    gapped[400:405] = np.nan
+    tr_gap = Trace(0, gapped, srate, 0.0, 0.0, trigger_offset=500, unit="V")
+
+    kn_gap = analyses.key_numbers(tr_gap)
+    assert kn_gap["vpp"] is not None and kn_gap["vmin"] is not None and kn_gap["vmax"] is not None
+    assert kn_gap["freq"] is None and kn_gap["duty"] is None and kn_gap["rise_time"] is None
+    meas_gap = analyses.run(tr_gap, "measurements", {})
+    assert meas_gap.error is None and meas_gap.summary["vpp"] is not None
+    assert meas_gap.summary["freq"] is None and meas_gap.summary["period"] is None
+    hist_gap = analyses.run(tr_gap, "stats", {"kind": "histogram"})
+    assert hist_gap.error is None and hist_gap.summary["bins"] > 0
+    for tool, params in (("stats", {"kind": "periods"}),
+                         ("events", {"kind": "pulses", "width_lt": 0.002}),
+                         ("spectrum", {"unit": "dBV"})):
+        r = analyses.run(tr_gap, tool, params)
+        assert r.error is not None and "gaps" in r.error
+
+
+def test_refresh_math_entries_stores_unit_error_instead_of_raising():
+    cap = make_capture()
+    m1_v = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+    m1_a = {"id": "M1", "expr": {"op": "scale", "args": [{"ch": 1}], "params": {"a": 1.0, "b": 0.0, "unit": "A"}}}
+    tr_v = evaluate(parse_defs([m1_v]), dict(cap.traces))["M1"]
+    sp_entry = analyses.entry(analyses.run(tr_v, "spectrum", {"unit": "dBV"}), channel="M1", math=m1_v,
+                              math_inputs=[])
+    refreshed = analyses.refresh_math_entries([sp_entry], [m1_a], cap)
+    assert len(refreshed) == 1
+    assert refreshed[0]["error"] and "voltage" in refreshed[0]["error"]
+    assert refreshed[0]["summary"] == {}
+
+
+def test_math_rerun_uses_capture_native_channel_names():
+    from freescope.waveform import Capture
+    cap = Capture({1: make_capture().traces[1]}, triggered=True)
+    m1 = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+    e = {"tool": "measurements", "channel": "M1", "params": {}}
+    res = analyses.rerun(e, cap, [m1], name_of=lambda ch: {1: "A", 2: "B"}.get(ch, f"CH{ch}"))
+    assert res.error == "needs B"

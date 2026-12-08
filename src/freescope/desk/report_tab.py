@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineE
 from .config import DeskConfig
 from .library import Library, group_mark, safe_name
 from .listing import CaptureLister
+from .math_channels import available_math_ids
 from .quantities import points, short_channel_label
 from .report import SECTIONS, export_report, selection
 
@@ -147,8 +148,10 @@ class ReportTab(QWidget):
         for rec in recs:
             n = sum(isinstance(e, dict) for e in rec.analyses)
             group = getattr(rec, "group", None)
+            ch_names = [short_channel_label(c, rec.settings) for c in rec.channels] + available_math_ids(
+                rec.math, rec.channels)
             item = QListWidgetItem(f"{rec.created_label}  {rec.name}  ({points(rec.points)} points, "
-                                   f"{', '.join(short_channel_label(c, rec.settings) for c in rec.channels)}, "
+                                   f"{', '.join(ch_names)}, "
                                    f"{n} {'analysis' if n == 1 else 'analyses'})"
                                    + (f"  ({group_mark(group)})" if group else ""))
             item.setData(Qt.UserRole, rec)
@@ -245,9 +248,10 @@ class ReportTab(QWidget):
         n_an = sum(sum(isinstance(e, dict) for e in r.analyses) for r in checked) if sec.get("analyses") else 0
         charts = 0
         for r in checked:
+            n_traces = len(r.channels) + len(available_math_ids(r.math, r.channels))
             if sec.get("waveform_chart"):
-                charts += len(r.channels)
-            if sec.get("waveform_overlay") and len(r.channels) > 1:
+                charts += n_traces
+            if sec.get("waveform_overlay") and n_traces > 1:
                 charts += 1
             for e in r.analyses if sec.get("analyses") else []:
                 if isinstance(e, dict) and ((e.get("tool") == "spectrum" and sec.get("spectrum_chart")) or

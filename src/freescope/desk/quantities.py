@@ -66,7 +66,9 @@ def unit_name(unit: str) -> str:
 
 
 def axis_title(unit: str) -> str:
-    """A chart axis title for `unit`: 'Volts (V)' (as today), 'Amps (A)', 'Degrees Celsius (°C)'."""
+    """A chart axis title for `unit`: 'Volts (V)' (as today), 'Amps (A)', 'Value' when dimensionless."""
+    if not unit:
+        return "Value"
     return f"{unit_name(unit)} ({unit})"
 
 
@@ -202,7 +204,9 @@ def unit(tool: str, params: dict | None, key: str, trace_unit: str = "V") -> str
 def eng(value: float, u: str = "", digits: int = 4) -> str:
     """format_eng with µ instead of the ASCII u for micro (e.g. '497.4 µs').
 
-    A unit that carries no SI prefix (G9: '°C', '%', the dB units) is printed as it is: '0.0123 °C'."""
+    Empty `u` (dimensionless) and units in NO_PREFIX_UNITS carry no SI prefix."""
+    if not u:
+        return f"{value:.{digits}g}"
     if u in NO_PREFIX_UNITS:
         return f"{value:.{digits}g} {u}"
     text = format_eng(value, u, digits)

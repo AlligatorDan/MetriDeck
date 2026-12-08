@@ -610,12 +610,13 @@ def test_190_refresh_through_the_real_worker_shows_source_and_unit(qtbot, librar
 
 def test_190_panel_names_its_inputs_on_the_plot(qtbot, library):
     """The plot names the meter's inputs before any capture: the Series II's A-D on its channel buttons
-    and in its A - B math, the two-channel model's A and B."""
+    and in a math channel, the two-channel model's A and B."""
     panel, _ = build_panel(qtbot, library, FLUKE190)
-    assert panel.view.diff_button.text() == "A \u2212 B"
+    panel.view.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+    assert panel.view.math_status()["M1"] == "needs A"
     panel2, _ = build_panel(qtbot, library, FLUKE190_2CH)
-    assert panel2.view.diff_button.text() == "A \u2212 B"
-    assert panel2.view.diff_button.text() == panel.view.diff_button.text()
+    panel2.view.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+    assert panel2.view.math_status()["M1"] == "needs A"
     panel.view.show_capture(Capture({1: Trace(1, np.zeros(8), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V"),
                                      3: Trace(3, np.ones(8), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")},
                                     True, NOW, fresh=None))

@@ -101,3 +101,24 @@ def test_the_help_says_the_same_about_its_waveforms_field():
     about = _bullet("Waveforms")
     assert re.search(r"first instrument", about.lower()), about
     assert "reading" in about.lower(), about
+
+
+def test_help_describes_math_channels():
+    """Math channels replaced the old A - B toggle: the help's waveform entry names the `+ Math` button and
+    the M1 channel it makes, and no longer describes the Flip control that went with the toggle."""
+    about = _bullet("Waveform viewer")
+    assert "+ Math" in about, about
+    assert "M1" in about, about
+    assert "Flip" not in help_html(), "the help still describes the removed Flip control"
+
+
+def test_help_names_the_math_methods():
+    """The help says how each math method computes, so a person can read a result: integration is a trapezoidal
+    running sum from the first sample, the derivative is a finite-difference slope, and a filter is a zero-phase
+    FFT filter with reflected padding whose cutoff must lie between 0 and half the sample rate."""
+    about = _bullet("Waveform viewer")
+    lowered = about.lower()
+    assert "trapezoidal" in lowered and "first sample" in lowered, about
+    assert "finite-difference" in lowered, about
+    assert "zero-phase" in lowered and "fft" in lowered and "reflected" in lowered, about
+    assert re.search(r"above 0 and below half the sample rate", about), about

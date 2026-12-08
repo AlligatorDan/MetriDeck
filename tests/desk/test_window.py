@@ -1220,3 +1220,57 @@ def test_bench_status_follows_sidebar_order(made, qtbot):
     win.instruments_page.select(BENCH)
     text = win._shown_status().text
     assert text.index("Fluke 199C") < text.index("Fluke 190")
+
+
+# ---- math: one DeviceMath for every page and the Log tab ---------------------------------------------------
+
+def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
+    win, _w, cfg = made
+    mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    sub = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+    add_meters(win, FLUKE)
+    meter = win.instruments_page.panels[FLUKE.id]
+    shared = win.device_math
+    assert win.capture_tab.math_keeper._device_math is shared      # the very same object everywhere
+    assert meter.math_keeper._device_math is shared
+    assert win.log_worker._math_for.__self__ is shared
+    assert win.instruments_page._device_math is shared
+    for view, device in ((win.capture_tab.view, "hantek"), (meter.view, FLUKE.id)):
+        new = [mul]
+        view.set_math(new)
+        view.math_changed.emit(new)
+        assert cfg.math[device] == [mul]                            # kept in the desk config the window owns
+        assert DeskConfig.load(cfg.path).math[device] == [mul]      # and saved with it
+    assert win.log_worker._math_for("hantek") == [mul] and win.log_worker._math_for(FLUKE.id) == [mul]
+    meter.view.set_math([sub])
+    meter.view.math_changed.emit([sub])
+    assert win.log_worker._math_for(FLUKE.id) == [sub] and win.log_worker._math_for("hantek") == [mul]
+    # a panel built later (the list reloaded) starts from the device's setup
+    add_meters(win, FLUKE, InstrumentConfig("fluke123b", "fluke123", "COM7"))
+    for panel in win.instruments_page.panels.values():
+        assert panel.math_keeper._device_math is shared         # every page, the new panels too
+    assert win.instruments_page.panels[FLUKE.id].view.math() == [sub]
+    assert win.instruments_page.panels["fluke123b"].view.math() == []
+
+
+def test_page_math_edit_syncs_analyse_report_and_bench_and_survives_analyse_edit(made, qtbot):
+    from freescope.desk.library import reload
+    win, w, cfg = made
+    mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    neg = {"id": "M2", "expr": {"op": "neg", "args": [{"ch": 1}]}}
+    cap = make_capture()
+    rec = win.library.save_capture(cap, name="cap1", settings={})
+    win.capture_tab.view.show_capture(cap)
+    win.capture_tab.math_keeper.show(cap, rec)
+    win.analyse_tab.show_record(rec)
+    qtbot.waitUntil(lambda: win.analyse_tab._cap is not None)
+
+    # Edit on the Hantek page: adds M1
+    win.capture_tab.view.edit_math([mul])
+    assert reload(rec).math == [mul]
+    assert win.analyse_tab.view.math() == [mul]
+    assert win.analyse_tab._rec.math == [mul]
+
+    # Subsequent edit in Analyse (adding M2) keeps M1 from the page edit
+    win.analyse_tab.view.edit_math([mul, neg])
+    assert reload(rec).math == [mul, neg]

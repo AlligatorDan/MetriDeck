@@ -1,9 +1,10 @@
+import math
 from datetime import datetime
 
 import numpy as np
 import pytest
 
-from freescope.desk import analyses, report
+from freescope.desk import analyses, colours, quantities as qty, report
 from freescope.desk.library import Library
 from freescope.waveform import Capture, Trace
 
@@ -581,3 +582,236 @@ def test_report_section_wording():
     assert report.SECTIONS["waveform_overlay"][0] == "All channels in one chart"
     assert report.SECTIONS["setup"][0] == "Instrument setup (inputs, timebase, trigger)"
     assert report.SECTIONS["generator"][0] == "Generator settings (Hantek only)"
+
+
+M1_PRODUCT = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def _math_cap():
+    """CH1 0-5 V square, CH2 a 1 V sine measured in amps: M1 = CH1 x CH2 is in watts."""
+    cap = make_capture()
+    cap.traces[2] = Trace(2, cap.traces[2].volts, 1e6, 1.0, 0.0, unit="A")
+    return cap
+
+
+def test_report_includes_math_channel(tmp_path):
+    import zipfile
+
+    cap = _math_cap()
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.set_math(rec, [M1_PRODUCT])
+    out = report.export_report([rec], name="math", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    xlsx = next(out.glob("*.xlsx"))
+    wb = openpyxl.load_workbook(xlsx)
+    labels = [c.value for r in wb["Summary"].iter_rows() for c in r if isinstance(c.value, str)]
+    row = next(c.row for r in wb["Summary"].iter_rows() for c in r
+               if isinstance(c.value, str) and c.value.startswith("M1 CH1 × CH2"))
+    assert wb["Summary"].cell(row, 1).value == "M1 CH1 × CH2 (W)"   # mixed units: the unit is shown
+    vpp = wb["Summary"].cell(row, 3).value                         # the peak-to-peak column
+    assert vpp == pytest.approx(np.ptp(cap.traces[1].volts * cap.traces[2].volts), rel=0.05)
+    with zipfile.ZipFile(xlsx) as z:
+        charts = "".join(z.read(n).decode("utf-8") for n in z.namelist() if n.startswith("xl/charts/"))
+    assert "M1 CH1 × CH2" in charts and colours.math_colour("M1", False)[1:].lower() in charts.lower()
+    csv = out / f"{rec.npz.stem}_m1.csv"
+    assert csv.exists()
+    lines = csv.read_text("utf-8").splitlines()
+    assert lines[0] == "time_s,value_W"
+    assert len(lines) == cap.traces[1].volts.size + 1
+    got = np.array([float(x.split(",")[1]) for x in lines[1:11]])
+    assert np.allclose(got, cap.traces[1].volts[:10] * cap.traces[2].volts[:10], atol=1e-6)
+
+
+def test_report_unavailable_math_skipped(tmp_path):
+    lib, rec = _record(tmp_path, cap=make_capture(channels=(1,)))
+    rec = lib.set_math(rec, [M1_PRODUCT])
+    out = report.export_report([rec], name="math", sections=report.selection({}), reports_dir=tmp_path / "rep",
+                               now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert "M1" not in txt and "Could not" not in txt
+    finally:
+        wb.close()
+    assert not list(out.glob("*_m1.csv"))
+
+
+def test_report_math_analysis_entry(tmp_path):
+    cap = _math_cap()
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.set_math(rec, [M1_PRODUCT])
+    res = analyses.rerun({"channel": "M1", "tool": "measurements", "params": {}}, cap, [M1_PRODUCT])
+    assert res.error is None
+    rec = lib.add_analysis(rec, analyses.entry(res, channel="M1", math=M1_PRODUCT))
+    out = report.export_report([rec], name="math", sections=report.selection({"analyses": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    _, txt = _text(next(out.glob("*.xlsx")))
+    assert "M1 CH1 × CH2" in txt and "Peak-to-peak" in txt
+    assert "Could not run" not in txt
+
+
+def test_report_math_analysis_without_its_definition_says_why(tmp_path):
+    cap = _math_cap()
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.add_analysis(rec, analyses.entry(analyses.rerun({"channel": "M1", "tool": "measurements",
+                                                               "params": {}}, cap, [M1_PRODUCT]),
+                                               channel="M1", math=M1_PRODUCT))
+    out = report.export_report([rec], name="math", sections=report.selection({"analyses": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    _, txt = _text(next(out.glob("*.xlsx")))
+    assert "M1 is not defined" in txt
+
+
+
+def _chart_xml(xlsx, chart_title):
+    """The XML of the chart whose title is `chart_title`."""
+    import zipfile
+
+    with zipfile.ZipFile(xlsx) as z:
+        for n in z.namelist():
+            if n.startswith("xl/charts/"):
+                xml = z.read(n).decode("utf-8")
+                if f"<a:t>{chart_title}</a:t>" in xml:
+                    return xml
+    raise AssertionError(f"no chart titled {chart_title!r}")
+
+
+def _axis_titles(xml):
+    """(primary, secondary) value-axis titles: the vertical axes, left ('l') and right ('r'). An axis with no
+    title gives None."""
+    import re
+
+    titles = {}
+    for m in re.finditer(r"<c:valAx>.*?</c:valAx>", xml, re.S):
+        block = m.group(0)
+        pos = re.search(r'axPos val="(\w)"', block).group(1)
+        found = re.findall(r"<a:t>(.*?)</a:t>", block)
+        titles[pos] = found[0] if found else None
+    return titles.get("l"), titles.get("r")
+
+
+def test_non_finite_math_samples_export_as_gaps(tmp_path):
+    """M1 = CH1 / CH2 is 0/0 (NaN) where both inputs are zero, and inf where only CH2 is. The single chart and
+    the overlay, of a trace long enough to be thinned, must export their non-finite samples as blank cells
+    inside the chart's own data range, not abort the workbook."""
+    cap = make_capture(points=12_000)
+    cap.traces[2] = Trace(2, cap.traces[2].volts, 1e6, 1.0, 0.0, unit="A")
+    cap.traces[1].volts[::100] = 0.0
+    cap.traces[2].volts[::100] = 0.0
+    cap.traces[2].volts[50::100] = 0.0            # CH1 non-zero there: a division by zero (inf)
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.set_math(rec, [{"id": "M1", "expr": {"op": "div", "args": [{"ch": 1}, {"ch": 2}]}}])
+    out = report.export_report([rec], name="nan", sections=report.selection({"waveform_overlay": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb = openpyxl.load_workbook(next(out.glob("*.xlsx")))
+    data = wb["Chart data"]
+    values = [c.value for r in data.iter_rows() for c in r]
+    assert not [v for v in values if isinstance(v, float) and not math.isfinite(v)]
+    stem = rec.npz.stem
+    single = [c.column for c in data[1] if isinstance(c.value, str) and c.value.startswith(f"{stem} M1 ")
+              and "Time" not in c.value]
+    overlay = [c.column for c in data[1] if isinstance(c.value, str) and c.value.startswith("M1 ")
+               and "Time" not in c.value]
+    assert len(single) == 1 and len(overlay) == 1
+    for kind, col in (("single chart", single[0]), ("overlay", overlay[0])):
+        rows = [r for r in range(2, data.max_row + 1) if data.cell(r, col).value is not None]
+        assert rows, kind
+        inside = [data.cell(r, col).value for r in range(rows[0], rows[-1] + 1)]
+        assert None in inside, kind                # a gap inside the trace's own data range
+        assert all(isinstance(v, (int, float)) for v in inside if v is not None), kind
+    _chart_xml(next(out.glob("*.xlsx")), "All channels")
+    _chart_xml(next(out.glob("*.xlsx")), "M1 CH1 ÷ CH2 waveform")
+
+
+def test_overlay_secondary_axis_title_and_legend_units(tmp_path):
+    """CH1 in volts, CH2 in amps, M1 = CH1 x CH2 in watts: one secondary axis that cannot carry three units,
+    so its title names no unit; the legend names each series' unit."""
+    cap = _math_cap()
+    lib, rec = _record(tmp_path, cap=cap)
+    rec = lib.set_math(rec, [M1_PRODUCT])
+    out = report.export_report([rec], name="math", sections=report.selection({"waveform_overlay": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    xml = _chart_xml(next(out.glob("*.xlsx")), "All channels")
+    primary, secondary = _axis_titles(xml)
+    assert primary == qty.axis_title("V")
+    assert secondary == "Other channels"
+    for legend in ("CH1 (V)", "CH2 (A)", "M1 CH1 × CH2 (W)"):
+        assert f"<c:v>{legend}</c:v>" in xml
+
+
+def test_overlay_secondary_axis_carries_a_shared_unit(tmp_path):
+    lib, rec = _record(tmp_path, cap=make_capture())
+    out = report.export_report([rec], name="v", sections=report.selection({"waveform_overlay": True}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    _, secondary = _axis_titles(_chart_xml(next(out.glob("*.xlsx")), "All channels"))
+    assert secondary == qty.axis_title("V")
+
+
+def test_custom_unit_csv_header_is_two_fields(tmp_path):
+    import csv
+
+    volts = np.linspace(0, 1, 5)
+    p = tmp_path / "custom.csv"
+    report.write_trace_csv(p, Trace(1, volts, 1e6, 1.0, 0.0, unit="m,s"))
+    with open(p, encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["time_s", "value_m,s"]
+    assert len(rows) == len(volts) + 1 and all(len(r) == 2 for r in rows)
+    q = tmp_path / "ohm.csv"
+    report.write_trace_csv(q, Trace(1, volts, 1e6, 1.0, 0.0, unit="Ω"))
+    assert q.read_bytes().startswith(b"\xef\xbb\xbf")          # non-ASCII header: UTF-8 with a BOM
+    with open(q, encoding="utf-8-sig", newline="") as f:
+        assert next(csv.reader(f)) == ["time_s", "value_Ω"]
+
+
+@pytest.mark.parametrize("unit", ["a\nb", "a\rb", "a\r\nb"])
+def test_line_break_in_unit_stays_one_header_record(tmp_path, unit):
+    """A CR or LF in a unit is quoted: the header is one record of two fields, and the data follows it."""
+    import csv
+
+    volts = np.linspace(0, 1, 4)
+    p = tmp_path / "break.csv"
+    report.write_trace_csv(p, Trace(1, volts, 1e6, 1.0, 0.0, unit=unit))
+    with open(p, encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["time_s", f"value_{unit}"]
+    assert len(rows) == len(volts) + 1 and all(len(r) == 2 for r in rows)
+
+
+def test_dimensionless_csv_header_and_no_empty_parens(tmp_path):
+    import csv
+    volts = np.linspace(-0.5, 0.5, 4)
+    p = tmp_path / "dimless.csv"
+    report.write_trace_csv(p, Trace(0, volts, 1e6, 0.0, 0.0, unit=""))
+    with open(p, encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == ["time_s", "value"]
+
+
+def test_export_report_bundles_same_sidecar_it_rendered(tmp_path, monkeypatch):
+    import json
+    from freescope.desk import library, report
+    from freescope.waveform import Capture
+
+    lib = library.Library(tmp_path / "lib")
+    t = np.arange(200) / 1e5
+    cap = Capture({1: Trace(1, np.sin(2 * np.pi * 1000 * t), 1e5, 1.0, 0.0, unit="V"),
+                   2: Trace(2, np.cos(2 * np.pi * 1000 * t), 1e5, 0.5, 0.0, unit="A")}, triggered=True)
+    rec = lib.save_capture(cap, name="cap", settings={})
+    m1_mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    m1_sub = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 1}]}}
+    rec = lib.set_math(rec, [m1_mul])
+
+    orig_block = report._record_block
+    injected = False
+
+    def rewrite_during_render(book, r, folder, sections, row, *, first=False):
+        nonlocal injected
+        if not injected:
+            injected = True
+            lib.set_math(r, [m1_sub])
+        return orig_block(book, r, folder, sections, row, first=first)
+
+    monkeypatch.setattr(report, "_record_block", rewrite_during_render)
+    out = report.export_report([rec], name="rep", sections={"details": True}, reports_dir=tmp_path / "reports")
+    bundled = json.loads((out / rec.sidecar.name).read_text(encoding="utf-8"))
+    assert bundled["math"] == [m1_mul]

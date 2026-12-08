@@ -12,6 +12,7 @@ transfer takes, the Capture all waits for it.
 """
 from __future__ import annotations
 
+import copy
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -64,7 +65,7 @@ class Lane(QWidget):
         self.ident = ident
         self._dark = dark
         self.shown: object = None       # the capture its plot is showing, so it is never drawn twice
-        self._shown_meta: tuple[str | None, dict | None] | None = None
+        self._shown_meta: tuple | None = None
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
 
         self.name = QPushButton(title)
@@ -77,6 +78,7 @@ class Lane(QWidget):
         self.outcome = QLabel("")
         self.plot = WaveformView(compact=True)
         self.plot.set_empty_text("no capture yet")
+        self.plot.set_math_editable(False)      # a lane is compact: math is edited on the instrument's own page
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -105,20 +107,25 @@ class Lane(QWidget):
     def set_settings(self, text: str) -> None:
         self.settings_label.setText(text or NOT_READ)
 
-    def show_capture(self, cap: object, *, name: str | None = None, settings: dict | None = None) -> None:
-        """Its latest capture, as its own panel has it in memory: never read back off the disk here."""
+    def show_capture(self, cap: object, *, name: str | None = None, settings: dict | None = None,
+                     math: list[dict] | None = None) -> None:
+        """Its latest capture, as its own panel has it in memory: never read back off the disk here. `math` is
+        that capture's own math list (the device's setup when it has no record yet); the lane only shows it."""
         if cap is None:
             if self.shown is not None or self._shown_meta is not None or self.plot.curves or self.plot.bands:
                 self.shown = None
                 self._shown_meta = None
                 self.plot.clear()
                 self.plot.set_info()
+                self.plot.set_math([])
             return
-        meta = (name, dict(settings) if settings is not None else None)
+        math = copy.deepcopy(list(math)) if math else []
+        meta = (name, dict(settings) if settings is not None else None, math)
         if cap is self.shown and meta == self._shown_meta:
             return
         self.shown = cap
         self._shown_meta = meta
+        self.plot.set_math(math)
         self.plot.set_capture_info(name, cap, settings)
         self.plot.show_capture(cap)
 
@@ -191,6 +198,7 @@ class BenchView(QWidget):
             getattr(panel, "last_capture", None),
             name=getattr(panel, "last_capture_name", None),
             settings=getattr(panel, "last_capture_settings", None),
+            math=getattr(panel, "last_capture_math", None),
         )
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
@@ -389,6 +397,7 @@ class BenchView(QWidget):
                     getattr(live_panel, "last_capture", None),
                     name=getattr(live_panel, "last_capture_name", None) or getattr(record, "name", None),
                     settings=getattr(live_panel, "last_capture_settings", None) or getattr(record, "settings", None),
+                    math=getattr(live_panel, "last_capture_math", None) or getattr(record, "math", None),
                 )
                 if warning:
                     lane.say(f"captured {getattr(record, 'created_label', '')} ({warning})", "amber")

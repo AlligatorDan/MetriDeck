@@ -1025,7 +1025,8 @@ def test_fluke_bench_lane_shows_ab_names_scale_and_zero_position(qtbot, make_des
     panel = desk.panel(FLUKE.id)
     assert lane.plot.plot.getAxis("left").labelText.startswith("A (V)")
     assert lane.plot.plot.getAxis("right").labelText.startswith("B (V)")
-    assert lane.plot.diff_button.text() == "A − B"
+    lane.plot.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+    assert "M1 A − B (V)" in lane.plot.readout_text()
     assert "A (V)" in lane.plot.readout_text() and "B (V)" in lane.plot.readout_text()
     assert lane.plot.plot.getPlotItem().vb.viewRange()[1] == pytest.approx(
         panel.view.plot.getPlotItem().vb.viewRange()[1]
@@ -1039,11 +1040,15 @@ def test_fluke_bench_lane_shows_ab_names_scale_and_zero_position(qtbot, make_des
 
 
 def test_an_empty_meter_lane_names_its_inputs_not_ch1_and_ch2(qtbot, desk):
-    """Before any capture, a meter's lane names its difference A - B, as the meter's own panel does."""
+    """Before any capture, a meter's lane names its inputs A and B in a math channel's reason, as the meter's
+    own panel does; the Hantek's lane keeps CH1 and CH2."""
     lane = desk.bench.lanes[FLUKE.id]
     assert not lane.plot.curves
-    assert lane.plot.diff_button.text() == "A − B"
-    assert desk.bench.lanes[HANTEK.id].plot.diff_button.text() == "CH1 − CH2"
+    lane.plot.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+    assert lane.plot.math_status()["M1"] == "needs A"
+    h_plot = desk.bench.lanes[HANTEK.id].plot
+    h_plot.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
+    assert h_plot.math_status()["M1"] == "needs CH1"
 
 
 def test_bench_lane_clears_waveform_when_reassigned_or_cleared(qtbot, make_desk):
@@ -1154,8 +1159,6 @@ def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_de
             lane.plot.plot,
             lane.plot.reset_button,
             lane.plot.fit_button,
-            lane.plot.diff_button,
-            lane.plot.flip_button,
             lane.plot.channel_buttons[1],
             lane.plot.channel_buttons[2],
         ):
@@ -1171,3 +1174,35 @@ def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_de
     QApplication.processEvents()
     assert desk.page.current() == FLUKE.id
     assert desk.panel(FLUKE.id).view._readout_scroll.isVisible()
+
+
+def test_lane_shows_record_math_read_only(qtbot, desk):
+    mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    lane = desk.bench.lanes[FLUKE.id]
+    assert not lane.plot.math_bar.isVisibleTo(lane.plot) or not lane.plot.math_bar.add_button.isVisibleTo(lane.plot)
+    lane.show_capture(make_capture(), name="x", math=[mul])
+    assert lane.plot.math() == [mul]
+    assert "M1" in lane.plot.math_traces()
+    assert not lane.plot.math_bar.add_button.isVisibleTo(lane.plot)
+    lane.show_capture(make_capture(), name="x", math=[])        # a record without math shows none
+    assert lane.plot.math() == [] and lane.plot.math_traces() == {}
+    # a panel with no record yet shows the device's setup; the page's own record's math once it has one
+    desk.page.panels[FLUKE.id].view.set_math([mul])
+    assert desk.page.panels[FLUKE.id].last_capture_math == [mul]
+
+
+def test_hantek_lane_pairs_the_saved_waveform_with_its_own_math(qtbot, desk):
+    tab, mul = desk.tab, {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+    tab.view.set_math([mul])
+    tab.view.math_changed.emit([mul])
+    desk.bench.capture_button.click()
+    desk.wait_for_manifest()
+    lane = desk.bench.lanes[HANTEK.id]
+    assert lane.plot.math() == [mul] and lane.shown is tab.last_capture
+    tab.live_button.click()
+    tab._on_live_frame(make_capture(), {}, tab._live_session)    # a live frame is on the page's own plot
+    tab.view.set_math([])                                        # the device's setup changes meanwhile
+    tab.view.math_changed.emit([])
+    desk.page.refresh_bench()
+    assert lane.shown is tab.last_capture                        # still the saved waveform ...
+    assert lane.plot.math() == [mul]                             # ... drawn with the math saved with it

@@ -156,6 +156,7 @@ class InstrumentsPage(QWidget):
     """The Capture tab: the list, and the page of whichever instrument it shows."""
 
     capture_saved = Signal(object)          # whatever the visible page saved
+    record_changed = Signal(object)         # a page rewrote the shown capture's math
     group_finished = Signal(object)         # Capture all manifest was written
     message = Signal(str)
     trend_log_saved = Signal(str)           # a meter's TrendPlot, saved as a log: the Library lists it
@@ -163,9 +164,11 @@ class InstrumentsPage(QWidget):
     add_requested = Signal()
 
     def __init__(self, capture_tab, library, make_fluke_worker: Callable[[InstrumentConfig], object],
-                 logs_dir: Path | str | None = None, parent: QWidget | None = None) -> None:
+                 logs_dir: Path | str | None = None, parent: QWidget | None = None,
+                 device_math=None) -> None:
         super().__init__(parent)
         self.capture_tab = capture_tab
+        self._device_math = device_math              # each meter's math setup, by its instrument id
         self.library = library
         self._make_worker = make_fluke_worker
         # the folder a meter panel downloads a TrendPlot recording into: the desk's log folder, the same one
@@ -216,6 +219,8 @@ class InstrumentsPage(QWidget):
         capture_tab.capture_saved.connect(lambda _rec: self.refresh_bench())
         capture_tab.controls_changed.connect(self.refresh_bench)
         capture_tab.capture_saved.connect(self.capture_saved)
+        if hasattr(capture_tab, "record_changed"):
+            capture_tab.record_changed.connect(self._on_record_changed)
         capture_tab.message.connect(self.message)
         self.reload()
         self.select(HANTEK.id)
@@ -370,11 +375,13 @@ class InstrumentsPage(QWidget):
 
     def _add_panel(self, config: InstrumentConfig) -> None:
         worker = self._make_worker(config)
-        panel = FlukePanel(config, self.library, worker, logs_dir=self._logs_dir)
+        panel = FlukePanel(config, self.library, worker, logs_dir=self._logs_dir,
+                          device_math=self._device_math)
         # a TrendPlot downloaded from this meter is a log like any other: whoever lists logs should hear
         if hasattr(worker, "trend_log_saved"):
             worker.trend_log_saved.connect(self.trend_log_saved)
         panel.capture_saved.connect(self.capture_saved)
+        panel.record_changed.connect(self._on_record_changed)
         panel.message.connect(self.message)
         # a lane shows what its own panel shows, so it follows what that panel reads and saves
         panel.capture_saved.connect(lambda _rec: self.refresh_bench())
@@ -385,6 +392,10 @@ class InstrumentsPage(QWidget):
         panel.set_status(((self._service or {}).get("instruments") or {}).get(config.id), self._me_pid)
         self.panels[config.id] = panel
         self.stack.addWidget(panel)
+
+    def _on_record_changed(self, rec) -> None:
+        self.refresh_bench()
+        self.record_changed.emit(rec)
 
     def _close_panel(self, ident: str) -> None:
         """Take one instrument's page away, mid-Capture all or not.
@@ -444,6 +455,7 @@ class InstrumentsPage(QWidget):
         if worker is not None:
             self._stopped.discard(worker)
         panel._last_capture = None
+        panel._last_capture_record = None
         panel._last_capture_name = None
         panel._last_capture_settings = None
         panel.deleteLater()

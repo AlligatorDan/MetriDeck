@@ -1,12 +1,14 @@
 """The capture library: one .npz per capture plus a .json sidecar with name, notes, settings, analyses."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import threading
 import time
 import uuid
+from typing import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +17,7 @@ from ..waveform import Capture
 from . import trash
 from ._record_lock import record_lock
 from .config import atomic_write_text
+from .math_channels import parse_defs, to_json
 
 READ_TRIES, READ_DELAY = 5, 0.1
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -111,6 +114,7 @@ class CaptureRecord:
                                  # "instruments"}, or a log's - the same shape, plus "log": the CSV that log
                                  # was written to, wherever `--out` or `logs_dir` put it
     warning: str | None = None
+    math: list[dict] = field(default_factory=list)   # the math-channel definitions, raw JSON form
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -147,6 +151,8 @@ def _write_sidecar(rec: CaptureRecord) -> None:
             "channels": rec.channels, "settings": rec.settings, "client": rec.client, "analyses": rec.analyses}
     if rec.group is not None:
         data["group"] = rec.group
+    if rec.math:
+        data["math"] = rec.math
     atomic_write_text(rec.sidecar, json.dumps(data, indent=2))
 
 
@@ -169,7 +175,8 @@ def _parse_sidecar(npz: Path, raw: bytes) -> CaptureRecord:
         int(d["points"]), [int(c) for c in d["channels"]],
         {str(k): str(v) for k, v in dict(d.get("settings", {})).items()}, str(d.get("client", "")),
         list(d.get("analyses", [])),
-        group=dict(d["group"]) if isinstance(d.get("group"), dict) else None)
+        group=dict(d["group"]) if isinstance(d.get("group"), dict) else None,
+        math=to_json(parse_defs(d.get("math", []))))
 
 
 def _file_version(npz: Path) -> tuple[int, int, int, int]:
@@ -215,6 +222,20 @@ def reload(rec: CaptureRecord) -> CaptureRecord:
     return rec if fresh.error else fresh
 
 
+def snapshot_sidecar(rec: CaptureRecord) -> tuple[CaptureRecord, bytes | None]:
+    """Read `rec`'s sidecar bytes and parsed record together under `record_lock`."""
+    if rec.error or not rec.npz.exists():
+        return rec, None
+    with record_lock(rec.sidecar):
+        if rec.sidecar.exists():
+            raw = rec.sidecar.read_bytes()
+            try:
+                return _parse_sidecar(rec.npz, raw), raw
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return reload(rec), raw
+        return reload(rec), None
+
+
 def _reserved(npz: Path) -> bool:
     try:
         return npz.stat().st_size == 0 and not npz.with_suffix(".json").exists()
@@ -250,6 +271,7 @@ class Library:
 
     def save_capture(self, cap: Capture, *, name: str, notes: str = "", settings: dict[str, str],
                      client: str = "FreeScope", group: dict | None = None,
+                     math: list[dict] | None = None,
                      captures_dir: Path | None = None) -> CaptureRecord:
         """Writes the record, with `group` if it is one instrument's part of a Capture all: the id of the
         bench run, when it started and which instruments were in it. A log groups the waveforms it saved the
@@ -279,6 +301,7 @@ class Library:
                 rec = CaptureRecord(npz, name, notes, cap.timestamp, cap.points, sorted(cap.traces),
                                     dict(settings), client, [],
                                     group=dict(group) if group is not None else None,
+                                    math=to_json(parse_defs(math or [])),
                                     _file_version=_file_version(npz))
                 try:
                     _write_sidecar(rec)
@@ -399,7 +422,8 @@ class Library:
                 raise OSError(f"{rec.npz.name} is an empty capture. If it is still saving, wait and try again.")
             new = self._fresh(rec)
             new = replace(new, analyses=list(new.analyses))
-            change(new)
+            if change(new) is False:       # the change found nothing to do: no rewrite
+                return new
             _check_current(rec)            # also catch changes by programs outside FreeScope
             try:
                 _write_sidecar(new)
@@ -414,10 +438,14 @@ class Library:
     def set_notes(self, rec: CaptureRecord, notes: str) -> CaptureRecord:
         return self._update(rec, lambda r: setattr(r, "notes", notes))
 
-    def add_analysis(self, rec: CaptureRecord, entry: dict) -> CaptureRecord:
+    def add_analysis(self, rec: CaptureRecord, entry: dict, *,
+                     still_valid: Callable[[CaptureRecord], bool] | None = None) -> CaptureRecord:
         """Record a run. A stored run of the same tool, channel and parameters is replaced (re-running a
-        tool doesn't pile up copies in the report), keeping its place in the list."""
-        def change(r: CaptureRecord) -> None:
+        tool doesn't pile up copies in the report), keeping its place in the list. `still_valid` is asked of
+        the record as stored now, under the record lock: when it says no, nothing is stored."""
+        def change(r: CaptureRecord) -> bool | None:
+            if still_valid is not None and not still_valid(r):
+                return False
             same = next((i for i, e in enumerate(r.analyses) if isinstance(e, dict) and _same_run(e, entry)), None)
             if same is None:
                 r.analyses.append(entry)
@@ -425,6 +453,24 @@ class Library:
                 r.analyses[same] = entry
         new = self._update(rec, change)
         rec.analyses[:] = new.analyses
+        return new
+
+    def set_math(self, rec: CaptureRecord, math: list[dict], analyses: list[dict] | None = None, *,
+                 refresh: Callable[[list], list] | None = None) -> CaptureRecord:
+        """Store the capture's math-channel definitions in one write, with the analyses when given. `refresh`
+        maps the analyses read fresh from the sidecar, under the record lock, to the list to store, so an
+        analysis added since the caller read its record is kept. Each definition is kept as given, so an op
+        this Scope Desk does not know survives the rewrite."""
+        def change(r: CaptureRecord) -> None:
+            r.math = copy.deepcopy(list(math))
+            if analyses is not None:
+                r.analyses = copy.deepcopy(list(analyses))
+            elif refresh is not None:
+                r.analyses = copy.deepcopy(list(refresh(r.analyses)))
+        new = self._update(rec, change)
+        rec.math[:] = new.math
+        if analyses is not None or refresh is not None:
+            rec.analyses[:] = new.analyses
         return new
 
     def remove_analysis(self, rec: CaptureRecord, entry: dict) -> CaptureRecord:

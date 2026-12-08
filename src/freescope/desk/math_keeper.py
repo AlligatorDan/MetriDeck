@@ -1,0 +1,152 @@
+"""What a device page does with its math channels: keep the setup for the device, save it with every capture
+the page takes, and rewrite the capture the page is showing when the person edits the math.
+
+Math is only ever definitions and arithmetic on a capture already in memory. Nothing here asks an instrument
+for anything (a Fluke 199C stops a TrendPlot recording on any query)."""
+from __future__ import annotations
+
+import copy
+from typing import Callable
+
+from PySide6.QtWidgets import QMessageBox, QWidget
+
+from .analyses import refresh_math_entries
+from .config import DeviceMath
+from .library import reload as reload_record
+from .plot import WaveformView
+from .quantities import short_channel_label
+
+
+def ask_remove(parent: QWidget | None, text: str) -> bool:
+    answer = QMessageBox.question(parent, "Remove math channel", text,
+                                  QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+    return answer == QMessageBox.Yes
+
+
+def confirm_removal(old: list, new: list, stored_on: Callable[[str], int],
+                    confirm: Callable[[str], bool]) -> bool:
+    """False when an id in `old` is missing from `new`, analyses are stored on it and the person says No."""
+    gone = sorted({d.get("id") for d in old if isinstance(d, dict)} -
+                  {d.get("id") for d in new if isinstance(d, dict)})
+    for mid in gone:
+        n = stored_on(mid)
+        if n and not confirm(f"Remove {mid}? {n} stored analyses on {mid} in this capture will be removed too."):
+            return False
+    return True
+
+
+def stored_count(rec, mid: str) -> int:
+    """Stored analyses on `mid` in `rec`'s sidecar, read now (not as the caller last saw it)."""
+    if rec is None:
+        return 0
+    try:
+        entries = reload_record(rec).analyses
+    except Exception:  # noqa: BLE001
+        entries = rec.analyses
+    return sum(1 for e in entries if isinstance(e, dict) and e.get("channel") == mid)
+
+
+class MathKeeper:
+    """One page's math: `view` is its WaveformView, `device_id` the key in the desk config.
+
+    An edit rewrites only the capture the page is showing. If that capture's own save is still running, the
+    edit waits for that save (and no other): it is held against the save task, not the page."""
+
+    def __init__(self, parent: QWidget, device_id: str, view: WaveformView, library,
+                 device_math: DeviceMath | None, report: Callable[[str], None],
+                 on_rewritten: Callable[[object], None] | None = None) -> None:
+        self.device_id = device_id
+        self.view = view
+        self.library = library
+        self._device_math = device_math
+        self._local: list[dict] = []            # a page built without a desk config keeps its math in memory
+        self._report = report                   # a failed rewrite: said in the page's own status line
+        self._on_rewritten = on_rewritten
+        self.confirm: Callable[[str], bool] = lambda text: ask_remove(parent, text)
+        self.record = None                      # the saved record of the capture shown (None: not saved)
+        self.capture = None                     # the capture shown, in memory (a live frame included)
+        self._shown_task = None                 # the save that is writing the shown capture's record
+        self._tasks: list = []                  # saves in flight, oldest first
+        self._pending: dict = {}                # save task -> the newest edit waiting for its record
+        view.set_math(self.setup())
+        self._last = view.math()
+        view.math_changed.connect(self._on_changed)
+
+    # ---- the device's setup --------------------------------------------------------------------------
+    def setup(self) -> list[dict]:
+        if self._device_math is None:
+            return copy.deepcopy(self._local)
+        return self._device_math.get(self.device_id)
+
+    def _store(self, math: list[dict]) -> None:
+        if self._device_math is None:
+            self._local = copy.deepcopy(list(math))
+        else:
+            self._device_math.set(self.device_id, math)
+
+    # ---- what the page shows and saves ---------------------------------------------------------------
+    def begin(self, task, capture) -> None:
+        """A save of `capture` has started. If that capture is the one shown, it is the one an edit waits for."""
+        self._tasks.append(task)
+        if self.capture is capture and self.record is None:
+            self._shown_task = task
+
+    def show(self, capture, record=None) -> None:
+        """The page now shows `capture`: a saved record's, or (no record) a live frame / an unsaved capture."""
+        if capture is not self.capture:
+            self._shown_task = None             # another capture on show: an edit no longer waits for that save
+        self.capture, self.record = capture, record
+        if record is not None:
+            self._shown_task = None
+
+    def forget(self) -> None:
+        self.capture = self.record = self._shown_task = None
+
+    def saved(self, task, record, capture, shown: bool) -> None:
+        """A save finished. `shown`: the page now shows this capture because of it; a frame that was already
+        on show (a saved Live frame) is shown too. A shown record ends with the device's current setup. A
+        record no longer shown still gets the edit that was made while it was (held against its save)."""
+        if task in self._tasks:
+            self._tasks.remove(task)
+        pending = self._pending.pop(task, None)
+        displayed = shown or capture is self.capture
+        if displayed:
+            if shown:
+                self.show(capture, record)
+            elif record is not None:
+                self.record, self._shown_task = record, None
+        if record is None:
+            return
+        target = self._last if displayed else pending
+        if target is not None and record.math != target:
+            self._rewrite(target, record, capture)
+
+    # ---- an edit through the math bar ----------------------------------------------------------------
+    def _on_changed(self, new: list) -> None:
+        new = copy.deepcopy(list(new))
+        old = self._last
+        if not confirm_removal(old, new, self._stored_on, self.confirm):
+            self.view.set_math(old)             # does not emit: nothing is written, the setup is unchanged
+            return
+        self._last = new
+        self._store(new)
+        if self.record is not None:
+            self._rewrite(new, self.record, self.capture)
+        elif self._shown_task is not None:
+            self._pending[self._shown_task] = new
+
+    def _stored_on(self, mid: str) -> int:
+        """Stored analyses on `mid` in the shown capture's sidecar, read now (not as the page last saw it)."""
+        return stored_count(self.record, mid)
+
+    def _rewrite(self, math: list[dict], rec, cap) -> None:
+        try:
+            name_of = lambda ch: short_channel_label(ch, rec.settings)
+            fresh = self.library.set_math(rec, math,
+                                          refresh=lambda entries: refresh_math_entries(entries, math, cap,
+                                                                                       name_of=name_of))
+        except Exception as e:  # noqa: BLE001 - the page says so and keeps the device's setup
+            self._report(f"Math not saved to {rec.name}: {e}")
+            return
+        if self._on_rewritten is not None:
+            self._on_rewritten(fresh)

@@ -13,14 +13,23 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxL
                                QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from ..analysis import WINDOWS
-from . import analyses, colours
+import copy
+
+from . import analyses, colours, math_channels as mc
 from . import quantities as qty
-from .library import CaptureRecord, Library
+from .library import CaptureRecord, Library, reload as reload_record
 from .listing import CaptureLister
+from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours
-from .swatch import channel_icon
+from .swatch import channel_icon, swatch_icon
 
 MIN_SAMPLES = 10
+
+
+def _is_math_id(ch: object) -> bool:
+    return isinstance(ch, str) and ch in mc.MATH_IDS
+
+
 # event kind -> [(param name, label, unit, required)]; empty optional fields are left out of the call
 EVENT_FIELDS = {
     "pulses": [("width_lt", "Narrower than", "s", False), ("width_gt", "Wider than", "s", False),
@@ -105,6 +114,10 @@ class AnalyseTab(QWidget):
         self._pool.setMaxThreadCount(1)
         self._tasks: set = set()                        # kept alive until they report
         self._cap = None
+        self._math_gen = 0                              # bumped by every saved math edit: older runs are dropped
+        self._edit_anchor: tuple | None = None          # (npz, _gen, _math_gen) when the math editor opened
+        self._math_last: list[dict] = []                # the shown capture's math, as last saved
+        self.confirm = lambda text: ask_remove(self, text)   # overridable: the removal question
         self._gen = 0                                   # bumped on every picker change
         self._srate = None                              # sample rate of the shown result's channel
         self._rec: CaptureRecord | None = None
@@ -202,6 +215,9 @@ class AnalyseTab(QWidget):
         QHBoxLayout(self).addWidget(split)
 
         self.run_button.clicked.connect(self._on_run)
+        self.view.math_changed.connect(self._on_math_changed)
+        self.view.math_bar.edit_started.connect(self._on_edit_started)
+        self.view.math_bar.edit_rejected.connect(self._on_edit_rejected)
         self.capture_combo.currentIndexChanged.connect(self._on_pick)
         self.capture_combo.activated.connect(self._on_activated)
         self.channel_combo.currentIndexChanged.connect(self._on_channel)
@@ -342,9 +358,50 @@ class AnalyseTab(QWidget):
         """What this channel is measured in: 'V' on the scope, 'A' or '°C' on a meter."""
         if ch is None:
             ch = self.channel_combo.currentData()
+        if _is_math_id(ch):
+            tr = self.view.math_traces().get(ch)
+            return tr.unit if tr is not None else "V"
         if self._cap is None or not isinstance(ch, int) or isinstance(ch, bool) or ch not in self._cap.traces:
             return "V"
         return self._cap.traces[ch].unit
+
+    def _trace_for(self, ch: int | str):
+        """The trace of an input channel (int) or of an available math channel ("M1")."""
+        if _is_math_id(ch):
+            return self.view.math_traces()[ch]
+        return self._cap.channel(int(ch))
+
+    def _icon(self, ch):
+        if _is_math_id(ch):
+            return swatch_icon([colours.math_colour(ch, self._dark)])
+        return channel_icon(ch, self._dark)
+
+    def _math_name(self, mid: str, defs: list[dict]) -> str | None:
+        """'CH1 − CH2': the name of `mid` among `defs` (None: not defined)."""
+        for d in mc.parse_defs(list(defs)):
+            if d.id == mid:
+                return mc.display_name(d, self.view._name_of)
+        return None
+
+    def _fill_channels(self, keep=None) -> None:
+        """The picker: the capture's inputs, then each available math channel; `keep` stays picked if listed."""
+        rec = self._rec
+        combo = self.channel_combo
+        combo.blockSignals(True)
+        combo.clear()
+        if rec is not None:
+            for ch in rec.channels:
+                name = qty.short_channel_label(ch, rec.settings)
+                combo.addItem(self._icon(ch), name, ch)
+                if name != f"CH{ch}":
+                    combo.setItemData(combo.count() - 1, f"Channel {ch} of this capture", Qt.ToolTipRole)
+            for mid in self.view.math_traces():
+                name = self._math_name(mid, self.view.math())
+                combo.addItem(self._icon(mid), f"{mid}  {name}" if name else mid, mid)
+                combo.setItemData(combo.count() - 1, f"Math channel {mid} of this capture", Qt.ToolTipRole)
+        i = combo.findData(keep) if keep is not None else -1
+        combo.setCurrentIndex(i if i >= 0 else (0 if combo.count() else -1))
+        combo.blockSignals(False)
 
     def _field_unit(self, field_unit: str) -> str:
         """A field's unit: the ones written for volts mean whatever the channel is measured in."""
@@ -356,12 +413,12 @@ class AnalyseTab(QWidget):
         for kind, specs in EVENT_FIELDS.items():
             for name, label, field_unit, required in specs:
                 shown = u if field_unit == "V" else field_unit
-                self.field_caps[(kind, name)].setText(label + (f" ({u})" if shown != "V" and field_unit == "V"
+                self.field_caps[(kind, name)].setText(label + (f" ({u})" if shown != "V" and field_unit == "V" and u
                                                                else "") + (" *" if required else ""))
                 self.fields[kind][name].setPlaceholderText((shown or "number")
                                                            + ("" if required else " (optional)"))
-        self.level_cap.setText("Level" if u == "V" else f"Level ({u})")
-        self.level_edit.setPlaceholderText("V (optional)" if u == "V" else f"{u} (optional)")
+        self.level_cap.setText("Level" if u in ("V", "") else f"Level ({u})")
+        self.level_edit.setPlaceholderText("V (optional)" if u == "V" else (f"{u} (optional)" if u else "number (optional)"))
         self._update_spectrum_tab()
 
     def _update_spectrum_tab(self) -> None:
@@ -370,8 +427,9 @@ class AnalyseTab(QWidget):
         index = TAB_TOOLS.index("spectrum")
         bar = self.tool_tabs.tabBar()
         bar.setTabEnabled(index, u == "V")
-        bar.setTabToolTip(index, "" if u == "V" else "A spectrum (dBV, Vrms or V) is only for voltage traces "
-                                                     f"(this input is in {u})")
+        what = "dimensionless" if not u else f"in {u}"
+        bar.setTabToolTip(index, "" if u == "V" else f"A spectrum (dBV, Vrms or V) is only for voltage traces "
+                                                     f"(this input is {what})")
 
     # ---- picker --------------------------------------------------------------------------------
     def refresh(self) -> None:
@@ -413,6 +471,8 @@ class AnalyseTab(QWidget):
         rec = combo.currentData() if pick >= 0 else None
         if rec is None or rec.npz != shown:
             self._select(rec)
+        elif self._rec is not None and (rec.math != self._rec.math or rec.analyses != self._rec.analyses):
+            self.on_record_changed(rec)
 
     def on_capture_saved(self, _rec) -> None:
         self.refresh()
@@ -451,16 +511,12 @@ class AnalyseTab(QWidget):
         self._rec, self._cap, self._srate = rec, None, None
         self.view.clear()
         self.view.set_info()
-        self.channel_combo.clear()
+        self._math_last = copy.deepcopy(list(rec.math)) if rec is not None else []
+        self.view.set_math(self._math_last)          # this capture's own math: never the device's setup
+        self._fill_channels()
         self.envelope_note.hide()
         self._clear_results()
         if rec is not None:
-            for ch in rec.channels:
-                name = qty.short_channel_label(ch, rec.settings)
-                self.channel_combo.addItem(channel_icon(ch, self._dark), name, ch)
-                if name != f"CH{ch}":
-                    self.channel_combo.setItemData(self.channel_combo.count() - 1,
-                                                   f"Channel {ch} of this capture", Qt.ToolTipRole)
             self._start("load", rec.load_capture)
         self._apply_units()
         self._fill_stored()
@@ -508,15 +564,19 @@ class AnalyseTab(QWidget):
             ch = qty.normalize_channel(raw_ch)
             is_int_ch = ch is not None
             label = qty.short_channel_label(ch, settings) if is_int_ch else None
+            if _is_math_id(raw_ch):
+                name = self._math_name(raw_ch, self._rec.math) or (
+                    self._math_name(raw_ch, [e["math"]]) if isinstance(e.get("math"), dict) else None)
+                label = f"{raw_ch} ({name})" if name else raw_ch
             tool = e.get("tool")
             tool_name = tool if isinstance(tool, str) else str(tool or "unknown")
             params = e.get("params") if isinstance(e.get("params"), dict) else None
             item = QListWidgetItem(qty.describe(tool_name, params, ch if is_int_ch else raw_ch, label=label))
-            detail = qty.describe_params(params, self._unit(ch) if is_int_ch else "V")
+            detail = qty.describe_params(params, self._unit(ch if is_int_ch else raw_ch))
             if detail:
                 item.setText(f"{item.text()} ({detail})")
             item.setData(Qt.UserRole, e)
-            item.setIcon(channel_icon(ch if is_int_ch else None, self._dark))
+            item.setIcon(self._icon(raw_ch) if _is_math_id(raw_ch) else channel_icon(ch if is_int_ch else None, self._dark))
             self.stored_list.addItem(item)
         self.remove_button.setEnabled(False)
 
@@ -536,6 +596,7 @@ class AnalyseTab(QWidget):
     # ---- background work -------------------------------------------------------------------------
     def _start(self, kind: str, fn, *, tool=None, channel=None) -> None:
         task = _Task(kind, fn, self._rec, self._gen)
+        task.math_gen = self._math_gen
         task.tool, task.channel = tool, channel
         self._tasks.add(task)
         task.signals.done.connect(self._on_done)
@@ -557,8 +618,9 @@ class AnalyseTab(QWidget):
                 self._cap = value
                 rec = task.rec
                 self.view.set_capture_info(rec.name if rec else None, value, rec.settings if rec else None)
-                self.view.set_emphasis(self.channel_combo.currentData())
                 self.view.show_capture(value)
+                self._fill_channels(self.channel_combo.currentData())     # the math channels exist now
+                self.view.set_emphasis(self.channel_combo.currentData())
                 self.envelope_note.setVisible(any(t.envelope is not None for t in value.traces.values()))
                 self._apply_units()
                 self._fill_stored()
@@ -579,8 +641,10 @@ class AnalyseTab(QWidget):
             self._show_error("This capture has no channels")
             return
         if tool == "spectrum" and self._unit(ch) != "V":
+            u = self._unit(ch)
+            what = "dimensionless" if not u else f"in {u}"
             self._show_error(f"A spectrum (dBV, Vrms or V) is only for voltage traces "
-                             f"(this input is in {self._unit(ch)}).")
+                             f"(this input is {what}).")
             return
         try:
             params = self._params(tool)
@@ -588,15 +652,32 @@ class AnalyseTab(QWidget):
             self._show_error(str(e))
             return
         self._clear_results()
-        trace = self._cap.channel(int(ch))
+        try:
+            trace = self._trace_for(ch)
+        except KeyError:
+            self._show_error(f"{ch} is not available in this capture")
+            return
         rec, library = self._rec, self.library
+        math_def = math_inputs = None
+        if _is_math_id(ch):
+            defs = self.view.math()
+            math_def = next((d for d in defs if isinstance(d, dict) and d.get("id") == ch), None)
+            math_inputs = analyses.math_inputs_for(ch, defs)
 
         def run():
             result = analyses.run(trace, tool, params)
+            if math_def is not None:
+                result.channel = ch
+                if result.error:
+                    result.error = result.error.replace("CH0", ch)
             if result.error:                # nothing useful to put in a report: not recorded
                 return result, trace.srate, None, None
+            entry = analyses.entry(result, channel=ch if math_def is not None else None,
+                                   math=math_def, math_inputs=math_inputs)
+            valid = ((lambda r: analyses.math_entry_current(entry, r.math)) if math_def is not None else None)
             try:        # recorded here, off the GUI thread: a run that ends while the window closes still counts
-                fresh, error = library.add_analysis(rec, analyses.entry(result)), None
+                fresh, error = (library.add_analysis(rec, entry, still_valid=valid) if valid is not None
+                              else library.add_analysis(rec, entry)), None
             except Exception as e:  # noqa: BLE001
                 fresh, error = None, str(e) or type(e).__name__
             return result, trace.srate, fresh, error
@@ -606,11 +687,24 @@ class AnalyseTab(QWidget):
         same_view = (shown and self._cap is not None
                      and task.channel == self.channel_combo.currentData()
                      and task.tool == TAB_TOOLS[self.tool_tabs.currentIndex()])
+        stale = task.math_gen != self._math_gen         # the math was edited while it ran
+        if stale and _is_math_id(task.channel):
+            if value is not None and value[2] is not None and self._rec is not None                     and self._rec.npz == value[2].npz:
+                self._rec = reload_record(self._rec)    # the run's record predates the edit
+                self._fill_stored()
+                self.record_updated.emit(self._rec)
+            return                                      # a result (or failure) of the old definition: dropped
         if error is not None:                           # a bad parameter: nothing ran
             if same_view:
                 self._show_error(error)
             return
         result, srate, fresh, record_error = value      # always saved to the record it was run on
+        if stale:
+            if fresh is not None and self._rec is not None and self._rec.npz == fresh.npz:
+                self._rec = reload_record(self._rec)
+                self._fill_stored()
+                self.record_updated.emit(self._rec)
+            fresh = None
         if fresh is not None:
             if self._rec is not None and self._rec.npz == fresh.npz:
                 self._rec = fresh
@@ -680,7 +774,7 @@ class AnalyseTab(QWidget):
                        [(str(i), qty.eng(e.time, "s"), qty.eng(e.width, "s"), qty.eng(e.value, unit))
                         for i, e in enumerate(res.events, 1)])
             return
-        colour = self._colours.get(res.channel, "#888888")
+        colour = self._colour(res.channel)
         if res.spectrum is not None:
             sp = res.spectrum
             self._fill(list(qty.SPECTRUM_HEADERS), qty.spectrum_rows(res.summary, sp.unit))
@@ -713,21 +807,90 @@ class AnalyseTab(QWidget):
         t0, t1 = ev.time - 2 * ev.width, ev.time + 3 * ev.width
         srate = self._srate                             # the analysed channel's, fixed when the run started
         if srate is None and self._cap is not None and self.channel_combo.currentData() is not None:
-            srate = self._cap.channel(int(self.channel_combo.currentData())).srate
+            srate = self._trace_for(self.channel_combo.currentData()).srate
         if srate and t1 - t0 < MIN_SAMPLES / srate:
             t0, t1 = ev.time - MIN_SAMPLES / srate / 2, ev.time + MIN_SAMPLES / srate / 2
         self.view.zoom_to(t0, t1)
         self.view.set_cursors(ev.time, ev.time + ev.width)      # A and B on the event's edges
+
+    def _colour(self, ch) -> str:
+        return colours.math_colour(ch, self._dark) if _is_math_id(ch) else self._colours.get(ch, "#888888")
+
+    def _on_edit_started(self) -> None:
+        self._edit_anchor = (self._rec.npz if self._rec else None, self._gen, self._math_gen)
+
+    def _on_edit_rejected(self) -> None:
+        self._edit_anchor = None
+
+    def on_record_changed(self, rec: CaptureRecord) -> None:
+        """A page rewrote `rec`'s math: keep Analyse in sync when it shows that capture."""
+        if self._opened is not None and self._opened.npz == rec.npz:
+            self._opened = rec
+        if self._rec is None or self._rec.npz != rec.npz:
+            return
+        self._rec = rec
+        self._math_last = copy.deepcopy(list(rec.math))
+        self.view.set_math(self._math_last)
+        self._math_gen += 1
+        self._results = {k: v for k, v in self._results.items() if not (k[0] == rec.npz and _is_math_id(k[1]))}
+        self._fill_channels(self.channel_combo.currentData())
+        self.view.set_emphasis(self.channel_combo.currentData())
+        self._apply_units()
+        self._fill_stored()
+        self._on_tool()
+
+    # ---- editing this capture's math -------------------------------------------------------------
+    def _on_math_changed(self, new: list) -> None:
+        """An edit in the math bar: saved with this capture only (never the device's setup), with its stored
+        analyses re-run. A removal that would drop stored analyses is confirmed first; No puts the old math back."""
+        anchor = self._edit_anchor
+        self._edit_anchor = None
+        new, old = copy.deepcopy(list(new)), self._math_last
+        rec, cap = self._rec, self._cap
+        if anchor is not None and (rec.npz if rec else None, self._gen, self._math_gen) != anchor:
+            self.view.set_math(old)
+            self._show_error("The capture changed while the math editor was open; nothing was changed.")
+            return
+        if rec is None or cap is None:
+            self.view.set_math(old)
+            return
+        snap = (rec.npz, self._gen, self._math_gen)
+        if not confirm_removal(old, new, lambda mid: stored_count(rec, mid), self.confirm):
+            self.view.set_math(old)             # does not emit: nothing is written
+            return
+        if (self._rec.npz if self._rec else None, self._gen, self._math_gen) != snap:
+            self.view.set_math(self._math_last)
+            self._show_error("The capture changed while the math editor was open; nothing was changed.")
+            return
+        try:
+            name_of = lambda ch: qty.short_channel_label(ch, rec.settings)
+            fresh = self.library.set_math(rec, new,
+                                          refresh=lambda es: analyses.refresh_math_entries(es, new, cap,
+                                                                                           name_of=name_of))
+        except Exception as e:  # noqa: BLE001
+            self.view.set_math(old)
+            self._show_error(f"Math not saved to {rec.name}: {e}")
+            return
+        self._math_last = new
+        self._math_gen += 1
+        self._rec = fresh
+        self._results = {k: v for k, v in self._results.items() if not (k[0] == fresh.npz and _is_math_id(k[1]))}
+        self._fill_channels(self.channel_combo.currentData())
+        self.view.set_emphasis(self.channel_combo.currentData())
+        self._apply_units()
+        self._fill_stored()
+        self._on_tool()
+        self.record_updated.emit(fresh)
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
         self.view.apply_theme(dark)
         self.message_label.setStyleSheet(colours.style("red", dark))
         for i in range(self.channel_combo.count()):
-            self.channel_combo.setItemIcon(i, channel_icon(self.channel_combo.itemData(i), dark))
+            self.channel_combo.setItemIcon(i, self._icon(self.channel_combo.itemData(i)))
         for i in range(self.stored_list.count()):
             item = self.stored_list.item(i)
-            item.setIcon(channel_icon((item.data(Qt.UserRole) or {}).get("channel"), dark))
+            item.setIcon(self._icon((item.data(Qt.UserRole) or {}).get("channel")))
         bg, fg = ("#1e1e1e", "#c8c8c8") if dark else ("#ffffff", "#202020")
         self.aux_plot.setBackground(bg)
         for name in ("left", "bottom"):
@@ -735,7 +898,7 @@ class AnalyseTab(QWidget):
             ax.setPen(fg)
             ax.setTextPen(fg)
         self._colours = trace_colours(dark)
-        colour = self._colours.get(self._aux_channel, "#888888")   # the analysed channel's colour
+        colour = self._colour(self._aux_channel)   # the analysed channel's colour
         for item in self.aux_plot.listDataItems():          # a spectrum already shown
             if isinstance(item, pg.PlotDataItem):
                 item.setPen(pg.mkPen(colour, width=1))

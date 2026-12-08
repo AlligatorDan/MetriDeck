@@ -1,6 +1,8 @@
 """Qt-free report export: an Excel summary workbook with native charts plus full-resolution CSVs, in one folder."""
 from __future__ import annotations
 
+import csv
+import io
 import math
 import shutil
 from datetime import datetime, timezone
@@ -14,7 +16,8 @@ from freescope.waveform import Capture, Trace
 
 from . import analyses, colours
 from . import quantities as qty
-from .library import CaptureRecord, reload, safe_name
+from .library import CaptureRecord, snapshot_sidecar, safe_name
+from .math_channels import MATH_IDS, all_traces, display_name, parse_defs
 
 SECTIONS: dict[str, tuple[str, bool]] = {
     "details": ("Capture details", True),
@@ -177,20 +180,30 @@ def selection(saved: dict[str, bool]) -> dict[str, bool]:
     return out
 
 
+def _cells(a: np.ndarray) -> list:
+    """The values as sheet cells: a non-finite sample (NaN, inf) is left blank, which a chart shows as a gap."""
+    return [v if math.isfinite(v) else None for v in np.asarray(a, dtype=float).tolist()]
+
+
 def thin_minmax(t: np.ndarray, v: np.ndarray, max_points: int = 5000) -> tuple[np.ndarray, np.ndarray]:
-    """Unchanged if short; else max_points // 2 buckets, each keeping its min and max in time order."""
+    """Unchanged if short; else max_points // 2 buckets, each keeping its min and max in time order. A bucket's
+    first non-finite sample is kept too, so a gap in the trace survives the thinning."""
     n = len(v)
     if n <= max_points:
         return t, v
     buckets = max(max_points // 2, 1)
     edges = np.linspace(0, n, buckets + 1).astype(np.int64)
-    idx = np.empty(2 * buckets, dtype=np.int64)
+    keep: list[int] = []
     for b in range(buckets):
-        lo, hi = edges[b], max(edges[b + 1], edges[b] + 1)
-        seg = v[lo:hi]
-        i, j = lo + int(np.argmin(seg)), lo + int(np.argmax(seg))
-        idx[2 * b], idx[2 * b + 1] = (i, j) if i <= j else (j, i)
-    idx = np.unique(idx)
+        lo, hi = int(edges[b]), max(int(edges[b + 1]), int(edges[b]) + 1)
+        seg = np.asarray(v[lo:hi], dtype=float)
+        ok = np.isfinite(seg)
+        if not ok.all():
+            keep.append(lo + int(np.flatnonzero(~ok)[0]))
+        if ok.any():
+            f = np.where(ok, seg, np.nan)
+            keep += [lo + int(np.nanargmin(f)), lo + int(np.nanargmax(f))]
+    idx = np.unique(np.array(keep, dtype=np.int64))
     return t[idx], v[idx]
 
 
@@ -208,10 +221,19 @@ def _write_columns(path: Path, header: str, columns: list[np.ndarray]) -> None:
             np.savetxt(f, block, fmt="%.9g", delimiter=",")
 
 
+def _csv_line(fields: list[str]) -> str:
+    """One CSV header record, quoted as the csv module quotes it: a field with a comma, quote, CR or LF stays
+    one field. The writer's terminator is CRLF (both characters count as special, so both get quoted); only
+    that trailing terminator is stripped."""
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\r\n").writerow(fields)
+    return buf.getvalue()[:-2]
+
+
 def trace_csv_header(trace: Trace) -> str:
     """The per-channel CSV header: 'time_s,volts' for a volts trace (as today), 'time_s,value_A' for a
     meter's unit. 'value_' rather than a bare unit: a header cell must not read as a number ('s')."""
-    return "time_s,volts" if trace.unit == "V" else f"time_s,value_{trace.unit}"
+    return _csv_line(["time_s", "volts" if trace.unit == "V" else (f"value_{trace.unit}" if trace.unit else "value")])
 
 
 def write_trace_csv(path: Path, trace: Trace) -> None:
@@ -271,7 +293,7 @@ class _Book:
         key = (fmt, ch)
         if key not in self.nums:
             props = {"num_format": fmt}
-            if ch in _TRACE_CHANNELS:
+            if _light(ch):
                 props["bg_color"] = _row_tint(ch)
             self.nums[key] = self.wb.add_format(props)
         return self.nums[key]
@@ -283,7 +305,7 @@ class _Book:
 
     def chan(self, ch: int):
         """A key-number row's channel name: bold, in the channel's colour, on its row tint."""
-        return self._cached(("chan", ch), {"bold": True, "font_color": colours.text(ch, False),
+        return self._cached(("chan", ch), {"bold": True, "font_color": _text_colour(ch),
                                            "bg_color": _row_tint(ch)})
 
     def tint(self, ch: int):
@@ -292,9 +314,9 @@ class _Book:
 
     def chan_title(self, ch):
         """A per-channel analysis heading in the channel's colour (plain bold for no or another channel)."""
-        if ch not in _TRACE_CHANNELS:
+        if not _light(ch):
             return self.bold
-        return self._cached(("title", ch), {"bold": True, "font_color": colours.text(ch, False)})
+        return self._cached(("title", ch), {"bold": True, "font_color": _text_colour(ch)})
 
     def keep(self, row: int, height: int) -> None:
         """Start a new printed page at `row` if a block `height` rows tall would not fit on the current one.
@@ -324,15 +346,16 @@ class _Book:
         self.col += 2
         self.data.write(0, c, f"{label} {xh}", self.bold)
         self.data.write(0, c + 1, f"{label} {yh}", self.bold)
-        self.data.write_column(1, c, x.tolist())
-        self.data.write_column(1, c + 1, y.tolist())
+        self.data.write_column(1, c, _cells(x))
+        self.data.write_column(1, c + 1, _cells(y))
         n = len(x)
         return ["Chart data", 1, c, n, c], ["Chart data", 1, c + 1, n, c + 1]
 
     def chart(self, row: int, title: str, label: str, x: np.ndarray, y: np.ndarray, xt: str, yt: str,
               log_x: bool = False, kind: str = "scatter", extra: list | None = None, x_min: float | None = None,
-              x_format: str | None = None, colour: str | None = None) -> int:
-        """One chart at `row`. `extra`: more series [(label, x, y, y title, colour)] on a secondary Y axis."""
+              x_format: str | None = None, colour: str | None = None, y2_title: str | None = None) -> int:
+        """One chart at `row`. `extra`: more series [(label, x, y, colour)] on one secondary Y axis, titled
+        `y2_title` (set once, so the axis carries the unit only when the series on it share one)."""
         cats, vals = self.series(label, xt, yt, x, y)
         line = {"width": 1.0, **({"color": colour} if colour else {})}
         if kind == "scatter":
@@ -345,11 +368,12 @@ class _Book:
             if colour:
                 series["fill"] = {"color": colour}
             ch.add_series(series)
-        for lab2, x2, y2, yt2, col2 in extra or []:
-            c2, v2 = self.series(lab2, xt, yt2, x2, y2)
+        for lab2, x2, y2, col2 in extra or []:
+            c2, v2 = self.series(lab2, xt, y2_title or "", x2, y2)
             ch.add_series({"name": lab2, "categories": c2, "values": v2, "marker": {"type": "none"},
                            "line": {"width": 1.0, "color": col2}, "y2_axis": True})
-            ch.set_y2_axis({"name": yt2})
+        if extra and y2_title:
+            ch.set_y2_axis({"name": y2_title})
         ch.set_title({"name": title})
         # axes cross at the minimum: the labels sit at the left and bottom edge, not through the trace
         xa = {"name": xt, "crossing": "min", "label_position": "low"}
@@ -357,10 +381,11 @@ class _Book:
             xa["log_base"] = 10
         if x_min is not None:
             xa["min"] = x_min
-        if len(x):
-            xa.setdefault("max", float(np.max(x)))
+        fin = x[np.isfinite(x)]                     # a gap (NaN) in the samples must not set the axis
+        if len(fin):
+            xa.setdefault("max", float(np.max(fin)))
             if not log_x:                           # round out to whole ticks: '-4 … 3', not '-3.99984 … 3.00016'
-                lo, hi = float(np.min(x)), float(np.max(x))
+                lo, hi = float(np.min(fin)), float(np.max(fin))
                 step = _nice_step((hi - lo) / 8)
                 if step:
                     # a hair past a tick (8.0004 divisions) is not a whole extra tick
@@ -384,14 +409,37 @@ def _link(book: _Book, row: int, fname: str) -> None:
     book.summary.write_url(row, 0, f"external:{fname}", book.link, string=fname)
 
 
-def _row_tint(ch: int) -> str:
+def _light(ch) -> str | None:
+    """A channel's light-theme colour: the trace colour of a waveform channel, the curve colour of a math
+    channel ('M1'..'M4'); None for anything else."""
+    if isinstance(ch, str):
+        return colours.math_colour(ch, False) if ch in MATH_IDS else None
+    return colours.trace(ch, False) if ch in _TRACE_CHANNELS else None
+
+
+def _text_colour(ch) -> str:
+    """A channel's text colour on the report's white (the trace colour's darker partner)."""
+    return colours.math_colour(ch, False) if isinstance(ch, str) else colours.text(ch, False)
+
+
+def _row_tint(ch) -> str:
     """A very light tint of the channel colour (the channel text stays >= 4.5:1 on it)."""
-    return colours.blend(colours.trace(ch, False), "#ffffff", colours.REPORT_TINT)
+    return colours.blend(_light(ch), "#ffffff", colours.REPORT_TINT)
 
 
 def _chart_colour(ch, default: str | None = None) -> str | None:
-    """A channel's chart colour: the app's light-theme trace colour (`default` for any other channel)."""
-    return colours.trace(ch, False) if ch in _TRACE_CHANNELS else default
+    """A channel's chart colour: its light-theme colour (`default` for any other channel)."""
+    return _light(ch) or default
+
+
+def _ordered(traces: dict) -> list:
+    """Waveform channels 1 to 4, then the math channels by id."""
+    return sorted(traces, key=lambda k: (isinstance(k, str), k))
+
+
+def _tag(ch) -> str:
+    """A channel's file-name tag: 'ch1' for a waveform channel, 'm1' for a math channel."""
+    return ch.lower() if isinstance(ch, str) else f"ch{ch}"
 
 
 def _result_rows(res, trace_unit: str = "V") -> list[tuple[str, object, str]]:
@@ -443,18 +491,30 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
     first_tr = cap.traces[min(cap.traces)]
     t = first_tr.time_from_trigger
     t_scale, t_unit = time_unit(float(t[-1] - t[0]) / 2 if len(t) > 1 else 1.0)
-    units = {tr.unit for tr in cap.traces.values()}
-    shared_unit = units.pop() if len(units) == 1 else None
+    defs = parse_defs(rec.math)
+    by_id = {d.id: d for d in defs}
 
-    def name_of(ch: int) -> str:
-        """The channel as this capture names it: 'CH1' on the scope, 'A' on a meter."""
+    def input_name(ch: int) -> str:
+        """The input channel as this capture names it: 'CH1' on the scope, 'A' on a meter."""
         unit = cap.traces[ch].unit if ch in cap.traces else "V"
         return qty.short_channel_label(ch, rec.settings, unit=unit)
 
-    def cell_of(ch: int) -> str:
+    def name_of(ch) -> str:
+        """…and a math channel as its id and name: 'M1 CH1 × CH2'."""
+        if isinstance(ch, str):
+            d = by_id.get(ch)
+            return ch if d is None else f"{ch} {display_name(d, input_name)}"
+        return input_name(ch)
+
+    traces = all_traces(cap.traces, defs, input_name)   # the inputs, then the math channels that are available
+    keys = _ordered(traces)
+    units = {tr.unit for tr in traces.values()}
+    shared_unit = units.pop() if len(units) == 1 else None
+
+    def cell_of(ch) -> str:
         """…and with its unit when the channels do not all measure the same thing."""
         name = name_of(ch)
-        return f"{name} ({cap.traces[ch].unit})" if shared_unit is None else name
+        return f"{name} ({traces[ch].unit})" if shared_unit is None and traces[ch].unit else name
 
     if any(tr.envelope is not None for tr in cap.traces.values()):
         ws.write_string(row, 0, "This record holds min/max pairs, so the numbers below are computed on the "
@@ -488,21 +548,21 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 row += 1
         row += 1
     if sections["key_numbers"]:
-        book.keep(row, 3 + len(cap.traces))
+        book.keep(row, 3 + len(traces))
         ws.write(row, 0, "Key numbers per channel", book.h)
         row += 1
         ws.write(row, 0, "Channel", book.bold)
         for j, lab in enumerate(_key_headers(shared_unit), 1):
             ws.write(row, j, lab, book.bold)
         row += 1
-        for ch, tr in sorted(cap.traces.items()):
-            kn = analyses.key_numbers(tr)
-            ws.write_string(row, 0, cell_of(ch), book.chan(ch) if ch in _TRACE_CHANNELS else None)
+        for ch in keys:
+            kn = analyses.key_numbers(traces[ch])
+            ws.write_string(row, 0, cell_of(ch), book.chan(ch) if _light(ch) else None)
             for j, (k, _lab, scale, fmt) in enumerate(_KEY_COLS, 1):
                 if kn.get(k) is not None:
                     ws.write_number(row, j, kn[k] * scale, book.num(fmt, ch))
                 else:
-                    ws.write_string(row, j, "–", book.tint(ch) if ch in _TRACE_CHANNELS else None)
+                    ws.write_string(row, j, "–", book.tint(ch) if _light(ch) else None)
             row += 1
         row += 1
     if sections["setup"]:
@@ -550,27 +610,32 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             row += 1
         row += 1
     csv_names: list[str] = []
-    for ch, tr in sorted(cap.traces.items()):
-        name = f"{stem}_ch{ch}.csv"
-        write_trace_csv(folder / name, tr)
+    for ch in keys:
+        name = f"{stem}_{_tag(ch)}.csv"
+        write_trace_csv(folder / name, traces[ch])
         csv_names.append(name)
     x_title = f"Time ({t_unit}, 0 = trigger)"
-    thinned = {ch: thin_minmax(tr.time_from_trigger, tr.volts) for ch, tr in cap.traces.items()}
+    thinned = {ch: thin_minmax(tr.time_from_trigger, tr.volts) for ch, tr in traces.items()}
     if sections["waveform_chart"]:
-        book.keep(row, _CHART_ROWS * len(cap.traces))          # the charts of one capture stay together
-        for ch in sorted(cap.traces):
+        book.keep(row, _CHART_ROWS * len(traces))              # the charts of one capture stay together
+        for ch in keys:
             x, y = thinned[ch]
             row = book.chart(row, f"{name_of(ch)} waveform", f"{stem} {name_of(ch)}", x * t_scale, y, x_title,
-                             qty.axis_title(cap.traces[ch].unit), colour=_chart_colour(ch))
-    if sections.get("waveform_overlay") and len(cap.traces) > 1:
-        chs = sorted(cap.traces)
-        x, y = thinned[chs[0]]
-        extra = [(name_of(c), thinned[c][0] * t_scale, thinned[c][1],
-                  f"{name_of(c)} ({cap.traces[c].unit})", _chart_colour(c, "#555555"))
-                 for c in chs[1:]]
-        row = book.chart(row, "All channels", name_of(chs[0]), x * t_scale, y, x_title,
-                         f"{name_of(chs[0])} ({cap.traces[chs[0]].unit})",
-                         extra=extra, colour=_chart_colour(chs[0]))
+                             qty.axis_title(traces[ch].unit), colour=_chart_colour(ch))
+    if sections.get("waveform_overlay") and len(traces) > 1:
+        x, y = thinned[keys[0]]
+
+        def legend(c) -> str:
+            """Each series names its unit in the legend, as the axes can carry only one unit each."""
+            return f"{name_of(c)} ({traces[c].unit})" if traces[c].unit else name_of(c)
+
+        rest_units = {traces[c].unit for c in keys[1:]}
+        y2_title = qty.axis_title(next(iter(rest_units))) if len(rest_units) == 1 else "Other channels"
+        extra = [(legend(c), thinned[c][0] * t_scale, thinned[c][1], _chart_colour(c, "#555555"))
+                 for c in keys[1:]]
+        row = book.chart(row, "All channels", legend(keys[0]), x * t_scale, y, x_title,
+                         qty.axis_title(traces[keys[0]].unit), extra=extra,
+                         y2_title=y2_title, colour=_chart_colour(keys[0]))
     tables = []
     if sections["analyses"] and rec.analyses:
         heading = True
@@ -584,14 +649,14 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 row += 2
                 continue
             raw_ch = e.get("channel")
-            ch = qty.normalize_channel(raw_ch)
-            is_int_ch = ch is not None
+            ch = raw_ch if raw_ch in MATH_IDS else qty.normalize_channel(raw_ch)
+            is_int_ch = ch is not None                 # an input channel or a math id
             res, problem = None, None
-            trace_unit = cap.traces[ch].unit if is_int_ch and ch in cap.traces else "V"
+            trace_unit = traces[ch].unit if is_int_ch and ch in traces else "V"
             try:
                 if not is_int_ch:
                     raise ValueError(f"invalid channel {raw_ch!r}")
-                res = analyses.rerun(e, cap)
+                res = analyses.rerun(e, cap, rec.math, name_of=name_of)
                 problem = res.error
             except Exception as ex:          # one bad entry must not stop the export
                 missing = name_of(ch) if is_int_ch else f"CH{raw_ch}"
@@ -636,7 +701,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                         ws.write_string(row, 1, value, book.left)
                     ws.write_string(row, 2, u)
                     row += 1
-            base = f"{stem}_ch{ch}_{res.tool}_{i}"
+            base = f"{stem}_{_tag(ch)}_{res.tool}_{i}"
             if res.events is not None:
                 _write_events_csv(folder / f"{base}.csv", res.events)
                 csv_names.append(f"{base}.csv")
@@ -645,7 +710,8 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                                    res.events, trace_unit))
             if res.spectrum is not None:
                 sp = res.spectrum
-                _write_columns(folder / f"{base}.csv", f"freq_hz,amplitude_{sp.unit}", [sp.freq, sp.amplitude])
+                _write_columns(folder / f"{base}.csv", _csv_line(["freq_hz", f"amplitude_{sp.unit}"]),
+                               [sp.freq, sp.amplitude])
                 csv_names.append(f"{base}.csv")
                 if sections["spectrum_chart"] and len(sp.freq) > 1:
                     x, y = thin_log(sp.freq[1:], sp.amplitude[1:])         # bin 0 (DC) cannot sit on a log axis
@@ -655,7 +721,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                                      x_format=_FREQ_FORMAT, colour=_chart_colour(ch))
             if res.histogram is not None:
                 edges, counts = np.asarray(res.histogram[0], float), np.asarray(res.histogram[1], float)
-                bin_head = "bin_start_v,count" if trace_unit == "V" else f"bin_start_{trace_unit},count"
+                bin_head = _csv_line(["bin_start_v" if trace_unit == "V" else f"bin_start_{trace_unit}", "count"])
                 _write_columns(folder / f"{base}.csv", bin_head, [edges[:-1], counts])
                 csv_names.append(f"{base}.csv")
                 if sections["histogram_chart"]:
@@ -681,7 +747,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         ws.write_string(row, 0, title, book.h)
         row += 1
         ws.write_row(row, 0, ["Kind", "Sample index", f"Time ({t_unit})", f"Width / length ({w_unit})",
-                              f"Level / peak ({unit})"], book.bold)
+                              f"Level / peak ({unit})" if unit else "Level / peak"], book.bold)
         row += 1
         for ev in shown:
             ws.write_string(row, 0, str(ev.kind))
@@ -711,10 +777,11 @@ def export_report(records: list[CaptureRecord], *, name: str, sections: dict[str
         book.summary.write(1, 0, f"Report created {now:%Y-%m-%d %H:%M}")
         row = 3
         for n, rec in enumerate(records):
-            rec = reload(rec)              # the sidecar as it is now: analyses run since the list was made count
-            for src in (rec.npz, rec.sidecar):
-                if src.exists():
-                    shutil.copy2(src, folder / src.name)
+            rec, sidecar_bytes = snapshot_sidecar(rec)
+            if rec.npz.exists():
+                shutil.copy2(rec.npz, folder / rec.npz.name)
+            if sidecar_bytes is not None:
+                (folder / rec.sidecar.name).write_bytes(sidecar_bytes)
             row = _record_block(book, rec, folder, sections, row, first=n == 0)
         try:
             book.close()

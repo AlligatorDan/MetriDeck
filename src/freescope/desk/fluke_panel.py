@@ -7,6 +7,7 @@ them - exactly as `CaptureTab` does for the scope.
 """
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an ins
 from .capture_bar import CaptureMeta, StatusRow
 from .capture_tab import capture_style
 from .library import Library
+from .math_keeper import MathKeeper
 from .plot import WaveformView
 from .quantities import format_fluke_identity, reading_text
 from .status import StatusView, instrument_view
@@ -112,6 +114,7 @@ class FlukePanel(QWidget):
     saves_finished = Signal()               # no save tasks remain in flight on this panel
 
     _ask_refresh = Signal()
+    record_changed = Signal(object)         # CaptureRecord (math rewritten on the shown capture)
     _ask_read_setup = Signal()
     _ask_capture = Signal(str, bool, object, object)
     _ask_action = Signal(str)
@@ -129,7 +132,7 @@ class FlukePanel(QWidget):
     _to_override = Signal()
 
     def __init__(self, config: InstrumentConfig, library: Library, worker,
-                 logs_dir: Path | str | None = None, parent: QWidget | None = None):
+                 logs_dir: Path | str | None = None, parent: QWidget | None = None, device_math=None):
         super().__init__(parent)
         self.config = config
         self.library = library
@@ -175,6 +178,7 @@ class FlukePanel(QWidget):
         self._last_capture = None           # the capture this panel took last, for the bench lane to show
         self._last_capture_name: str | None = None
         self._last_capture_settings: dict | None = None
+        self._last_capture_record = None    # its record, once saved: the math the bench lane draws is this one's
         self._request = 0
         self._keypad_locked = False
         self._raw_dialog = None
@@ -329,6 +333,9 @@ class FlukePanel(QWidget):
 
         self.view = WaveformView()
         self.view.set_channel_names({n: letter for n, letter in enumerate(self._inputs, start=1)})
+        # this meter's math setup, by its instrument id: saved with every capture, rewritten onto the shown one
+        self.math_keeper = MathKeeper(self, config.id, self.view, library, device_math,
+                                      self._math_failed, on_rewritten=self._on_math_rewritten)
         self.view.set_empty_text(f"{self.display} on {config.port}: capture {', '.join(self._inputs)} "
                                  f"or {self._combo_label}.")
         # the right-hand column: the capture bar above the plot, as on the Hantek's Capture tab. The bar's rows
@@ -684,6 +691,17 @@ class FlukePanel(QWidget):
     def last_capture_settings(self) -> dict | None:
         return self._last_capture_settings
 
+    @property
+    def last_capture_math(self) -> list[dict]:
+        """The math the bench lane draws: the saved record's own, else this page's setup."""
+        rec = self._last_capture_record
+        return copy.deepcopy(list(rec.math)) if rec is not None else self.view.math()
+
+    def _on_math_rewritten(self, fresh) -> None:
+        if self._last_capture_record is not None and self._last_capture_record.npz == fresh.npz:
+            self._last_capture_record = fresh
+        self.record_changed.emit(fresh)
+
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this meter, in the words its own panel uses: the timebase, the
         ranges and the trigger source where the meter has them, else its first four settings."""
@@ -916,13 +934,14 @@ class FlukePanel(QWidget):
             tag, (self._combo_label, None, None, None, None))
         label = _capture_label(capture, settings, label, self._inputs)
         self._last_capture = capture
+        self._last_capture_record = None
         saved = dict(settings, **({"Serial port": self.config.port} if self.config.port else {}))
         typed = name is not None          # a capture the person asked for, not a Capture all's
         if not typed:                     # a Capture all's capture: today's name, no notes
             name, notes = f"{self.display} {label}", ""
         self._last_capture_name = name
         self._last_capture_settings = saved
-        kwargs = dict(name=name, notes=notes, settings=saved, client=self.display)
+        kwargs = dict(name=name, notes=notes, settings=saved, client=self.display, math=self.view.math())
         if group is not None:
             kwargs["group"] = group       # one record, written once, already knowing the run it belongs to
         if captures_dir is not None:
@@ -998,20 +1017,30 @@ class FlukePanel(QWidget):
     def _save(self, capture, kwargs: dict):
         task = FlukePanel._SaveTask(self, capture, kwargs)
         self._saving.add(task)
+        self.math_keeper.begin(task, capture)
         task.signals.done.connect(self._on_saved)
         self._save_pool.start(task)
         self._paint_controls()
         return task
 
+    def _math_failed(self, text: str) -> None:
+        """A math edit that could not be written onto the shown capture: in the status row; the setup still changed."""
+        self._failure = text
+        self._tell(text)
+        self._paint_controls()
+
     @Slot(object, object, object, object)
     def _on_saved(self, capture, record, error, task) -> None:
         self._saving.discard(task)
+        if error is None and capture is self._last_capture:
+            self._last_capture_record = record          # before the bench hears: its lane draws this record's math
         counts_up = self._meta_saves.pop(task, None) is not None
         if counts_up and error is None and record is not None:
             self.meta.advance(record.name)      # only now: a failed save keeps the name the person typed
         if error is not None:
             self._failure = f"Could not save the capture: {error}"
             self._tell(self._failure)
+            self.math_keeper.saved(task, None, capture, False)
         else:
             self._failure = None
             if getattr(record, "warning", None):
@@ -1020,6 +1049,7 @@ class FlukePanel(QWidget):
             self._last_capture_settings = record.settings
             self.view.set_capture_info(record.name, capture, record.settings)
             self.view.show_capture(capture)
+            self.math_keeper.saved(task, record, capture, True)
             self.capture_saved.emit(record)
         self._paint_status()
         self._paint_controls()

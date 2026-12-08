@@ -770,3 +770,23 @@ def test_slot_panel_without_sources_keeps_plain_slot_names(panel_199c):
     panel_199c._on_readings({"R1": None, "R2": 2.0})
     assert panel_199c.reading_values() == {"R1": "–", "R2": "2"}
     assert panel_199c.readings_table.item(0, 0).text() == "R1"
+
+
+def test_math_sends_nothing(qtbot, rig):
+    """Editing and evaluating math is arithmetic on a capture in memory: the meter hears nothing, so a
+    TrendPlot recording it is making goes on."""
+    from .conftest import make_capture
+
+    panel, port, worker = rig("scope")
+    refresh(qtbot, panel, worker)
+    panel.view.set_capture_info("x", make_capture(), None)
+    panel.view.show_capture(make_capture())
+    sent = len(port.log)
+    new = [{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}]
+    panel.view.set_math(new)
+    panel.view.math_changed.emit(new)
+    assert panel.view.math_traces()
+    panel.view.set_math([])
+    panel.view.math_changed.emit([])
+    assert len(port.log) == sent
+    assert port.stopped_by is None

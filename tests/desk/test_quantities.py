@@ -215,3 +215,10 @@ def test_reading_label_names_inputs_and_slots_in_words():
 def test_reading_text_shows_unit_or_dash():
     assert q.reading_text(None, "V") == "–" and q.reading_text(0.699, "V") == "0.699 V"
     assert q.reading_text(3.0, None) == "3" and q.reading_text(1000.0, "Hz") == "1000 Hz"
+
+
+def test_dimensionless_unit_formatting():
+    assert q.eng(-0.03101, "") == "-0.03101"
+    assert q.eng(0.001, "") == "0.001"
+    assert q.fmt(-0.03101, "") == "-0.03101"
+    assert "()" not in q.axis_title("")
