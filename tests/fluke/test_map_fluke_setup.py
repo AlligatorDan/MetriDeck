@@ -552,12 +552,14 @@ def test_watch_command_stream_is_strictly_readonly_including_refused_qs(tmp_path
 
             real_execute = port._execute
             qs_count = 0
+            refused_qs_idx: int | None = None
 
             def refuse_second_qs(name: str, argument: str) -> bytes:
-                nonlocal qs_count
+                nonlocal qs_count, refused_qs_idx
                 if name == "QS":
                     qs_count += 1
                     if qs_count == 2:
+                        refused_qs_idx = len(port.commands) - 1
                         raise _Rejected(1, 0)
                 return real_execute(name, argument)
 
@@ -574,35 +576,39 @@ def test_watch_command_stream_is_strictly_readonly_including_refused_qs(tmp_path
                     raise KeyboardInterrupt
 
             out = tmp_path / "i2_watch"
+            meter._check_not_recording("QS")
+            before_watch = len(port.commands)
             mod.watch(meter, out, period_s=0.01, label=lambda: "after_refusal", sleep=fake_sleep)
+            after_watch = len(port.commands)
             assert len(list(out.glob("*.bin"))) == 2
         finally:
             meter.close()
     finally:
         svc.stop()
 
-    assert "ST" in port.commands
-    assert sum(1 for c in port.commands if c == "QS") >= 3
-    first_qs = next(i for i, c in enumerate(port.commands) if c == "QS" or c.startswith("QS "))
-    last_qs = max(i for i, c in enumerate(port.commands) if c == "QS" or c.startswith("QS "))
-    start_phase = port.commands[:first_qs]
-    polling_phase = port.commands[first_qs : last_qs + 1]
-    end_phase = port.commands[last_qs + 1 :]
+    assert refused_qs_idx is not None
+    connect_cmds = port.commands[:before_watch]
+    watch_cmds = port.commands[before_watch:after_watch]
+    close_cmds = port.commands[after_watch:]
 
-    for cmd in start_phase + end_phase:
+    for cmd in connect_cmds + close_cmds:
         allowed = (
             cmd in {"ID", "CV", "IS"}
             or re.fullmatch(r"PC \d+", cmd) is not None
         )
-        assert allowed, f"disallowed command in start/end phase: {cmd!r}"
+        assert allowed, f"disallowed command in connect/close phase: {cmd!r}"
 
-    for idx, cmd in enumerate(polling_phase):
-        assert re.fullmatch(r"PC \d+", cmd) is None, f"PC not allowed during polling: {cmd!r}"
-        assert cmd in {"QS", "QS 0", "IS", "ST"}, f"disallowed command during polling: {cmd!r}"
-        if cmd == "ST":
-            assert idx > 0 and polling_phase[idx - 1] == "QS", (
-                f"ST must only follow a refused command, got {polling_phase[idx - 1]!r}"
-            )
+    assert sum(1 for c in watch_cmds if c == "QS") >= 3
+    for cmd in watch_cmds:
+        assert re.fullmatch(r"PC \d+", cmd) is None, f"PC not allowed during watch(): {cmd!r}"
+        assert cmd in {"QS", "QS 0", "IS", "ST"}, f"disallowed command during watch(): {cmd!r}"
+
+    st_indices = [i for i, cmd in enumerate(watch_cmds) if cmd == "ST"]
+    assert len(st_indices) == 1, f"expected exactly one ST during watch(), got {st_indices}"
+    assert before_watch <= refused_qs_idx < after_watch
+    assert st_indices[0] == (refused_qs_idx - before_watch) + 1, (
+        f"ST must immediately follow refused QS at {refused_qs_idx - before_watch}, got {st_indices[0]}"
+    )
 
 
 def test_write_and_check_123_always_ignores_17_and_27(tmp_path: Path):
@@ -895,6 +901,88 @@ def test_concurrent_index_reservation_avoids_collision(tmp_path: Path, monkeypat
             mod.watch(meter, watch_out, period_s=0.01, label=lambda: "x", sleep=stop_immediately)
             assert existing_base.read_bytes() == b"EXISTING_BASELINE"
             assert (watch_out / "01_baseline.bin").is_file()
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_and_check_restores_and_journals_if_cleanup_interrupted(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_c1_cleanup_ki")
+        try:
+            orig_setup = port.setup
+            orig_nodes = {n.id: n.data for n in parse_setup(orig_setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+            wrong = bytes([(orig_nodes[node_id][0] ^ 0x02)]) + orig_nodes[node_id][1:]
+
+            real_setup = meter.setup
+            setup_calls = 0
+
+            def mismatched_readback(*args, **kwargs):
+                nonlocal setup_calls
+                setup_calls += 1
+                block = real_setup(*args, **kwargs)
+                if setup_calls == 2:
+                    return type(block)(raw=edit_setup(block.raw, {node_id: wrong}))
+                return block
+
+            monkeypatch.setattr(meter, "setup", mismatched_readback)
+
+            def ki_on_cleanup(_path: Path | None) -> None:
+                raise KeyboardInterrupt
+
+            monkeypatch.setattr(mod, "_unlink_if_empty", ki_on_cleanup)
+
+            out = tmp_path / "c1_cleanup_ki"
+            with pytest.raises(KeyboardInterrupt):
+                mod.write_and_check(
+                    meter, out, node_id, [("first", v1)], ignore=set(), screenshot=False
+                )
+
+            assert port.ps_blocks[-1] == orig_setup
+            jsonl = [json.loads(line) for line in (out / "write.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(jsonl) == 1
+            assert "surprise" in jsonl[0]
+            assert jsonl[0]["restored"] is True
+            assert (out / jsonl[0]["backup"]).is_file()
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+@pytest.mark.parametrize("exc_type", [BrokenPipeError, KeyboardInterrupt])
+def test_write_and_check_success_print_failure_does_not_restore(
+    tmp_path: Path, monkeypatch, exc_type: type[BaseException]
+):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_i5_print_fail")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+
+            def fail_print(*args, **kwargs):
+                raise exc_type("stdout broken")
+
+            monkeypatch.setattr("builtins.print", fail_print)
+
+            out = tmp_path / "i5_print_fail"
+            with pytest.raises(exc_type):
+                mod.write_and_check(
+                    meter, out, node_id, [("first", v1)], ignore=set(), screenshot=False
+                )
+
+            assert len(port.ps_blocks) == 1
+            jsonl = [json.loads(line) for line in (out / "write.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(jsonl) == 1
+            assert "surprise" not in jsonl[0]
         finally:
             meter.close()
     finally:

@@ -251,7 +251,6 @@ def write_and_check(
                         fatal_exc = exc
                     else:
                         lines.append(entry)
-                        print(f"[{idx}] {label}: node {node} = {data.hex(' ')} ok")
             except (FlukeRejected, DsoError, OSError) as exc:
                 surprise = f"failed after PS: {exc}"
             except BaseException as exc:
@@ -260,11 +259,14 @@ def write_and_check(
                 fatal_exc = exc
 
             if surprise is not None:
-                _unlink_if_empty(reserved_png)
                 restored = False
                 restore_outcome = "restore interrupted"
                 try:
                     restored, restore_outcome = _restore_backup(meter, backup_raw)
+                    try:
+                        _unlink_if_empty(reserved_png)
+                    except OSError:
+                        pass
                 finally:
                     entry = {
                         "index": idx,
@@ -287,6 +289,8 @@ def write_and_check(
                 if fatal_exc is not None:
                     raise fatal_exc
                 return lines
+
+            print(f"[{idx}] {label}: node {node} = {data.hex(' ')} ok")
 
     return lines
 
