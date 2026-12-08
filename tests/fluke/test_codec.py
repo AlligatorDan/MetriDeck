@@ -5,6 +5,8 @@ import zlib
 from datetime import datetime
 from importlib.resources import files
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -16,9 +18,11 @@ from freescope.instruments.fluke.codec import (
     UNIT_CODES,
     UNIT_CODES_190,
     SampleBlock,
+    build_setup,
     decode_admin,
     decode_epson,
     decode_samples,
+    edit_setup,
     explain_error,
     parse_reading,
     parse_setup,
@@ -336,6 +340,38 @@ def test_every_cut_of_a_recorded_setup_is_rejected():
 def test_setup_rejects_bad_framing(change, match):
     with pytest.raises(ProtocolError, match=match):
         parse_setup(change(data("qs_scope.bin")))
+
+
+def test_build_setup_round_trips_every_recorded_block():
+    tests_fluke = Path(__file__).resolve().parent
+    blocks = sorted((tests_fluke / "setup_map").glob("*.bin")) + sorted(
+        p for p in (tests_fluke / "fixtures").rglob("qs*.bin") if p.read_bytes().startswith(b"#0")
+    )
+    assert blocks
+    for path in blocks:
+        raw = path.read_bytes()
+        assert build_setup(parse_setup(raw)) == raw
+
+
+def test_edit_setup_changes_one_node_and_its_checksum():
+    raw = (Path(__file__).resolve().parent / "fixtures/199c/qs_scope_200us.bin").read_bytes()
+    new_value = bytes.fromhex("00000018fc")
+    edited = edit_setup(raw, {111: new_value})
+    orig_nodes = parse_setup(raw)
+    new_nodes = parse_setup(edited)
+    assert len(new_nodes) == len(orig_nodes)
+    for orig, updated in zip(orig_nodes, new_nodes):
+        assert (updated.id, updated.last) == (orig.id, orig.last)
+        if orig.id == 111:
+            assert updated.data == new_value
+        else:
+            assert updated.data == orig.data
+
+
+def test_edit_setup_refuses_unknown_node():
+    raw = data("qs_scope.bin")
+    with pytest.raises(ValueError, match="999"):
+        edit_setup(raw, {999: b"\x00"})
 
 
 # ---- screen ---------------------------------------------------------------------------------------
