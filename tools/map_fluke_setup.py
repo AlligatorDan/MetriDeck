@@ -22,14 +22,17 @@ from pathlib import Path
 from typing import Callable
 
 from freescope import cli_fluke
+from freescope.errors import DsoError, FlukeRejected, RecordingWouldStop
 from freescope.instruments.fluke.codec import edit_setup, parse_setup
 from freescope.instruments.fluke.f123 import Fluke123
 from freescope.instruments.fluke.profiles import PROFILE_123, PROFILES
-from freescope.instruments.fluke.scopemeter import FlukeRejected, FlukeScopeMeter
+from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
 from freescope.instruments.registry import find_instrument
-from freescope.transport import DsoError
 
 DEFAULT_FORBID: frozenset[int] = frozenset({130, 140})
+MANDATORY_IGNORE: dict[str, frozenset[int]] = {
+    PROFILE_123.model_id: frozenset({17, 27}),
+}
 
 
 def diff_nodes(before: bytes, after: bytes, ignore: set[int]) -> dict[int, tuple[bytes, bytes]]:
@@ -57,6 +60,15 @@ def _append_jsonl(path: Path, entry: dict) -> None:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def _next_index(out: Path) -> int:
+    highest = -1
+    for entry in out.iterdir():
+        match = re.match(r"^(\d+)_", entry.name)
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return highest + 1
+
+
 def watch(
     meter: FlukeScopeMeter,
     out: Path,
@@ -73,16 +85,21 @@ def watch(
     out.mkdir(parents=True, exist_ok=True)
     meter._check_not_recording("QS")
     prev_raw = meter.setup().raw
-    baseline = out / "00_baseline.bin"
+    base_idx = _next_index(out)
+    baseline = out / f"{base_idx:02d}_baseline.bin"
     baseline.write_bytes(prev_raw)
     print(f"baseline saved to {baseline.name} ({len(prev_raw)} bytes)")
 
-    index = 1
+    index = base_idx + 1
     try:
         while True:
             sleep(period_s)
-            meter._check_not_recording("QS")
-            raw = meter.setup().raw
+            try:
+                meter._check_not_recording("QS")
+                raw = meter.setup().raw
+            except FlukeRejected as exc:
+                print(f"poll skipped (QS refused): {exc}", file=sys.stderr)
+                continue
             diffs = diff_nodes(prev_raw, raw, set(ignore))
             if not diffs:
                 continue
@@ -111,6 +128,21 @@ def watch(
         return
 
 
+def _restore_backup(meter: FlukeScopeMeter, backup_raw: bytes) -> tuple[bool, str]:
+    """Restore `backup_raw` via `PS` after checking the 199C recording guard."""
+    try:
+        meter._check_not_recording("PS")
+    except RecordingWouldStop:
+        return False, "restore blocked: recording"
+    except (FlukeRejected, DsoError, OSError) as exc:
+        return False, f"restore guard failed: {exc}"
+    try:
+        meter._link.program_setup(backup_raw)
+    except (FlukeRejected, DsoError, OSError) as exc:
+        return False, f"restore failed: {exc}"
+    return True, "ok"
+
+
 def write_and_check(
     meter: FlukeScopeMeter,
     out: Path,
@@ -128,92 +160,81 @@ def write_and_check(
     out.mkdir(parents=True, exist_ok=True)
     jsonl_path = out / "write.jsonl"
     lines: list[dict] = []
-    ignored = set(ignore)
+    ignored = set(ignore) | set(MANDATORY_IGNORE.get(meter.profile.model_id, ()))
+    start_idx = max(1, _next_index(out))
 
-    for idx, (label, data) in enumerate(values, start=1):
+    for idx, (label, data) in enumerate(values, start=start_idx):
         safe = _safe_label(label)
-        meter._check_not_recording("QS")
-        backup_path = meter.save_setup(out / f"{idx:02d}_{safe}_backup")
-        backup_raw = bytes.fromhex(json.loads(backup_path.read_text(encoding="utf-8"))["raw_hex"])
+        with meter.hold():
+            meter._check_not_recording("QS")
+            backup_path = meter.save_setup(out / f"{idx:02d}_{safe}_backup")
+            backup_raw = bytes.fromhex(json.loads(backup_path.read_text(encoding="utf-8"))["raw_hex"])
 
-        edited = edit_setup(backup_raw, {node: data})
-        meter._check_not_recording("PS")
-        try:
-            meter._link.program_setup(edited)
-        except (FlukeRejected, DsoError, OSError) as exc:
-            surprise = f"PS refused or failed: {exc}"
-            meter._link.program_setup(backup_raw)
+            edited = edit_setup(backup_raw, {node: data})
+            meter._check_not_recording("PS")
+
+            readback_name: str | None = None
+            png_name: str | None = None
+            surprise: str | None = None
+            try:
+                meter._link.program_setup(edited)
+                meter._check_not_recording("QS")
+                readback = meter.setup().raw
+                readback_path = out / f"{idx:02d}_{safe}_readback.bin"
+                readback_path.write_bytes(readback)
+                readback_name = readback_path.name
+
+                readback_map = {n.id: n.data for n in parse_setup(readback)}
+                if readback_map.get(node) != data:
+                    actual = readback_map.get(node, b"").hex(" ")
+                    surprise = f"node {node} read back {actual} != written {data.hex(' ')}"
+                else:
+                    other_diffs = diff_nodes(backup_raw, readback, ignored | {node})
+                    if other_diffs:
+                        changed_desc = ", ".join(
+                            f"{nid}: {b.hex(' ')} -> {a.hex(' ')}" for nid, (b, a) in other_diffs.items()
+                        )
+                        surprise = f"other node(s) changed: {changed_desc}"
+
+                if surprise is None and screenshot:
+                    meter._check_not_recording("QP")
+                    png_path = meter.save_screenshot(out / f"{idx:02d}_{safe}.png")
+                    png_name = png_path.name
+            except (FlukeRejected, DsoError, OSError) as exc:
+                surprise = f"failed after PS: {exc}"
+
+            if surprise is not None:
+                restored, restore_outcome = _restore_backup(meter, backup_raw)
+                entry = {
+                    "index": idx,
+                    "label": label,
+                    "node": node,
+                    "value_hex": data.hex(" "),
+                    "backup": backup_path.name,
+                    "readback": readback_name,
+                    "screenshot": None,
+                    "surprise": surprise,
+                    "restored": restored,
+                    "restore_outcome": restore_outcome,
+                    "time": datetime.now().isoformat(timespec="seconds"),
+                }
+                lines.append(entry)
+                _append_jsonl(jsonl_path, entry)
+                return lines
+
             entry = {
                 "index": idx,
                 "label": label,
                 "node": node,
                 "value_hex": data.hex(" "),
                 "backup": backup_path.name,
-                "readback": None,
-                "screenshot": None,
-                "surprise": surprise,
-                "restored": True,
+                "readback": readback_name,
+                "screenshot": png_name,
                 "time": datetime.now().isoformat(timespec="seconds"),
             }
             lines.append(entry)
             _append_jsonl(jsonl_path, entry)
-            return lines
-
-        meter._check_not_recording("QS")
-        readback = meter.setup().raw
-        readback_path = out / f"{idx:02d}_{safe}_readback.bin"
-        readback_path.write_bytes(readback)
-
-        readback_map = {n.id: n.data for n in parse_setup(readback)}
-        surprise: str | None = None
-        if readback_map.get(node) != data:
-            actual = readback_map.get(node, b"").hex(" ")
-            surprise = f"node {node} read back {actual} != written {data.hex(' ')}"
-        else:
-            other_diffs = diff_nodes(backup_raw, readback, ignored | {node})
-            if other_diffs:
-                changed_desc = ", ".join(
-                    f"{nid}: {b.hex(' ')} -> {a.hex(' ')}" for nid, (b, a) in other_diffs.items()
-                )
-                surprise = f"other node(s) changed: {changed_desc}"
-
-        if surprise is not None:
-            meter._link.program_setup(backup_raw)
-            entry = {
-                "index": idx,
-                "label": label,
-                "node": node,
-                "value_hex": data.hex(" "),
-                "backup": backup_path.name,
-                "readback": readback_path.name,
-                "screenshot": None,
-                "surprise": surprise,
-                "restored": True,
-                "time": datetime.now().isoformat(timespec="seconds"),
-            }
-            lines.append(entry)
-            _append_jsonl(jsonl_path, entry)
-            return lines
-
-        png_name: str | None = None
-        if screenshot:
-            meter._check_not_recording("QP")
-            png_path = meter.save_screenshot(out / f"{idx:02d}_{safe}.png")
-            png_name = png_path.name
-
-        entry = {
-            "index": idx,
-            "label": label,
-            "node": node,
-            "value_hex": data.hex(" "),
-            "backup": backup_path.name,
-            "readback": readback_path.name,
-            "screenshot": png_name,
-            "time": datetime.now().isoformat(timespec="seconds"),
-        }
-        lines.append(entry)
-        _append_jsonl(jsonl_path, entry)
-        print(f"[{idx}] {label}: node {node} = {data.hex(' ')} ok")
+            print(f"[{idx}] {label}: node {node} = {data.hex(' ')} ok")
 
     return lines
 
@@ -222,6 +243,13 @@ def _parse_int_set(spec: str) -> set[int]:
     if not spec.strip():
         return set()
     return {int(part.strip()) for part in spec.split(",") if part.strip()}
+
+
+def _parse_int_set_arg(spec: str) -> set[int]:
+    try:
+        return _parse_int_set(spec)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid node id list {spec!r}: {exc}") from exc
 
 
 def _parse_value_spec(spec: str) -> tuple[str, bytes]:
@@ -266,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="model profile for --direct when --instrument is omitted")
     common.add_argument("--wait", type=float, default=None, help="seconds to wait for the meter")
     common.add_argument("--out", type=Path, required=True, help="output directory")
-    common.add_argument("--ignore", default=None,
+    common.add_argument("--ignore", type=_parse_int_set_arg, default=None,
                         help="comma-separated node ids to ignore in diffs (default: 17,27 on 123)")
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -279,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     write_p.add_argument("--node", type=int, required=True, help="setup node id to edit")
     write_p.add_argument("--value", action="append", required=True, metavar="LABEL=HEX",
                          help="candidate value as LABEL=HEXBYTES (repeatable)")
-    write_p.add_argument("--forbid", default="130,140",
+    write_p.add_argument("--forbid", type=_parse_int_set_arg, default="130,140",
                          help="comma-separated forbidden node ids (default: 130,140)")
     write_p.add_argument("--no-screenshot", action="store_true", help="skip QP screenshot")
     write_p.add_argument("--yes-write", action="store_true", help="required confirmation to send PS")
@@ -289,9 +317,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "write":
         if not args.yes_write:
             parser.error("--yes-write is required for write mode")
-        forbid = _parse_int_set(args.forbid)
+        forbid = args.forbid
         if args.node in forbid:
-            parser.error(f"node {args.node} is forbidden (--forbid {args.forbid})")
+            parser.error(f"node {args.node} is forbidden (--forbid {sorted(forbid)})")
         try:
             values = [_parse_value_spec(spec) for spec in args.value]
         except ValueError as exc:
@@ -310,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.ignore is not None:
-            ignore = _parse_int_set(args.ignore)
+            ignore = args.ignore
         elif meter.profile is PROFILE_123:
             ignore = {17, 27}
         else:

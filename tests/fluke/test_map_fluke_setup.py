@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
 import pytest
 
+from freescope.errors import DsoError
 from freescope.fake import FakeTransport
 from freescope.instruments.fluke.codec import edit_setup, parse_setup
+from freescope.instruments.fluke.f123 import Fluke123
 from freescope.instruments.fluke.link import SerialLink
 from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_199C
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter, RecordingWouldStop
-from freescope.instruments.fluke.sim123 import FakeFluke123Port
+from freescope.instruments.fluke.sim123 import FakeFluke123Port, _Rejected
 from freescope.instruments.fluke.sim199c import FakeFluke199CPort
 from freescope.instruments.registry import add_instrument, load_instruments
 from freescope.service import launch
@@ -300,3 +303,386 @@ def test_cli_forbids_default_nodes(tmp_path: Path):
             "--yes-write",
         ])
     assert exc.value.code == 2
+
+
+def _start_service_for_123(mode: str = "scope"):
+    add_instrument("fluke123", "COM7", id="fluke123")
+    port = FakeFluke123Port(mode=mode)
+
+    def open_link(config):
+        link = SerialLink(config.port or port.port, profile=PROFILE_123, open_port=lambda *a, **kw: port)
+        link.open()
+        return link
+
+    svc = ScopeService(
+        lambda resource, ms: FakeTransport(),
+        idle_s=None,
+        endpoint_dir=service_dir(),
+        instruments=load_instruments(),
+        open_fluke_link=open_link,
+    )
+    svc.start()
+    return svc, port
+
+
+def test_write_and_check_recovers_when_readback_fails_after_ps(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_c1_readback")
+        try:
+            orig_setup = port.setup
+            orig_nodes = {n.id: n.data for n in parse_setup(orig_setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+            v2 = bytes([(orig_nodes[node_id][0] ^ 0x02)]) + orig_nodes[node_id][1:]
+
+            real_setup = meter.setup
+            calls = 0
+
+            def failing_readback(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls >= 2:
+                    raise DsoError("meter stopped answering QS")
+                return real_setup(*args, **kwargs)
+
+            monkeypatch.setattr(meter, "setup", failing_readback)
+
+            out = tmp_path / "c1_readback"
+            lines = mod.write_and_check(
+                meter, out, node_id, [("first", v1), ("second", v2)], ignore=set(), screenshot=False
+            )
+            assert len(lines) == 1
+            assert "surprise" in lines[0]
+            assert lines[0]["restored"] is True
+            assert lines[0]["backup"]
+            assert port.ps_blocks[-1] == orig_setup
+            jsonl = [json.loads(line) for line in (out / "write.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(jsonl) == 1
+            assert "surprise" in jsonl[0]
+            assert jsonl[0]["backup"] == lines[0]["backup"]
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_and_check_recovers_when_screenshot_fails_after_ps(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_c1_qp")
+        try:
+            orig_setup = port.setup
+            orig_nodes = {n.id: n.data for n in parse_setup(orig_setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+            v2 = bytes([(orig_nodes[node_id][0] ^ 0x02)]) + orig_nodes[node_id][1:]
+
+            def failing_qp(*args, **kwargs):
+                raise DsoError("QP timed out")
+
+            monkeypatch.setattr(meter, "save_screenshot", failing_qp)
+
+            out = tmp_path / "c1_qp"
+            lines = mod.write_and_check(
+                meter, out, node_id, [("first", v1), ("second", v2)], ignore=set(), screenshot=True
+            )
+            assert len(lines) == 1
+            assert "surprise" in lines[0]
+            assert lines[0]["restored"] is True
+            assert port.ps_blocks[-1] == orig_setup
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_and_check_records_both_failures_when_restore_ps_fails(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_c1_restore_fail")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+            v2 = bytes([(orig_nodes[node_id][0] ^ 0x02)]) + orig_nodes[node_id][1:]
+
+            real_setup = meter.setup
+            qs_calls = 0
+
+            def failing_readback(*args, **kwargs):
+                nonlocal qs_calls
+                qs_calls += 1
+                if qs_calls >= 2:
+                    raise DsoError("readback silent")
+                return real_setup(*args, **kwargs)
+
+            monkeypatch.setattr(meter, "setup", failing_readback)
+
+            real_ps = meter._link.program_setup
+            ps_calls = 0
+
+            def fail_second_ps(block: bytes) -> None:
+                nonlocal ps_calls
+                ps_calls += 1
+                if ps_calls >= 2:
+                    raise DsoError("restore PS failed")
+                return real_ps(block)
+
+            monkeypatch.setattr(meter._link, "program_setup", fail_second_ps)
+
+            out = tmp_path / "c1_restore_fail"
+            lines = mod.write_and_check(
+                meter, out, node_id, [("first", v1), ("second", v2)], ignore=set(), screenshot=False
+            )
+            assert len(lines) == 1
+            assert "readback silent" in lines[0]["surprise"]
+            assert lines[0]["restored"] is False
+            assert "restore PS failed" in lines[0]["restore_outcome"]
+            assert lines[0]["backup"]
+            jsonl = [json.loads(line) for line in (out / "write.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(jsonl) == 1
+            assert "restore PS failed" in jsonl[0]["restore_outcome"]
+            assert jsonl[0]["backup"] == lines[0]["backup"]
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_and_check_refuses_restore_ps_if_199c_recording_started(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_c2_rec")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+            v2 = bytes([(orig_nodes[node_id][0] ^ 0x02)]) + orig_nodes[node_id][1:]
+
+            real_ps = meter._link.program_setup
+
+            def ps_then_start_recording(block: bytes) -> None:
+                real_ps(block)
+                port.recording = True
+
+            monkeypatch.setattr(meter._link, "program_setup", ps_then_start_recording)
+
+            out = tmp_path / "c2_rec"
+            lines = mod.write_and_check(
+                meter, out, node_id, [("first", v1), ("second", v2)], ignore=set(), screenshot=False
+            )
+            assert len(lines) == 1
+            assert len(port.ps_blocks) == 1  # only the edited PS, no restore PS sent
+            assert lines[0]["restored"] is False
+            assert "restore blocked: recording" in lines[0]["restore_outcome"]
+            assert lines[0]["backup"]
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_and_check_holds_meter_per_value(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_i1_hold")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+            v2 = bytes([(orig_nodes[node_id][0] ^ 0x02)]) + orig_nodes[node_id][1:]
+
+            outer_events: list[str] = []
+            depth = 0
+            real_hold = meter.hold
+
+            from contextlib import contextmanager
+
+            @contextmanager
+            def spy_hold(wait_s=None):
+                nonlocal depth
+                if depth == 0:
+                    outer_events.append("enter")
+                depth += 1
+                try:
+                    with real_hold(wait_s):
+                        yield
+                finally:
+                    depth -= 1
+                    if depth == 0:
+                        outer_events.append("exit")
+
+            monkeypatch.setattr(meter, "hold", spy_hold)
+
+            real_ps = meter._link.program_setup
+
+            def check_held_ps(block: bytes) -> None:
+                assert depth >= 1, "PS must run inside meter.hold()"
+                return real_ps(block)
+
+            monkeypatch.setattr(meter._link, "program_setup", check_held_ps)
+
+            out = tmp_path / "i1_hold"
+            lines = mod.write_and_check(
+                meter, out, node_id, [("v1", v1), ("v2", v2)], ignore=set(), screenshot=False
+            )
+            assert len(lines) == 2
+            assert outer_events == ["enter", "exit", "enter", "exit"]
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_watch_command_stream_is_strictly_readonly_including_refused_qs(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_i2_watch")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = next(nid for nid in orig_nodes if nid not in (130, 140) and len(orig_nodes[nid]) >= 1)
+            new_val = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+
+            real_execute = port._execute
+            qs_count = 0
+
+            def refuse_second_qs(name: str, argument: str) -> bytes:
+                nonlocal qs_count
+                if name == "QS":
+                    qs_count += 1
+                    if qs_count == 2:
+                        raise _Rejected(1, 0)
+                return real_execute(name, argument)
+
+            monkeypatch.setattr(port, "_execute", refuse_second_qs)
+
+            polls = 0
+
+            def fake_sleep(_seconds: float) -> None:
+                nonlocal polls
+                polls += 1
+                if polls == 2:
+                    port.setup = edit_setup(port.setup, {node_id: new_val})
+                elif polls >= 3:
+                    raise KeyboardInterrupt
+
+            out = tmp_path / "i2_watch"
+            mod.watch(meter, out, period_s=0.01, label=lambda: "after_refusal", sleep=fake_sleep)
+            assert len(list(out.glob("*.bin"))) == 2
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+    assert "ST" in port.commands
+    assert sum(1 for c in port.commands if c == "QS") >= 3
+    for cmd in port.commands:
+        allowed = (
+            cmd in {"ID", "CV", "IS", "QS", "QS 0", "ST"}
+            or re.fullmatch(r"PC \d+", cmd) is not None
+        )
+        assert allowed, f"disallowed command sent during watch session: {cmd!r}"
+
+
+def test_write_and_check_123_always_ignores_17_and_27(tmp_path: Path):
+    mod = _load_tool()
+    svc, port = _start_service_for_123("scope")
+    try:
+        meter = Fluke123.connect("fluke123", name="test_i3_123")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+
+            out = tmp_path / "i3_123"
+            lines = mod.write_and_check(
+                meter, out, node_id, [("step1", v1)], ignore=set(), screenshot=False
+            )
+            assert len(lines) == 1
+            assert "surprise" not in lines[0]
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_reusing_output_dir_preserves_all_files_and_links_jsonl(tmp_path: Path):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_i4_reuse")
+        try:
+            orig_nodes = {n.id: n.data for n in parse_setup(port.setup)}
+            node_id = 14
+            v1 = bytes([(orig_nodes[node_id][0] ^ 0x01)]) + orig_nodes[node_id][1:]
+            v2 = bytes([(orig_nodes[node_id][0] ^ 0x02)]) + orig_nodes[node_id][1:]
+
+            out = tmp_path / "reuse_write"
+            mod.write_and_check(meter, out, node_id, [("same", v1)], ignore=set(), screenshot=True)
+            mod.write_and_check(meter, out, node_id, [("same", v2)], ignore=set(), screenshot=True)
+
+            assert len(list(out.glob("*.fluke-setup.json"))) == 2
+            assert len(list(out.glob("*_readback.bin"))) == 2
+            assert len(list(out.glob("*.png"))) == 2
+            jsonl = [json.loads(line) for line in (out / "write.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(jsonl) == 2
+            assert jsonl[0]["backup"] != jsonl[1]["backup"]
+            assert jsonl[0]["readback"] != jsonl[1]["readback"]
+            assert jsonl[0]["screenshot"] != jsonl[1]["screenshot"]
+            for row in jsonl:
+                assert (out / row["backup"]).is_file()
+                assert (out / row["readback"]).is_file()
+                assert (out / row["screenshot"]).is_file()
+
+            watch_out = tmp_path / "reuse_watch"
+            for run_idx in range(2):
+                polls = 0
+
+                def fake_sleep(_seconds: float, _run=run_idx) -> None:
+                    nonlocal polls
+                    polls += 1
+                    if polls == 1:
+                        val = bytes([(orig_nodes[node_id][0] ^ (0x10 + _run))]) + orig_nodes[node_id][1:]
+                        port.setup = edit_setup(port.setup, {node_id: val})
+                    elif polls >= 2:
+                        raise KeyboardInterrupt
+
+                mod.watch(meter, watch_out, period_s=0.01, label=lambda: "same", sleep=fake_sleep)
+
+            assert len(list(watch_out.glob("*_baseline.bin"))) == 2
+            assert len(list(watch_out.glob("*_same.bin"))) == 2
+            watch_jsonl = [json.loads(line) for line in (watch_out / "watch.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert len(watch_jsonl) == 2
+            assert watch_jsonl[0]["file"] != watch_jsonl[1]["file"]
+            assert all((watch_out / row["file"]).is_file() for row in watch_jsonl)
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_cli_invalid_ignore_and_forbid_exit_2_without_connecting(tmp_path: Path, monkeypatch):
+    mod = _load_tool()
+
+    def fail_open(**kwargs):
+        raise AssertionError("_open_meter should not be called on invalid args")
+
+    monkeypatch.setattr(mod, "_open_meter", fail_open)
+
+    with pytest.raises(SystemExit) as exc1:
+        mod.main(["watch", "--instrument", "fluke199c", "--out", str(tmp_path), "--ignore", "14,bad"])
+    assert exc1.value.code == 2
+
+    with pytest.raises(SystemExit) as exc2:
+        mod.main([
+            "write", "--instrument", "fluke199c", "--out", str(tmp_path),
+            "--node", "14", "--value", "v1=01", "--forbid", "130,bad", "--yes-write",
+        ])
+    assert exc2.value.code == 2
