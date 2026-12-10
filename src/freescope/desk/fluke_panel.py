@@ -811,7 +811,7 @@ class FlukePanel(QWidget):
         self._paint_status()
         self._paint_controls()              # the status row too: it shows the failure it has just lost
 
-    @Slot(dict)
+    @Slot(object)
     def _on_settings(self, settings: dict) -> None:
         if not self.model.decodable_setup:
             # this meter's setup is not decoded, so there is nothing to show as decoded: a 123's table

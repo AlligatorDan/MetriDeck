@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 
@@ -120,8 +121,9 @@ def parse_value(setting: WritableSetting, text: str, current: dict[str, str]) ->
             val = Decimal(match.group(1))
         except InvalidOperation as e:
             raise ValueError(f"invalid value {text!r} for {setting.name}") from e
-        picking_vals = {Decimal(v.removesuffix(" div").strip()) for v in valid}
-        if val < low or val > high or (val not in picking_vals and (val - low) % step != 0):
+        picking_vals = {Fraction(Decimal(v.removesuffix(" div").strip())) for v in valid}
+        val_f, low_f, step_f = Fraction(val), Fraction(low), Fraction(step)
+        if val < low or val > high or (val_f not in picking_vals and (val_f - low_f) % step_f != 0):
             raise ValueError(
                 f"value {text!r} out of range or off grid for {setting.name}; "
                 f"must be {low}..{high} div in {step} div steps (choices: {', '.join(valid)})"

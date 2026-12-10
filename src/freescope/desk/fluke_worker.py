@@ -189,7 +189,7 @@ class FlukeWorker(QObject):
     busy = Signal(bool)
     failed = Signal(str)
     identity = Signal(str)
-    settings = Signal(dict)                  # the meter's settings, as its panel shows them
+    settings = Signal(object)                # the meter's settings, as its panel shows them
     setup_block = Signal(object)             # the raw setup block (Plan 1 `SetupBlock`)
     readings = Signal(dict)
     reading_info = Signal(dict)              # for a meter that names its readings by slot: {name: (source, unit)}

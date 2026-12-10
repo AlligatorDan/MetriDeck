@@ -115,7 +115,7 @@ def test_the_199c_panel_shows_two_readings_and_its_decoded_settings(qtbot, rig):
     expected = decode_settings(port.setup)
     actual = panel.setting_values()
     assert len(actual) == 17
-    assert actual == expected
+    assert list(actual.items()) == list(expected.items())
     assert panel.last_failure is None
 
 
@@ -550,7 +550,7 @@ def test_a_refresh_on_a_199c_that_stops_recording_reads_its_settings_again(qtbot
     expected = decode_settings(port.setup)
     actual = panel.setting_values()
     assert len(actual) == 17
-    assert actual == expected
+    assert list(actual.items()) == list(expected.items())
 
 
 # ---- an override held while the consent question is open (final review I2, ruling I2) ------------------------
