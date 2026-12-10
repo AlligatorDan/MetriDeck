@@ -10,29 +10,15 @@ from __future__ import annotations
 from decimal import Decimal
 
 from .codec import parse_setup
+from .units import _TIME_UNITS, _VOLT_UNITS, _eng, _unknown
+from .writable import WritableSetting
 
 _PROBE = {0x01: ("1:1", 1), 0x03: ("10:1", 10)}
 _RANGE_MANTISSA = {0x04: Decimal("0.5"), 0x08: Decimal(1), 0x10: Decimal(2)}
 _VOLTS = 0x01                                   # node 12, byte 1 (0x03 is ohms)
 # Bench-mapped 2026-12-02 (docs/hardware-notes.md, F5b): 252 signed big-endian counts per vertical division.
 POSITION_COUNTS_PER_DIV = 252
-
-
-def _unknown(data: bytes) -> str:
-    return f"unknown (0x{data.hex()})"
-
-
-def _eng(value: Decimal, units: list[tuple[str, str]]) -> str:
-    """`value` with the largest unit it reaches, e.g. 0.0005 -> "500 mV"; `units` run from the
-    largest, as (unit, size) pairs. Decimal keeps 0.5 x 10 exactly 5."""
-    for unit, size in units:
-        if value >= Decimal(size) or (unit, size) == units[-1]:
-            return f"{format((value / Decimal(size)).normalize(), 'f')} {unit}"
-    raise AssertionError("unreachable")        # pragma: no cover
-
-
-_VOLT_UNITS = [("V", "1"), ("mV", "0.001"), ("µV", "0.000001")]
-_TIME_UNITS = [("s", "1"), ("ms", "0.001"), ("µs", "0.000001"), ("ns", "0.000000001")]
+WRITABLE_123: dict[str, WritableSetting] = {}
 
 
 def _signed(byte: int) -> int:

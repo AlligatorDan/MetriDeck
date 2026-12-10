@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from freescope.errors import FlukeError, FlukeRejected, Preempted, RecordingWouldStop
+from freescope.errors import FlukeError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ScopeTimeout
 from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import edit_setup, parse_setup
+from freescope.instruments.fluke.codec import SetupNode, build_setup, edit_setup, parse_setup
 from freescope.instruments.fluke.link import SerialLink
 from freescope.instruments.fluke.profiles import PROFILE_199C
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
@@ -90,6 +90,8 @@ def test_parse_value_refuses_unverified():
         parse_value(WRITABLE_199C["A range"], "1 mV/div", {"A probe": "1:1"})
     with pytest.raises(ValueError):
         parse_value(WRITABLE_199C["A position"], "0.05", {})
+    with pytest.raises(ValueError):
+        parse_value(WRITABLE_199C["A position"], "0.501", {})
     with pytest.raises(ValueError):
         parse_value(WRITABLE_199C["A position"], "5", {})
 
@@ -359,8 +361,151 @@ def test_lost_hold_after_ps_says_unverified(tmp_path, monkeypatch):
         svc.stop()
 
 
-def test_123_has_no_writable_settings_yet():
+def test_123_has_no_writable_settings_yet(tmp_path):
     with Fluke123.open(None, fake=True) as meter:
         assert meter.writable_settings() == {}
         with pytest.raises(FlukeError):
-            meter.set_settings({"Timebase": "500 µs/div"}, backup_dir=None)
+            meter.set_settings({"Timebase": "500 µs/div"}, backup_dir=tmp_path)
+
+
+def test_set_refuses_without_backup_dir(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_no_backup_dir")
+        try:
+            port.log.clear()
+            with pytest.raises(FlukeError, match="backup"):
+                meter.set_settings({"Timebase": "200us"}, backup_dir=None)  # type: ignore[arg-type]
+            assert "QS" not in port.log
+            assert "PS" not in port.log
+            assert list(tmp_path.iterdir()) == []
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_refused_when_auto_node_missing(tmp_path):
+    without_auto = build_setup([n for n in parse_setup(MANUAL_199C_RAW) if n.id != 115])
+    svc, port = _start_service_for_199c("scope", without_auto)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_missing_auto")
+        try:
+            port.log.clear()
+            with pytest.raises(FlukeError, match="Turn AUTO off on the meter"):
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            assert "PS" not in port.log
+            assert list(tmp_path.iterdir()) == []
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_writable_settings_with_non_voltage_probe(tmp_path):
+    # Node 11 = 0x0e (temperature probe 1 mV/C, as in test_setup_map_199c.py)
+    temp_probe_raw = edit_setup(MANUAL_199C_RAW, {11: b"\x0e"})
+    svc, port = _start_service_for_199c("scope", temp_probe_raw)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_temp_probe")
+        try:
+            ws = meter.writable_settings()
+            assert ws["A range"] == ()
+            assert len(ws["A probe"]) == 6
+            assert len(ws["B range"]) == 15
+            assert len(ws["Timebase"]) == 28
+            with pytest.raises(ValueError, match="A probe"):
+                meter.set_settings({"A range": "50 mV/div"}, backup_dir=tmp_path)
+            res = meter.set_settings({"A probe": "10:1", "A range": "500 mV/div"}, backup_dir=tmp_path)
+            assert res.settings["A probe"] == "10:1"
+            assert res.settings["A range"] == "500 mV/div"
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_ps_timeout_reports_uncertain_outcome_and_backup(tmp_path, monkeypatch):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_ps_timeout")
+        try:
+            cause = ScopeTimeout("PS timed out")
+            monkeypatch.setattr(meter._link, "program_setup", lambda raw: (_ for _ in ()).throw(cause))
+            with pytest.raises(FlukeError) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            assert "write outcome uncertain" in str(exc_info.value).lower()
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 1
+            assert str(backups[0]) in str(exc_info.value)
+            assert exc_info.value.__cause__ is cause
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_ack2_retry_check_qs_failure_reports_backup_and_cause(tmp_path, monkeypatch):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_ack2_qs_fail")
+        try:
+            monkeypatch.setattr(
+                meter._link,
+                "program_setup",
+                lambda raw: (_ for _ in ()).throw(FlukeRejected("PS", 2, 0, "not valid")),
+            )
+            real_setup = meter.setup
+            cause = ScopeTimeout("QS timed out")
+            calls = 0
+
+            def fail_second_qs(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise cause
+                return real_setup(*args, **kwargs)
+
+            monkeypatch.setattr(meter, "setup", fail_second_qs)
+            with pytest.raises(FlukeError) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            assert "write outcome uncertain" in str(exc_info.value).lower()
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 1
+            assert str(backups[0]) in str(exc_info.value)
+            assert exc_info.value.__cause__ is cause
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+@pytest.mark.parametrize("cause", [ScopeTimeout("QS timed out"), ProtocolError("bad checksum")])
+def test_set_final_readback_timeout_and_parse_error_say_unverified(tmp_path, monkeypatch, cause):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_readback_fail")
+        try:
+            real_setup = meter.setup
+            calls = 0
+
+            def fail_readback(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise cause
+                return real_setup(*args, **kwargs)
+
+            monkeypatch.setattr(meter, "setup", fail_readback)
+            with pytest.raises(FlukeError) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            msg = str(exc_info.value).lower()
+            assert "sent" in msg and "not verified" in msg
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 1
+            assert str(backups[0]) in str(exc_info.value)
+            assert exc_info.value.__cause__ is cause
+        finally:
+            meter.close()
+    finally:
+        svc.stop()

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from ...errors import FlukeError
-from .setup_map_123 import _VOLT_UNITS, _eng
+from .units import _VOLT_UNITS, _eng
 
 _SI_PREFIXES: dict[str, Decimal] = {
     "k": Decimal("1000"),
@@ -72,20 +72,26 @@ def format_divs(divs: Decimal) -> str:
     return f"{rounded:+.2f} div"
 
 
-def _probe_factor(probe_text: str | None, setting: WritableSetting) -> int:
+def _probe_factor(probe_text: str | None) -> int | None:
     if not probe_text or ":" not in probe_text:
-        raise ValueError(f"cannot determine probe factor for {setting.name} from {probe_text!r}")
+        return None
     left, _, right = probe_text.partition(":")
     if not left.isdigit() or right != "1":
-        raise ValueError(f"cannot determine probe factor for {setting.name} from {probe_text!r}")
+        return None
     return int(left)
 
 
 def choices(setting: WritableSetting, current: dict[str, str]) -> tuple[str, ...]:
-    """The allowed picking choices for `setting`, rescaled by the current probe factor when `probe_of` is set."""
+    """The allowed picking choices for `setting`, rescaled by the current probe factor when `probe_of` is set.
+
+    When `probe_of` is set and the current probe is missing or not a known voltage ratio (e.g. a current or
+    temperature probe), returns `()` so discovery for the rest of the meter still succeeds.
+    """
     if setting.probe_of is None:
         return setting.values
-    factor = _probe_factor(current.get(setting.probe_of), setting)
+    factor = _probe_factor(current.get(setting.probe_of))
+    if factor is None:
+        return ()
     scaled: list[str] = []
     for text in setting.values:
         parsed = parse_unit_value(text)
@@ -99,6 +105,8 @@ def parse_value(setting: WritableSetting, text: str, current: dict[str, str]) ->
     """Validate and canonicalize a user-supplied value for `setting`."""
     stripped = text.strip()
     valid = choices(setting, current)
+    if setting.probe_of is not None and not valid:
+        raise ValueError(f"cannot set {setting.name}: {setting.probe_of} is {current.get(setting.probe_of)!r}")
 
     if setting.grid is not None:
         low, high, step = setting.grid
@@ -112,13 +120,13 @@ def parse_value(setting: WritableSetting, text: str, current: dict[str, str]) ->
             val = Decimal(match.group(1))
         except InvalidOperation as e:
             raise ValueError(f"invalid value {text!r} for {setting.name}") from e
-        canonical = format_divs(val)
-        if val < low or val > high or (canonical not in valid and (val - low) % step != 0):
+        picking_vals = {Decimal(v.removesuffix(" div").strip()) for v in valid}
+        if val < low or val > high or (val not in picking_vals and (val - low) % step != 0):
             raise ValueError(
                 f"value {text!r} out of range or off grid for {setting.name}; "
                 f"must be {low}..{high} div in {step} div steps (choices: {', '.join(valid)})"
             )
-        return canonical
+        return format_divs(val)
 
     for choice in valid:
         if stripped.lower() == choice.lower():

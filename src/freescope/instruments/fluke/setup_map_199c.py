@@ -292,8 +292,8 @@ def _encode_trigger_mode(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]
 
 
 def write_blocker_199c(nodes: dict[int, bytes]) -> str | None:
-    """Refuse writes while AUTO is on (node 115 != 0x00)."""
-    if _AUTO_NODE in nodes and nodes[_AUTO_NODE] != b"\x00":
+    """Refuse writes unless AUTO is known to be off (node 115 present and equal to 0x00)."""
+    if nodes.get(_AUTO_NODE) != b"\x00":
         return AUTO_BLOCKER_MESSAGE
     return None
 

@@ -31,7 +31,7 @@ from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, Trac
                     parse_setup, png_bytes, sample_mask, setup_text, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
 from .profiles import SERIES_II_READING_SOURCES, FlukeProfile
-from .setup_map_123 import decode_positions, decode_scales, decode_settings
+from .setup_map_123 import WRITABLE_123, decode_positions, decode_scales, decode_settings
 from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
                              decode_scales as decode_scales_199c, decode_settings as decode_settings_199c,
                              write_blocker_199c)
@@ -108,7 +108,13 @@ class SetupMap:
 # is never a key). The 123's is decoded from the bench (`setup_map_123`) and the 199C's from its recorded replies
 # (`setup_map_199c`); a model with no map keeps its setup as it came, and is told so when its settings are asked for.
 _SETUP_MAPS: dict[str | None, SetupMap] = {
-    "123": SetupMap(decode_scales, decode_positions, decode_settings, dependent_nodes=frozenset({17, 27})),
+    "123": SetupMap(
+        decode_scales,
+        decode_positions,
+        decode_settings,
+        writable=WRITABLE_123,
+        dependent_nodes=frozenset({17, 27}),
+    ),
     "199c": SetupMap(
         decode_scales_199c,
         decode_positions_199c,
@@ -125,7 +131,7 @@ class SetResult:
     """The decoded settings read back after `set_settings()`, and the backup file written before `PS`."""
 
     settings: dict[str, str]
-    backup: Path | None
+    backup: Path
 
 
 @dataclass(frozen=True)
@@ -957,8 +963,10 @@ class FlukeScopeMeter:
         current = setup_map.settings(self.setup().raw)
         return {name: choices(setting, current) for name, setting in setup_map.writable.items()}
 
-    def set_settings(self, changes: dict[str, str], backup_dir: Path | None = None) -> SetResult:
+    def set_settings(self, changes: dict[str, str], backup_dir: Path) -> SetResult:
         """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""
+        if backup_dir is None:
+            raise FlukeError("a backup directory is required before writing settings")
         setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         if setup_map is None or not setup_map.writable:
             raise FlukeError(f"writing settings is not yet supported for {self.display_name}")
@@ -999,17 +1007,23 @@ class FlukeScopeMeter:
                     node_to_setting[node_id] = name
 
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
-            backup_path = self._write_backup(pre_block, backup_dir) if backup_dir is not None else None
+            backup_path = self._write_backup(pre_block, backup_dir)
 
             def _raise_with_backup(err: FlukeRejected) -> None:
-                note = f" (backup: {backup_path})" if backup_path is not None else ""
-                raise FlukeRejected(err.command, err.ack, err.error_word, f"{err.explanation}{note}") from err
+                raise FlukeRejected(err.command, err.ack, err.error_word, f"{err.explanation} (backup: {backup_path})") from err
+
+            def _raise_uncertain(err: BaseException, detail: str | None = None) -> None:
+                msg = detail or str(err)
+                raise FlukeError(f"write outcome uncertain ({msg}); backup: {backup_path}") from err
 
             try:
                 self._link.program_setup(edited_raw)
             except FlukeRejected as first_err:
                 if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map == "199c":
-                    check_nodes = {n.id: n.data for n in self.setup().nodes}
+                    try:
+                        check_nodes = {n.id: n.data for n in self.setup().nodes}
+                    except Exception as read_err:
+                        _raise_uncertain(read_err, f"PS rejected (acknowledge 2) and could not re-read setup: {read_err}")
                     ignored = setup_map.dependent_nodes
                     before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
                     after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
@@ -1018,16 +1032,21 @@ class FlukeScopeMeter:
                             self._link.program_setup(edited_raw)
                         except FlukeRejected as second_err:
                             _raise_with_backup(second_err)
+                        except Exception as link_err:
+                            _raise_uncertain(link_err)
                     else:
                         _raise_with_backup(first_err)
                 else:
                     _raise_with_backup(first_err)
+            except Exception as link_err:
+                _raise_uncertain(link_err)
 
             try:
                 post_block = self.setup()
             except Preempted as e:
-                note = f"; backup: {backup_path}" if backup_path is not None else ""
-                raise Preempted(f"the setup was sent, but could not be verified ({e}){note}", by=e.by) from e
+                raise Preempted(f"the setup was sent, but could not be verified ({e}); backup: {backup_path}", by=e.by) from e
+            except Exception as read_err:
+                raise FlukeError(f"the setup was sent, but not verified ({read_err}); backup: {backup_path}") from read_err
 
             post_nodes = {node.id: node.data for node in post_block.nodes}
             for node_id, expected in edited_nodes.items():
