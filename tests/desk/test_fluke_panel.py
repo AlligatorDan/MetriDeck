@@ -1681,24 +1681,39 @@ def test_a_read_back_shows_its_unit_and_never_a_bare_number(qtbot, library):
 def test_the_two_forms_size_their_fields_alike(qtbot, library, tmp_path):
     """I1: in real windows of the same size with no forced widget widths, the two pages' production setup
     columns and fields are the same width."""
+    from PySide6.QtGui import QFont, QFontDatabase
     from PySide6.QtWidgets import QSplitter
     from freescope.desk import setup_form as sf
     from freescope.desk.capture_tab import CaptureTab
-    hantek = CaptureTab(_HantekStub(), Library(tmp_path / "library"), lambda _w: None, lambda _w: None)
-    qtbot.addWidget(hantek)
-    panel, _ = build_199c(qtbot, library)
-    hantek.resize(1280, 900)
-    panel.resize(1280, 900)
-    hantek.show()
-    panel.show()
-    qtbot.waitExposed(hantek)
-    qtbot.waitExposed(panel)
-    for _ in range(10):
-        QApplication.processEvents()
+    app = QApplication.instance()
+    prev_font = app.font()
+    changed_font = False
+    if not QFontDatabase.families():
+        fonts = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
+        if (fonts / "segoeui.ttf").is_file() and QFontDatabase.addApplicationFont(str(fonts / "segoeui.ttf")) >= 0:
+            app.setFont(QFont("Segoe UI", 9))
+            changed_font = True
+    try:
+        hantek = CaptureTab(_HantekStub(), Library(tmp_path / "library"), lambda _w: None, lambda _w: None)
+        qtbot.addWidget(hantek)
+        panel, _ = build_199c(qtbot, library)
+        hantek.resize(1280, 900)
+        panel.resize(1280, 900)
+        hantek.show()
+        panel.show()
+        qtbot.waitExposed(hantek)
+        qtbot.waitExposed(panel)
+        for _ in range(10):
+            QApplication.processEvents()
 
-    hantek_splitter = hantek.findChild(QSplitter)
-    assert hantek_splitter is not None
-    assert hantek_splitter.sizes()[0] == panel.splitter.sizes()[0] == sf.SETUP_COLUMN_W
+        hantek_splitter = hantek.findChild(QSplitter)
+        assert hantek_splitter is not None
+        assert hantek_splitter.sizes()[0] == panel.splitter.sizes()[0] == sf.SETUP_COLUMN_W
+        assert hantek.settings_box.width() == panel.settings_form.width()
+        assert hantek.vdiv_edits[1].width() == panel.form_controls["A range"].width()
+    finally:
+        if changed_font:
+            app.setFont(prev_font)
 
 
 class _HantekStub(QObject):
@@ -2125,3 +2140,69 @@ def test_the_table_shows_only_what_the_form_does_not(qtbot, library):
     assert "Timebase 1 ms/div" in panel.bench_summary()         # and the bench summary reads all of it
     worker.settings.emit(dict(SETTINGS_199C, **{"Reading 1": "V dc"}))
     assert panel.setting_values() == {"Reading 1": "V dc"}
+
+
+def test_pending_probe_scales_vdiv_for_pending_level_n5(qtbot, library):
+    """R7-12 (N5): at 500 mV/div and 1:1, queue A probe 10:1 and Level 1 V behind another write.
+    The resulting V/div is 5 V/div, so the write sends '+0.20 div'."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")                 # write 1 inflight
+    pick(panel.form_controls["A probe"], "10")                    # pending probe -> 10:1 (500 mV * 10 = 5 V/div)
+    type_step(panel.form_controls["Trigger level"], "1 V")        # Level 1 V at resulting 5 V/div -> +0.20 div
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2
+    assert "('A probe', '10:1')" in sets[1]
+    assert "('Trigger level', '+0.20 div')" in sets[1]
+
+
+def test_typed_range_snaps_to_pending_probe_choices_n6(qtbot, library):
+    """R7-12 (N6): typing 30 mV in A range with 10:1 probe pending snaps to the 10:1 list, giving 20 mV/div."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")                 # write 1 inflight
+    pick(panel.form_controls["A probe"], "10")                    # pending probe -> 10:1
+    type_step(panel.form_controls["A range"], "30 mV")            # typed (picked=False) -> snaps to 20 mV/div
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2
+    assert "('A probe', '10:1')" in sets[1]
+    assert "('A range', '20 mV/div')" in sets[1]
+
+
+def test_extreme_position_is_refused_without_exception(qtbot, library):
+    """R7-13 (N7): '1e999999 div' in Position is refused with a status message, no write, no exception."""
+    panel, worker = build_199c(qtbot, library)
+    before = [c for c in worker.calls if c.startswith("set_settings")]
+    type_step(panel.form_controls["A position"], "1e999999 div")
+    after = [c for c in worker.calls if c.startswith("set_settings")]
+    assert after == before
+    assert panel.status_row.label.text() != ""
+
+
+def test_huge_level_queued_behind_write_is_dropped_at_dispatch(qtbot, library):
+    """R7-13 (N7): a huge Level value queued behind a write is dropped with a status message at dispatch,
+    and the rest of the batch is still sent."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")                 # write 1 inflight
+    pick(panel.form_controls["A coupling"], "AC")
+    panel._pick("Trigger level", "1e999999 V", panel.form_controls["Trigger level"], picked=False)
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2
+    assert sets[1] == "set_settings [('A coupling', 'AC')]"
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A coupling": "AC"}), "backup", 2)
+    assert "Trigger level" in panel.status_row.label.text()
+
+
+def test_cleared_vdiv_field_is_refused_and_restored(qtbot, library):
+    """R7-13: clearing V/div is refused, nothing is sent, the status row says why, and the field shows
+    the last read-back value again."""
+    panel, worker = build_199c(qtbot, library)
+    vdiv = panel.form_controls["A range"]
+    assert vdiv.text() == "500 mV"
+    before = [c for c in worker.calls if c.startswith("set_settings")]
+    type_step(vdiv, "")
+    after = [c for c in worker.calls if c.startswith("set_settings")]
+    assert after == before
+    assert vdiv.text() == "500 mV"
+    assert panel.status_row.label.text() != ""

@@ -473,10 +473,7 @@ class CaptureTab(QWidget):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.addWidget(bar)
         rl.addWidget(self.view, 1)
-        scroll = QScrollArea()
-        scroll.setObjectName("scopeSetupScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(panel)
+        scroll = setup_form.scroll_column(panel, object_name="scopeSetupScroll")
         split = setup_form.split(scroll, right)
         QHBoxLayout(self).addWidget(split)
 

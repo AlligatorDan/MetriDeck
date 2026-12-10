@@ -190,3 +190,32 @@ def test_parse_field_rejects_wrong_unit_non_finite_and_garbage(text, unit):
     """R7-10: wrong unit, NaN, inf, empty text and non-numbers raise ValueError."""
     with pytest.raises(ValueError):
         sf.parse_field(text, unit)
+
+
+@pytest.mark.parametrize("text, unit, grid", [
+    ("1e999999 div", "div", Decimal("0.04")),
+    ("1e9999999999 V", "V", None),
+    ("1e7 V", "V", None),
+    ("-2e6 V", "V", None),
+    ("1e-13 V", "V", None),
+    ("1e-4 nV", "V", None),
+    ("1e4 kV", "V", None),
+])
+def test_parse_field_catches_decimal_exceptions_and_enforces_range(text, unit, grid):
+    """R7-13 (N7): DecimalException (Overflow, InvalidOperation, ...) and magnitudes outside
+    [1e-12, 1e6] base units raise ValueError instead of DecimalException."""
+    with pytest.raises(ValueError):
+        sf.parse_field(text, unit, grid=grid)
+
+
+@pytest.mark.parametrize("text, unit, expected", [
+    ("0", "V", Decimal("0")),
+    ("0 V", "V", Decimal("0")),
+    ("0 div", "div", Decimal("0")),
+    ("0.0 mV", "V", Decimal("0")),
+    ("1e6 V", "V", Decimal("1e6")),
+    ("1e-12 V", "V", Decimal("1e-12")),
+])
+def test_parse_field_allows_exact_zero_and_boundary_magnitudes(text, unit, expected):
+    """R7-13: exact zero and boundary values [1e-12, 1e6] are accepted."""
+    assert sf.parse_field(text, unit) == expected

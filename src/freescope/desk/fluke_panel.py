@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
@@ -358,10 +358,7 @@ class FlukePanel(QWidget):
             controls.addStretch(1)      # no settings table to fill the column: the spare room goes below the controls
         box = QWidget()
         box.setLayout(controls)
-        scroll = QScrollArea()
-        scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(box)
+        scroll = setup_form.scroll_column(box)
         self.scroll = scroll
 
         self.view = WaveformView()
@@ -1284,10 +1281,19 @@ class FlukePanel(QWidget):
         except ValueError:
             return None
 
+    @staticmethod
+    def _probe_factor(probe: str) -> Decimal | None:
+        head = probe.split(":", 1)[0].strip()
+        try:
+            val = Decimal(head)
+        except DecimalException:
+            return None
+        return val if val.is_finite() and val > 0 else None
+
     def _resolve_batch(self, pending: dict[str, tuple[str, QWidget, bool]]) -> tuple[dict[str, str], dict[str, QWidget]]:
-        """Resolve display intents in driver order against the latest read-back (R7-9):
-        1. probes (and independent settings); 2. Timebase; 3. ranges using resulting probe;
-        4. source; 5. Level using resulting source and its resulting V/div."""
+        """Resolve display intents in driver order against the latest read-back (R7-9, R7-12, R7-13):
+        1. probes (and independent settings); 2. Timebase; 3. ranges using resulting probe (and scaling
+        unchanged ranges); 4. source; 5. Level using resulting source and its resulting V/div."""
         effective = dict(self._settings)
         changes: dict[str, str] = {}
         widgets: dict[str, QWidget] = {}
@@ -1322,8 +1328,12 @@ class FlukePanel(QWidget):
         for name in ("A position", "B position"):
             if name in pending:
                 intent, widget, _picked = pending[name]
-                divs = setup_form.parse_field(intent, "div", grid=DIV_GRID)
-                canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
+                try:
+                    divs = setup_form.parse_field(intent, "div", grid=DIV_GRID)
+                    canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
+                except (ValueError, DecimalException) as exc:
+                    dropped.append(f"{name}: {exc}")
+                    continue
                 effective[name] = canonical
                 changes[name] = canonical
                 widgets[name] = widget
@@ -1335,49 +1345,82 @@ class FlukePanel(QWidget):
             if not choices:
                 dropped.append("Timebase: the meter has not said which steps it offers yet")
             else:
-                step_map = [(self._choice_decimal(c, "s"), c) for c in choices]
-                step_vals = [d for d, _c in step_map if d is not None]
-                snapped = setup_form.parse_field(intent, "s", steps=step_vals)
-                canonical = next(c for d, c in step_map if d == snapped)
-                effective["Timebase"] = canonical
-                changes["Timebase"] = canonical
-                widgets["Timebase"] = widget
+                try:
+                    step_map = [(self._choice_decimal(c, "s"), c) for c in choices]
+                    step_vals = [d for d, _c in step_map if d is not None]
+                    snapped = setup_form.parse_field(intent, "s", steps=step_vals)
+                    canonical = next(c for d, c in step_map if d == snapped)
+                except (ValueError, DecimalException, StopIteration) as exc:
+                    dropped.append(f"Timebase: {exc}")
+                else:
+                    effective["Timebase"] = canonical
+                    changes["Timebase"] = canonical
+                    widgets["Timebase"] = widget
         if "Trigger position" in pending:
             intent, widget, _picked = pending["Trigger position"]
-            divs = setup_form.parse_field(intent, "div", grid=DIV_GRID)
-            canonical = format_divs(max(Decimal("-12"), min(Decimal("1000"), divs)))
-            effective["Trigger position"] = canonical
-            changes["Trigger position"] = canonical
-            widgets["Trigger position"] = widget
+            try:
+                divs = setup_form.parse_field(intent, "div", grid=DIV_GRID)
+                canonical = format_divs(max(Decimal("-12"), min(Decimal("1000"), divs)))
+            except (ValueError, DecimalException) as exc:
+                dropped.append(f"Trigger position: {exc}")
+            else:
+                effective["Trigger position"] = canonical
+                changes["Trigger position"] = canonical
+                widgets["Trigger position"] = widget
 
-        # 3. Ranges, using the batch's resulting probe
+        # 3. Ranges, using the batch's resulting probe (R7-12)
         fresh = writable_choices(self.config.model, effective)
         effective_choices = fresh if fresh else self._writable
+        resulting_vdiv: dict[str, Decimal | None] = {}
         for letter in ("A", "B"):
             name = f"{letter} range"
             if name not in pending:
+                base_vdiv = self._choice_decimal(self._settings.get(name, ""), "V")
+                old_f = self._probe_factor(self._settings.get(f"{letter} probe", ""))
+                new_f = self._probe_factor(effective.get(f"{letter} probe", ""))
+                if base_vdiv is not None and old_f is not None and new_f is not None and new_f != old_f:
+                    try:
+                        scaled = base_vdiv * (new_f / old_f)
+                    except DecimalException:
+                        scaled = base_vdiv
+                    resulting_vdiv[letter] = scaled
+                    choices = effective_choices.get(name, ())
+                    matched = next((c for c in choices if self._choice_decimal(c, "V") == scaled), None)
+                    if matched is not None:
+                        effective[name] = matched
+                else:
+                    resulting_vdiv[letter] = self._choice_decimal(effective.get(name, ""), "V")
                 continue
+
             intent, widget, picked = pending[name]
             choices = effective_choices.get(name, ())
             if not choices:
                 dropped.append(f"{name}: the meter has not said which steps it offers yet")
+                resulting_vdiv[letter] = self._choice_decimal(effective.get(name, ""), "V")
                 continue
-            step_map = [(self._choice_decimal(c, "V"), c) for c in choices]
-            step_vals = [d for d, _c in step_map if d is not None]
-            val = setup_form.parse_field(intent, "V")
-            probe_changed = f"{letter} probe" in changes
-            if picked or probe_changed:
-                canonical = next((c for d, c in step_map if d == val), None)
-                if canonical is None:
-                    dropped.append(f"{name} {intent!r} is not a verified choice at probe "
-                                   f"{effective.get(f'{letter} probe', '')}")
-                    continue
-            else:
-                snapped = setup_form.parse_field(intent, "V", steps=step_vals)
-                canonical = next(c for d, c in step_map if d == snapped)
+            try:
+                step_map = [(self._choice_decimal(c, "V"), c) for c in choices]
+                step_vals = [d for d, _c in step_map if d is not None]
+                val = setup_form.parse_field(intent, "V")
+                if picked:
+                    canonical = next((c for d, c in step_map if d == val), None)
+                    if canonical is None:
+                        dropped.append(f"{name} {intent!r} is not a verified choice at probe "
+                                       f"{effective.get(f'{letter} probe', '')}")
+                        resulting_vdiv[letter] = self._choice_decimal(effective.get(name, ""), "V")
+                        continue
+                    resolved_val = val
+                else:
+                    resolved_val = setup_form.parse_field(intent, "V", steps=step_vals)
+                    canonical = next(c for d, c in step_map if d == resolved_val)
+            except (ValueError, DecimalException, StopIteration) as exc:
+                dropped.append(f"{name}: {exc}")
+                resulting_vdiv[letter] = self._choice_decimal(effective.get(name, ""), "V")
+                continue
             effective[name] = canonical
             changes[name] = canonical
             widgets[name] = widget
+            resulting_vdiv[letter] = resolved_val
 
         # 4. Source
         if "Trigger source" in pending:
@@ -1393,16 +1436,22 @@ class FlukePanel(QWidget):
             if src not in ("A", "B"):
                 dropped.append(f"Trigger level {intent!r} was dropped because Trigger source is {src}")
             else:
-                volts_per_div = self._choice_decimal(effective.get(f"{src} range", ""), "V")
+                volts_per_div = resulting_vdiv.get(src)
+                if volts_per_div is None:
+                    volts_per_div = self._choice_decimal(effective.get(f"{src} range", ""), "V")
                 if volts_per_div is None or volts_per_div == 0:
                     dropped.append(f"Trigger level {intent!r} could not be converted (unknown {src} V/div)")
                 else:
-                    volts = setup_form.parse_field(intent, "V")
-                    divs = ((volts / volts_per_div) / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
-                    canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
-                    effective["Trigger level"] = canonical
-                    changes["Trigger level"] = canonical
-                    widgets["Trigger level"] = widget
+                    try:
+                        volts = setup_form.parse_field(intent, "V")
+                        divs = ((volts / volts_per_div) / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
+                        canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
+                    except (ValueError, DecimalException) as exc:
+                        dropped.append(f"Trigger level: {exc}")
+                    else:
+                        effective["Trigger level"] = canonical
+                        changes["Trigger level"] = canonical
+                        widgets["Trigger level"] = widget
 
         if dropped:
             self._form_error = "; ".join(dropped)
@@ -1449,13 +1498,15 @@ class FlukePanel(QWidget):
         self._rescale_form()
 
     def _commit_unit(self, e, name: str, unit: str) -> None:
-        """A V/div or s/div field (I5/R7-10): validated with `setup_form.parse_field`."""
+        """A V/div or s/div field (I5/R7-10/R7-13): validated with `setup_form.parse_field`."""
         text = e.text().strip()
-        if not text or text == e.shown:
+        if text == e.shown:
             return
         try:
             setup_form.parse_field(text, unit)
         except ValueError as exc:
+            if not text and e.shown:
+                e.setText(e.shown)
             self._refuse(e, str(exc))
             return
         if not self._writable.get(name, ()):
@@ -1465,27 +1516,31 @@ class FlukePanel(QWidget):
         self._pick(name, text, e, picked=getattr(e, "picked", False))
 
     def _commit_divs(self, e, name: str, low: Decimal = Decimal("-4"), high: Decimal = Decimal("4")) -> None:
-        """A division field (Position, Trigger position): validated with `setup_form.parse_field` (R7-10)."""
+        """A division field (Position, Trigger position): validated with `setup_form.parse_field` (R7-10/R7-13)."""
         text = e.text().strip()
-        if not text or text == e.shown:
+        if text == e.shown:
             return
         try:
             setup_form.parse_field(text, "div", grid=DIV_GRID)
         except ValueError as exc:
+            if not text and e.shown:
+                e.setText(e.shown)
             self._refuse(e, str(exc))
             return
         e.shown = text
         self._pick(name, text, e, picked=getattr(e, "picked", False))
 
     def _commit_level(self, e) -> None:
-        """The Level field, in volts (I5/R7-10): validated with `setup_form.parse_field`; conversion to
-        divisions happens at dispatch against the batch's resulting source and range (R7-9)."""
+        """The Level field, in volts (I5/R7-10/R7-13): validated with `setup_form.parse_field`; conversion to
+        divisions happens at dispatch against the batch's resulting source and range (R7-9/R7-12)."""
         text = e.text().strip()
-        if not text or text == e.shown:
+        if text == e.shown:
             return
         try:
             setup_form.parse_field(text, "V")
         except ValueError as exc:
+            if not text and e.shown:
+                e.setText(e.shown)
             self._refuse(e, str(exc))
             return
         if self._inflight is None and self._settings.get("Trigger source", "A") not in ("A", "B"):

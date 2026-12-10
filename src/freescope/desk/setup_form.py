@@ -3,16 +3,17 @@ channel-coloured group box. Moved out of `capture_tab` unchanged, so the Hantek 
 behaviour (its tests stay green) and the Fluke panel's settings form builds the same kind of controls."""
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 import re
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QComboBox, QFormLayout, QGroupBox, QLineEdit, QSplitter, QWidget
+from PySide6.QtWidgets import (QComboBox, QFormLayout, QGroupBox, QLineEdit, QScrollArea,
+                               QSizePolicy, QSplitter, QWidget)
 
 from . import colours
 from .quantities import eng  # quantities.eng, not units.format_eng: the Hantek's own formatting (µ, no-prefix units)
 
-SETUP_COLUMN_W = 340        # the setup column's width in px: both pages size their fields from it so the
+SETUP_COLUMN_W = 360        # the setup column's width in px: both pages size their fields from it so the
                             # two forms' columns are the same width side by side, and a Fluke column fits
                             # without a horizontal scrollbar (I1)
 PLAIN_UNITS = frozenset({"div"})     # a count, not a measured quantity: '0 div', never '0 mdiv'
@@ -25,13 +26,16 @@ SI_PREFIXES = {
     "n": Decimal("1e-9"),
 }
 _FIELD_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(.*?)\s*$")
+_MIN_MAG = Decimal("1e-12")
+_MAX_MAG = Decimal("1e6")
 
 
 def parse_field(text: str, unit: str, steps=None, grid=None) -> Decimal:
-    """Parse a typed field value using Decimal-only arithmetic (R7-10).
+    """Parse a typed field value using Decimal-only arithmetic (R7-10, R7-13).
 
     Accepts SI prefixes (m, u, µ, n, k) and an optional unit matching `unit` ('V', 's', or 'div').
-    Rejects wrong units, NaN, Inf, and empty text with a person-readable ValueError.
+    Rejects wrong units, NaN, Inf, empty text, DecimalException, and magnitudes outside [1e-12, 1e6]
+    in base units (except exact zero) with a person-readable ValueError.
     With `steps`, snaps to the nearest step; with `grid`, snaps to the grid (ROUND_HALF_UP).
     """
     raw = text.strip()
@@ -43,11 +47,12 @@ def parse_field(text: str, unit: str, steps=None, grid=None) -> Decimal:
     num_str, suffix = m.group(1), m.group(2)
     try:
         val = Decimal(num_str)
-    except InvalidOperation as exc:
+    except DecimalException as exc:
         raise ValueError(f"{raw!r} is not a valid {unit or 'number'} value") from exc
     if not val.is_finite():
         raise ValueError(f"{raw!r} is not a finite number")
 
+    scale = Decimal(1)
     if suffix:
         if unit in PLAIN_UNITS:
             if suffix.lower() != unit.lower():
@@ -61,16 +66,39 @@ def parse_field(text: str, unit: str, steps=None, grid=None) -> Decimal:
             scale = SI_PREFIXES[suffix[0]]
         else:
             raise ValueError(f"{raw!r} has the wrong unit; expected {unit or 'a plain number'}")
-        val = val * scale
 
-    if grid is not None:
-        g = grid if isinstance(grid, Decimal) else Decimal(str(grid))
-        val = (val / g).to_integral_value(rounding=ROUND_HALF_UP) * g
-    if steps is not None:
-        step_list = [s if isinstance(s, Decimal) else Decimal(str(s)) for s in steps]
-        if step_list:
-            val = min(step_list, key=lambda s: (abs(s - val), -abs(s)))
+    try:
+        if val != 0:
+            abs_val = abs(val)
+            if abs_val > _MAX_MAG / scale or abs_val < _MIN_MAG / scale:
+                raise ValueError(f"{raw!r} is outside the allowed range")
+        if scale != 1:
+            val = val * scale
+        if grid is not None:
+            g = grid if isinstance(grid, Decimal) else Decimal(str(grid))
+            val = (val / g).to_integral_value(rounding=ROUND_HALF_UP) * g
+        if steps is not None:
+            step_list = [s if isinstance(s, Decimal) else Decimal(str(s)) for s in steps]
+            if step_list:
+                val = min(step_list, key=lambda s: (abs(s - val), -abs(s)))
+    except DecimalException as exc:
+        raise ValueError(f"{raw!r} is not a valid {unit or 'number'} value") from exc
     return val
+
+
+def scroll_column(widget: QWidget, *, object_name: str = "") -> QScrollArea:
+    """Shared setup-column scroll container (I1): identical frame, margins, and scrollbar reservation so
+    both pages' forms and fields have the exact same width regardless of window height."""
+    if widget.layout() is not None:
+        widget.layout().setContentsMargins(6, 6, 6, 6)
+    scroll = QScrollArea()
+    if object_name:
+        scroll.setObjectName(object_name)
+    scroll.setFrameShape(QScrollArea.NoFrame)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(widget)
+    return scroll
 
 
 def split(left: QWidget, right: QWidget) -> QSplitter:
@@ -189,6 +217,8 @@ def edit(form: QFormLayout, label: str, unit: str = "", steps=None, *, commit):
         if unit:
             e.setPlaceholderText(unit)
     e.shown = ""                                # the text last shown from the scope (or sent)
+    e.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
     form.addRow(label, e)
     return e
 
@@ -200,5 +230,7 @@ def combo(form: QFormLayout, label: str, items, *, pick):
     c.addItems([str(i) for i in items])
     c.setCurrentIndex(-1)                   # blank until the scope's value is known
     c.activated.connect(lambda _i: pick(c))
+    c.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
     form.addRow(label, c)
     return c
