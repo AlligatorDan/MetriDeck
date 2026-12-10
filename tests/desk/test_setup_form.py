@@ -3,6 +3,7 @@ without changing either page's behaviour: the step field, the choice combo, the 
 channel-coloured group box."""
 from __future__ import annotations
 
+from decimal import Decimal
 import os
 
 import pytest
@@ -143,3 +144,49 @@ def test_combo_row_is_blank_until_a_pick(qtbot):
     c.setCurrentIndex(0)
     c.activated.emit(0)
     assert picks == ["DC"]
+
+
+@pytest.mark.parametrize("text, unit, steps, grid, expected", [
+    ("500 mV", "V", None, None, Decimal("0.5")),
+    ("0.36m", "V", None, None, Decimal("0.00036")),
+    ("200 µs", "s", None, None, Decimal("0.0002")),
+    ("200 us", "s", None, None, Decimal("0.0002")),
+    ("50 ns", "s", None, None, Decimal("5e-8")),
+    ("1.5 kV", "V", None, None, Decimal("1500")),
+    ("1.25", "div", None, Decimal("0.04"), Decimal("1.24")),
+    ("-0.18 div", "div", None, Decimal("0.04"), Decimal("-0.20")),
+    ("0.18", "div", None, Decimal("0.04"), Decimal("0.20")),
+    ("3 mV", "V", (Decimal("0.002"), Decimal("0.005")), None, Decimal("0.002")),
+    ("7 ns", "s", (Decimal("5e-9"), Decimal("1e-8")), None, Decimal("5e-9")),
+])
+def test_parse_field_accepts_si_units_and_snaps_with_decimal(text, unit, steps, grid, expected):
+    """R7-10: Decimal-only parsing, SI prefixes, matching unit, and ROUND_HALF_UP snapping."""
+    assert sf.parse_field(text, unit, steps=steps, grid=grid) == expected
+
+
+def test_parse_field_level_0_36m_at_2mv_div_rounds_half_up_to_0_20_div():
+    """R7-10: 0.36m at 2 mV/div is 0.18 div, halfway between 0.16 and 0.20; Decimal ROUND_HALF_UP gives +0.20 div."""
+    volts = sf.parse_field("0.36m", "V")
+    divs = volts / Decimal("0.002")
+    snapped = sf.parse_field(str(divs), "div", grid=Decimal("0.04"))
+    assert snapped == Decimal("0.20")
+
+
+@pytest.mark.parametrize("text, unit", [
+    ("1 s", "V"),
+    ("1 ms", "V"),
+    ("NaN", "V"),
+    ("nan", "div"),
+    ("inf", "s"),
+    ("-inf", "V"),
+    ("abc", "V"),
+    ("abc", "div"),
+    ("1 div", "V"),
+    ("1 V", "div"),
+    ("", "V"),
+    ("   ", "div"),
+])
+def test_parse_field_rejects_wrong_unit_non_finite_and_garbage(text, unit):
+    """R7-10: wrong unit, NaN, inf, empty text and non-numbers raise ValueError."""
+    with pytest.raises(ValueError):
+        sf.parse_field(text, unit)

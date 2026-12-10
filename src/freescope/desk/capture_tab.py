@@ -477,10 +477,7 @@ class CaptureTab(QWidget):
         scroll.setObjectName("scopeSetupScroll")
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(scroll)
-        split.addWidget(right)
-        split.setSizes([setup_form.SETUP_COLUMN_W, 880])     # the shared setup-column width (I1)
+        split = setup_form.split(scroll, right)
         QHBoxLayout(self).addWidget(split)
 
         self._update_estimate()

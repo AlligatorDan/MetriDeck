@@ -3,15 +3,85 @@ channel-coloured group box. Moved out of `capture_tab` unchanged, so the Hantek 
 behaviour (its tests stay green) and the Fluke panel's settings form builds the same kind of controls."""
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import re
+
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QComboBox, QFormLayout, QGroupBox, QLineEdit
+from PySide6.QtWidgets import QComboBox, QFormLayout, QGroupBox, QLineEdit, QSplitter, QWidget
 
 from . import colours
 from .quantities import eng  # quantities.eng, not units.format_eng: the Hantek's own formatting (µ, no-prefix units)
 
-SETUP_COLUMN_W = 320        # the setup column's width in px, the Hantek page's own: both pages size their
-                            # fields from it, so the two forms' controls are the same width side by side (I1)
+SETUP_COLUMN_W = 340        # the setup column's width in px: both pages size their fields from it so the
+                            # two forms' columns are the same width side by side, and a Fluke column fits
+                            # without a horizontal scrollbar (I1)
 PLAIN_UNITS = frozenset({"div"})     # a count, not a measured quantity: '0 div', never '0 mdiv'
+SI_PREFIXES = {
+    "k": Decimal("1e3"),
+    "m": Decimal("1e-3"),
+    "u": Decimal("1e-6"),
+    "µ": Decimal("1e-6"),
+    "\u03bc": Decimal("1e-6"),
+    "n": Decimal("1e-9"),
+}
+_FIELD_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(.*?)\s*$")
+
+
+def parse_field(text: str, unit: str, steps=None, grid=None) -> Decimal:
+    """Parse a typed field value using Decimal-only arithmetic (R7-10).
+
+    Accepts SI prefixes (m, u, µ, n, k) and an optional unit matching `unit` ('V', 's', or 'div').
+    Rejects wrong units, NaN, Inf, and empty text with a person-readable ValueError.
+    With `steps`, snaps to the nearest step; with `grid`, snaps to the grid (ROUND_HALF_UP).
+    """
+    raw = text.strip()
+    if not raw:
+        raise ValueError(f"Enter a number{f' in {unit}' if unit else ''}")
+    m = _FIELD_RE.match(raw)
+    if m is None:
+        raise ValueError(f"{raw!r} is not a valid {unit or 'number'} value")
+    num_str, suffix = m.group(1), m.group(2)
+    try:
+        val = Decimal(num_str)
+    except InvalidOperation as exc:
+        raise ValueError(f"{raw!r} is not a valid {unit or 'number'} value") from exc
+    if not val.is_finite():
+        raise ValueError(f"{raw!r} is not a finite number")
+
+    if suffix:
+        if unit in PLAIN_UNITS:
+            if suffix.lower() != unit.lower():
+                raise ValueError(f"{raw!r} has the wrong unit; expected {unit}")
+            scale = Decimal(1)
+        elif suffix in SI_PREFIXES:
+            scale = SI_PREFIXES[suffix]
+        elif unit and suffix.lower() == unit.lower():
+            scale = Decimal(1)
+        elif unit and len(suffix) >= 2 and suffix[0] in SI_PREFIXES and suffix[1:].lower() == unit.lower():
+            scale = SI_PREFIXES[suffix[0]]
+        else:
+            raise ValueError(f"{raw!r} has the wrong unit; expected {unit or 'a plain number'}")
+        val = val * scale
+
+    if grid is not None:
+        g = grid if isinstance(grid, Decimal) else Decimal(str(grid))
+        val = (val / g).to_integral_value(rounding=ROUND_HALF_UP) * g
+    if steps is not None:
+        step_list = [s if isinstance(s, Decimal) else Decimal(str(s)) for s in steps]
+        if step_list:
+            val = min(step_list, key=lambda s: (abs(s - val), -abs(s)))
+    return val
+
+
+def split(left: QWidget, right: QWidget) -> QSplitter:
+    """Horizontal splitter with the shared setup-column width on the left (I1)."""
+    s = QSplitter(Qt.Horizontal)
+    s.addWidget(left)
+    s.addWidget(right)
+    s.setStretchFactor(0, 0)
+    s.setStretchFactor(1, 1)
+    s.setSizes([SETUP_COLUMN_W, 880])
+    return s
 
 
 def show(value: float, unit: str) -> str:
@@ -108,9 +178,10 @@ def edit(form: QFormLayout, label: str, unit: str = "", steps=None, *, commit):
     `_edit` body, shared so the Fluke panel's form behaves the same. `commit` is called with the field."""
     if steps is not None:
         e = StepCombo(unit, steps)
+        e.picked = False
         e.editingFinished = e.lineEdit().editingFinished        # the QLineEdit interface (tests, callers)
-        e.lineEdit().editingFinished.connect(lambda: commit(e))
-        e.activated.connect(lambda _i: commit(e))
+        e.lineEdit().editingFinished.connect(lambda: (setattr(e, "picked", False), commit(e)))
+        e.activated.connect(lambda _i: (setattr(e, "picked", True), commit(e)))
     else:
         e = QLineEdit()
         e.unit = unit

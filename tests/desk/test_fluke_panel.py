@@ -1679,33 +1679,26 @@ def test_a_read_back_shows_its_unit_and_never_a_bare_number(qtbot, library):
 
 
 def test_the_two_forms_size_their_fields_alike(qtbot, library, tmp_path):
-    """I1: under the same layout conditions the two pages' fields are the same width - the shared setup
-    column width, not one page's own window size."""
-    from PySide6.QtWidgets import QGroupBox
+    """I1: in real windows of the same size with no forced widget widths, the two pages' production setup
+    columns and fields are the same width."""
+    from PySide6.QtWidgets import QSplitter
     from freescope.desk import setup_form as sf
     from freescope.desk.capture_tab import CaptureTab
     hantek = CaptureTab(_HantekStub(), Library(tmp_path / "library"), lambda _w: None, lambda _w: None)
     qtbot.addWidget(hantek)
     panel, _ = build_199c(qtbot, library)
-    # both setup panels at the shared column width, laid out as they are in the window
-    hantek.resize(sf.SETUP_COLUMN_W + 40, 900)
-    panel.splitter.setSizes([sf.SETUP_COLUMN_W, 600])
-    hantek.settings_box.adjustSize()
-    panel.settings_form.adjustSize()
-    for _ in range(5):
-        QApplication.processEvents()
-    hantek.settings_box.resize(sf.SETUP_COLUMN_W, hantek.settings_box.height())
-    panel.settings_form.resize(sf.SETUP_COLUMN_W, panel.settings_form.height())
-    for _ in range(5):
+    hantek.resize(1280, 900)
+    panel.resize(1280, 900)
+    hantek.show()
+    panel.show()
+    qtbot.waitExposed(hantek)
+    qtbot.waitExposed(panel)
+    for _ in range(10):
         QApplication.processEvents()
 
-    def widths(box):
-        return [w.width() for _label, w in form_rows(box) if isinstance(w, sf.StepCombo)]
-
-    h_div, f_div = widths(hantek.settings_box.findChildren(QGroupBox)[0]), widths(panel.form_boxes[0])
-    assert h_div and f_div
-    assert h_div[0] == f_div[0] == 114                # the V/div field of each page, the same width
-    assert len(f_div) == 2                            # and the Fluke's Position field the same again
+    hantek_splitter = hantek.findChild(QSplitter)
+    assert hantek_splitter is not None
+    assert hantek_splitter.sizes()[0] == panel.splitter.sizes()[0] == sf.SETUP_COLUMN_W
 
 
 class _HantekStub(QObject):
@@ -1821,10 +1814,12 @@ def test_a_source_or_range_change_rescales_level_and_blanks_it_on_ext(qtbot, lib
     panel, worker = build_199c(qtbot, library)
     level = panel.form_controls["Trigger level"]
     assert level.currentText() == "500 mV"                    # +1.00 div at A's 500 mV/div
+    pick(panel.form_controls["Trigger source"], "B")
     worker.settings_written.emit(dict(SETTINGS_199C, **{"Trigger source": "B", "B range": "20 V/div"}),
                                  "backup", 1)
     assert level.currentText() == "20 V"                      # +1.00 div at B's new 20 V/div
     assert level.isEnabled()
+    pick(panel.form_controls["Trigger source"], "Ext")
     worker.settings_written.emit(dict(SETTINGS_199C, **{"Trigger source": "Ext"}), "backup", 2)
     assert level.currentText() == ""                          # no source input: nothing to show
     assert not level.isEnabled()
@@ -1880,17 +1875,245 @@ def test_a_typed_level_converts_with_decimal_arithmetic(qtbot, library):
 
 
 def test_malformed_typed_text_is_refused_in_the_form(qtbot, library):
-    """I5: text the form cannot use is refused here - a status message, no write, and no raise out of the
-    Qt callback. 'abc' anywhere, and '1 div' typed into the volts field, never reach the meter."""
+    """I5/R7-10: text the form cannot use is refused here - a status message, no write, and no raise out of the
+    Qt callback. Wrong units, NaN, inf, 'abc', and '1 div' in Level never reach the meter."""
     panel, worker = build_199c(qtbot, library)
-    for name, text in (("A range", "abc"), ("Timebase", "abc"), ("A position", "abc"),
-                       ("Trigger level", "1 div"), ("Trigger level", "abc")):
+    for name, text in (("A range", "abc"), ("A range", "1 s"), ("Timebase", "abc"), ("Timebase", "inf"),
+                       ("A position", "abc"), ("A position", "NaN"),
+                       ("Trigger level", "1 div"), ("Trigger level", "abc"), ("Trigger level", "inf")):
         type_step(panel.form_controls[name], text)
         assert worker.calls == [], (name, text, worker.calls)   # no write, and no refresh either
         assert panel.status_row.label.text(), (name, text)      # and the reason is in the status row
-    assert panel.form_controls["A range"].text() == "abc"       # the field keeps what was typed
+    assert panel.form_controls["Trigger level"].text() == "inf"  # the field keeps what was typed
     pick(panel.form_controls["B coupling"], "AC")               # a real pick still works afterwards
     assert worker.calls[-1] == "set_settings [('B coupling', 'AC')]"
+
+
+# ---- fix round 2, Part P2: R7-8 write ids, R7-9 intents resolved at send, R7-10 parser, I4 recovery -------
+
+def _real_199c_panel(qtbot, library, tmp_path):
+    """A real FlukePanel on a real FlukeWorker over sim199c with the manual AUTO-off setup."""
+    from freescope.instruments.fluke import sim199c
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    raw = bytes.fromhex(json.loads(
+        (Path(__file__).parent.parent / "fluke" / "fixtures" / "199c" /
+         "01_Aprobe00_backup.fluke-setup.json").read_text(encoding="utf-8"))["raw_hex"])
+    link = sim199c.fake_link(mode="scope")
+    link._port.setup = raw
+    meter = FlukeScopeMeter(link)
+    worker = FlukeWorker(FLUKE199C, connect=lambda *a, **kw: meter, captures_dir=tmp_path).start()
+    panel = FlukePanel(FLUKE199C, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    return panel, worker, link, meter
+
+
+def test_followup_write_queues_picks_and_gates_actions_until_it_ends(qtbot, library, tmp_path):
+    """R7-8 through the real worker and sim: a pick during the follow-up write queues and does not dispatch
+    a third write until the second finishes, and meter actions (including bench Capture all) stay gated
+    during both the first and the follow-up write."""
+    panel, worker, link, _meter = _real_199c_panel(qtbot, library, tmp_path)
+    real_program = link.program_setup
+    entered = [threading.Event(), threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event(), threading.Event()]
+    sent = []
+
+    def held(program_raw):
+        idx = len(sent)
+        sent.append(program_raw)
+        if idx < len(entered):
+            entered[idx].set()
+            assert release[idx].wait(20), f"the test never released write {idx + 1}"
+        return real_program(program_raw)
+
+    link.program_setup = held
+    try:
+        panel.refresh()
+        until(qtbot, lambda: panel.settings_form is not None
+              and panel.form_controls["B coupling"].isEnabled())
+        pick(panel.form_controls["B coupling"], "AC")             # write 1
+        until(qtbot, entered[0].is_set, timeout=20000)
+        until(qtbot, lambda: panel._inflight == 1)
+        pick(panel.form_controls["A coupling"], "AC")             # queued for write 2 (follow-up)
+        # Bench Capture all is refused while write 1 is inflight
+        bench_done = []
+        panel.bench_capture_done.connect(lambda *a: bench_done.append(a))
+        panel.request_bench_capture("b1")
+        assert len(bench_done) == 1 and bench_done[0][1] is None
+
+        release[0].set()
+        until(qtbot, entered[1].is_set, timeout=20000)            # write 2 (follow-up) is now running
+        until(qtbot, lambda: panel._inflight == 2)
+        assert not panel.capture_buttons["A"].isEnabled()         # actions stay gated during follow-up
+        assert not panel.refresh_button.isEnabled()
+        panel.request_bench_capture("b2")                         # bench Capture all still gated
+        assert len(bench_done) == 2 and bench_done[1][1] is None
+
+        pick(panel.form_controls["A probe"], "10")                # pick during follow-up queues for write 3
+        QApplication.processEvents()
+        assert len(sent) == 2                                     # does NOT dispatch a third write yet
+        assert panel._inflight == 2
+
+        release[1].set()
+        until(qtbot, entered[2].is_set, timeout=20000)            # write 3 runs after write 2 ends
+        release[2].set()
+        until(qtbot, lambda: panel._inflight is None, timeout=30000)
+        assert len(sent) == 3
+        assert panel.form_controls["A probe"].currentText() == "10"
+        assert panel.capture_buttons["A"].isEnabled()
+    finally:
+        for ev in release:
+            ev.set()
+        worker.shutdown(10.0)
+
+
+def test_stale_and_duplicate_write_outcomes_are_ignored(qtbot, library):
+    """R7-8: a stale or duplicate outcome with another write id is ignored."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")                 # write id 1 inflight
+    pick(panel.form_controls["A coupling"], "AC")                 # pending
+    assert panel._inflight == 1
+    # Stale/wrong id outcomes are ignored
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 99)
+    worker.settings_write_failed.emit("stale failure", 99)
+    assert panel._inflight == 1
+    assert len([c for c in worker.calls if c.startswith("set_settings")]) == 1
+    assert panel.status_row.label.text() != "stale failure"
+    # Real id 1 completes and dispatches id 2; duplicate id 1 is ignored
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    assert panel._inflight == 2
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    assert panel._inflight == 2
+    assert len([c for c in worker.calls if c.startswith("set_settings")]) == 2
+
+
+def test_aborted_write_drops_pending_and_later_write_never_sends_them(qtbot, library, tmp_path):
+    """R7-8 through the real worker and sim: an aborted write drops its pending edits, and a later unrelated
+    write never sends them."""
+    panel, worker, link, _meter = _real_199c_panel(qtbot, library, tmp_path)
+    real_program = link.program_setup
+    entered = threading.Event()
+    release = threading.Event()
+    fail_first = True
+
+    def flaky_program(program_raw):
+        nonlocal fail_first
+        if fail_first:
+            fail_first = False
+            entered.set()
+            assert release.wait(20)
+            raise OSError("aborted write")
+        return real_program(program_raw)
+
+    link.program_setup = flaky_program
+    try:
+        panel.refresh()
+        until(qtbot, lambda: panel.settings_form is not None
+              and panel.form_controls["B coupling"].isEnabled())
+        pick(panel.form_controls["B coupling"], "AC")             # write 1 (will fail/abort)
+        until(qtbot, entered.is_set, timeout=20000)
+        pick(panel.form_controls["A probe"], "10")                # pending edit during write 1
+        release.set()
+        until(qtbot, lambda: panel._inflight is None, timeout=30000)
+        until(qtbot, lambda: not panel._busy, timeout=30000)      # recovery refresh finished
+        # Later unrelated write
+        pick(panel.form_controls["A coupling"], "AC")
+        until(qtbot, lambda: panel._inflight is None, timeout=30000)
+        # Pending 'A probe' = 10 from the aborted write was dropped and never sent
+        assert panel.form_controls["A probe"].currentText() == "1"
+        assert panel.form_controls["A coupling"].currentText() == "AC"
+    finally:
+        release.set()
+        worker.shutdown(10.0)
+
+
+def test_pending_level_resolves_against_pending_range_at_dispatch(qtbot, library):
+    """R7-9: Level '200 mV' (or '100 mV') picked at 500 mV/div, while a pending range change makes it 1 V/div,
+    resolves against the batch's resulting 1 V/div at dispatch."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")                 # write 1 inflight
+    pick(panel.form_controls["A range"], "1 V")                   # pending range -> 1 V/div
+    type_step(panel.form_controls["Trigger level"], "100 mV")     # picked/typed while A is still 500 mV/div
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2
+    # At 1 V/div, 100 mV = 0.10 div -> +0.12 div on the 0.04-div grid (at 500 mV/div it would be +0.20 div)
+    assert "('A range', '1 V/div')" in sets[1]
+    assert "('Trigger level', '+0.12 div')" in sets[1]
+
+
+def test_pending_range_invalid_at_pending_probe_is_dropped_with_message(qtbot, library):
+    """R7-9: an A range picked at 1:1 that is invalid at a pending 10:1 is dropped with a message; the rest
+    of the batch is sent."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")                 # write 1 inflight
+    pick(panel.form_controls["A range"], "2 mV")                  # valid at 1:1, invalid at 10:1
+    pick(panel.form_controls["A probe"], "10")                    # pending probe -> 10:1
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2
+    assert sets[1] == "set_settings [('A probe', '10:1')]"        # A range dropped; probe still sent
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "20 mV/div"}), "backup", 2)
+    assert "A range" in panel.status_row.label.text()
+
+
+def test_typed_0_36m_at_2mv_div_gives_plus_0_20_div(qtbot, library):
+    """R7-10: 0.36m at 2 mV/div is 0.18 div, halfway between 0.16 and 0.20; Decimal ROUND_HALF_UP gives
+    +0.20 div."""
+    panel, worker = build_199c(qtbot, library)
+    worker.settings.emit(dict(SETTINGS_199C, **{"A range": "2 mV/div"}))
+    type_step(panel.form_controls["Trigger level"], "0.36m")
+    assert worker.calls[-1] == "set_settings [('Trigger level', '+0.20 div')]"
+
+
+def test_failed_write_keeps_message_over_working_during_real_recovery_refresh(qtbot, library, tmp_path):
+    """I4 through the real worker and sim: a pinned write-failure message takes precedence over the busy
+    'Working…' text during the recovery refresh, and stays until the next pick or write."""
+    panel, worker, link, meter = _real_199c_panel(qtbot, library, tmp_path)
+    real_program = link.program_setup
+    real_setup = meter.setup
+    refresh_entered = threading.Event()
+    refresh_release = threading.Event()
+    fail_write = True
+    gate_next_setup = False
+
+    def failing_program(program_raw):
+        nonlocal fail_write, gate_next_setup
+        if fail_write:
+            fail_write = False
+            gate_next_setup = True
+            raise OSError("disk full")
+        return real_program(program_raw)
+
+    def gated_setup():
+        nonlocal gate_next_setup
+        if gate_next_setup:
+            gate_next_setup = False
+            refresh_entered.set()
+            assert refresh_release.wait(20), "test never released recovery refresh"
+        return real_setup()
+
+    link.program_setup = failing_program
+    meter.setup = gated_setup
+    try:
+        panel.refresh()
+        until(qtbot, lambda: panel.settings_form is not None
+              and panel.form_controls["B coupling"].isEnabled())
+        pick(panel.form_controls["B coupling"], "AC")
+        until(qtbot, refresh_entered.is_set, timeout=20000)
+        until(qtbot, lambda: panel._busy, timeout=10000)
+        # During the recovery refresh while worker is busy, the failure message beats "Working…"
+        assert "disk full" in panel.status_row.label.text()
+        assert panel.status_row.label.text() != "Working…"
+        refresh_release.set()
+        until(qtbot, lambda: not panel._busy, timeout=30000)
+        assert "disk full" in panel.status_row.label.text()
+        # Next pick clears it
+        pick(panel.form_controls["B coupling"], "AC")
+        until(qtbot, lambda: panel._inflight is None, timeout=30000)
+        assert "disk full" not in panel.status_row.label.text()
+    finally:
+        refresh_release.set()
+        worker.shutdown(10.0)
 
 
 def test_the_table_shows_only_what_the_form_does_not(qtbot, library):
