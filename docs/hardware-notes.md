@@ -625,6 +625,7 @@ Not identified, listed as follow-ups: nodes 17 and 27 (rewritten by every `PS`),
 Besides reading (identity, status, readings, empty setup registers, captures of A and B, a TrendPlot download, a screenshot), changing its baud rate and what F5a lists (`PS` setup load, `DS`, `RI`, the clock writes `WD` and `WT`, and a transfer cut off part-way), the following have run only against the simulator. `tests/hardware/test_fluke123_hw.py` covers some of them; add its results here.
 
 - `AS`, `AT`, `TA`, `CM`, `SS`, `RS`, `GR`, `GL`, `SO` and `GD` have no hardware test (`SO` and `GD` are the next item).
+- **Writing settings on the 123** (`set_settings`, `fluke set`, the panel's settings form) is pending the 123 bench task: its writable table is empty until that task fills it, so nothing is offered or sent on a real 123 yet.
 - **Power off and power on:** follow the manual and are untested on the bench, deliberately not in the hardware tests because `GD` switches the meter off. `GD` switches the meter off and `SO` switches it on, and `SO` only works while the meter is on its power adapter. A meter that is off cannot answer the usual `ID` and `PC 19200`, so FreeScope's `power off` first goes back to 1200 baud (where the meter will be when it is switched on again), sends `GD`, and then closes without trying to restore a speed on a meter that is off. `power on` opens the port at 1200 baud without identifying the meter, sends `SO`, reads the acknowledge and waits the 2 s settle time; only then (if the port is to stay open) does it identify the meter in the usual way. Whether a meter that is off really listens at 1200 baud, and what a meter that is already on answers to `SO`, are not known. The simulator models it: after `GD` it answers nothing but `SO`.
 - **Channel B reference level:** in the recorded 500 µs/div scope-mode capture of the 5 V reference (`qw21_scope.bin`, wired without a probe), the samples ran from −0.80 to 5.42 V, 6.22 V from minimum to maximum, because of spikes at the edges (5th to 95th percentile: 5.27 V). The capture in `qw21_trend.bin` spans 6.30 V.
 
@@ -701,6 +702,7 @@ What FreeScope does:
 
 - On the bench, `GD`, `GL`, `GR`, the keypad, `TA`, `SO`, `CM` and `RI` were never sent to the 199C. So FreeScope's power-off and keypad commands are untested on it. `DS` was sent once on 2026-12-08 with the owner's approval: the default setup is full AUTO (node 115 = 1f, A 500 mV/div at 10:1, 20 µs/div, input B off).
 - Input B as a `QM` source (source 2): the table never named it on the bench.
+- The settings writes 199C-6 verified are now also driven by FreeScope's own set path (`set_settings`: the CLI's `fluke set` and the panel's settings form), each write backed up first and read back node by node. `tests/hardware/test_hw_fluke_set.py` covers that path end to end on the real meter; its bench result will be recorded here once run.
 
 ## 199C-6. Writable settings (verified on the bench, 2026-12-07 to 2026-12-09)
 
