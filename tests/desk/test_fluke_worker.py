@@ -22,7 +22,7 @@ from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
 
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.worker import ScopeWorker  # noqa: E402
-from freescope.errors import DsoError, FlukeRejected  # noqa: E402
+from freescope.errors import DsoError, FlukeRejected, Preempted, ServiceGone  # noqa: E402
 from freescope.fake import FakeTransport  # noqa: E402
 from freescope.instruments.fluke import Fluke123, sim190, sim199c  # noqa: E402
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
@@ -1217,3 +1217,24 @@ def test_second_override_timer_not_stopped_by_stale_release_stop(qtbot, rig, wor
     finally:
         ctrl_gate.gate.set()
         rig.port.gate.set()
+
+
+@pytest.mark.parametrize("factory", [
+    lambda: Preempted("lost hold", by={"name": "other"}),
+    lambda: ServiceGone("lost connection to the scope service: connection closed"),
+    lambda: DsoError("the FreeScope service is stopping"),
+], ids=["Preempted", "ServiceGone", "SlotStopping"])
+def test_worker_classifies_propagated_set_settings_service_errors_as_takeover_or_outage(qtbot, workers, tmp_path, factory):
+    """Service/connection errors propagated unchanged from `set_settings` (with `.backup` attached) still
+    trigger the worker's drop/outage handling."""
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec = Recorder(worker)
+    worker._meter = meter
+
+    exc = factory()
+    exc.backup = tmp_path / "backup.fluke-setup.json"
+    worker._failure(exc)
+
+    assert worker._meter is None
+    assert rec.args("failed") == [(str(exc),)]

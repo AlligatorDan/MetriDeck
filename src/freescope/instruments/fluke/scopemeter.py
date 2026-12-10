@@ -21,11 +21,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
 from pathlib import Path
-from typing import NoReturn
 
 import numpy as np
 
-from ...errors import DsoError, FlukeError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ServiceGone
+from ...errors import DsoError, FlukeError, FlukeRejected, ProtocolError, RecordingWouldStop, ScopeTimeout
 from ...waveform import Capture, Trace
 from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
                     decode_epson, decode_samples, edit_setup, explain_error, parse_reading, parse_reading_table,
@@ -103,23 +102,6 @@ class SetupMap:
     writable: Mapping[str, WritableSetting] = field(default_factory=dict)
     write_blocker: Callable[[dict[int, bytes]], str | None] | None = None
     dependent_nodes: frozenset[int] = frozenset()
-
-
-_OUTAGE_PREFIXES = (
-    "lost connection to the scope service",
-    "could not start the scope service",
-    "the scope service did not start",
-    "the scope service is stopping",
-)
-
-
-def _after_backup_error(err: BaseException, context: str, backup_path: Path) -> NoReturn:
-    """Wrap a failure that occurred after writing `backup_path`, preserving takeover and outage classification."""
-    if isinstance(err, Preempted):
-        raise Preempted(f"{err} ({context}); backup: {backup_path}", by=err.by) from err
-    if isinstance(err, ServiceGone) or (isinstance(err, DsoError) and str(err).startswith(_OUTAGE_PREFIXES)):
-        raise type(err)(f"{err} ({context}); backup: {backup_path}") from err
-    raise FlukeError(f"{context} ({err}); backup: {backup_path}") from err
 
 
 # Which map reads a model's setup nodes, by the name `FlukeProfile.setup_map` gives it (None, a model with no map,
@@ -1030,6 +1012,13 @@ class FlukeScopeMeter:
             def _raise_with_backup(err: FlukeRejected) -> None:
                 raise FlukeRejected(err.command, err.ack, err.error_word, f"{err.explanation} (backup: {backup_path})") from err
 
+            def _rethrow_or_wrap(err: BaseException, context: str) -> None:
+                if isinstance(err, (FlukeRejected, ScopeTimeout, ProtocolError)):
+                    raise FlukeError(f"{context} ({err}); backup: {backup_path}") from err
+                with contextlib.suppress(AttributeError):
+                    err.backup = backup_path  # type: ignore[attr-defined]
+                raise err
+
             try:
                 self._link.program_setup(edited_raw)
             except FlukeRejected as first_err:
@@ -1037,7 +1026,7 @@ class FlukeScopeMeter:
                     try:
                         check_nodes = {n.id: n.data for n in self.setup().nodes}
                     except Exception as read_err:
-                        _after_backup_error(read_err, "write outcome uncertain", backup_path)
+                        _rethrow_or_wrap(read_err, "write outcome uncertain")
                     ignored = setup_map.dependent_nodes
                     before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
                     after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
@@ -1047,19 +1036,18 @@ class FlukeScopeMeter:
                         except FlukeRejected as second_err:
                             _raise_with_backup(second_err)
                         except Exception as link_err:
-                            _after_backup_error(link_err, "write outcome uncertain", backup_path)
+                            _rethrow_or_wrap(link_err, "write outcome uncertain")
                     else:
                         _raise_with_backup(first_err)
                 else:
                     _raise_with_backup(first_err)
             except Exception as link_err:
-                _after_backup_error(link_err, "write outcome uncertain", backup_path)
+                _rethrow_or_wrap(link_err, "write outcome uncertain")
 
             try:
                 post_block = self.setup()
-                decoded_settings = setup_map.settings(post_block.raw)
             except Exception as read_err:
-                _after_backup_error(read_err, "the setup was sent, but not verified", backup_path)
+                _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
 
             post_nodes = {node.id: node.data for node in post_block.nodes}
             for node_id, expected in edited_nodes.items():
@@ -1067,6 +1055,11 @@ class FlukeScopeMeter:
                     continue
                 if post_nodes.get(node_id) != expected:
                     raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
+
+            try:
+                decoded_settings = setup_map.settings(post_block.raw)
+            except Exception as decode_err:
+                raise FlukeError(f"the setup was sent, but not verified ({decode_err}); backup: {backup_path}") from decode_err
 
             return SetResult(settings=decoded_settings, backup=backup_path)
 

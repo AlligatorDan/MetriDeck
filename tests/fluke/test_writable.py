@@ -8,8 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from freescope.desk.worker import is_outage
-from freescope.errors import FlukeError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ScopeTimeout, ServiceGone
+from freescope.errors import (
+    DsoError,
+    FlukeError,
+    FlukeRejected,
+    Preempted,
+    ProtocolError,
+    RecordingWouldStop,
+    ScopeTimeout,
+    ServiceGone,
+)
 from freescope.instruments.fluke import Fluke123
 from freescope.instruments.fluke.codec import build_setup, edit_setup, parse_setup
 from freescope.instruments.fluke.link import SerialLink
@@ -353,11 +361,9 @@ def test_lost_hold_after_ps_says_unverified(tmp_path, monkeypatch):
             monkeypatch.setattr(meter, "setup", override_on_readback)
             with pytest.raises(Preempted) as exc_info:
                 meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
-            msg = str(exc_info.value).lower()
-            assert "sent" in msg and "verified" in msg
             backups = list(tmp_path.glob("*.fluke-setup.json"))
             assert len(backups) == 1
-            assert str(backups[0]) in str(exc_info.value)
+            assert exc_info.value.backup == backups[0]
         finally:
             meter.close()
     finally:
@@ -541,55 +547,27 @@ def test_set_final_readback_decode_error_says_unverified(tmp_path):
         svc.stop()
 
 
-def test_set_preempted_during_ps_preserves_class_and_backup(tmp_path, monkeypatch):
+def test_set_edited_trigger_position_malformed_readback_raises_readback_error(tmp_path):
     svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
     try:
-        meter = FlukeScopeMeter.connect("fluke199c", name="test_preempt_ps")
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_trig_pos_mismatch")
         try:
-            cause = Preempted("lost hold", by={"name": "other"})
-            monkeypatch.setattr(meter._link, "program_setup", lambda raw: (_ for _ in ()).throw(cause))
-            with pytest.raises(Preempted) as exc_info:
-                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
-            assert "write outcome uncertain" in str(exc_info.value).lower()
+            orig_receive = port._receive_block
+
+            def corrupt_node_113_after_ps(data):
+                orig_receive(data)
+                if port._block is None:
+                    port.setup = edit_setup(port.setup, {113: bytes.fromhex("000000017f")})
+
+            port._receive_block = corrupt_node_113_after_ps
+            with pytest.raises(SetReadbackError) as exc_info:
+                meter.set_settings({"Trigger position": "+1.00 div"}, backup_dir=tmp_path)
+            err = exc_info.value
+            assert err.setting == "Trigger position"
+            assert err.node == 113
             backups = list(tmp_path.glob("*.fluke-setup.json"))
             assert len(backups) == 1
-            assert str(backups[0]) in str(exc_info.value)
-            assert exc_info.value.__cause__ is cause
-        finally:
-            meter.close()
-    finally:
-        svc.stop()
-
-
-def test_set_preempted_during_ack2_recheck_preserves_class_and_backup(tmp_path, monkeypatch):
-    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
-    try:
-        meter = FlukeScopeMeter.connect("fluke199c", name="test_preempt_ack2")
-        try:
-            monkeypatch.setattr(
-                meter._link,
-                "program_setup",
-                lambda raw: (_ for _ in ()).throw(FlukeRejected("PS", 2, 0, "not valid")),
-            )
-            real_setup = meter.setup
-            cause = Preempted("lost hold", by={"name": "other"})
-            calls = 0
-
-            def preempt_second_qs(*args, **kwargs):
-                nonlocal calls
-                calls += 1
-                if calls == 2:
-                    raise cause
-                return real_setup(*args, **kwargs)
-
-            monkeypatch.setattr(meter, "setup", preempt_second_qs)
-            with pytest.raises(Preempted) as exc_info:
-                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
-            assert "write outcome uncertain" in str(exc_info.value).lower()
-            backups = list(tmp_path.glob("*.fluke-setup.json"))
-            assert len(backups) == 1
-            assert str(backups[0]) in str(exc_info.value)
-            assert exc_info.value.__cause__ is cause
+            assert err.backup == backups[0]
         finally:
             meter.close()
     finally:
@@ -597,12 +575,18 @@ def test_set_preempted_during_ack2_recheck_preserves_class_and_backup(tmp_path, 
 
 
 @pytest.mark.parametrize("stage", ["ps", "ack2_qs", "final_qs"])
-def test_set_service_loss_preserves_outage_prefix_and_backup(tmp_path, monkeypatch, stage):
+@pytest.mark.parametrize("factory", [
+    lambda: Preempted("lost hold", by={"name": "other"}),
+    lambda: ServiceGone("lost connection to the scope service: connection closed"),
+    lambda: DsoError("the FreeScope service is stopping"),
+], ids=["Preempted", "ServiceGone", "SlotStopping"])
+def test_set_service_and_connection_errors_propagate_unchanged_with_backup(tmp_path, monkeypatch, stage, factory):
     svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
     try:
-        meter = FlukeScopeMeter.connect("fluke199c", name="test_outage")
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_service_err")
         try:
-            cause = ServiceGone("lost connection to the scope service: connection closed")
+            cause = factory()
+            original_msg = str(cause)
             if stage == "ps":
                 monkeypatch.setattr(meter._link, "program_setup", lambda raw: (_ for _ in ()).throw(cause))
             elif stage == "ack2_qs":
@@ -635,14 +619,14 @@ def test_set_service_loss_preserves_outage_prefix_and_backup(tmp_path, monkeypat
 
                 monkeypatch.setattr(meter, "setup", fail_final_qs)
 
-            with pytest.raises(ServiceGone) as exc_info:
+            with pytest.raises(type(cause)) as exc_info:
                 meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
             err = exc_info.value
-            assert is_outage(err)
+            assert err is cause
+            assert str(err) == original_msg
             backups = list(tmp_path.glob("*.fluke-setup.json"))
             assert len(backups) == 1
-            assert str(backups[0]) in str(err)
-            assert err.__cause__ is cause
+            assert err.backup == backups[0]
         finally:
             meter.close()
     finally:
