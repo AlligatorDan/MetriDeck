@@ -1,10 +1,9 @@
-"""Decode the Fluke 199C's setup nodes into the readable settings a capture and `settings()` show.
+"""Decode and encode the Fluke 199C's setup nodes (`docs/hardware-notes.md` section 199C-6).
 
-Only what the owner's recorded `QS` replies establish is decoded (`tests/fluke/fixtures/199c/README.md`). Nodes are
-found by their id (`codec.parse_setup`), never by their place in the block. A numeric node is 5 bytes: a 4-byte
-signed big-endian mantissa, then a signed exponent byte, the value being mantissa x 10^exponent. A node that is
-missing from the block leaves its key out; a node of the wrong length, or a code not in the table, is shown as its
-bytes ("unknown (0x..)") and never guessed. The positions are not mapped on this meter, so none are returned.
+Nodes are found by their id (`codec.parse_setup`), never by their place in the block. A numeric node is 5 bytes:
+a 4-byte signed big-endian mantissa, then a signed exponent byte, the value being mantissa x 10^exponent, stored
+normalized (trailing zeros stripped from the mantissa). A node that is missing from the block leaves its key out;
+a node of the wrong length, or a code not in the table, is shown as its bytes ("unknown (0x..)") and never guessed.
 """
 from __future__ import annotations
 
@@ -12,20 +11,64 @@ from decimal import Decimal
 
 from .codec import parse_setup
 from .setup_map_123 import _TIME_UNITS, _VOLT_UNITS, _eng, _unknown
+from .writable import WritableSetting, format_divs, parse_unit_value
 
-_NUMBER_LENGTH = 5                              # a numeric node: 4-byte mantissa, 1-byte exponent
-_RANGE_NODES = {"A": 14, "B": 24}               # each input's volts per division
-# Bench fact (qs_scope_200us.bin, qs_scope_1ms.bin): a range node holds 0.8 x volts per division, with a 1:1
-# probe. 0.4 = 500 mV/div, 0.8 = 1 V/div, 1.6 = 2 V/div, 4 = 5 V/div. The rule is assumed beyond those points.
+_NUMBER_LENGTH = 5
 _RANGE_NODE_SCALE = Decimal("0.8")
-# Bench fact (qs_scope_200us.bin: node 111 = 0.0024 s, 200 us/div): the node is the seconds across the screen,
-# which is 12 divisions wide.
+_SCREEN_DIVISIONS = Decimal(12)
+_POSITION_COUNTS_PER_DIV = Decimal(250)
+
+_CHANNEL_NODES = {"A": (10, 11, 14, 13), "B": (20, 21, 24, 23)}  # (on/coupling, probe, range, position)
+_PROBE_199C: dict[int, tuple[str, int]] = {
+    0x02: ("1:1", 1),
+    0x03: ("10:1", 10),
+    0x10: ("20:1", 20),
+    0x04: ("100:1", 100),
+    0x11: ("200:1", 200),
+    0x05: ("1000:1", 1000),
+}
+_PROBE_CODES: dict[str, int] = {label: code for code, (label, _) in _PROBE_199C.items()}
+
 _TIMEBASE_NODE = 111
-_SCREEN_DIVISIONS = 12
-_TRIGGER_NODE = 102                             # 1 byte
+_TRIGGER_SOURCE_NODE = 102
+_TRIGGER_LEVEL_NODE = 103
+_TRIGGER_SLOPE_NODE = 109
+_TRIGGER_MODE_NODE = 105
+_TRIGGER_POS_NODE = 113
+_AUTO_NODE = 115
+
 _TRIGGER_SOURCES = {0x00: "A", 0x01: "B", 0x02: "Ext"}
-_READING_1_NODE = 51                            # 5 bytes; the kind of reading is byte 3 (index 2)
+_TRIGGER_SOURCE_CODES = {v: k for k, v in _TRIGGER_SOURCES.items()}
+_TRIGGER_SLOPES = {0x80: "rising", 0x00: "falling"}
+_TRIGGER_SLOPE_CODES = {v: k for k, v in _TRIGGER_SLOPES.items()}
+_TRIGGER_MODES = {0x00: "free run", 0x01: "on trigger", 0x02: "single shot"}
+_TRIGGER_MODE_CODES = {"free run": 0x00, "on trigger": 0x01}
+
+_READING_1_NODE = 51
 _READING_1_KINDS = {0x03: "V rms", 0x04: "V peak-to-peak"}
+
+_RANGE_1_TO_1_VALUES: tuple[str, ...] = (
+    "2 mV/div", "5 mV/div", "10 mV/div", "20 mV/div", "50 mV/div", "100 mV/div",
+    "200 mV/div", "500 mV/div", "1 V/div", "2 V/div", "5 V/div", "10 V/div",
+    "20 V/div", "50 V/div", "100 V/div",
+)
+_TIMEBASE_VALUES: tuple[str, ...] = (
+    "5 ns/div", "10 ns/div", "20 ns/div", "50 ns/div", "100 ns/div", "200 ns/div", "500 ns/div",
+    "1 µs/div", "2 µs/div", "5 µs/div", "10 µs/div", "20 µs/div", "50 µs/div", "100 µs/div", "200 µs/div", "500 µs/div",
+    "1 ms/div", "2 ms/div", "5 ms/div", "10 ms/div", "20 ms/div", "50 ms/div", "100 ms/div", "200 ms/div", "500 ms/div",
+    "1 s/div", "2 s/div", "5 s/div",
+)
+_DIV_4_PICKS: tuple[str, ...] = tuple(format_divs(Decimal(n) * Decimal("0.5")) for n in range(-8, 9))
+_TRIG_POS_PICKS: tuple[str, ...] = tuple(
+    format_divs(Decimal(n)) for n in (*range(-12, 13), 20, 50, 100, 200, 500, 1000)
+)
+_TRIG_POS_MIN = Decimal("-12")
+_TRIG_POS_MAX = Decimal("1000")
+
+AUTO_BLOCKER_MESSAGE = (
+    "Turn AUTO off on the meter, or recall a setup you stored with AUTO off, to change settings from here"
+)
+DEPENDENT_NODES_199C = frozenset({81, 130, 140})
 
 
 def _nodes(raw: bytes) -> dict[int, bytes]:
@@ -41,19 +84,44 @@ def _number(data: bytes) -> Decimal | None:
     return Decimal(mantissa).scaleb(exponent)
 
 
-def _volts_per_div(data: bytes) -> Decimal | None:
+def _encode_number(value: Decimal) -> bytes:
+    """Encode `value` as a normalized 5-byte Fluke number (4-byte signed mantissa + 1-byte signed exponent)."""
+    d = value.normalize()
+    if d == 0:
+        return b"\x00\x00\x00\x00\x00"
+    tup = d.as_tuple()
+    assert isinstance(tup.exponent, int)
+    mantissa = int("".join(map(str, tup.digits)))
+    if tup.sign:
+        mantissa = -mantissa
+    return mantissa.to_bytes(4, "big", signed=True) + tup.exponent.to_bytes(1, "big", signed=True)
+
+
+def _probe_info(nodes: dict[int, bytes], node_id: int) -> tuple[str, int | None] | None:
+    data = nodes.get(node_id)
+    if data is None:
+        return None
+    code = _PROBE_199C.get(data[0]) if len(data) == 1 else None
+    return code if code else (_unknown(data), None)
+
+
+def _volts_per_div(data: bytes, factor: int | None) -> Decimal | None:
+    if factor is None:
+        return None
     value = _number(data)
-    return None if value is None else value / _RANGE_NODE_SCALE
+    return None if value is None else value / _RANGE_NODE_SCALE * Decimal(factor) / Decimal(10)
 
 
-def _range_text(data: bytes) -> str:
-    volts = _volts_per_div(data)
-    return _unknown(data) if volts is None else _eng(volts, _VOLT_UNITS) + "/div"
+def _divs_2byte(data: bytes) -> Decimal | None:
+    if len(data) != 2:
+        return None
+    return Decimal(int.from_bytes(data, "big", signed=True)) / _POSITION_COUNTS_PER_DIV
 
 
-def _timebase_text(data: bytes) -> str:
-    seconds = _number(data)
-    return _unknown(data) if seconds is None else _eng(seconds / _SCREEN_DIVISIONS, _TIME_UNITS) + "/div"
+def _encode_divs_2byte(text: str, node_id: int) -> dict[int, bytes]:
+    divs = Decimal(text.removesuffix(" div").strip())
+    counts = round(divs * _POSITION_COUNTS_PER_DIV)
+    return {node_id: counts.to_bytes(2, "big", signed=True)}
 
 
 def decode_scales(raw: bytes) -> dict[int, float]:
@@ -61,33 +129,240 @@ def decode_scales(raw: bytes) -> dict[int, float]:
     nodes = _nodes(raw)
     scales: dict[int, float] = {}
     for channel, letter in ((1, "A"), (2, "B")):
-        node = _RANGE_NODES[letter]
-        volts = _volts_per_div(nodes[node]) if node in nodes else None
+        _, probe_node, range_node, _ = _CHANNEL_NODES[letter]
+        probe = _probe_info(nodes, probe_node)
+        if probe is None or range_node not in nodes:
+            continue
+        volts = _volts_per_div(nodes[range_node], probe[1])
         if volts is not None:
             scales[channel] = float(volts)
     return scales
 
 
 def decode_positions(raw: bytes) -> dict[int, float]:
-    """The vertical positions are not mapped on the 199C yet (no node has been decoded to them): always empty."""
-    return {}
+    """Zero-marker vertical position in divisions above screen centre per channel (1 = A, 2 = B)."""
+    nodes = _nodes(raw)
+    positions: dict[int, float] = {}
+    for channel, letter in ((1, "A"), (2, "B")):
+        pos_node = _CHANNEL_NODES[letter][3]
+        if pos_node in nodes:
+            divs = _divs_2byte(nodes[pos_node])
+            if divs is not None:
+                positions[channel] = float(divs)
+    return positions
 
 
 def decode_settings(raw: bytes) -> dict[str, str]:
     """The settings in a whole `QS` reply, by name, in a fixed order."""
     nodes = _nodes(raw)
     settings: dict[str, str] = {}
-    for letter, node in _RANGE_NODES.items():
-        if node in nodes:
-            settings[f"{letter} range"] = _range_text(nodes[node])
+
+    for letter, (ch_node, probe_node, range_node, pos_node) in _CHANNEL_NODES.items():
+        if ch_node in nodes:
+            data = nodes[ch_node]
+            if data:
+                settings[letter] = "on" if data[0] & 0x80 else "off"
+                settings[f"{letter} coupling"] = "AC" if data[0] & 0x40 else "DC"
+            else:
+                settings[letter] = _unknown(data)
+                settings[f"{letter} coupling"] = _unknown(data)
+        probe = _probe_info(nodes, probe_node)
+        if probe is not None:
+            settings[f"{letter} probe"] = probe[0]
+        if probe is not None and range_node in nodes:
+            data = nodes[range_node]
+            volts = _volts_per_div(data, probe[1])
+            settings[f"{letter} range"] = _unknown(data) if volts is None else _eng(volts, _VOLT_UNITS) + "/div"
+        if pos_node in nodes:
+            data = nodes[pos_node]
+            divs = _divs_2byte(data)
+            settings[f"{letter} position"] = _unknown(data) if divs is None else format_divs(divs)
+
+    tb_s: Decimal | None = None
     if _TIMEBASE_NODE in nodes:
-        settings["Timebase"] = _timebase_text(nodes[_TIMEBASE_NODE])
-    if _TRIGGER_NODE in nodes:
-        data = nodes[_TRIGGER_NODE]
+        data = nodes[_TIMEBASE_NODE]
+        seconds = _number(data)
+        if seconds is not None:
+            tb_s = seconds / _SCREEN_DIVISIONS
+            settings["Timebase"] = _eng(tb_s, _TIME_UNITS) + "/div"
+        else:
+            settings["Timebase"] = _unknown(data)
+
+    if _TRIGGER_POS_NODE in nodes:
+        data = nodes[_TRIGGER_POS_NODE]
+        trig_s = _number(data)
+        if trig_s is not None and tb_s is not None and tb_s > 0:
+            settings["Trigger position"] = format_divs(trig_s / tb_s)
+        else:
+            settings["Trigger position"] = _unknown(data)
+
+    if _TRIGGER_SOURCE_NODE in nodes:
+        data = nodes[_TRIGGER_SOURCE_NODE]
         source = _TRIGGER_SOURCES.get(data[0]) if len(data) == 1 else None
         settings["Trigger source"] = source or _unknown(data)
+
+    if _TRIGGER_LEVEL_NODE in nodes:
+        data = nodes[_TRIGGER_LEVEL_NODE]
+        divs = _divs_2byte(data)
+        settings["Trigger level"] = _unknown(data) if divs is None else format_divs(divs)
+
+    if _TRIGGER_SLOPE_NODE in nodes:
+        data = nodes[_TRIGGER_SLOPE_NODE]
+        slope = _TRIGGER_SLOPES.get(data[0]) if len(data) == 1 else None
+        settings["Trigger slope"] = slope or _unknown(data)
+
+    if _TRIGGER_MODE_NODE in nodes:
+        data = nodes[_TRIGGER_MODE_NODE]
+        mode = _TRIGGER_MODES.get(data[0]) if len(data) >= 1 else None
+        settings["Trigger mode"] = mode or _unknown(data)
+
     if _READING_1_NODE in nodes:
         data = nodes[_READING_1_NODE]
         kind = _READING_1_KINDS.get(data[2]) if len(data) == _NUMBER_LENGTH else None
         settings["Reading 1"] = kind or _unknown(data)
+
     return settings
+
+
+# ---- encoders and writable table -------------------------------------------------------------------------
+
+def _encode_bit(node_id: int, mask: int, set_bit: bool, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    data = bytearray(nodes[node_id])
+    if set_bit:
+        data[0] |= mask
+    else:
+        data[0] &= ~mask & 0xFF
+    return {node_id: bytes(data)}
+
+
+def _encode_b_on(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    if text == "off":
+        for n, node_id in ((1, 51), (2, 52)):
+            data = nodes.get(node_id)
+            if data is not None and len(data) >= 2 and (data[0] & 0x80) and data[1] == 0x02:
+                raise ValueError(f"Reading {n} uses input B: move it to input A on the meter first")
+    return _encode_bit(20, 0x80, text == "on", nodes)
+
+
+def _encode_range(probe_node: int, range_node: int, text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    probe = _probe_info(nodes, probe_node)
+    if probe is None or probe[1] is None:
+        raise ValueError(f"cannot encode range: probe node {probe_node} is missing or unknown")
+    parsed = parse_unit_value(text)
+    assert parsed is not None and parsed[1] == "v"
+    node_val = _RANGE_NODE_SCALE * parsed[0] * Decimal(10) / Decimal(probe[1])
+    return {range_node: _encode_number(node_val)}
+
+
+def _encode_timebase(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    parsed = parse_unit_value(text)
+    assert parsed is not None and parsed[1] == "s"
+    s_per_div = parsed[0]
+    edits: dict[int, bytes] = {_TIMEBASE_NODE: _encode_number(_SCREEN_DIVISIONS * s_per_div)}
+    if _TRIGGER_POS_NODE in nodes:
+        trig_s = _number(nodes[_TRIGGER_POS_NODE])
+        if trig_s is not None:
+            divs = trig_s / s_per_div
+            if divs < _TRIG_POS_MIN:
+                edits[_TRIGGER_POS_NODE] = _encode_number(_TRIG_POS_MIN * s_per_div)
+            elif divs > _TRIG_POS_MAX:
+                edits[_TRIGGER_POS_NODE] = _encode_number(_TRIG_POS_MAX * s_per_div)
+    return edits
+
+
+def _encode_trigger_position(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    tb_raw = _number(nodes[_TIMEBASE_NODE])
+    if tb_raw is None or tb_raw <= 0:
+        raise ValueError("cannot encode Trigger position: Timebase is missing or unreadable")
+    s_per_div = tb_raw / _SCREEN_DIVISIONS
+    divs = Decimal(text.removesuffix(" div").strip())
+    return {_TRIGGER_POS_NODE: _encode_number(divs * s_per_div)}
+
+
+def _encode_trigger_level(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    if nodes.get(_TRIGGER_SOURCE_NODE) == b"\x02":
+        raise ValueError("Trigger level cannot be set while Trigger source is Ext")
+    return _encode_divs_2byte(text, _TRIGGER_LEVEL_NODE)
+
+
+def _encode_trigger_mode(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    data = bytearray(nodes[_TRIGGER_MODE_NODE])
+    data[0] = _TRIGGER_MODE_CODES[text]
+    return {_TRIGGER_MODE_NODE: bytes(data)}
+
+
+def write_blocker_199c(nodes: dict[int, bytes]) -> str | None:
+    """Refuse writes while AUTO is on (node 115 != 0x00)."""
+    if _AUTO_NODE in nodes and nodes[_AUTO_NODE] != b"\x00":
+        return AUTO_BLOCKER_MESSAGE
+    return None
+
+
+WRITABLE_199C: dict[str, WritableSetting] = {
+    "A coupling": WritableSetting(
+        "A coupling", "choice", ("DC", "AC"),
+        lambda text, nodes: _encode_bit(10, 0x40, text == "AC", nodes),
+    ),
+    "A probe": WritableSetting(
+        "A probe", "choice", tuple(_PROBE_CODES),
+        lambda text, nodes: {11: bytes([_PROBE_CODES[text]])},
+    ),
+    "A range": WritableSetting(
+        "A range", "step", _RANGE_1_TO_1_VALUES,
+        lambda text, nodes: _encode_range(11, 14, text, nodes),
+        probe_of="A probe",
+    ),
+    "A position": WritableSetting(
+        "A position", "step", _DIV_4_PICKS,
+        lambda text, nodes: _encode_divs_2byte(text, 13),
+        grid=(Decimal("-4"), Decimal("4"), Decimal("0.04")),
+    ),
+    "B": WritableSetting(
+        "B", "choice", ("on", "off"),
+        _encode_b_on,
+    ),
+    "B coupling": WritableSetting(
+        "B coupling", "choice", ("DC", "AC"),
+        lambda text, nodes: _encode_bit(20, 0x40, text == "AC", nodes),
+    ),
+    "B probe": WritableSetting(
+        "B probe", "choice", tuple(_PROBE_CODES),
+        lambda text, nodes: {21: bytes([_PROBE_CODES[text]])},
+    ),
+    "B range": WritableSetting(
+        "B range", "step", _RANGE_1_TO_1_VALUES,
+        lambda text, nodes: _encode_range(21, 24, text, nodes),
+        probe_of="B probe",
+    ),
+    "B position": WritableSetting(
+        "B position", "step", _DIV_4_PICKS,
+        lambda text, nodes: _encode_divs_2byte(text, 23),
+        grid=(Decimal("-4"), Decimal("4"), Decimal("0.04")),
+    ),
+    "Timebase": WritableSetting(
+        "Timebase", "step", _TIMEBASE_VALUES,
+        _encode_timebase,
+    ),
+    "Trigger position": WritableSetting(
+        "Trigger position", "step", _TRIG_POS_PICKS,
+        _encode_trigger_position,
+        grid=(_TRIG_POS_MIN, _TRIG_POS_MAX, Decimal("0.04")),
+    ),
+    "Trigger source": WritableSetting(
+        "Trigger source", "choice", ("A", "B", "Ext"),
+        lambda text, nodes: {_TRIGGER_SOURCE_NODE: bytes([_TRIGGER_SOURCE_CODES[text]])},
+    ),
+    "Trigger level": WritableSetting(
+        "Trigger level", "step", _DIV_4_PICKS,
+        _encode_trigger_level,
+        grid=(Decimal("-4"), Decimal("4"), Decimal("0.04")),
+    ),
+    "Trigger slope": WritableSetting(
+        "Trigger slope", "choice", ("rising", "falling"),
+        lambda text, nodes: {_TRIGGER_SLOPE_NODE: bytes([_TRIGGER_SLOPE_CODES[text]])},
+    ),
+    "Trigger mode": WritableSetting(
+        "Trigger mode", "choice", ("free run", "on trigger"),
+        _encode_trigger_mode,
+    ),
+}

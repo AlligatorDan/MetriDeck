@@ -1,0 +1,366 @@
+"""Writable settings model and FlukeScopeMeter.set_settings (Task 5)."""
+from __future__ import annotations
+
+import json
+import time
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from freescope.errors import FlukeError, FlukeRejected, Preempted, RecordingWouldStop
+from freescope.instruments.fluke import Fluke123
+from freescope.instruments.fluke.codec import edit_setup, parse_setup
+from freescope.instruments.fluke.link import SerialLink
+from freescope.instruments.fluke.profiles import PROFILE_199C
+from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+from freescope.instruments.fluke.setup_map_199c import (
+    WRITABLE_199C,
+    decode_positions,
+    decode_scales,
+    decode_settings,
+)
+from freescope.instruments.fluke.sim199c import FakeFluke199CPort
+from freescope.instruments.fluke.writable import SetReadbackError, WritableSetting, choices, parse_value
+from freescope.fake import FakeTransport
+from freescope.instruments.registry import add_instrument, load_instruments
+from freescope.service.server import ScopeService, service_dir
+
+FIXTURES = Path(__file__).parent / "fixtures" / "199c"
+MANUAL_199C_RAW = bytes.fromhex(
+    json.loads((FIXTURES / "01_Aprobe00_backup.fluke-setup.json").read_text(encoding="utf-8"))["raw_hex"]
+)
+
+
+@pytest.fixture(autouse=True)
+def no_pacing(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+
+
+def _start_service_for_199c(mode: str = "scope", raw_setup: bytes | None = None):
+    add_instrument("fluke199c", "COM6", id="fluke199c")
+    port = FakeFluke199CPort(mode=mode)
+    if raw_setup is not None:
+        port.setup = raw_setup
+
+    def open_link(config):
+        link = SerialLink(config.port or port.port, profile=PROFILE_199C, open_port=lambda *a, **kw: port)
+        link.open()
+        return link
+
+    svc = ScopeService(
+        lambda resource, ms: FakeTransport(),
+        idle_s=None,
+        endpoint_dir=service_dir(),
+        instruments=load_instruments(),
+        open_fluke_link=open_link,
+    )
+    svc.start()
+    return svc, port
+
+
+# ---- model unit tests --------------------------------------------------------------------------------------
+
+def test_choices_scale_with_probe():
+    a_range = WRITABLE_199C["A range"]
+    c1 = choices(a_range, {"A probe": "1:1"})
+    c10 = choices(a_range, {"A probe": "10:1"})
+    assert c1[0] == "2 mV/div"
+    assert c1[-1] == "100 V/div"
+    assert c10[0] == "20 mV/div"
+    assert c10[-1] == "1000 V/div"
+    assert len(c1) == len(c10) == 15
+
+
+def test_parse_value_accepts_short_forms():
+    assert parse_value(WRITABLE_199C["Timebase"], "200us", {}) == "200 µs/div"
+    assert parse_value(WRITABLE_199C["Timebase"], "5ns", {}) == "5 ns/div"
+    assert parse_value(WRITABLE_199C["A range"], "2V", {"A probe": "1:1"}) == "2 V/div"
+    assert parse_value(WRITABLE_199C["A range"], "1kV", {"A probe": "10:1"}) == "1000 V/div"
+    assert parse_value(WRITABLE_199C["A probe"], "10", {}) == "10:1"
+    assert parse_value(WRITABLE_199C["A position"], "0.5", {}) == "+0.50 div"
+    assert parse_value(WRITABLE_199C["A position"], "-0.04 div", {}) == "-0.04 div"
+    assert parse_value(WRITABLE_199C["A position"], "0", {}) == "0.00 div"
+
+
+def test_parse_value_refuses_unverified():
+    with pytest.raises(ValueError, match="5 ns/div"):
+        parse_value(WRITABLE_199C["Timebase"], "2 ns/div", {})
+    with pytest.raises(ValueError, match="2 mV/div"):
+        parse_value(WRITABLE_199C["A range"], "1 mV/div", {"A probe": "1:1"})
+    with pytest.raises(ValueError):
+        parse_value(WRITABLE_199C["A position"], "0.05", {})
+    with pytest.raises(ValueError):
+        parse_value(WRITABLE_199C["A position"], "5", {})
+
+
+def test_each_199c_writable_encodes_what_it_decodes():
+    # Use a manual 199C setup where Trigger source is A (not Ext) and Reading 1 is on A (not B)
+    base = edit_setup(MANUAL_199C_RAW, {51: bytes.fromhex("8001030101"), 52: bytes.fromhex("0001030101")})
+    base_nodes = {n.id: n.data for n in parse_setup(base)}
+    for name, setting in WRITABLE_199C.items():
+        current = decode_settings(base)
+        for val in choices(setting, current):
+            edits = setting.encode(val, base_nodes)
+            edited_raw = edit_setup(base, edits)
+            decoded = decode_settings(edited_raw)
+            assert decoded[name] == val, f"{name}={val!r} decoded as {decoded[name]!r}"
+
+
+def test_range_decode_applies_probe():
+    # node 14 = 00 00 00 04 ff (0.4 -> 50 mV/div at 1:1, 500 mV/div at 10:1, 5 V/div at 100:1)
+    raw_1 = edit_setup(MANUAL_199C_RAW, {11: b"\x02", 14: bytes.fromhex("00000004ff")})
+    raw_10 = edit_setup(MANUAL_199C_RAW, {11: b"\x03", 14: bytes.fromhex("00000004ff")})
+    raw_100 = edit_setup(MANUAL_199C_RAW, {11: b"\x04", 14: bytes.fromhex("00000004ff")})
+    assert decode_settings(raw_1)["A range"] == "50 mV/div"
+    assert decode_settings(raw_10)["A range"] == "500 mV/div"
+    assert decode_settings(raw_100)["A range"] == "5 V/div"
+    assert decode_scales(raw_1)[1] == pytest.approx(0.05)
+    assert decode_scales(raw_10)[1] == pytest.approx(0.5)
+    assert decode_scales(raw_100)[1] == pytest.approx(5.0)
+
+
+def test_timebase_change_clamps_trigger_position():
+    # 113 = -44 us (ff ff ff d4 fa), set Timebase to 2 us/div -> 113 clamped to -24 us (-12 div, ff ff ff e8 fa)
+    raw = edit_setup(MANUAL_199C_RAW, {113: bytes.fromhex("ffffffd4fa")})
+    nodes = {n.id: n.data for n in parse_setup(raw)}
+    edits = WRITABLE_199C["Timebase"].encode("2 µs/div", nodes)
+    assert edits[113] == bytes.fromhex("ffffffe8fa")
+    decoded = decode_settings(edit_setup(raw, edits))
+    assert decoded["Timebase"] == "2 µs/div"
+    assert decoded["Trigger position"] == "-12.00 div"
+
+
+def test_b_off_refused_while_a_reading_uses_b():
+    raw = edit_setup(MANUAL_199C_RAW, {51: bytes.fromhex("8002030101")})
+    nodes = {n.id: n.data for n in parse_setup(raw)}
+    with pytest.raises(ValueError, match="Reading 1 uses input B"):
+        WRITABLE_199C["B"].encode("off", nodes)
+
+
+def test_trigger_level_refused_with_ext_source():
+    raw = edit_setup(MANUAL_199C_RAW, {102: b"\x02"})
+    nodes = {n.id: n.data for n in parse_setup(raw)}
+    with pytest.raises(ValueError, match="Ext"):
+        WRITABLE_199C["Trigger level"].encode("+1.00 div", nodes)
+
+
+# ---- driver set_settings tests (via fake service) ---------------------------------------------------------
+
+def test_probe_then_range_in_one_set(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_probe_range")
+        try:
+            res = meter.set_settings({"A range": "5 V/div", "A probe": "100:1"}, backup_dir=tmp_path)
+            assert res.settings["A probe"] == "100:1"
+            assert res.settings["A range"] == "5 V/div"
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_writes_backup_then_edited_block_and_verifies(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_set_ok")
+        try:
+            port.log.clear()
+            res = meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            assert res.settings["Timebase"] == "200 µs/div"
+            assert res.backup is not None and res.backup.exists()
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 1
+            assert port.log.count("PS") == 1
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_refuses_unverified_value_and_sends_nothing(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_refuse_bad")
+        try:
+            port.log.clear()
+            with pytest.raises(ValueError):
+                meter.set_settings({"Timebase": "2 ns/div"}, backup_dir=tmp_path)
+            assert "PS" not in port.log
+            assert list(tmp_path.iterdir()) == []
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_refused_while_auto(tmp_path):
+    # qs_scope_200us.bin has node 115 != 00 (AUTO on)
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_auto")
+        try:
+            port.log.clear()
+            with pytest.raises(FlukeError, match="Turn AUTO off on the meter"):
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            assert "PS" not in port.log
+            assert list(tmp_path.iterdir()) == []
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_refused_while_recording(tmp_path):
+    svc, port = _start_service_for_199c("trend", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_rec")
+        try:
+            with pytest.raises(RecordingWouldStop):
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            assert "QS" not in port.log
+            assert "PS" not in port.log
+            assert port.log[-1] == "IS"
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_readback_mismatch_reports_setting(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_mismatch")
+        try:
+            orig_receive = port._receive_block
+
+            def drop_edit(data):
+                orig_receive(data)
+                if port._block is None:
+                    port.setup = MANUAL_199C_RAW
+
+            port._receive_block = drop_edit
+            with pytest.raises(SetReadbackError) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            err = exc_info.value
+            assert err.setting == "Timebase"
+            assert err.node == 111
+            assert err.backup is not None and err.backup.exists()
+            assert "Timebase" in str(err)
+            assert "111" in str(err)
+            assert str(err.backup) in str(err)
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_failure_names_backup_and_sends_once(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_ack1")
+        try:
+            port.log.clear()
+            orig_receive = port._receive_block
+
+            def reject_ps_ack1(data):
+                orig_receive(data)
+                if port._block is None:
+                    # Replace the 0\r ack queued by orig_receive with 1\r
+                    port._output = port._output[:-2] + b"1\r"
+
+            port._receive_block = reject_ps_ack1
+            with pytest.raises(FlukeRejected) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 1
+            assert str(backups[0]) in str(exc_info.value)
+            assert port.log.count("PS") == 1
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_set_retries_once_on_ack2_when_unchanged(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_ack2_retry")
+        try:
+            port.log.clear()
+            orig_receive = port._receive_block
+            rejected_once = False
+
+            def reject_first_ps(data):
+                nonlocal rejected_once
+                orig_receive(data)
+                if not rejected_once and port._block is None:
+                    rejected_once = True
+                    port.setup = MANUAL_199C_RAW
+                    port._output = port._output[:-2] + b"2\r"
+
+            port._receive_block = reject_first_ps
+            res = meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            assert res.settings["Timebase"] == "200 µs/div"
+            assert port.log.count("PS") == 2
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_backups_pruned_to_50(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_prune")
+        try:
+            for i in range(52):
+                tb = "200us" if i % 2 == 0 else "50us"
+                meter.set_settings({"Timebase": tb}, backup_dir=tmp_path)
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 50
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_lost_hold_after_ps_says_unverified(tmp_path, monkeypatch):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_lost_hold")
+        try:
+            real_setup = meter.setup
+            calls = 0
+
+            def override_on_readback(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    other = FlukeScopeMeter.connect("fluke199c", name="intruder", kind="gui", share=True)
+                    try:
+                        other.override()
+                    finally:
+                        other.close()
+                return real_setup(*args, **kwargs)
+
+            monkeypatch.setattr(meter, "setup", override_on_readback)
+            with pytest.raises(Preempted) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            msg = str(exc_info.value).lower()
+            assert "sent" in msg and "verified" in msg
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 1
+            assert str(backups[0]) in str(exc_info.value)
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_123_has_no_writable_settings_yet():
+    with Fluke123.open(None, fake=True) as meter:
+        assert meter.writable_settings() == {}
+        with pytest.raises(FlukeError):
+            meter.set_settings({"Timebase": "500 µs/div"}, backup_dir=None)

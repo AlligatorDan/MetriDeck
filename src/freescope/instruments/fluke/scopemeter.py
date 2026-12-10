@@ -16,24 +16,26 @@ import socket
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 
-from ...errors import DsoError, FlukeRejected, ProtocolError, RecordingWouldStop
+from ...errors import DsoError, FlukeError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop
 from ...waveform import Capture, Trace
 from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
-                    decode_epson, decode_samples, explain_error, parse_reading, parse_reading_table, parse_setup,
-                    png_bytes, sample_mask, setup_text, split_waveform, status_flags)
+                    decode_epson, decode_samples, edit_setup, explain_error, parse_reading, parse_reading_table,
+                    parse_setup, png_bytes, sample_mask, setup_text, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
 from .profiles import SERIES_II_READING_SOURCES, FlukeProfile
 from .setup_map_123 import decode_positions, decode_scales, decode_settings
-from .setup_map_199c import decode_scales as decode_scales_199c, decode_settings as decode_settings_199c
-from .setup_map_199c import decode_positions as decode_positions_199c
+from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
+                             decode_scales as decode_scales_199c, decode_settings as decode_settings_199c,
+                             write_blocker_199c)
+from .writable import SetReadbackError, WritableSetting, choices, parse_value
 
 log = logging.getLogger(__name__)
 
@@ -97,15 +99,33 @@ class SetupMap:
     scales: Callable[[bytes], dict[int, float]]
     positions: Callable[[bytes], dict[int, float]]
     settings: Callable[[bytes], dict[str, str]]
+    writable: Mapping[str, WritableSetting] = field(default_factory=dict)
+    write_blocker: Callable[[dict[int, bytes]], str | None] | None = None
+    dependent_nodes: frozenset[int] = frozenset()
 
 
 # Which map reads a model's setup nodes, by the name `FlukeProfile.setup_map` gives it (None, a model with no map,
 # is never a key). The 123's is decoded from the bench (`setup_map_123`) and the 199C's from its recorded replies
 # (`setup_map_199c`); a model with no map keeps its setup as it came, and is told so when its settings are asked for.
 _SETUP_MAPS: dict[str | None, SetupMap] = {
-    "123": SetupMap(decode_scales, decode_positions, decode_settings),
-    "199c": SetupMap(decode_scales_199c, decode_positions_199c, decode_settings_199c),
+    "123": SetupMap(decode_scales, decode_positions, decode_settings, dependent_nodes=frozenset({17, 27})),
+    "199c": SetupMap(
+        decode_scales_199c,
+        decode_positions_199c,
+        decode_settings_199c,
+        writable=WRITABLE_199C,
+        write_blocker=write_blocker_199c,
+        dependent_nodes=DEPENDENT_NODES_199C,
+    ),
 }
+
+
+@dataclass(frozen=True)
+class SetResult:
+    """The decoded settings read back after `set_settings()`, and the backup file written before `PS`."""
+
+    settings: dict[str, str]
+    backup: Path | None
 
 
 @dataclass(frozen=True)
@@ -884,15 +904,8 @@ class FlukeScopeMeter:
             raise self._not_supported(f"the setup settings of framing {self.profile.framing!r}")
         return setup_map.settings(self.setup().raw)
 
-    def save_setup(self, path: str | Path) -> Path:
-        """Save the present setup to a file, adding ".fluke-setup.json" to a name without it, and
-        return the file's path. Nothing is written unless the whole setup arrived, and
-        an earlier file stays unless the new one is written whole."""
-        path = Path(path)
-        if not path.name.lower().endswith(_SETUP_SUFFIX):
-            path = path.with_name(path.name + _SETUP_SUFFIX)
-        _check_destination(path)
-        block = self.setup()
+    def _setup_file_bytes(self, block: SetupBlock) -> bytes:
+        """Serialize a setup block to `save_setup`'s JSON format."""
         setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         saved = {"format": _SETUP_FORMAT, "model": self.display_name, "firmware": self.firmware,
                  "saved": datetime.now().isoformat(timespec="seconds"), "text": block.text,
@@ -902,8 +915,128 @@ class FlukeScopeMeter:
             # which member of the family this came from. The profile's name covers them all, and a block made
             # for one can crash another, so the meter's own words are kept with it.
             saved["id_model"] = self.id_model
-        _write_whole(path, json.dumps(saved, indent=2, ensure_ascii=False).encode("utf-8"))
+        return json.dumps(saved, indent=2, ensure_ascii=False).encode("utf-8")
+
+    def save_setup(self, path: str | Path) -> Path:
+        """Save the present setup to a file, adding ".fluke-setup.json" to a name without it, and
+        return the file's path. Nothing is written unless the whole setup arrived, and
+        an earlier file stays unless the new one is written whole."""
+        path = Path(path)
+        if not path.name.lower().endswith(_SETUP_SUFFIX):
+            path = path.with_name(path.name + _SETUP_SUFFIX)
+        _check_destination(path)
+        _write_whole(path, self._setup_file_bytes(self.setup()))
         return path
+
+    def _write_backup(self, block: SetupBlock, backup_dir: Path) -> Path:
+        """Save a pre-PS setup backup in `backup_dir` and prune older backups to keep the newest 50."""
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = backup_dir / f"{stamp}{_SETUP_SUFFIX}"
+        index = 1
+        while path.exists():
+            path = backup_dir / f"{stamp}-{index}{_SETUP_SUFFIX}"
+            index += 1
+        _write_whole(path, self._setup_file_bytes(block))
+        existing = sorted(
+            (p for p in backup_dir.iterdir() if p.is_file() and p.name.endswith(_SETUP_SUFFIX)),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+        )
+        for old in existing[:-50]:
+            with contextlib.suppress(OSError):
+                old.unlink()
+        return path
+
+    def writable_settings(self) -> dict[str, tuple[str, ...]]:
+        """The writable setting names and their current picking choices for this model."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None:
+            raise self._not_supported(f"writing settings for {self.display_name}")
+        if not setup_map.writable:
+            return {}
+        current = setup_map.settings(self.setup().raw)
+        return {name: choices(setting, current) for name, setting in setup_map.writable.items()}
+
+    def set_settings(self, changes: dict[str, str], backup_dir: Path | None = None) -> SetResult:
+        """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None or not setup_map.writable:
+            raise FlukeError(f"writing settings is not yet supported for {self.display_name}")
+
+        unknown = [name for name in changes if name not in setup_map.writable]
+        if unknown:
+            raise ValueError(f"unknown or read-only setting(s): {', '.join(unknown)}")
+
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("PS")
+            pre_block = self.setup()
+            pre_nodes = {node.id: node.data for node in pre_block.nodes}
+
+            if setup_map.write_blocker is not None:
+                blocker = setup_map.write_blocker(pre_nodes)
+                if blocker is not None:
+                    raise FlukeError(blocker)
+
+            # Order: probes first, then Timebase (with node 113 clamp), then the rest in table order.
+            ordered_names = [
+                *(n for n in setup_map.writable if n in changes and n.endswith(" probe")),
+                *(["Timebase"] if "Timebase" in changes else ()),
+                *(n for n in setup_map.writable if n in changes and not n.endswith(" probe") and n != "Timebase"),
+            ]
+
+            working_nodes = dict(pre_nodes)
+            edited_nodes: dict[int, bytes] = {}
+            node_to_setting: dict[int, str] = {}
+            for name in ordered_names:
+                setting = setup_map.writable[name]
+                current = setup_map.settings(edit_setup(pre_block.raw, edited_nodes))
+                canonical = parse_value(setting, changes[name], current)
+                edits = setting.encode(canonical, working_nodes)
+                working_nodes.update(edits)
+                edited_nodes.update(edits)
+                for node_id in edits:
+                    node_to_setting[node_id] = name
+
+            edited_raw = edit_setup(pre_block.raw, edited_nodes)
+            backup_path = self._write_backup(pre_block, backup_dir) if backup_dir is not None else None
+
+            def _raise_with_backup(err: FlukeRejected) -> None:
+                note = f" (backup: {backup_path})" if backup_path is not None else ""
+                raise FlukeRejected(err.command, err.ack, err.error_word, f"{err.explanation}{note}") from err
+
+            try:
+                self._link.program_setup(edited_raw)
+            except FlukeRejected as first_err:
+                if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map == "199c":
+                    check_nodes = {n.id: n.data for n in self.setup().nodes}
+                    ignored = setup_map.dependent_nodes
+                    before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
+                    after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
+                    if before_cmp == after_cmp:
+                        try:
+                            self._link.program_setup(edited_raw)
+                        except FlukeRejected as second_err:
+                            _raise_with_backup(second_err)
+                    else:
+                        _raise_with_backup(first_err)
+                else:
+                    _raise_with_backup(first_err)
+
+            try:
+                post_block = self.setup()
+            except Preempted as e:
+                note = f"; backup: {backup_path}" if backup_path is not None else ""
+                raise Preempted(f"the setup was sent, but could not be verified ({e}){note}", by=e.by) from e
+
+            post_nodes = {node.id: node.data for node in post_block.nodes}
+            for node_id, expected in edited_nodes.items():
+                if self.profile.setup_map == "123" and node_id in (17, 27):
+                    continue
+                if post_nodes.get(node_id) != expected:
+                    raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
+
+            return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
 
     def load_setup(self, path: str | Path) -> None:
         """Give the meter the setup in a file from `save_setup`, byte for byte. `ValueError`, with
