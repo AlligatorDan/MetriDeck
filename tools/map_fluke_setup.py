@@ -25,7 +25,7 @@ from freescope import cli_fluke
 from freescope.errors import DsoError, FlukeRejected, RecordingWouldStop
 from freescope.instruments.fluke.codec import edit_setup, parse_setup
 from freescope.instruments.fluke.f123 import Fluke123
-from freescope.instruments.fluke.profiles import PROFILE_123, PROFILES
+from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_199C, PROFILES
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
 from freescope.instruments.registry import find_instrument
 
@@ -155,6 +155,21 @@ _RESTORE_ATTEMPTS = 3
 _RESTORE_BACKOFF_S = (1, 2)
 
 
+def _validate_recover_register(meter: FlukeScopeMeter, recover_register: int) -> None:
+    """Ensure `recover_register` is used only on the verified 199C and within its store_registers."""
+    if meter.profile.model_id != PROFILE_199C.model_id:
+        raise ValueError(
+            f"--recover-register is only supported on {PROFILE_199C.display_name} "
+            f"(got {meter.profile.display_name})"
+        )
+    allowed = meter.profile.store_registers
+    if allowed is None or recover_register not in allowed:
+        names = f"{allowed[0]}..{allowed[-1]}" if allowed else "none"
+        raise ValueError(
+            f"--recover-register must be {names} for {meter.profile.display_name}, got {recover_register}"
+        )
+
+
 def _restore_backup(
     meter: FlukeScopeMeter,
     backup_raw: bytes,
@@ -164,6 +179,8 @@ def _restore_backup(
     sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, str]:
     """Restore `backup_raw` via `PS`, verify with `QS` read-back, and optionally recover from AUTO."""
+    if recover_register is not None:
+        _validate_recover_register(meter, recover_register)
     compare_ignore = set(ignored) | {130, 140}
     used_rs = False
     last_reason = ""
@@ -172,13 +189,6 @@ def _restore_backup(
             sleep(_RESTORE_BACKOFF_S[attempt - 1])
         try:
             meter._check_not_recording("PS")
-        except RecordingWouldStop:
-            return False, "restore blocked: recording"
-        except (FlukeRejected, DsoError, OSError) as exc:
-            last_reason = str(exc)
-            continue
-
-        try:
             if recover_register is not None:
                 present_nodes = {n.id: n.data for n in parse_setup(meter.setup().raw)}
                 if present_nodes.get(115, b"\x00") != b"\x00":
@@ -187,6 +197,8 @@ def _restore_backup(
                     used_rs = True
             meter._link.program_setup(backup_raw)
             readback_raw = meter.setup().raw
+        except RecordingWouldStop:
+            return False, "restore blocked: recording"
         except (FlukeRejected, DsoError, OSError) as exc:
             last_reason = str(exc)
             continue
@@ -215,6 +227,8 @@ def write_and_check(
     """Write each `(label, data)` to `node`, verify read-back and other nodes, and stop on first surprise."""
     if node in forbid:
         raise ValueError(f"node {node} is forbidden (forbid={sorted(forbid)})")
+    if recover_register is not None:
+        _validate_recover_register(meter, recover_register)
 
     out.mkdir(parents=True, exist_ok=True)
     jsonl_path = out / "write.jsonl"
@@ -444,6 +458,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     try:
+        if args.mode == "write" and args.recover_register is not None:
+            try:
+                _validate_recover_register(meter, args.recover_register)
+            except ValueError as exc:
+                parser.error(str(exc))
+
         if args.ignore is not None:
             ignore = args.ignore
         elif meter.profile is PROFILE_123:

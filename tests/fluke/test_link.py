@@ -725,6 +725,34 @@ def test_program_setup_sends_the_block_in_paced_chunks(clock):
     assert all(gap == pytest.approx(_CHAR_GAP_S) for gap in gaps)
 
 
+def test_program_setup_stops_writing_chunks_past_deadline(clock):
+    link = fake_link()
+    port = link._port
+    block = sim_data("qs_trend.bin")
+    orig_write_timeout = port.write_timeout
+    real_write = port.write
+    block_writes: list[bytes] = []
+    write_timeouts: list[float] = []
+
+    def slow_block_write(data):
+        if port.xonxoff:
+            block_writes.append(bytes(data))
+            write_timeouts.append(port.write_timeout)
+            clock.now += 4.0
+        return real_write(data)
+
+    port.write = slow_block_write
+    with pytest.raises(ScopeTimeout):
+        link.program_setup(block)
+
+    assert len(block_writes) == 3
+    assert len(b"".join(block_writes)) < len(block)
+    assert all(t <= 10.0 for t in write_timeouts)
+    assert write_timeouts == sorted(write_timeouts, reverse=True)
+    assert port.write_timeout == orig_write_timeout
+    assert link.exchange("IS", Reply.LINE).isdigit() and port.meter_baud == 19200
+
+
 def test_a_meter_confused_by_the_speed_change_is_brought_back():
     """Seen on the bench about once in 15 opens: after PC 19200 the first two commands got acknowledge 1,
     the third no answer at all, until ESC."""

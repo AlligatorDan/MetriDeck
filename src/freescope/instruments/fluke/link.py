@@ -448,11 +448,16 @@ class SerialLink:
             write_timeout = self._port.write_timeout
             try:
                 self._port.xonxoff = True
-                self._port.write_timeout = _REPLY_DEADLINE_S
                 try:
                     for offset in range(0, len(raw), _PS_CHUNK):
                         if offset:
+                            if deadline - time.monotonic() <= 0:
+                                raise self._silent()
                             time.sleep(_CHAR_GAP_S)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise self._silent()
+                        self._port.write_timeout = remaining
                         self._port.write(raw[offset:offset + _PS_CHUNK])
                 finally:
                     # The meter may act on the block as soon as it has it, so from the end of the write,

@@ -1199,3 +1199,69 @@ def test_recover_register_option_is_validated(tmp_path: Path, bad_reg: str):
             "--recover-register", bad_reg,
         ])
     assert exc.value.code == 2
+
+
+def test_restore_stops_immediately_when_qs_detects_recording(monkeypatch):
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_restore_qs_rec")
+        try:
+            orig_setup = port.setup
+            orig_14 = _node_bytes(orig_setup, 14)
+            port.setup = edit_setup(orig_setup, {14: bytes([orig_14[0] ^ 0x01]) + orig_14[1:]})
+
+            real_ps = meter._link.program_setup
+
+            def ps_then_start_recording(block: bytes) -> None:
+                real_ps(block)
+                port.recording = True
+
+            monkeypatch.setattr(meter._link, "program_setup", ps_then_start_recording)
+            sleeps: list[float] = []
+
+            restored, outcome = mod._restore_backup(meter, orig_setup, set(), sleep=sleeps.append)
+            assert restored is False
+            assert outcome == "restore blocked: recording"
+            assert sleeps == []
+            assert len(port.ps_blocks) == 1
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_recover_register_is_refused_on_123_before_any_ps(tmp_path: Path):
+    mod = _load_tool()
+    svc, port = _start_service_for_123("scope")
+    try:
+        with pytest.raises(SystemExit) as exc:
+            mod.main([
+                "write",
+                "--instrument", "fluke123",
+                "--out", str(tmp_path / "cli_out"),
+                "--node", "14",
+                "--value", "v1=0100",
+                "--yes-write",
+                "--recover-register", "15",
+            ])
+        assert exc.value.code == 2
+        assert "PS" not in port.log
+
+        meter = Fluke123.connect("fluke123", name="test_123_no_recover_reg")
+        try:
+            with pytest.raises(ValueError, match="199C"):
+                mod.write_and_check(
+                    meter,
+                    tmp_path / "api_out",
+                    14,
+                    [("v1", b"\x01\x00")],
+                    ignore=set(),
+                    screenshot=False,
+                    recover_register=1,
+                )
+            assert "PS" not in port.log
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
