@@ -24,6 +24,10 @@ _UNIT_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([kmuµμn]?)\s*([vs])(?:\s*/
 _DIV_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:div)?\s*$", re.IGNORECASE)
 
 
+class SettingUnavailable(ValueError):
+    """The setting cannot be written in the meter's present state; the message says what to change."""
+
+
 class SetReadbackError(FlukeError):
     """An edited setup node did not read back as written after programming the meter."""
 
@@ -107,7 +111,7 @@ def parse_value(setting: WritableSetting, text: str, current: dict[str, str]) ->
     stripped = text.strip()
     valid = choices(setting, current)
     if setting.probe_of is not None and not valid:
-        raise ValueError(f"cannot set {setting.name}: {setting.probe_of} is {current.get(setting.probe_of)!r}")
+        raise SettingUnavailable(f"cannot set {setting.name}: {setting.probe_of} is {current.get(setting.probe_of)!r}")
 
     if setting.grid is not None:
         low, high, step = setting.grid

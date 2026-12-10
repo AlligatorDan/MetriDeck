@@ -11,7 +11,7 @@ from decimal import Decimal
 
 from .codec import parse_setup
 from .setup_map_123 import _TIME_UNITS, _VOLT_UNITS, _eng, _unknown
-from .writable import WritableSetting, format_divs, parse_unit_value
+from .writable import SettingUnavailable, WritableSetting, format_divs, parse_unit_value
 
 _NUMBER_LENGTH = 5
 _RANGE_NODE_SCALE = Decimal("0.8")
@@ -240,7 +240,7 @@ def _encode_b_on(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
         for n, node_id in ((1, 51), (2, 52)):
             data = nodes.get(node_id)
             if data is not None and len(data) >= 2 and (data[0] & 0x80) and data[1] == 0x02:
-                raise ValueError(f"Reading {n} uses input B: move it to input A on the meter first")
+                raise SettingUnavailable(f"Reading {n} uses input B: move it to input A on the meter first")
     return _encode_bit(20, 0x80, text == "on", nodes)
 
 
@@ -281,7 +281,7 @@ def _encode_trigger_position(text: str, nodes: dict[int, bytes]) -> dict[int, by
 
 def _encode_trigger_level(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
     if nodes.get(_TRIGGER_SOURCE_NODE) == b"\x02":
-        raise ValueError("Trigger level cannot be set while Trigger source is Ext")
+        raise SettingUnavailable("Trigger level cannot be set while Trigger source is Ext")
     return _encode_divs_2byte(text, _TRIGGER_LEVEL_NODE)
 
 

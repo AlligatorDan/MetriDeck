@@ -6,20 +6,24 @@ setting. This module holds the session, the case, the neighbour picker and the v
 injectable opener - against the in-process 199C simulator; the code the bench run executes is the code the
 normal suite checks.
 
-The verified restore (R9-5, N1, I1), in order: the as-found file is read and validated FIRST, before any IS
-or PS, and an unreadable file fails at once with no upload; then IS (a recording meter fails naming the
-path, no upload); then the upload, retried ONCE and only on the driver's explicit PS refusal
+The verified restore (R9-5, R9-9, N1, I1), in order: the as-found file is validated with the driver's own
+validator (`_read_setup_file` - the exact check `load_setup` makes: format, model, firmware, model identity
+and SHA-256) BEFORE any IS or PS, and a bad file fails at once with no upload; then IS (a recording meter
+fails naming the path, no upload); then the upload, retried ONCE and only on the driver's explicit PS refusal
 (`FlukeRejected`: the meter answered the PS with a refusal acknowledge), after a fresh IS; then QS and a
 node-by-node comparison against the saved block, ignoring the model's documented dependent nodes (81, 130,
 140 on the 199C; 17 and 27 on the 123) and node 107 when the as-found timebase is 5 ms/div or slower. Any
 other exception once the upload has started - timeout, serial I/O, malformed acknowledge, ProtocolError -
 is never retried: the restore fails "restore outcome uncertain" with the as-found path and the original
-error, and no exception escapes this module without the as-found path in its message.
+error. Every failure raised here is chained to its cause; no exception escapes without the as-found path
+in its message, and a non-`Exception` BaseException (KeyboardInterrupt, SystemExit) writes
+"restore interrupted; as-found setup: <path>" to stderr before the original is re-raised unchanged.
 """
 from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -37,7 +41,9 @@ from freescope.instruments.fluke.setup_map_123 import WRITABLE_123
 from freescope.instruments.fluke.setup_map_199c import (
     DEPENDENT_NODES_199C, WRITABLE_199C, decode_settings,
 )
-from freescope.instruments.fluke.writable import format_divs, parse_unit_value, parse_value
+from freescope.instruments.fluke.writable import (
+    SettingUnavailable, format_divs, parse_unit_value, parse_value,
+)
 
 
 class _Fluke199C(FlukeScopeMeter):
@@ -55,15 +61,6 @@ MODELS = {
 
 _NODE_107 = 107                    # the node the meter adjusts at 5 ms/div and slower (common.md)
 _SLOW_TIMEBASE_S = Decimal("0.005")
-
-# R9-6: the driver's own words for two of the three state refusals a case may skip on, matched so that
-# only those skip and every other ValueError is a failure:
-#   (a) setup_map_199c._encode_b_on: "Reading {n} uses input B: move it to input A on the meter first"
-#   (b) setup_map_199c._encode_trigger_level: "Trigger level cannot be set while Trigger source is Ext"
-# The third, (c) a range whose current probe is not one of the offered voltage probes, is the driver's
-# own parser message from writable.parse_value ("cannot set {name}: {probe_of} is ..."), identified by
-# that message's shape for the setting's own probe_of name.
-_STATE_REFUSAL_MARKERS = ("uses input B", "while Trigger source is Ext")
 
 
 @dataclass
@@ -105,14 +102,14 @@ def saved_block(session: Session) -> bytes:
 
 
 def _saved_setup(session: Session) -> tuple[dict[int, bytes], set[int]]:
-    """R9-5.1: the as-found file, read and validated before any IS or PS: its nodes, and the node ids the
-    read-back comparison ignores (the model's dependent nodes, plus node 107 on a slow as-found timebase)."""
-    saved_nodes = {node.id: node.data for node in parse_setup(saved_block(session))}
+    """R9-9.1: the as-found file, validated with the driver's OWN validator (`_read_setup_file` - the
+    exact check `load_setup` makes: format, model, firmware, model identity, SHA-256) before any IS or
+    PS: its nodes, and the node ids the read-back comparison ignores (the model's dependent nodes, plus
+    node 107 on a slow as-found timebase)."""
+    raw = session.meter._read_setup_file(Path(session.as_found))
+    saved_nodes = {node.id: node.data for node in parse_setup(raw)}
     ignore = set(MODELS[session.model_id][3])
-    try:
-        parsed = parse_unit_value(decode_settings(saved_block(session)).get("Timebase", ""))
-    except Exception:
-        parsed = None
+    parsed = parse_unit_value(decode_settings(raw).get("Timebase", ""))
     if parsed is not None and parsed[1] == "s" and parsed[0] >= _SLOW_TIMEBASE_S:
         ignore.add(_NODE_107)                  # common.md: the meter adjusts node 107 at 5 ms/div and slower
     return saved_nodes, ignore
@@ -125,56 +122,72 @@ def _recording_or_fail(session: Session) -> None:
     try:
         recording = session.meter.status().recording
     except Exception as err:
-        pytest.fail(f"the meter's status could not be read ({err}); whether the as-found setup at "
-                    f"{session.as_found} was restored cannot be confirmed - check the meter")
+        raise pytest.fail.Exception(
+            f"the meter's status could not be read ({err}); whether the as-found setup at "
+            f"{session.as_found} was restored cannot be confirmed - check the meter") from err
     if recording:
-        pytest.fail(f"a TrendPlot started recording during the run: the as-found setup was NOT restored; "
-                    f"it is saved at {session.as_found} - restore it by hand, or with "
-                    f"`freescope-cli fluke setup load` once the meter is not recording")
+        raise pytest.fail.Exception(
+            f"a TrendPlot started recording during the run: the as-found setup was NOT restored; "
+            f"it is saved at {session.as_found} - restore it by hand, or with "
+            f"`freescope-cli fluke setup load` once the meter is not recording")
 
 
 def _restore(session: Session, saved_nodes: dict[int, bytes], ignore: set[int]) -> None:
     """R9-5.2..4: IS before every upload; the upload retried once and only on the driver's explicit PS
     refusal, after a fresh IS; QS and the node-by-node comparison. Any other exception once the upload
-    has started is never retried and fails with the path and the original error."""
+    has started is never retried and fails with the path and the original error. Every failure is
+    chained to its cause (R9-9.2)."""
     path = session.as_found
+    for attempt in (1, 2):
+        _recording_or_fail(session)                  # R9-5.2/3: a fresh IS before EVERY upload
+        try:
+            session.meter.load_setup(path)
+        except FlukeRejected as err:
+            # R9-5.3: the driver's explicit PS refusal - the meter answered with a refusal
+            # acknowledge. Retry once, and only after the fresh IS at the top of the loop.
+            if attempt == 2:
+                raise pytest.fail.Exception(
+                    f"the meter refused the upload of the as-found setup at {path} ({err}); "
+                    f"restore it by hand") from err
+            continue
+        break
     try:
-        for attempt in (1, 2):
-            _recording_or_fail(session)                  # R9-5.2/3: a fresh IS before EVERY upload
-            try:
-                session.meter.load_setup(path)
-            except FlukeRejected as err:
-                # R9-5.3: the driver's explicit PS refusal - the meter answered with a refusal
-                # acknowledge. Retry once, and only after the fresh IS at the top of the loop.
-                if attempt == 2:
-                    pytest.fail(f"the meter refused the upload of the as-found setup at {path} ({err}); "
-                                f"restore it by hand")
-                continue
-            break
         current_nodes = {node.id: node.data for node in parse_setup(session.meter.setup().raw)}
     except Exception as err:
-        # R9-5.4: anything else once the upload has started - timeout, serial I/O, malformed acknowledge,
-        # ProtocolError - is never retried, and the failure carries the path and the original error.
-        pytest.fail(f"restore outcome uncertain; as-found setup: {path}: {err}")
+        # R9-5.4: anything else once the upload has started - timeout, serial I/O, malformed
+        # acknowledge, ProtocolError - is never retried, and the failure carries the path and the
+        # original error.
+        raise pytest.fail.Exception(
+            f"restore outcome uncertain; as-found setup: {path}: {err}") from err
     changed = sorted(node_id for node_id in set(saved_nodes) | set(current_nodes)
                      if node_id not in ignore and saved_nodes.get(node_id) != current_nodes.get(node_id))
     if changed:
-        pytest.fail(f"the meter did not read back the as-found setup at {path} (nodes {changed} differ)")
+        raise pytest.fail.Exception(
+            f"the meter did not read back the as-found setup at {path} (nodes {changed} differ)")
 
 
 def restore(session: Session) -> None:
-    """R9-5: put the meter back to the setup saved as found, and prove it. The as-found file is read and
-    validated FIRST, before any IS or PS (R9-5.1), and R9-5.5 holds: no exception escapes without the
-    as-found path in its message."""
+    """R9-5, R9-9: put the meter back to the setup saved as found, and prove it. The as-found file is
+    validated with the driver's own validator FIRST, before any IS or PS (R9-9.1). Every failure names
+    the as-found path and is chained to its cause (R9-9.2); a BaseException that is not an Exception
+    (KeyboardInterrupt, SystemExit) writes the as-found path to stderr, then re-raises the original
+    unchanged (R9-9.3)."""
     path = session.as_found
     try:
         saved_nodes, ignore = _saved_setup(session)
     except Exception as err:
-        pytest.fail(f"cannot restore: as-found setup {path} unreadable: {err}")
+        raise pytest.fail.Exception(
+            f"cannot restore: as-found setup {path} unreadable: {err}") from err
     try:
         _restore(session, saved_nodes, ignore)
-    except Exception as err:                            # nothing should reach here: _restore reports its own
-        pytest.fail(f"restore outcome uncertain; as-found setup: {path}: {err}")
+    except pytest.fail.Exception:
+        raise                                        # already names the path and chains its cause
+    except Exception as err:
+        raise pytest.fail.Exception(
+            f"restore outcome uncertain; as-found setup: {path}: {err}") from err
+    except BaseException:
+        sys.stderr.write(f"restore interrupted; as-found setup: {path}\n")
+        raise                                        # R9-9.3: the original, unchanged
 
 
 def open_session(model_id: str, backup_root: Path, *, open_meter=None) -> Session:
@@ -244,28 +257,30 @@ def neighbour(model_id: str, name: str, current: str, choices: tuple[str, ...],
 
 
 def _driver_precheck(session: Session, name: str, target: str, before: dict[str, str]) -> None:
-    """R9-6: the driver's own validation and encoder path for the target, exactly as `set_settings` walks
-    it before any `PS`. Only the three known state refusals skip, each with the driver's own message:
-    (a) `B` off while a reading uses input B, (b) a trigger level while the trigger source is Ext,
-    (c) a range whose current probe is not one of the offered voltage probes - the driver's parser says
-    so. Every other error here is a test failure, not a skip."""
+    """R9-10: the driver's own validation and encoder path for the target, exactly as `set_settings` walks
+    it before any `PS`. Only `SettingUnavailable` - the driver's own typed state refusal, raised at the
+    three sites in writable.parse_value and setup_map_199c - skips; every other error here is a test
+    failure, not a skip."""
     setting = MODELS[session.model_id][2][name]
     try:
         canonical = parse_value(setting, target, before)
+    except SettingUnavailable as err:
+        pytest.skip(f"{name} is unavailable in the as-found state: {err}")
     except ValueError as err:
-        if setting.probe_of is not None and str(err).startswith(
-                f"cannot set {setting.name}: {setting.probe_of} is"):
-            pytest.skip(f"{name} is unavailable in the as-found state: {err}")       # (c)
         pytest.fail(f"{name}: the driver refused the verified target {target!r} ({err}); that is not "
                     f"one of the three known state refusals")
     try:
-        setting.encode(canonical, {node.id: node.data for node in session.meter.setup().nodes})
+        nodes = {node.id: node.data for node in session.meter.setup().nodes}
+    except Exception as err:
+        raise pytest.fail.Exception(
+            f"{name}: the meter's present setup could not be read ({err}); the case cannot be checked") from err
+    try:
+        setting.encode(canonical, nodes)
+    except SettingUnavailable as err:
+        pytest.skip(f"{name} is unavailable in the as-found state: {err}")
     except ValueError as err:
-        message = str(err)
-        if any(marker in message for marker in _STATE_REFUSAL_MARKERS):
-            pytest.skip(f"{name} is unavailable in the as-found state: {message}")   # (a), (b)
-        pytest.fail(f"{name}: the driver refused the verified target {target!r} ({message}); that is "
-                    f"not one of the three known state refusals")
+        pytest.fail(f"{name}: the driver refused the verified target {target!r} ({err}); that is not "
+                    f"one of the three known state refusals")
 
 
 def run_case(session: Session, name: str, state: CaseState | None = None) -> CaseResult:
@@ -287,12 +302,14 @@ def run_case(session: Session, name: str, state: CaseState | None = None) -> Cas
     if not choices:
         if setting.probe_of is None:
             pytest.skip(f"{name} offers no verified value under the as-found state")
-        # R9-6(c): the driver's own parser gives the reason - the current probe is not one of the
-        # offered voltage probes - and the case skips with that message, not a summary of our own.
+        # R9-10.3: the driver's own parser gives the reason - the current probe is not one of the
+        # offered voltage probes - and only `SettingUnavailable` skips; any other ValueError fails.
         try:
             parse_value(setting, "", before)
-        except ValueError as err:
+        except SettingUnavailable as err:
             pytest.skip(f"{name} is unavailable in the as-found state: {err}")
+        except ValueError as err:
+            pytest.fail(f"{name}: the driver's parser refused with {err!r}, which is not a state refusal")
         pytest.fail(f"{name} offers no verified value, but the driver's parser did not say why")
     target = neighbour(session.model_id, name, current, choices, before)
     _driver_precheck(session, name, target, before)

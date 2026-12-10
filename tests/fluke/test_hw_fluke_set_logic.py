@@ -1,16 +1,18 @@
 """The logic of the settings hardware test (tests/hardware/test_hw_fluke_set.py), run against the
-in-process 199C simulator - rulings R9-4..R9-8. The hardware test's own functions
+in-process 199C simulator - rulings R9-4..R9-11. The hardware test's own functions
 (`tests/hardware/fluke_set_hw.py`, loaded by path exactly as a bench run would) run here, including its
 real `open_session` - the tests inject an opener that returns the simulated meter, so the wrapper's own
 gates (recording, AUTO, the as-found snapshot) are the ones a bench run goes through - and nothing here
 touches a serial port.
 
-Every test counts the `PS` commands the simulator receives, and the recovery tests count the setting,
-recovery and later-case PS commands separately. The as-found setup is the simulator's own scope block with
-AUTO off (node 115 `00`, the state a bench run requires), saved through `open_session`, so the verified
-restore has a real file to put back.
+Every test counts the `PS` commands the simulator receives; the recovery tests record the count at each
+phase boundary and assert the setting PS, the recovery PS and the later-case PS separately (R9-11), with
+no aggregate totals. The as-found setup is the simulator's own scope block with AUTO off (node 115 `00`,
+the state a bench run requires), saved through `open_session`, so the verified restore has a real file to
+put back.
 """
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -121,6 +123,40 @@ class _RefusingLaterPsPort(sim199c.FakeFluke199CPort):
         return super()._execute(name, argument)
 
 
+class _MalformedAckAfterBlockPort(sim199c.FakeFluke199CPort):
+    """A 199C that takes the whole setup block and then answers it with a malformed acknowledge: the
+    upload's own PS exchange fails, after the block was sent, with an error that is NOT a refusal
+    (R9-11.2) - the wrapper must not retry it."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.garble_block_ack = True
+
+    def _receive_block(self, data: bytes) -> None:
+        super()._receive_block(data)
+        if self.garble_block_ack and self._block is None:      # the block arrived whole in this chunk
+            self.garble_block_ack = False
+            self._output = self._output[:-2] + b"X\r"          # the block's "0\r" acknowledge, garbled
+            self._unpaced = len(self._output)
+
+
+def _counting_restore(monkeypatch) -> dict:
+    """Records the simulator's PS count at the restore phase boundary (R9-11.1): `phases["recovery"]`
+    is the PS the recovery itself sent, whatever its outcome."""
+    phases: dict = {}
+    real_restore = hw.restore
+
+    def counting_restore(sess):
+        start = hw.ps_count(sess.meter)
+        try:
+            real_restore(sess)
+        finally:
+            phases["recovery"] = hw.ps_count(sess.meter) - start
+
+    monkeypatch.setattr(hw, "restore", counting_restore)
+    return phases
+
+
 # ---- the full pass and the plain restore ----------------------------------------------------------------------------
 
 def test_full_pass_leaves_the_setup_byte_identical(tmp_path):
@@ -188,20 +224,49 @@ def test_unreadable_as_found_file_fails_before_any_traffic(tmp_path):
     assert len(port.log) == seen                        # no IS, no PS: the file is checked before any traffic
 
 
-def test_error_after_the_upload_is_not_retried_and_names_the_file(tmp_path):
-    """R9-5.4: once the upload has started, a non-refusal error (here: the read-back QS answering garbage,
-    a ProtocolError) is never retried - exactly one PS - and the failure carries the as-found path and the
-    original error."""
-    port = sim199c.FakeFluke199CPort(mode="scope")
-    session = _session(tmp_path, port=port)
-    port.replies["QS"] = b"garbage\r"                   # every QS from here answers garbage
+def test_upload_failure_is_not_retried_and_names_the_file(tmp_path):
+    """R9-11.2: the fault is injected IN THE UPLOAD - the meter takes the whole block and then answers
+    it with a malformed acknowledge, so the PS exchange itself fails after the block was sent with an
+    error that is not a refusal. The wrapper must not retry it: exactly one PS, and the failure carries
+    the as-found path and the original error."""
+    session = _session(tmp_path, port=_MalformedAckAfterBlockPort())
     before = hw.ps_count(session.meter)
     with pytest.raises(pytest.fail.Exception) as caught:
         hw.restore(session)
     message = str(caught.value)
     assert str(session.as_found) in message
-    assert "restore outcome uncertain" in message and "#0" in message   # the original ProtocolError, kept
-    assert hw.ps_count(session.meter) - before == 1     # no retry after a non-refusal
+    assert "restore outcome uncertain" in message and "invalid acknowledge" in message
+    assert caught.value.__cause__ is not None              # R9-9.2: chained to the ProtocolError
+    assert hw.ps_count(session.meter) - before == 1        # no retry after a non-refusal
+
+
+def test_as_found_file_with_a_bad_sha256_fails_before_any_traffic(tmp_path):
+    """R9-11.3/R9-9.1: the driver's own validator checks the SHA-256 before any IS or PS: a file whose
+    block does not match its hash fails at once, with 0 IS and 0 PS - no "restore outcome uncertain"
+    after an upload that never started."""
+    session = _session(tmp_path)
+    saved = json.loads(session.as_found.read_text(encoding="utf-8"))
+    saved["sha256"] = "0" * 64
+    session.as_found.write_text(json.dumps(saved), encoding="utf-8")
+    port = session.meter._link._port
+    seen = len(port.log)
+    with pytest.raises(pytest.fail.Exception) as caught:
+        hw.restore(session)
+    message = str(caught.value)
+    assert str(session.as_found) in message and "sha256" in message
+    assert caught.value.__cause__ is not None              # R9-9.2: chained to the driver's ValueError
+    assert len(port.log) == seen                           # 0 IS, 0 PS
+
+
+def test_keyboard_interrupt_during_restore_reports_the_path(tmp_path, capsys):
+    """R9-11.3/R9-9.3: a Ctrl-C during the restore upload (the meter acknowledges the block, then the
+    interrupt lands) writes "restore interrupted; as-found setup: <path>" to stderr, and the
+    KeyboardInterrupt itself propagates unchanged."""
+    port = sim199c.FakeFluke199CPort(mode="scope", interrupt_at_block_ack=True)
+    session = _session(tmp_path, port=port)
+    with pytest.raises(KeyboardInterrupt):
+        hw.restore(session)
+    assert str(session.as_found) in capsys.readouterr().err
 
 
 def test_explicit_ps_refusal_is_retried_once_after_a_fresh_is(tmp_path):
@@ -217,11 +282,11 @@ def test_explicit_ps_refusal_is_retried_once_after_a_fresh_is(tmp_path):
     assert session.meter.setup().raw == hw.saved_block(session)
 
 
-# ---- R9-6: the precheck skips only the three named state refusals ---------------------------------------------------
+# ---- R9-10: the precheck skips only on SettingUnavailable, the driver's typed state refusal --------------
 
 def test_reading_using_b_skips_with_the_drivers_text(tmp_path):
-    """R9-6(a): `B` off while a reading uses input B skips with the driver encoder's own message, and no
-    PS goes out."""
+    """R9-10(a): `B` off while a reading uses input B skips - on `SettingUnavailable`, the driver's typed
+    refusal - with the driver encoder's own message, and no PS goes out."""
     port = sim199c.FakeFluke199CPort(mode="scope")
     port.setup = edit_setup(port.setup, {51: b"\x80\x02\x03\x01\x01"})     # reading 1 on, takes input B
     session = _session(tmp_path, port=port)
@@ -294,42 +359,48 @@ def test_preflight_failure_uploads_nothing(tmp_path):
 
 # ---- R9-8/N2: real dirty writes, recovery and later cases counted separately -----------------------------------------
 
-def test_failed_case_with_a_landed_ps_is_recovered_before_the_next_case(tmp_path):
-    """R9-8/N2: a real setting PS lands on the simulator (the setup really changes), the failure is forced
-    AFTER it - the read-back QS answers garbage - and the guarded runner answers it with the verified
-    restore: one setting PS, then exactly one recovery PS, the simulated setup byte-identical to as-found,
-    and the next case runs normally with its own two PS."""
+def test_failed_case_with_a_landed_ps_is_recovered_before_the_next_case(tmp_path, monkeypatch):
+    """R9-11.1/N2: a real setting PS lands on the simulator (the setup really changes), the failure is
+    forced AFTER it - the read-back QS answers garbage - and the guarded runner answers it with the
+    verified restore. Each phase is counted on its own: exactly one setting PS before the fault, exactly
+    one recovery PS, the simulated setup byte-identical to as-found, and the next case runs normally with
+    its own two PS."""
     port = _BlindAfterPsPort(mode="scope")
     session = _session(tmp_path, port=port)
     port.arm_blind = True                             # the QS after the next PS answers garbage once
-    setting_before = hw.ps_count(session.meter)
+    phases = _counting_restore(monkeypatch)
+    before = hw.ps_count(session.meter)
     with pytest.raises(FlukeError, match="not verified"):
         hw.run_case_guarded(session, "A coupling")    # the write PS landed; the read-back failed
-    total = hw.ps_count(session.meter) - setting_before
-    assert total == 2                                 # one setting PS, then exactly one recovery PS
+    total = hw.ps_count(session.meter) - before
+    assert phases["recovery"] == 1                    # the recovery phase: exactly one PS
+    assert total - phases["recovery"] == 1            # the setting phase: one PS, before the fault
     assert session.meter.setup().raw == hw.saved_block(session)      # recovered before the next case
     assert session.broken is None
-    next_before = hw.ps_count(session.meter)
-    result = hw.run_case_guarded(session, "A range")                  # the next case runs normally
+    later_before = hw.ps_count(session.meter)
+    result = hw.run_case_guarded(session, "A range")                  # the later case, on its own
     assert result.setting == "A range"
-    assert hw.ps_count(session.meter) - next_before == 2              # its write and its set-back
+    assert hw.ps_count(session.meter) - later_before == 2              # its write and its set-back
     assert session.meter.setup().raw == hw.saved_block(session)
 
 
-def test_failed_recovery_marks_the_session_so_later_cases_skip(tmp_path):
-    """R9-8/N2: a real dirty write, then the recovery PS fails - the case fails naming the as-found path,
-    the session is marked broken, and every later case sends 0 PS and skips with the "meter not restored"
-    reason."""
+def test_failed_recovery_marks_the_session_so_later_cases_skip(tmp_path, monkeypatch):
+    """R9-11.1/N2: a real dirty write, then the recovery PS fails - the case fails naming the as-found
+    path, the session is marked broken, and every later case sends 0 PS and skips with the "meter not
+    restored" reason. Each phase is counted on its own."""
     port = _RefusingLaterPsPort(mode="scope")
     session = _session(tmp_path, port=port)
-    setting_before = hw.ps_count(session.meter)
+    phases = _counting_restore(monkeypatch)
+    before = hw.ps_count(session.meter)
     with pytest.raises(pytest.fail.Exception) as caught:
         hw.run_case_guarded(session, "A coupling")
     message = str(caught.value)
     assert str(session.as_found) in message and "recovery restore failed" in message
-    # the write PS landed, the set-back was refused and retried once by the driver (acknowledge 2, R4-5),
-    # and the recovery uploaded twice - refused both times
-    assert hw.ps_count(session.meter) - setting_before == 5
+    total = hw.ps_count(session.meter) - before
+    # the setting phase: the write PS landed, then the set-back was refused and retried once by the
+    # driver (acknowledge 2, R4-5) - three PS; the recovery phase: both recovery uploads refused.
+    assert phases["recovery"] == 2
+    assert total - phases["recovery"] == 3
     assert session.meter.setup().raw != hw.saved_block(session)      # the dirty write was never undone
     assert session.broken is not None and str(session.as_found) in session.broken
     later_before = hw.ps_count(session.meter)
