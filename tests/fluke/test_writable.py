@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import threading
 import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -269,27 +271,36 @@ def test_set_readback_mismatch_reports_setting(tmp_path):
         svc.stop()
 
 
-def test_set_failure_names_backup_and_sends_once(tmp_path):
+@pytest.mark.parametrize(("ack", "attempts"), [(1, 1), (2, 2)])
+def test_set_terminal_ps_refusal_names_ack_and_backup(tmp_path, ack, attempts):
     svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
     try:
-        meter = FlukeScopeMeter.connect("fluke199c", name="test_ack1")
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_ps_refusal")
         try:
             port.log.clear()
             orig_receive = port._receive_block
 
-            def reject_ps_ack1(data):
+            def reject_ps(data):
                 orig_receive(data)
                 if port._block is None:
-                    # Replace the 0\r ack queued by orig_receive with 1\r
-                    port._output = port._output[:-2] + b"1\r"
+                    if ack == 2:
+                        port.setup = MANUAL_199C_RAW  # Allow the single retry.
+                    port._output = port._output[:-2] + f"{ack}\r".encode("ascii")
 
-            port._receive_block = reject_ps_ack1
+            port._receive_block = reject_ps
             with pytest.raises(FlukeRejected) as exc_info:
                 meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            err = exc_info.value
             backups = list(tmp_path.glob("*.fluke-setup.json"))
             assert len(backups) == 1
-            assert str(backups[0]) in str(exc_info.value)
-            assert port.log.count("PS") == 1
+            assert str(backups[0]) in str(err)
+            assert "the meter refused the edited setup" in str(err)
+            assert f"acknowledge {ack}" in str(err)
+            assert "unchanged" not in str(err)
+            assert isinstance(err.__cause__, FlukeRejected)
+            assert err.__cause__.ack == err.ack == ack
+            assert err.__cause__.command == err.command == "PS"
+            assert port.log.count("PS") == attempts
         finally:
             meter.close()
     finally:
@@ -569,6 +580,89 @@ def test_set_edited_trigger_position_malformed_readback_raises_readback_error(tm
             assert len(backups) == 1
             assert err.backup == backups[0]
         finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+@pytest.mark.parametrize("client_deadline", [False, True], ids=["meter_timeout", "rpc_deadline"])
+@pytest.mark.parametrize(("stage", "context"), [
+    ("ps", "write outcome uncertain"),
+    ("ack2_qs", "write outcome uncertain"),
+    ("final_qs", "sent, but not verified"),
+])
+def test_set_distinguishes_meter_and_rpc_timeouts(tmp_path, monkeypatch, stage, context, client_deadline):
+    svc, _ = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    finish_rpc = threading.Event()
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_timeout_origin")
+        try:
+            serial_timeout = ScopeTimeout("simulated serial link timeout")
+            program_setup = SerialLink.program_setup
+            exchange = SerialLink.exchange
+            target = ("fluke_program_setup", None) if stage == "ps" else ("fluke_exchange", "QS")
+            target_call = 1 if stage == "ps" else 2
+            qs_calls = rpc_calls = 0
+            rpc_error = None
+
+            def fail_meter_operation():
+                if client_deadline:
+                    assert finish_rpc.wait(5), "client never finished waiting for the RPC"
+                raise serial_timeout
+
+            def program_or_fail(link, raw):
+                if stage == "ps":
+                    fail_meter_operation()
+                if stage == "ack2_qs":
+                    raise FlukeRejected("PS", 2, 0, "not available")
+                return program_setup(link, raw)
+
+            def exchange_or_fail(link, command, *args, **kwargs):
+                nonlocal qs_calls
+                if command == "QS":
+                    qs_calls += 1
+                    if stage != "ps" and qs_calls == 2:
+                        fail_meter_operation()
+                return exchange(link, command, *args, **kwargs)
+
+            transport = meter._link.transport
+            request = transport._request
+
+            def capture_timeout(header, *args, **kwargs):
+                nonlocal rpc_calls, rpc_error
+                if (header["op"], header.get("command")) == target:
+                    rpc_calls += 1
+                    if rpc_calls == target_call and client_deadline:
+                        kwargs["deadline_s"] = 0.25
+                try:
+                    return request(header, *args, **kwargs)
+                except ScopeTimeout as exc:
+                    rpc_error = exc
+                    raise
+
+            monkeypatch.setattr(SerialLink, "program_setup", program_or_fail)
+            monkeypatch.setattr(SerialLink, "exchange", exchange_or_fail)
+            monkeypatch.setattr(transport, "_request", capture_timeout)
+            expected = ScopeTimeout if client_deadline else FlukeError
+            with pytest.raises(expected) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+
+            backup, = tmp_path.glob("*.fluke-setup.json")
+            err = exc_info.value
+            if client_deadline:
+                assert err is rpc_error
+                assert err.backup == backup
+                assert str(err) == meter.service_lost == f"the FreeScope service did not finish {target[0]} within 0.25 s of starting it"
+                assert isinstance(err.__cause__, socket.timeout)
+            else:
+                assert context in str(err)
+                assert str(backup) in str(err)
+                assert err.__cause__ is rpc_error
+                assert type(rpc_error) is ScopeTimeout
+                assert str(rpc_error) == str(serial_timeout)
+                assert meter.service_lost is None
+        finally:
+            finish_rpc.set()
             meter.close()
     finally:
         svc.stop()

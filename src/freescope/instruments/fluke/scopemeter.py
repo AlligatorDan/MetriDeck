@@ -1009,11 +1009,14 @@ class FlukeScopeMeter:
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
             backup_path = self._write_backup(pre_block, backup_dir)
 
-            def _raise_with_backup(err: FlukeRejected) -> None:
-                raise FlukeRejected(err.command, err.ack, err.error_word, f"{err.explanation} (backup: {backup_path})") from err
+            def _raise_ps_refusal(err: FlukeRejected) -> None:
+                explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
+                raise FlukeRejected(err.command, err.ack, err.error_word, explanation) from err
 
             def _rethrow_or_wrap(err: BaseException, context: str) -> None:
-                if isinstance(err, (FlukeRejected, ScopeTimeout, ProtocolError)):
+                # An RPC deadline drops the connection. A timeout returned by the meter leaves it usable.
+                meter_timeout = isinstance(err, ScopeTimeout) and self.service_lost is None
+                if isinstance(err, ProtocolError) or meter_timeout:
                     raise FlukeError(f"{context} ({err}); backup: {backup_path}") from err
                 with contextlib.suppress(AttributeError):
                     err.backup = backup_path  # type: ignore[attr-defined]
@@ -1034,13 +1037,13 @@ class FlukeScopeMeter:
                         try:
                             self._link.program_setup(edited_raw)
                         except FlukeRejected as second_err:
-                            _raise_with_backup(second_err)
+                            _raise_ps_refusal(second_err)
                         except Exception as link_err:
                             _rethrow_or_wrap(link_err, "write outcome uncertain")
                     else:
-                        _raise_with_backup(first_err)
+                        _raise_ps_refusal(first_err)
                 else:
-                    _raise_with_backup(first_err)
+                    _raise_ps_refusal(first_err)
             except Exception as link_err:
                 _rethrow_or_wrap(link_err, "write outcome uncertain")
 
