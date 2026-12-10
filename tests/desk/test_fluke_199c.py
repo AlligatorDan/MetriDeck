@@ -114,8 +114,9 @@ def test_the_199c_panel_shows_two_readings_and_its_decoded_settings(qtbot, rig):
     assert panel.reading_values()["R1"] not in ("", "–")
     expected = decode_settings(port.setup)
     actual = panel.setting_values()
-    assert len(actual) == 17
-    assert list(actual.items()) == list(expected.items())
+    # R7-6: the table below the form lists only the decoded settings the form does not show
+    assert set(actual) == set(expected) - set(panel.form_controls)
+    assert set(panel._settings) == set(expected)          # the full decoded mapping stays with the panel
     assert panel.last_failure is None
 
 
@@ -549,8 +550,8 @@ def test_a_refresh_on_a_199c_that_stops_recording_reads_its_settings_again(qtbot
     assert panel.settings_paused_label.isHidden()
     expected = decode_settings(port.setup)
     actual = panel.setting_values()
-    assert len(actual) == 17
-    assert list(actual.items()) == list(expected.items())
+    assert set(actual) == set(expected) - set(panel.form_controls)   # R7-6: only what the form does not show
+    assert set(panel._settings) == set(expected)
 
 
 # ---- an override held while the consent question is open (final review I2, ruling I2) ------------------------

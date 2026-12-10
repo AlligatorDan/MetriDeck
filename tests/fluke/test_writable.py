@@ -570,6 +570,18 @@ def test_writable_settings_from_a_block_costs_no_traffic(tmp_path):
         svc.stop()
 
 
+def test_writable_choices_from_decoded_settings_cost_no_traffic():
+    """The desk's settings form rebuilds its dependent choices after a write from the settings the meter read
+    back (I3), with the driver's own table and no meter traffic: a probe in the settings rescales the ranges,
+    and a model with no writable table says nothing."""
+    from freescope.instruments.fluke.scopemeter import writable_choices
+    current = {"A probe": "1:1", "A range": "500 mV/div"}
+    assert writable_choices("fluke199c", current)["A range"][0] == "2 mV/div"
+    assert writable_choices("fluke199c", {"A probe": "10:1"})["A range"][0] == "20 mV/div"
+    assert writable_choices("fluke123", current) == {}          # no writable table
+    assert writable_choices("no-such-model", current) == {}
+
+
 def test_write_blocker_from_a_block_costs_no_traffic(tmp_path):
     svc, port = _start_service_for_199c("scope")             # the sim's default scope setup has AUTO on
     try:

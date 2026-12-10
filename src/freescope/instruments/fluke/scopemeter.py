@@ -143,6 +143,19 @@ def writable_names(model_id: str) -> tuple[str, ...]:
     return tuple(setup_map.writable) if setup_map is not None else ()
 
 
+def writable_choices(model_id: str, settings: dict[str, str]) -> dict[str, tuple[str, ...]]:
+    """The picking choices for a model's writable settings, from settings already decoded, with no meter
+    traffic. The desk's settings form uses it after a write, whose read-back has changed a probe or a range:
+    the choices that depend on them are rebuilt from what the meter now says, before the next write goes
+    out. Empty for a model with no writable table."""
+    profile = PROFILES.get(model_id)
+    setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
+    if setup_map is None or not setup_map.writable:
+        return {}
+    current = {str(name): str(value) for name, value in settings.items()}
+    return {name: choices(setting, current) for name, setting in setup_map.writable.items()}
+
+
 @dataclass(frozen=True)
 class MeterStatus:
     """What the meter's `IS` word says, in words this program's caller can act on.

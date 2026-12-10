@@ -9,6 +9,19 @@ from PySide6.QtWidgets import QComboBox, QFormLayout, QGroupBox, QLineEdit
 from . import colours
 from .quantities import eng  # quantities.eng, not units.format_eng: the Hantek's own formatting (µ, no-prefix units)
 
+SETUP_COLUMN_W = 320        # the setup column's width in px, the Hantek page's own: both pages size their
+                            # fields from it, so the two forms' controls are the same width side by side (I1)
+PLAIN_UNITS = frozenset({"div"})     # a count, not a measured quantity: '0 div', never '0 mdiv'
+
+
+def show(value: float, unit: str) -> str:
+    """One value in the form's words, for a listed step and for a read-back that is not on the list alike:
+    engineering with an SI prefix for a measured unit ('500 mV', '1 ms'), plain with a suffix word for a count
+    ('0 div', '-0.8 div'). Never a bare `str(value)` - the Hantek page shows every value with its unit."""
+    if unit in PLAIN_UNITS:
+        return f"{value:g} {unit}"
+    return eng(value, unit)
+
 
 class NoWheelCombo(QComboBox):
     """The mouse wheel changes the value only when the box has focus: scrolling the panel past a combo box never
@@ -44,7 +57,7 @@ class StepCombo(NoWheelCombo):
         self.blockSignals(True)
         self.clear()
         for v in values:
-            self.addItem(eng(v, self.unit), v)
+            self.addItem(show(v, self.unit), v)
         self.setEditText(text)
         self.blockSignals(False)
 

@@ -10,6 +10,7 @@ import json
 import os
 import threading
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -1439,7 +1440,9 @@ def test_pick_sends_one_set_and_shows_readback(qtbot, library):
     assert panel.form_controls["B coupling"].currentText() == "AC"
     assert panel.form_controls["B coupling"].styleSheet() == sf._OK_STYLE      # green: the meter took it
     assert panel.status_row.label.text() == ""
-    assert panel.setting_values()["B coupling"] == "AC"                        # the table shows it too
+    assert panel._settings["B coupling"] == "AC"                        # R7-6: the full mapping keeps it;
+    assert panel.setting_values() == {"Reading 1": "V rms"}             # the table shows only what the form
+                                                                       # does not show (Reading 1)
     assert panel.form_controls["A coupling"].currentText() == "DC"             # and the rest still reads back
 
 
@@ -1464,7 +1467,8 @@ def test_failed_write_drops_pending_and_shows_meter_state(qtbot, library):
     panel, worker = build_199c(qtbot, library)
     pick(panel.form_controls["B coupling"], "AC")             # the write that is running
     pick(panel.form_controls["A coupling"], "AC")             # a pick merged into `_pending`
-    worker.failed.emit("B coupling (node 20) did not read back as written (backup: C:\\bk\\s.fluke-setup)")
+    worker.settings_write_failed.emit("B coupling (node 20) did not read back as written "
+                                      "(backup: C:\\bk\\s.fluke-setup)")     # R7-7: the write's own outcome
     assert "backup: C:\\bk\\s.fluke-setup" in panel.status_row.label.text()
     until(qtbot, lambda: "refresh" in worker.calls)           # a fresh read of the meter is asked for
     worker.settings.emit(dict(SETTINGS_199C))                 # the meter's own state answers
@@ -1637,12 +1641,263 @@ def test_readback_flashes_like_hantek(qtbot, library):
     from freescope.desk import setup_form as sf
     panel, worker = build_199c(qtbot, library)
     position = panel.form_controls["A position"]
-    pick(position, "1")
+    pick(position, "1 div")
     assert worker.calls[-1] == "set_settings [('A position', '+1.00 div')]"
     worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+1.00 div"}), "backup")
     assert position.lineEdit().styleSheet() == sf._OK_STYLE          # green: taken
-    assert position.currentText() == "1"
-    pick(position, "1.5")
+    assert position.currentText() == "1 div"
+    pick(position, "1.5 div")
     worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+2.00 div"}), "backup")
     assert position.lineEdit().styleSheet() == sf._DIFF_STYLE        # amber: the meter chose another
-    assert "1.5" in position.toolTip() and position.currentText() == "2"
+    assert "1.5" in position.toolTip() and position.currentText() == "2 div"   # I1: divisions carry their unit
+
+
+# ---- fix round 1, Part P: I1 units and sizes, I2 a usable form during a write, I3 dependent choices,
+# ---- I5 validated typed input, I7 the table below the form (R7-5, R7-6, R7-7) -------------------------------
+
+def test_a_read_back_shows_its_unit_and_never_a_bare_number(qtbot, library):
+    """I1: the read-back is shown in the form's own words - Level in volts with its unit ('500 mV'), the
+    division fields with 'div' - and a value that is not on the step list gets the same words, never a bare
+    `str(value)`."""
+    from freescope.desk import setup_form as sf
+    panel, worker = build_199c(qtbot, library)
+    level = panel.form_controls["Trigger level"]
+    position = panel.form_controls["A position"]
+    trigger_position = panel.form_controls["Trigger position"]
+    assert level.currentText() == "500 mV"                    # +1.00 div at A's 500 mV/div
+    assert position.currentText() == "0.5 div"
+    assert trigger_position.currentText() == "2 div"
+    # a read-back off the step list: the same engineering words, not '0.05'
+    worker.settings.emit(dict(SETTINGS_199C, **{"Trigger level": "+0.10 div"}))
+    assert level.currentText() == "50 mV"
+    worker.settings.emit(dict(SETTINGS_199C, **{"A position": "+1.24 div"}))
+    assert position.currentText() == "1.24 div"
+    # and the listed steps are formatted the same way, through the shared helper
+    vdiv = panel.form_controls["A range"]
+    assert vdiv.itemText(0) == "2 mV" == sf.show(0.002, "V")
+
+
+def test_the_two_forms_size_their_fields_alike(qtbot, library, tmp_path):
+    """I1: under the same layout conditions the two pages' fields are the same width - the shared setup
+    column width, not one page's own window size."""
+    from PySide6.QtWidgets import QGroupBox
+    from freescope.desk import setup_form as sf
+    from freescope.desk.capture_tab import CaptureTab
+    hantek = CaptureTab(_HantekStub(), Library(tmp_path / "library"), lambda _w: None, lambda _w: None)
+    qtbot.addWidget(hantek)
+    panel, _ = build_199c(qtbot, library)
+    # both setup panels at the shared column width, laid out as they are in the window
+    hantek.resize(sf.SETUP_COLUMN_W + 40, 900)
+    panel.splitter.setSizes([sf.SETUP_COLUMN_W, 600])
+    hantek.settings_box.adjustSize()
+    panel.settings_form.adjustSize()
+    for _ in range(5):
+        QApplication.processEvents()
+    hantek.settings_box.resize(sf.SETUP_COLUMN_W, hantek.settings_box.height())
+    panel.settings_form.resize(sf.SETUP_COLUMN_W, panel.settings_form.height())
+    for _ in range(5):
+        QApplication.processEvents()
+
+    def widths(box):
+        return [w.width() for _label, w in form_rows(box) if isinstance(w, sf.StepCombo)]
+
+    h_div, f_div = widths(hantek.settings_box.findChildren(QGroupBox)[0]), widths(panel.form_boxes[0])
+    assert h_div and f_div
+    assert h_div[0] == f_div[0] == 114                # the V/div field of each page, the same width
+    assert len(f_div) == 2                            # and the Fluke's Position field the same again
+
+
+class _HantekStub(QObject):
+    """The few signals and slots `CaptureTab` connects to, answered with nothing."""
+    settings_read = Signal(dict)
+    progress = Signal(int, int)
+    captured = Signal(object, dict, object)
+    capture_finished = Signal(bool, str)
+    failed = Signal(str)
+    settings_failed = Signal(str)
+    live_state = Signal(object)
+
+    @Slot(object)
+    def apply_settings(self, panel):
+        pass
+
+    @Slot(bool)
+    def set_live(self, on):
+        pass
+
+
+def test_a_write_keeps_the_form_usable_and_holds_the_other_actions(qtbot, library, tmp_path):
+    """I2/R7-5 through the real worker and the sim with the first write held open: the form stays enabled so
+    picks merge, every other action on this meter is held until the write ends, and exactly one follow-up
+    write goes out."""
+    from freescope.instruments.fluke import sim199c
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    raw = bytes.fromhex(json.loads(
+        (Path(__file__).parent.parent / "fluke" / "fixtures" / "199c" /
+         "01_Aprobe00_backup.fluke-setup.json").read_text(encoding="utf-8"))["raw_hex"])
+    link = sim199c.fake_link(mode="scope")
+    link._port.setup = raw
+    meter = FlukeScopeMeter(link)
+    worker = FlukeWorker(FLUKE199C, connect=lambda *a, **kw: meter, captures_dir=tmp_path).start()
+    panel = FlukePanel(FLUKE199C, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    entered, release = threading.Event(), threading.Event()
+    real_program = link.program_setup
+    sent = []
+
+    def held(program_raw):
+        sent.append(program_raw)
+        if len(sent) == 1:
+            entered.set()
+            assert release.wait(20), "the test never released the held write"
+        return real_program(program_raw)
+
+    link.program_setup = held
+    try:
+        panel.refresh()
+        until(qtbot, lambda: panel.settings_form is not None
+              and panel.form_controls["B coupling"].isEnabled())
+        pick(panel.form_controls["B coupling"], "AC")             # the write that is running
+        assert entered.wait(20), "the write never reached the meter"
+        until(qtbot, lambda: panel._writing)                      # the worker's own word, not the generic busy
+        pick(panel.form_controls["A coupling"], "AC")             # picks made meanwhile queue up ...
+        pick(panel.form_controls["A probe"], "10")
+        assert len(sent) == 1                                     # ... and nothing else went to the meter
+        assert panel.form_controls["B coupling"].isEnabled()      # R7-5: the form stays usable through a write
+        assert panel.form_controls["A probe"].isEnabled()
+        assert not panel.capture_buttons["A"].isEnabled()         # every other meter action is held
+        assert not panel.trend_log_button.isEnabled()
+        assert not panel.screenshot_button.isEnabled()
+        assert not panel.refresh_button.isEnabled()
+        release.set()
+        until(qtbot, lambda: len(sent) == 2, timeout=30000)       # exactly one follow-up write, holding both
+        until(qtbot, lambda: not panel._writing, timeout=30000)
+        assert panel.form_controls["A probe"].currentText() == "10"
+        assert panel.form_controls["A coupling"].currentText() == "AC"
+    finally:
+        release.set()
+        worker.shutdown(10.0)
+
+
+def test_a_failed_write_keeps_its_words_through_the_recovery_read(qtbot, library):
+    """R7-7: a failed write is answered on `settings_write_failed`, its words stay in the status row while
+    the recovery read repaints the panel, and the next pick or write takes them away."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")
+    pick(panel.form_controls["A coupling"], "AC")
+    worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
+                                      "(backup: C:\\bk\\s.fluke-setup)")
+    assert panel.status_row.label.text() == ("A coupling (node 10) did not read back as written "
+                                             "(backup: C:\\bk\\s.fluke-setup)")
+    until(qtbot, lambda: "refresh" in worker.calls)
+    worker.identity.emit(worker.identity_text)                   # the recovery read repaints ...
+    worker.settings.emit(dict(SETTINGS_199C))
+    assert "backup: C:\\bk\\s.fluke-setup" in panel.status_row.label.text()   # ... and the words stay (R7-7)
+    assert panel.form_controls["A coupling"].currentText() == "DC"           # the pending pick is gone
+    pick(panel.form_controls["A coupling"], "AC")                            # a new pick takes them away
+    assert worker.calls[-1] == "set_settings [('A coupling', 'AC')]"
+    from freescope.desk.fluke_panel import SENDING_SETUP
+    assert panel.status_row.label.text() == SENDING_SETUP
+
+
+def test_a_probe_change_rescales_the_choices_from_the_readback(qtbot, library):
+    """I3: a probe write rebuilds its V/div steps from the read-back before any pending pick goes - no
+    manual Refresh, and no `writable` signal injected."""
+    panel, worker = build_199c(qtbot, library)
+    vdiv = panel.form_controls["A range"]
+    assert vdiv.itemText(0) == "2 mV"
+    pick(panel.form_controls["A probe"], "10")
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "5 V/div"}), "backup")
+    assert vdiv.itemText(0) == "20 mV"                        # the 1:1 steps times the new probe factor
+    assert vdiv.currentText() == "5 V"
+    assert "refresh" not in worker.calls                      # and no Refresh was asked for
+
+
+def test_a_source_or_range_change_rescales_level_and_blanks_it_on_ext(qtbot, library):
+    """I3: the Level's volts come from the read-back's own source and range, and the field is blank and
+    greyed while the source is Ext - a pick merged meanwhile resolves against the new source."""
+    panel, worker = build_199c(qtbot, library)
+    level = panel.form_controls["Trigger level"]
+    assert level.currentText() == "500 mV"                    # +1.00 div at A's 500 mV/div
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"Trigger source": "B", "B range": "20 V/div"}),
+                                 "backup")
+    assert level.currentText() == "20 V"                      # +1.00 div at B's new 20 V/div
+    assert level.isEnabled()
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"Trigger source": "Ext"}), "backup")
+    assert level.currentText() == ""                          # no source input: nothing to show
+    assert not level.isEnabled()
+    assert "refresh" not in worker.calls
+
+
+def test_a_pending_pick_resolves_against_the_readback_it_writes_over(qtbot, library):
+    """I3: a pick merged while a probe write ran is sent against the meter's new probe, range and source,
+    and the dependent choices are already rebuilt when it goes."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["A probe"], "10")                # the write that is running
+    pick(panel.form_controls["A range"], "2 V")               # a pick merged while it runs
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "20 V/div"}), "backup")
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2                                     # exactly one follow-up, and it is the pick
+    assert sets[1] == "set_settings [('A range', '2 V/div')]"
+    assert panel.form_controls["A range"].itemText(0) == "20 mV"    # rebuilt from the read-back's probe
+
+
+def test_typed_steps_snap_to_the_nearest_verified_choice(qtbot, library):
+    """I5: a V/div or s/div value that is not one of the meter's steps snaps to the nearest one it verifies,
+    and goes through `_pick` and the normal write path."""
+    panel, worker = build_199c(qtbot, library)
+    type_step(panel.form_controls["A range"], "3 mV")         # between 2 mV and 5 mV: the nearer one
+    assert worker.calls[-1] == "set_settings [('A range', '2 mV/div')]"
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    type_step(panel.form_controls["Timebase"], "7 ns")
+    assert worker.calls[-1] == "set_settings [('Timebase', '5 ns/div')]"
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    type_step(panel.form_controls["A range"], "1 kV")         # above the last step: the last one
+    assert worker.calls[-1] == "set_settings [('A range', '100 V/div')]"
+
+
+def test_typed_divisions_snap_to_the_grid(qtbot, library):
+    """I5: a division field snaps to the meter's 0.04-div grid and is sent as canonical div text."""
+    panel, worker = build_199c(qtbot, library)
+    type_step(panel.form_controls["A position"], "1.23")
+    assert worker.calls[-1] == "set_settings [('A position', '+1.24 div')]"
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+1.24 div"}), "backup")
+    assert panel.form_controls["A position"].currentText() == "1.24 div"
+    type_step(panel.form_controls["Trigger position"], "-9.999")
+    assert worker.calls[-1] == "set_settings [('Trigger position', '-10.00 div')]"
+
+
+def test_a_typed_level_converts_with_decimal_arithmetic(qtbot, library):
+    """I5: a typed Level in volts converts to divisions exactly, snaps, and is sent as canonical div text."""
+    panel, worker = build_199c(qtbot, library)
+    type_step(panel.form_controls["Trigger level"], "0.03 V")  # at 500 mV/div: 0.06 div -> the 0.04 grid
+    assert worker.calls[-1] == "set_settings [('Trigger level', '+0.08 div')]"
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    type_step(panel.form_controls["Trigger level"], "1.25")
+    assert worker.calls[-1] == "set_settings [('Trigger level', '+2.52 div')]"   # 2.5 div, on the 0.04 grid
+
+
+def test_malformed_typed_text_is_refused_in_the_form(qtbot, library):
+    """I5: text the form cannot use is refused here - a status message, no write, and no raise out of the
+    Qt callback. 'abc' anywhere, and '1 div' typed into the volts field, never reach the meter."""
+    panel, worker = build_199c(qtbot, library)
+    for name, text in (("A range", "abc"), ("Timebase", "abc"), ("A position", "abc"),
+                       ("Trigger level", "1 div"), ("Trigger level", "abc")):
+        type_step(panel.form_controls[name], text)
+        assert worker.calls == [], (name, text, worker.calls)   # no write, and no refresh either
+        assert panel.status_row.label.text(), (name, text)      # and the reason is in the status row
+    assert panel.form_controls["A range"].text() == "abc"       # the field keeps what was typed
+    pick(panel.form_controls["B coupling"], "AC")               # a real pick still works afterwards
+    assert worker.calls[-1] == "set_settings [('B coupling', 'AC')]"
+
+
+def test_the_table_shows_only_what_the_form_does_not(qtbot, library):
+    """I7/R7-6: on a panel with a form the read-only table lists only the decoded settings the form does not
+    show - the 199C's `Reading 1` - while the full decoded mapping stays with the panel for the bench."""
+    panel, worker = build_199c(qtbot, library)
+    assert panel.setting_values() == {"Reading 1": "V rms"}
+    assert set(panel._settings) == set(SETTINGS_199C)           # the full mapping is still here
+    assert "Timebase 1 ms/div" in panel.bench_summary()         # and the bench summary reads all of it
+    worker.settings.emit(dict(SETTINGS_199C, **{"Reading 1": "V dc"}))
+    assert panel.setting_values() == {"Reading 1": "V dc"}

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QForm
                                QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from ..instruments.fluke.scopemeter import HELD_MESSAGE
+from ..instruments.fluke.scopemeter import HELD_MESSAGE, writable_choices
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import active_channels
 from ..instruments.fluke.writable import format_divs, parse_unit_value
@@ -210,6 +210,9 @@ class FlukePanel(QWidget):
         self._writable: dict[str, tuple[str, ...]] = {}
         self._write_blocked = ""
         self._settings_write = False
+        self._writing = False                           # the worker's own word: a settings write is running
+        self._write_failure = ""                        # a failed write's words, kept through its recovery read
+        self._form_error = ""                           # a typed value the form refused, in the status row
         self._settings_paused = False
         self._pending_settings: dict[str, tuple[str, QWidget]] = {}   # name -> (canonical value, widget), last wins
         self._sent_settings: dict[str, str] = {}       # what the running write sent, for the read-back flash
@@ -427,6 +430,10 @@ class FlukePanel(QWidget):
             self.worker.write_blocked.connect(self._on_write_blocked)
         if hasattr(self.worker, "settings_written"):    # the read-back after a set, and the backup's path
             self.worker.settings_written.connect(self._on_settings_written)
+        if hasattr(self.worker, "writing"):             # a settings write is running (ruling R7-5): the form
+            self.worker.writing.connect(self._on_writing)   # stays usable, the meter's other actions do not
+        if hasattr(self.worker, "settings_write_failed"):   # a failed write's own terminal outcome (R7-7)
+            self.worker.settings_write_failed.connect(self._on_settings_write_failed)
         if hasattr(self.worker, "set_settings"):
             self._ask_set_settings.connect(self.worker.set_settings)
         if hasattr(self.worker, "done"):
@@ -742,7 +749,8 @@ class FlukePanel(QWidget):
         ranges and the trigger source where the meter has them, else its first four settings."""
         if not self.model.decodable_setup:
             return "settings not decoded for this meter"
-        values = self.setting_values()
+        values = dict(self._settings)      # the full decoded mapping (R7-6): the table shows only what the
+                                           # form does not, and the bench lane wants all of it
         if not values:
             return ""
         picked = [(name, values[name]) for name in BENCH_KEYS if name in values]
@@ -818,6 +826,32 @@ class FlukePanel(QWidget):
         self._busy = bool(on)
         self._paint_controls()
 
+    @Slot(bool)
+    def _on_writing(self, on: bool) -> None:
+        """A settings write is running (ruling R7-5): the form stays enabled so picks merge into `_pending`,
+        and every other action this meter takes is held until the write ends."""
+        self._writing = bool(on)
+        if not on:
+            self._settings_write = False
+        self._paint_status_row()
+        self._paint_controls()
+
+    @Slot(str)
+    def _on_settings_write_failed(self, why: str) -> None:
+        """A settings write went wrong: the write's own terminal outcome (ruling R7-7). Nothing merged behind
+        it is sent after a failure (Review Focus 2), the meter is read again, and its words stay in the status
+        row through that read - an identity or settings repaint does not take them away until the next write
+        or pick (R7-7)."""
+        self._settings_write = False
+        self._pending_settings.clear()
+        self._sent_settings, self._sent_widgets = {}, {}
+        self._write_failure = why
+        self._failure = why
+        self._tell(why)
+        QTimer.singleShot(0, self._ask_refresh.emit)     # a fresh read of the meter, once this is drawn
+        self._paint_status()
+        self._paint_controls()
+
     @Slot(str)
     def _on_failed(self, why: str) -> None:
         """One request went wrong. The thread is still running and the panel stays open: the text is the
@@ -826,17 +860,11 @@ class FlukePanel(QWidget):
         With a worker that reports a failed capture by its tag - every real one - a bare `failed` is not that
         capture's answer: it is something else the meter was doing, a read that went wrong on the way. So it
         leaves every pending capture, typed or a Capture all's, exactly as it was: `capture_failed`,
-        `capture_skipped` or the capture itself answers that one, and keeps its name and notes."""
+        `capture_skipped` or the capture itself answers that one, and keeps its name and notes.
+
+        A failed settings write is not answered here: the worker says it once on `settings_write_failed`
+        (ruling R7-7), tied to the write, with its backup path."""
         self._failure = why
-        settings_write_failed = self._settings_write
-        if settings_write_failed:
-            # the settings write is what went wrong: nothing merged behind it is sent after a failure
-            # (Review Focus 2), and every control shows a fresh read of the meter - the read is asked
-            # for once this failure has been drawn, so the status row says it first
-            self._settings_write = False
-            self._pending_settings.clear()
-            self._sent_settings, self._sent_widgets = {}, {}
-            QTimer.singleShot(0, self._ask_refresh.emit)
         outstanding = list(self._pending)
         if not self._tagged_failures:
             self._pending.clear()           # no tags: a bare failure is the answer to what was asked
@@ -867,16 +895,26 @@ class FlukePanel(QWidget):
         self._show_form_values(self._settings)
 
     def _apply_settings(self, settings: dict) -> None:
-        """The decoded settings into the read-only table, as they were read (task 7c keeps the table)."""
+        """The decoded settings: all of them are kept here for the bench summary and the other consumers, and
+        the table below the form shows only what the form does not (R7-6: on a panel with a form the 199C's
+        table is left with `Reading 1`; a panel without one - a 123 - keeps the full table)."""
         self._mark_read()
         self._settings = {str(key): str(value) for key, value in settings.items()}
-        self.settings_table.clearContents()
-        self.settings_table.setRowCount(len(self._settings))
-        for row, (name, value) in enumerate(self._settings.items()):
-            self.settings_table.setItem(row, 0, QTableWidgetItem(name))
-            self.settings_table.setItem(row, 1, QTableWidgetItem(value))
+        self._fill_settings_table()
         self._paint_controls()
         self.settings_changed.emit()          # whatever shows these settings, the bench lane among them
+
+    def _fill_settings_table(self) -> None:
+        """The read-only table: every decoded setting a panel with a settings form does not show, and every
+        decoded setting on a panel with no form (R7-6, the spec's GUI: the settings table becomes the form,
+        with the read-only information below it)."""
+        shown = set(self.form_controls) if self.settings_form is not None else set()
+        rows = [(name, value) for name, value in self._settings.items() if name not in shown]
+        self.settings_table.clearContents()
+        self.settings_table.setRowCount(len(rows))
+        for row, (name, value) in enumerate(rows):
+            self.settings_table.setItem(row, 0, QTableWidgetItem(name))
+            self.settings_table.setItem(row, 1, QTableWidgetItem(value))
 
     @Slot(dict)
     def _on_reading_info(self, info: dict) -> None:
@@ -1065,8 +1103,13 @@ class FlukePanel(QWidget):
 
     def _on_write_blocked(self, why: str) -> None:
         """Why writes are refused now ("" when they are allowed, R7-2): the form is greyed, and the status
-        row and the form's tooltips say the meter's own words until the next Refresh clears it."""
+        row and the form's tooltips say the meter's own words until the next Refresh clears it. The worker
+        says this on every 199C Refresh, `""` included (I6), so the greying and the tip are applied or
+        cleared on every emission - a successful AUTO-off Refresh takes an earlier AUTO tip away."""
         self._write_blocked = why
+        for widget in self.form_controls.values():
+            default = self._form_tips.get(widget, "")
+            widget.setToolTip(why or default)
         self._paint_status_row()
         self._paint_controls()
 
@@ -1094,6 +1137,7 @@ class FlukePanel(QWidget):
         self.settings_form = form
         self._form_tips = {w: w.toolTip() for w in self.form_controls.values()}
         self._controls().insertWidget(self._form_row, form)
+        self._fill_settings_table()       # R7-6: the table now shows only what the form does not show
 
     def _controls(self):
         """The controls column's layout, so the form can be put in above the settings table."""
@@ -1115,7 +1159,7 @@ class FlukePanel(QWidget):
         e = setup_form.edit(fl, "V/div", unit="V", steps=[self._number(c) for c in self._range_choices(letter)],
                             commit=lambda e: self._commit_unit(e, f"{letter} range", "V"))
         self.form_controls[f"{letter} range"] = e
-        e = setup_form.edit(fl, "Position", steps=self._div_picks(f"{letter} position"),
+        e = setup_form.edit(fl, "Position", unit="div", steps=self._div_picks(f"{letter} position"),
                             commit=lambda e: self._commit_divs(e, f"{letter} position"))
         self.form_controls[f"{letter} position"] = e
         c = setup_form.combo(fl, "Coupling", self._writable.get(f"{letter} coupling", ()),
@@ -1134,9 +1178,10 @@ class FlukePanel(QWidget):
         e = setup_form.edit(fl, "s/div", unit="s", steps=[self._number(c) for c in self._writable.get("Timebase", ())],
                             commit=lambda e: self._commit_unit(e, "Timebase", "s"))
         self.form_controls["Timebase"] = e
-        e = setup_form.edit(fl, "Trigger position", steps=self._div_picks("Trigger position", Decimal("-12"),
-                                                                          Decimal("1000")),
-                            commit=lambda e: self._commit_divs(e, "Trigger position", Decimal("-12"), Decimal("1000")))
+        e = setup_form.edit(fl, "Trigger position", unit="div",
+                            steps=self._div_picks("Trigger position", Decimal("-12"), Decimal("1000")),
+                            commit=lambda e: self._commit_divs(e, "Trigger position", Decimal("-12"),
+                                                               Decimal("1000")))
         self.form_controls["Trigger position"] = e
         c = setup_form.combo(fl, "Source", self._writable.get("Trigger source", ()),
                              pick=lambda c: (self._pick("Trigger source", c.currentText(), c),
@@ -1211,9 +1256,21 @@ class FlukePanel(QWidget):
         return format_divs(max(low, min(high, divs)))
 
     # -- picking and sending ------------------------------------------------------------------------------
+    def _refuse(self, widget, why: str) -> None:
+        """A typed value the form will not send (I5): refused here, in the form, with the reason in the
+        status row - never a raise out of the Qt callback, and never a raw write past `_pick`. The field keeps
+        what was typed, and the next commit of the same text is tried again."""
+        self._form_error = why
+        self._paint_status_row()
+        if isinstance(widget, QComboBox) and widget.isEditable():
+            widget.lineEdit().setFocus()
+            widget.lineEdit().selectAll()
+
     def _pick(self, name: str, canonical: str, widget) -> None:
         """One pick: sent at once when no write is running, else merged into `_pending` by name (the last
         wins) and sent as one follow-up when the running write ends (Review Focus 3)."""
+        self._form_error = ""                     # a new pick or write takes the last words away (R7-7)
+        self._write_failure = ""
         if self._settings_write:
             self._pending_settings[name] = (canonical, widget)
             return
@@ -1229,9 +1286,14 @@ class FlukePanel(QWidget):
     @Slot(dict, str)
     def _on_settings_written(self, settings: dict, backup: str) -> None:
         """The write went through: every control shows the read-back, green where the meter took the value
-        and amber where it chose another. Picks merged while the write ran leave exactly one follow-up set."""
+        and amber where it chose another. The picking choices that depend on what the read-back changed - the
+        V/div steps after a probe, the Level's volts after a source or range (I3) - are rebuilt from it here,
+        before any pick merged while the write ran is dispatched, so a follow-up pick resolves against the
+        meter's new probe, range and source and never against the ones it had before. Picks merged while the
+        write ran then leave exactly one follow-up set."""
         self._settings_write = False
         self._apply_settings(settings)
+        self._rescale_from_readback()
         sent, widgets = self._sent_settings, self._sent_widgets
         self._sent_settings, self._sent_widgets = {}, {}
         self._show_form_values(self._settings, sent, widgets)
@@ -1244,47 +1306,81 @@ class FlukePanel(QWidget):
             self._paint_status_row()
             self._paint_controls()
 
+    def _rescale_from_readback(self) -> None:
+        """Rebuild the picking choices from the settings the meter read back after a write (I3), from the
+        driver's own table and with no meter traffic: the choices a probe or a range change rescales are the
+        driver's, and the Level's volts come from the read-back's own source and range."""
+        fresh = writable_choices(self.config.model, self._settings)
+        if fresh:
+            self._writable = {str(name): tuple(str(v) for v in vals) for name, vals in fresh.items()}
+        self._rescale_form()
+
+    def _typed(self, text: str, unit: str) -> tuple[Decimal, str] | None:
+        """A typed value as an exact `Decimal` in the field's own unit, or None when the text is not a
+        number: the driver's own parser first ('200 mV', '1 kV/div'), then the Hantek page's shorter forms
+        ('500', '1k'), which the field's own unit supplies (I5)."""
+        parsed = parse_unit_value(text)
+        if parsed is not None:
+            return parsed
+        try:
+            return Decimal(str(parse_typed(text, unit))), unit.lower()
+        except (ValueError, KeyError):
+            return None
+
     def _commit_unit(self, e, name: str, unit: str) -> None:
-        """A V/div or s/div field: the matching canonical choice is sent, so the wire always carries the
-        meter's own text ('200 mV/div'), never the field's ('200 mV')."""
+        """A V/div or s/div field (I5): the typed value snaps to the nearest choice the driver verifies, and
+        the wire always carries the meter's own text ('200 mV/div'), never the field's ('200 mV'). Text that
+        is not a number is refused in the form, with the reason in the status row and no write."""
         text = e.text().strip()
         if not text or text == e.shown:
             return
-        e.shown = text
-        try:
-            value = parse_typed(text, unit)
-        except ValueError:
-            self._ask_set_settings.emit({name: text})      # the driver says what it accepts, and where
+        parsed = self._typed(text, unit)
+        if parsed is None:
+            self._refuse(e, f"{text!r} is not a number for {name}: type a number with its {unit}, or pick one "
+                            f"of the meter's steps")
             return
-        canonical = next((c for c in self._writable.get(name, ()) if self._number(c) == value), text)
+        value = parsed[0]
+        choices = self._writable.get(name, ())
+        if not choices:
+            self._refuse(e, f"the meter has not said which {name} it offers yet")
+            return
+        canonical = min(choices, key=lambda c: (abs(Decimal(self._number(c)) - value), c))
+        e.shown = text
         self._pick(name, canonical, e)
 
     def _commit_divs(self, e, name: str, low: Decimal = Decimal("-4"), high: Decimal = Decimal("4")) -> None:
-        """A division field (Position, Trigger position): a typed value snaps to the 0.04-div grid and is
-        sent as the canonical '+0.52 div' (R7-1)."""
+        """A division field (Position, Trigger position): a typed value snaps to the meter's 0.04-div grid and
+        is sent as the canonical '+0.52 div' (R7-1). Text that is not a number of divisions is refused in the
+        form (I5) - a 'div' typed into a volts field never reaches the meter this way."""
         text = e.text().strip()
         if not text or text == e.shown:
-            return
-        e.shown = text
-        self._pick(name, self._snap_divs(text, low, high), e)
-
-    def _commit_level(self, e) -> None:
-        """The Level field, in volts: a typed value converts back to divisions, snaps to the grid, and is
-        sent as canonical div text (R7-1)."""
-        text = e.text().strip()
-        if not text or text == e.shown:
-            return
-        e.shown = text
-        volts = self._volts_per_div()
-        if volts is None:
-            self._ask_set_settings.emit({"Trigger level": text})
             return
         try:
-            value = parse_typed(text, "V")
-        except ValueError:
-            self._ask_set_settings.emit({"Trigger level": text})
+            divs = Decimal(text.removesuffix(" div").strip())
+        except InvalidOperation:
+            self._refuse(e, f"{text!r} is not a number of divisions for {name}: type a number, in 0.04 div "
+                            f"steps, between {low} and {high} div")
             return
-        self._pick("Trigger level", self._snap_divs(str(Decimal(value) / volts), Decimal("-4"), Decimal("4")), e)
+        e.shown = text
+        self._pick(name, self._snap_divs(str(divs), low, high), e)
+
+    def _commit_level(self, e) -> None:
+        """The Level field, in volts (I5): the typed value converts to divisions with `Decimal` arithmetic over
+        the source input's current V/div, snaps to the grid, and is sent as canonical div text (R7-1). Text
+        that is not a voltage - 'abc', or '1 div' typed here - is refused in the form, with no write."""
+        text = e.text().strip()
+        if not text or text == e.shown:
+            return
+        parsed = self._typed(text, "V")
+        volts = self._volts_per_div()
+        if parsed is None or parsed[1] != "v" or volts is None:
+            why = (f"the trigger source is {self._settings.get('Trigger source', 'A')}, so the meter has no "
+                   f"volts per division to convert {text!r} with") if parsed is not None and parsed[1] == "v" \
+                else f"{text!r} is not a voltage for Level: type a number with a volt unit, or pick one of the steps"
+            self._refuse(e, why)
+            return
+        e.shown = text
+        self._pick("Trigger level", self._snap_divs(str(parsed[0] / volts), Decimal("-4"), Decimal("4")), e)
 
     # -- showing the meter's state -------------------------------------------------------------------------
     def _show_form_values(self, settings: dict, sent: dict | None = None, widgets: dict | None = None) -> None:
@@ -1317,7 +1413,11 @@ class FlukePanel(QWidget):
                 elif name in ("A position", "B position", "Trigger position"):
                     self._set_step(widget, float(Decimal(value.removesuffix(" div").strip())))
                 elif name == "Trigger level":
-                    if volts is not None:
+                    if volts is None:
+                        # I3: no source input, no volts to show - the field is blank, and greyed with it
+                        widget.setCurrentIndex(-1)
+                        widget.setEditText("")
+                    else:
                         self._set_step(widget, float(Decimal(value.removesuffix(" div").strip()) * volts))
             except (ValueError, ArithmeticError):
                 continue                      # a value the meter would not decode: the field keeps what it had
@@ -1333,14 +1433,15 @@ class FlukePanel(QWidget):
             combo.setCurrentIndex(i)
 
     def _set_step(self, combo, value: float) -> None:
-        """A step field onto the value it holds: the list's own item when there is one, else the typed text."""
+        """A step field onto the value it holds: the list's own item when there is one, else the value in the
+        same words the list uses (I1: '79 mV', '-0.8 div'), never a bare `str(value)`."""
         if value != value:                    # nan: a value the meter would not decode
             return
         for i in range(combo.count()):
             if abs(combo.itemData(i) - value) <= 1e-9 * max(abs(value), 1e-12):
                 combo.setCurrentIndex(i)
                 return
-        combo.setEditText(str(value))
+        combo.setEditText(setup_form.show(value, combo.unit))
 
     def _flash_widget(self, w, ok: bool, tip: str = "") -> None:
         """The shared read-back flash: the step field's own line, or - for a choice combo, which has none -
@@ -1477,6 +1578,10 @@ class FlukePanel(QWidget):
             self.status_row.show_busy(SENDING_SETUP)
         elif self._busy:
             self.status_row.show_busy("Working…")
+        elif self._form_error:
+            self.status_row.show_error(self._form_error)     # a typed value the form refused (I5)
+        elif self._write_failure:
+            self.status_row.show_error(self._write_failure)  # R7-7: the failed write's words, through its read
         elif self._failure:
             self.status_row.show_error(self._failure)
         elif self._write_blocked:
@@ -1518,8 +1623,11 @@ class FlukePanel(QWidget):
         ]
 
     def _paint_controls(self) -> None:
-        """One request at a time per meter, and nothing but Refresh while its slot says it cannot be used."""
-        free = not self._busy and not self._pending and not self._blocked()
+        """One request at a time per meter, and nothing but Refresh while its slot says it cannot be used.
+        A settings write is not "busy" for the form (ruling R7-5): the form stays usable while it runs, and
+        every other action this meter takes is held until it ends."""
+        free = (not self._busy and not self._pending and not self._blocked()
+                and not self._writing and not self._settings_write)
         # a capture the person asked for keeps the capture buttons (and Space) off until its record is saved,
         # because the name only counts up once that save has gone through
         capture_free = free and not self._meta_saves
@@ -1546,9 +1654,8 @@ class FlukePanel(QWidget):
                 if name == "Trigger level" and self._settings.get("Trigger source", "A") == "Ext":
                     usable = False                 # the driver refuses the level while the source is Ext
                 widget.setEnabled(usable)
-                if self._write_blocked:
-                    widget.setToolTip(self._write_blocked)   # R7-2: the meter's own words, on hover too
-        self.refresh_button.setEnabled(True)
+        self.refresh_button.setEnabled(not self._writing and not self._settings_write)   # R7-5: held while a
+        # write runs, as every other action on this meter is; the panel's own recovery read is not this button
         self.refresh_button.setToolTip("Read the meter again (this is how a meter panel retries)")
         self._paint_status_row()
 

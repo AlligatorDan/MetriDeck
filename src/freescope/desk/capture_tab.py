@@ -22,6 +22,7 @@ from .library import Library
 from .math_keeper import MathKeeper
 from .plot import WaveformView
 from . import colours
+from . import setup_form
 from .quantities import eng, parse_typed, points as points_text
 from .setup_form import (FLASH_MS, _DIFF_STYLE, _OK_STYLE, NoWheelCombo, StepCombo, combo, edit, flash,
                          titled, tone_label)  # noqa: F401 - the shared helpers, re-exported: the Hantek's tests import them
@@ -479,7 +480,7 @@ class CaptureTab(QWidget):
         split = QSplitter(Qt.Horizontal)
         split.addWidget(scroll)
         split.addWidget(right)
-        split.setSizes([320, 880])
+        split.setSizes([setup_form.SETUP_COLUMN_W, 880])     # the shared setup-column width (I1)
         QHBoxLayout(self).addWidget(split)
 
         self._update_estimate()
