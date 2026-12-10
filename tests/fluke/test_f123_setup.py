@@ -153,7 +153,7 @@ def test_a_saved_setup_without_settings_still_loads(meter, wire, saved):
     saved.write_text(json.dumps(data), encoding="utf-8")
     wire.clear()
     meter.load_setup(saved)
-    assert sent(wire) == [b"\x11PS\r", SCOPE]               # the block, verbatim
+    assert [sent(wire)[0], b"".join(sent(wire)[1:])] == [b"\x11PS\r", SCOPE]               # the block, verbatim
 
 
 @pytest.mark.parametrize("name, expected", [
@@ -250,7 +250,7 @@ def test_save_then_load_sends_identical_bytes(meter, wire, saved):
     port.setup = TREND                                  # the meter was changed after the save
     wire.clear()
     meter.load_setup(str(saved))
-    assert sent(wire) == [b"\x11PS\r", SCOPE]               # the recorded block, byte for byte, and no more
+    assert [sent(wire)[0], b"".join(sent(wire)[1:])] == [b"\x11PS\r", SCOPE]               # the recorded block, byte for byte, and no more
     expected = edit_setup(SCOPE, {17: bytes.fromhex("0001009999b1"), 27: bytes.fromhex("0001009999b1")})
     assert port.setup == expected
     meter.status()

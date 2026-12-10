@@ -531,13 +531,14 @@ def test_no_command_waits_on_an_unbounded_flush(clock):
 
 
 def test_a_setup_block_is_written_whole_and_so_is_escape():
-    """The block is flow-controlled by the meter, and ESC must not wait behind a paced command."""
+    """The block goes out in 16-byte chunks, and ESC must not wait behind a paced command."""
     link = fake_link()
     port = link._port
     port.writes.clear()
     block = sim_data("qs_trend.bin")
     link.program_setup(block)
-    assert [write for write in port.writes if len(write) > 1] == [block]
+    cr_idx = port.writes.index(b"\r")
+    assert b"".join(port.writes[cr_idx + 1:]) == block
     port.writes.clear()
     port.lose_cr_of_next = "IS"
     with pytest.raises(ScopeTimeout):
@@ -698,6 +699,30 @@ def test_program_setup_sends_the_block_unchanged_and_settles(clock):
     assert port.setup == expected and clock.now - start >= 2.0
     assert link.exchange("QS", Reply.SETUP) == expected
     assert port.first_command_after_block_ack_s() >= 2.0
+
+
+def test_program_setup_sends_the_block_in_paced_chunks(clock):
+    link = fake_link()
+    port = link._port
+    block = sim_data("qs_trend.bin")
+    writes: list[tuple[bytes, float]] = []
+    real_write = port.write
+
+    def spy_write(data):
+        writes.append((bytes(data), clock.now))
+        return real_write(data)
+
+    port.write = spy_write
+    link.program_setup(block)
+
+    # First comes the PS\r command (sent byte-by-byte); everything after its CR is the block.
+    cr_idx = next(i for i, (chunk, _) in enumerate(writes) if chunk == b"\r")
+    block_writes = writes[cr_idx + 1:]
+    assert len(block_writes) > 1
+    assert all(len(chunk) <= 16 for chunk, _ in block_writes)
+    assert b"".join(chunk for chunk, _ in block_writes) == block
+    gaps = [t2 - t1 for (_, t1), (_, t2) in zip(block_writes, block_writes[1:])]
+    assert all(gap == pytest.approx(_CHAR_GAP_S) for gap in gaps)
 
 
 def test_a_meter_confused_by_the_speed_change_is_brought_back():
@@ -925,11 +950,12 @@ def test_the_settle_after_a_setup_block_counts_from_the_end_of_the_write(clock, 
     port = FakeFluke123Port(interrupt_at_block_ack=not fails)
     link = opened(port)
     block = sim_data("qs_trend.bin")
-    slow = SlowWrite(port, clock, lambda data: data == block, fails=fails)
+    last_chunk = block[-(len(block) % 16 or 16):]
+    slow = SlowWrite(port, clock, lambda data: data == last_chunk, fails=fails)
     with pytest.raises(OSError if fails else KeyboardInterrupt):
         link.program_setup(block)
     slow.assert_quiet_for_the_settle()
-    assert port.log.count("PS") == 1 and port.writes.count(block) == (0 if fails else 1)    # never sent again
+    assert port.log.count("PS") == 1 and port.writes.count(last_chunk) == (0 if fails else 1)    # never sent again
     link.close()
     assert port.meter_baud == 1200
 
