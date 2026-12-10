@@ -70,6 +70,7 @@ class StubFlukeWorker(QObject):
     writable = Signal(dict)
     settings_written = Signal(dict, str)
     write_blocked = Signal(str)
+    settings_paused = Signal(str)           # the settings wait while a 199C's TrendPlot records
 
     def __init__(self, instrument: InstrumentConfig | str = "fluke123") -> None:
         super().__init__()
@@ -1335,3 +1336,311 @@ def test_math_rewrite_keeps_an_analysis_added_since_the_page_read_its_record(qtb
     panel.math_keeper.confirm = lambda text: asked.append(text) or False
     edit_math(panel, [])
     assert asked == ["Remove M1? 1 stored analyses on M1 in this capture will be removed too."]
+
+
+# ---- task 7c: the settings form (brief R7-1/R7-2) ------------------------------------------------------------------
+
+FLUKE199C = InstrumentConfig("fluke199c", "fluke199c", "COM9")
+
+# A decoded 199C setup with AUTO off, the probe/range pairings the driver's `choices` accepts.
+SETTINGS_199C = {
+    "A": "on", "A coupling": "DC", "A probe": "1:1", "A range": "500 mV/div", "A position": "+0.50 div",
+    "B": "on", "B coupling": "DC", "B probe": "10:1", "B range": "2 V/div", "B position": "-1.00 div",
+    "Timebase": "1 ms/div", "Trigger position": "+2.00 div", "Trigger source": "A",
+    "Trigger level": "+1.00 div", "Trigger slope": "rising", "Trigger mode": "free run",
+    "Reading 1": "V rms",
+}
+
+
+def writable_choices(**overrides) -> dict:
+    """The 199C's writable choices on `SETTINGS_199C` (with `overrides`), from the driver's own table."""
+    from freescope.instruments.fluke.setup_map_199c import WRITABLE_199C
+    from freescope.instruments.fluke.writable import choices
+    current = dict(SETTINGS_199C)
+    current.update(overrides)
+    return {name: choices(setting, current) for name, setting in WRITABLE_199C.items()}
+
+
+def queued(choices: dict) -> dict:
+    """The dict as it crosses the thread queue (the 7b caveat): keys alphabetical, tuples as lists."""
+    return {name: list(vals) for name, vals in sorted(choices.items())}
+
+
+def build_199c(qtbot, library, blocked: str = "") -> tuple[FlukePanel, StubFlukeWorker]:
+    """A 199C panel that has been read: settings, then `writable`, then `write_blocked`, as the worker sends them."""
+    worker = StubFlukeWorker(FLUKE199C)
+    panel, worker = build(qtbot, library, worker, config=FLUKE199C)
+    worker.settings.emit(dict(SETTINGS_199C))
+    worker.writable.emit(queued(writable_choices()))
+    worker.write_blocked.emit(blocked)
+    return panel, worker
+
+
+def pick(combo, text: str) -> None:
+    """A user's pick from a combo's list: the index is set and `activated` fires, as a click does."""
+    i = combo.findText(text)
+    assert i >= 0, (text, [combo.itemText(n) for n in range(combo.count())])
+    combo.setCurrentIndex(i)
+    combo.activated.emit(i)
+
+
+def type_step(combo, text: str) -> None:
+    """A typed value in a StepCombo, sent as Enter would send it."""
+    combo.setText(text)
+    combo.editingFinished.emit()
+
+
+def form_rows(box) -> list:
+    """(label, control) per row of a form box's QFormLayout, in order."""
+    from PySide6.QtWidgets import QFormLayout
+    layout = box.layout()
+    assert isinstance(layout, QFormLayout)
+    rows = []
+    for r in range(layout.rowCount()):
+        label_item = layout.itemAt(r, QFormLayout.LabelRole)
+        label = label_item.widget().text() if label_item is not None and label_item.widget() is not None else ""
+        field_item = layout.itemAt(r, QFormLayout.FieldRole)
+        rows.append((label, field_item.widget() if field_item is not None else None))
+    return rows
+
+
+def test_form_shows_one_control_per_writable_setting(qtbot, library):
+    """One control per writable setting, in the Hantek page's row order; A's On box is shown but not writable."""
+    from PySide6.QtWidgets import QCheckBox
+    panel, worker = build_199c(qtbot, library)
+    form = panel.settings_form
+    assert form is not None and form.isEnabled()
+    controls = panel.form_controls
+    assert set(controls) == set(writable_choices()) | {"A"}     # A's On box: the one control with no write
+    assert isinstance(controls["A"], QCheckBox) and isinstance(controls["B"], QCheckBox)
+    assert not controls["A"].isEnabled() and controls["A"].isChecked()
+    assert controls["A"].toolTip() == "Input A is always on"
+    assert [box.title() for box in panel.form_boxes] == ["A", "B", "Timebase and trigger"]
+    input_rows = [label for label, _ in form_rows(panel.form_boxes[0])]
+    assert input_rows == [label for label, _ in form_rows(panel.form_boxes[1])] == \
+        ["", "V/div", "Position", "Coupling", "Probe"]
+    trigger_rows = [label for label, _ in form_rows(panel.form_boxes[2])]
+    assert trigger_rows == ["s/div", "Trigger position", "Source", "Level", "Slope", "Sweep"]
+    for name, widget in controls.items():
+        assert widget.isEnabled() or name == "A"        # greyed only for A: the meter has been read
+
+
+def test_pick_sends_one_set_and_shows_readback(qtbot, library):
+    """One pick is one `set_settings`; the read-back fills every control and flashes green on the taken value."""
+    from freescope.desk import setup_form as sf
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")
+    assert worker.calls == ["set_settings [('B coupling', 'AC')]"]
+    assert panel.status_row.label.text() == "Sending the setup to the meter…"
+    taken = dict(SETTINGS_199C, **{"B coupling": "AC"})
+    worker.settings_written.emit(taken, "C:\\backups\\setup.fluke-setup")
+    assert panel.form_controls["B coupling"].currentText() == "AC"
+    assert panel.form_controls["B coupling"].styleSheet() == sf._OK_STYLE      # green: the meter took it
+    assert panel.status_row.label.text() == ""
+    assert panel.setting_values()["B coupling"] == "AC"                        # the table shows it too
+    assert panel.form_controls["A coupling"].currentText() == "DC"             # and the rest still reads back
+
+
+def test_quick_picks_coalesce_into_one_followup(qtbot, library):
+    """Picks during a running write merge by name (last wins) and leave exactly one follow-up set."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")             # the write that is running
+    pick(panel.form_controls["A coupling"], "AC")             # three picks while it runs...
+    pick(panel.form_controls["B coupling"], "DC")             # ...the last of each name wins
+    pick(panel.form_controls["A probe"], "10")
+    assert len([c for c in worker.calls if c.startswith("set_settings")]) == 1
+    taken = dict(SETTINGS_199C, **{"B coupling": "DC", "A coupling": "AC", "A probe": "10:1"})
+    worker.settings_written.emit(taken, "backup")
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2                                     # exactly one follow-up, holding all three
+    assert sets[1] == "set_settings [('A coupling', 'AC'), ('A probe', '10:1'), ('B coupling', 'DC')]"
+    assert panel.form_controls["A probe"].currentText() == "10"
+
+
+def test_failed_write_drops_pending_and_shows_meter_state(qtbot, library):
+    """A refused write clears `_pending`, shows the error with the backup path, and re-reads the meter."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")             # the write that is running
+    pick(panel.form_controls["A coupling"], "AC")             # a pick merged into `_pending`
+    worker.failed.emit("B coupling (node 20) did not read back as written (backup: C:\\bk\\s.fluke-setup)")
+    assert "backup: C:\\bk\\s.fluke-setup" in panel.status_row.label.text()
+    until(qtbot, lambda: "refresh" in worker.calls)           # a fresh read of the meter is asked for
+    worker.settings.emit(dict(SETTINGS_199C))                 # the meter's own state answers
+    assert panel.form_controls["A coupling"].currentText() == "DC"     # the pending pick is gone, not shown
+    pick(panel.form_controls["A coupling"], "AC")             # and the next pick starts a fresh write
+    assert worker.calls[-1] == "set_settings [('A coupling', 'AC')]"
+
+
+def test_pick_while_recording_shows_paused(qtbot, library):
+    """While a 199C records, the settings wait: the form is greyed with the existing SETTINGS_PAUSED wording."""
+    from freescope.desk.fluke_worker import SETTINGS_PAUSED
+    panel, worker = build_199c(qtbot, library)
+    worker.settings_paused.emit(SETTINGS_PAUSED)
+    assert panel.settings_paused_label.text() == SETTINGS_PAUSED
+    assert not panel.settings_paused_label.isHidden()
+    assert not panel.form_controls["B coupling"].isEnabled()
+    assert not panel.form_controls["Timebase"].isEnabled()
+    worker.settings.emit(dict(SETTINGS_199C))                 # the recording ended: the settings came back
+    assert panel.settings_paused_label.isHidden()
+    assert panel.form_controls["B coupling"].isEnabled()
+
+
+def test_range_choices_rescale_after_probe_change(qtbot, library):
+    """Changing the probe rescales the V/div steps the same way the Hantek page's do (spec, Probe and V/div)."""
+    panel, worker = build_199c(qtbot, library)
+    vdiv = panel.form_controls["A range"]
+    assert vdiv.itemText(0) == "2 mV"
+    pick(panel.form_controls["A probe"], "10")
+    taken = dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "5 V/div"})
+    worker.settings_written.emit(taken, "backup")
+    worker.writable.emit(queued(writable_choices(**{"A probe": "10:1", "A range": "5 V/div"})))
+    assert vdiv.itemText(0) == "20 mV"                        # the 1:1 steps times the new probe factor
+    assert vdiv.currentText() == "5 V"                        # and the read-back range shows at the new probe
+
+
+def test_123_panel_keeps_read_only_table(qtbot, library):
+    """A 123 has no writable settings: its panel keeps the read-only table and grows no form."""
+    panel, worker = build(qtbot, library)
+    worker.settings.emit({"Input": "A DC coupled", "Timebase": "1 ms/div"})
+    worker.writable.emit({})
+    worker.write_blocked.emit("")
+    assert panel.settings_form is None
+    assert panel.setting_values() == {"Input": "A DC coupled", "Timebase": "1 ms/div"}
+
+
+def test_bench_lane_has_no_form(qtbot):
+    """Bench lanes stay read-only: a lane shows the summary text and holds no settings form of its own."""
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QGroupBox, QLineEdit
+    from freescope.desk.bench_view import Lane
+    lane = Lane("fluke199c", "Fluke 199C on COM9", True)
+    qtbot.addWidget(lane)
+    assert not hasattr(lane, "settings_form")
+    assert lane.findChildren(QGroupBox) == []
+    assert lane.findChildren(QComboBox) == []
+    assert lane.findChildren(QCheckBox) == []
+    assert lane.findChildren(QLineEdit) == []
+
+
+def test_form_matches_hantek_layout(qtbot, library, tmp_path):
+    """The Fluke form is the Hantek setup panel's structure: same boxes, same QFormLayouts, same rows and
+    widget classes - minus the Hantek's own-only rows (Offset, Trigger mode, Other trigger modes, Generator)
+    and plus the Fluke's own (Trigger position)."""
+    from PySide6.QtWidgets import QFormLayout, QGroupBox, QLineEdit
+    from freescope.desk.capture_tab import CaptureTab
+    from freescope.desk.setup_form import NoWheelCombo, StepCombo
+    # the two rows where the pages differ on purpose: the Fluke's Position and Level are step fields
+    # (R7-1: grid-snapped divisions, Level in volts over the driver's steps), the Hantek's are plain fields
+    DIFFERS = {("Offset", "Position"): (QLineEdit, StepCombo), ("Level", "Level"): (QLineEdit, StepCombo)}
+
+    class StubScopeWorker(QObject):
+        """The few signals and slots `CaptureTab` connects to, answered with nothing."""
+        settings_read = Signal(dict)
+        progress = Signal(int, int)
+        captured = Signal(object, dict, object)
+        capture_finished = Signal(bool, str)
+        failed = Signal(str)
+        settings_failed = Signal(str)
+        live_state = Signal(object)
+
+        @Slot(object)
+        def apply_settings(self, panel):
+            pass
+
+        @Slot(bool)
+        def set_live(self, on):
+            pass
+
+    hantek = CaptureTab(StubScopeWorker(), Library(tmp_path / "library"),
+                        lambda _w: None, lambda _w: None)
+    qtbot.addWidget(hantek)
+    panel, _ = build_199c(qtbot, library)
+
+    hantek_boxes = hantek.settings_box.findChildren(QGroupBox)
+    assert [b.title() for b in hantek_boxes][:3] == ["CH1", "CH2", "Timebase and trigger"]
+    assert [b.title() for b in panel.form_boxes] == ["A", "B", "Timebase and trigger"]
+    for hbox, fbox in zip(hantek_boxes[:3], panel.form_boxes):
+        assert isinstance(hbox.layout(), QFormLayout) and isinstance(fbox.layout(), QFormLayout)
+
+    def rows(box):
+        return [(label, w) for label, w in form_rows(box) if label]
+
+    def kind(w):
+        """The widget family a row's control belongs to, for the class comparison."""
+        if isinstance(w, StepCombo):
+            return StepCombo
+        if isinstance(w, NoWheelCombo):
+            return NoWheelCombo
+        return type(w)
+
+    # the channel boxes: the Hantek's Offset row stands in the Fluke's Position row's place (Offset ↔ Position)
+    for hbox, fbox in zip(hantek_boxes[:2], panel.form_boxes[:2]):
+        h_rows, f_rows = rows(hbox), rows(fbox)
+        assert [("Position" if label == "Offset" else label) for label, _ in h_rows] == \
+            [label for label, _ in f_rows]
+        for (h_label, h_w), (f_label, f_w) in zip(h_rows, f_rows):
+            expected = DIFFERS.get((h_label, f_label))
+            if expected is not None:
+                assert isinstance(h_w, expected[0]) and isinstance(f_w, expected[1]), (h_label, h_w, f_w)
+            else:
+                assert kind(h_w) is kind(f_w), (h_label, h_w, f_w)
+    # the trigger box: same rows and widget kinds, the Fluke's own Trigger position added
+    h_rows = [(label, w) for label, w in rows(hantek_boxes[2]) if label != "Trigger mode"]
+    f_rows = rows(panel.form_boxes[2])
+    assert [label for label, _ in f_rows] == ["s/div", "Trigger position", "Source", "Level", "Slope", "Sweep"]
+    assert [label for label, _ in h_rows] == ["s/div", "Source", "Level", "Slope", "Sweep"]
+    by_label_h = dict(h_rows)
+    by_label_f = dict(f_rows)
+    for label in ("s/div", "Source", "Level", "Slope", "Sweep"):
+        h_w, f_w = by_label_h[label], by_label_f[label]
+        expected = DIFFERS.get((label, label))
+        if expected is not None:
+            assert isinstance(h_w, expected[0]) and isinstance(f_w, expected[1]), label
+        else:
+            assert kind(h_w) is kind(f_w), label
+    # the Generator box is the Hantek's own: the Fluke form has no fourth box
+    assert len(panel.form_boxes) == 3
+
+
+def test_choices_use_hantek_words(qtbot, library):
+    """The form's words are the Hantek page's: DC/AC, probe '1'..'1000', rise/fall, auto/normal, A/B/Ext -
+    never the meter's own ('rising', 'free run', '10:1'), which the tooltips name instead."""
+    panel, worker = build_199c(qtbot, library)
+    controls = panel.form_controls
+    assert [controls["A coupling"].itemText(i) for i in range(controls["A coupling"].count())] == ["DC", "AC"]
+    assert [controls["A probe"].itemText(i) for i in range(controls["A probe"].count())] == \
+        ["1", "10", "20", "100", "200", "1000"]
+    assert [controls["Trigger slope"].itemText(i) for i in range(controls["Trigger slope"].count())] == \
+        ["rise", "fall"]
+    assert [controls["Trigger mode"].itemText(i) for i in range(controls["Trigger mode"].count())] == \
+        ["auto", "normal"]
+    assert [controls["Trigger source"].itemText(i) for i in range(controls["Trigger source"].count())] == \
+        ["A", "B", "Ext"]
+    # the meter's own words are named in the tooltips, and "single" is not offered (R4-7)
+    assert "free run" in controls["Trigger mode"].toolTip() and "on trigger" in controls["Trigger mode"].toolTip()
+    assert "single" not in controls["Trigger mode"].toolTip().lower()
+    assert "rising" in controls["Trigger slope"].toolTip() and "falling" in controls["Trigger slope"].toolTip()
+    # and the words convert on the wire: a pick sends the driver's canonical text
+    pick(controls["Trigger slope"], "rise")
+    assert worker.calls[-1] == "set_settings [('Trigger slope', 'rising')]"
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    pick(controls["Trigger mode"], "auto")
+    assert worker.calls[-1] == "set_settings [('Trigger mode', 'free run')]"
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    pick(controls["A probe"], "10")
+    assert worker.calls[-1] == "set_settings [('A probe', '10:1')]"
+
+
+def test_readback_flashes_like_hantek(qtbot, library):
+    """Green on the value taken, amber on a value the meter chose - the Hantek's styles and timings."""
+    from freescope.desk import setup_form as sf
+    panel, worker = build_199c(qtbot, library)
+    position = panel.form_controls["A position"]
+    pick(position, "1")
+    assert worker.calls[-1] == "set_settings [('A position', '+1.00 div')]"
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+1.00 div"}), "backup")
+    assert position.lineEdit().styleSheet() == sf._OK_STYLE          # green: taken
+    assert position.currentText() == "1"
+    pick(position, "1.5")
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+2.00 div"}), "backup")
+    assert position.lineEdit().styleSheet() == sf._DIFF_STYLE        # amber: the meter chose another
+    assert "1.5" in position.toolTip() and position.currentText() == "2"
