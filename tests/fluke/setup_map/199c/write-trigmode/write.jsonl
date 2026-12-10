@@ -1,0 +1,2 @@
+{"index": 1, "label": "Mode_free_run", "node": 105, "value_hex": "00 00", "backup": "01_Mode_free_run_backup.fluke-setup.json", "readback": "01_Mode_free_run_readback.bin", "screenshot": null, "time": "2026-12-09T22:55:47"}
+{"index": 2, "label": "Mode_on_trigger", "node": 105, "value_hex": "01 00", "backup": "02_Mode_on_trigger_backup.fluke-setup.json", "readback": "02_Mode_on_trigger_readback.bin", "screenshot": null, "time": "2026-12-09T22:55:55"}

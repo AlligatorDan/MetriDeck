@@ -1,0 +1,2 @@
+{"index": 1, "label": "Slope_rising", "node": 109, "value_hex": "80", "backup": "01_Slope_rising_backup.fluke-setup.json", "readback": "01_Slope_rising_readback.bin", "screenshot": null, "time": "2026-12-09T22:55:32"}
+{"index": 2, "label": "Slope_falling", "node": 109, "value_hex": "00", "backup": "02_Slope_falling_backup.fluke-setup.json", "readback": "02_Slope_falling_readback.bin", "screenshot": null, "time": "2026-12-09T22:55:39"}

@@ -719,15 +719,15 @@ Each value below was written as an edited setup (`QS`, change one node and its c
 
 | Setting | Node | Encoding | Verified |
 | --- | --- | --- | --- |
-| Input on | 10 (A), 20 (B), byte 0 | bit 0x80 = on | B on (front panel). **A off is invalid** (full AUTO). |
+| Input on | 10 (A), 20 (B), byte 0 | bit 0x80 = on | B on (front panel). B off by write is accepted only when no reading uses input B: with reading 1 on B it fell into full AUTO, with reading 1 moved to A in the same setup it was taken. **A off is invalid** (full AUTO). |
 | Coupling | 10 / 20, byte 0 | bit 0x40 = AC, clear = DC | A and B, *screen* ("A~50mV" vs "A=50mV"). The meter itself set A back to DC when the owner switched readings on. |
 | Probe | 11 (A), 21 (B) | code | A, *screen* (V/div shown at a fixed range node): voltage 02 1:1, 03 10:1, 10 20:1, 04 100:1, 11 200:1, 05 1000:1; current 15 100 V/A, 14 10 V/A, 0b 1 V/A, 0c 400 mV/A, 0a 100 mV/A, 09 10 mV/A, 08 1 mV/A, 13 0.1 mV/A; temperature 0e 1 mV/°C, 0f 1 mV/°F (0e also moved position and trigger level). Invalid: 00, 01, 06, 07, 0d, 12, 16–20. B's codes are assumed the same. |
 | Range | 14 (A), 24 (B) | 5-byte number = 0.8 × V/div **at 10:1**, so 8 × the V/div shown at 1:1; the number does not change with the probe | A and B 20 mV … 1 kV per div at 10:1 (2 mV … 100 V at 1:1) in 1-2-5 steps, A *screen*. 10 mV and 2 kV are invalid. |
 | Position | 13 (A), 23 (B) | 2-byte signed, 250 per division (one front-panel press = 10) | A −1000 … +1000 (±4 div), *screen* (marker 10 px per 100, grid 25 px per div); B −1000, +250, +1000. ±1500 is invalid. A written position does not move the trigger level; the front panel does. |
 | Timebase | 111 | 5-byte number = 12 × s/div (seconds per screen) | 5 ns … 5 s per div in 1-2-5 steps, *screen* at 5 ns, 5 s, 50 µs. 2 ns and 10 s are invalid. |
 | Trigger source | 102 | 00 A, 01 B, 02 Ext | All three, *screen* ("Trig: Ext"). |
-| Trigger slope | 109 | 80 rising, 00 falling | Front panel. |
-| Trigger mode | 105, byte 0 | 00 free run, 01 on trigger, 02 single shot | Front panel. Single shot also sets 114 = 80 (HOLD) and 107 byte 1 02 → 01, and moved the trigger level; going back clears them. |
+| Trigger slope | 109 | 80 rising, 00 falling | Front panel, and both written and read back. |
+| Trigger mode | 105, byte 0 | 00 free run, 01 on trigger, 02 single shot | Front panel; free run and on trigger also written and read back (single shot not written). Single shot also sets 114 = 80 (HOLD) and 107 byte 1 02 → 01, and moved the trigger level; going back clears them. |
 | Trigger level | 103 | 2-byte signed, 250 per division from the source trace's zero | −1000 … +1000, *screen* (+250 = one division above A's zero). |
 | Trigger position | 113 | 5-byte number, seconds; negative moves the trigger point right (more pre-trigger) | At 50 µs/div: −12 div (−600 µs) … +1000 div (+50 ms), *screen*. −13 div and +10000 div are invalid. **The limit is in divisions of the present timebase:** −44 µs at 2 µs/div (−22 div) is invalid. A timebase change has to bring 113 into range in the same setup. |
 | Reading 1 / 2 | 51 / 52 | byte 0 bit 0x80 = on; byte 1 source (01 A, 02 B); byte 2 kind; bytes 3–4 sub-options | Front panel: kinds 03 V AC+DC rms, 02 V AC, 20 V AC PWM, 04 V peak-to-peak, 0b Hz (sub-options 0a 08; the others 01 01). Rise time is a cursor reading: node 55 = 01 turns cursors on, node 70 changes, and the readings turn off. Other kinds not mapped. |
