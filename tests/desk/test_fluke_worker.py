@@ -22,7 +22,7 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
 
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.worker import ScopeWorker  # noqa: E402
+from freescope.desk.worker import Cancelled, ScopeWorker  # noqa: E402
 from freescope.errors import DsoError, FlukeRejected, Preempted, ServiceGone  # noqa: E402
 from freescope.fake import FakeTransport  # noqa: E402
 from freescope.instruments.fluke import Fluke123, sim190, sim199c  # noqa: E402
@@ -895,13 +895,13 @@ def test_set_settings_refuses_an_unverified_value(qtbot, workers, tmp_path):
 
 def test_set_settings_on_an_auto_meter_is_blocked_and_says_why(qtbot, workers, tmp_path):
     """AUTO on: the write is refused with the AUTO message before anything is sent - no backup is written,
-    and the failure says why."""
+    and the write's own outcome says the write was not sent, with the refusal as its reason (R7-15)."""
     meter = meter_199c()                     # the sim's default scope setup has AUTO on
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec, drv = Recorder(worker), Driver(worker)
     drv.set_settings.emit({"Timebase": "200us"}, 4)
     until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("done"), timeout=20000)
-    assert rec.args("settings_write_failed") == [(AUTO_BLOCKER_MESSAGE, 4)]   # R7-8: the write's id comes back
+    assert rec.args("settings_write_failed") == [(f"the write was not sent: {AUTO_BLOCKER_MESSAGE}", 4)]
     assert rec.args("failed") == []
     assert rec.args("settings_written") == []
     backups = tmp_path / "setup-backups"
@@ -910,7 +910,8 @@ def test_set_settings_on_an_auto_meter_is_blocked_and_says_why(qtbot, workers, t
 
 def test_set_settings_failure_after_a_backup_names_it(qtbot, workers, tmp_path):
     """A write the link refuses after the backup was written says where the backup is, so the person can
-    restore what the meter was set to: the driver attaches the path, and the worker's failure text names it."""
+    restore what the meter was set to: the driver attaches the path, and the write's outcome - uncertain,
+    because the link died mid-write (R7-15) - names it."""
     meter = meter_199c(MANUAL_199C_RAW)
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec, drv = Recorder(worker), Driver(worker)
@@ -927,9 +928,7 @@ def test_set_settings_failure_after_a_backup_names_it(qtbot, workers, tmp_path):
     assert rec.args("failed") == []
     backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
     assert len(backups) == 1
-    assert text.startswith("OSError: the link dropped mid-write")
-    assert text.count("backup:") == 1
-    assert f"backup: {backups[0]}" in text
+    assert text == f"the write outcome is uncertain: the link dropped mid-write; backup: {backups[0]}"
 
 
 def test_set_settings_needs_a_captures_folder(qtbot, workers):
@@ -948,8 +947,9 @@ def test_set_settings_needs_a_captures_folder(qtbot, workers):
 
 
 def test_set_settings_propagates_a_takeover(qtbot, workers, tmp_path):
-    """A `Preempted` from a write drops the connection and is said as the write's own outcome: the backup
-    folder and the takeover handling are the worker's usual ones, and the bare `failed` is not also said."""
+    """A `Preempted` from a write drops the connection and is said as the write's own outcome: with no
+    backup attached the write never started (R7-15), and the takeover handling is the worker's usual one.
+    The bare `failed` is not also said."""
     meter = StubMeter()
     worker = workers(connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec = Recorder(worker)
@@ -961,7 +961,7 @@ def test_set_settings_propagates_a_takeover(qtbot, workers, tmp_path):
     meter.set_settings = takeover
     worker.set_settings({"A probe": "10:1"}, 8)
     until(qtbot, lambda: rec.args("settings_write_failed"), timeout=10000)
-    assert rec.args("settings_write_failed") == [("lost hold", 8)]   # R7-8: the outcome carries the write's id
+    assert rec.args("settings_write_failed") == [("the write was not sent: lost hold", 8)]
     assert rec.args("failed") == []
     assert worker._meter is None
 
@@ -1023,9 +1023,11 @@ def _drop_edit_after_program(meter, raw_setup):
                          ids=["Preempted with .backup", "outage with .backup",
                               "meter refusal FlukeRejected", "SetReadbackError"])
 def test_a_post_backup_write_failure_is_said_once_with_the_backup(qtbot, workers, tmp_path, branch):
-    """I4/R7-7: a write that fails after its backup was written answers once, tied to the write, on
-    `settings_write_failed`, with the backup path in its text whatever classification branch runs -
-    and the bare `failed` is not also said. The recovery that applies still runs on the exception."""
+    """I4/R7-7/R7-15: a write that fails after its backup was written answers once, tied to the write, on
+    `settings_write_failed`. The meter's definite answers keep their own words; every other outcome -
+    a takeover, an outage - is said as uncertain - and all of them name the backup path whatever
+    classification branch runs, with the bare `failed` not also said. The recovery that applies still
+    runs on the exception."""
     meter = meter_199c(MANUAL_199C_RAW)
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec, drv = Recorder(worker), Driver(worker)
@@ -1051,13 +1053,16 @@ def test_a_post_backup_write_failure_is_said_once_with_the_backup(qtbot, workers
     assert str(backups[0]) in text
 
     if branch == "preempted":
-        assert text.startswith("lost hold")
+        assert text == f"the write outcome is uncertain: lost hold; backup: {backups[0]}"
         assert worker._meter is None            # takeover recovery ran: the meter was dropped
     elif branch == "outage":
-        assert text.startswith("lost connection to the scope service")
+        assert text == ("the write outcome is uncertain: lost connection to the scope service: "
+                        f"connection closed; backup: {backups[0]}")
         assert worker._meter is None            # outage recovery ran: the next call reconnects
     else:
         assert worker._meter is not None        # no recovery needed: the meter is still there
+        if branch == "refused":
+            assert text.startswith("Fluke PS rejected (acknowledge 2)")   # the meter's own refusal
 
 
 def test_a_second_write_failure_is_not_swallowed_by_the_outage_dedupe(qtbot, workers, tmp_path):
@@ -1100,9 +1105,9 @@ def test_an_override_aborted_write_wait_answers_with_its_id(qtbot, workers, tmp_
 
 
 def test_a_backup_word_without_the_path_still_gets_the_path_appended(qtbot, workers, tmp_path):
-    """I4: the path decides, never the word. A failure whose text happens to contain "backup" but not the
-    path still gets `; backup: <path>` appended whenever the exception carries one, and a text that already
-    names the path does not get it twice."""
+    """I4/R7-15: the path decides, never the word. A failure whose text happens to contain "backup" but not
+    the path still gets `; backup: <path>` appended whenever the exception carries one - worded by the one
+    rule, uncertain because a backup exists - and a text that already names the path does not get it twice."""
     meter = StubMeter()
     worker = workers(connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec = Recorder(worker)
@@ -1114,14 +1119,14 @@ def test_a_backup_word_without_the_path_still_gets_the_path_appended(qtbot, work
     worker._write_failure(exc, 4)
     (text, wid), = rec.args("settings_write_failed")
     assert wid == 4
-    assert text == f"the backup the meter kept could not be verified; backup: {backup}"
+    assert text == f"the write outcome is uncertain: the backup the meter kept could not be verified; backup: {backup}"
 
     named = DsoError(f"the write failed; backup: {backup}")             # the path already named
     named.backup = backup
     worker._write_failure(named, 5)
     text2, wid2 = rec.args("settings_write_failed")[-1]
     assert wid2 == 5
-    assert text2 == f"the write failed; backup: {backup}"
+    assert text2 == f"the write outcome is uncertain: the write failed; backup: {backup}"
     assert text2.count(str(backup)) == 1
 
 
@@ -1164,7 +1169,9 @@ def test_write_interrupted_by_shutdown_emits_one_outcome(qtbot, workers, tmp_pat
 
 
 def test_write_interrupted_before_backup_says_not_sent(qtbot, workers, tmp_path):
-    """N8 / R7-11: a write interrupted before any backup or PS is sent still emits 'the write was not sent'."""
+    """N8 / R7-11 / R7-15: a write interrupted before any backup or PS is sent has no backup to classify
+    by, so its one terminal outcome says the write was not sent, with the interruption as the reason, and
+    no path."""
     entered = threading.Event()
     release = threading.Event()
     meter = meter_199c(MANUAL_199C_RAW)
@@ -1193,8 +1200,117 @@ def test_write_interrupted_before_backup_says_not_sent(qtbot, workers, tmp_path)
     assert rec.args("settings_written") == []
     (text, wid), = rec.args("settings_write_failed")
     assert wid == 8
-    assert text == "the write was not sent: the worker is closing"
+    assert text == "the write was not sent: aborted by shutdown"
+    assert "backup" not in text
     assert list(tmp_path.rglob("*.fluke-setup.json")) == []
+
+
+def test_service_gone_during_programming_is_uncertain_and_still_recovers(qtbot, workers, tmp_path):
+    """R7-15 / N8: a service disconnect during `program_setup` with the worker still running carries the
+    backup the driver attached, so its outcome says the write outcome is uncertain and names the backup -
+    and the outage recovery still runs on the original exception: the meter is dropped."""
+    meter = meter_199c(MANUAL_199C_RAW)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+
+    def gone(raw):
+        raise ServiceGone("lost connection to the scope service: connection closed")
+
+    meter._link.program_setup = gone
+    drv.set_settings.emit({"A probe": "10:1"}, 12)
+    until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("settings_written"), timeout=20000)
+    assert rec.args("settings_written") == []
+    (text, wid), = rec.args("settings_write_failed")
+    backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
+    assert len(backups) == 1
+    assert wid == 12
+    assert text == ("the write outcome is uncertain: lost connection to the scope service: "
+                    f"connection closed; backup: {backups[0]}")
+    assert rec.args("failed") == []             # the write's outcome is its own, never the generic failed
+    assert worker._meter is None                # outage recovery ran: the next call reconnects
+
+
+def test_readback_decode_failure_during_shutdown_is_uncertain(qtbot, workers, tmp_path):
+    """R7-15 / N8: shutdown begins after the `PS` went through and the read-back decode then raises. The
+    driver's wrapper carries the backup, so the write's one terminal outcome - said even while stopping
+    (R7-11) - says the outcome is uncertain and names the backup, never "not sent"."""
+    entered = threading.Event()
+    release = threading.Event()
+    meter = meter_199c(MANUAL_199C_RAW)
+    real_program = meter._link.program_setup
+    port = meter._link._port
+
+    def program_then_corrupt(raw):
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("timed out")
+        real_program(raw)
+        port.setup = edit_setup(port.setup, {113: bytes.fromhex("000000017f")})   # decode will raise
+
+    meter._link.program_setup = program_then_corrupt
+    real_abort = meter.abort
+
+    def abort_and_release():
+        release.set()
+        real_abort()
+
+    meter.abort = abort_and_release
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_settings.emit({"Trigger slope": "falling"}, 13)
+    assert entered.wait(10), "write never reached program_setup"
+    assert worker.shutdown(10.0) is True
+    until(qtbot, lambda: rec.args("settings_write_failed"))
+    assert rec.args("settings_written") == []
+    (text, wid), = rec.args("settings_write_failed")
+    backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
+    assert len(backups) == 1
+    assert wid == 13
+    assert "uncertain" in text
+    assert "not sent" not in text
+    assert f"backup: {backups[0]}" in text
+    assert text.count(str(backups[0])) == 1
+
+
+def test_ps_refusal_during_shutdown_keeps_the_refusal_and_the_backup(qtbot, workers, tmp_path):
+    """R7-15 / N8: a `PS` refusal (the meter's definite answer, `FlukeRejected` with the backup attached)
+    arriving during shutdown keeps the meter's own refusal words and the backup path - it is not worded
+    "not sent" nor "uncertain", because the meter answered."""
+    entered = threading.Event()
+    release = threading.Event()
+    meter = meter_199c(MANUAL_199C_RAW)
+
+    def refuse(raw):
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("timed out")
+        raise FlukeRejected("PS", 1, 0, "AUTO is on")
+
+    meter._link.program_setup = refuse
+    real_abort = meter.abort
+
+    def abort_and_release():
+        release.set()
+        real_abort()
+
+    meter.abort = abort_and_release
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_settings.emit({"A probe": "10:1"}, 14)
+    assert entered.wait(10), "write never reached program_setup"
+    assert worker.shutdown(10.0) is True
+    until(qtbot, lambda: rec.args("settings_write_failed"))
+    assert rec.args("settings_written") == []
+    (text, wid), = rec.args("settings_write_failed")
+    backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
+    assert len(backups) == 1
+    assert wid == 14
+    assert text.startswith("Fluke PS rejected (acknowledge 1)")   # the meter's own refusal
+    assert "the meter refused the edited setup (AUTO is on)" in text
+    assert "not sent" not in text
+    assert "uncertain" not in text
+    assert f"backup: {backups[0]}" in text
+    assert text.count(str(backups[0])) == 1
 
 
 def test_set_settings_after_shutdown_emits_one_outcome(qtbot, workers, tmp_path):

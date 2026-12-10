@@ -896,3 +896,55 @@ def test_set_service_and_connection_errors_propagate_unchanged_with_backup(tmp_p
             meter.close()
     finally:
         svc.stop()
+
+
+@pytest.mark.parametrize("stage", ["ps_refused", "readback_mismatch", "decode", "protocol", "timeout"],
+                         ids=["PS refusal", "SetReadbackError", "decode failure",
+                              "ProtocolError", "meter ScopeTimeout"])
+def test_every_post_backup_exit_carries_the_backup_on_the_exception(tmp_path, monkeypatch, stage):
+    """R7-15: once the backup is written, every exception that leaves `set_settings` carries the backup's
+    path as `.backup` - the meter's refusals, the read-back mismatch, the decode failure, and the wrapped
+    protocol and meter timeouts - not only the service and connection errors that already did. The message
+    texts are unchanged; only the attribute is added, so a caller can classify by the backup alone."""
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_backup_attribute")
+        try:
+            if stage == "ps_refused":
+                monkeypatch.setattr(
+                    meter._link, "program_setup",
+                    lambda raw: (_ for _ in ()).throw(FlukeRejected("PS", 1, 0, "AUTO is on")))
+            elif stage == "readback_mismatch":
+                real_program = meter._link.program_setup
+
+                def program_then_drop(raw):
+                    real_program(raw)
+                    port.setup = MANUAL_199C_RAW
+
+                monkeypatch.setattr(meter._link, "program_setup", program_then_drop)
+            elif stage == "decode":
+                real_program = meter._link.program_setup
+
+                def program_then_corrupt(raw):
+                    real_program(raw)
+                    port.setup = edit_setup(port.setup, {113: bytes.fromhex("000000017f")})
+
+                monkeypatch.setattr(meter._link, "program_setup", program_then_corrupt)
+            elif stage == "protocol":
+                monkeypatch.setattr(
+                    meter._link, "program_setup",
+                    lambda raw: (_ for _ in ()).throw(ProtocolError("bad checksum")))
+            else:  # the meter's own timeout leaves the link usable, so it is wrapped as uncertain
+                monkeypatch.setattr(
+                    meter._link, "program_setup",
+                    lambda raw: (_ for _ in ()).throw(ScopeTimeout("PS timed out")))
+            expected = {"ps_refused": FlukeRejected, "readback_mismatch": SetReadbackError}.get(stage, FlukeError)
+            with pytest.raises(expected) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 1, "the backup was not written before the PS"
+            assert exc_info.value.backup == backups[0]
+        finally:
+            meter.close()
+    finally:
+        svc.stop()

@@ -22,6 +22,7 @@ from ..instruments.fluke import Fluke123
 from ..instruments.fluke.backups import setup_backup_dir
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import active_channels
+from ..instruments.fluke.writable import SetReadbackError
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig, find_instrument, normalize_port
 from .worker import Cancelled, ScopeWorker, is_outage
@@ -119,6 +120,15 @@ def _explain(e: Exception) -> str:
         return (f"The meter refused to send the waveform. Check that the input is on and "
                 f"showing a voltage waveform, and that the timebase is not in Roll mode. ({e})")
     return str(e)
+
+
+def _write_reason(e: Exception) -> str:
+    """The exception's own words in a write's terminal outcome: the worker's plain sentence for the errors
+    it explains, the message itself for everything else, and a closing sentence when nothing is left to
+    say (an empty `Cancelled`, say)."""
+    if isinstance(e, (DsoError, ValueError, TypeError)):
+        return _explain(e)
+    return str(e) or "the worker is closing"
 
 
 def _with_backup(e: Exception) -> str:
@@ -635,31 +645,21 @@ class FlukeWorker(QObject):
         self._emit(self.failed, f"{type(e).__name__}: {e}{suffix}")
 
     def _write_failure(self, e: Exception, write_id: int | None) -> None:
-        """The terminal outcome of a failed `set_settings` (rulings R7-7, R7-8): said once, tied to the
-        write's id, on `settings_write_failed` - every early return included - with the backup path
-        appended whenever the original exception carries a non-None `.backup` whose path the text does
-        not already name (I4: the path decides, never the word "backup"), and never on the bare `failed`,
-        so the panel cannot mistake another request's failure for the write's answer. The takeover and
-        outage recovery runs exactly as `_failure` runs it, on the original exception: the meter is
-        dropped, and the outage is still reported once. A write an override aborted while it waited for
-        the lock still answers with `settings_write_failed("the write was not sent: <reason>", write_id)`
-        (R7-8, N3), so the panel can reset from it instead of draining abandoned edits later."""
-        backup = getattr(e, "backup", None)      # the driver attaches the path it wrote, whatever branch runs
-        if isinstance(e, Cancelled) or self._stopping.is_set():
-            # R7-11 / N8: terminal write outcomes are never suppressed, even during shutdown.
-            # Before backup/PS, nothing was sent; once a backup exists (or programming started),
-            # the outcome is uncertain and keeps the backup path (R7-7).
-            if backup is not None:
-                reason = (_explain(e) if isinstance(e, (DsoError, ValueError, TypeError))
-                          else (str(e) or "the worker is closing"))
-                text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
-                if str(backup) not in text:
-                    text = f"{text}; backup: {backup}"
-                self.settings_write_failed.emit(text, write_id)
-            else:
-                self.settings_write_failed.emit(
-                    "the write was not sent: the worker is closing", write_id)
-            return
+        """The terminal outcome of a failed `set_settings` (rulings R7-7, R7-8, R7-15): said once, tied to
+        the write's id, on `settings_write_failed` - every early return included, stopping or not - and
+        never on the bare `failed`, so the panel cannot mistake another request's failure for the write's
+        answer. The backup the driver attaches on every exit after it was written decides the wording, by
+        one rule: without a backup the write never started and its outcome says "the write was not
+        sent"; with one, the meter's definite answers - a `PS` refusal and a read-back mismatch - keep
+        their own words, and every other outcome - a service or connection loss, a takeover, a timeout,
+        a cancellation or shutdown during programming or verification, a decode failure - is uncertain
+        and says so. The path is appended whenever the text does not already name it (I4: the path
+        decides, never the word "backup"). The takeover and outage recovery runs exactly as `_failure`
+        runs it, on the original exception: the meter is dropped, and the outage is still reported once.
+        A write an override aborted while it waited for the lock still answers with
+        `settings_write_failed("the write was not sent: <reason>", write_id)` (R7-8, N3), so the panel
+        can reset from it instead of draining abandoned edits later."""
+        backup = getattr(e, "backup", None)      # the driver attaches the path on every exit after the backup
         with self._state_lock:
             overridden_wait = self._overridden_wait
             if overridden_wait:
@@ -678,18 +678,26 @@ class FlukeWorker(QObject):
             self.settings_write_failed.emit(
                 "the write was not sent: an override ended the wait for the meter", write_id)
             return
+        # The takeover and outage recovery runs on the original exception, stopping or not (R7-15).
         if isinstance(e, Preempted):        # another FreeScope took the meter for good
             self._drop()
         elif is_outage(e) or str(e).startswith(SLOT_STOPPING):
             self._drop()                    # the next call reconnects to the service
             if self._outage is None:
                 self._outage = str(e)
-        if isinstance(e, (DsoError, ValueError, TypeError)):
-            text = _explain(e)
+        # One wording rule for every exit, the same whether or not the worker is stopping (R7-15 / N8).
+        if backup is None:
+            # No backup: the write never started, so nothing may have reached the meter.
+            self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id)
+            return
+        reason = _write_reason(e)
+        if isinstance(e, (FlukeRejected, SetReadbackError)):
+            text = reason                   # the meter answered definitely: keep its own words
         else:
-            log.exception("fluke settings write failed")
-            text = f"{type(e).__name__}: {e}"
-        if backup is not None and str(backup) not in text:   # I4: the path, not the word "backup", decides
+            if not isinstance(e, (DsoError, ValueError, TypeError)):
+                log.exception("fluke settings write failed")
+            text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
+        if str(backup) not in text:         # I4: the path, not the word "backup", decides
             text = f"{text}; backup: {backup}"
         self.settings_write_failed.emit(text, write_id)
 

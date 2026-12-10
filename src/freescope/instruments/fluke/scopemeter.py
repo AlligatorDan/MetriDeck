@@ -1063,7 +1063,9 @@ class FlukeScopeMeter:
 
             def _raise_ps_refusal(err: FlukeRejected) -> None:
                 explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
-                raise FlukeRejected(err.command, err.ack, err.error_word, explanation) from err
+                refused = FlukeRejected(err.command, err.ack, err.error_word, explanation)
+                refused.backup = backup_path  # type: ignore[attr-defined]   # R7-15: every exit after the backup carries it
+                raise refused from err
 
             def _rethrow_or_wrap(err: BaseException, context: str) -> None:
                 # An RPC deadline drops the connection. A timeout returned by the meter leaves it usable.
@@ -1116,7 +1118,9 @@ class FlukeScopeMeter:
             try:
                 decoded_settings = setup_map.settings(post_block.raw)
             except Exception as decode_err:
-                raise FlukeError(f"the setup was sent, but not verified ({decode_err}); backup: {backup_path}") from decode_err
+                wrapped = FlukeError(f"the setup was sent, but not verified ({decode_err}); backup: {backup_path}")
+                wrapped.backup = backup_path  # type: ignore[attr-defined]   # R7-15: every exit after the backup carries it
+                raise wrapped from decode_err
 
             return SetResult(settings=decoded_settings, backup=backup_path)
 
