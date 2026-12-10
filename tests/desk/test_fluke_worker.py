@@ -98,7 +98,7 @@ class Driver(QObject):
     poll_readings = Signal(float)
     stop_polling = Signal()
     set_keypad = Signal(bool)
-    set_settings = Signal(dict)
+    set_settings = Signal(dict, int)
 
     def __init__(self, w: FlukeWorker):
         super().__init__()
@@ -163,10 +163,10 @@ class Recorder(QObject):
     def _on_trend_log_notice(self, v): self.events.append(("trend_log_notice", (v,)))
     @Slot(dict)
     def _on_writable(self, v): self.events.append(("writable", (v,)))
-    @Slot(dict, str)
-    def _on_settings_written(self, v, path): self.events.append(("settings_written", (v, path)))
-    @Slot(str)
-    def _on_settings_write_failed(self, v): self.events.append(("settings_write_failed", (v,)))
+    @Slot(dict, str, int)
+    def _on_settings_written(self, v, path, wid): self.events.append(("settings_written", (v, path, wid)))
+    @Slot(str, int)
+    def _on_settings_write_failed(self, v, wid): self.events.append(("settings_write_failed", (v, wid)))
     @Slot(str)
     def _on_write_blocked(self, v): self.events.append(("write_blocked", (v,)))
 
@@ -858,15 +858,16 @@ def test_recording_starting_during_a_refresh_reaches_settings_paused(qtbot, work
 
 def test_set_settings_writes_back_up_and_read_back(qtbot, workers, tmp_path):
     """A write is validated, backed up under the desk config's captures folder, programmed and read back:
-    `settings_written` carries the read-back settings and the backup's path, then `settings` the same
-    read-back, and the backup file holds the setup as it was before."""
+    `settings_written` carries the read-back settings, the backup's path and the write's id (R7-8), then
+    `settings` the same read-back, and the backup file holds the setup as it was before."""
     meter = meter_199c(MANUAL_199C_RAW)
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec, drv = Recorder(worker), Driver(worker)
-    drv.set_settings.emit({"A probe": "10:1"})
+    drv.set_settings.emit({"A probe": "10:1"}, 7)
     until(qtbot, lambda: rec.args("settings_written") or rec.args("failed"), timeout=30000)
     assert rec.args("failed") == []
-    (settings, backup), = rec.args("settings_written")
+    (settings, backup, wid), = rec.args("settings_written")
+    assert wid == 7                                     # R7-8: the outcome carries the write's id
     assert settings["A probe"] == "10:1"
     assert backup == str(tmp_path / "setup-backups" / "fluke199c" / Path(backup).name)
     path = Path(backup)
@@ -882,10 +883,11 @@ def test_set_settings_refuses_an_unverified_value(qtbot, workers, tmp_path):
     meter = meter_199c(MANUAL_199C_RAW)
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec, drv = Recorder(worker), Driver(worker)
-    drv.set_settings.emit({"Timebase": "2 ns/div"})
+    drv.set_settings.emit({"Timebase": "2 ns/div"}, 3)
     until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("done"), timeout=20000)
     assert rec.args("settings_write_failed"), "the unverified value was accepted"
     assert "5 ns/div" in rec.args("settings_write_failed")[0][0]   # the message lists the choices
+    assert rec.args("settings_write_failed")[0][1] == 3            # R7-8: the outcome carries the write's id
     assert rec.args("failed") == []                 # a write's failure is the write's own, never generic
     assert rec.args("settings_written") == []
     assert list((tmp_path / "setup-backups").rglob("*")) == [] if (tmp_path / "setup-backups").exists() else True
@@ -897,9 +899,9 @@ def test_set_settings_on_an_auto_meter_is_blocked_and_says_why(qtbot, workers, t
     meter = meter_199c()                     # the sim's default scope setup has AUTO on
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec, drv = Recorder(worker), Driver(worker)
-    drv.set_settings.emit({"Timebase": "200us"})
+    drv.set_settings.emit({"Timebase": "200us"}, 4)
     until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("done"), timeout=20000)
-    assert rec.args("settings_write_failed") == [(AUTO_BLOCKER_MESSAGE,)]
+    assert rec.args("settings_write_failed") == [(AUTO_BLOCKER_MESSAGE, 4)]   # R7-8: the write's id comes back
     assert rec.args("failed") == []
     assert rec.args("settings_written") == []
     backups = tmp_path / "setup-backups"
@@ -917,10 +919,11 @@ def test_set_settings_failure_after_a_backup_names_it(qtbot, workers, tmp_path):
         raise OSError("the link dropped mid-write")
 
     meter._link.program_setup = refuse
-    drv.set_settings.emit({"Timebase": "200us"})
+    drv.set_settings.emit({"Timebase": "200us"}, 5)
     until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("settings_written"), timeout=20000)
     assert rec.args("settings_written") == []
-    (text,), = rec.args("settings_write_failed")
+    (text, wid), = rec.args("settings_write_failed")
+    assert wid == 5                                     # R7-8: the outcome carries the write's id
     assert rec.args("failed") == []
     backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
     assert len(backups) == 1
@@ -935,10 +938,11 @@ def test_set_settings_needs_a_captures_folder(qtbot, workers):
     meter = meter_199c(MANUAL_199C_RAW)
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter)
     rec, drv = Recorder(worker), Driver(worker)
-    drv.set_settings.emit({"Timebase": "200us"})
+    drv.set_settings.emit({"Timebase": "200us"}, 6)
     until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("done"), timeout=20000)
     assert rec.args("settings_write_failed"), "the write went ahead with no backup folder"
     assert "backup" in rec.args("settings_write_failed")[0][0].lower()
+    assert rec.args("settings_write_failed")[0][1] == 6            # R7-8: the outcome carries the write's id
     assert rec.args("failed") == []
     assert rec.args("settings_written") == []
 
@@ -955,9 +959,9 @@ def test_set_settings_propagates_a_takeover(qtbot, workers, tmp_path):
         raise Preempted("lost hold", by={"name": "other"})
 
     meter.set_settings = takeover
-    worker.set_settings({"A probe": "10:1"})
+    worker.set_settings({"A probe": "10:1"}, 8)
     until(qtbot, lambda: rec.args("settings_write_failed"), timeout=10000)
-    assert rec.args("settings_write_failed") == [("lost hold",)]
+    assert rec.args("settings_write_failed") == [("lost hold", 8)]   # R7-8: the outcome carries the write's id
     assert rec.args("failed") == []
     assert worker._meter is None
 
@@ -979,7 +983,7 @@ def test_a_settings_write_says_writing_not_busy(qtbot, workers, tmp_path):
 
     meter._link.program_setup = held
     try:
-        drv.set_settings.emit({"A probe": "10:1"})
+        drv.set_settings.emit({"A probe": "10:1"}, 9)
         assert entered.wait(20), "the write never reached the meter"
         # the signal crosses from the worker thread, so the event loop must run to see it
         until(qtbot, lambda: rec.args("writing"), timeout=5000)
@@ -988,6 +992,7 @@ def test_a_settings_write_says_writing_not_busy(qtbot, workers, tmp_path):
         release.set()
         until(qtbot, lambda: rec.args("settings_written") or rec.args("settings_write_failed"), timeout=30000)
         assert rec.args("settings_written"), rec.args("settings_write_failed")
+        assert rec.args("settings_written")[0][2] == 9            # R7-8: the outcome carries the write's id
         assert rec.args("writing") == [(True,), (False,)]
         assert rec.args("busy") == []
         assert rec.args("done")[-1] == ("set_settings",)
@@ -1034,10 +1039,11 @@ def test_a_post_backup_write_failure_is_said_once_with_the_backup(qtbot, workers
     else:
         _drop_edit_after_program(meter, MANUAL_199C_RAW)
 
-    drv.set_settings.emit({"A probe": "10:1"})
+    drv.set_settings.emit({"A probe": "10:1"}, 11)
     until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("settings_written"), timeout=30000)
     assert rec.args("settings_written") == []
-    (text,), = rec.args("settings_write_failed")
+    (text, wid), = rec.args("settings_write_failed")
+    assert wid == 11                                    # R7-8: the outcome carries the write's id
     assert rec.args("failed") == [], "a write's failure is the write's own, never also generic"
     backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
     assert len(backups) == 1, "the backup was not written before the PS"
@@ -1065,10 +1071,58 @@ def test_a_second_write_failure_is_not_swallowed_by_the_outage_dedupe(qtbot, wor
 
     for i in range(2):
         worker._meter = meter
-        drv.set_settings.emit({"A probe": "10:1"})
+        drv.set_settings.emit({"A probe": "10:1"}, i + 1)
         until(qtbot, lambda: len(rec.args("settings_write_failed")) >= i + 1, timeout=20000)
     assert len(rec.args("settings_write_failed")) == 2
+    assert [wid for _text, wid in rec.args("settings_write_failed")] == [1, 2]   # R7-8: each its own id
     assert rec.args("failed") == [], "the write's failure is not the generic outage message"
+
+
+def test_an_override_aborted_write_wait_answers_with_its_id(qtbot, workers, tmp_path):
+    """R7-8/N3: an override that cuts a write's wait for the meter lock ends the write with its own
+    terminal outcome - `settings_write_failed` carrying the write's id - never silently, so the panel can
+    reset from it instead of draining the abandoned edits on a later, unrelated write. The aborted wait's
+    connection is still dropped and closed, as the quiet drop did."""
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec = Recorder(worker)
+    worker._meter = meter
+    with worker._state_lock:
+        worker._overridden_wait = True          # what `_do_override` sets when it cuts a blocked wait
+    worker._write_failure(DsoError("lost connection to the scope service: connection closed"), 9)
+    (text, wid), = rec.args("settings_write_failed")
+    assert wid == 9                             # R7-8: the outcome carries the write's id
+    assert text.startswith("the write was not sent:")
+    assert rec.args("failed") == []             # still never the bare `failed`
+    assert rec.args("settings_written") == []
+    assert worker._meter is None                # the aborted wait's connection was dropped ...
+    assert "close" in meter.calls               # ... and closed, as the quiet drop did
+
+
+def test_a_backup_word_without_the_path_still_gets_the_path_appended(qtbot, workers, tmp_path):
+    """I4: the path decides, never the word. A failure whose text happens to contain "backup" but not the
+    path still gets `; backup: <path>` appended whenever the exception carries one, and a text that already
+    names the path does not get it twice."""
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec = Recorder(worker)
+    worker._meter = meter
+    backup = tmp_path / "setup-backups" / "fluke123" / "20261210-010203.fluke-setup.json"
+
+    exc = DsoError("the backup the meter kept could not be verified")   # the word, no path
+    exc.backup = backup
+    worker._write_failure(exc, 4)
+    (text, wid), = rec.args("settings_write_failed")
+    assert wid == 4
+    assert text == f"the backup the meter kept could not be verified; backup: {backup}"
+
+    named = DsoError(f"the write failed; backup: {backup}")             # the path already named
+    named.backup = backup
+    worker._write_failure(named, 5)
+    text2, wid2 = rec.args("settings_write_failed")[-1]
+    assert wid2 == 5
+    assert text2 == f"the write failed; backup: {backup}"
+    assert text2.count(str(backup)) == 1
 
 
 # ---- closing it --------------------------------------------------------------------------------

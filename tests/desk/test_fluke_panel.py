@@ -70,8 +70,9 @@ class StubFlukeWorker(QObject):
     done = Signal(str)
     released = Signal()
     writable = Signal(dict)
-    settings_written = Signal(dict, str)
-    settings_write_failed = Signal(str)     # the terminal outcome of a failed write (R7-7)
+    settings_written = Signal(dict, str, int)   # the read-back, the backup path and the write's id (R7-8)
+    settings_write_failed = Signal(str, int)    # the terminal outcome of a failed write (R7-7, R7-8):
+                                                # the message and the write's id
     write_blocked = Signal(str)
     settings_paused = Signal(str)           # the settings wait while a 199C's TrendPlot records
 
@@ -111,8 +112,8 @@ class StubFlukeWorker(QObject):
         self.calls.append("read_setup")
         self.setup_block.emit(self.block)
 
-    @Slot(dict)
-    def set_settings(self, changes: dict) -> None:
+    @Slot(dict, int)
+    def set_settings(self, changes: dict, write_id: int) -> None:
         self.calls.append(f"set_settings {sorted(changes.items())}")
 
     @Slot(str, bool, object, object)
@@ -1436,7 +1437,7 @@ def test_pick_sends_one_set_and_shows_readback(qtbot, library):
     assert worker.calls == ["set_settings [('B coupling', 'AC')]"]
     assert panel.status_row.label.text() == "Sending the setup to the meter…"
     taken = dict(SETTINGS_199C, **{"B coupling": "AC"})
-    worker.settings_written.emit(taken, "C:\\backups\\setup.fluke-setup")
+    worker.settings_written.emit(taken, "C:\\backups\\setup.fluke-setup", 1)
     assert panel.form_controls["B coupling"].currentText() == "AC"
     assert panel.form_controls["B coupling"].styleSheet() == sf._OK_STYLE      # green: the meter took it
     assert panel.status_row.label.text() == ""
@@ -1455,7 +1456,7 @@ def test_quick_picks_coalesce_into_one_followup(qtbot, library):
     pick(panel.form_controls["A probe"], "10")
     assert len([c for c in worker.calls if c.startswith("set_settings")]) == 1
     taken = dict(SETTINGS_199C, **{"B coupling": "DC", "A coupling": "AC", "A probe": "10:1"})
-    worker.settings_written.emit(taken, "backup")
+    worker.settings_written.emit(taken, "backup", 1)
     sets = [c for c in worker.calls if c.startswith("set_settings")]
     assert len(sets) == 2                                     # exactly one follow-up, holding all three
     assert sets[1] == "set_settings [('A coupling', 'AC'), ('A probe', '10:1'), ('B coupling', 'DC')]"
@@ -1468,7 +1469,7 @@ def test_failed_write_drops_pending_and_shows_meter_state(qtbot, library):
     pick(panel.form_controls["B coupling"], "AC")             # the write that is running
     pick(panel.form_controls["A coupling"], "AC")             # a pick merged into `_pending`
     worker.settings_write_failed.emit("B coupling (node 20) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)")     # R7-7: the write's own outcome
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1)   # R7-7: the write's own outcome
     assert "backup: C:\\bk\\s.fluke-setup" in panel.status_row.label.text()
     until(qtbot, lambda: "refresh" in worker.calls)           # a fresh read of the meter is asked for
     worker.settings.emit(dict(SETTINGS_199C))                 # the meter's own state answers
@@ -1498,7 +1499,7 @@ def test_range_choices_rescale_after_probe_change(qtbot, library):
     assert vdiv.itemText(0) == "2 mV"
     pick(panel.form_controls["A probe"], "10")
     taken = dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "5 V/div"})
-    worker.settings_written.emit(taken, "backup")
+    worker.settings_written.emit(taken, "backup", 1)
     worker.writable.emit(queued(writable_choices(**{"A probe": "10:1", "A range": "5 V/div"})))
     assert vdiv.itemText(0) == "20 mV"                        # the 1:1 steps times the new probe factor
     assert vdiv.currentText() == "5 V"                        # and the read-back range shows at the new probe
@@ -1628,10 +1629,10 @@ def test_choices_use_hantek_words(qtbot, library):
     # and the words convert on the wire: a pick sends the driver's canonical text
     pick(controls["Trigger slope"], "rise")
     assert worker.calls[-1] == "set_settings [('Trigger slope', 'rising')]"
-    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup", 1)
     pick(controls["Trigger mode"], "auto")
     assert worker.calls[-1] == "set_settings [('Trigger mode', 'free run')]"
-    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup", 2)
     pick(controls["A probe"], "10")
     assert worker.calls[-1] == "set_settings [('A probe', '10:1')]"
 
@@ -1643,11 +1644,11 @@ def test_readback_flashes_like_hantek(qtbot, library):
     position = panel.form_controls["A position"]
     pick(position, "1 div")
     assert worker.calls[-1] == "set_settings [('A position', '+1.00 div')]"
-    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+1.00 div"}), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+1.00 div"}), "backup", 1)
     assert position.lineEdit().styleSheet() == sf._OK_STYLE          # green: taken
     assert position.currentText() == "1 div"
     pick(position, "1.5 div")
-    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+2.00 div"}), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+2.00 div"}), "backup", 2)
     assert position.lineEdit().styleSheet() == sf._DIFF_STYLE        # amber: the meter chose another
     assert "1.5" in position.toolTip() and position.currentText() == "2 div"   # I1: divisions carry their unit
 
@@ -1787,7 +1788,7 @@ def test_a_failed_write_keeps_its_words_through_the_recovery_read(qtbot, library
     pick(panel.form_controls["B coupling"], "AC")
     pick(panel.form_controls["A coupling"], "AC")
     worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)")
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1)
     assert panel.status_row.label.text() == ("A coupling (node 10) did not read back as written "
                                              "(backup: C:\\bk\\s.fluke-setup)")
     until(qtbot, lambda: "refresh" in worker.calls)
@@ -1808,7 +1809,7 @@ def test_a_probe_change_rescales_the_choices_from_the_readback(qtbot, library):
     vdiv = panel.form_controls["A range"]
     assert vdiv.itemText(0) == "2 mV"
     pick(panel.form_controls["A probe"], "10")
-    worker.settings_written.emit(dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "5 V/div"}), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "5 V/div"}), "backup", 1)
     assert vdiv.itemText(0) == "20 mV"                        # the 1:1 steps times the new probe factor
     assert vdiv.currentText() == "5 V"
     assert "refresh" not in worker.calls                      # and no Refresh was asked for
@@ -1821,10 +1822,10 @@ def test_a_source_or_range_change_rescales_level_and_blanks_it_on_ext(qtbot, lib
     level = panel.form_controls["Trigger level"]
     assert level.currentText() == "500 mV"                    # +1.00 div at A's 500 mV/div
     worker.settings_written.emit(dict(SETTINGS_199C, **{"Trigger source": "B", "B range": "20 V/div"}),
-                                 "backup")
+                                 "backup", 1)
     assert level.currentText() == "20 V"                      # +1.00 div at B's new 20 V/div
     assert level.isEnabled()
-    worker.settings_written.emit(dict(SETTINGS_199C, **{"Trigger source": "Ext"}), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"Trigger source": "Ext"}), "backup", 2)
     assert level.currentText() == ""                          # no source input: nothing to show
     assert not level.isEnabled()
     assert "refresh" not in worker.calls
@@ -1836,7 +1837,7 @@ def test_a_pending_pick_resolves_against_the_readback_it_writes_over(qtbot, libr
     panel, worker = build_199c(qtbot, library)
     pick(panel.form_controls["A probe"], "10")                # the write that is running
     pick(panel.form_controls["A range"], "2 V")               # a pick merged while it runs
-    worker.settings_written.emit(dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "20 V/div"}), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A probe": "10:1", "A range": "20 V/div"}), "backup", 1)
     sets = [c for c in worker.calls if c.startswith("set_settings")]
     assert len(sets) == 2                                     # exactly one follow-up, and it is the pick
     assert sets[1] == "set_settings [('A range', '2 V/div')]"
@@ -1849,10 +1850,10 @@ def test_typed_steps_snap_to_the_nearest_verified_choice(qtbot, library):
     panel, worker = build_199c(qtbot, library)
     type_step(panel.form_controls["A range"], "3 mV")         # between 2 mV and 5 mV: the nearer one
     assert worker.calls[-1] == "set_settings [('A range', '2 mV/div')]"
-    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup", 1)
     type_step(panel.form_controls["Timebase"], "7 ns")
     assert worker.calls[-1] == "set_settings [('Timebase', '5 ns/div')]"
-    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup", 2)
     type_step(panel.form_controls["A range"], "1 kV")         # above the last step: the last one
     assert worker.calls[-1] == "set_settings [('A range', '100 V/div')]"
 
@@ -1862,7 +1863,7 @@ def test_typed_divisions_snap_to_the_grid(qtbot, library):
     panel, worker = build_199c(qtbot, library)
     type_step(panel.form_controls["A position"], "1.23")
     assert worker.calls[-1] == "set_settings [('A position', '+1.24 div')]"
-    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+1.24 div"}), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"A position": "+1.24 div"}), "backup", 1)
     assert panel.form_controls["A position"].currentText() == "1.24 div"
     type_step(panel.form_controls["Trigger position"], "-9.999")
     assert worker.calls[-1] == "set_settings [('Trigger position', '-10.00 div')]"
@@ -1873,7 +1874,7 @@ def test_a_typed_level_converts_with_decimal_arithmetic(qtbot, library):
     panel, worker = build_199c(qtbot, library)
     type_step(panel.form_controls["Trigger level"], "0.03 V")  # at 500 mV/div: 0.06 div -> the 0.04 grid
     assert worker.calls[-1] == "set_settings [('Trigger level', '+0.08 div')]"
-    worker.settings_written.emit(dict(SETTINGS_199C), "backup")
+    worker.settings_written.emit(dict(SETTINGS_199C), "backup", 1)
     type_step(panel.form_controls["Trigger level"], "1.25")
     assert worker.calls[-1] == "set_settings [('Trigger level', '+2.52 div')]"   # 2.5 div, on the 0.04 grid
 

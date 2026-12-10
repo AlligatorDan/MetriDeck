@@ -139,7 +139,8 @@ class FlukePanel(QWidget):
     _ask_download_declined = Signal()          # the person said No to that: let go of anything held for it
     _ask_sync_clock = Signal()
     _ask_keypad = Signal(bool)
-    _ask_set_settings = Signal(dict)     # one set of setting changes to the worker's `set_settings`
+    _ask_set_settings = Signal(dict, int)   # one set of setting changes and its write id (R7-8) to the
+                                            # worker's `set_settings`
     _to_ask_release = Signal()
     _to_override = Signal()
 
@@ -211,6 +212,8 @@ class FlukePanel(QWidget):
         self._write_blocked = ""
         self._settings_write = False
         self._writing = False                           # the worker's own word: a settings write is running
+        self._next_write_id = 0                         # R7-8: every write is sent with the next id, and its
+                                                        # terminal outcome comes back tagged with it
         self._write_failure = ""                        # a failed write's words, kept through its recovery read
         self._form_error = ""                           # a typed value the form refused, in the status row
         self._settings_paused = False
@@ -836,8 +839,8 @@ class FlukePanel(QWidget):
         self._paint_status_row()
         self._paint_controls()
 
-    @Slot(str)
-    def _on_settings_write_failed(self, why: str) -> None:
+    @Slot(str, int)
+    def _on_settings_write_failed(self, why: str, write_id: int) -> None:
         """A settings write went wrong: the write's own terminal outcome (ruling R7-7). Nothing merged behind
         it is sent after a failure (Review Focus 2), the meter is read again, and its words stay in the status
         row through that read - an identity or settings repaint does not take them away until the next write
@@ -1279,12 +1282,13 @@ class FlukePanel(QWidget):
     def _send_settings(self, changes: dict, widgets: dict) -> None:
         self._sent_settings, self._sent_widgets = dict(changes), dict(widgets)
         self._settings_write = True
-        self._ask_set_settings.emit(dict(changes))
+        self._next_write_id += 1                      # R7-8: this write's id, on its terminal outcome
+        self._ask_set_settings.emit(dict(changes), self._next_write_id)
         self._paint_status_row()
         self._paint_controls()
 
-    @Slot(dict, str)
-    def _on_settings_written(self, settings: dict, backup: str) -> None:
+    @Slot(dict, str, int)
+    def _on_settings_written(self, settings: dict, backup: str, write_id: int) -> None:
         """The write went through: every control shows the read-back, green where the meter took the value
         and amber where it chose another. The picking choices that depend on what the read-back changed - the
         V/div steps after a probe, the Level's volts after a source or range (I3) - are rebuilt from it here,
