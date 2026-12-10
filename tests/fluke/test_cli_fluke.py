@@ -945,3 +945,20 @@ def test_fluke_setup_show_empty_register_says_so():
 def test_fluke_file_outputs_refuse_a_directory(tmp_path, args):
     result = run(*args, str(tmp_path))
     assert result.exit_code == 2
+
+
+# ---- fluke set and fluke settings --choices (Task 6) ------------------------------------------------------
+
+def test_123_set_says_none_writable(ports):
+    """The 123's writable table is empty: refused before the meter is opened, exit 2."""
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 2, result.output
+    assert "No settings of this meter can be set yet" in result.stderr
+    assert ports == []                          # nothing was opened: the refusal is the table's, not the meter's
+
+
+def test_123_settings_choices_says_none_writable(ports):
+    result = run("settings", "--choices")
+    assert result.exit_code == 0, result.output
+    assert "No settings of this meter can be set yet" in result.output
+    assert ports == []

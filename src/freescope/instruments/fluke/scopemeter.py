@@ -30,7 +30,7 @@ from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, Trac
                     decode_epson, decode_samples, edit_setup, explain_error, parse_reading, parse_reading_table,
                     parse_setup, png_bytes, sample_mask, setup_text, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
-from .profiles import SERIES_II_READING_SOURCES, FlukeProfile
+from .profiles import PROFILES, SERIES_II_READING_SOURCES, FlukeProfile
 from .setup_map_123 import WRITABLE_123, decode_positions, decode_scales, decode_settings
 from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
                              decode_scales as decode_scales_199c, decode_settings as decode_settings_199c,
@@ -132,6 +132,15 @@ class SetResult:
 
     settings: dict[str, str]
     backup: Path
+
+
+def writable_names(model_id: str) -> tuple[str, ...]:
+    """The writable setting names a model's table holds, in table order, for checking names before a meter
+    is opened. Empty for a model with no writable table (the 123), and for a model id this FreeScope has no
+    profile for."""
+    profile = PROFILES.get(model_id)
+    setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
+    return tuple(setup_map.writable) if setup_map is not None else ()
 
 
 @dataclass(frozen=True)
