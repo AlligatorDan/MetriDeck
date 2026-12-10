@@ -151,19 +151,54 @@ def watch(
         return
 
 
-def _restore_backup(meter: FlukeScopeMeter, backup_raw: bytes) -> tuple[bool, str]:
-    """Restore `backup_raw` via `PS` after checking the 199C recording guard."""
-    try:
-        meter._check_not_recording("PS")
-    except RecordingWouldStop:
-        return False, "restore blocked: recording"
-    except (FlukeRejected, DsoError, OSError) as exc:
-        return False, f"restore guard failed: {exc}"
-    try:
-        meter._link.program_setup(backup_raw)
-    except (FlukeRejected, DsoError, OSError) as exc:
-        return False, f"restore failed: {exc}"
-    return True, "ok"
+_RESTORE_ATTEMPTS = 3
+_RESTORE_BACKOFF_S = (1, 2)
+
+
+def _restore_backup(
+    meter: FlukeScopeMeter,
+    backup_raw: bytes,
+    ignored: set[int] | frozenset[int],
+    *,
+    recover_register: int | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str]:
+    """Restore `backup_raw` via `PS`, verify with `QS` read-back, and optionally recover from AUTO."""
+    compare_ignore = set(ignored) | {130, 140}
+    used_rs = False
+    last_reason = ""
+    for attempt in range(_RESTORE_ATTEMPTS):
+        if attempt:
+            sleep(_RESTORE_BACKOFF_S[attempt - 1])
+        try:
+            meter._check_not_recording("PS")
+        except RecordingWouldStop:
+            return False, "restore blocked: recording"
+        except (FlukeRejected, DsoError, OSError) as exc:
+            last_reason = str(exc)
+            continue
+
+        try:
+            if recover_register is not None:
+                present_nodes = {n.id: n.data for n in parse_setup(meter.setup().raw)}
+                if present_nodes.get(115, b"\x00") != b"\x00":
+                    meter.recall_setup(recover_register)
+                    meter.arm()
+                    used_rs = True
+            meter._link.program_setup(backup_raw)
+            readback_raw = meter.setup().raw
+        except (FlukeRejected, DsoError, OSError) as exc:
+            last_reason = str(exc)
+            continue
+
+        diffs = diff_nodes(backup_raw, readback_raw, compare_ignore)
+        if not diffs:
+            if used_rs:
+                return True, f"ok after RS {recover_register} (read back)"
+            return True, "ok (read back)"
+        last_reason = f"read-back differs on nodes {', '.join(str(nid) for nid in diffs)}"
+
+    return False, f"failed after {_RESTORE_ATTEMPTS} attempts: {last_reason}"
 
 
 def write_and_check(
@@ -175,6 +210,7 @@ def write_and_check(
     screenshot: bool = True,
     *,
     forbid: set[int] | frozenset[int] = DEFAULT_FORBID,
+    recover_register: int | None = None,
 ) -> list[dict]:
     """Write each `(label, data)` to `node`, verify read-back and other nodes, and stop on first surprise."""
     if node in forbid:
@@ -261,7 +297,9 @@ def write_and_check(
                 restored = False
                 restore_outcome = "restore interrupted"
                 try:
-                    restored, restore_outcome = _restore_backup(meter, backup_raw)
+                    restored, restore_outcome = _restore_backup(
+                        meter, backup_raw, ignored, recover_register=recover_register
+                    )
                 finally:
                     entry = {
                         "index": idx,
@@ -307,6 +345,16 @@ def _parse_int_set_arg(spec: str) -> set[int]:
         return _parse_int_set(spec)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"invalid node id list {spec!r}: {exc}") from exc
+
+
+def _parse_register_arg(spec: str) -> int:
+    try:
+        reg = int(spec)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid register {spec!r}: {exc}") from exc
+    if not 1 <= reg <= 15:
+        raise argparse.ArgumentTypeError(f"register must be 1..15, got {reg}")
+    return reg
 
 
 def _parse_value_spec(spec: str) -> tuple[str, bytes]:
@@ -367,6 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     write_p.add_argument("--forbid", type=_parse_int_set_arg, default="130,140",
                          help="comma-separated forbidden node ids (default: 130,140)")
     write_p.add_argument("--no-screenshot", action="store_true", help="skip QP screenshot")
+    write_p.add_argument("--recover-register", type=_parse_register_arg, default=None, metavar="N",
+                         help="setup register (1..15) to recall with RS+AT if restore finds AUTO on")
     write_p.add_argument("--yes-write", action="store_true", help="required confirmation to send PS")
 
     args = parser.parse_args(argv)
@@ -412,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
                 ignore=ignore,
                 screenshot=not args.no_screenshot,
                 forbid=forbid,
+                recover_register=args.recover_register,
             )
             if lines and "surprise" in lines[-1]:
                 print(f"stopped on surprise: {lines[-1]['surprise']}", file=sys.stderr)

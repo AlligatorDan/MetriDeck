@@ -343,7 +343,7 @@ def test_write_and_check_recovers_when_readback_fails_after_ps(tmp_path: Path, m
             def failing_readback(*args, **kwargs):
                 nonlocal calls
                 calls += 1
-                if calls >= 2:
+                if calls == 2:
                     raise DsoError("meter stopped answering QS")
                 return real_setup(*args, **kwargs)
 
@@ -742,7 +742,7 @@ def test_write_and_check_recovers_and_reraises_on_keyboard_interrupt(
                 def ki_on_readback(*args, **kwargs):
                     nonlocal qs_calls
                     qs_calls += 1
-                    if qs_calls >= 2:
+                    if qs_calls == 2:
                         raise KeyboardInterrupt
                     return real_setup(*args, **kwargs)
 
@@ -1021,3 +1021,181 @@ def test_write_and_check_success_list_append_failure_does_not_restore(
             meter.close()
     finally:
         svc.stop()
+
+
+def _node_bytes(raw: bytes, node_id: int) -> bytes:
+    return next(n.data for n in parse_setup(raw) if n.id == node_id)
+
+
+def test_restore_reads_back_and_reports_ok():
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_restore_ok")
+        try:
+            orig_setup = port.setup
+            orig_14 = _node_bytes(orig_setup, 14)
+            port.setup = edit_setup(orig_setup, {14: bytes([orig_14[0] ^ 0x01]) + orig_14[1:]})
+            sleeps: list[float] = []
+
+            restored, outcome = mod._restore_backup(meter, orig_setup, set(), sleep=sleeps.append)
+            assert restored is True
+            assert outcome == "ok (read back)"
+            assert sleeps == []
+            assert port.setup == orig_setup
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_restore_read_back_mismatch_is_not_restored():
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_restore_mismatch")
+        try:
+            orig_setup = port.setup
+            orig_nodes = {n.id: n.data for n in parse_setup(orig_setup)}
+            other_node = next(nid for nid in orig_nodes if nid not in (130, 140) and len(orig_nodes[nid]) >= 2)
+            port._PS_BUMP_NODES = (other_node,)
+            sleeps: list[float] = []
+
+            restored, outcome = mod._restore_backup(meter, orig_setup, set(), sleep=sleeps.append)
+            assert restored is False
+            assert len(port.ps_blocks) == 3
+            assert sleeps == [1, 2]
+            assert outcome == f"failed after 3 attempts: read-back differs on nodes {other_node}"
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_restore_retries_a_refused_ps_with_backoff():
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_restore_retry")
+        try:
+            orig_setup = port.setup
+            orig_14 = _node_bytes(orig_setup, 14)
+            port.setup = edit_setup(orig_setup, {14: bytes([orig_14[0] ^ 0x01]) + orig_14[1:]})
+
+            real_command = port._command
+            refuse_ps = True
+
+            def refuse_first_ps(line: str) -> None:
+                nonlocal refuse_ps
+                if line == "PS" and refuse_ps:
+                    refuse_ps = False
+                    port.commands.append(line)
+                    port._acknowledge(2)
+                    return
+                real_command(line)
+
+            port._command = refuse_first_ps
+            sleeps: list[float] = []
+
+            restored, outcome = mod._restore_backup(meter, orig_setup, set(), sleep=sleeps.append)
+            assert restored is True
+            assert outcome == "ok (read back)"
+            assert sleeps == [1]
+            assert port.setup == orig_setup
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_restore_recovers_from_auto_with_recover_register():
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_restore_auto_rs")
+        try:
+            orig_setup = edit_setup(port.setup, {115: b"\x00"})
+            port.stored[15] = orig_setup
+            port.setup = edit_setup(orig_setup, {115: b"\x1f"})
+
+            real_command = port._command
+
+            def refuse_ps_in_auto(line: str) -> None:
+                if line == "PS" and _node_bytes(port.setup, 115) != b"\x00":
+                    port.commands.append(line)
+                    port._acknowledge(2)
+                    return
+                real_command(line)
+
+            port._command = refuse_ps_in_auto
+            port.commands.clear()
+            sleeps: list[float] = []
+
+            restored, outcome = mod._restore_backup(
+                meter, orig_setup, set(), recover_register=15, sleep=sleeps.append
+            )
+            assert restored is True
+            assert outcome == "ok after RS 15 (read back)"
+            assert sleeps == []
+            rs_idx = port.commands.index("RS 15")
+            at_idx = port.commands.index("AT")
+            ps_idx = port.commands.index("PS")
+            assert port.commands.count("RS 15") == 1
+            assert port.commands.count("AT") == 1
+            assert rs_idx < at_idx < ps_idx
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_restore_without_recover_register_never_sends_rs():
+    mod = _load_tool()
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_restore_auto_no_rs")
+        try:
+            orig_setup = edit_setup(port.setup, {115: b"\x00"})
+            port.stored[15] = orig_setup
+            port.setup = edit_setup(orig_setup, {115: b"\x1f"})
+
+            real_command = port._command
+
+            def refuse_ps_in_auto(line: str) -> None:
+                if line == "PS" and _node_bytes(port.setup, 115) != b"\x00":
+                    port.commands.append(line)
+                    port._acknowledge(2)
+                    return
+                real_command(line)
+
+            port._command = refuse_ps_in_auto
+            port.commands.clear()
+            sleeps: list[float] = []
+
+            restored, outcome = mod._restore_backup(
+                meter, orig_setup, set(), recover_register=None, sleep=sleeps.append
+            )
+            assert restored is False
+            assert outcome.startswith("failed after 3 attempts:")
+            assert sleeps == [1, 2]
+            assert not any(cmd.startswith("RS") or cmd == "AT" for cmd in port.commands)
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+@pytest.mark.parametrize("bad_reg", ["0", "16"])
+def test_recover_register_option_is_validated(tmp_path: Path, bad_reg: str):
+    mod = _load_tool()
+    with pytest.raises(SystemExit) as exc:
+        mod.main([
+            "write",
+            "--instrument", "fluke199c",
+            "--out", str(tmp_path / "out"),
+            "--node", "14",
+            "--value", "v1=0100",
+            "--yes-write",
+            "--recover-register", bad_reg,
+        ])
+    assert exc.value.code == 2
