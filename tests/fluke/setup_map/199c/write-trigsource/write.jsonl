@@ -1,0 +1,2 @@
+{"index": 1, "label": "TrigB", "node": 102, "value_hex": "01", "backup": "01_TrigB_backup.fluke-setup.json", "readback": "01_TrigB_readback.bin", "screenshot": "01_TrigB.png", "time": "2026-12-09T21:47:02"}
+{"index": 2, "label": "TrigExt", "node": 102, "value_hex": "02", "backup": "02_TrigExt_backup.fluke-setup.json", "readback": "02_TrigExt_readback.bin", "screenshot": "02_TrigExt.png", "time": "2026-12-09T21:47:27"}

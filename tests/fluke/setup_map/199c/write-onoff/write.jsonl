@@ -1,0 +1,1 @@
+{"index": 1, "label": "A_off", "node": 10, "value_hex": "00 00", "backup": "01_A_off_backup.fluke-setup.json", "readback": "01_A_off_readback.bin", "screenshot": null, "surprise": "node 10 read back 80 00 != written 00 00", "restored": true, "restore_outcome": "ok", "time": "2026-12-09T21:47:37"}

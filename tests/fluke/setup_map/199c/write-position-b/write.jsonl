@@ -1,0 +1,4 @@
+{"index": 1, "label": "Bpos+1000", "node": 23, "value_hex": "03 e8", "backup": "01_Bpos_1000_backup.fluke-setup.json", "readback": "01_Bpos_1000_readback.bin", "screenshot": null, "time": "2026-12-09T20:56:37"}
+{"index": 2, "label": "Bpos-1000", "node": 23, "value_hex": "fc 18", "backup": "02_Bpos-1000_backup.fluke-setup.json", "readback": "02_Bpos-1000_readback.bin", "screenshot": null, "time": "2026-12-09T20:56:44"}
+{"index": 3, "label": "Bpos+250", "node": 23, "value_hex": "00 fa", "backup": "03_Bpos_250_backup.fluke-setup.json", "readback": "03_Bpos_250_readback.bin", "screenshot": null, "time": "2026-12-09T20:56:52"}
+{"index": 4, "label": "Bpos-250", "node": 23, "value_hex": "ff 06", "backup": "04_Bpos-250_backup.fluke-setup.json", "readback": "04_Bpos-250_readback.bin", "screenshot": null, "time": "2026-12-09T20:59:42"}

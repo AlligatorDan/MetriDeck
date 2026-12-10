@@ -1,0 +1,5 @@
+{"index": 1, "label": "TL0", "node": 103, "value_hex": "00 00", "backup": "01_TL0_backup.fluke-setup.json", "readback": "01_TL0_readback.bin", "screenshot": null, "time": "2026-12-09T20:59:50"}
+{"index": 2, "label": "TL+1000", "node": 103, "value_hex": "03 e8", "backup": "02_TL_1000_backup.fluke-setup.json", "readback": "02_TL_1000_readback.bin", "screenshot": null, "time": "2026-12-09T20:59:57"}
+{"index": 3, "label": "TL-1000", "node": 103, "value_hex": "fc 18", "backup": "03_TL-1000_backup.fluke-setup.json", "readback": "03_TL-1000_readback.bin", "screenshot": null, "time": "2026-12-09T21:00:05"}
+{"index": 4, "label": "TL+250_shot", "node": 103, "value_hex": "00 fa", "backup": "04_TL_250_shot_backup.fluke-setup.json", "readback": "04_TL_250_shot_readback.bin", "screenshot": null, "time": "2026-12-09T21:00:12"}
+{"index": 5, "label": "TL+395", "node": 103, "value_hex": "01 8b", "backup": "05_TL_395_backup.fluke-setup.json", "readback": "05_TL_395_readback.bin", "screenshot": null, "time": "2026-12-09T21:00:49"}

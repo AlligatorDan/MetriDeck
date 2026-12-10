@@ -694,10 +694,41 @@ What FreeScope does:
   - node 102 is the trigger source: 00 = A, 01 = B, 02 = Ext;
   - node 51 is reading 1's measurement (above).
 - **Nodes seen but not decoded:** node 113 follows the timebase at −1/6 of the screen, most likely the trigger position (not settled); node 103 is the trigger level and moves under AUTO LEVEL; node 115 holds flag bits that clear one by one as the front panel is changed by hand, probably Connect-and-View; node 140 changes with menu navigation and is not a setting; node 130 is the closing node, which changes on every recall (its text is `Active`); node 81's last byte differs between the live setup and a stored one.
-- **Setting values remotely.** The owner approved one edited setup (18:21 run): `QS` read, node 111 changed from 12e-3 to 24e-4 with its checksum recomputed, and `PS` acknowledged in 2.48 s. The screen then showed 200 µs/div. So the 199C takes an edited setup; the rest of the setup was left as it was. This is not offered in FreeScope: setting individual values remotely is outside this work, and `PS` is sent only by `setup load` of a saved file, as for the other meters.
+- **Setting values remotely.** The owner approved one edited setup (18:21 run): `QS` read, node 111 changed from 12e-3 to 24e-4 with its checksum recomputed, and `PS` acknowledged in 2.48 s. The screen then showed 200 µs/div. So the 199C takes an edited setup; the rest of the setup was left as it was. The full map of writable settings, verified from 2026-12-07 to 2026-12-09, is in [199C-6](#199c-6-writable-settings-verified-on-the-bench-2026-12-07-to-2026-12-09); it corrects the range rule above (the probe was 10:1 in these captures, not 1:1).
 - `AS` (auto set) was run once with the owner's approval and changed nodes 102, 103, 113, 130 and 140. `CM` has never been sent to the 199C, and FreeScope does not manage its memories.
 
 ## 199C-5. Not verified
 
-- On the bench, `GD`, `GL`, `GR`, the keypad, `TA`, `SO`, `CM`, `DS` and `RI` were never sent to the 199C. So FreeScope's power-off and keypad commands are untested on it.
+- On the bench, `GD`, `GL`, `GR`, the keypad, `TA`, `SO`, `CM` and `RI` were never sent to the 199C. So FreeScope's power-off and keypad commands are untested on it. `DS` was sent once on 2026-12-08 with the owner's approval: the default setup is full AUTO (node 115 = 1f, A 500 mV/div at 10:1, 20 µs/div, input B off).
 - Input B as a `QM` source (source 2): the table never named it on the bench.
+
+## 199C-6. Writable settings (verified on the bench, 2026-12-07 to 2026-12-09)
+
+Each value below was written as an edited setup (`QS`, change one node and its checksum, `PS`) by `tools/map_fluke_setup.py write`, then read back with `QS`; the ones marked *screen* were also checked on a `QP` screenshot. Front-panel changes were recorded by `tools/map_fluke_setup.py watch` while the owner changed one thing at a time. The blocks, read-backs and journals are in [`tests/fluke/setup_map/199c`](../tests/fluke/setup_map/199c/), one screenshot per setting in its `shots/` folder. The meter's own encodings are kept: a 5-byte number is a 4-byte signed mantissa and a signed exponent, and the meter stores it **normalized** (trailing zeros of the mantissa removed: −100 µs is `ff ff ff ff fc`, not `ff ff ff 9c fa`). A write in another form reads back in the normalized one.
+
+### AUTO, refusals and the way out
+
+- **AUTO blocks writes.** While AUTO is on (`IS` bit 8 "AutoRanging", node 115 not 0; 1f is full AUTO / Connect-and-View, 18 the owner's earlier AUTO state), the meter refuses with acknowledge 2 ("not valid in the meter's present state") any `PS` that differs from its present setup. An identical setup is accepted. This was the cause of the refusals on 2026-12-07.
+- **An invalid setup is not refused: it puts the meter in full AUTO.** An out-of-range value (A 10 mV or 2 kV, timebase 2 ns or 10 s, a trigger position too far for the timebase, position ±1500, input A off) is acknowledged, and the meter then reads back in full AUTO (115 = 1f, A 5 V/div, 20 ms/div). A probe code that does not exist is different: the probe falls back to 1:1 (code 02) and AUTO stays off.
+- **Turning AUTO off remotely.** `DS` sets full AUTO, and the protocol has no key-press command (`GL` / `GR` only lock and unlock the keypad). `RS n` of a register that holds a setup stored with AUTO off does turn it off: `SS 15` (manual setup) → `DS` (AUTO) → `RS 15` + `AT` gave back the manual setup byte for byte, and edited setups were accepted again. Register 15 on the bench meter holds the owner's manual setup for this. Restoring a backup by `PS` after a fall into AUTO was accepted in most cases on 2026-12-09, and refused in two; `RS 15` + `AT` then `PS` of the backup recovered both.
+- **One-off refusals with AUTO off.** About one `PS` in twenty was refused with acknowledge 2 though AUTO was off (and once `RS 15` with acknowledge 1, "wrong parameter data format"); the same command was accepted on the next try. A refused edited setup leaves the meter unchanged (`QS` diff). Anything that writes a setup has to re-read and retry.
+- **Dependent nodes.** Node 81's last byte changes 00 → 44 after a range write, and node 107's number changed from 80 µs to 100 µs by itself at 5 ms/div and slower. Neither was written; read-back checks ignore them, with 130 (closing node, changes on every `PS`) and 140 (menu state).
+- `QS 1`–`QS 15` (stored setups) were refused with "invalid number of parameters" on 2026-12-08, though `QS 1` and `QS 15` answered on 2026-12-05. Not investigated; `SS` and `RS` worked.
+
+### The settings
+
+| Setting | Node | Encoding | Verified |
+| --- | --- | --- | --- |
+| Input on | 10 (A), 20 (B), byte 0 | bit 0x80 = on | B on (front panel). **A off is invalid** (full AUTO). |
+| Coupling | 10 / 20, byte 0 | bit 0x40 = AC, clear = DC | A and B, *screen* ("A~50mV" vs "A=50mV"). The meter itself set A back to DC when the owner switched readings on. |
+| Probe | 11 (A), 21 (B) | code | A, *screen* (V/div shown at a fixed range node): voltage 02 1:1, 03 10:1, 10 20:1, 04 100:1, 11 200:1, 05 1000:1; current 15 100 V/A, 14 10 V/A, 0b 1 V/A, 0c 400 mV/A, 0a 100 mV/A, 09 10 mV/A, 08 1 mV/A, 13 0.1 mV/A; temperature 0e 1 mV/°C, 0f 1 mV/°F (0e also moved position and trigger level). Invalid: 00, 01, 06, 07, 0d, 12, 16–20. B's codes are assumed the same. |
+| Range | 14 (A), 24 (B) | 5-byte number = 0.8 × V/div **at 10:1**, so 8 × the V/div shown at 1:1; the number does not change with the probe | A and B 20 mV … 1 kV per div at 10:1 (2 mV … 100 V at 1:1) in 1-2-5 steps, A *screen*. 10 mV and 2 kV are invalid. |
+| Position | 13 (A), 23 (B) | 2-byte signed, 250 per division (one front-panel press = 10) | A −1000 … +1000 (±4 div), *screen* (marker 10 px per 100, grid 25 px per div); B −1000, +250, +1000. ±1500 is invalid. A written position does not move the trigger level; the front panel does. |
+| Timebase | 111 | 5-byte number = 12 × s/div (seconds per screen) | 5 ns … 5 s per div in 1-2-5 steps, *screen* at 5 ns, 5 s, 50 µs. 2 ns and 10 s are invalid. |
+| Trigger source | 102 | 00 A, 01 B, 02 Ext | All three, *screen* ("Trig: Ext"). |
+| Trigger slope | 109 | 80 rising, 00 falling | Front panel. |
+| Trigger mode | 105, byte 0 | 00 free run, 01 on trigger, 02 single shot | Front panel. Single shot also sets 114 = 80 (HOLD) and 107 byte 1 02 → 01, and moved the trigger level; going back clears them. |
+| Trigger level | 103 | 2-byte signed, 250 per division from the source trace's zero | −1000 … +1000, *screen* (+250 = one division above A's zero). |
+| Trigger position | 113 | 5-byte number, seconds; negative moves the trigger point right (more pre-trigger) | At 50 µs/div: −12 div (−600 µs) … +1000 div (+50 ms), *screen*. −13 div and +10000 div are invalid. **The limit is in divisions of the present timebase:** −44 µs at 2 µs/div (−22 div) is invalid. A timebase change has to bring 113 into range in the same setup. |
+| Reading 1 / 2 | 51 / 52 | byte 0 bit 0x80 = on; byte 1 source (01 A, 02 B); byte 2 kind; bytes 3–4 sub-options | Front panel: kinds 03 V AC+DC rms, 02 V AC, 20 V AC PWM, 04 V peak-to-peak, 0b Hz (sub-options 0a 08; the others 01 01). Rise time is a cursor reading: node 55 = 01 turns cursors on, node 70 changes, and the readings turn off. Other kinds not mapped. |
+| AUTO | 115 | 00 off, 1f full AUTO | Read only: see above. |
