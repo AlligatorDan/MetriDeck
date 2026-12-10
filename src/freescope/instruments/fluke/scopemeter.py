@@ -1069,7 +1069,9 @@ class FlukeScopeMeter:
                 # An RPC deadline drops the connection. A timeout returned by the meter leaves it usable.
                 meter_timeout = isinstance(err, ScopeTimeout) and self.service_lost is None
                 if isinstance(err, ProtocolError) or meter_timeout:
-                    raise FlukeError(f"{context} ({err}); backup: {backup_path}") from err
+                    wrapped = FlukeError(f"{context} ({err}); backup: {backup_path}")
+                    wrapped.backup = backup_path  # type: ignore[attr-defined]
+                    raise wrapped from err
                 with contextlib.suppress(AttributeError):
                     err.backup = backup_path  # type: ignore[attr-defined]
                 raise err

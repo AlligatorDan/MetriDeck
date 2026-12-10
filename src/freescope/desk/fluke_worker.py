@@ -644,16 +644,27 @@ class FlukeWorker(QObject):
         dropped, and the outage is still reported once. A write an override aborted while it waited for
         the lock still answers with `settings_write_failed("the write was not sent: <reason>", write_id)`
         (R7-8, N3), so the panel can reset from it instead of draining abandoned edits later."""
+        backup = getattr(e, "backup", None)      # the driver attaches the path it wrote, whatever branch runs
         if isinstance(e, Cancelled) or self._stopping.is_set():
-            # R7-11: terminal write outcomes are never suppressed, even during shutdown.
-            self.settings_write_failed.emit(
-                "the write was not sent: the worker is closing", write_id)
+            # R7-11 / N8: terminal write outcomes are never suppressed, even during shutdown.
+            # Before backup/PS, nothing was sent; once a backup exists (or programming started),
+            # the outcome is uncertain and keeps the backup path (R7-7).
+            if backup is not None:
+                reason = (_explain(e) if isinstance(e, (DsoError, ValueError, TypeError))
+                          else (str(e) or "the worker is closing"))
+                text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
+                if str(backup) not in text:
+                    text = f"{text}; backup: {backup}"
+                self.settings_write_failed.emit(text, write_id)
+            else:
+                self.settings_write_failed.emit(
+                    "the write was not sent: the worker is closing", write_id)
             return
         with self._state_lock:
             overridden_wait = self._overridden_wait
             if overridden_wait:
                 self._overridden_wait = False
-        if overridden_wait and is_outage(e):
+        if overridden_wait and is_outage(e) and backup is None:
             # Override aborted a blocked lock wait on the I/O connection: the write was never sent, and
             # R7-8 says even that ends in the write's own terminal outcome, carrying its id.
             with self._state_lock:
@@ -678,7 +689,6 @@ class FlukeWorker(QObject):
         else:
             log.exception("fluke settings write failed")
             text = f"{type(e).__name__}: {e}"
-        backup = getattr(e, "backup", None)      # the driver attaches the path it wrote, whatever branch runs
         if backup is not None and str(backup) not in text:   # I4: the path, not the word "backup", decides
             text = f"{text}; backup: {backup}"
         self.settings_write_failed.emit(text, write_id)

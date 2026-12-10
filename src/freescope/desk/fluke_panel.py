@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QForm
 from ..instruments.fluke.scopemeter import HELD_MESSAGE, writable_choices
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import active_channels
+from ..instruments.fluke.units import _VOLT_UNITS, _eng
 from ..instruments.fluke.writable import format_divs, parse_unit_value
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig
@@ -216,6 +217,7 @@ class FlukePanel(QWidget):
                                                         # terminal outcome comes back tagged with it
         self._write_failure = ""                        # a failed write's words, kept through its recovery read
         self._form_error = ""                           # a typed value the form refused, in the status row
+        self._form_readback: dict[str, str] = {}        # last read-back text per field, kept separate from e.shown
         self._settings_paused = False
         self._pending_settings: dict[str, tuple[str, QWidget, bool]] = {}  # name -> (intent, widget, picked)
         self._sent_settings: dict[str, str] = {}       # what the running write sent, for the read-back flash
@@ -1259,6 +1261,16 @@ class FlukePanel(QWidget):
             widget.lineEdit().setFocus()
             widget.lineEdit().selectAll()
 
+    def _refuse_field(self, widget, name: str, text: str, exc: ValueError) -> None:
+        """Refuse invalid typed text; if the field was cleared, drop any queued edit and restore its last read-back."""
+        if not text:
+            self._pending_settings.pop(name, None)
+            readback = self._form_readback.get(name, "")
+            if readback:
+                widget.setText(readback)
+                widget.shown = readback
+        self._refuse(widget, str(exc))
+
     def _pick(self, name: str, intent: str, widget, *, picked: bool = False) -> None:
         """One pick or typed intent: sent at once when no write is inflight, else merged into `_pending`
         as a display intent (R7-8, R7-9) and resolved against the latest read-back when dispatched."""
@@ -1266,6 +1278,7 @@ class FlukePanel(QWidget):
         self._write_failure = ""
         if self._inflight is not None:
             self._pending_settings[name] = (intent, widget, picked)
+            self._paint_status_row()
             return
         changes, widgets = self._resolve_batch({name: (intent, widget, picked)})
         if changes:
@@ -1368,35 +1381,46 @@ class FlukePanel(QWidget):
                 changes["Trigger position"] = canonical
                 widgets["Trigger position"] = widget
 
-        # 3. Ranges, using the batch's resulting probe (R7-12)
-        fresh = writable_choices(self.config.model, effective)
-        effective_choices = fresh if fresh else self._writable
-        resulting_vdiv: dict[str, Decimal | None] = {}
+        # 3. Ranges, using the batch's resulting probe (R7-12):
+        # (a) For each input, compute the probe-scaled baseline V/div.
+        baseline_vdiv: dict[str, Decimal | None] = {}
+        resulting_settings = dict(effective)
         for letter in ("A", "B"):
             name = f"{letter} range"
+            base_vdiv = self._choice_decimal(self._settings.get(name, ""), "V")
+            old_f = self._probe_factor(self._settings.get(f"{letter} probe", ""))
+            new_f = self._probe_factor(effective.get(f"{letter} probe", ""))
+            if base_vdiv is not None and old_f is not None and new_f is not None and new_f != old_f:
+                try:
+                    scaled = base_vdiv * new_f / old_f
+                except DecimalException:
+                    scaled = base_vdiv
+            else:
+                scaled = base_vdiv
+            baseline_vdiv[letter] = scaled
+            # (b) Build resulting_settings with the pending probes and those scaled baselines.
+            if scaled is not None and scaled != base_vdiv:
+                resulting_settings[name] = _eng(scaled, _VOLT_UNITS) + "/div"
+
+        # (c) Call writable_choices with resulting_settings.
+        fresh = writable_choices(self.config.model, resulting_settings)
+        effective_choices = fresh if fresh else self._writable
+
+        # (d) Resolve any range pick against those choices; only a resolved pick overwrites the baseline.
+        resulting_vdiv: dict[str, Decimal | None] = dict(baseline_vdiv)
+        for letter in ("A", "B"):
+            name = f"{letter} range"
+            choices = effective_choices.get(name, ())
+            if baseline_vdiv[letter] is not None:
+                matched = next((c for c in choices if self._choice_decimal(c, "V") == baseline_vdiv[letter]), None)
+                if matched is not None:
+                    resulting_settings[name] = matched
             if name not in pending:
-                base_vdiv = self._choice_decimal(self._settings.get(name, ""), "V")
-                old_f = self._probe_factor(self._settings.get(f"{letter} probe", ""))
-                new_f = self._probe_factor(effective.get(f"{letter} probe", ""))
-                if base_vdiv is not None and old_f is not None and new_f is not None and new_f != old_f:
-                    try:
-                        scaled = base_vdiv * (new_f / old_f)
-                    except DecimalException:
-                        scaled = base_vdiv
-                    resulting_vdiv[letter] = scaled
-                    choices = effective_choices.get(name, ())
-                    matched = next((c for c in choices if self._choice_decimal(c, "V") == scaled), None)
-                    if matched is not None:
-                        effective[name] = matched
-                else:
-                    resulting_vdiv[letter] = self._choice_decimal(effective.get(name, ""), "V")
                 continue
 
             intent, widget, picked = pending[name]
-            choices = effective_choices.get(name, ())
             if not choices:
                 dropped.append(f"{name}: the meter has not said which steps it offers yet")
-                resulting_vdiv[letter] = self._choice_decimal(effective.get(name, ""), "V")
                 continue
             try:
                 step_map = [(self._choice_decimal(c, "V"), c) for c in choices]
@@ -1407,7 +1431,6 @@ class FlukePanel(QWidget):
                     if canonical is None:
                         dropped.append(f"{name} {intent!r} is not a verified choice at probe "
                                        f"{effective.get(f'{letter} probe', '')}")
-                        resulting_vdiv[letter] = self._choice_decimal(effective.get(name, ""), "V")
                         continue
                     resolved_val = val
                 else:
@@ -1415,8 +1438,8 @@ class FlukePanel(QWidget):
                     canonical = next(c for d, c in step_map if d == resolved_val)
             except (ValueError, DecimalException, StopIteration) as exc:
                 dropped.append(f"{name}: {exc}")
-                resulting_vdiv[letter] = self._choice_decimal(effective.get(name, ""), "V")
                 continue
+            resulting_settings[name] = canonical
             effective[name] = canonical
             changes[name] = canonical
             widgets[name] = widget
@@ -1438,7 +1461,7 @@ class FlukePanel(QWidget):
             else:
                 volts_per_div = resulting_vdiv.get(src)
                 if volts_per_div is None:
-                    volts_per_div = self._choice_decimal(effective.get(f"{src} range", ""), "V")
+                    volts_per_div = self._choice_decimal(resulting_settings.get(f"{src} range", ""), "V")
                 if volts_per_div is None or volts_per_div == 0:
                     dropped.append(f"Trigger level {intent!r} could not be converted (unknown {src} V/div)")
                 else:
@@ -1505,9 +1528,7 @@ class FlukePanel(QWidget):
         try:
             setup_form.parse_field(text, unit)
         except ValueError as exc:
-            if not text and e.shown:
-                e.setText(e.shown)
-            self._refuse(e, str(exc))
+            self._refuse_field(e, name, text, exc)
             return
         if not self._writable.get(name, ()):
             self._refuse(e, f"the meter has not said which {name} it offers yet")
@@ -1523,9 +1544,7 @@ class FlukePanel(QWidget):
         try:
             setup_form.parse_field(text, "div", grid=DIV_GRID)
         except ValueError as exc:
-            if not text and e.shown:
-                e.setText(e.shown)
-            self._refuse(e, str(exc))
+            self._refuse_field(e, name, text, exc)
             return
         e.shown = text
         self._pick(name, text, e, picked=getattr(e, "picked", False))
@@ -1539,9 +1558,7 @@ class FlukePanel(QWidget):
         try:
             setup_form.parse_field(text, "V")
         except ValueError as exc:
-            if not text and e.shown:
-                e.setText(e.shown)
-            self._refuse(e, str(exc))
+            self._refuse_field(e, "Trigger level", text, exc)
             return
         if self._inflight is None and self._settings.get("Trigger source", "A") not in ("A", "B"):
             self._refuse(e, f"the trigger source is {self._settings.get('Trigger source', 'A')}, so the meter "
@@ -1589,7 +1606,9 @@ class FlukePanel(QWidget):
                         self._set_step(widget, float(Decimal(value.removesuffix(" div").strip()) * volts))
             except (ValueError, ArithmeticError):
                 continue                      # a value the meter would not decode: the field keeps what it had
-            widget.shown = widget.text() if hasattr(widget, "text") else widget.currentText()
+            shown_text = widget.text() if hasattr(widget, "text") else widget.currentText()
+            widget.shown = shown_text
+            self._form_readback[name] = shown_text
             if name in sent:
                 ok = value == sent[name]
                 self._flash_widget(widget, ok, "" if ok else
@@ -1743,7 +1762,8 @@ class FlukePanel(QWidget):
         elif self._saving:
             self.status_row.show_busy("Saving capture…")
         elif self._inflight is not None:
-            self.status_row.show_busy(SENDING_SETUP)
+            text = f"{SENDING_SETUP} — {self._form_error}" if self._form_error else SENDING_SETUP
+            self.status_row.show_busy(text)
         elif self._write_failure:
             self.status_row.show_error(self._write_failure)  # I4/R7-7: pinned over "Working…" through recovery
         elif self._busy:

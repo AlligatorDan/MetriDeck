@@ -197,6 +197,10 @@ def test_parse_field_rejects_wrong_unit_non_finite_and_garbage(text, unit):
     ("1e9999999999 V", "V", None),
     ("1e7 V", "V", None),
     ("-2e6 V", "V", None),
+    ("1000000.00000000000000000000001 V", "V", None),
+    ("-1000000.00000000000000000000001 V", "V", None),
+    ("0.99999999999999999999999999999e-12 V", "V", None),
+    ("-0.99999999999999999999999999999e-12 V", "V", None),
     ("1e-13 V", "V", None),
     ("1e-4 nV", "V", None),
     ("1e4 kV", "V", None),
@@ -214,7 +218,9 @@ def test_parse_field_catches_decimal_exceptions_and_enforces_range(text, unit, g
     ("0 div", "div", Decimal("0")),
     ("0.0 mV", "V", Decimal("0")),
     ("1e6 V", "V", Decimal("1e6")),
+    ("-1e6 V", "V", Decimal("-1e6")),
     ("1e-12 V", "V", Decimal("1e-12")),
+    ("-1e-12 V", "V", Decimal("-1e-12")),
 ])
 def test_parse_field_allows_exact_zero_and_boundary_magnitudes(text, unit, expected):
     """R7-13: exact zero and boundary values [1e-12, 1e6] are accepted."""

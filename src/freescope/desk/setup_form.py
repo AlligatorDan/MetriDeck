@@ -69,7 +69,7 @@ def parse_field(text: str, unit: str, steps=None, grid=None) -> Decimal:
 
     try:
         if val != 0:
-            abs_val = abs(val)
+            abs_val = val.copy_abs()
             if abs_val > _MAX_MAG / scale or abs_val < _MIN_MAG / scale:
                 raise ValueError(f"{raw!r} is outside the allowed range")
         if scale != 1:

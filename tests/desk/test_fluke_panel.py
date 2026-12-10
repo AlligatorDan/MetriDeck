@@ -2206,3 +2206,45 @@ def test_cleared_vdiv_field_is_refused_and_restored(qtbot, library):
     assert after == before
     assert vdiv.text() == "500 mV"
     assert panel.status_row.label.text() != ""
+
+
+def test_rejected_range_pick_leaves_probe_scaled_baseline_for_level_n5(qtbot, library):
+    """I3/N5: start at 500 mV/div, 1:1. Queue A probe 10:1, the A range list choice 2 mV, and Level 1 V.
+    The invalid range pick is dropped, A probe and '+0.20 div' are sent, and the status row says why."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")                 # write 1 inflight
+    pick(panel.form_controls["A probe"], "10")                    # pending probe -> 10:1 (500 mV * 10 = 5 V/div)
+    pick(panel.form_controls["A range"], "2 mV")                  # list pick invalid at 10:1 -> dropped
+    type_step(panel.form_controls["Trigger level"], "1 V")        # Level 1 V at scaled baseline 5 V/div -> +0.20 div
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2
+    assert "('A probe', '10:1')" in sets[1]
+    assert "('Trigger level', '+0.20 div')" in sets[1]
+    assert "A range" not in sets[1]
+    assert "A range" in panel.status_row.label.text()
+    worker.settings_written.emit(
+        dict(SETTINGS_199C, **{"B coupling": "AC", "A probe": "10:1", "A range": "5 V/div",
+                             "Trigger level": "+0.20 div"}),
+        "backup", 2,
+    )
+    assert "A range" in panel.status_row.label.text()
+
+
+def test_cleared_vdiv_during_write_restores_readback_drops_pending_and_shows_refusal(qtbot, library):
+    """I5: queue A V/div 1 V behind a B coupling write, then clear A V/div. The field restores the last
+    read-back (500 mV), the refusal is visible in the status row while the write runs, and no A range
+    change is sent when the first write finishes."""
+    panel, worker = build_199c(qtbot, library)
+    vdiv = panel.form_controls["A range"]
+    assert vdiv.text() == "500 mV"
+    pick(panel.form_controls["B coupling"], "AC")                 # write 1 inflight
+    type_step(vdiv, "1 V")                                        # queue A range 1 V
+    type_step(vdiv, "")                                           # clear A range during write
+    assert vdiv.text() == "500 mV"
+    assert "Enter a number" in panel.status_row.label.text()
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 1
+    assert vdiv.text() == "500 mV"
+    assert "Enter a number" in panel.status_row.label.text()

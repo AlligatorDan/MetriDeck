@@ -1126,8 +1126,8 @@ def test_a_backup_word_without_the_path_still_gets_the_path_appended(qtbot, work
 
 
 def test_write_interrupted_by_shutdown_emits_one_outcome(qtbot, workers, tmp_path):
-    """R7-11 (N4): a write interrupted while shutdown() is closing the worker still emits its single
-    terminal outcome (`settings_write_failed`) instead of being dropped by `_emit`."""
+    """R7-11 / N8: a write interrupted after backup / during program_setup emits its single terminal
+    outcome (`settings_write_failed`) saying the outcome is uncertain and naming the backup path."""
     entered = threading.Event()
     release = threading.Event()
     meter = meter_199c(MANUAL_199C_RAW)
@@ -1155,8 +1155,46 @@ def test_write_interrupted_by_shutdown_emits_one_outcome(qtbot, workers, tmp_pat
     until(qtbot, lambda: rec.args("settings_write_failed"))
     assert rec.args("settings_written") == []
     (text, wid), = rec.args("settings_write_failed")
+    backups = list(tmp_path.rglob("*.fluke-setup.json"))
+    assert len(backups) == 1
     assert wid == 7
+    assert "uncertain" in text
+    assert "not sent" not in text
+    assert f"backup: {backups[0]}" in text
+
+
+def test_write_interrupted_before_backup_says_not_sent(qtbot, workers, tmp_path):
+    """N8 / R7-11: a write interrupted before any backup or PS is sent still emits 'the write was not sent'."""
+    entered = threading.Event()
+    release = threading.Event()
+    meter = meter_199c(MANUAL_199C_RAW)
+    real_setup = meter.setup
+
+    def blocked_pre_setup():
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("timed out")
+        raise Cancelled("aborted by shutdown")
+
+    meter.setup = blocked_pre_setup
+    real_abort = meter.abort
+
+    def abort_and_release():
+        release.set()
+        real_abort()
+
+    meter.abort = abort_and_release
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_settings.emit({"A probe": "10:1"}, 8)
+    assert entered.wait(10), "write never reached pre-write setup"
+    assert worker.shutdown(10.0) is True
+    until(qtbot, lambda: rec.args("settings_write_failed"))
+    assert rec.args("settings_written") == []
+    (text, wid), = rec.args("settings_write_failed")
+    assert wid == 8
     assert text == "the write was not sent: the worker is closing"
+    assert list(tmp_path.rglob("*.fluke-setup.json")) == []
 
 
 def test_set_settings_after_shutdown_emits_one_outcome(qtbot, workers, tmp_path):
