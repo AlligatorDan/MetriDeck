@@ -210,6 +210,24 @@ def test_set_refuses_unverified_value_and_sends_nothing(tmp_path):
         svc.stop()
 
 
+def test_set_refuses_empty_changes_before_any_traffic(tmp_path):
+    """Fix round 1 I1: an empty `changes` dict is refused with a ValueError before any traffic - no hold,
+    no setup read, no PS - so no caller can write the setup back unchanged by accident."""
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_empty_changes")
+        try:
+            port.log.clear()
+            with pytest.raises(ValueError, match="at least one"):
+                meter.set_settings({}, backup_dir=tmp_path)
+            assert port.log == []                     # nothing was sent, not even a read
+            assert list(tmp_path.iterdir()) == []     # and no backup was written
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
 def test_set_refused_while_auto(tmp_path):
     # qs_scope_200us.bin has node 115 != 00 (AUTO on)
     svc, port = _start_service_for_199c("scope")

@@ -976,6 +976,8 @@ class FlukeScopeMeter:
         """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""
         if backup_dir is None:
             raise FlukeError("a backup directory is required before writing settings")
+        if not changes:
+            raise ValueError("no settings given: name at least one setting to change")
         setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         if setup_map is None or not setup_map.writable:
             raise FlukeError(f"writing settings is not yet supported for {self.display_name}")

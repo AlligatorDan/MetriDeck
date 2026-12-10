@@ -615,16 +615,23 @@ def _direct_meter_for(profile: FlukeProfile, entry: InstrumentConfig | None, por
 
 
 def _open(ctx: click.Context) -> Fluke123:
-    """The meter of a `fluke` command."""
+    """The meter of a `fluke` command. The id its backup folder is filed under is left on the context here,
+    from the target this opener resolved - the service's instrument, the simulated meter, or the registry
+    entry's port and the model's profile for a direct open - so nothing reads the registry a second time
+    after the meter is open (review I7)."""
     _refuse_fake_of_other_model(ctx)
     if ctx.obj["fluke_fake"]:
+        ctx.obj["fluke_backup_ident"] = _MODEL
         return Fluke123.open(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
     instrument = _service_instrument(ctx)
     if instrument is not None:
+        ctx.obj["fluke_backup_ident"] = instrument.id
         return _connect(ctx, instrument)
     profile = _named_fluke_profile(ctx)
     entry = _registry_entry(ctx)                            # read once: the port and the profile are its own
-    return _direct_meter_for(profile, entry, _direct_port(ctx, entry))
+    port = _direct_port(ctx, entry)
+    ctx.obj["fluke_backup_ident"] = f"{profile.model_id}-{port}"
+    return _direct_meter_for(profile, entry, port)
 
 
 def _log_meter(ctx: click.Context) -> Fluke123:
@@ -1117,30 +1124,35 @@ def _settings_model_id(ctx: click.Context) -> str:
 
 def _settings_backup_dir(ctx: click.Context) -> Path:
     """`<captures_dir>/setup-backups/<instrument id>`: the desk config's captures folder, as `log` takes
-    its log folder, under the id the meter is reached by - the instrument list's id through the service,
-    and `<model id>-<port>` for a meter opened directly."""
+    its log folder, under the id `_open` left on the context when it opened the meter - the instrument
+    list's id through the service, the simulated meter's own id, and `<model id>-<port>` for a meter
+    opened directly, from the same resolved target the opener used (review I7), never a second look at
+    the registry."""
     from .desk.config import DeskConfig        # the captures folder, as `log` takes its log folder
-    if ctx.obj["fluke_direct"]:
-        ident = f"{_named_fluke_profile(ctx).model_id}-{_direct_port(ctx, _registry_entry(ctx))}"
-    elif ctx.obj["fluke_fake"]:
-        ident = _MODEL
-    else:
-        instrument = _service_instrument(ctx)
-        ident = instrument.id if instrument is not None else _MODEL
+    ident = ctx.obj.get("fluke_backup_ident") or _MODEL    # `set` always opens through `_open` first
     return DeskConfig.load().captures_dir / "setup-backups" / ident
 
 
 def _check_set(ctx: click.Context, kwargs) -> None:
-    """`set`'s NAME VALUE pairs, checked before the meter is opened and nothing is sent: an even count,
-    and names the model's table holds. Refused with a ValueError, as every refusal here is (exit 2)."""
+    """`set`'s NAME VALUE pairs, checked before the meter is opened and nothing is sent: at least one
+    complete pair, no name given twice, and names the model's table holds. Refused with a ValueError, as
+    every refusal here is (exit 2)."""
     pairs = kwargs["pairs"]
+    if not pairs:
+        raise ValueError("settings are given as NAME VALUE pairs, and none were given (for example: "
+                         "freescope-cli fluke set 'Trigger source' B)")
     if len(pairs) % 2:
         raise ValueError(f"settings are given as NAME VALUE pairs, and {len(pairs)} arguments is not a "
                          f"pair (for example: freescope-cli fluke set 'Trigger source' B)")
+    given = list(pairs[0::2])
+    duplicates = [name for name in dict.fromkeys(given) if given.count(name) > 1]
+    if duplicates:
+        raise ValueError(f"setting(s) given more than once: {', '.join(duplicates)}; give one value for "
+                         f"each setting (for example: freescope-cli fluke set 'Trigger source' B)")
     names = writable_names(_settings_model_id(ctx))
     if not names:
         raise ValueError(_NO_WRITABLE)
-    unknown = [name for name in dict.fromkeys(pairs[0::2]) if name not in names]
+    unknown = [name for name in dict.fromkeys(given) if name not in names]
     if unknown:
         raise ValueError(f"unknown or read-only setting(s): {', '.join(unknown)}; the settings of this "
                          f"meter are: {', '.join(names)}")
