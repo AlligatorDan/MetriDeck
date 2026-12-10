@@ -5,7 +5,7 @@ import copy
 import re
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QScrollArea,
                                QSplitter, QStackedWidget, QVBoxLayout, QWidget)
@@ -23,6 +23,8 @@ from .math_keeper import MathKeeper
 from .plot import WaveformView
 from . import colours
 from .quantities import eng, parse_typed, points as points_text
+from .setup_form import (FLASH_MS, _DIFF_STYLE, _OK_STYLE, NoWheelCombo, StepCombo, combo, edit, flash,
+                         titled, tone_label)  # noqa: F401 - the shared helpers, re-exported: the Hantek's tests import them
 
 CLIENT = "FreeScope"
 BYTES_PER_S = 26_000
@@ -33,9 +35,6 @@ WAITING = "Waiting for the scope (it is finishing another job, e.g. reading the 
 ONE_CHANNEL = "8 M is one channel only"
 READING = "Reading the settings from the scope (about 5 s)…"
 SENDING = "Sending the change to the scope…"
-FLASH_MS = 1500
-_OK_STYLE = "background-color: rgba(60, 180, 75, 90);"
-_DIFF_STYLE = "background-color: rgba(245, 166, 35, 110);"
 SAVE_WAIT_MS = 60_000                       # a save is compressing a record: the window waits this long
 SLOPES = ("rise", "fall", "either")
 SWEEPS = ("auto", "normal", "single")
@@ -84,62 +83,6 @@ def step_values(kind: str, probe: float = 1.0) -> tuple[float, ...]:
     if kind == "vdiv":
         return tuple(round(v * probe, 12) for v in hw.CH_SCALES_1X)
     return hw.TIMEBASES
-
-
-class NoWheelCombo(QComboBox):
-    """The mouse wheel changes the value only when the box has focus: scrolling the panel past a combo box never
-    changes a scope setting by accident."""
-
-    def __init__(self, *a, **k) -> None:
-        super().__init__(*a, **k)
-        self.setFocusPolicy(Qt.StrongFocus)          # the wheel does not give it focus either
-
-    def wheelEvent(self, e) -> None:
-        if self.hasFocus():
-            super().wheelEvent(e)
-        else:
-            e.ignore()
-
-
-class StepCombo(NoWheelCombo):
-    """An editable list of 1-2-5 steps with units ('500 mV'); a typed value is allowed too. The mouse wheel
-    steps only when the list has focus (scrolling the panel never changes a setting by accident)."""
-
-    def __init__(self, unit: str, values) -> None:
-        super().__init__()
-        self.unit = unit
-        self.setEditable(True)
-        self.setInsertPolicy(QComboBox.NoInsert)
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.set_values(values)
-        self.setCurrentIndex(-1)
-        self.lineEdit().setPlaceholderText("")
-
-    def set_values(self, values) -> None:
-        text = self.currentText()
-        self.blockSignals(True)
-        self.clear()
-        for v in values:
-            self.addItem(eng(v, self.unit), v)
-        self.setEditText(text)
-        self.blockSignals(False)
-
-    def value_text(self) -> str:
-        """The text with the unit removed, for parse_eng ('500 mV' -> '500m')."""
-        t = self.currentText().strip().replace("µ", "u")
-        if self.unit and t.endswith(self.unit):
-            t = t[: -len(self.unit)]
-        return t.strip()
-
-    def text(self) -> str:                          # the same interface as a QLineEdit for populate/tests
-        return self.currentText()
-
-    def setText(self, text: str) -> None:
-        i = self.findText(text)
-        if i >= 0:
-            self.setCurrentIndex(i)
-        else:
-            self.setEditText(text)
 
 
 def _truthy(v) -> bool:
@@ -378,8 +321,8 @@ class CaptureTab(QWidget):
         pl = QVBoxLayout(self.settings_box)
         pl.setContentsMargins(0, 0, 0, 0)
         for n in (1, 2):
-            box, form = QGroupBox(f"CH{n}"), QFormLayout()
-            self._titled.append((box, f"ch{n}"))
+            box, form = QGroupBox(), QFormLayout()
+            self._titled_box(box, f"CH{n}", f"ch{n}")
             box.setLayout(form)
             cb = self.ch_boxes[n] = QCheckBox("On")
             cb.setChecked(n == 1)
@@ -420,8 +363,8 @@ class CaptureTab(QWidget):
         settings_widgets += [self.timebase_edit, self.source_combo, self.level_edit, self.slope_combo,
                              self.sweep_combo, self.more_button]
         pl.addWidget(box)
-        box, form = QGroupBox("Generator"), QFormLayout()
-        self._titled.append((box, "gen"))
+        box, form = QGroupBox(), QFormLayout()
+        self._titled_box(box, "Generator", "gen")
         box.setLayout(form)
         self.gen_on = QCheckBox("Output on")
         self.gen_on.clicked.connect(lambda on: self._send("gen", enabled=bool(on)))
@@ -550,20 +493,7 @@ class CaptureTab(QWidget):
     # ---- widget helpers -------------------------------------------------------------------
     def _edit(self, form: QFormLayout, label: str, send, unit: str = "", steps=None):
         """A field sent to the scope when Enter is pressed, a step is picked, or focus leaves it changed."""
-        if steps is not None:
-            e = StepCombo(unit, steps)
-            e.editingFinished = e.lineEdit().editingFinished        # the QLineEdit interface (tests, callers)
-            e.lineEdit().editingFinished.connect(lambda: self._commit(e, send))
-            e.activated.connect(lambda _i: self._commit(e, send))
-        else:
-            e = QLineEdit()
-            e.unit = unit
-            e.editingFinished.connect(lambda: self._commit(e, send))
-            if unit:
-                e.setPlaceholderText(unit)
-        e.shown = ""                                # the text last shown from the scope (or sent)
-        form.addRow(label, e)
-        return e
+        return edit(form, label, unit=unit, steps=steps, commit=lambda e: self._commit(e, send))
 
     def _commit(self, e, send) -> None:
         text = e.text().strip()
@@ -577,11 +507,7 @@ class CaptureTab(QWidget):
         send(text)
 
     def _flash(self, w, ok: bool, tip: str = "") -> None:
-        """Briefly colour a field after the read-back: green = applied, amber = the scope chose another value."""
-        target = w.lineEdit() if isinstance(w, QComboBox) else w
-        target.setStyleSheet(_OK_STYLE if ok else _DIFF_STYLE)
-        w.setToolTip(tip)
-        QTimer.singleShot(FLASH_MS if ok else 4 * FLASH_MS, target, lambda: target.setStyleSheet(""))   # not after it is gone
+        flash(w, ok, tip)                          # the shared helper: the Hantek and the Fluke page flash alike
 
     def set_lock(self, holder: str | None) -> None:
         """A share client holds the settings: say so above the panel (the window passes the lock holder)."""
@@ -590,18 +516,19 @@ class CaptureTab(QWidget):
         self.lock_label.setVisible(bool(holder))
 
     def _combo(self, form: QFormLayout, label: str, items, send) -> QComboBox:
-        c = NoWheelCombo()
-        c.addItems([str(i) for i in items])
-        c.setCurrentIndex(-1)                   # blank until the scope's value is known
-        c.activated.connect(lambda _i: (self._pending_combos.add(c), send(c.currentText())))
-        form.addRow(label, c)
-        return c
+        return combo(form, label, items, pick=lambda c: (self._pending_combos.add(c), send(c.currentText())))
 
     # ---- colour ----------------------------------------------------------------------------
     def _tone(self, label: QWidget, key: str | None) -> None:
         """Colour `label` by meaning ('amber', 'red', 'gen', 'muted' or None), and keep it for a theme switch."""
         self._tones[label] = key
-        label.setStyleSheet(colours.style(key, self._dark))
+        tone_label(label, key, self._dark)
+
+    def _titled_box(self, box: QGroupBox, title: str, key: str) -> QGroupBox:
+        """A group box titled in a channel's colour (shared with the Fluke page; recoloured by apply_theme)."""
+        self._titled.append((box, key))
+        titled(box, title, key, self._dark)
+        return box
 
     def _warn(self, label: QLabel, text: str) -> None:
         """An amber warning, with a ⚠ so it doesn't rely on amber against the yellow CH1 title."""
@@ -612,9 +539,9 @@ class CaptureTab(QWidget):
         self._dark = dark
         self.view.apply_theme(dark)
         for box, key in self._titled:
-            box.setStyleSheet(f"QGroupBox::title {{ color: {colours.text(key, dark)}; }}")
+            titled(box, box.title(), key, dark)
         for label, key in self._tones.items():
-            label.setStyleSheet(colours.style(key, dark))
+            tone_label(label, key, dark)
         self.capture_button.setStyleSheet(capture_style(dark))
         self._fix_live_size()
         self._show_live_state()
@@ -953,9 +880,9 @@ class CaptureTab(QWidget):
     def bench_summary(self) -> str:
         """The few settings a bench lane shows for this scope, in the panel's own words."""
         parts = []
-        for label, edit in (("s/div", self.timebase_edit), ("CH1 V/div", self.vdiv_edits[1]),
+        for label, field in (("s/div", self.timebase_edit), ("CH1 V/div", self.vdiv_edits[1]),
                             ("CH2 V/div", self.vdiv_edits[2]), ("Level", self.level_edit)):
-            text = edit.text().strip()
+            text = field.text().strip()
             if text:
                 parts.append(f"{label} {text}")
         return "  ".join(parts)
