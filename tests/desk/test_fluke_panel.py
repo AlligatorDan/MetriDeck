@@ -52,6 +52,7 @@ class StubFlukeWorker(QObject):
     """The worker the panel talks to: `FlukeWorker`'s signals and slots, answering at once."""
 
     busy = Signal(bool)
+    writing = Signal(bool)                  # a `set_settings` job runs (R7-5): not the generic `busy`
     failed = Signal(str)
     identity = Signal(str)
     settings = Signal(dict)
@@ -69,6 +70,7 @@ class StubFlukeWorker(QObject):
     released = Signal()
     writable = Signal(dict)
     settings_written = Signal(dict, str)
+    settings_write_failed = Signal(str)     # the terminal outcome of a failed write (R7-7)
     write_blocked = Signal(str)
     settings_paused = Signal(str)           # the settings wait while a 199C's TrendPlot records
 

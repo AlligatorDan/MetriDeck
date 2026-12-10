@@ -919,6 +919,15 @@ class FlukeScopeMeter:
             raise self._not_supported(f"the setup settings of framing {self.profile.framing!r}")
         return setup_map.settings(self.setup().raw)
 
+    def settings_from(self, block: SetupBlock) -> dict[str, str]:
+        """The settings decoded from a setup block already read (ruling R7-4): one guarded snapshot can
+        answer the settings table, the form's choices and the write blocker without asking the meter
+        again. The same words `settings()` answers with its own read."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None:
+            raise self._not_supported(f"the setup settings of framing {self.profile.framing!r}")
+        return setup_map.settings(block.raw)
+
     def _setup_file_bytes(self, block: SetupBlock) -> bytes:
         """Serialize a setup block to `save_setup`'s JSON format."""
         setup_map = _SETUP_MAPS.get(self.profile.setup_map)
@@ -962,25 +971,34 @@ class FlukeScopeMeter:
                 old.unlink()
         return path
 
-    def writable_settings(self) -> dict[str, tuple[str, ...]]:
-        """The writable setting names and their current picking choices for this model."""
+    def writable_settings(self, block: SetupBlock | None = None) -> dict[str, tuple[str, ...]]:
+        """The writable setting names and their current picking choices for this model. With `block`, the
+        choices are rescaled by that setup already read (ruling R7-4) and the meter is not asked again;
+        without, from the meter's present setup, as always."""
         setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         if setup_map is None:
             raise self._not_supported(f"writing settings for {self.display_name}")
         if not setup_map.writable:
             return {}
-        current = setup_map.settings(self.setup().raw)
+        raw = block.raw if block is not None else self.setup().raw
+        current = setup_map.settings(raw)
         return {name: choices(setting, current) for name, setting in setup_map.writable.items()}
 
-    def write_blocker(self) -> str | None:
+    def write_blocker(self, block: SetupBlock | None = None) -> str | None:
         """The model's write-blocker message for the present setup, or None when writes are allowed.
         A model with no writable table (the 123) has no blocker and is not asked for one; on a model whose
-        TrendPlot a query ends the guard checks IS first, so a recording meter is never asked."""
+        TrendPlot a query ends the guard checks IS first, so a recording meter is never asked. With
+        `block`, the blocker is applied to that setup already read (ruling R7-4) and the meter is not
+        asked again; without, the present setup is read here, under the recording guard as it was."""
         setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         if setup_map is None or setup_map.write_blocker is None:
             return None
-        raw = self._query("QS", Reply.SETUP, retry_rejected=True)
-        return setup_map.write_blocker({node.id: node.data for node in parse_setup(raw)})
+        if block is None:
+            raw = self._query("QS", Reply.SETUP, retry_rejected=True)
+            nodes = {node.id: node.data for node in parse_setup(raw)}
+        else:
+            nodes = {node.id: node.data for node in block.nodes}
+        return setup_map.write_blocker(nodes)
 
     def set_settings(self, changes: dict[str, str], backup_dir: Path) -> SetResult:
         """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""

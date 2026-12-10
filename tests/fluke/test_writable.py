@@ -516,6 +516,94 @@ def test_writable_settings_with_non_voltage_probe(tmp_path):
         svc.stop()
 
 
+# ---- one snapshot per refresh (ruling R7-4): the driver's optional `block` ------------------------------
+
+def test_settings_from_block_costs_no_traffic(tmp_path):
+    """`settings_from` decodes a setup block already read: the settings need no new question to the
+    meter, so one guarded snapshot can answer the settings, the choices and the blocker together."""
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_settings_from")
+        try:
+            block = meter.setup()
+            expected = meter.settings()            # the full read, before the log is cleared
+            port.log.clear()
+            assert meter.settings_from(block) == expected
+            assert "QS" not in port.log
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_writable_settings_from_a_block_describe_that_block(tmp_path):
+    """The choices come from the block handed in, not from a newer setup the meter may hold now
+    (R7-4): the worker's one snapshot describes one setup, whatever the meter did since."""
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_ws_snapshot")
+        try:
+            block = meter.setup()                            # the manual setup: A probe 1:1
+            edits = WRITABLE_199C["A probe"].encode("10:1", {n.id: n.data for n in parse_setup(MANUAL_199C_RAW)})
+            port.setup = edit_setup(MANUAL_199C_RAW, edits)  # the meter's live setup is 10:1 now
+            assert meter.writable_settings(block)["A range"][0] == "2 mV/div"     # the block's probe
+            assert meter.writable_settings()["A range"][0] == "20 mV/div"         # the live setup
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_writable_settings_from_a_block_costs_no_traffic(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_ws_block")
+        try:
+            block = meter.setup()
+            expected = meter.writable_settings()   # the full read, before the log is cleared
+            port.log.clear()
+            assert meter.writable_settings(block) == expected
+            assert "QS" not in port.log
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_blocker_from_a_block_costs_no_traffic(tmp_path):
+    svc, port = _start_service_for_199c("scope")             # the sim's default scope setup has AUTO on
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_blocker_block")
+        try:
+            block = meter.setup()
+            port.log.clear()
+            assert meter.write_blocker(block) == AUTO_BLOCKER_MESSAGE
+            assert "QS" not in port.log
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_writable_settings_and_write_blocker_still_read_the_meter_without_a_block(tmp_path):
+    """The public no-block behaviour is unchanged (R7-4): each still reads the meter's present setup,
+    under the recording guard as it was."""
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_no_block")
+        try:
+            port.log.clear()
+            assert meter.writable_settings()
+            assert "QS" in port.log
+            port.log.clear()
+            assert meter.write_blocker() is None
+            assert "QS" in port.log
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
 def test_set_ps_timeout_reports_uncertain_outcome_and_backup(tmp_path, monkeypatch):
     svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
     try:
