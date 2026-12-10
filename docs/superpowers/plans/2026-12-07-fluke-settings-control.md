@@ -331,8 +331,10 @@ Not dispatched to an implementer. The controller runs it at the bench with the o
 - Modify:
   - `src/freescope/desk/fluke_worker.py` (a `set_settings` action and a `settings_written` signal)
   - `src/freescope/desk/fluke_panel.py` (the form, pending merge and status)
-  - `src/freescope/desk/capture_tab.py` (only to reuse `StepCombo` / `NoWheelCombo`; do not change the
-    Hantek page)
+  - `src/freescope/desk/capture_tab.py` (only to call the shared form helpers instead of its own copies;
+    the Hantek page's behaviour and look do not change)
+- Create: `src/freescope/desk/setup_form.py` (the form helpers both pages use: step field, combo, read-back
+  flash, channel-coloured box)
 - Test: `tests/desk/test_fluke_panel.py`, `tests/desk/test_fluke_worker.py` (create if absent, following
   `tests/desk/test_capture_tab.py`'s fixtures)
 
@@ -343,14 +345,20 @@ Not dispatched to an implementer. The controller runs it at the bench with the o
     `load_setup`, with the backup dir from the panel's config. It emits
     `settings_written = Signal(dict, str)` (the read-back settings and the backup path) or `failed(str)`.
   - `FlukeWorker.writable = Signal(dict)`: name → choices, emitted on Refresh.
-  - `FlukePanel.settings_form`: one control per writable setting, in this order:
-    1. per input: on/off, coupling, probe, range, position;
-    2. timebase;
-    3. trigger: source, slope, level, mode;
-    4. readings.
+  - `FlukePanel.settings_form`: formatted the same way as the Hantek page's setup panel (spec, GUI,
+    binding): a `QGroupBox` per input titled "A" / "B" in the input's colour (re-coloured by `apply_theme`),
+    then a `QGroupBox` "Timebase and trigger"; each a `QFormLayout`. Rows, in order:
+    - input box: "On" checkbox (label-less first row), "V/div", "Position", "Coupling", "Probe";
+    - "Timebase and trigger": "s/div", "Trigger position", "Source", "Level", "Slope", "Sweep".
 
-    It uses the Hantek page's widgets. Settings that are not writable stay in the existing read-only table
-    below the form.
+    Widgets and words as the spec lists them (`StepCombo` for V/div, s/div, Position, Trigger position and
+    Level; `NoWheelCombo` for the choices; Hantek words: DC/AC, probe "1".."1000", rise/fall,
+    auto/normal/single, A/B/Ext; Level in volts). Combos blank until read; the green/amber read-back flash
+    with the Hantek's `_OK_STYLE`, `_DIFF_STYLE` and `FLASH_MS`; greyed until the first read. To keep the
+    two pages from drifting, move the Hantek's form helpers (the bodies of `_edit`, `_combo`, `_flash` and
+    the channel-coloured title) into one shared module (`desk/setup_form.py`) that both pages call; the
+    Hantek page's behaviour and look must not change (its tests stay green unchanged). Settings that are not
+    writable (and the readings) stay in the existing read-only table below the form.
 - Behaviour (spec):
   - **On pick:** if no write is running, start one. Otherwise merge the pick into `_pending` (by name; the
     last wins), and when the running write ends, send `_pending` as one write.
@@ -372,6 +380,15 @@ Not dispatched to an implementer. The controller runs it at the bench with the o
   - `test_range_choices_rescale_after_probe_change`.
   - `test_123_panel_keeps_read_only_table` (no writable settings yet).
   - `test_bench_lane_has_no_form`.
+  - `test_form_matches_hantek_layout`: walk both pages' setup boxes and compare structure: the group box
+    titles (A/B ↔ CH1/CH2, "Timebase and trigger" in both), `QFormLayout` in each, the row labels in order
+    (the Hantek's minus its own-only rows: Offset ↔ Position, Trigger mode, Other trigger modes…, the
+    Generator box; the Fluke's own: Trigger position), and the widget class of each row's control.
+  - `test_choices_use_hantek_words` and `test_readback_flashes_like_hantek` (green on the value taken,
+    amber on a value the meter chose).
+- [ ] **Step 1b: Screenshots for the owner.** With the simulated 199C and the simulated Hantek, save the
+  two setup panels side by side (the demo script's screenshot helper) to the scratchpad, read them, and fix
+  any visible difference in spacing, title colour or widget size before the task review.
 - [ ] **Step 2: Run** `QT_QPA_PLATFORM=offscreen python -m pytest tests/desk/test_fluke_panel.py -q`.
   Expected: FAIL.
 - [ ] **Step 3: Implement.**

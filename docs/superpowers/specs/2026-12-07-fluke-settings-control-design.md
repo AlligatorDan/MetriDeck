@@ -210,12 +210,32 @@ on the bench.
 - It uses the service like the other `fluke` commands, with `--direct` as today.
 
 **GUI (each Fluke panel).**
-- The Settings table becomes a form that follows the Hantek page's layout and widgets (`StepCombo`, combo
-  boxes):
-  - per input: on/off, coupling, probe, V/div and position;
-  - then the timebase;
-  - then the trigger: source, slope, level and mode;
-  - then the meter's readings, where writable.
+- The Settings table becomes a form **formatted the same way as the Hantek page's setup panel** (owner,
+  2026-12-09). Binding, so the two pages read alike:
+  - **Boxes:** one `QGroupBox` per input, titled with the input's letter ("A", "B"; the Hantek's "CH1",
+    "CH2"), its title in that input's colour and re-coloured on a theme switch, exactly as the Hantek's
+    channel boxes. Then one `QGroupBox` "Timebase and trigger". Nothing else is boxed; the read-only
+    Readings table and the rest of the panel stay as they are, below the boxes.
+  - **Rows:** each box is a `QFormLayout` (label left, control right). An input box's rows, in the
+    Hantek's order: an "On" `QCheckBox` as the first, label-less row; "V/div"; "Position"; "Coupling";
+    "Probe". The "Timebase and trigger" box's rows: "s/div"; "Trigger position"; "Source"; "Level";
+    "Slope"; "Sweep".
+  - **Widgets:** V/div and s/div are `StepCombo`s with the units "V" and "s" (typed values snap to the
+    verified steps); Coupling, Probe, Source, Slope and Sweep are `NoWheelCombo`s; Position, Trigger
+    position and Level are `StepCombo`s over their verified steps. Each is built by the same helpers as the
+    Hantek's (`_edit` / `_combo` behaviour: a combo is blank until the meter's value is known; a field sends
+    on Enter, on a picked step, or when focus leaves it changed).
+  - **Words:** the Hantek's labels and values wherever the meaning is the same: Coupling "DC" / "AC";
+    Probe "1", "10", "20", "100", "200", "1000" (as the Hantek's `f"{p:g}"`); Slope "rise" / "fall"; Sweep
+    "auto" / "normal" / "single" (the meter's Free run / On trigger / Single shot, said in the tooltip);
+    Source "A", "B", "Ext" (the Hantek's "CH1", "CH2"). Level is in volts as on the Hantek (from the
+    meter's 1/250-division units and the source's V/div). Position is in divisions (the meter has no volt
+    offset), Trigger position in divisions of the present timebase.
+  - **Feedback:** after each read-back a field flashes green when the meter took the value and amber when
+    it chose another, with the Hantek's colours and times (`_OK_STYLE`, `_DIFF_STYLE`, `FLASH_MS`).
+  - **Greyed until the first read**, like the Hantek's settings box.
+  - **The 123** gets the same form when Task 8 verifies its settings; until then it keeps the table.
+  - The meter's readings are not in the form in v1 (their map is partial).
 - **Writing a change.** Picking a value starts a write in the panel's existing worker. The status row says
   "Sending the setup to the meter…". When the write ends, every control shows the read-back value.
 - **The form stays usable while a write runs** *(my call)*:
@@ -273,7 +293,7 @@ on the bench.
 
 ## Left to the builder
 
-- The exact form layout within the Hantek page's style, and the control widths.
+- Control widths (the layout itself is fixed above).
 - How coalescing is implemented (e.g. a pending dict merged on completion).
 - The bench tool's prompts and file names.
 - Help page and README wording, and screenshots via the existing demo script with simulated meters.
