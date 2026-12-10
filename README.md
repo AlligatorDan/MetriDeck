@@ -368,12 +368,12 @@ freescope-cli fluke power off                 # `power on`: only on the power ad
 freescope-cli fluke clear-memory --yes        # erases all of the meter's memories
 ```
 
-**Changing settings:** a meter whose settings FreeScope can change grows a settings form on its panel, and the same writes are on the command line. Today that is the Fluke 199C only (the 123's writable table is still empty, pending its bench task); on the 199C, AUTO must be off on the meter to change settings.
+**Changing settings:** a meter whose settings FreeScope can change grows a settings form on its panel, and the same writes are on the command line. Today that is the Fluke 199C only (the 123's writable table is still empty, pending its bench task); on the 199C, AUTO must be off on the meter to change settings. `fluke199c` below is the instrument ID the meter was added with (`freescope-cli instruments add fluke199c COM6`); `-i` picks it, because the `fluke` group drives a 123 by default.
 
 ```powershell
-freescope-cli fluke settings                  # the settings this meter's table lets you change
-freescope-cli fluke settings --choices        # their verified values
-freescope-cli fluke set "A range" "2 V/div" "Trigger source" B
+freescope-cli -i fluke199c fluke settings                  # the settings this meter's table lets you change
+freescope-cli -i fluke199c fluke settings --choices        # their verified values
+freescope-cli -i fluke199c fluke set "A range" "2 V/div" "Trigger source" B
 ```
 
 Every change saves the meter's present setup to a backup under `captures\setup-backups\<instrument id>` (the newest 50 per meter are kept) before the write goes out, then reads the meter back and checks every edited node. Only values checked on the real meter are offered or accepted.

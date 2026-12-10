@@ -32,7 +32,7 @@ from freescope.service.protocol import recv_msg, send_msg
 
 from . import test_slots
 from .conftest import connect, wait_until
-from .test_slots import Bg, holder_name, names
+from .test_slots import Bg, holder_name, names, same_setup_ignoring_bumped_nodes
 
 rig, no_link_pauses = test_slots.rig, test_slots.no_link_pauses      # its fixtures, the second autouse
 
@@ -202,7 +202,9 @@ def test_load_setup_through_service_sends_the_block_unchanged(rig, meters, tmp_p
     path = meter.save_setup(tmp_path / "bench")
     rig.port.setup = b""
     meter.load_setup(path)
-    assert rig.port.setup == block and "PS" in rig.port.log
+    # Nodes 17 and 27 come back bumped: the 123 rewrites them on every `PS` (F5a), so the comparison
+    # ignores them, as common.md does on the 123; every other node must be byte for byte.
+    assert same_setup_ignoring_bumped_nodes(rig.port.setup, block) and "PS" in rig.port.log
 
 
 def test_power_off_through_service(rig, meters):

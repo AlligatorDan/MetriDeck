@@ -19,6 +19,7 @@ import pytest
 from freescope.errors import DsoError, FlukeRejected
 from freescope.fake import FakeTransport
 from freescope.instruments.fluke import link as link_module
+from freescope.instruments.fluke.codec import parse_setup
 from freescope.instruments.fluke.link import Reply, SerialLink
 from freescope.instruments.fluke.sim123 import FakeFluke123Port, _Rejected, fake_link
 from freescope.instruments.registry import HANTEK, InstrumentConfig
@@ -480,6 +481,16 @@ def test_exchange_refuses_bad_arguments(rig, bad):
     assert rig.port.opens == 0
 
 
+def same_setup_ignoring_bumped_nodes(sent: bytes, original: bytes) -> bool:
+    """Two setup blocks equal node by node, except nodes 17 and 27: the 123 bumps the second byte of
+    those on every `PS` (F5a, and the simulator does it as the meter does), and common.md ignores them
+    on the 123 in every "other nodes unchanged" check."""
+    left = {node.id: node.data for node in parse_setup(sent)}
+    right = {node.id: node.data for node in parse_setup(original)}
+    return ({k: v for k, v in left.items() if k not in (17, 27)}
+            == {k: v for k, v in right.items() if k not in (17, 27)})
+
+
 def test_fluke_program_setup(rig, monkeypatch):
     monkeypatch.setattr(link_module, "_SETTLE_S", SETTLE_S)
     block = rig.port.setup                                   # the recorded block, unmodified
@@ -488,7 +499,7 @@ def test_fluke_program_setup(rig, monkeypatch):
     started = time.perf_counter()                            # `monotonic` ticks only every 16 ms on Windows
     ok(fcall(f, {"op": "fluke_program_setup"}, block))
     assert time.perf_counter() - started >= 0.9 * SETTLE_S   # the settle is inside the service's call
-    assert rig.port.setup == block and "PS" in rig.port.log
+    assert same_setup_ignoring_bumped_nodes(rig.port.setup, block) and "PS" in rig.port.log
 
 
 @pytest.mark.parametrize("payload", [b"", b"GD\r", b"#0garbage"])

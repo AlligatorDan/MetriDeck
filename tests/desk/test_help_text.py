@@ -108,9 +108,9 @@ def test_help_describes_fluke_settings_form():
     real meter are offered, and that every change saves the meter's present setup to a backup first."""
     about = _bullet("Fluke 123", "backup")
     lowered = about.lower()
-    assert re.search(r"settings", lowered), about
-    assert re.search(r"real meter", lowered), about
-    assert re.search(r"form", lowered), about
+    assert re.search(r"settings form", lowered), about
+    assert re.search(r"only values checked on the real meter", lowered), about
+    assert re.search(r"backup", lowered), about
 
 
 def test_help_describes_math_channels():
