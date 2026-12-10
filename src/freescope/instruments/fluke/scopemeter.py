@@ -972,6 +972,16 @@ class FlukeScopeMeter:
         current = setup_map.settings(self.setup().raw)
         return {name: choices(setting, current) for name, setting in setup_map.writable.items()}
 
+    def write_blocker(self) -> str | None:
+        """The model's write-blocker message for the present setup, or None when writes are allowed.
+        A model with no writable table (the 123) has no blocker and is not asked for one; on a model whose
+        TrendPlot a query ends the guard checks IS first, so a recording meter is never asked."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None or setup_map.write_blocker is None:
+            return None
+        raw = self._query("QS", Reply.SETUP, retry_rejected=True)
+        return setup_map.write_blocker({node.id: node.data for node in parse_setup(raw)})
+
     def set_settings(self, changes: dict[str, str], backup_dir: Path) -> SetResult:
         """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""
         if backup_dir is None:

@@ -26,6 +26,7 @@ from freescope.instruments.fluke.link import SerialLink
 from freescope.instruments.fluke.profiles import PROFILE_199C
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
 from freescope.instruments.fluke.setup_map_199c import (
+    AUTO_BLOCKER_MESSAGE,
     WRITABLE_199C,
     decode_positions,
     decode_scales,
@@ -438,6 +439,58 @@ def test_set_refused_when_auto_node_missing(tmp_path):
             meter.close()
     finally:
         svc.stop()
+
+
+# ---- driver write_blocker (Task 7b, ruling R7-2) ----------------------------------------------------------
+
+def test_write_blocker_is_none_when_auto_off(tmp_path):
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_blocker_off")
+        try:
+            port.log.clear()
+            assert meter.write_blocker() is None
+            assert "QS" in port.log          # the answer is read from the meter's present setup
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_blocker_says_auto_on(tmp_path):
+    # qs_scope_200us.bin has node 115 != 00 (AUTO on)
+    svc, port = _start_service_for_199c("scope")
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_blocker_on")
+        try:
+            port.log.clear()
+            assert meter.write_blocker() == AUTO_BLOCKER_MESSAGE
+            assert "QS" in port.log
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_blocker_refused_while_recording(tmp_path):
+    """The recording guard of `setup()` covers the blocker's read too: a 199C that records is not asked."""
+    svc, port = _start_service_for_199c("trend", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_blocker_rec")
+        try:
+            with pytest.raises(RecordingWouldStop):
+                meter.write_blocker()
+            assert "QS" not in port.log
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
+
+
+def test_write_blocker_is_none_on_the_123(tmp_path):
+    """A model with no writable table has no write blocker, and is not asked for one."""
+    with Fluke123.open(None, fake=True) as meter:
+        assert meter.write_blocker() is None
 
 
 def test_writable_settings_with_non_voltage_probe(tmp_path):

@@ -1129,8 +1129,9 @@ def _settings_backup_dir(ctx: click.Context) -> Path:
     opened directly, from the same resolved target the opener used (review I7), never a second look at
     the registry."""
     from .desk.config import DeskConfig        # the captures folder, as `log` takes its log folder
+    from .instruments.fluke.backups import setup_backup_dir
     ident = ctx.obj.get("fluke_backup_ident") or _MODEL    # `set` always opens through `_open` first
-    return DeskConfig.load().captures_dir / "setup-backups" / ident
+    return setup_backup_dir(DeskConfig.load().captures_dir, ident)
 
 
 def _check_set(ctx: click.Context, kwargs) -> None:

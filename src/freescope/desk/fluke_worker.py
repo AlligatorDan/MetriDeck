@@ -19,6 +19,7 @@ from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, Si
 from ..datalog.trend import save_trend_log
 from ..errors import DsoError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ScopeBusy
 from ..instruments.fluke import Fluke123
+from ..instruments.fluke.backups import setup_backup_dir
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import active_channels
 from ..instruments.models import MODELS
@@ -120,6 +121,18 @@ def _explain(e: Exception) -> str:
     return str(e)
 
 
+def _with_backup(e: Exception) -> str:
+    """The failure text of an error raised after a setup backup was written, naming that backup for the
+    person, unless the text already says where it is (`set_settings` wraps its own link failures with
+    "; backup: <path>", and `SetReadbackError` names it too). Only a path the driver attached is said:
+    the takeover and outage classes keep their exact messages for classification."""
+    text = str(e)
+    backup = getattr(e, "backup", None)
+    if backup is not None and "backup" not in text:
+        return f"{text}; backup: {backup}"
+    return text
+
+
 class _FlukeControl(QObject):
     """Holder-management requests (`ask_release`, `override`) on a separate thread and service
     connection, so they never queue behind ordinary meter I/O."""
@@ -211,12 +224,17 @@ class FlukeWorker(QObject):
     trend_log_notice = Signal(str)           # what the meter's clock has to say about that log's times
     done = Signal(str)                       # one action the panel asked for is finished
     released = Signal()                      # a meter taken by override() was let go again
+    writable = Signal(dict)                  # name -> the choices the form may pick, on each Refresh for a
+                                             # model with a writable table (`{}` for one without)
+    settings_written = Signal(dict, str)     # the settings read back after `set_settings`, and the backup path
+    write_blocked = Signal(str)              # why writes are refused now ("" when they are allowed), on Refresh
 
     _release_timer_stop = Signal(int)
 
     ACTIONS = ("auto_set", "default_setup", "reset", "arm", "force_trigger", "clear_memory", "power_off")
 
     def __init__(self, instrument: InstrumentConfig | str, *, port: str | None = None,
+                 captures_dir: Path | None = None,
                  connect: Callable[..., Fluke123] = Fluke123.connect) -> None:
         super().__init__()
         if isinstance(instrument, InstrumentConfig):
@@ -235,6 +253,10 @@ class FlukeWorker(QObject):
                 self.instrument_id, found.model if found is not None else "fluke123",
                 normalize_port(raw_port) if raw_port else None)
         self._expect_port: str | None = normalize_port(raw_port) if raw_port else None
+        # where the setup backups of `set_settings` go: under the desk config's captures folder, named by
+        # this instrument's id (`backups.setup_backup_dir`, the same path the CLI's `fluke set` uses).
+        # None (a worker built without a config) simply says a write needs one.
+        self._captures_dir = Path(captures_dir) if captures_dir is not None else None
         # what this meter is, from the model list: it decides whether a refresh asks for the 123's decoded
         # setup at all (a Series II refuses that question), and which inputs a Capture all means here
         self.model = MODELS[self.config.model]
@@ -580,10 +602,12 @@ class FlukeWorker(QObject):
                 self._emit(self.failed, str(e))
             return
         if isinstance(e, (DsoError, ValueError, TypeError)):
-            self._emit(self.failed, _explain(e))
+            self._emit(self.failed, _with_backup(_explain(e)))
             return
         log.exception("fluke worker job failed")
-        self._emit(self.failed, f"{type(e).__name__}: {e}")
+        backup = getattr(e, "backup", None)
+        suffix = f"; backup: {backup}" if backup is not None and "backup" not in str(e) else ""
+        self._emit(self.failed, f"{type(e).__name__}: {e}{suffix}")
 
     def _ctrl_failure(self, e: Exception) -> None:
         if isinstance(e, Cancelled) or self._stopping.is_set():
@@ -631,7 +655,11 @@ class FlukeWorker(QObject):
     def _read_settings(self, meter) -> None:
         """The meter's decoded settings, or `SETTINGS_PAUSED` while a 199C's TrendPlot records. The recording is asked
         of IS first, so a Refresh sends no `QS` to a recording meter; a recording that starts after that check is
-        refused by the meter layer's guard, and is said the same way. Neither is an error."""
+        refused by the meter layer's guard, and is said the same way. Neither is an error.
+
+        A model with a writable settings table also answers the panel's settings form: `writable` with its
+        current picking choices and `write_blocked` with the AUTO blocker ("" when writes are allowed). Both are
+        said only after the settings came: while the form waits, it keeps what it has."""
         if self._stops_recording and _recording_now(meter):
             self._emit(self.settings_paused, SETTINGS_PAUSED)
             return
@@ -641,6 +669,30 @@ class FlukeWorker(QObject):
             self._emit(self.settings_paused, SETTINGS_PAUSED)
             return
         self._emit(self.settings, settings)
+        self._emit_writable(meter)
+
+    def _emit_writable(self, meter) -> None:
+        """`writable` and `write_blocked` for the form, after the settings came. A meter this FreeScope holds no
+        writable table for (a 123) says `{}` and `""` without being asked; a refused or garbled answer says
+        nothing: the form keeps what it has, and a refusal is an error like any other, reported as one."""
+        table = getattr(meter, "writable_settings", None)
+        if table is None:
+            return
+        try:
+            choices = table()
+        except ProtocolError:
+            return
+        if not choices:
+            self._emit(self.writable, {})
+            self._emit(self.write_blocked, "")
+            return
+        blocker = getattr(meter, "write_blocker", None)
+        if blocker is None:
+            self._emit(self.writable, choices)
+            self._emit(self.write_blocked, "")
+            return
+        self._emit(self.writable, choices)
+        self._emit(self.write_blocked, blocker() or "")
 
     def _read_numbers(self, meter) -> None:
         """The meter's readings, or `READINGS_PAUSED` while its TrendPlot records and a reading would end it. A 199C
@@ -776,6 +828,22 @@ class FlukeWorker(QObject):
         def act() -> None:
             self._ensure().load_setup(path)
         self._run(act, name="load_setup")
+
+    @Slot(dict)
+    def set_settings(self, changes: dict) -> None:
+        """Validate, back up, program and read back a set of setting changes (`FlukeScopeMeter.set_settings`),
+        with the backup under the desk config's captures folder. Success answers with `settings_written`
+        (the read-back settings and the backup's path) and then `settings`; a refusal answers with `failed`
+        through the worker's usual failure path, its text naming the backup once one was written."""
+        def act() -> None:
+            if self._captures_dir is None:
+                raise DsoError("no captures folder is configured, and a setup backup is required "
+                               "before writing settings")
+            backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
+            result = self._ensure().set_settings(dict(changes), backup_dir)
+            self._emit(self.settings_written, result.settings, str(result.backup))
+            self._emit(self.settings, result.settings)
+        self._run(act, name="set_settings")
 
     @Slot(str)
     def save_screenshot(self, path: str) -> None:

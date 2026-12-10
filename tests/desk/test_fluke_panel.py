@@ -67,6 +67,9 @@ class StubFlukeWorker(QObject):
     trend_log_notice = Signal(str)            # what the meter's clock has to say about it
     done = Signal(str)
     released = Signal()
+    writable = Signal(dict)
+    settings_written = Signal(dict, str)
+    write_blocked = Signal(str)
 
     def __init__(self, instrument: InstrumentConfig | str = "fluke123") -> None:
         super().__init__()
@@ -103,6 +106,10 @@ class StubFlukeWorker(QObject):
     def read_setup(self) -> None:
         self.calls.append("read_setup")
         self.setup_block.emit(self.block)
+
+    @Slot(dict)
+    def set_settings(self, changes: dict) -> None:
+        self.calls.append(f"set_settings {sorted(changes.items())}")
 
     @Slot(str, bool, object, object)
     def capture(self, channels: str, minmax: bool, tag: object = None, hold_wait_s: object = None) -> None:

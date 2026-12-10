@@ -11,6 +11,7 @@ import os
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -25,7 +26,9 @@ from freescope.desk.worker import ScopeWorker  # noqa: E402
 from freescope.errors import DsoError, FlukeRejected, Preempted, ServiceGone  # noqa: E402
 from freescope.fake import FakeTransport  # noqa: E402
 from freescope.instruments.fluke import Fluke123, sim190, sim199c  # noqa: E402
+from freescope.instruments.fluke.codec import build_setup, edit_setup, parse_setup  # noqa: E402
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
+from freescope.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE  # noqa: E402
 from freescope.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
 from freescope.service.endpoint import read_endpoint, service_dir  # noqa: E402
 from freescope.waveform import Capture  # noqa: E402
@@ -41,9 +44,23 @@ FLUKE, FLUKE2 = test_slots.FLUKE, test_slots.FLUKE2
 METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig` has its slots
 SIGNALS = ("busy", "failed", "identity", "settings", "setup_block", "readings", "reading_info", "readings_paused",
            "clock", "captured", "capture_skipped", "capture_failed", "screenshot_saved", "setup_saved", "done",
-           "released", "trend_log_saved", "trend_log_notice")
+           "released", "trend_log_saved", "trend_log_notice", "writable", "settings_written", "write_blocked")
 FLUKE190_CONFIG = InstrumentConfig("fluke190", "fluke190", "FAKE190")
 FLUKE199C_CONFIG = InstrumentConfig("fluke199c", "fluke199c", "COM9")
+
+# The manual 199C setup the writable tests write to (AUTO off, node 115 = 0x00): the sim's default scope
+# setup has AUTO on and would be refused by the write blocker.
+MANUAL_199C_RAW = bytes.fromhex(
+    json.loads((Path(__file__).parent.parent / "fluke" / "fixtures" / "199c" /
+                "01_Aprobe00_backup.fluke-setup.json").read_text(encoding="utf-8"))["raw_hex"])
+
+
+def meter_199c(raw_setup: bytes | None = None) -> FlukeScopeMeter:
+    """A real `FlukeScopeMeter` on a simulated 199C, driven directly: the worker's `connect` just hands it over."""
+    link = sim199c.fake_link(mode="scope")
+    if raw_setup is not None:
+        link._port.setup = raw_setup
+    return FlukeScopeMeter(link)
 
 
 @pytest.fixture(autouse=True)
@@ -80,12 +97,13 @@ class Driver(QObject):
     poll_readings = Signal(float)
     stop_polling = Signal()
     set_keypad = Signal(bool)
+    set_settings = Signal(dict)
 
     def __init__(self, w: FlukeWorker):
         super().__init__()
         for name in ("refresh", "read_setup", "run_action", "store_setup", "recall_setup", "save_setup",
                      "load_setup", "save_screenshot", "save_trend_log", "sync_clock", "ask_release",
-                     "override", "poll_readings", "stop_polling", "set_keypad"):
+                     "override", "poll_readings", "stop_polling", "set_keypad", "set_settings"):
             getattr(self, name).connect(getattr(w, name))
         self.capture.connect(w.capture)
 
@@ -139,6 +157,12 @@ class Recorder(QObject):
     def _on_trend_log_saved(self, v): self.events.append(("trend_log_saved", (v,)))
     @Slot(str)
     def _on_trend_log_notice(self, v): self.events.append(("trend_log_notice", (v,)))
+    @Slot(dict)
+    def _on_writable(self, v): self.events.append(("writable", (v,)))
+    @Slot(dict, str)
+    def _on_settings_written(self, v, path): self.events.append(("settings_written", (v, path)))
+    @Slot(str)
+    def _on_write_blocked(self, v): self.events.append(("write_blocked", (v,)))
 
 
 class StubMeter:
@@ -158,6 +182,18 @@ class StubMeter:
     def settings(self) -> dict:
         self.calls.append("settings")
         return {"Input": "A DC coupled"}
+
+    def writable_settings(self) -> dict:
+        self.calls.append("writable_settings")
+        return {}
+
+    def write_blocker(self) -> str | None:
+        self.calls.append("write_blocker")
+        return None
+
+    def set_settings(self, changes, backup_dir=None):
+        self.calls.append(f"set_settings {dict(changes)}")
+        raise AssertionError("no meter was asked to write these settings")
 
     reads_slots = False                  # named by input, as a 123 is
 
@@ -336,7 +372,7 @@ def test_worker_refresh_reads_the_meter_clock(qtbot, workers):
     rec, drv = Recorder(worker), Driver(worker)
     drv.refresh.emit()
     until(qtbot, lambda: rec.args("done"), timeout=10000)
-    assert meter.calls == ["settings", "readings", "clock"]      # identity is answered by the hello, not asked
+    assert meter.calls == ["settings", "writable_settings", "readings", "clock"]  # identity is answered by the hello, not asked
     assert rec.args("clock") == [(datetime(2026, 11, 18, 9, 30, 0),)]
     assert rec.args("failed") == []
 
@@ -391,7 +427,7 @@ def test_a_123s_refresh_never_probes_trendplot(qtbot, workers):
     rec, drv = Recorder(worker), Driver(worker)
     drv.refresh.emit()
     until(qtbot, lambda: rec.args("done"), timeout=10000)
-    assert meter.calls == ["settings", "readings", "clock"]      # exactly the old sequence
+    assert meter.calls == ["settings", "writable_settings", "readings", "clock"]  # the old sequence plus the local writable table
     assert "trend_active" not in meter.calls
     assert rec.args("settings")
 
@@ -689,6 +725,153 @@ def test_199c_recording_reads_no_sources(qtbot, workers):
     sent = [line.split(" ")[0] for line in port.log[mark:]]
     assert not [command for command in sent if command in ("QM", "QW")], sent
     assert port.recording and port.stopped_by is None
+
+
+# ---- writing settings from the panel (Task 7b) -------------------------------------------------------
+
+def test_refresh_of_a_199c_says_what_it_can_write(qtbot, workers, tmp_path):
+    """A Refresh of a model with a writable table answers the panel's form: `writable` with each setting's
+    current picking choices, and `write_blocked` with "" while AUTO is off. The 199C's choices come from its
+    live setup, not from a table frozen anywhere."""
+    meter = meter_199c(MANUAL_199C_RAW)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=20000)
+    assert rec.args("failed") == []
+    (choices,), = rec.args("writable")
+    # a dict crossing a signal arrives as a sorted QVariantMap, so compare the names, not their order
+    assert sorted(choices) == ["A coupling", "A position", "A probe", "A range", "B", "B coupling", "B position",
+                               "B probe", "B range", "Timebase", "Trigger level", "Trigger mode",
+                               "Trigger position", "Trigger slope", "Trigger source"]
+    assert tuple(choices["A probe"]) == ("1:1", "10:1", "20:1", "100:1", "200:1", "1000:1")
+    assert rec.args("write_blocked") == [("",)]
+
+
+def test_refresh_of_a_123_says_it_has_nothing_writable(qtbot, workers):
+    """A 123 has no writable table: its Refresh says `{}` and `""` without extra traffic, so its panel keeps
+    its read-only table."""
+    meter = Fluke123.open(None, fake=True)
+    worker = workers(connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
+    assert rec.args("failed") == []
+    assert rec.args("writable") == [({},)]
+    assert rec.args("write_blocked") == [("",)]
+
+
+def test_refresh_of_a_recording_199c_says_nothing_about_writing(qtbot, workers):
+    """While a 199C records, the settings wait (`SETTINGS_PAUSED`), and the form's answers wait with them:
+    no `QS` is sent to a recording meter, so neither `writable` nor `write_blocked` is said."""
+    link = sim199c.fake_link(mode="trend")
+    meter = FlukeScopeMeter(link)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=20000)
+    assert rec.args("failed") == []
+    assert rec.args("writable") == [] and rec.args("write_blocked") == []
+
+
+def test_set_settings_writes_back_up_and_read_back(qtbot, workers, tmp_path):
+    """A write is validated, backed up under the desk config's captures folder, programmed and read back:
+    `settings_written` carries the read-back settings and the backup's path, then `settings` the same
+    read-back, and the backup file holds the setup as it was before."""
+    meter = meter_199c(MANUAL_199C_RAW)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_settings.emit({"A probe": "10:1"})
+    until(qtbot, lambda: rec.args("settings_written") or rec.args("failed"), timeout=30000)
+    assert rec.args("failed") == []
+    (settings, backup), = rec.args("settings_written")
+    assert settings["A probe"] == "10:1"
+    assert backup == str(tmp_path / "setup-backups" / "fluke199c" / Path(backup).name)
+    path = Path(backup)
+    assert path.exists()
+    assert json.loads(path.read_text(encoding="utf-8"))["settings"]["A probe"] == "1:1"
+    assert rec.args("settings")[-1][0]["A probe"] == "10:1"
+    assert rec.args("done")[-1] == ("set_settings",)
+
+
+def test_set_settings_refuses_an_unverified_value(qtbot, workers, tmp_path):
+    """A value the meter was never verified with is refused before anything is sent: no backup is written,
+    and the failure names the choices the meter does take."""
+    meter = meter_199c(MANUAL_199C_RAW)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_settings.emit({"Timebase": "2 ns/div"})
+    until(qtbot, lambda: rec.args("failed") or rec.args("done"), timeout=20000)
+    assert rec.args("failed"), "the unverified value was accepted"
+    assert "5 ns/div" in rec.args("failed")[0][0]        # the message lists the choices
+    assert rec.args("settings_written") == []
+    assert list((tmp_path / "setup-backups").rglob("*")) == [] if (tmp_path / "setup-backups").exists() else True
+
+
+def test_set_settings_on_an_auto_meter_is_blocked_and_says_why(qtbot, workers, tmp_path):
+    """AUTO on: the write is refused with the AUTO message before anything is sent - no backup is written,
+    and the failure says why."""
+    meter = meter_199c()                     # the sim's default scope setup has AUTO on
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_settings.emit({"Timebase": "200us"})
+    until(qtbot, lambda: rec.args("failed") or rec.args("done"), timeout=20000)
+    assert rec.args("failed") == [(AUTO_BLOCKER_MESSAGE,)]
+    assert rec.args("settings_written") == []
+    backups = tmp_path / "setup-backups"
+    assert not backups.exists() or not list(backups.rglob("*.fluke-setup.json"))
+
+
+def test_set_settings_failure_after_a_backup_names_it(qtbot, workers, tmp_path):
+    """A write the link refuses after the backup was written says where the backup is, so the person can
+    restore what the meter was set to: the driver attaches the path, and the worker's failure text names it."""
+    meter = meter_199c(MANUAL_199C_RAW)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+
+    def refuse(raw):
+        raise OSError("the link dropped mid-write")
+
+    meter._link.program_setup = refuse
+    drv.set_settings.emit({"Timebase": "200us"})
+    until(qtbot, lambda: rec.args("failed") or rec.args("settings_written"), timeout=20000)
+    assert rec.args("settings_written") == []
+    (text,), = rec.args("failed")
+    backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
+    assert len(backups) == 1
+    assert text.startswith("OSError: the link dropped mid-write")
+    assert f"backup: {backups[0]}" in text
+
+
+def test_set_settings_needs_a_captures_folder(qtbot, workers):
+    """A worker built without a captures folder cannot back a write up, and says so instead of writing
+    settings with no way back."""
+    meter = meter_199c(MANUAL_199C_RAW)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.set_settings.emit({"Timebase": "200us"})
+    until(qtbot, lambda: rec.args("failed") or rec.args("done"), timeout=20000)
+    assert rec.args("failed"), "the write went ahead with no backup folder"
+    assert "backup" in rec.args("failed")[0][0].lower()
+    assert rec.args("settings_written") == []
+
+
+def test_set_settings_propagates_a_takeover(qtbot, workers, tmp_path):
+    """A `Preempted` from a write drops the connection and is said as itself: the backup folder and the
+    takeover handling are the worker's usual ones."""
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec = Recorder(worker)
+    worker._meter = meter
+
+    def takeover(changes, backup_dir):
+        raise Preempted("lost hold", by={"name": "other"})
+
+    meter.set_settings = takeover
+    worker.set_settings({"A probe": "10:1"})
+    until(qtbot, lambda: rec.args("failed"), timeout=10000)
+    assert rec.args("failed") == [("lost hold",)]
+    assert worker._meter is None
 
 
 # ---- closing it --------------------------------------------------------------------------------
