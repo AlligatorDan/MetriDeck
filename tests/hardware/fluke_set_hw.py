@@ -169,16 +169,16 @@ def _restore(session: Session, saved_nodes: dict[int, bytes], ignore: set[int]) 
 def restore(session: Session) -> None:
     """R9-5, R9-9: put the meter back to the setup saved as found, and prove it. The as-found file is
     validated with the driver's own validator FIRST, before any IS or PS (R9-9.1). Every failure names
-    the as-found path and is chained to its cause (R9-9.2); a BaseException that is not an Exception
-    (KeyboardInterrupt, SystemExit) writes the as-found path to stderr, then re-raises the original
-    unchanged (R9-9.3)."""
+    the as-found path and is chained to its cause (R9-9.2); one handler covers both the validation and
+    the restore: a BaseException that is not an Exception (KeyboardInterrupt, SystemExit) writes the
+    as-found path to stderr, then re-raises the original unchanged (R9-9.3)."""
     path = session.as_found
     try:
-        saved_nodes, ignore = _saved_setup(session)
-    except Exception as err:
-        raise pytest.fail.Exception(
-            f"cannot restore: as-found setup {path} unreadable: {err}") from err
-    try:
+        try:
+            saved_nodes, ignore = _saved_setup(session)
+        except Exception as err:
+            raise pytest.fail.Exception(
+                f"cannot restore: as-found setup {path} unreadable: {err}") from err
         _restore(session, saved_nodes, ignore)
     except pytest.fail.Exception:
         raise                                        # already names the path and chains its cause
@@ -265,7 +265,7 @@ def _driver_precheck(session: Session, name: str, target: str, before: dict[str,
     try:
         canonical = parse_value(setting, target, before)
     except SettingUnavailable as err:
-        pytest.skip(f"{name} is unavailable in the as-found state: {err}")
+        pytest.skip(str(err))
     except ValueError as err:
         pytest.fail(f"{name}: the driver refused the verified target {target!r} ({err}); that is not "
                     f"one of the three known state refusals")
@@ -277,7 +277,7 @@ def _driver_precheck(session: Session, name: str, target: str, before: dict[str,
     try:
         setting.encode(canonical, nodes)
     except SettingUnavailable as err:
-        pytest.skip(f"{name} is unavailable in the as-found state: {err}")
+        pytest.skip(str(err))
     except ValueError as err:
         pytest.fail(f"{name}: the driver refused the verified target {target!r} ({err}); that is not "
                     f"one of the three known state refusals")
@@ -307,7 +307,7 @@ def run_case(session: Session, name: str, state: CaseState | None = None) -> Cas
         try:
             parse_value(setting, "", before)
         except SettingUnavailable as err:
-            pytest.skip(f"{name} is unavailable in the as-found state: {err}")
+            pytest.skip(str(err))
         except ValueError as err:
             pytest.fail(f"{name}: the driver's parser refused with {err!r}, which is not a state refusal")
         pytest.fail(f"{name} offers no verified value, but the driver's parser did not say why")

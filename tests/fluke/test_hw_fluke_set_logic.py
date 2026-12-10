@@ -141,17 +141,17 @@ class _MalformedAckAfterBlockPort(sim199c.FakeFluke199CPort):
 
 
 def _counting_restore(monkeypatch) -> dict:
-    """Records the simulator's PS count at the restore phase boundary (R9-11.1): `phases["recovery"]`
-    is the PS the recovery itself sent, whatever its outcome."""
+    """Records the simulator's PS count at the restore phase boundaries (R9-11.1): `start` is the count
+    when the recovery begins, `recovery` is the PS the recovery itself sent, whatever its outcome."""
     phases: dict = {}
     real_restore = hw.restore
 
     def counting_restore(sess):
-        start = hw.ps_count(sess.meter)
+        phases["start"] = hw.ps_count(sess.meter)
         try:
             real_restore(sess)
         finally:
-            phases["recovery"] = hw.ps_count(sess.meter) - start
+            phases["recovery"] = hw.ps_count(sess.meter) - phases["start"]
 
     monkeypatch.setattr(hw, "restore", counting_restore)
     return phases
@@ -269,6 +269,24 @@ def test_keyboard_interrupt_during_restore_reports_the_path(tmp_path, capsys):
     assert str(session.as_found) in capsys.readouterr().err
 
 
+def test_keyboard_interrupt_during_validation_reports_the_path(tmp_path, capsys, monkeypatch):
+    """R9-9 residual: the one interrupt handler covers the validation too - a Ctrl-C raised while the
+    as-found file is being validated propagates unchanged, stderr names the file, and the meter hears
+    nothing (0 IS, 0 PS)."""
+    session = _session(tmp_path)
+
+    def interrupted(_path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(session.meter, "_read_setup_file", interrupted)
+    port = session.meter._link._port
+    seen = len(port.log)
+    with pytest.raises(KeyboardInterrupt):
+        hw.restore(session)
+    assert str(session.as_found) in capsys.readouterr().err
+    assert len(port.log) == seen                        # 0 IS, 0 PS
+
+
 def test_explicit_ps_refusal_is_retried_once_after_a_fresh_is(tmp_path):
     """R9-5.3: the driver's explicit PS refusal (acknowledge 2) is the only retried error - once, after a
     fresh IS between the refused upload and the retry, and the retry succeeds."""
@@ -286,40 +304,40 @@ def test_explicit_ps_refusal_is_retried_once_after_a_fresh_is(tmp_path):
 
 def test_reading_using_b_skips_with_the_drivers_text(tmp_path):
     """R9-10(a): `B` off while a reading uses input B skips - on `SettingUnavailable`, the driver's typed
-    refusal - with the driver encoder's own message, and no PS goes out."""
+    refusal - with the driver encoder's message verbatim, and no PS goes out."""
     port = sim199c.FakeFluke199CPort(mode="scope")
     port.setup = edit_setup(port.setup, {51: b"\x80\x02\x03\x01\x01"})     # reading 1 on, takes input B
     session = _session(tmp_path, port=port)
     before = hw.ps_count(session.meter)
     with pytest.raises(pytest.skip.Exception) as caught:
         hw.run_case_guarded(session, "B")
-    assert "uses input B" in str(caught.value)
+    assert str(caught.value) == "Reading 1 uses input B: move it to input A on the meter first"
     assert hw.ps_count(session.meter) - before == 0
 
 
 def test_trigger_level_with_ext_source_skips_with_the_drivers_text(tmp_path):
-    """R9-6(b): a trigger level while the trigger source is Ext skips with the driver encoder's own
-    message, and no PS goes out."""
+    """R9-10(b): a trigger level while the trigger source is Ext skips with the driver encoder's message
+    verbatim, and no PS goes out."""
     port = sim199c.FakeFluke199CPort(mode="scope")
     port.setup = edit_setup(port.setup, {102: b"\x02"})                    # trigger source Ext
     session = _session(tmp_path, port=port)
     before = hw.ps_count(session.meter)
     with pytest.raises(pytest.skip.Exception) as caught:
         hw.run_case_guarded(session, "Trigger level")
-    assert "while Trigger source is Ext" in str(caught.value)
+    assert str(caught.value) == "Trigger level cannot be set while Trigger source is Ext"
     assert hw.ps_count(session.meter) - before == 0
 
 
 def test_range_on_an_unoffered_probe_skips_with_the_drivers_text(tmp_path):
-    """R9-6(c): a range whose current probe is not one of the offered voltage probes skips with the
-    driver parser's own message - not a summary of our own - and no PS goes out."""
+    """R9-10(c): a range whose current probe is not one of the offered voltage probes skips with the
+    driver parser's own message verbatim - not a summary of our own - and no PS goes out."""
     port = sim199c.FakeFluke199CPort(mode="scope")
     port.setup = edit_setup(port.setup, {11: b"\x7f"})                     # a probe code not offered
     session = _session(tmp_path, port=port)
     before = hw.ps_count(session.meter)
     with pytest.raises(pytest.skip.Exception) as caught:
         hw.run_case_guarded(session, "A range")
-    assert "cannot set A range" in str(caught.value) and "A probe" in str(caught.value)
+    assert str(caught.value) == "cannot set A range: A probe is 'unknown (0x7f)'"
     assert hw.ps_count(session.meter) - before == 0
 
 
@@ -369,12 +387,11 @@ def test_failed_case_with_a_landed_ps_is_recovered_before_the_next_case(tmp_path
     session = _session(tmp_path, port=port)
     port.arm_blind = True                             # the QS after the next PS answers garbage once
     phases = _counting_restore(monkeypatch)
-    before = hw.ps_count(session.meter)
+    before = hw.ps_count(session.meter)               # the pre-case boundary
     with pytest.raises(FlukeError, match="not verified"):
         hw.run_case_guarded(session, "A coupling")    # the write PS landed; the read-back failed
-    total = hw.ps_count(session.meter) - before
+    assert phases["start"] - before == 1              # the setting phase: one PS, before the fault
     assert phases["recovery"] == 1                    # the recovery phase: exactly one PS
-    assert total - phases["recovery"] == 1            # the setting phase: one PS, before the fault
     assert session.meter.setup().raw == hw.saved_block(session)      # recovered before the next case
     assert session.broken is None
     later_before = hw.ps_count(session.meter)
@@ -391,16 +408,15 @@ def test_failed_recovery_marks_the_session_so_later_cases_skip(tmp_path, monkeyp
     port = _RefusingLaterPsPort(mode="scope")
     session = _session(tmp_path, port=port)
     phases = _counting_restore(monkeypatch)
-    before = hw.ps_count(session.meter)
+    before = hw.ps_count(session.meter)               # the pre-case boundary
     with pytest.raises(pytest.fail.Exception) as caught:
         hw.run_case_guarded(session, "A coupling")
     message = str(caught.value)
     assert str(session.as_found) in message and "recovery restore failed" in message
-    total = hw.ps_count(session.meter) - before
     # the setting phase: the write PS landed, then the set-back was refused and retried once by the
     # driver (acknowledge 2, R4-5) - three PS; the recovery phase: both recovery uploads refused.
+    assert phases["start"] - before == 3
     assert phases["recovery"] == 2
-    assert total - phases["recovery"] == 3
     assert session.meter.setup().raw != hw.saved_block(session)      # the dirty write was never undone
     assert session.broken is not None and str(session.as_found) in session.broken
     later_before = hw.ps_count(session.meter)
