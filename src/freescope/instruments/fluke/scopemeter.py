@@ -1051,9 +1051,11 @@ class FlukeScopeMeter:
         TrendPlot recording, `IS` is read immediately before the block, so a recording that is active when
         the `PS` goes out - already running, or started while the backup was being written - is refused
         with `RecordingWouldStop` and nothing is sent. The caller holds the meter across its whole
-        transaction (`set_settings` does; `load_setup` takes the hold here), so this keeps the check as
-        close to the wire as the transport allows. Every user-initiated `PS` goes through here: the
-        edited set, its one ack-2 retry, and the setups restored from files and backups."""
+        transaction (`set_settings` does; `load_setup` takes the hold only on a guarded model, where the
+        check needs the hold to stay next to the wire), so this keeps the check as close to the wire as
+        the transport allows. Every user-initiated `PS` goes through here: the edited set, its one ack-2
+        retry, and the setups restored from files and backups. On a model with no recording guard this is
+        the plain send, exactly as it was."""
         if self.profile.queries_stop_recording:
             self._check_not_recording("PS")
         self._link.program_setup(raw)
@@ -1216,11 +1218,16 @@ class FlukeScopeMeter:
     def load_setup(self, path: str | Path) -> None:
         """Give the meter the setup in a file from `save_setup`, byte for byte. `ValueError`, with
         nothing sent, unless the file is unchanged and from this model and firmware - and, for a family whose
-        members differ from each other, from a meter that identifies as the same member. The block goes out
-        through the guarded send (final review finding 1): on a 199C a recording active when the `PS` would
-        go out refuses it with `RecordingWouldStop`, nothing sent."""
+        members differ from each other, from a meter that identifies as the same member. On a model whose
+        queries stop a recording, the block goes out through the guarded send inside one hold (final review
+        finding 1): `IS` is read immediately before the `PS`, so an active recording refuses it with
+        `RecordingWouldStop`, nothing sent. A model with no recording guard sends the block as it always
+        has - one command, not held - because there is nothing to check before it."""
         raw = self._read_setup_file(Path(path))
-        with self.hold():
+        if self.profile.queries_stop_recording:
+            with self.hold():
+                self._program_setup_guarded(raw)
+        else:
             self._program_setup_guarded(raw)
 
     def _read_setup_file(self, path: Path) -> bytes:
