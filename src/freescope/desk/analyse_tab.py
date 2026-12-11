@@ -856,7 +856,10 @@ class AnalyseTab(QWidget):
             return
         snap = (rec.npz, self._gen, self._math_gen)
         if not confirm_removal(old, new, lambda mid: stored_count(rec, mid), self.confirm):
-            self.view.set_math(old)             # does not emit: nothing is written
+            if (self._rec.npz if self._rec else None, self._gen, self._math_gen) == snap:
+                self.view.set_math(old)            # does not emit: nothing is written
+            # the shown capture changed while the question was open: the No belongs to the capture it
+            # was asked for; the view now shows another capture's math and is left as it is
             return
         if (self._rec.npz if self._rec else None, self._gen, self._math_gen) != snap:
             self.view.set_math(self._math_last)

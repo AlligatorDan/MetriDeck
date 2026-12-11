@@ -126,22 +126,23 @@ class MathKeeper:
         new = copy.deepcopy(list(new))
         old = self._last
         cap, rec = self.capture, self.record       # the capture the question is raised for
-        if not confirm_removal(old, new, self._stored_on, self.confirm):
+        # the question's counts belong to the capture it was raised for, not to whatever shows when it lands
+        if not confirm_removal(old, new, lambda mid: stored_count(rec, mid), self.confirm):
             if self.capture is cap and self.record is rec:
                 self.view.set_math(old)            # does not emit: nothing is written, the setup is unchanged
             # the shown capture changed while the question was open: the answer belongs to the capture it
             # was asked for; the view now shows another capture's math and is left as it is
             return
+        if self.capture is not cap or self.record is not rec:
+            return                                 # the capture changed while the question was open: an
+            # approved removal may target only the capture it was raised for, which the page no longer
+            # shows - the stale edit is dropped and the shown capture is left as it is
         self._last = new
         self._store(new)
         if self.record is not None:
             self._rewrite(new, self.record, self.capture)
         elif self._shown_task is not None:
             self._pending[self._shown_task] = new
-
-    def _stored_on(self, mid: str) -> int:
-        """Stored analyses on `mid` in the shown capture's sidecar, read now (not as the page last saw it)."""
-        return stored_count(self.record, mid)
 
     def _rewrite(self, math: list[dict], rec, cap) -> None:
         try:

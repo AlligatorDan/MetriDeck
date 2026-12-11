@@ -116,15 +116,14 @@ def test_stale_removal_clears_edit_anchor(qtbot):
     v = _view(qtbot)
     v.set_math([_def("M1", "sub", 1, 2)])
     made = _intercept(v)
-    rejected = []
+    rejected, got = [], []
     v.math_bar.edit_rejected.connect(lambda: rejected.append(True))
+    v.math_changed.connect(got.append)       # attached before the stale Remove click: it must stay silent
     v.math_bar.chips["M1"].menu_button.click()
     assert len(made) == 1
     v.set_math([])                        # the capture rolls over: M1 is gone
     made[0].remove_button.click()         # the stale editor removes the absent id
-    assert rejected == [True]             # the edit anchor is freed, and nothing was written
-    got = []
-    v.math_changed.connect(got.append)
+    assert rejected == [True] and got == []   # the edit anchor is freed, and nothing was written
     v.math_bar.add_button.click()         # the next + Math works
     assert [d["id"] for d in v.math()] == ["M1"] and len(got) == 1
 

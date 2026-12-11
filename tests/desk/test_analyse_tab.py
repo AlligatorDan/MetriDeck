@@ -903,3 +903,62 @@ def test_editor_rollover_to_new_capture_drops_edit(rig):
     assert reload(rec_b).math == []
     assert reload(rec_a).math == [M1_MUL]
     assert "changed while the math editor was open" in rig.tab.message_label.text()
+
+
+def test_no_during_rollover_keeps_the_new_capture_math(rig):
+    """The removal prompt is answered No while capture B rolls over: B's math stays, A's is not restored
+    into the view that now shows B."""
+    from freescope.desk.library import reload
+
+    rec_a = _save_math(rig, [M1_MUL], name="A")
+    rig.select(rec_a)
+    rig.tab.select_tool("measurements")
+    _pick_channel(rig, "M1")
+    rig.run()                                              # an analysis is stored on M1: the removal asks
+    rec_b = _save_math(rig, [M1_ADD], name="B")            # a different math than A's
+    asked = []
+
+    def rollover(text):
+        asked.append(text)
+        rig.win.latest_saved = rec_b                       # B is saved while the prompt is open...
+        rig.tab.on_capture_saved(rec_b)                    # ...and rolls over the shown capture
+        rig.qtbot.waitUntil(lambda: rig.tab._rec is not None and rig.tab._rec.npz == rec_b.npz
+                           and rig.tab._cap is not None)   # B's load has finished
+        return False
+
+    rig.tab.confirm = rollover
+    rig.tab.view.edit_math([])
+    assert len(asked) == 1
+    assert rig.tab.view.math() == [M1_ADD]                 # B's math stays: A's was not restored into it
+    assert reload(rec_a).math == [M1_MUL] and len(reload(rec_a).analyses) == 1
+    assert reload(rec_b).math == [M1_ADD]
+
+
+def test_stale_removal_frees_the_anchor_for_the_next_add(rig):
+    """A stale editor removal of an absent id clears the real edit anchor, so the next + Math preset
+    add succeeds instead of being rejected as a stale edit."""
+    from freescope.desk.library import reload
+
+    rec_a = _save_math(rig, [M1_MUL], name="A")
+    rig.select(rec_a)
+    opened = []
+    real_make = rig.tab.view.math_bar.make_editor
+
+    def capture_editor(*a, **kw):
+        ed = real_make(*a, **kw)
+        opened.append(ed)
+        return ed
+
+    rig.tab.view.math_bar.make_editor = capture_editor
+    rig.tab.view.math_bar.chips["M1"].menu_button.click()   # M1's editor opens: the anchor is set
+    assert rig.tab._edit_anchor is not None
+    rec_b = _save_math(rig, [], name="B")                   # B (no math) is saved while the editor is open
+    rig.win.latest_saved = rec_b
+    rig.tab.on_capture_saved(rec_b)
+    rig.qtbot.waitUntil(lambda: rig.tab._rec is not None and rig.tab._rec.npz == rec_b.npz
+                        and rig.tab._cap is not None)       # B's load has finished
+    opened[0].remove_button.click()                         # the stale editor removes the absent id
+    assert rig.tab._edit_anchor is None                     # the real anchor is freed
+    rig.tab.view.math_bar.add_button.click()                # the next + Math: the preset add succeeds
+    assert [d["id"] for d in reload(rec_b).math] == ["M1"]
+    assert rig.tab.message_label.isHidden()

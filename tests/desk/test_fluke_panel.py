@@ -1321,6 +1321,34 @@ def test_no_during_rollover_keeps_new_capture_math(qtbot, library, tmp_path):
     assert sidecar_math(record) == [MUL]
 
 
+def test_yes_during_rollover_removes_only_from_the_original_capture(qtbot, library, tmp_path):
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    first, = capture_and_wait(qtbot, panel, library, 1)
+    library.set_math(first, [MUL], [{"tool": "stats", "channel": "M1", "params": {}, "result": {}}])
+    second = library.save_capture(make_capture(freq=2000), name="Second", settings={}, math=[SUB])
+    library.set_math(second, [SUB], [{"tool": "stats", "channel": 1, "params": {}, "result": {}}])
+    asked = []
+
+    def rollover(text):
+        asked.append(text)
+        # the second capture's save completes while the prompt is open: the page shows it, with its own math
+        panel.math_keeper.show(second.load_capture(), second)
+        panel.view.set_math([SUB])
+        return True                                      # the person answers Yes
+
+    panel.math_keeper.confirm = rollover
+    edit_math(panel, [])
+    assert len(asked) == 1
+    assert panel.view.math() == [SUB]                    # the newly shown capture keeps its view and math
+    assert sidecar_math(second) == [SUB]                 # ...its math...
+    assert [(e["tool"], e["channel"]) for e in reload(second).analyses] == [("stats", 1)]
+    assert sidecar_math(first) == [MUL]                  # the stale Yes removed nothing from anywhere
+    assert len(reload(first).analyses) == 1
+    assert device_math.get(FLUKE.id) == [MUL]
+
+
 def test_math_edit_while_a_second_capture_saves_rewrites_the_shown_one_and_the_new_one_follows_the_setup(qtbot, library, tmp_path, monkeypatch):
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     first, = capture_and_wait(qtbot, panel, library, 1)
