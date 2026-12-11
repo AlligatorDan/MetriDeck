@@ -2119,6 +2119,22 @@ def test_pending_level_resolves_against_pending_range_at_dispatch(qtbot, library
     assert "('Trigger level', '+0.12 div')" in sets[1]
 
 
+def test_a_pending_level_dropdown_pick_snaps_when_the_new_vdiv_makes_it_no_pick(qtbot, library):
+    """Fix round 2: a Level dropdown pick resolved at dispatch against a different (queued) V/div goes
+    unchanged only while its converted divisions are still one of the setting's verified picks. The 199C's
+    listed 250 mV at 500 mV/div is +0.50 div; with 1 V/div queued it converts to +0.25 div - not a verified
+    pick and off the 0.04 grid - so it snaps to +0.24 div and the queued range change is not rejected."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["B coupling"], "AC")                 # write 1 inflight
+    pick(panel.form_controls["A range"], "1 V")                   # pending range -> 1 V/div
+    pick(panel.form_controls["Trigger level"], "250 mV")          # a dropdown pick: +0.50 div at 500 mV/div
+    worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 1)
+    sets = [c for c in worker.calls if c.startswith("set_settings")]
+    assert len(sets) == 2
+    assert "('A range', '1 V/div')" in sets[1]
+    assert "('Trigger level', '+0.24 div')" in sets[1]            # snapped, never '+0.25 div'
+
+
 def test_pending_range_invalid_at_pending_probe_is_dropped_with_message(qtbot, library):
     """R7-9: an A range picked at 1:1 that is invalid at a pending 10:1 is dropped with a message; the rest
     of the batch is sent."""

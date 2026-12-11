@@ -1489,8 +1489,13 @@ class FlukePanel(QWidget):
                     try:
                         volts = setup_form.parse_field(intent, "V")
                         divs = volts / volts_per_div
-                        if not picked:      # a free-typed value snaps to the grid; a listed pick goes exactly (I3)
-                            divs = (divs / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
+                        clamped = max(Decimal("-4"), min(Decimal("4"), divs))
+                        # a listed pick goes exactly only while the divisions it converts to are still one
+                        # of the setting's verified picks at dispatch (fix round 2); typed values, and picks
+                        # a queued V/div change turned into something the driver would refuse, snap to the grid
+                        picks = self._writable.get("Trigger level", ())
+                        if not picked or format_divs(clamped) not in picks:
+                            divs = (clamped / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
                         canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
                     except (ValueError, DecimalException) as exc:
                         dropped.append(f"Trigger level: {exc}")
