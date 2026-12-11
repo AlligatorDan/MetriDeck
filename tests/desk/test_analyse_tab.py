@@ -1046,7 +1046,76 @@ def test_analyse_shows_a_disabled_row_when_the_stale_cache_cannot_be_verified(ri
     assert rig.tab.view.math() == []                      # no stale math shown as if it came from disk
 
 
-def test_analyse_conflict_reload_failure_keeps_the_view_read_only(rig, qtbot, monkeypatch):
+def test_analyse_disables_unverified_library_row_and_recovers(rig, monkeypatch):
+    from pathlib import Path
+
+    rec = _save_math(rig, [], name="locked")
+    rig.select(rec)
+    rig.win.latest_saved = rec
+    rig.win.library.set_math(rig.win.library.open_external(rec.npz), [M1_ADD])
+    combo = rig.tab.capture_combo
+    read_bytes = Path.read_bytes
+    failures = iter(("Library listing", "cached latest"))
+    failed = []
+
+    def fail_each_read_once(path):
+        if path == rec.sidecar and (source := next(failures, None)) is not None:
+            failed.append(source)
+            raise PermissionError("locked")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_each_read_once)
+    rig.tab._rebuild(rig.win.library.list_captures())
+    assert failed == ["Library listing", "cached latest"]
+    assert [combo.itemData(i).npz for i in range(combo.count())] == [rec.npz, rec.npz]
+    assert not combo.model().item(1).isEnabled()
+    assert combo.itemData(1, 3) == "couldn't read - retrying"
+    assert combo.currentIndex() == -1
+    assert rig.tab._rec is None
+    assert not rig.tab.view._math_editable
+
+    rig.tab._rebuild(rig.win.library.list_captures())
+    rig.idle()
+    assert rig.tab.view.math() == [M1_ADD]
+    assert rig.tab.view._math_editable
+
+
+def test_analyse_save_handler_skips_disabled_latest(rig, monkeypatch):
+    from pathlib import Path
+
+    previous = rig.save(name="previous")
+    rig.select(previous)
+    latest = _save_math(rig, [M1_ADD], name="latest")
+    rig.win.latest_saved = latest
+    rig.win.library.set_math(rig.win.library.open_external(latest.npz), [])
+    read_bytes = Path.read_bytes
+    failed = []
+
+    def fail_latest_once(path):
+        if path == latest.sidecar and not failed:
+            failed.append(path)
+            raise PermissionError("locked")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_latest_once)
+    rig.tab.on_capture_saved(latest)
+    combo = rig.tab.capture_combo
+    assert failed == [latest.sidecar]
+    assert combo.itemData(0).npz == latest.npz
+    assert not combo.model().item(0).isEnabled()
+    assert combo.currentData().npz == previous.npz
+    assert rig.tab._rec.npz == previous.npz
+    assert rig.tab.view.math() == []
+
+    combo.setCurrentIndex(0)  # Qt also allows callers to set a disabled index directly.
+    assert combo.currentIndex() == -1
+    assert rig.tab._rec is None
+    assert not rig.tab.view._math_editable
+    rig.win.lister.wait()
+
+
+@pytest.mark.parametrize("recover", [False, True], ids=["read-only", "same-content-recovery"])
+def test_analyse_conflict_reload_failure_keeps_the_view_read_only(rig, monkeypatch, recover):
     """Review New-A: the conflict handler's re-read goes through the verified path. When it fails
     too, nothing is claimed to be the disk's math and no bare record is installed: the view keeps
     its last verified math, stays read-only, and says the capture could not be re-read."""
@@ -1079,6 +1148,14 @@ def test_analyse_conflict_reload_failure_keeps_the_view_read_only(rig, qtbot, mo
     assert [d["id"] for d in rig.tab.view.math()] == ["M1"]   # the last verified math, never empty-as-disk
     assert not rig.tab.message_label.isHidden()
     assert "Couldn't re-read" in rig.tab.message_label.text()
+
+    if recover:
+        rig.win.library.set_math(rec, [M1_ADD])
+        rig.tab._rebuild(rig.win.library.list_captures())
+        assert rig.tab.view.math() == [M1_ADD]
+        assert rig.tab.view._math_editable
+        rig.tab.view.edit_math([M1_ADD, m2])
+        assert reload(rec).math == [M1_ADD, m2]
 
 
 def test_analyse_rereads_the_first_row_when_the_sidecar_is_newer_than_the_cache(rig):

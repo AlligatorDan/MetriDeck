@@ -249,20 +249,15 @@ def sidecar_current(rec: CaptureRecord) -> bool:
     """True when `rec`'s sidecar data is what the disk holds now: the stamp taken when its sidecar
     was read matches the sidecar's (mtime_ns, size) now. A record read from the .npz alone carries
     no stamp, and an unreadable sidecar carries none either: neither is ever current."""
-    side = rec.sidecar
-    stamp = _sidecar_stamp(side)
-    if stamp is None:
-        # stat-ed nothing (or nothing left): current only when the record itself proves no sidecar
-        return rec._sidecar_version is None and not side.exists()
-    return rec._sidecar_version == stamp
+    return rec._sidecar_version is not None and rec._sidecar_version == _sidecar_stamp(rec.sidecar)
 
 
 def reload_verified(rec: CaptureRecord) -> CaptureRecord | None:
     """`rec` as stored now, but only when the sidecar read is verified: None when it could not be
     read or parsed. A bare .npz record is not the capture's content - caching it as the latest
     saved would let Analyse's next edit erase what the disk holds (math F1)."""
-    fresh = reload(rec)
-    return fresh if sidecar_current(fresh) else None
+    fresh = _record_for(rec.npz)
+    return fresh if not fresh.error and sidecar_current(fresh) else None
 
 
 def snapshot_sidecar(rec: CaptureRecord) -> tuple[CaptureRecord, bytes | None]:
