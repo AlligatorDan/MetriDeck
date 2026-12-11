@@ -450,6 +450,29 @@ def test_123_trigger_mode_refused_in_roll():
         WRITABLE_123["Trigger mode"].encode("free run", nodes)
 
 
+def test_123_reading_encoder_refuses_a_node_that_is_not_six_bytes():
+    """I4: the reading encoders share one guard - a missing or short reading node (the two-byte B case the
+    decoder shows as unknown) is refused with a ValueError, never sent as an edited three-byte node."""
+    nodes = {n.id: n.data for n in parse_setup(MANUAL_123)}
+    nodes[22] = b"\x01\x01"                              # the short B-reading case
+    with pytest.raises(ValueError, match="22"):
+        WRITABLE_123["B reading"].encode("V DC", nodes)
+    del nodes[12]                                        # a missing reading node, as refused too
+    with pytest.raises(ValueError, match="12"):
+        WRITABLE_123["A reading"].encode("V DC", nodes)
+
+
+def test_123_set_refuses_a_short_reading_node_before_backup_and_ps(tmp_path):
+    """I4: the refusal happens in the encoder, before any backup is written and before any PS is sent."""
+    with Fluke123.open(None, fake=True) as meter:
+        port = meter._link._port
+        port.setup = edit_setup(port.setup, {22: b"\x01\x01"})     # the meter now reports a two-byte B reading
+        with pytest.raises(ValueError, match="22"):
+            meter.set_settings({"B reading": "V DC"}, backup_dir=tmp_path)
+        assert list(tmp_path.iterdir()) == []               # no backup was filed
+        assert not any(command.startswith("PS") for command in port.log)
+
+
 def test_123_single_shot_readback_ignores_done_bit(tmp_path):
     """The meter sets byte 0 bit 0x80 of node 110 once a single shot has captured (F5c), so the 123's
     read-back of that node compares with the bit cleared on both sides: the set succeeds and returns

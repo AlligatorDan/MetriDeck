@@ -56,9 +56,9 @@ CONTROLS_MAX_W = 360                # the controls column starts no wider than t
 SENDING_SETUP = "Sending the setup to the meter…"     # the status row while a settings write runs
 A_ALWAYS_ON_TIP = "Input A is always on"              # R4-7: A on/off is not offered, but the box is laid out
 SLOPE_ITEMS = ("rise", "fall")                        # the Hantek page's words (R7-1)
-SWEEP_ITEMS = ("auto", "normal")                      # "single" is not offered in v1 (R4-7)
+SWEEP_ITEMS = ("auto", "normal")                      # the fallback for a table that names no Trigger mode
 SLOPE_WORDS = {"rise": "rising", "fall": "falling"}   # form word -> the driver's canonical text
-SWEEP_WORDS = {"auto": "free run", "normal": "on trigger"}
+SWEEP_WORDS = {"auto": "free run", "normal": "on trigger", "single": "single shot"}
 DIV_GRID = Decimal("0.04")                            # the meter's division grid, for typed values
 
 
@@ -1193,9 +1193,10 @@ class FlukePanel(QWidget):
                              pick=lambda c: self._pick("Trigger slope", c.currentText(), c, picked=True))
         c.setToolTip("The meter's own words are rising and falling")
         self.form_controls["Trigger slope"] = c
-        c = setup_form.combo(fl, "Sweep", SWEEP_ITEMS,
+        c = setup_form.combo(fl, "Sweep", self._sweep_items(),
                              pick=lambda c: self._pick("Trigger mode", c.currentText(), c, picked=True))
-        c.setToolTip("The meter's own words are free run and on trigger")
+        modes = self._writable.get("Trigger mode", ())
+        c.setToolTip("The meter's own words are " + (", ".join(modes) if modes else "free run and on trigger"))
         self.form_controls["Trigger mode"] = c
 
     def _rescale_form(self) -> None:
@@ -1220,10 +1221,28 @@ class FlukePanel(QWidget):
         level = self.form_controls.get("Trigger level")
         if level is not None and volts:
             level.set_values([float(Decimal(d) * volts) for d in self._div_picks("Trigger level")])
+        sweep = self.form_controls.get("Trigger mode")
+        if sweep is not None:
+            items = self._sweep_items()
+            if [sweep.itemText(i) for i in range(sweep.count())] != items:
+                shown = sweep.currentText()
+                sweep.clear()
+                sweep.addItems(items)
+                sweep.setCurrentIndex(max(sweep.findText(shown), 0) if shown else -1)
 
     def _range_choices(self, letter: str) -> tuple[str, ...]:
         """The V/div choices for one input: the driver's, already scaled by the probe it sent."""
         return self._writable.get(f"{letter} range", ())
+
+    def _sweep_items(self) -> list[str]:
+        """The Sweep combo's items: the model's verified Trigger mode choices in the Hantek's words (I2) -
+        the 123's table offers free run, on trigger and single shot; a table that names no Trigger mode
+        keeps the static pair."""
+        modes = self._writable.get("Trigger mode")
+        if not modes:
+            return list(SWEEP_ITEMS)
+        words = {canonical: word for word, canonical in SWEEP_WORDS.items()}
+        return [words.get(mode, mode) for mode in modes]
 
     def _div_picks(self, name: str, low: Decimal = Decimal("-4"), high: Decimal = Decimal("4")) -> list[float]:
         """The driver's picking steps for a division setting, as numbers (the form shows plain divisions)."""
@@ -1340,9 +1359,11 @@ class FlukePanel(QWidget):
             widgets["Trigger mode"] = widget
         for name in ("A position", "B position"):
             if name in pending:
-                intent, widget, _picked = pending[name]
+                intent, widget, picked = pending[name]
                 try:
-                    divs = setup_form.parse_field(intent, "div", grid=DIV_GRID)
+                    divs = setup_form.parse_field(intent, "div")
+                    if not picked:          # a free-typed value snaps to the grid; a listed pick goes exactly (I3)
+                        divs = (divs / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
                     canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
                 except (ValueError, DecimalException) as exc:
                     dropped.append(f"{name}: {exc}")
@@ -1454,7 +1475,7 @@ class FlukePanel(QWidget):
 
         # 5. Level, converting volts to divisions with the batch's resulting source and its resulting V/div
         if "Trigger level" in pending:
-            intent, widget, _picked = pending["Trigger level"]
+            intent, widget, picked = pending["Trigger level"]
             src = effective.get("Trigger source", "A")
             if src not in ("A", "B"):
                 dropped.append(f"Trigger level {intent!r} was dropped because Trigger source is {src}")
@@ -1467,7 +1488,9 @@ class FlukePanel(QWidget):
                 else:
                     try:
                         volts = setup_form.parse_field(intent, "V")
-                        divs = ((volts / volts_per_div) / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
+                        divs = volts / volts_per_div
+                        if not picked:      # a free-typed value snaps to the grid; a listed pick goes exactly (I3)
+                            divs = (divs / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
                         canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
                     except (ValueError, DecimalException) as exc:
                         dropped.append(f"Trigger level: {exc}")

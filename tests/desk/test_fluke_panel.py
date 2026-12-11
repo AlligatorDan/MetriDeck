@@ -1380,6 +1380,37 @@ def build_199c(qtbot, library, blocked: str = "") -> tuple[FlukePanel, StubFluke
     return panel, worker
 
 
+# The 123's decoded MANUAL setup (bench 2026-12-11, F5c: `18_manual_2026-12-11.bin`) and its verified
+# choices from the driver's own table (Task 8).
+SETTINGS_123 = {
+    "TrendPlot": "off", "A": "on", "B": "on", "A coupling": "DC", "B coupling": "DC",
+    "A probe": "1:1", "B probe": "1:1", "A range": "5 mV/div", "B range": "5 mV/div",
+    "A position": "0.00 div", "B position": "-0.99 div",
+    "A reading": "duty cycle +", "B reading": "crest factor",
+    "Timebase": "5 ms/div", "Trigger source": "A", "Trigger slope": "rising",
+    "Trigger mode": "free run", "Trigger level": "-0.06 div",
+}
+
+
+def writable_choices_123(**overrides) -> dict:
+    """The 123's writable choices on `SETTINGS_123` (with `overrides`), from the driver's own table."""
+    from freescope.instruments.fluke.setup_map_123 import WRITABLE_123
+    from freescope.instruments.fluke.writable import choices
+    current = dict(SETTINGS_123)
+    current.update(overrides)
+    return {name: choices(setting, current) for name, setting in WRITABLE_123.items()}
+
+
+def build_123(qtbot, library) -> tuple[FlukePanel, StubFlukeWorker]:
+    """A 123 panel that has been read with its verified table (Task 8): settings, then `writable`, then `""`."""
+    worker = StubFlukeWorker(FLUKE)
+    panel, worker = build(qtbot, library, worker, config=FLUKE)
+    worker.settings.emit(dict(SETTINGS_123))
+    worker.writable.emit(queued(writable_choices_123()))
+    worker.write_blocked.emit("")
+    return panel, worker
+
+
 def pick(combo, text: str) -> None:
     """A user's pick from a combo's list: the index is set and `activated` fires, as a click does."""
     i = combo.findText(text)
@@ -1506,13 +1537,45 @@ def test_range_choices_rescale_after_probe_change(qtbot, library):
 
 
 def test_123_panel_keeps_read_only_table(qtbot, library):
-    """A 123 has no writable settings: its panel keeps the read-only table and grows no form."""
+    """A 123 with no writable choices (an empty table) keeps the read-only table and grows no form."""
     panel, worker = build(qtbot, library)
     worker.settings.emit({"Input": "A DC coupled", "Timebase": "1 ms/div"})
     worker.writable.emit({})
     worker.write_blocked.emit("")
     assert panel.settings_form is None
     assert panel.setting_values() == {"Input": "A DC coupled", "Timebase": "1 ms/div"}
+
+
+def test_the_123_sweep_offers_its_verified_modes(qtbot, library):
+    """I2: the Sweep control takes its choices from the model's writable table: the 123 offers free run,
+    on trigger and single shot in the Hantek's words, and shows a "single shot" read-back as "single"."""
+    panel, worker = build_123(qtbot, library)
+    sweep = panel.form_controls["Trigger mode"]
+    assert [sweep.itemText(i) for i in range(sweep.count())] == ["auto", "normal", "single"]
+    assert "single shot" in sweep.toolTip() and "free run" in sweep.toolTip()
+    pick(sweep, "single")
+    assert worker.calls[-1] == "set_settings [('Trigger mode', 'single shot')]"
+    worker.settings_written.emit(dict(SETTINGS_123, **{"Trigger mode": "single shot"}), "backup", 1)
+    assert sweep.currentText() == "single"
+
+
+def test_a_listed_half_division_pick_goes_exactly(qtbot, library):
+    """I3: a pick from the step list is sent as the table lists it - +0.50 div goes as +0.50 div (126
+    counts), never snapped to the 0.04 grid (+0.52) on the way; a free-typed off-grid value still snaps,
+    and the Level pick converts with the source's effective V/div."""
+    panel, worker = build_123(qtbot, library)
+    position = panel.form_controls["A position"]
+    pick(position, "0.5 div")
+    assert worker.calls[-1] == "set_settings [('A position', '+0.50 div')]"
+    worker.settings_written.emit(dict(SETTINGS_123, **{"A position": "+0.50 div"}), "backup", 1)
+    # the Level row: at A's 5 mV/div a half division is 2.5 mV, and the pick goes as +0.50 div
+    level = panel.form_controls["Trigger level"]
+    pick(level, "2.5 mV")
+    assert worker.calls[-1] == "set_settings [('Trigger level', '+0.50 div')]"
+    worker.settings_written.emit(dict(SETTINGS_123, **{"Trigger level": "+0.50 div"}), "backup", 2)
+    # a typed off-grid value still snaps to the grid, as the driver's grid rule does
+    type_step(position, "0.51 div")
+    assert worker.calls[-1] == "set_settings [('A position', '+0.52 div')]"
 
 
 def test_bench_lane_has_no_form(qtbot):

@@ -123,10 +123,20 @@ def test_the_rebuild_helper_is_faithful():
     ({22: b"\x01\x01"}, "B reading", "unknown (0x0101)"),
     ({110: b"\x00\x09"}, "Trigger mode", "unknown (0x0009)"),
     ({110: b"\x00"}, "Trigger mode", "unknown (0x00)"),
+    # I1: a mode is recognised only with node 110 at 2 bytes AND node 101 at 2 bytes or more
+    ({101: b"\x00", 110: bytes.fromhex("8001")}, "Trigger mode", "unknown (0x8001)"),
+    ({101: b"\x00", 110: bytes.fromhex("0002")}, "Trigger mode", "unknown (0x0002)"),
     ({103: b"\x00"}, "Trigger level", "unknown (0x00)"),
 ])
 def test_an_unseen_code_is_shown_as_unknown_not_guessed(edits, key, shown):
     assert decode_settings(rebuild(BASE, edits))[key] == shown
+
+
+def test_a_missing_node_101_leaves_the_trigger_mode_unknown():
+    """I1: node 110 alone does not name a mode - without node 101 at 2 bytes or more, even a completed
+    single shot (`80 01`) is shown as the unknown hex of node 110."""
+    assert decode_settings(rebuild(BASE, {110: bytes.fromhex("8001")}, drop=(101,)))["Trigger mode"] == \
+        "unknown (0x8001)"
 
 
 def test_a_range_with_an_unknown_probe_is_unknown():
@@ -187,6 +197,9 @@ def test_decode_scales_returns_numeric_volts_per_div_with_probe_applied():
 
     assert decode_scales((MAP / "01_trend_off.bin").read_bytes()) == {1: 0.5, 2: 2.0}
     assert decode_scales((MAP / "15_a_probe_10to1.bin").read_bytes()) == {1: 2.0, 2: 5.0}
+    # M2: the MANUAL duty-cycle/crest-factor recording scales as volts too - 5 mV/div on both inputs
+    assert decode_scales((MAP / "18_manual_2026-12-11.bin").read_bytes()) == \
+        {1: pytest.approx(0.005), 2: pytest.approx(0.005)}
     assert decode_scales((MAP / "13_meter_ohms.bin").read_bytes()) == {}
     assert decode_scales(rebuild(BASE, drop=(12,))) == {}
     assert decode_scales(rebuild(BASE, {14: b"\x00\x20\x00"})) == {2: 2.0}

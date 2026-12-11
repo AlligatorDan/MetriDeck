@@ -187,7 +187,7 @@ def decode_settings(raw: bytes) -> dict[str, str]:
     for name, channel in channels.items():
         if channel:
             settings[f"{name} coupling"] = channel[1]
-    # B's probe (node 21) is read by symmetry with A's (node 11): it only ever held 0x01 on the bench.
+    # B's probe (node 21) is read by symmetry with A's (node 11): F5c verified all six ratios on both inputs.
     probes = {"A": _probe(nodes, 11), "B": _probe(nodes, 21)}
     for name, probe in probes.items():
         if probe:
@@ -229,15 +229,20 @@ def decode_settings(raw: bytes) -> dict[str, str]:
 
     # The trigger mode (F5c): node 110 byte 1 says single shot and roll; free run and on trigger are
     # node 101 byte 1's 0x20 bit. The meter sets byte 0 bit 0x80 of node 110 after a single shot.
+    # A mode is recognised only with node 110 at 2 bytes AND node 101 at 2 bytes or more (the brief);
+    # anything else is shown as the unknown hex of node 110.
     data = nodes.get(110)
     if data is not None:
         slope = nodes.get(101)
-        if len(data) == 2 and data[1] == 0x01:
-            settings["Trigger mode"] = "single shot"
-        elif len(data) == 2 and data[1] == 0x02:
-            settings["Trigger mode"] = "roll"
-        elif len(data) == 2 and data[1] == 0x00 and slope is not None and len(slope) > 1:
-            settings["Trigger mode"] = "free run" if slope[1] & 0x20 else "on trigger"
+        if len(data) == 2 and slope is not None and len(slope) > 1:
+            if data[1] == 0x01:
+                settings["Trigger mode"] = "single shot"
+            elif data[1] == 0x02:
+                settings["Trigger mode"] = "roll"
+            elif data[1] == 0x00:
+                settings["Trigger mode"] = "free run" if slope[1] & 0x20 else "on trigger"
+            else:
+                settings["Trigger mode"] = _unknown(data)
         else:
             settings["Trigger mode"] = _unknown(data)
 
@@ -301,7 +306,8 @@ def _encode_timebase(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
 
 def _encode_trigger_mode(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
     """Free run / on trigger / single shot (F5c): node 101 byte 1's 0x20 bit and node 110, other bits kept.
-    Roll (node 110 `00 02`) and a single shot in flight (`80 01`) are not writable from here."""
+    Roll (node 110 `00 02`) is not writable from here; a completed single shot (`80 01`, the meter's done
+    bit already set) is, and the guard checks byte 1."""
     data = nodes.get(110)
     if data is None or len(data) != 2 or data[1] not in (0x00, 0x01):
         raise SettingUnavailable(
@@ -329,6 +335,16 @@ def _encode_slope(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
     else:
         data[1] &= ~0x80 & 0xFF
     return {101: bytes(data)}
+
+
+def _encode_reading(text: str, node_id: int, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    """The reading text as the node's first three bytes, the previous reading in bytes 3-5 kept (F5c).
+    A node that is missing or not six bytes is refused: an edited node of another length is a layout the
+    bench never verified, and the refusal happens before any backup and any PS."""
+    data = nodes.get(node_id)
+    if data is None or len(data) != 6:
+        raise ValueError(f"cannot encode reading: node {node_id} is missing or not 6 bytes")
+    return {node_id: _READING_CODES[text] + data[3:]}
 
 
 def _encode_trigger_level(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
@@ -404,10 +420,10 @@ WRITABLE_123: dict[str, WritableSetting] = {
     ),
     "A reading": WritableSetting(
         "A reading", "choice", tuple(_READINGS.values()),
-        lambda text, nodes: {12: _READING_CODES[text] + nodes[12][3:]},
+        lambda text, nodes: _encode_reading(text, 12, nodes),
     ),
     "B reading": WritableSetting(
         "B reading", "choice", tuple(_READINGS.values()),
-        lambda text, nodes: {22: _READING_CODES[text] + nodes[22][3:]},
+        lambda text, nodes: _encode_reading(text, 22, nodes),
     ),
 }
