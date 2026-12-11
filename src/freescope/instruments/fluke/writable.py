@@ -29,15 +29,25 @@ class SettingUnavailable(ValueError):
 
 
 class SetReadbackError(FlukeError):
-    """An edited setup node did not read back as written after programming the meter."""
+    """An edited setup node did not read back as written after programming the meter.
 
-    def __init__(self, setting: str, node: int, backup: Path | None, message: str | None = None):
+    It carries what was asked for (`wanted`, the canonical value sent) and what the meter actually
+    reads back for that setting (`readback`, decoded from the post-write setup, or None when the
+    post-write setup does not decode), so a caller can show the mismatch without reading the meter
+    again (final review finding 6)."""
+
+    def __init__(self, setting: str, node: int, backup: Path | None, message: str | None = None,
+                 wanted: str | None = None, readback: str | None = None):
         self.setting = setting
         self.node = node
         self.backup = backup
+        self.wanted = wanted
+        self.readback = readback
         if message is None:
             backup_note = f" (backup: {backup})" if backup is not None else ""
-            message = f"{setting} (node {node}) did not read back as written{backup_note}"
+            asked = f"; asked for {wanted}" if wanted is not None else ""
+            has = f"; the meter has {readback}" if readback is not None else ""
+            message = f"{setting} (node {node}) did not read back as written{asked}{has}{backup_note}"
         super().__init__(message)
 
 

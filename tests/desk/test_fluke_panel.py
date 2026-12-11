@@ -1873,6 +1873,61 @@ def test_a_failed_write_keeps_its_words_through_the_recovery_read(qtbot, library
     assert panel.status_row.label.text() == SENDING_SETUP
 
 
+def test_a_failed_write_flashes_the_touched_field_amber_on_the_recovery_read(qtbot, library):
+    """Finding 6: after a failed write the recovery read shows the meter's own value and flashes the
+    field the write touched amber where it differs - the spec's success-path mismatch, on the failure
+    path - while the failure's words and backup path stay pinned in the status row."""
+    from freescope.desk import setup_form
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["A coupling"], "AC")               # the write that is running
+    worker.settings_values = dict(SETTINGS_199C)                # what the recovery read answers with
+    worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1)
+    until(qtbot, lambda: "refresh" in worker.calls)
+    worker.settings.emit(dict(SETTINGS_199C))                   # the recovery read: the meter kept DC
+    assert panel.form_controls["A coupling"].currentText() == "DC"       # the meter's value, not the pick
+    assert "backup: C:\\bk\\s.fluke-setup" in panel.status_row.label.text()   # the words stay (R7-7)
+    assert panel.status_row._tone == "red"
+    # the touched field flashes amber, and says both values
+    assert panel.form_controls["A coupling"].styleSheet() == setup_form._DIFF_STYLE
+    assert "you asked for AC" in panel.form_controls["A coupling"].toolTip()
+
+
+def test_edits_wait_for_a_fresh_snapshot_after_a_failed_write(qtbot, library):
+    """Finding 5: after a failed or uncertain write the form is disabled - the meter's state between the
+    failure and its recovery read is unknown - and a fresh settings snapshot re-enables it. A recovery
+    read that fails keeps the form disabled with the failure's words shown."""
+    panel, worker = build_199c(qtbot, library)
+    pick(panel.form_controls["A coupling"], "AC")
+    worker.settings_write_failed.emit("write outcome uncertain (the link dropped); "
+                                      "backup: C:\\bk\\s.fluke-setup", 1)
+    assert not panel.form_controls["A coupling"].isEnabled()    # edits gated until the fresh read
+    worker.failed.emit("Refresh failed (a read timed out)")     # the recovery read itself fails
+    assert not panel.form_controls["A coupling"].isEnabled()    # ... and stays disabled
+    assert "write outcome uncertain" in panel.status_row.label.text()   # the failure's words stay shown
+    worker.settings.emit(dict(SETTINGS_199C))                   # a fresh snapshot arrives
+    assert panel.form_controls["A coupling"].isEnabled()
+
+
+def test_a_missing_key_blanks_its_field_until_the_value_arrives(qtbot, library):
+    """Finding 5: a read-back without a key leaves its field blank ('–', and disabled for a choice
+    combo) - never a stale value the meter does not have - until a snapshot carries the value again."""
+    from freescope.desk.fluke_panel import MISSING
+    panel, worker = build_199c(qtbot, library)
+    assert panel.form_controls["A coupling"].currentText() == "DC"
+    worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "A coupling"})
+    combo = panel.form_controls["A coupling"]
+    assert combo.currentIndex() == -1                 # blank, not the stale "DC"
+    assert not combo.isEnabled()
+    worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "Timebase"})
+    tb = panel.form_controls["Timebase"]
+    assert tb.currentText() == MISSING                # the step field shows the en dash
+    assert not tb.isEnabled()
+    worker.settings.emit(dict(SETTINGS_199C))         # the values arrive again
+    assert tb.currentText() != MISSING and tb.isEnabled()
+    assert combo.currentIndex() >= 0 and combo.isEnabled()
+
+
 def test_a_probe_change_rescales_the_choices_from_the_readback(qtbot, library):
     """I3: a probe write rebuilds its V/div steps from the read-back before any pending pick goes - no
     manual Refresh, and no `writable` signal injected."""

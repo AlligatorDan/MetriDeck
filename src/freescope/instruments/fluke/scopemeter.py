@@ -1067,10 +1067,12 @@ class FlukeScopeMeter:
             working_nodes = dict(pre_nodes)
             edited_nodes: dict[int, bytes] = {}
             node_to_setting: dict[int, str] = {}
+            canonical_by_setting: dict[str, str] = {}
             for name in ordered_names:
                 setting = setup_map.writable[name]
                 current = setup_map.settings(edit_setup(pre_block.raw, edited_nodes))
                 canonical = parse_value(setting, changes[name], current)
+                canonical_by_setting[name] = canonical
                 edits = setting.encode(canonical, working_nodes)
                 working_nodes.update(edits)
                 edited_nodes.update(edits)
@@ -1141,6 +1143,18 @@ class FlukeScopeMeter:
                     _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
 
                 post_nodes = {node.id: node.data for node in post_block.nodes}
+
+                def _mismatch(node_id: int) -> SetReadbackError:
+                    # Finding 6: the error carries what was asked for and what the meter actually has,
+                    # decoded, so the GUI can flash the affected field without reading the meter again.
+                    name = node_to_setting[node_id]
+                    try:
+                        readback = setup_map.settings(post_block.raw).get(name)
+                    except Exception:
+                        readback = None            # a post-write setup that does not decode says nothing
+                    return SetReadbackError(name, node_id, backup_path,
+                                            wanted=canonical_by_setting.get(name), readback=readback)
+
                 for node_id, expected in edited_nodes.items():
                     got = post_nodes.get(node_id)
                     if self.profile.setup_map == "123":
@@ -1151,10 +1165,10 @@ class FlukeScopeMeter:
                             # so this node is compared with that bit cleared on both sides.
                             if (got is None or len(got) != len(expected)
                                     or (got[0] & ~0x80) != (expected[0] & ~0x80) or got[1:] != expected[1:]):
-                                raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
+                                raise _mismatch(node_id)
                             continue
                     if got != expected:
-                        raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
+                        raise _mismatch(node_id)
 
                 try:
                     decoded_settings = setup_map.settings(post_block.raw)

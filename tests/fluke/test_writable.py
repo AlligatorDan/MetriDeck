@@ -286,6 +286,12 @@ def test_set_readback_mismatch_reports_setting(tmp_path):
             assert "Timebase" in str(err)
             assert "111" in str(err)
             assert str(err.backup) in str(err)
+            # Finding 6: the error carries what was asked for and what the meter actually read back,
+            # decoded, so the GUI can flash the affected field without reading the meter again.
+            assert err.wanted == "200 µs/div"
+            assert err.readback == "50 µs/div"         # the manual setup's own timebase, decoded
+            assert "asked for 200 µs/div" in str(err)
+            assert "meter has 50 µs/div" in str(err)
         finally:
             meter.close()
     finally:

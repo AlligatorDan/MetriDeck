@@ -216,6 +216,9 @@ class FlukePanel(QWidget):
         self._next_write_id = 0                         # R7-8: every write is sent with the next id, and its
                                                         # terminal outcome comes back tagged with it
         self._write_failure = ""                        # a failed write's words, kept through its recovery read
+        self._awaiting_fresh = False                    # finding 5: after a failed or uncertain write, edits
+                                                        # wait for a fresh setup snapshot (the recovery read)
+        self._missing_fields: set[str] = set()          # finding 5: fields the last read-back carried no key for
         self._form_error = ""                           # a typed value the form refused, in the status row
         self._form_readback: dict[str, str] = {}        # last read-back text per field, kept separate from e.shown
         self._settings_paused = False
@@ -839,7 +842,9 @@ class FlukePanel(QWidget):
             return
         self._inflight = None
         self._pending_settings.clear()
-        self._sent_settings, self._sent_widgets = {}, {}
+        # Finding 6: what the write sent stays as mismatch context - the recovery read flashes the fields
+        # it touched amber where the meter's value differs - and is consumed when that read lands.
+        self._awaiting_fresh = True                     # finding 5: edits wait for the fresh snapshot
         self._write_failure = why
         self._failure = why
         self._tell(why)
@@ -886,8 +891,16 @@ class FlukePanel(QWidget):
             return
         self.settings_paused_label.hide()     # the settings came back: the meter is not recording them away
         self._settings_paused = False
+        self._awaiting_fresh = False          # finding 5: a fresh snapshot has arrived - edits may go again
         self._apply_settings(settings)
-        self._show_form_values(self._settings)
+        sent, widgets = self._sent_settings, self._sent_widgets
+        if self._write_failure and sent:
+            # Finding 6: the recovery read after a failed write flashes the fields that write touched -
+            # green where the meter took the value, amber where it chose another - and consumes the context.
+            self._sent_settings, self._sent_widgets = {}, {}
+            self._show_form_values(self._settings, sent, widgets)
+        else:
+            self._show_form_values(self._settings)
 
     def _apply_settings(self, settings: dict) -> None:
         """The decoded settings: all of them are kept here for the bench summary and the other consumers, and
@@ -1606,8 +1619,23 @@ class FlukePanel(QWidget):
         widgets = widgets or {}
         volts = self._volts_per_div()
         for name, widget in self.form_controls.items():
-            if name == "A" or name not in settings:
+            if name == "A":
                 continue
+            if name not in settings:
+                # Finding 5: the read-back carries no value for this field - blank it (an en dash for a
+                # step field, blank for a choice combo) and gate it until a value arrives, never leaving
+                # a stale value on screen as if the meter had it.
+                self._missing_fields.add(name)
+                self._form_readback.pop(name, None)
+                if isinstance(widget, QComboBox) and widget.isEditable():
+                    widget.setEditText(MISSING)
+                elif isinstance(widget, QComboBox):
+                    widget.setCurrentIndex(-1)
+                else:
+                    widget.setText(MISSING)
+                widget.shown = MISSING
+                continue
+            self._missing_fields.discard(name)
             value = settings[name]
             try:
                 if name in ("A coupling", "B coupling", "Trigger source"):
@@ -1641,11 +1669,19 @@ class FlukePanel(QWidget):
                 ok = value == sent[name]
                 self._flash_widget(widget, ok, "" if ok else
                                    f"The meter chose {value} (you asked for {sent[name]})")
+        self._paint_controls()          # finding 5: the missing fields' gating takes effect with this paint
 
     def _set_combo(self, combo, text: str) -> None:
         i = combo.findText(text)
         if i >= 0:
             combo.setCurrentIndex(i)
+            if combo.toolTip().startswith("the meter has "):
+                combo.setToolTip(self._form_tips.get(combo, ""))   # finding 5: the offer tip lifts
+        else:
+            # Finding 5: a read-back value this form does not offer is shown blank - never added as a
+            # pickable choice, and never a stale pick left on screen - with a tip saying what the meter has.
+            combo.setCurrentIndex(-1)
+            combo.setToolTip(f"the meter has {text}, which this form does not offer")
 
     def _set_step(self, combo, value: float) -> None:
         """A step field onto the value it holds: the list's own item when there is one, else the value in the
@@ -1674,9 +1710,11 @@ class FlukePanel(QWidget):
 
     def _form_free(self) -> bool:
         """When the form may be picked: nothing running or pending on this meter, the slot usable, writes
-        not refused (R7-2), and the meter not recording its settings away."""
+        not refused (R7-2), the meter not recording its settings away, and - finding 5 - no failed or
+        uncertain write waiting for its fresh snapshot."""
         return (not self._busy and not self._pending and not self._blocked()
-                and not self._write_blocked and not self._settings_paused)
+                and not self._write_blocked and not self._settings_paused
+                and not self._awaiting_fresh)
 
     # ---- saving, exactly as CaptureTab does ---------------------------------------------------------
     class _SaveDone(QObject):
@@ -1866,7 +1904,7 @@ class FlukePanel(QWidget):
             for name, widget in self.form_controls.items():
                 if name == "A":
                     continue                       # shown, never writable (R4-7): its own tip stays
-                usable = free_form
+                usable = free_form and name not in self._missing_fields   # finding 5: no value, no edit
                 if name == "Trigger level" and self._settings.get("Trigger source", "A") == "Ext":
                     usable = False                 # the driver refuses the level while the source is Ext
                 widget.setEnabled(usable)

@@ -938,6 +938,35 @@ def test_set_settings_failure_after_a_backup_names_it(qtbot, workers, tmp_path):
     assert text == f"the write outcome is uncertain: the link dropped mid-write; backup: {backups[0]}"
 
 
+def test_a_readback_mismatch_is_said_with_both_values(qtbot, workers, tmp_path):
+    """Final review finding 6: a meter that accepts the PS but keeps its own value fails the read-back,
+    and the write's own outcome names the setting, the value asked for and the value the meter has -
+    decoded from the post-write setup - so the GUI can flash the affected field without reading the
+    meter again. The outcome keeps its (str, int) shape: text, then the write's id."""
+    meter = meter_199c(MANUAL_199C_RAW)
+    port = meter._link._port
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+
+    orig_receive = port._receive_block
+
+    def accept_but_keep(data):
+        orig_receive(data)
+        if port._block is None:
+            port.setup = MANUAL_199C_RAW      # the PS is acknowledged; the meter keeps its own Timebase
+
+    port._receive_block = accept_but_keep
+    drv.set_settings.emit({"Timebase": "200us"}, 11)
+    until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("settings_written"), timeout=20000)
+    assert rec.args("settings_written") == []
+    (text, wid), = rec.args("settings_write_failed")
+    assert wid == 11                                    # R7-8: the outcome carries the write's id
+    assert "Timebase" in text and "node 111" in text
+    assert "asked for 200 µs/div" in text
+    assert "the meter has 50 µs/div" in text            # the manual setup's own timebase, decoded
+    assert rec.args("failed") == []                     # a write's failure is the write's own, never generic
+
+
 def test_set_settings_needs_a_captures_folder(qtbot, workers):
     """A worker built without a captures folder cannot back a write up, and says so instead of writing
     settings with no way back."""
