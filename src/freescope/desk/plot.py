@@ -445,6 +445,8 @@ def _fmt_cursor(value: float | None, unit: str = "", digits: int = 4) -> str:
         return "–"
     if value == 0:
         return f"{0.0:.{digits - 1}f} {unit}".rstrip()
+    if not unit:
+        return f"{value:.{digits}g}"                       # dimensionless (F7): a plain number, never an SI prefix
     if unit in NO_PREFIX_UNITS:
         if abs(value) < 1e-3 or abs(value) >= 1e4:
             return f"{value:.{digits - 1}e} {unit}".rstrip()

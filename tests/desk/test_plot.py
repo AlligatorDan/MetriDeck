@@ -621,6 +621,38 @@ def test_cursor_readout_missing_out_of_span_nan_empty_and_single_ch2(qtbot):
     assert "CH1" not in v.readout_text()
 
 
+def test_cursor_off_the_record_shows_dash(qtbot):
+    """CH2's record ends at +1 µs while the capture runs to +4 µs: a cursor past CH2's last
+    sample shows '–' for CH2 and for the delta."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({
+        1: Trace(1, np.arange(1.0, 11.0), 1e6, 2.0, 0.0, trigger_offset=5),        # -5 .. +4 µs
+        2: Trace(2, np.array([1.0, 2.0, 3.0, 4.0]), 1e6, 2.0, 0.0, trigger_offset=2),  # -2 .. +1 µs
+    }, True))
+    v.set_cursors(0.0, 2e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "3.000 V"      # CH2 at 0 µs: its third sample
+    assert lines[2].split("\t")[-1] == "–"            # +2 µs is past CH2's last sample (+1 µs)
+    assert lines[3].split("\t")[-1] == "–"            # the delta needs both cursors on the record
+
+
+def test_cursor_on_nan_sample_shows_dash(qtbot):
+    """A cursor on a NaN sample of a math trace shows '–' for the trace and for the delta."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({
+        1: Trace(1, np.array([1.0, 2.0, 3.0, 4.0]), 1e6, 2.0, 0.0, trigger_offset=2),
+        2: Trace(2, np.array([1.0, 2.0, np.nan, 4.0]), 1e6, 2.0, 0.0, trigger_offset=2),
+    }, True))
+    _diff(v)                                          # M1 = CH1 - CH2: NaN at the trigger sample
+    v.set_cursors(0.0, 1e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "–"            # M1 at 0 µs: NaN sample
+    assert lines[2].split("\t")[-1] == "0.000 V"      # M1 at +1 µs: 4.0 - 4.0
+    assert lines[3].split("\t")[-1] == "–"
+
+
 @pytest.mark.parametrize("value,unit,expected", [
     (9.9994e-13, "s", "9.999e-13 s"),
     (9.9996e-13, "s", "1.000 ps"),
@@ -644,6 +676,7 @@ def test_cursor_readout_missing_out_of_span_nan_empty_and_single_ch2(qtbot):
     (-12.5e-3, "V", "-12.50 mV"),
     (4.51, "V", "4.510 V"),
     (1e-120, "s", "1.000e-120 s"),
+    (-0.03101, "", "-0.03101"),          # F7: dimensionless, never an SI prefix
 ])
 def test_fmt_cursor_fits_column_width_and_keeps_trailing_zeros(qtbot, value, unit, expected):
     from PySide6.QtGui import QFontMetrics
@@ -1566,6 +1599,25 @@ def test_all_nan_math_fit_does_not_raise(qtbot):
     v.reset_view()
     v.set_cursors(0.0, 1e-5)
     assert v.readout_text().splitlines()[1].split("\t")[-1] == "–"
+
+
+def test_dimensionless_math_cursor_readout_has_no_si_prefix(qtbot):
+    """F7: M1 = CH1 ÷ CH2 with equal units is dimensionless; the readout shows a plain number,
+    never an SI prefix ('-31.01 m' reads as metres)."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({
+        1: Trace(1, np.array([0.0, 0.0, -0.03101, 0.0]), 1e6, 1.0, 0.0, trigger_offset=2),
+        2: Trace(2, np.ones(4), 1e6, 1.0, 0.0, trigger_offset=2),
+    }, True))
+    v.set_math([_math("div")])
+    assert v.math_status()["M1"] is None
+    assert v.math_traces()["M1"].unit == ""                    # equal units divide out: dimensionless
+    v.set_cursors(0.0, 1e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "-0.03101"              # M1 at 0 µs: -0.03101 / 1.0
+    assert lines[2].split("\t")[-1] == "0.000"                 # M1 at +1 µs: 0.0 / 1.0
+    assert lines[3].split("\t")[-1] == "0.03101"               # the delta, likewise plain
 
 
 def test_math_visible_toggle(qtbot):

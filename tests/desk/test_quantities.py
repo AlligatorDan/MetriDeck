@@ -222,3 +222,10 @@ def test_dimensionless_unit_formatting():
     assert q.eng(0.001, "") == "0.001"
     assert q.fmt(-0.03101, "") == "-0.03101"
     assert "()" not in q.axis_title("")
+
+
+def test_dimensionless_value_has_no_si_prefix():
+    """F7: a dimensionless value is a plain number, never an SI prefix; fmt shows nan like None."""
+    assert q.fmt(-0.03101, "") == "-0.03101"
+    assert q.fmt(float("nan")) == "–"
+    assert q.fmt(float("nan"), "V") == "–"
