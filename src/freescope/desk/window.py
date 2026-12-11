@@ -752,7 +752,8 @@ class MainWindow(QMainWindow):
 
     def _retry_unverified_save(self, _records) -> None:
         """Retry the verified re-read of a save whose first one failed (a transient sidecar lock), on
-        every listing: once it succeeds the new capture replaces the first row (math F1, review I1)."""
+        every listing: once it succeeds the new capture replaces the first row and the selection
+        follows it just as a normal save's report does (math F1, review I1/New-B)."""
         pending = self._save_unverified
         if pending is None:
             return
@@ -760,7 +761,7 @@ class MainWindow(QMainWindow):
         if fresh is not None:
             self._save_unverified = None
             self.latest_saved = fresh
-            self.analyse_tab.refresh()
+            self.analyse_tab.on_capture_saved(fresh)
 
     def _on_tab_changed(self, _i: int) -> None:
         w = self.tabs.currentWidget()

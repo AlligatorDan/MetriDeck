@@ -962,10 +962,10 @@ def test_analyse_edit_survives_a_pending_save(rig, qtbot):
 
 
 def test_analyse_add_is_refused_when_the_first_row_is_stale_after_a_failed_reread(rig, qtbot, monkeypatch):
-    """C1 (review fix 2, re-review reproduction): M1 is present in the fresh Library listing but
-    absent from the editable first row - a one-shot failure during the stale first row's re-read
-    leaves the old cache in the enabled row. The M2 add made from that row must be refused (nothing
-    written) so M1 survives on disk. No auto-merge, no silent loss."""
+    """C1 (review fix 2/3, re-review reproduction): M1 is present in the fresh Library listing but
+    absent from the editable first row - a one-shot failure during the stale first row's re-read.
+    The stale cache is never shown or edited from: the listing's verified record takes row 0, and
+    the M2 add made from it keeps M1 (review I1: the row must not be the stale cache)."""
     import threading
     from dataclasses import replace
     from pathlib import Path
@@ -997,11 +997,88 @@ def test_analyse_add_is_refused_when_the_first_row_is_stale_after_a_failed_rerea
     rig.win.lister.wait()
     assert failed == [1]
     rig.idle()
-    assert [d["id"] for d in rig.tab.view.math()] == []  # the row shows the stale cache...
-    rig.tab.view.edit_math(rig.tab.view.math() + [M2_ADD])   # ...and the add it invites is refused
-    assert [d["id"] for d in reload(rec).math] == ["M1"]     # nothing written: M1 survives
-    assert [d["id"] for d in rig.tab.view.math()] == ["M1"]  # the disk's math is now what is shown
-    assert not rig.tab.message_label.isHidden()              # and the user is told, visibly
+    row0 = rig.tab.capture_combo.itemData(0)             # the verified listing record, never the stale cache
+    assert row0 is not None and row0.npz == rec.npz
+    assert [d["id"] for d in row0.math] == ["M1"]
+    assert rig.tab.capture_combo.model().item(0).isEnabled()
+    assert [d["id"] for d in rig.tab.view.math()] == ["M1"]
+    rig.tab.view.edit_math(rig.tab.view.math() + [M2_ADD])   # the add is made from verified math
+    assert [d["id"] for d in reload(rec).math] == ["M1", "M2"]   # M1 was never lost, M2 lands
+    assert rig.tab.message_label.isHidden()                  # no refusal happened: nothing to report
+
+
+def test_analyse_shows_a_disabled_row_when_the_stale_cache_cannot_be_verified(rig, qtbot, monkeypatch):
+    """Review I1 (fix round 3): with the listing unable to verify the capture either, the first row
+    is shown disabled ("couldn't read - retrying"), never as an editable row of stale content."""
+    import threading
+    from dataclasses import replace
+    from pathlib import Path
+
+    from freescope.desk.library import reload
+
+    rec = _save_math(rig, [], name="unlisted")
+    rig.select(rec)
+    rig.tab.view.edit_math([M1_ADD])
+    assert [d["id"] for d in reload(rec).math] == ["M1"]
+    rig.win.lister.wait()
+    stale = replace(rec, math=[], analyses=list(rec.analyses))
+    rig.win.latest_saved = stale
+    monkeypatch.setattr(rig.win.library, "list_captures", lambda: [])   # the listing verifies nothing
+
+    real, failed = Path.read_bytes, []
+
+    def flaky(self):
+        if (self == rec.sidecar and not failed
+                and threading.current_thread() is threading.main_thread()):
+            failed.append(1)
+            raise PermissionError("locked")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky)
+    rig.win.lister.refresh()
+    rig.win.lister.wait()
+    assert failed == [1]
+    row0 = rig.tab.capture_combo.itemData(0)
+    assert row0 is not None and row0.npz == rec.npz
+    assert row0.error == "couldn't read - retrying"       # the row says why it is disabled
+    assert not rig.tab.capture_combo.model().item(0).isEnabled()      # disabled: not editable
+    assert rig.tab.capture_combo.itemData(0, 3) == row0.error         # ToolTipRole: the same text
+    assert rig.tab.view.math() == []                      # no stale math shown as if it came from disk
+
+
+def test_analyse_conflict_reload_failure_keeps_the_view_read_only(rig, qtbot, monkeypatch):
+    """Review New-A: the conflict handler's re-read goes through the verified path. When it fails
+    too, nothing is claimed to be the disk's math and no bare record is installed: the view keeps
+    its last verified math, stays read-only, and says the capture could not be re-read."""
+    from pathlib import Path
+
+    from freescope.desk.library import reload
+
+    rec = _save_math(rig, [M1_ADD], name="conflict")     # M1 on disk from the start
+    rig.select(rec)
+    assert [d["id"] for d in rig.tab.view.math()] == ["M1"]
+    other = [{"id": "M2", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}]
+    rig.win.library.set_math(rec, other)                 # the disk advances behind the shown math
+    assert [d["id"] for d in reload(rec).math] == ["M2"]
+
+    real, reads = Path.read_bytes, []
+
+    def fail_second(self):
+        if self == rec.sidecar:
+            reads.append(1)
+            if len(reads) == 2:                         # read 1: the CAS check; read 2: the conflict reload
+                raise PermissionError("locked")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_second)
+    m2 = {"id": "M3", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    rig.tab.view.edit_math(rig.tab.view.math() + [m2])  # edited from [M1]: the disk holds [M2] -> conflict
+    assert len(reads) == 2                              # the conflict reload's re-read was the failed one
+    assert [d["id"] for d in reload(rec).math] == ["M2"]   # nothing was written over the disk
+    assert rig.tab.view._math_editable is False         # read-only: no editing until a re-read succeeds
+    assert [d["id"] for d in rig.tab.view.math()] == ["M1"]   # the last verified math, never empty-as-disk
+    assert not rig.tab.message_label.isHidden()
+    assert "Couldn't re-read" in rig.tab.message_label.text()
 
 
 def test_analyse_rereads_the_first_row_when_the_sidecar_is_newer_than_the_cache(rig):

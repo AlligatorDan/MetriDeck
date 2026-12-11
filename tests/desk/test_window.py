@@ -149,10 +149,10 @@ def test_latest_saved_is_reread_when_a_page_rewrite_reports_a_stale_record(made)
     assert win.latest_saved is not None and win.latest_saved.math == math
 
 
-def test_a_failed_reread_on_a_new_save_is_retried_on_the_next_listing(made, monkeypatch):
-    """Review fix 2 (Important): a one-shot read failure on a new save's report must not leave the
-    previous capture in the first row once the new sidecar is readable again. The save stays pending
-    and the next listing retries the verified re-read."""
+def test_a_failed_reread_on_a_new_save_is_retried_on_the_next_listing(made, qtbot, monkeypatch):
+    """Review fix 2 (Important) + New-B: a one-shot read failure on a new save's report must not
+    leave the previous capture in the first row once the new sidecar is readable again, and the
+    recovery must move an unpinned selection to the new capture just as a normal save's report does."""
     from pathlib import Path
 
     win, _w, _cfg = made
@@ -160,6 +160,7 @@ def test_a_failed_reread_on_a_new_save_is_retried_on_the_next_listing(made, monk
     win.capture_tab.capture_saved.emit(first)
     assert win.latest_saved is not None and win.latest_saved.npz == first.npz
     win.lister.wait()                                # no listing may race the one-shot
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
 
     second = win.library.save_capture(make_capture(), name="second", settings={})
     real, failed = Path.read_bytes, []
@@ -179,6 +180,10 @@ def test_a_failed_reread_on_a_new_save_is_retried_on_the_next_listing(made, monk
     assert win.latest_saved is not None and win.latest_saved.npz == second.npz  # the new capture takes the row
     combo = win.analyse_tab.capture_combo
     assert combo.itemData(0) is not None and combo.itemData(0).npz == second.npz
+    # New-B: the unpinned selection follows the recovered capture, not the old one's Library row
+    assert combo.currentIndex() == 0
+    assert combo.currentData() is not None and combo.currentData().npz == second.npz
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
 
 
 def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):

@@ -12,13 +12,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxL
                                QListWidget, QListWidgetItem, QPushButton, QSpinBox, QSplitter, QStackedWidget,
                                QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
+from dataclasses import replace
+
 from ..analysis import WINDOWS
 import copy
 
 from . import analyses, colours, math_channels as mc
 from . import quantities as qty
 from .library import (CaptureRecord, Library, MathChangedError, reload as reload_record,
-                      sidecar_current)
+                      reload_verified, sidecar_current)
 from .listing import CaptureLister
 from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours
@@ -450,12 +452,18 @@ class AnalyseTab(QWidget):
         cur = self._current()
         if cur is not None and not sidecar_current(cur):
             # The cached first row can predate a sidecar rewrite (a page edit landed after the
-            # cache was filled, or another program wrote the sidecar): re-read it before it is
-            # shown or edited from, and never adopt a bare .npz record as the capture's content
-            # (math F1, review I1). Unreadable now: the row keeps its last verified content.
-            fresh = reload_record(cur)
-            if sidecar_current(fresh):
+            # cache was filled, or another program wrote the sidecar). Analyse never shows, or
+            # lets the user edit, a record that was not read from the sidecar successfully
+            # (math F1, review I1): the verified re-read is the row, then the fresh listing's
+            # record for that capture, and with neither the row is shown disabled ("couldn't
+            # read - retrying") until the next listing verifies it again.
+            fresh = reload_verified(cur)
+            if fresh is not None:
                 cur = fresh
+            else:
+                listed = next((r for r in recs if r.npz == cur.npz and r.error is None
+                               and sidecar_current(r)), None)
+                cur = listed if listed is not None else replace(cur, error="couldn't read - retrying")
         entries = [(_latest_label(cur), cur)]
         opened = self._opened
         if opened is not None and all(r.npz != opened.npz for r in recs):
@@ -530,6 +538,9 @@ class AnalyseTab(QWidget):
         self._apply_units()
         self._fill_stored()
         self._update_run()
+        if rec is not None:
+            # a record is shown: editing is available again (a failed conflict re-read disabled it)
+            self.view.set_math_editable(True)
 
     def _on_channel(self, _i: int) -> None:
         self.view.set_emphasis(self.channel_combo.currentData())
@@ -840,6 +851,7 @@ class AnalyseTab(QWidget):
         self._rec = rec
         self._math_last = copy.deepcopy(list(rec.math))
         self.view.set_math(self._math_last)
+        self.view.set_math_editable(True)           # verified content is shown: editing is available again
         self._math_gen += 1
         self._results = {k: v for k, v in self._results.items() if not (k[0] == rec.npz and _is_math_id(k[1]))}
         self._fill_channels(self.channel_combo.currentData())
@@ -882,10 +894,19 @@ class AnalyseTab(QWidget):
                                           expected_math=old)   # edited from this list, or nothing is written
         except MathChangedError as e:
             # The disk's math changed after this edit was made (a pending save's report, a page
-            # edit, another program): nothing was written. Show what the capture holds now and say
-            # the edit was not saved - never silently, and never auto-merged (math F1, review C1).
-            self.on_record_changed(reload_record(rec))
-            self._show_error(f"Math not saved to {rec.name}: {e}. The math on disk is shown.")
+            # edit, another program): nothing was written. Show what the capture holds now - from
+            # a verified read only - and say the edit was not saved: never silently, never
+            # auto-merged, never empty math as if it came from disk (math F1, reviews C1/I1).
+            verified = reload_verified(rec)
+            if verified is not None:
+                self.on_record_changed(verified)
+                self._show_error(f"Math not saved to {rec.name}: {e}. The math on disk is shown.")
+            else:
+                # Nothing verified to show: the unsaved edit is not shown as if it landed, and the
+                # view stays read-only until a re-read succeeds (review New-A).
+                self.view.set_math(old)
+                self.view.set_math_editable(False)
+                self._show_error(f"Math not saved to {rec.name}: {e}. Couldn't re-read the capture; try again.")
             return
         except Exception as e:  # noqa: BLE001
             self.view.set_math(old)
