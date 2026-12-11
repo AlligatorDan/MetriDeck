@@ -1438,6 +1438,99 @@ def test_deep_record_decimation_bounded_time_and_memory(qtbot):
     assert t_band < 20.0, f"_band_data took {t_band:.2f} s"
 
 
+# ---- P3/P4: band decimation reduces each finite span separately; Fit sees one-sided extremes ---------
+
+def _sparse_nan_band(n, every=113):
+    """A ±1 V envelope whose two sides are both missing at every `every`-th sample."""
+    lo = np.full(n, -1.0)
+    hi = np.full(n, 1.0)
+    lo[::every] = np.nan
+    hi[::every] = np.nan
+    return lo, hi
+
+
+def _fill_area(bx: np.ndarray, by: np.ndarray) -> float:
+    """Total shoelace area of the finite spans of a `_band_polygon` result."""
+    ok = np.isfinite(bx) & np.isfinite(by)
+    padded = np.concatenate(([False], ok, [False]))
+    d = np.diff(padded.astype(np.int8))
+    total = 0.0
+    for s, e in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+        x, y = bx[s:e], by[s:e]
+        total += 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+    return total
+
+
+def test_band_fill_excludes_missing_samples(qtbot):
+    """P3: 80,001 points with samples 101–103 missing (one k=5 block). The fill path contains the
+    valid samples at 100 µs and 104 µs and no point between the missing 101 µs and the next valid
+    sample; the collapsed midpoint used to fill the gap instead."""
+    n = 80_001
+    lo = np.full(n, -1.0)
+    hi = np.full(n, 1.0)
+    lo[101:104] = np.nan
+    hi[101:104] = np.nan
+    cap = Capture({1: Trace(1, (lo + hi) / 2.0, 1e6, 1.0, 0.0, unit="V", trigger_offset=0,
+                            envelope=(lo, hi))}, True)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(cap)
+    bx, by = v.bands[1].getData()                # the enclosed fill: closed polygons + NaN separators
+    drawn = bx[np.isfinite(bx) & np.isfinite(by)] * 1e6
+    between = drawn[(drawn > 101.0) & (drawn < 104.0)]
+    assert len(between) == 0, f"the fill covers the missing samples at {between} µs"
+    assert np.any(np.isclose(drawn, 100.0)) and np.any(np.isclose(drawn, 104.0))
+
+
+def test_band_keeps_fill_with_sparse_nans(qtbot):
+    """P3: 8,000,000 points with one NaN every 113 samples. Each jointly finite span keeps its own
+    non-zero-width fill, so the band's polygons have non-zero total area; the collapsed midpoint
+    left every retained point isolated between separators, with zero area."""
+    from freescope.desk.plot import _band_data, _band_polygon
+
+    n = 8_000_000
+    lo, hi = _sparse_nan_band(n)
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", envelope=(lo, hi))
+    bt, blo, bhi = _band_data(tr)
+    bx, by, _ = _band_polygon(bt, blo, bhi)
+    assert _fill_area(bx, by) > 0.0, "the band lost its fill over valid spans"
+
+
+def test_fit_sees_one_sided_spike(qtbot):
+    """P4: a block whose lower envelope is all NaN and whose upper envelope holds one 80 V sample.
+    Fit's top is ≥ 80 V: each side's finite samples give Fit its own bound, so a one-sided extreme
+    is not dropped by the decimation."""
+    n = 80_001                                   # k=5: samples 50,000-50,004 share block 10,000
+    lo = np.zeros(n)
+    hi = np.zeros(n)
+    lo[50_000:50_005] = np.nan                   # that block's lower envelope is all missing
+    hi[50_000] = 80.0                            # one 80 V sample on the upper envelope
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", trigger_offset=0, envelope=(lo, hi))
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: tr}, True))
+    v.fit()
+    _y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y1 >= 80.0
+
+
+def test_band_decimation_time_budget(qtbot):
+    """Guard against a big slowdown, not a benchmark: 2,000,000 points with one NaN every 113
+    samples decimate in under 0.5 s (best of two runs)."""
+    from freescope.desk.plot import _band_data
+
+    n = 2_000_000
+    lo, hi = _sparse_nan_band(n)
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", envelope=(lo, hi))
+    runs = []
+    for _ in range(2):
+        t0 = time.perf_counter()
+        _band_data(tr)
+        runs.append(time.perf_counter() - t0)
+    best = min(runs)
+    assert best < 0.5, f"band decimation of 2 M points took {best:.2f} s (runs: {runs})"
+
+
 # ---- channel names, four channels, one title format (GUI consistency task 3) -------------------------
 
 def _four_channel_capture(a_volts: float = 1.0, c_volts: float = 5.0, *, visible=(1, 2, 3, 4)) -> Capture:
