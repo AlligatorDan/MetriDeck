@@ -41,6 +41,13 @@ log = logging.getLogger(__name__)
 
 _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does not have in its present state
 
+# The phase of a settings write, attached as `.phase` to every exception that leaves `set_settings` after its
+# backup was written (final review finding 7): the write ended before any PS was accepted, or after one was
+# accepted and before its read-back verified it. A caller can tell an unsent write from a sent setup that
+# awaits verification by this alone.
+PHASE_BEFORE_PS = "before PS"
+PHASE_PS_SENT = "PS sent, not verified"
+
 # IS status bits
 _REMOTE, _TRIGGERED, _ON = 16, 4096, 8192
 _HOLD = 256                    # IS bit 8: the 190 family's "Instrument in HOLD" (190 reference p. 23)
@@ -1072,6 +1079,10 @@ class FlukeScopeMeter:
 
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
             backup_path = self._write_backup(pre_block, backup_dir)
+            # F7: the phase this transaction has reached, attached to every exception that leaves it
+            # from here on - including a KeyboardInterrupt or a Preempted - so a caller can tell an
+            # unsent write from a sent setup that awaits verification.
+            phase = PHASE_BEFORE_PS
 
             def _raise_ps_refusal(err: FlukeRejected) -> None:
                 explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
@@ -1097,59 +1108,70 @@ class FlukeScopeMeter:
                 raise err
 
             try:
-                self._program_setup_guarded(edited_raw)
-            except FlukeRejected as first_err:
-                if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map == "199c":
-                    try:
-                        check_nodes = {n.id: n.data for n in self.setup().nodes}
-                    except Exception as read_err:
-                        _rethrow_or_wrap(read_err, "write outcome uncertain")
-                    ignored = setup_map.dependent_nodes
-                    before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
-                    after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
-                    if before_cmp == after_cmp:
+                try:
+                    self._program_setup_guarded(edited_raw)
+                    phase = PHASE_PS_SENT          # the meter acknowledged the block; verification is next
+                except FlukeRejected as first_err:
+                    if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map == "199c":
                         try:
-                            self._program_setup_guarded(edited_raw)
-                        except FlukeRejected as second_err:
-                            _raise_ps_refusal(second_err)
-                        except Exception as link_err:
-                            _rethrow_or_wrap(link_err, "write outcome uncertain")
+                            check_nodes = {n.id: n.data for n in self.setup().nodes}
+                        except Exception as read_err:
+                            _rethrow_or_wrap(read_err, "write outcome uncertain")
+                        ignored = setup_map.dependent_nodes
+                        before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
+                        after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
+                        if before_cmp == after_cmp:
+                            try:
+                                self._program_setup_guarded(edited_raw)
+                                phase = PHASE_PS_SENT
+                            except FlukeRejected as second_err:
+                                _raise_ps_refusal(second_err)
+                            except Exception as link_err:
+                                _rethrow_or_wrap(link_err, "write outcome uncertain")
+                        else:
+                            _raise_ps_refusal(first_err)
                     else:
                         _raise_ps_refusal(first_err)
-                else:
-                    _raise_ps_refusal(first_err)
-            except Exception as link_err:
-                _rethrow_or_wrap(link_err, "write outcome uncertain")
+                except Exception as link_err:
+                    _rethrow_or_wrap(link_err, "write outcome uncertain")
 
-            try:
-                post_block = self.setup()
-            except Exception as read_err:
-                _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
+                try:
+                    post_block = self.setup()
+                except Exception as read_err:
+                    _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
 
-            post_nodes = {node.id: node.data for node in post_block.nodes}
-            for node_id, expected in edited_nodes.items():
-                got = post_nodes.get(node_id)
-                if self.profile.setup_map == "123":
-                    if node_id in (17, 27):
-                        continue                    # F5a: the meter rewrites these on every PS
-                    if node_id == 110:
-                        # F5c: the meter sets byte 0 bit 0x80 of node 110 once a single shot has captured,
-                        # so this node is compared with that bit cleared on both sides.
-                        if (got is None or len(got) != len(expected)
-                                or (got[0] & ~0x80) != (expected[0] & ~0x80) or got[1:] != expected[1:]):
-                            raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
-                        continue
-                if got != expected:
-                    raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
+                post_nodes = {node.id: node.data for node in post_block.nodes}
+                for node_id, expected in edited_nodes.items():
+                    got = post_nodes.get(node_id)
+                    if self.profile.setup_map == "123":
+                        if node_id in (17, 27):
+                            continue                    # F5a: the meter rewrites these on every PS
+                        if node_id == 110:
+                            # F5c: the meter sets byte 0 bit 0x80 of node 110 once a single shot has captured,
+                            # so this node is compared with that bit cleared on both sides.
+                            if (got is None or len(got) != len(expected)
+                                    or (got[0] & ~0x80) != (expected[0] & ~0x80) or got[1:] != expected[1:]):
+                                raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
+                            continue
+                    if got != expected:
+                        raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
 
-            try:
-                decoded_settings = setup_map.settings(post_block.raw)
-            except Exception as decode_err:
-                wrapped = FlukeError(f"the setup was sent, but not verified ({decode_err}); backup: {backup_path}")
-                wrapped.backup = backup_path  # type: ignore[attr-defined]   # R7-15: every exit after the backup carries it
-                raise wrapped from decode_err
+                try:
+                    decoded_settings = setup_map.settings(post_block.raw)
+                except Exception as decode_err:
+                    wrapped = FlukeError(f"the setup was sent, but not verified ({decode_err}); backup: {backup_path}")
+                    wrapped.backup = backup_path  # type: ignore[attr-defined]   # R7-15: every exit after the backup carries it
+                    raise wrapped from decode_err
 
-            return SetResult(settings=decoded_settings, backup=backup_path)
+                return SetResult(settings=decoded_settings, backup=backup_path)
+            except BaseException as err:
+                # F7: every exception that leaves the transaction from here - whatever its class, a
+                # KeyboardInterrupt or a Preempted included - carries the phase reached and the backup's
+                # path, and is re-raised as itself.
+                with contextlib.suppress(AttributeError):
+                    err.backup = backup_path  # type: ignore[attr-defined]
+                    err.phase = phase  # type: ignore[attr-defined]
+                raise
 
     def load_setup(self, path: str | Path) -> None:
         """Give the meter the setup in a file from `save_setup`, byte for byte. `ValueError`, with

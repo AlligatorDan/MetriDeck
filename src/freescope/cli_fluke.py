@@ -1170,7 +1170,13 @@ def set_(ctx, meter: FlukeScopeMeter, pairs):
     backup_dir = _settings_backup_dir(ctx)
     try:
         result = meter.set_settings(changes, backup_dir)
-    except Exception as e:
+    except BaseException as e:
+        # Finding 7: the write's phase and its backup, for every exception that leaves the transaction -
+        # Ctrl+C and an override included - said before the exit-code mapping speaks for it. The phase
+        # tells the caller whether nothing was sent or a setup awaits verification on the meter.
+        phase = getattr(e, "phase", None)
+        if phase is not None:
+            click.echo(f"write phase: {phase}", err=True)
         backup = getattr(e, "backup", None)
         if backup is not None and str(backup) not in str(e):
             click.echo(f"backup: {backup}", err=True)     # the setup was saved before the write went out

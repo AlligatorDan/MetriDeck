@@ -14,6 +14,7 @@ from click.testing import CliRunner
 
 from freescope import cli_fluke
 from freescope.cli import main
+from freescope.errors import Preempted
 from freescope.instruments.fluke import Fluke123, sim123
 from freescope.instruments.fluke.codec import edit_setup
 from freescope.waveform import Capture
@@ -971,6 +972,68 @@ def test_123_set_writes_one_value_and_files_its_backup(ports, monkeypatch, tmp_p
     assert backup.parent == tmp_path / "captures" / "setup-backups" / "fluke123"
     assert ports and "PS" in sent(ports)
     assert_closed(ports)
+
+
+def _fault_on_qs_count(monkeypatch, count, cause):
+    """Raise `cause` when the meter hears its `count`-th QS (the write's verification read is the second:
+    the first is the pre-write read)."""
+    real_execute = sim123.FakeFluke123Port._execute
+    qs_calls = []
+
+    def execute(self, name, argument):
+        if name == "QS":
+            qs_calls.append(argument)
+            if len(qs_calls) == count:
+                raise cause
+        return real_execute(self, name, argument)
+
+    monkeypatch.setattr(sim123.FakeFluke123Port, "_execute", execute)
+
+
+def test_set_ctrl_c_after_an_accepted_ps_keeps_exit_130_and_names_the_phase_and_backup(ports, monkeypatch, tmp_path):
+    """Finding 7: Ctrl+C as the verification read starts - the PS was accepted - keeps exit 130 and says
+    the phase and the backup before the word "interrupted"."""
+    _own_desk_config(monkeypatch, tmp_path)
+    _fault_on_qs_count(monkeypatch, 2, KeyboardInterrupt())
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 130
+    assert "interrupted" in result.stderr
+    assert "write phase: PS sent, not verified" in result.stderr
+    backup = next(Path(line.removeprefix("backup: "))
+                  for line in result.stderr.splitlines() if line.startswith("backup: "))
+    assert backup.exists()
+
+
+def test_set_override_before_the_ps_names_the_phase_and_backup(ports, monkeypatch, tmp_path):
+    """Finding 7: an override as the PS goes out says the write ended before the PS, with the backup."""
+    _own_desk_config(monkeypatch, tmp_path)
+    real_execute = sim123.FakeFluke123Port._execute
+
+    def execute(self, name, argument):
+        if name == "PS":
+            raise Preempted("lost hold", by={"name": "other"})
+        return real_execute(self, name, argument)
+
+    monkeypatch.setattr(sim123.FakeFluke123Port, "_execute", execute)
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 2
+    assert "lost hold" in result.stderr
+    assert "write phase: before PS" in result.stderr
+    assert "backup: " in result.stderr
+
+
+def test_set_override_after_the_ps_says_the_setup_waits_verification(ports, monkeypatch, tmp_path):
+    """Finding 7: an override after the accepted PS says the setup was sent and not verified, with the
+    backup - never the bare takeover message alone."""
+    _own_desk_config(monkeypatch, tmp_path)
+    _fault_on_qs_count(monkeypatch, 2, Preempted("lost hold", by={"name": "other"}))
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 2
+    assert "lost hold" in result.stderr
+    assert "write phase: PS sent, not verified" in result.stderr
+    backup = next(Path(line.removeprefix("backup: "))
+                  for line in result.stderr.splitlines() if line.startswith("backup: "))
+    assert backup.exists()
 
 
 def test_123_settings_choices_lists_the_verified_table(ports):

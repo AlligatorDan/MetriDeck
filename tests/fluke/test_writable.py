@@ -1033,3 +1033,47 @@ def test_every_post_backup_exit_carries_the_backup_on_the_exception(tmp_path, mo
             meter.close()
     finally:
         svc.stop()
+
+
+@pytest.mark.parametrize("stage, expected_phase", [
+    ("interrupt_after_ps", "PS sent, not verified"),
+    ("override_before_ps", "before PS"),
+    ("override_after_ps", "PS sent, not verified"),
+], ids=["Ctrl+C after an accepted PS", "override before the PS", "override after the PS"])
+def test_every_exception_leaving_the_transaction_carries_its_phase(tmp_path, monkeypatch, stage, expected_phase):
+    """Final review finding 7: the driver records the phase (`before PS`, or `PS sent, not verified`) and
+    the backup path on ANY exception leaving the transaction after the backup - a KeyboardInterrupt or a
+    Preempted included - re-raised as its own class, so a caller can tell an unsent write from a sent
+    setup that awaits verification."""
+    svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
+    try:
+        meter = FlukeScopeMeter.connect("fluke199c", name="test_phase")
+        try:
+            cause = (KeyboardInterrupt() if stage == "interrupt_after_ps"
+                     else Preempted("lost hold", by={"name": "other"}))
+            if stage == "override_before_ps":
+                monkeypatch.setattr(meter._link, "program_setup",
+                                    lambda raw: (_ for _ in ()).throw(cause))
+            else:
+                real_setup = meter.setup
+                calls = 0
+
+                def fail_after_ps(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:                 # the verification read: the PS was accepted before it
+                        raise cause
+                    return real_setup(*args, **kwargs)
+
+                monkeypatch.setattr(meter, "setup", fail_after_ps)
+            with pytest.raises(type(cause)) as exc_info:
+                meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
+            err = exc_info.value
+            assert err.phase == expected_phase
+            backups = list(tmp_path.glob("*.fluke-setup.json"))
+            assert len(backups) == 1
+            assert err.backup == backups[0]
+        finally:
+            meter.close()
+    finally:
+        svc.stop()
