@@ -636,6 +636,23 @@ def test_cursor_off_the_record_shows_dash(qtbot):
     assert lines[2].split("\t")[-1] == "–"            # +2 µs is past CH2's last sample (+1 µs)
     assert lines[3].split("\t")[-1] == "–"            # the delta needs both cursors on the record
 
+    # Within one sample of an endpoint but off the record: still '–', not the endpoint's value
+    v.set_cursors(0.0, 1.25e-6)                       # +1.25 µs rounds onto CH2's last sample (+1 µs)
+    lines = v.readout_text().splitlines()
+    assert lines[2].split("\t")[-1] == "–"
+    assert lines[3].split("\t")[-1] == "–"
+    v.set_cursors(-2.25e-6, 0.0)                      # -2.25 µs rounds onto CH2's first sample (-2 µs)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "–"
+    assert lines[3].split("\t")[-1] == "–"
+
+    # Exactly on an endpoint is a valid reading
+    v.set_cursors(-2e-6, 1e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "1.000 V"      # CH2's first sample
+    assert lines[2].split("\t")[-1] == "4.000 V"      # CH2's last sample
+    assert lines[3].split("\t")[-1] == "3.000 V"      # the delta of the two endpoints
+
 
 def test_cursor_on_nan_sample_shows_dash(qtbot):
     """A cursor on a NaN sample of a math trace shows '–' for the trace and for the delta."""

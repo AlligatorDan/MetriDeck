@@ -440,7 +440,8 @@ def _tabular_font(base: QFont) -> QFont:
 
 
 def _fmt_cursor(value: float | None, unit: str = "", digits: int = 4) -> str:
-    """Format `value` with `digits` significant digits, keeping trailing zeros (e.g. '4.510 V', '0.000 V')."""
+    """Format `value` with `digits` significant digits, keeping trailing zeros (e.g. '4.510 V', '0.000 V');
+    a dimensionless value is a plain number with no SI prefix (e.g. '-0.03101')."""
     if value is None or not math.isfinite(value):
         return "–"
     if value == 0:
@@ -1383,9 +1384,13 @@ class WaveformView(QWidget):
     def _value_at(self, tr: Trace, t: float) -> float | None:
         if len(tr.volts) == 0 or not math.isfinite(t) or tr.srate <= 0:
             return None
-        i = int(round(t * tr.srate)) + tr.trigger_index
-        if i < 0 or i >= len(tr.volts):
+        # Off the record means off the record even within one sample of an endpoint, where
+        # rounding to the nearest sample would land on that endpoint's value.
+        first = -tr.trigger_index / tr.srate
+        last = (len(tr.volts) - 1 - tr.trigger_index) / tr.srate
+        if t < first or t > last:
             return None
+        i = int(round(t * tr.srate)) + tr.trigger_index
         val = float(tr.volts[i])
         return val if math.isfinite(val) else None
 
