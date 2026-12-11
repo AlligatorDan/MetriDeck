@@ -1036,6 +1036,44 @@ def test_set_override_after_the_ps_says_the_setup_waits_verification(ports, monk
     assert backup.exists()
 
 
+@pytest.mark.parametrize("port", ["com6", "COM6", "\\\\.\\COM6"],
+                         ids=["lower case", "upper case", "windows device spelling"])
+def test_direct_backup_folder_is_one_folder_for_one_port(ports, monkeypatch, tmp_path, port):
+    """Finding 9: the direct-port backup folder comes from the normalized port - `com6`, `COM6` and
+    `\\\\.\\COM6` are one meter on one port and file their backups under one folder - with any remaining
+    path separator replaced, so the ident is one safe folder-name component."""
+    from freescope.instruments.fluke.scopemeter import SetResult
+    _own_desk_config(monkeypatch, tmp_path)
+
+    class StubMeter:
+        def __init__(self):
+            self.dir = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def set_settings(self, changes, backup_dir):
+            self.dir = backup_dir
+            backup = backup_dir / "20260101-000000.fluke-setup.json"
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_text("{}", encoding="utf-8")
+            return SetResult(settings={"Timebase": "200 µs/div"}, backup=backup)
+
+        def close(self):
+            pass
+
+    stub = StubMeter()
+    monkeypatch.setattr(cli_fluke, "_direct_meter_for", lambda profile, entry, p: stub)
+    result = CliRunner().invoke(main, ["fluke", "--direct", "--port", port, "set", "Timebase", "200us"])
+    assert result.exit_code == 0, result.output
+    assert stub.dir is not None
+    assert stub.dir.name == "fluke123-COM6"               # every spelling lands in the one folder
+    assert [p.name for p in (tmp_path / "captures" / "setup-backups").iterdir()] == ["fluke123-COM6"]
+
+
 def test_123_settings_choices_lists_the_verified_table(ports):
     """`settings --choices` lists the 123's writable settings with their live choices (F5c), reading the
     meter's present setup."""

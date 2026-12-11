@@ -630,7 +630,11 @@ def _open(ctx: click.Context) -> Fluke123:
     profile = _named_fluke_profile(ctx)
     entry = _registry_entry(ctx)                            # read once: the port and the profile are its own
     port = _direct_port(ctx, entry)
-    ctx.obj["fluke_backup_ident"] = f"{profile.model_id}-{port}"
+    # Finding 9: the folder comes from the normalized port - `com6`, `COM6` and `\\.\COM6` are one meter
+    # on one port and file under one folder - with any remaining path separator replaced, so the ident
+    # stays one safe folder-name component.
+    ident_port = normalize_port(port).replace("\\", "_").replace("/", "_")
+    ctx.obj["fluke_backup_ident"] = f"{profile.model_id}-{ident_port}"
     return _direct_meter_for(profile, entry, port)
 
 
