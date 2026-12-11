@@ -71,4 +71,4 @@ def sessions(tmp_path_factory):
 def test_hw_fluke_set_each_writable(sessions, model_id, setting):
     """One writable setting: write a neighbouring verified value, check the read-back, set the original
     back, and leave the meter's whole decoded settings as found (a dependent node moved is set back too)."""
-    run_case_guarded(sessions.get(model_id), setting)
+    run_case_guarded(sessions(model_id), setting)
