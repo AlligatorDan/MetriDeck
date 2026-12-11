@@ -331,12 +331,19 @@ class Trace:
         return self._edge_time(e[1] if e is not None else None, rising=False)
 
     def _edge_time(self, edges, rising: bool) -> float | None:
-        """The median 10-90 % time over `edges`: the time from 10 % to 90 % of the swing (falling: 90 % to 10 %)."""
+        """The median 10-90 % time over `edges`: the time from 10 % to 90 % of the swing (falling: 90 % to 10 %).
+
+        The 10/90 % levels are compared in the trace's own dtype (math F4): a float32 trace keeps main's
+        threshold membership - the level is rounded to float32, not the samples promoted past it."""
         if edges is None or len(edges) == 0:
             return None
         v, _ = analysis.trim_nonfinite(self.volts, self.trigger_index)
         lo, hi = float(v.min()), float(v.max())
         l10, l90 = lo + 0.1 * (hi - lo), lo + 0.9 * (hi - lo)
+        dtype = self.volts.dtype
+        if dtype != np.dtype(float) and np.issubdtype(dtype, np.floating):
+            l10 = float(np.asarray(l10, dtype=dtype))     # math F4: round the level, keep main's membership
+            l90 = float(np.asarray(l90, dtype=dtype))
         if rising:
             below = np.flatnonzero(v <= l10)      # start: last sample at/below 10 % at or before the edge
             k = np.searchsorted(below, edges, side="right") - 1

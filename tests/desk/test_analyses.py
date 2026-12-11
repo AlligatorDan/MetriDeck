@@ -258,6 +258,24 @@ def test_nan_tails_and_interior_gaps_in_analyses():
         assert r.error is not None and "gaps" in r.error
 
 
+def test_math_events_export_matches_times():
+    """Events exported from a math trace with a leading NaN tail (division by zero at the head):
+    the sample index counts from the untrimmed trace, so index x sample interval == the row's
+    time (the trigger sits on sample 0) (math F4)."""
+    srate = 100_000.0
+    n = 1000
+    x = np.arange(n)
+    ch1 = Trace(1, np.where((x % 100) < 50, 2.0, -2.0), srate, 1.0, 0.0, trigger_offset=0)
+    ch2 = Trace(2, np.where(x < 37, 0.0, 1.0), srate, 1.0, 0.0, trigger_offset=0)
+    m1 = evaluate(parse_defs([{"id": "M1", "expr": {"op": "div", "args": [{"ch": 1}, {"ch": 2}]}}]),
+                  {1: ch1, 2: ch2})["M1"]
+    assert np.isnan(m1.volts[:37]).all() and np.isfinite(m1.volts[37:]).all()
+    r = analyses.run(m1, "events", {"kind": "pulses", "width_gt": 1e-4})
+    assert r.error is None and r.summary["count"] > 0
+    for ev in r.events:
+        assert ev.index * (1.0 / srate) == pytest.approx(ev.time)
+
+
 def test_refresh_math_entries_stores_unit_error_instead_of_raising():
     cap = make_capture()
     m1_v = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
