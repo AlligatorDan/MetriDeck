@@ -1083,3 +1083,23 @@ def test_every_exception_leaving_the_transaction_carries_its_phase(tmp_path, mon
             meter.close()
     finally:
         svc.stop()
+
+
+def test_writable_grid_and_level_origin_come_from_the_models_data():
+    """Final review findings 3 and 4: the division grid a setting resolves against, and the reference the
+    trigger level's divisions are measured from, live in the model's data - exposed with no meter traffic:
+    the 123's Position and Level grid is -3.96..3.96 div in 0.04 steps and its level is measured from
+    screen centre; the 199C's is -4..4 div and its level from the source trace's zero."""
+    from freescope.instruments.fluke.scopemeter import level_origin, writable_grid
+    assert writable_grid("fluke123", "A position") == (Decimal("-3.96"), Decimal("3.96"), Decimal("0.04"))
+    assert writable_grid("fluke123", "B position") == (Decimal("-3.96"), Decimal("3.96"), Decimal("0.04"))
+    assert writable_grid("fluke123", "Trigger level") == (Decimal("-3.96"), Decimal("3.96"), Decimal("0.04"))
+    assert writable_grid("fluke123", "Trigger position") is None      # the 123's table names no such setting
+    assert writable_grid("fluke199c", "A position") == (Decimal("-4"), Decimal("4"), Decimal("0.04"))
+    assert writable_grid("fluke199c", "Trigger level") == (Decimal("-4"), Decimal("4"), Decimal("0.04"))
+    assert writable_grid("fluke199c", "Trigger position") == (Decimal("-12"), Decimal("1000"), Decimal("0.04"))
+    assert writable_grid("fluke190", "A position") is None            # a model with no writable table
+    assert writable_grid("fluke123", "Timebase") is None              # a writable setting with no grid
+    assert level_origin("fluke123") == "screen_centre"
+    assert level_origin("fluke199c") == "source_zero"
+    assert level_origin("fluke190") == "source_zero"                  # a model with no map: the default

@@ -19,6 +19,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 from functools import cached_property
 from pathlib import Path
 
@@ -109,6 +110,10 @@ class SetupMap:
     writable: Mapping[str, WritableSetting] = field(default_factory=dict)
     write_blocker: Callable[[dict[int, bytes]], str | None] | None = None
     dependent_nodes: frozenset[int] = frozenset()
+    # Where the family's Trigger level divisions are measured from (final review finding 3): "source_zero"
+    # - the source trace's own zero, the 199C - or "screen_centre" - screen centre, the 123, whose level
+    # counts run from the middle of the screen with the source's position between it and the trace zero.
+    level_origin: str = "source_zero"
 
 
 # Which map reads a model's setup nodes, by the name `FlukeProfile.setup_map` gives it (None, a model with no map,
@@ -121,6 +126,7 @@ _SETUP_MAPS: dict[str | None, SetupMap] = {
         decode_settings,
         writable=WRITABLE_123,
         dependent_nodes=frozenset({17, 27}),
+        level_origin="screen_centre",     # F3: its trigger level counts run from screen centre (setup_map_123)
     ),
     "199c": SetupMap(
         decode_scales_199c,
@@ -161,6 +167,26 @@ def writable_choices(model_id: str, settings: dict[str, str]) -> dict[str, tuple
         return {}
     current = {str(name): str(value) for name, value in settings.items()}
     return {name: choices(setting, current) for name, setting in setup_map.writable.items()}
+
+
+def writable_grid(model_id: str, name: str) -> tuple[Decimal, Decimal, Decimal] | None:
+    """The (low, high, step) division grid one of a model's writable settings resolves against, from the
+    model's own data with no meter traffic (final review finding 4): None for a model with no writable
+    table, a setting its table does not name, or a setting with no grid. The desk's settings form uses it
+    for Position and Level limits and steps instead of hard-coded ones."""
+    profile = PROFILES.get(model_id)
+    setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
+    setting = setup_map.writable.get(name) if setup_map is not None else None
+    return setting.grid if setting is not None else None
+
+
+def level_origin(model_id: str) -> str:
+    """Where a model's Trigger level divisions are measured from (final review finding 3): "source_zero" -
+    the source trace's own zero, the 199C - or "screen_centre" - screen centre, the 123. A model with no
+    setup map keeps the default, "source_zero"."""
+    profile = PROFILES.get(model_id)
+    setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
+    return setup_map.level_origin if setup_map is not None else "source_zero"
 
 
 @dataclass(frozen=True)

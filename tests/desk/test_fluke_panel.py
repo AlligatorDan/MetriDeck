@@ -1560,19 +1560,21 @@ def test_the_123_sweep_offers_its_verified_modes(qtbot, library):
 
 
 def test_a_listed_half_division_pick_goes_exactly(qtbot, library):
-    """I3: a pick from the step list is sent as the table lists it - +0.50 div goes as +0.50 div (126
-    counts), never snapped to the 0.04 grid (+0.52) on the way; a free-typed off-grid value still snaps,
-    and the Level pick converts with the source's effective V/div."""
+    """I3 + finding 3: a pick from the step list is sent as the table lists it - never snapped to the
+    0.04 grid on the way; a free-typed off-grid value still snaps. The Level pick converts with the
+    source's effective V/div and the 123's screen-centre reference: with A at +0.50 div, a 2.5 mV pick
+    (half a division above the trace zero) is +1.00 div from screen centre."""
     panel, worker = build_123(qtbot, library)
     position = panel.form_controls["A position"]
     pick(position, "0.5 div")
     assert worker.calls[-1] == "set_settings [('A position', '+0.50 div')]"
     worker.settings_written.emit(dict(SETTINGS_123, **{"A position": "+0.50 div"}), "backup", 1)
-    # the Level row: at A's 5 mV/div a half division is 2.5 mV, and the pick goes as +0.50 div
+    # the Level row: at A's 5 mV/div a half division is 2.5 mV, and with A's zero at +0.50 div the
+    # screen-centre divisions are 0.5 + 0.5 = +1.00
     level = panel.form_controls["Trigger level"]
     pick(level, "2.5 mV")
-    assert worker.calls[-1] == "set_settings [('Trigger level', '+0.50 div')]"
-    worker.settings_written.emit(dict(SETTINGS_123, **{"Trigger level": "+0.50 div"}), "backup", 2)
+    assert worker.calls[-1] == "set_settings [('Trigger level', '+1.00 div')]"
+    worker.settings_written.emit(dict(SETTINGS_123, **{"Trigger level": "+1.00 div"}), "backup", 2)
     # a typed off-grid value still snaps to the grid, as the driver's grid rule does
     type_step(position, "0.51 div")
     assert worker.calls[-1] == "set_settings [('A position', '+0.52 div')]"
@@ -1926,6 +1928,58 @@ def test_a_missing_key_blanks_its_field_until_the_value_arrives(qtbot, library):
     worker.settings.emit(dict(SETTINGS_199C))         # the values arrive again
     assert tb.currentText() != MISSING and tb.isEnabled()
     assert combo.currentIndex() >= 0 and combo.isEnabled()
+
+
+def test_123_trigger_position_row_is_disabled_with_a_reason(qtbot, library):
+    """Finding 4: the 123's writable table names no Trigger position, so its row stays in the layout but
+    is disabled with the reason - through every repaint - while the 199C's row stays usable."""
+    panel, worker = build_123(qtbot, library)
+    row = panel.form_controls["Trigger position"]
+    assert not row.isEnabled()
+    assert "not settable from here" in row.toolTip()
+    panel._paint_controls()
+    assert not row.isEnabled()
+    panel_199c, _ = build_199c(qtbot, library)
+    assert panel_199c.form_controls["Trigger position"].isEnabled()
+
+
+def test_123_typed_values_resolve_with_the_models_grid(qtbot, library):
+    """Finding 4: Position and Level typed values on the 123 resolve with the model's own grid (-3.96..3.96
+    div, 0.04 steps) from the WritableSetting, not a hard-coded +-4: 4 div - and the 20 mV at 5 mV/div that
+    is 4 div - clamp to +3.96 div, exactly what the driver would accept, never an off-grid or out-of-range
+    value sent for it to refuse."""
+    panel, worker = build_123(qtbot, library)
+    type_step(panel.form_controls["A position"], "4 div")
+    assert worker.calls[-1] == "set_settings [('A position', '+3.96 div')]"
+    worker.settings_written.emit(dict(SETTINGS_123, **{"A position": "+3.96 div"}), "backup", 1)
+    type_step(panel.form_controls["Trigger level"], "20 mV")     # 4 div at 5 mV/div, source A at 0.00 div
+    assert worker.calls[-1] == "set_settings [('Trigger level', '+3.96 div')]"
+
+
+def test_123_level_converts_from_screen_centre_with_the_batchs_position(qtbot, library):
+    """Finding 3: on the 123 the Level's volts are divisions from screen centre with the source channel's
+    position in the conversion - div = volts / Vdiv + source_position_div, and back. A typed level
+    resolves against the position the same batch carries when a Position change is pending."""
+    panel, worker = build_123(qtbot, library)
+    pick(panel.form_controls["Trigger source"], "B")               # write 1 in flight
+    type_step(panel.form_controls["B position"], "-0.52 div")      # merged pending, on the 0.04 grid
+    type_step(panel.form_controls["Trigger level"], "5 mV")        # merged pending: 1.00 div above B's zero
+    worker.settings_written.emit(dict(SETTINGS_123, **{"Trigger source": "B", "B position": "-0.52 div"}),
+                                 "backup", 1)
+    # the batch's own B position (-0.52 div) is in the conversion: 1.00 - 0.52 = +0.48 div
+    assert worker.calls[0] == "set_settings [('Trigger source', 'B')]"     # the write that was in flight
+    assert worker.calls[-1] == ("set_settings [('B position', '-0.52 div'), "
+                                "('Trigger level', '+0.48 div')]")
+
+
+def test_123_level_dropdown_labels_use_the_screen_centre_rule(qtbot, library):
+    """Finding 3: the Level's dropdown labels follow the same rule - the picks' divisions from screen
+    centre, in volts at the source's V/div with its position taken out: -3.96 div at 5 mV/div from 0.00 div
+    is -19.8 mV, and +3.96 div is +19.8 mV."""
+    panel, worker = build_123(qtbot, library)
+    level = panel.form_controls["Trigger level"]
+    assert level.itemText(0) == "-19.8 mV"
+    assert level.itemText(level.count() - 1) == "19.8 mV"
 
 
 def test_a_probe_change_rescales_the_choices_from_the_readback(qtbot, library):

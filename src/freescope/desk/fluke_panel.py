@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QForm
                                QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from ..instruments.fluke.scopemeter import HELD_MESSAGE, writable_choices
+from ..instruments.fluke.scopemeter import HELD_MESSAGE, level_origin, writable_choices, writable_grid
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import active_channels
 from ..instruments.fluke.units import _VOLT_UNITS, _eng
@@ -210,6 +210,8 @@ class FlukePanel(QWidget):
         self._form_titled: list[tuple[QGroupBox, str]] = []   # boxes whose title is in a channel colour
         self._form_row = 0                             # where the form goes in the controls layout (above the table)
         self._writable: dict[str, tuple[str, ...]] = {}
+        self._form_disabled: dict[str, str] = {}       # finding 4: rows the model's table names no write
+                                                        # for (the 123's Trigger position), with the reason
         self._write_blocked = ""
         self._inflight: int | None = None               # R7-8: write id of the currently running write, or None
         self._writing = False                           # passive mirror of worker's writing(bool) signal
@@ -1167,7 +1169,9 @@ class FlukePanel(QWidget):
         e = setup_form.edit(fl, "V/div", unit="V", steps=[self._number(c) for c in self._range_choices(letter)],
                             commit=lambda e: self._commit_unit(e, f"{letter} range", "V"))
         self.form_controls[f"{letter} range"] = e
-        e = setup_form.edit(fl, "Position", unit="div", steps=self._div_picks(f"{letter} position"),
+        pos_low, pos_high, _pos_step = self._div_grid(f"{letter} position")     # finding 4: the model's grid
+        e = setup_form.edit(fl, "Position", unit="div",
+                            steps=self._div_picks(f"{letter} position", pos_low, pos_high),
                             commit=lambda e: self._commit_divs(e, f"{letter} position"))
         self.form_controls[f"{letter} position"] = e
         c = setup_form.combo(fl, "Coupling", self._writable.get(f"{letter} coupling", ()),
@@ -1186,19 +1190,28 @@ class FlukePanel(QWidget):
         e = setup_form.edit(fl, "s/div", unit="s", steps=[self._number(c) for c in self._writable.get("Timebase", ())],
                             commit=lambda e: self._commit_unit(e, "Timebase", "s"))
         self.form_controls["Timebase"] = e
+        tp_low, tp_high = (writable_grid(self.config.model, "Trigger position")
+                           or (Decimal("-12"), Decimal("1000"), DIV_GRID))[:2]   # finding 4: the model's grid
         e = setup_form.edit(fl, "Trigger position", unit="div",
-                            steps=self._div_picks("Trigger position", Decimal("-12"), Decimal("1000")),
-                            commit=lambda e: self._commit_divs(e, "Trigger position", Decimal("-12"),
-                                                               Decimal("1000")))
+                            steps=self._div_picks("Trigger position", tp_low, tp_high),
+                            commit=lambda e: self._commit_divs(e, "Trigger position", tp_low, tp_high))
         self.form_controls["Trigger position"] = e
+        if "Trigger position" not in self._writable:
+            # Finding 4: the model's table names no Trigger position write (the 123): the row stays in
+            # the layout, disabled with the reason, through every repaint (_form_disabled in _paint_controls).
+            self._form_disabled["Trigger position"] = "The meter's trigger position is not settable from here"
+            e.setToolTip(self._form_disabled["Trigger position"])
         c = setup_form.combo(fl, "Source", self._writable.get("Trigger source", ()),
                              pick=lambda c: (self._pick("Trigger source", c.currentText(), c, picked=True),
                                              self._paint_controls()))     # Level waits while the source is Ext
         self.form_controls["Trigger source"] = c
         volts = self._volts_per_div()
+        src = self._settings.get("Trigger source", "A")
+        lvl_low, lvl_high, _lvl_step = self._div_grid("Trigger level")
         e = setup_form.edit(fl, "Level", unit="V",
-                            steps=[float(Decimal(d) * volts) for d in self._div_picks("Trigger level")]
-                            if volts else [],
+                            steps=([float(v) for d in self._div_picks("Trigger level", lvl_low, lvl_high)
+                                    if (v := self._level_volts(Decimal(d), volts, src)) is not None]
+                                   if volts else []),
                             commit=self._commit_level)
         e.setToolTip("The trigger level in volts, at the source input's current V/div")
         self.form_controls["Trigger level"] = e
@@ -1233,7 +1246,10 @@ class FlukePanel(QWidget):
         volts = self._volts_per_div()
         level = self.form_controls.get("Trigger level")
         if level is not None and volts:
-            level.set_values([float(Decimal(d) * volts) for d in self._div_picks("Trigger level")])
+            src = self._settings.get("Trigger source", "A")
+            lvl_low, lvl_high, _ = self._div_grid("Trigger level")
+            level.set_values([float(v) for d in self._div_picks("Trigger level", lvl_low, lvl_high)
+                              if (v := self._level_volts(Decimal(d), volts, src)) is not None])
         sweep = self.form_controls.get("Trigger mode")
         if sweep is not None:
             items = self._sweep_items()
@@ -1261,6 +1277,43 @@ class FlukePanel(QWidget):
         """The driver's picking steps for a division setting, as numbers (the form shows plain divisions)."""
         return [float(Decimal(v.removesuffix(" div").strip())) for v in self._writable.get(name, ())
                 if low <= Decimal(v.removesuffix(" div").strip()) <= high]
+
+    def _div_grid(self, name: str) -> tuple[Decimal, Decimal, Decimal]:
+        """The (low, high, step) division grid the model's own data gives for a division setting
+        (finding 4): its WritableSetting's grid - the 123's Position and Level are -3.96..3.96 in 0.04 -
+        and -4..4 in 0.04 steps when the model's table names no grid for it."""
+        return writable_grid(self.config.model, name) or (Decimal("-4"), Decimal("4"), DIV_GRID)
+
+    @staticmethod
+    def _level_pos_divs(text: str) -> Decimal:
+        """A position read-back like '-0.99 div' as divisions; 0 when the text is missing or unknown."""
+        try:
+            return Decimal(text.removesuffix(" div").strip())
+        except (ArithmeticError, AttributeError):
+            return Decimal("0")
+
+    def _level_volts(self, divs: Decimal, volts: Decimal | None, source: str,
+                     positions: dict[str, str] | None = None) -> Decimal | None:
+        """One Trigger level in volts at the source's V/div (finding 3): the 199C measures its divisions
+        from the source trace's own zero - volts = divs * Vdiv; the 123 measures from screen centre, with
+        the source's position between screen centre and the trace zero - volts = (divs - position) * Vdiv.
+        `positions` is the batch's settings when a Position change is pending, else the last read-back."""
+        if volts is None:
+            return None
+        if level_origin(self.config.model) == "screen_centre":
+            src = self._settings if positions is None else positions
+            divs = divs - self._level_pos_divs(src.get(f"{source} position", ""))
+        return divs * volts
+
+    def _level_divs(self, volts: Decimal, volts_per_div: Decimal, source: str,
+                    effective: dict[str, str]) -> Decimal:
+        """A typed Level in volts as the setting's divisions (finding 3): the 123's are measured from
+        screen centre with the batch's own source position in them - div = volts / Vdiv + position -
+        so a pending Position change is already in the conversion when the batch carries one."""
+        divs = volts / volts_per_div
+        if level_origin(self.config.model) == "screen_centre":
+            divs += self._level_pos_divs(effective.get(f"{source} position", ""))
+        return divs
 
     def _volts_per_div(self) -> Decimal | None:
         """The source input's current V/div from the read-back settings (the probe is already in it), for the
@@ -1375,9 +1428,10 @@ class FlukePanel(QWidget):
                 intent, widget, picked = pending[name]
                 try:
                     divs = setup_form.parse_field(intent, "div")
+                    low, high, step = self._div_grid(name)     # finding 4: the model's own grid, not +-4
                     if not picked:          # a free-typed value snaps to the grid; a listed pick goes exactly (I3)
-                        divs = (divs / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
-                    canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
+                        divs = (divs / step).to_integral_value(rounding=ROUND_HALF_UP) * step
+                    canonical = format_divs(max(low, min(high, divs)))
                 except (ValueError, DecimalException) as exc:
                     dropped.append(f"{name}: {exc}")
                     continue
@@ -1407,7 +1461,9 @@ class FlukePanel(QWidget):
             intent, widget, _picked = pending["Trigger position"]
             try:
                 divs = setup_form.parse_field(intent, "div", grid=DIV_GRID)
-                canonical = format_divs(max(Decimal("-12"), min(Decimal("1000"), divs)))
+                tp_low, tp_high = (writable_grid(self.config.model, "Trigger position")
+                                   or (Decimal("-12"), Decimal("1000"), DIV_GRID))[:2]   # finding 4
+                canonical = format_divs(max(tp_low, min(tp_high, divs)))
             except (ValueError, DecimalException) as exc:
                 dropped.append(f"Trigger position: {exc}")
             else:
@@ -1501,15 +1557,18 @@ class FlukePanel(QWidget):
                 else:
                     try:
                         volts = setup_form.parse_field(intent, "V")
-                        divs = volts / volts_per_div
-                        clamped = max(Decimal("-4"), min(Decimal("4"), divs))
+                        # finding 3: the model's own reference - the 123's divisions are measured from
+                        # screen centre with the batch's own source position in them
+                        divs = self._level_divs(volts, volts_per_div, src, effective)
+                        low, high, step = self._div_grid("Trigger level")     # finding 4: the model's grid
+                        clamped = max(low, min(high, divs))
                         # a listed pick goes exactly only while the divisions it converts to are still one
                         # of the setting's verified picks at dispatch (fix round 2); typed values, and picks
                         # a queued V/div change turned into something the driver would refuse, snap to the grid
                         picks = self._writable.get("Trigger level", ())
                         if not picked or format_divs(clamped) not in picks:
-                            divs = (clamped / DIV_GRID).to_integral_value(rounding=ROUND_HALF_UP) * DIV_GRID
-                        canonical = format_divs(max(Decimal("-4"), min(Decimal("4"), divs)))
+                            divs = (clamped / step).to_integral_value(rounding=ROUND_HALF_UP) * step
+                        canonical = format_divs(max(low, min(high, divs)))
                     except (ValueError, DecimalException) as exc:
                         dropped.append(f"Trigger level: {exc}")
                     else:
@@ -1659,7 +1718,11 @@ class FlukePanel(QWidget):
                         widget.setCurrentIndex(-1)
                         widget.setEditText("")
                     else:
-                        self._set_step(widget, float(Decimal(value.removesuffix(" div").strip()) * volts))
+                        # finding 3: the model's own reference - the 123's divisions run from screen
+                        # centre, so the source's position comes out of the volts
+                        divs = Decimal(value.removesuffix(" div").strip())
+                        shown = self._level_volts(divs, volts, self._settings.get("Trigger source", "A"))
+                        self._set_step(widget, float(shown))
             except (ValueError, ArithmeticError):
                 continue                      # a value the meter would not decode: the field keeps what it had
             shown_text = widget.text() if hasattr(widget, "text") else widget.currentText()
@@ -1905,6 +1968,8 @@ class FlukePanel(QWidget):
                 if name == "A":
                     continue                       # shown, never writable (R4-7): its own tip stays
                 usable = free_form and name not in self._missing_fields   # finding 5: no value, no edit
+                if name in self._form_disabled:    # finding 4: the model's table names no write for this row
+                    usable = False
                 if name == "Trigger level" and self._settings.get("Trigger source", "A") == "Ext":
                     usable = False                 # the driver refuses the level while the source is Ext
                 widget.setEnabled(usable)
