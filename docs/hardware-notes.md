@@ -598,9 +598,9 @@ The owner changed one setting at a time on the meter while FreeScope read `QS` b
 | 31 | TrendPlot on → off | byte 0 bit 0x20 set while TrendPlot ran (20 01 00 → 00 01 00). Node 110 also went 00 03 → 00 00. |
 | 101 | trigger slope | byte 1 bit 0x80: rising (0xA8 rising, 0x28 falling). |
 | 102 | trigger source | 0x00 = A, 0x01 = B. |
-| 103 | trigger level, and the source change | a 16-bit count: up about one division added 324 (0x01B6 → 0x02FA). Its zero and scale are unknown, so FreeScope shows the raw count. |
+| 103 | trigger level, and the source change | a signed 16-bit count, 252 per division above screen centre (F5c). The 2026-11-30 "324 per division" was read while the meter set the level itself, so it does not hold. |
 | 111 | timebase | byte 1 × 10^byte 2 (signed) seconds is the 10-division screen: 05 FD = 5 ms (500 µs/div), 01 FE = 10 ms (1 ms/div); in ohms mode 02 FC (20 µs/div). |
-| 12 | measurement functions | byte 1 was 0x01 for volts and 0x03 for ohms; bytes 3–5 changed with B on and off. Not decoded beyond that. |
+| 12 / 22 | A / B reading | bytes 0–2 are the present reading, bytes 3–5 the one before it (F5c). Byte 1 was 0x03 in ohms mode. |
 | 130 | — | the closing node: the annotation text FreeScope already shows. |
 
 Zero-marker mapping (2026-12-02):
@@ -620,12 +620,35 @@ Zero-marker mapping (2026-12-02):
 
 Not identified, listed as follow-ups: nodes 17 and 27 (rewritten by every `PS`), 110 (with TrendPlot), 115 (00 → 01 after ohms mode and stayed), B's probe (node 21 presumably, never changed), and every value of a known node that was not seen. Switching to ohms mode also turned B off, changed the timebase and reset the trigger slope and level; choosing V DC again went back to scope mode.
 
+## F5c. Settings written from the PC (bench, 2026-12-10 and 2026-12-11)
+
+Each value below was written with `tools/map_fluke_setup.py write` (the edited block by `PS`, read back by `QS`, the other nodes compared) and checked on a `QP` screenshot unless the row says otherwise. The blocks, read-backs and screenshots are in the plan's bench folder (`bench-123/`). An edited `PS` on the 123 works like the 199C's; nodes 17 and 27 come back changed as in F5a.
+
+| Setting | Node | Written and checked | Not offered |
+|---|---|---|---|
+| A / B range | 14 / 24 | `00 MM EE`, MM 04 / 08 / 10 = 0.5 / 1 / 2 × 10^EE V/div at 1:1: every 1-2-5 step from 5 mV to 500 V per division, on both channels. Changing the range can reset node 103 while the meter sets the trigger level itself. | |
+| Timebase | 111 | `00 MM EE`, MM 01 / 02 / 05, seconds per 10 divisions: every 1-2-5 step from 20 ns to 2 s per division. | 5 s/div is accepted and reads back (the screen says 5 s), but `QP` then gets no answer; 10 s/div is refused (reads back 10 ms). |
+| A / B position | 13 / 23 | any count from −1000 to +1000 at 252 counts per division (±3.97 div); −3 … +3 div and ±3.96 div checked on screen. FreeScope offers ±3.96 div on a 0.04 grid, count = round(div × 252). | ±1001 is refused (reads back 0). |
+| A / B coupling | 10 / 20 | bit 0x40: 0x80 DC, 0xC0 AC. | |
+| B on / off | 20 | bit 0x80: 0x00 turns B off, 0x80 on. | A off (0x00 on node 10) reads back but the screen keeps A on. |
+| A / B probe | 11 / 21 | 0x01 1:1, 0x03 10:1, 0x10 20:1, 0x04 100:1, 0x11 200:1, 0x05 1000:1. | 0x02 shows 1:1 and its meaning is unknown; 0x06, 0x07 and 0x08 are refused. |
+| Trigger source | 102 | 0x00 A, 0x01 B. | |
+| Trigger slope | 101 | byte 1 bit 0x80: 0xA8 rising, 0x28 falling (other bits kept). | |
+| Trigger mode | 101, 110 | free run: node 101 byte 1 bit 0x20 set, node 110 `00 00`; on trigger: bit 0x20 clear, node 110 `00 00`; single shot: bit 0x20 clear, node 110 `00 01`. Byte 1 bit 0x20 was seen on the front panel (free run ↔ on trigger) and written with both slopes. The screen does not show free run or on trigger, but with on trigger and the level off the screen the meter stopped drawing (`QP` got no answer) and in free run it drew. After a single shot captures, the meter sets byte 0 bit 0x80 of node 110 (`80 01`); the screen then shows `SINGLE` and `Hold:A`. | Roll (node 110 `00 02`, seen on the front panel) also changes the timebase to 1 s/div and node 112. |
+| Trigger level | 103 | signed count, 252 per division above screen centre, independent of the channel's position (with A moved ±1 div the marker stayed). Any count from −1000 to +1000 reads back (+3.96 and −3.96 div put the marker at the top and bottom of the screen; the front panel moves it 12 counts a step). FreeScope offers ±3.96 div on a 0.04 grid. | 1001 is refused. While node 115 was 0x18 (as found) the meter overwrote a written level with its own; with node 115 at 0x00 (MANUAL) every write held. |
+| A / B reading | 12 / 22 | bytes 0–2 are the reading, bytes 3–5 the one before it, which the front panel shifts along and a write leaves as it was. `01 01 01` V DC, `02 01 01` V AC, `03 01 01` V AC+DC, `04 01 01` V peak-to-peak, `07 00 01` crest factor, `0a 0e 01` duty cycle +, `0b 0a 01` Hz, `0d 07 01` pulse width +, `02 11 01` dB V AC, `01 11 01` dB V DC, `01 0f 01` dBm (the screen says 50 Ω). Each was seen on the front panel and written to both channels, and the screen showed its unit. | Kinds not seen (negative duty cycle and pulse width, other dBm impedances). |
+
+Other nodes seen in the front-panel pass of 2026-12-11:
+
+- **Node 115 is AUTO.** 0x18 as found, 0x1F after the owner pressed AUTO (which also changed both ranges, both positions, the trigger level and the timebase), 0x00 after MANUAL. FreeScope refuses a trigger-level write unless node 115 is 0x00.
+- **Node 112** went `ff 38` → `ff 30` → `ff 38` when the owner moved a trace and moved it back, and to `00 00` in roll mode: probably the horizontal trigger position, not settled and not offered.
+
 ## F6. Not yet verified on the real meter
 
 Besides reading (identity, status, readings, empty setup registers, captures of A and B, a TrendPlot download, a screenshot), changing its baud rate and what F5a lists (`PS` setup load, `DS`, `RI`, the clock writes `WD` and `WT`, and a transfer cut off part-way), the following have run only against the simulator. `tests/hardware/test_fluke123_hw.py` covers some of them; add its results here.
 
 - `AS`, `AT`, `TA`, `CM`, `SS`, `RS`, `GR`, `GL`, `SO` and `GD` have no hardware test (`SO` and `GD` are the next item).
-- **Writing settings on the 123** (`set_settings`, `fluke set`, the panel's settings form) is pending the 123 bench task: its writable table is empty until that task fills it, so nothing is offered or sent on a real 123 yet.
+- **Writing settings on the 123:** the values in F5c were written and checked with the bench tool; `set_settings`, `fluke set` and the panel's settings form on a real 123 are covered by `tests/hardware/test_hw_fluke_set.py` (`FREESCOPE_FLUKE_PORT`).
 - **Power off and power on:** follow the manual and are untested on the bench, deliberately not in the hardware tests because `GD` switches the meter off. `GD` switches the meter off and `SO` switches it on, and `SO` only works while the meter is on its power adapter. A meter that is off cannot answer the usual `ID` and `PC 19200`, so FreeScope's `power off` first goes back to 1200 baud (where the meter will be when it is switched on again), sends `GD`, and then closes without trying to restore a speed on a meter that is off. `power on` opens the port at 1200 baud without identifying the meter, sends `SO`, reads the acknowledge and waits the 2 s settle time; only then (if the port is to stay open) does it identify the meter in the usual way. Whether a meter that is off really listens at 1200 baud, and what a meter that is already on answers to `SO`, are not known. The simulator models it: after `GD` it answers nothing but `SO`.
 - **Channel B reference level:** in the recorded 500 µs/div scope-mode capture of the 5 V reference (`qw21_scope.bin`, wired without a probe), the samples ran from −0.80 to 5.42 V, 6.22 V from minimum to maximum, because of spikes at the edges (5th to 95th percentile: 5.27 V). The capture in `qw21_trend.bin` spans 6.30 V.
 
