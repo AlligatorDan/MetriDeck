@@ -119,6 +119,21 @@ def test_open_keeps_the_opened_record_selected_while_saves_come_in(made, qtbot):
     assert win.latest_saved.name in combo.itemText(0)
 
 
+def test_latest_saved_is_reread_when_a_pending_save_reports_a_rewritten_record(made):
+    """math F1: a panel reports a save with the record as it read it. A page edit that rewrote the
+    sidecar while the save was pending must not be cached away: `latest_saved` is what the library
+    holds now, so Analyse never prefers a cached record older than the sidecar on disk."""
+    from dataclasses import replace
+
+    win, _w, _cfg = made
+    math = [{"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}]
+    rec = win.library.save_capture(make_capture(), name="pending", settings={})
+    reported = replace(rec, math=list(rec.math))     # the record the save carries, as it read it
+    win.library.set_math(rec, math)                  # a page edit rewrites the sidecar while it is pending
+    win.capture_tab.capture_saved.emit(reported)
+    assert win.latest_saved is not None and win.latest_saved.math == math
+
+
 def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):
     from freescope.desk.library import Library
 

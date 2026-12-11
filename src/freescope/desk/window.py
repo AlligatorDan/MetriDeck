@@ -27,7 +27,7 @@ from .analyse_tab import AnalyseTab
 from .capture_tab import CaptureTab
 from .config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
-from .library import CaptureRecord, Library
+from .library import CaptureRecord, Library, reload as reload_record
 from .library_tab import LibraryTab
 from .listing import CaptureLister
 from .log_tab import LogTab
@@ -732,7 +732,11 @@ class MainWindow(QMainWindow):
 
     def _on_capture_saved(self, record: CaptureRecord) -> None:
         self.current_record = record
-        self.latest_saved = record
+        # The report carries the record as the save read it; a page edit can rewrite its sidecar
+        # while the save was still pending. Cache what the library holds now, so Analyse never
+        # prefers a cached record older than the sidecar on disk (math F1: a pending save whose
+        # report reverts an Analyse math edit).
+        self.latest_saved = reload_record(record)
 
     def _on_tab_changed(self, _i: int) -> None:
         w = self.tabs.currentWidget()

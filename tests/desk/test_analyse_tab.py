@@ -934,6 +934,33 @@ def test_no_during_rollover_keeps_the_new_capture_math(rig):
     assert reload(rec_b).math == [M1_ADD]
 
 
+def test_analyse_edit_survives_a_pending_save(rig, qtbot):
+    """math F1: a pending save reports the record as it read it, before a rewrite. An Analyse edit
+    that rewrote the sidecar while the save was pending must survive: the report must not make
+    Analyse prefer the pre-rewrite record, or the next Analyse edit reverts it."""
+    from freescope.desk.library import reload
+
+    M2_ADD = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+
+    # 1. A capture save is pending: its files are on disk, but its report - `capture_saved` with the
+    #    record the save read (no math) - has not run yet.
+    rec = _save_math(rig, [], name="pending")
+    rig.select(rec)
+
+    # 2. While the save is pending, the user adds a math channel in Analyse: the sidecar is rewritten.
+    rig.tab.view.edit_math([M1_ADD])
+    assert [d["id"] for d in reload(rec).math] == ["M1"]
+
+    # 3. The save completes and reports the record as it was before the rewrite, through the real signal.
+    rig.win.capture_tab.capture_saved.emit(rec)
+    rig.win.lister.wait()
+    rig.idle()
+
+    # 4. The user makes a second Analyse edit: M2, added to what the view shows.
+    rig.tab.view.edit_math(rig.tab.view.math() + [M2_ADD])
+    assert [d["id"] for d in reload(rec).math] == ["M1", "M2"]
+
+
 def test_stale_removal_frees_the_anchor_for_the_next_add(rig):
     """A stale editor removal of an absent id clears the real edit anchor, so the next + Math preset
     add succeeds instead of being rejected as a stale edit."""
