@@ -531,13 +531,14 @@ def test_no_command_waits_on_an_unbounded_flush(clock):
 
 
 def test_a_setup_block_is_written_whole_and_so_is_escape():
-    """The block goes out in 16-byte chunks, and ESC must not wait behind a paced command."""
+    """The block goes out in 4-byte chunks, and ESC must not wait behind a paced command."""
     link = fake_link()
     port = link._port
     port.writes.clear()
     block = sim_data("qs_trend.bin")
     link.program_setup(block)
     cr_idx = port.writes.index(b"\r")
+    assert all(len(w) <= 4 for w in port.writes[cr_idx + 1:])
     assert b"".join(port.writes[cr_idx + 1:]) == block
     port.writes.clear()
     port.lose_cr_of_next = "IS"
@@ -719,7 +720,7 @@ def test_program_setup_sends_the_block_in_paced_chunks(clock):
     cr_idx = next(i for i, (chunk, _) in enumerate(writes) if chunk == b"\r")
     block_writes = writes[cr_idx + 1:]
     assert len(block_writes) > 1
-    assert all(len(chunk) <= 16 for chunk, _ in block_writes)
+    assert all(len(chunk) <= 4 for chunk, _ in block_writes)
     assert b"".join(chunk for chunk, _ in block_writes) == block
     gaps = [t2 - t1 for (_, t1), (_, t2) in zip(block_writes, block_writes[1:])]
     assert all(gap == pytest.approx(_CHAR_GAP_S) for gap in gaps)
@@ -978,7 +979,7 @@ def test_the_settle_after_a_setup_block_counts_from_the_end_of_the_write(clock, 
     port = FakeFluke123Port(interrupt_at_block_ack=not fails)
     link = opened(port)
     block = sim_data("qs_trend.bin")
-    last_chunk = block[-(len(block) % 16 or 16):]
+    last_chunk = block[-(len(block) % 4 or 4):]
     slow = SlowWrite(port, clock, lambda data: data == last_chunk, fails=fails)
     with pytest.raises(OSError if fails else KeyboardInterrupt):
         link.program_setup(block)
