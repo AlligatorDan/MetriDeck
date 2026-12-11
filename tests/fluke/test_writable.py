@@ -25,6 +25,8 @@ from freescope.instruments.fluke.codec import build_setup, edit_setup, parse_set
 from freescope.instruments.fluke.link import SerialLink
 from freescope.instruments.fluke.profiles import PROFILE_199C
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+from freescope.instruments.fluke.setup_map_123 import WRITABLE_123
+from freescope.instruments.fluke.setup_map_123 import decode_settings as decode_settings_123
 from freescope.instruments.fluke.setup_map_199c import (
     AUTO_BLOCKER_MESSAGE,
     WRITABLE_199C,
@@ -33,7 +35,7 @@ from freescope.instruments.fluke.setup_map_199c import (
     decode_settings,
 )
 from freescope.instruments.fluke.sim199c import FakeFluke199CPort
-from freescope.instruments.fluke.writable import SetReadbackError, WritableSetting, choices, parse_value
+from freescope.instruments.fluke.writable import SetReadbackError, SettingUnavailable, WritableSetting, choices, parse_value
 from freescope.fake import FakeTransport
 from freescope.instruments.registry import add_instrument, load_instruments
 from freescope.service.server import ScopeService, service_dir
@@ -400,11 +402,70 @@ def test_lost_hold_after_ps_says_unverified(tmp_path, monkeypatch):
         svc.stop()
 
 
-def test_123_has_no_writable_settings_yet(tmp_path):
+def test_123_writable_names():
+    """The 123's table holds exactly the values the bench wrote and checked (F5c), by the decoded keys'
+    names, in table order."""
     with Fluke123.open(None, fake=True) as meter:
-        assert meter.writable_settings() == {}
-        with pytest.raises(FlukeError):
-            meter.set_settings({"Timebase": "500 µs/div"}, backup_dir=tmp_path)
+        assert tuple(meter.writable_settings()) == (
+            "A coupling", "B coupling", "B", "A probe", "B probe", "A range", "B range",
+            "A position", "B position", "Timebase", "Trigger source", "Trigger slope",
+            "Trigger mode", "Trigger level", "A reading", "B reading")
+
+
+MANUAL_123 = (Path(__file__).parent / "setup_map" / "18_manual_2026-12-11.bin").read_bytes()
+
+
+def test_each_123_writable_encodes_what_it_decodes():
+    base_nodes = {n.id: n.data for n in parse_setup(MANUAL_123)}
+    for name, setting in WRITABLE_123.items():
+        current = decode_settings_123(MANUAL_123)
+        for val in choices(setting, current):
+            edits = setting.encode(val, base_nodes)
+            decoded = decode_settings_123(edit_setup(MANUAL_123, edits))
+            assert decoded[name] == val, f"{name}={val!r} decoded as {decoded[name]!r}"
+
+
+def test_123_range_scales_with_probe():
+    a_range = WRITABLE_123["A range"]
+    scaled = choices(a_range, {"A probe": "10:1"})
+    assert scaled[0] == "50 mV/div"
+    assert scaled[-1] == "5000 V/div"          # 500 V at 1:1 x 10; _eng has no kV, as the 199C's table
+    nodes = {n.id: n.data for n in parse_setup(MANUAL_123)}
+    nodes[11] = b"\x03"                                  # A probe 10:1
+    # "2 V/div" at 10:1 is 0.2 V at 1:1: 2 x 10^-1, mantissa 0x10, exponent -1 (F5c)
+    assert a_range.encode("2 V/div", nodes) == {14: bytes.fromhex("0010ff")}
+
+
+def test_123_trigger_level_needs_manual():
+    nodes = {n.id: n.data for n in parse_setup(MANUAL_123)}
+    nodes[115] = b"\x1f"                                 # AUTO on, as found on 2026-12-11
+    with pytest.raises(SettingUnavailable, match="MANUAL"):
+        WRITABLE_123["Trigger level"].encode("+1.00 div", nodes)
+
+
+def test_123_trigger_mode_refused_in_roll():
+    nodes = {n.id: n.data for n in parse_setup(MANUAL_123)}
+    nodes[110] = b"\x00\x02"                             # roll mode, as seen on the front panel
+    with pytest.raises(SettingUnavailable, match="roll mode or TrendPlot"):
+        WRITABLE_123["Trigger mode"].encode("free run", nodes)
+
+
+def test_123_single_shot_readback_ignores_done_bit(tmp_path):
+    """The meter sets byte 0 bit 0x80 of node 110 once a single shot has captured (F5c), so the 123's
+    read-back of that node compares with the bit cleared on both sides: the set succeeds and returns
+    "single shot"."""
+    with Fluke123.open(None, fake=True) as meter:
+        port = meter._link._port
+        orig_receive = port._receive_block
+
+        def done_after_ps(data):
+            orig_receive(data)
+            if port._block is None:                      # the block arrived whole: the shot has captured
+                port.setup = edit_setup(port.setup, {110: bytes.fromhex("8001")})
+
+        port._receive_block = done_after_ps
+        res = meter.set_settings({"Trigger mode": "single shot"}, backup_dir=tmp_path)
+        assert res.settings["Trigger mode"] == "single shot"
 
 
 def test_set_refuses_without_backup_dir(tmp_path):
@@ -572,13 +633,14 @@ def test_writable_settings_from_a_block_costs_no_traffic(tmp_path):
 
 def test_writable_choices_from_decoded_settings_cost_no_traffic():
     """The desk's settings form rebuilds its dependent choices after a write from the settings the meter read
-    back (I3), with the driver's own table and no meter traffic: a probe in the settings rescales the ranges,
-    and a model with no writable table says nothing."""
+    back (I3), with the driver's own table and no meter traffic: a probe in the settings rescales the
+    ranges, and a model with no table says nothing."""
     from freescope.instruments.fluke.scopemeter import writable_choices
     current = {"A probe": "1:1", "A range": "500 mV/div"}
     assert writable_choices("fluke199c", current)["A range"][0] == "2 mV/div"
     assert writable_choices("fluke199c", {"A probe": "10:1"})["A range"][0] == "20 mV/div"
-    assert writable_choices("fluke123", current) == {}          # no writable table
+    assert writable_choices("fluke123", {"A probe": "10:1"})["A range"][0] == "50 mV/div"
+    assert writable_choices("fluke123", {})["A range"] == ()       # no probe: no rescaled range
     assert writable_choices("no-such-model", current) == {}
 
 

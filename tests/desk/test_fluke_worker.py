@@ -761,16 +761,23 @@ def test_refresh_of_a_199c_says_what_it_can_write(qtbot, workers, tmp_path):
     assert rec.args("write_blocked") == [("",)]
 
 
-def test_refresh_of_a_123_says_it_has_nothing_writable(qtbot, workers):
-    """A 123 has no writable table: its Refresh says `{}` and `""` without extra traffic, so its panel keeps
-    its read-only table."""
+def test_refresh_of_a_123_says_what_it_can_write(qtbot, workers):
+    """A 123 has a writable table now (bench 2026-12-10..11, F5c): its Refresh answers the panel's form
+    with each setting's current picking choices from its live setup, and `""` for write_blocked - the 123
+    has no write blocker, so nothing extra gates a write."""
     meter = Fluke123.open(None, fake=True)
     worker = workers(connect=lambda *a, **kw: meter)
     rec, drv = Recorder(worker), Driver(worker)
     drv.refresh.emit()
     until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
     assert rec.args("failed") == []
-    assert rec.args("writable") == [({},)]
+    (choices,), = rec.args("writable")
+    # a dict crossing a signal arrives as a sorted QVariantMap, so compare the names, not their order
+    assert sorted(choices) == ["A coupling", "A position", "A probe", "A range", "A reading",
+                               "B", "B coupling", "B position", "B probe", "B range", "B reading",
+                               "Timebase", "Trigger level", "Trigger mode", "Trigger slope",
+                               "Trigger source"]
+    assert tuple(choices["A probe"]) == ("1:1", "10:1", "20:1", "100:1", "200:1", "1000:1")
     assert rec.args("write_blocked") == [("",)]
 
 

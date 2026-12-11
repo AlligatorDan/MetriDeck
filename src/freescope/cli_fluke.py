@@ -1182,7 +1182,7 @@ def set_(ctx, meter: FlukeScopeMeter, pairs):
 
 
 def _check_settings(ctx: click.Context, kwargs) -> None:
-    """`settings` on a meter with no writable table (the 123): say so and exit 0, before anything is
+    """`settings` on a meter with no writable table: say so and exit 0, before anything is
     opened."""
     if not writable_names(_settings_model_id(ctx)):
         click.echo(_NO_WRITABLE)

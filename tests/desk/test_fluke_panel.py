@@ -860,7 +860,7 @@ def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, li
         "TrendPlot": "off", "A": "on", "B": "on", "A coupling": "DC", "B coupling": "DC",
         "A probe": "1:1", "B probe": "1:1", "A range": "500 mV/div", "B range": "2 V/div",
         "Timebase": "500 µs/div", "Trigger source": "B", "Trigger slope": "rising",
-        "Trigger level (raw)": "104",
+        "Trigger level": "+0.41 div",
     })
     panel.worker.readings.emit({"A.main": 1.234, "A.sub": 50.0, "B.main": 2.345, "B.sub": 60.0})
     QApplication.processEvents()

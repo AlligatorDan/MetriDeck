@@ -754,7 +754,7 @@ class FlukeWorker(QObject):
         guarded snapshot (ruling R7-4): one `setup()` read feeds the settings, the choices and the AUTO
         blocker, and `settings`, `writable` and `write_blocked` are emitted together, so the values, the
         choices and the gating state always describe one setup. A meter this FreeScope holds no writable
-        table for (a 123) says `{}` and `""` without extra traffic."""
+        table for says `{}` and `""` without extra traffic."""
         if self._stops_recording and _recording_now(meter):
             self._emit(self.settings_paused, SETTINGS_PAUSED)
             return

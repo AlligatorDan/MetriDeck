@@ -14,8 +14,9 @@ MAP = Path(__file__).parent / "setup_map"
 OWNER = {"TrendPlot": "off", "A": "on", "B": "on", "A coupling": "DC", "B coupling": "DC",
          "A probe": "1:1", "B probe": "1:1", "A range": "500 mV/div", "B range": "2 V/div",
          "A position": "-0.05 div", "B position": "-1.37 div",
+         "A reading": "V DC", "B reading": "V DC",
          "Timebase": "500 µs/div", "Trigger source": "B", "Trigger slope": "rising",
-         "Trigger level (raw)": "104"}
+         "Trigger mode": "free run", "Trigger level": "+0.41 div"}
 
 
 def owner(**changes):
@@ -29,7 +30,7 @@ def without(settings, *keys):
 A_2V_B_5V = {"A range": "2 V/div", "B range": "5 V/div"}
 POS_13_15 = {"A position": "0.00 div", "B position": "-0.99 div"}
 EXPECTED = {
-    "00_trend_on_baseline.bin": owner(TrendPlot="on"),
+    "00_trend_on_baseline.bin": owner(TrendPlot="on", **{"Trigger mode": "unknown (0x0003)"}),
     "01_trend_off.bin": owner(),
     "02_a_range_1V.bin": owner(**{"A range": "1 V/div"}),
     "03_a_range_2V.bin": owner(**{"A range": "2 V/div"}),
@@ -40,25 +41,36 @@ EXPECTED = {
     "08_b_on.bin": owner(**A_2V_B_5V),
     "09_timebase_1ms.bin": owner(**A_2V_B_5V, Timebase="1 ms/div"),
     "10_trigger_source_A.bin": owner(**A_2V_B_5V, Timebase="1 ms/div", **{
-        "Trigger source": "A", "Trigger level (raw)": "438"}),
+        "Trigger source": "A", "Trigger level": "+1.74 div"}),
     "11_trigger_slope_falling.bin": owner(**A_2V_B_5V, Timebase="1 ms/div", **{
-        "Trigger source": "A", "Trigger slope": "falling", "Trigger level (raw)": "438"}),
+        "Trigger source": "A", "Trigger slope": "falling", "Trigger level": "+1.74 div"}),
     "12_trigger_level_up1div.bin": owner(**A_2V_B_5V, Timebase="1 ms/div", **{
-        "Trigger source": "A", "Trigger slope": "falling", "Trigger level (raw)": "762"}),
+        "Trigger source": "A", "Trigger slope": "falling", "Trigger level": "+3.02 div"}),
     # ohms mode: B off, the ranges are not volts, the timebase and the trigger changed
     "13_meter_ohms.bin": without(owner(B="off", Timebase="20 µs/div", **POS_13_15, **{
-        "Trigger source": "A", "Trigger level (raw)": "72"}), "A range", "B range"),
+        "Trigger source": "A", "Trigger level": "+0.29 div",
+        "A reading": "unknown (0x010303010000)"}), "A range", "B range"),
     "14_back_to_scope_vdc.bin": owner(B="off", Timebase="1 ms/div", **POS_13_15, **{
         "A range": "200 mV/div", "B range": "5 V/div", "Trigger source": "A",
-        "Trigger level (raw)": "72"}),
+        "Trigger level": "+0.29 div"}),
     "15_a_probe_10to1.bin": owner(B="off", Timebase="1 ms/div", **POS_13_15, **{
         "A probe": "10:1", "A range": "2 V/div", "B range": "5 V/div", "Trigger source": "A",
-        "Trigger level (raw)": "72"}),
+        "Trigger level": "+0.29 div"}),
     "16_restored_owner.bin": owner(),
     "17_positions_a-3_b-3.bin": owner(Timebase="20 µs/div", **{
         "A range": "200 mV/div", "B range": "2 V/div",
         "A position": "-3.00 div", "B position": "-2.99 div",
-        "Trigger source": "A", "Trigger level (raw)": "64872"}),
+        "A reading": "V AC", "B reading": "V AC",
+        "Trigger source": "A", "Trigger level": "-2.63 div"}),
+    # the owner's meter in MANUAL on 2026-12-11 (F5c): duty cycle + on A, crest factor on B,
+    # both ranges 5 mV/div, the level -14 counts below centre
+    "18_manual_2026-12-11.bin": {
+        "TrendPlot": "off", "A": "on", "B": "on", "A coupling": "DC", "B coupling": "DC",
+        "A probe": "1:1", "B probe": "1:1", "A range": "5 mV/div", "B range": "5 mV/div",
+        "A position": "0.00 div", "B position": "-0.99 div",
+        "A reading": "duty cycle +", "B reading": "crest factor",
+        "Timebase": "5 ms/div", "Trigger source": "A", "Trigger slope": "rising",
+        "Trigger mode": "free run", "Trigger level": "-0.06 div"},
 }
 
 
@@ -74,7 +86,8 @@ def test_recorded_block_decodes_to_the_expected_settings(name):
 def test_settings_come_in_the_documented_order():
     assert list(decode_settings((MAP / "01_trend_off.bin").read_bytes())) == [
         "TrendPlot", "A", "B", "A coupling", "B coupling", "A probe", "B probe", "A range", "B range",
-        "A position", "B position", "Timebase", "Trigger source", "Trigger slope", "Trigger level (raw)"]
+        "A position", "B position", "A reading", "B reading", "Timebase", "Trigger source",
+        "Trigger slope", "Trigger mode", "Trigger level"]
 
 
 # ---- codes the bench never showed, and nodes that are not there -----------------------------------------
@@ -106,6 +119,11 @@ def test_the_rebuild_helper_is_faithful():
     ({102: b"\x02"}, "Trigger source", "unknown (0x02)"),
     ({111: b"\x00\x00\xfd"}, "Timebase", "unknown (0x0000fd)"),
     ({111: b"\x00\x05\xfd\x00"}, "Timebase", "unknown (0x0005fd00)"),
+    ({12: b"\x09\x09\x09\x01\x01\x01"}, "A reading", "unknown (0x090909010101)"),
+    ({22: b"\x01\x01"}, "B reading", "unknown (0x0101)"),
+    ({110: b"\x00\x09"}, "Trigger mode", "unknown (0x0009)"),
+    ({110: b"\x00"}, "Trigger mode", "unknown (0x00)"),
+    ({103: b"\x00"}, "Trigger level", "unknown (0x00)"),
 ])
 def test_an_unseen_code_is_shown_as_unknown_not_guessed(edits, key, shown):
     assert decode_settings(rebuild(BASE, edits))[key] == shown
@@ -122,8 +140,8 @@ def test_a_node_that_is_too_short_is_shown_as_unknown():
 
 
 def test_a_missing_node_leaves_its_keys_out():
-    settings = decode_settings(rebuild(BASE, drop=(31, 20, 111, 103)))
-    for key in ("TrendPlot", "B", "B coupling", "Timebase", "Trigger level (raw)"):
+    settings = decode_settings(rebuild(BASE, drop=(31, 20, 110, 111, 103)))
+    for key in ("TrendPlot", "B", "B coupling", "Timebase", "Trigger level", "Trigger mode"):
         assert key not in settings
     assert settings["A"] == "on" and settings["B range"] == "2 V/div"
     assert settings["Trigger source"] == "B"

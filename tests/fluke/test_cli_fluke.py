@@ -947,18 +947,41 @@ def test_fluke_file_outputs_refuse_a_directory(tmp_path, args):
     assert result.exit_code == 2
 
 
-# ---- fluke set and fluke settings --choices (Task 6) ------------------------------------------------------
+# ---- fluke set and fluke settings --choices (Task 6; the 123's table from Task 8) ----------------------------
 
-def test_123_set_says_none_writable(ports):
-    """The 123's writable table is empty: refused before the meter is opened, exit 2."""
+def _own_desk_config(monkeypatch, tmp_path):
+    """A desk config of this test's own, with its captures folder in `tmp_path`, so a `set`'s backup is
+    never filed under the user's folders (review I6, as the 199C's CLI tests do)."""
+    from freescope.desk.config import DeskConfig
+    config_path = tmp_path / "freescope.json"
+    DeskConfig(path=config_path, captures_dir=tmp_path / "captures").save()
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config_path))
+
+
+def test_123_set_writes_one_value_and_files_its_backup(ports, monkeypatch, tmp_path):
+    """The 123's table is the bench-verified one (F5c): `set` passes the name check, opens the meter,
+    writes one value, and prints the read-back and the backup under the test's own captures folder."""
+    _own_desk_config(monkeypatch, tmp_path)
     result = run("set", "Timebase", "200us")
-    assert result.exit_code == 2, result.output
-    assert "No settings of this meter can be set yet" in result.stderr
-    assert ports == []                          # nothing was opened: the refusal is the table's, not the meter's
+    assert result.exit_code == 0, result.output
+    assert "Timebase = 200 µs/div" in result.output
+    backup = next(Path(line.removeprefix("backup: "))
+                  for line in result.output.splitlines() if line.startswith("backup: "))
+    assert backup.exists()
+    assert backup.parent == tmp_path / "captures" / "setup-backups" / "fluke123"
+    assert ports and "PS" in sent(ports)
+    assert_closed(ports)
 
 
-def test_123_settings_choices_says_none_writable(ports):
+def test_123_settings_choices_lists_the_verified_table(ports):
+    """`settings --choices` lists the 123's writable settings with their live choices (F5c), reading the
+    meter's present setup."""
     result = run("settings", "--choices")
     assert result.exit_code == 0, result.output
-    assert "No settings of this meter can be set yet" in result.output
-    assert ports == []
+    assert "A probe: 1:1, 10:1, 20:1, 100:1, 200:1, 1000:1" in result.output
+    assert "Trigger mode: free run, on trigger, single shot" in result.output
+    assert "A reading: V DC, V AC, V AC+DC, V peak-to-peak, crest factor, duty cycle +, Hz, " \
+           "pulse width +, dB V AC, dB V DC, dBm 50 Ω" in result.output
+    assert cli_fluke._NO_WRITABLE not in result.output
+    assert ports and "QS" in sent(ports)
+    assert_closed(ports)

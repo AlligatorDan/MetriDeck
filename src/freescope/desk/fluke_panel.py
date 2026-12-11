@@ -1085,7 +1085,7 @@ class FlukePanel(QWidget):
         """The writable settings and their current picking choices, as the worker says them on each Refresh.
         The dict crosses the thread queue (the 7b caveat): its keys arrive alphabetical and its tuples as
         lists, so the form keeps its own canonical order and treats every choice list as a sequence. A meter
-        with no writable table (a 123) says `{}`: the panel keeps its read-only table and grows no form."""
+        with no writable table says `{}`: the panel keeps its read-only table and grows no form."""
         self._writable = {str(name): tuple(str(v) for v in vals) for name, vals in dict(choices).items()}
         if not self._writable:
             return

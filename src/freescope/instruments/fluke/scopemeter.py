@@ -136,7 +136,7 @@ class SetResult:
 
 def writable_names(model_id: str) -> tuple[str, ...]:
     """The writable setting names a model's table holds, in table order, for checking names before a meter
-    is opened. Empty for a model with no writable table (the 123), and for a model id this FreeScope has no
+    is opened. Empty for a model with no writable table, and for a model id this FreeScope has no
     profile for."""
     profile = PROFILES.get(model_id)
     setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
@@ -999,7 +999,7 @@ class FlukeScopeMeter:
 
     def write_blocker(self, block: SetupBlock | None = None) -> str | None:
         """The model's write-blocker message for the present setup, or None when writes are allowed.
-        A model with no writable table (the 123) has no blocker and is not asked for one; on a model whose
+        A model with no write blocker is not asked for one; on a model whose
         TrendPlot a query ends the guard checks IS first, so a recording meter is never asked. With
         `block`, the blocker is applied to that setup already read (ruling R7-4) and the meter is not
         asked again; without, the present setup is read here, under the recording guard as it was."""
@@ -1110,9 +1110,18 @@ class FlukeScopeMeter:
 
             post_nodes = {node.id: node.data for node in post_block.nodes}
             for node_id, expected in edited_nodes.items():
-                if self.profile.setup_map == "123" and node_id in (17, 27):
-                    continue
-                if post_nodes.get(node_id) != expected:
+                got = post_nodes.get(node_id)
+                if self.profile.setup_map == "123":
+                    if node_id in (17, 27):
+                        continue                    # F5a: the meter rewrites these on every PS
+                    if node_id == 110:
+                        # F5c: the meter sets byte 0 bit 0x80 of node 110 once a single shot has captured,
+                        # so this node is compared with that bit cleared on both sides.
+                        if (got is None or len(got) != len(expected)
+                                or (got[0] & ~0x80) != (expected[0] & ~0x80) or got[1:] != expected[1:]):
+                            raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
+                        continue
+                if got != expected:
                     raise SetReadbackError(node_to_setting[node_id], node_id, backup_path)
 
             try:
