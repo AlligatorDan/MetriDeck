@@ -117,7 +117,7 @@ class AnalyseTab(QWidget):
         self._pool.setMaxThreadCount(1)
         self._tasks: set = set()                        # kept alive until they report
         self._cap = None
-        self._math_gen = 0                              # bumped by every saved math edit: older runs are dropped
+        self._math_gen = 0                              # bumped when the shown math definitions change
         self._edit_anchor: tuple | None = None          # (npz, _gen, _math_gen) when the math editor opened
         self._math_last: list[dict] = []                # the shown capture's math, as last saved
         self.confirm = lambda text: ask_remove(self, text)   # overridable: the removal question
@@ -438,10 +438,10 @@ class AnalyseTab(QWidget):
     # ---- picker --------------------------------------------------------------------------------
     def refresh(self) -> None:
         """Rebuild the picker now (with the last listing) and again when a fresh background listing arrives."""
-        self._rebuild(self.lister.records or [])
+        self._rebuild(self.lister.records or [], retry_latest=True)
         self.lister.refresh()
 
-    def _rebuild(self, recs: list) -> None:
+    def _rebuild(self, recs: list, *, retry_latest: bool = False) -> None:
         """The picker: the latest saved capture, an opened record from outside the Library (if any), then the
         library newest first, keeping the selection."""
         shown = self._rec.npz if self._rec else None
@@ -451,10 +451,14 @@ class AnalyseTab(QWidget):
         combo.blockSignals(True)
         combo.clear()
         cur = self._current()
-        if cur is not None and not cur.error and not sidecar_current(cur):
-            # A verified listing can still supply the latest row if its own re-read failed.
-            fresh = reload_verified(cur)
-            cur = fresh or next((r for r in recs if r.npz == cur.npz and not r.error and sidecar_current(r)), cur)
+        if cur is not None and not cur.error:
+            listed = next((r for r in recs if r.npz == cur.npz), None)
+            # Use the listing's read result for both rows. Only a new read can replace an
+            # unverified listing, even if the cached record still matches the file stamp.
+            if not sidecar_current(cur) or (retry_latest and listed is not None and not sidecar_current(listed)):
+                cur = reload_verified(cur) or listed or cur
+            else:
+                cur = listed or cur
         entries = [(_latest_label(cur), cur)]
         opened = self._opened
         if opened is not None and all(r.npz != opened.npz for r in recs):
@@ -873,14 +877,15 @@ class AnalyseTab(QWidget):
         if self._rec is None or self._rec.npz != rec.npz:
             return
         self._rec = rec
-        self._math_last = copy.deepcopy(list(rec.math))
-        self.view.set_math(self._math_last)
+        if rec.math != self._math_last:
+            self._math_last = copy.deepcopy(list(rec.math))
+            self.view.set_math(self._math_last)
+            self._math_gen += 1
+            self._results = {k: v for k, v in self._results.items() if not (k[0] == rec.npz and _is_math_id(k[1]))}
+            self._fill_channels(self.channel_combo.currentData())
+            self.view.set_emphasis(self.channel_combo.currentData())
+            self._apply_units()
         self._set_record_verified(True)
-        self._math_gen += 1
-        self._results = {k: v for k, v in self._results.items() if not (k[0] == rec.npz and _is_math_id(k[1]))}
-        self._fill_channels(self.channel_combo.currentData())
-        self.view.set_emphasis(self.channel_combo.currentData())
-        self._apply_units()
         self._fill_stored()
         self._on_tool()
 
@@ -936,15 +941,7 @@ class AnalyseTab(QWidget):
             self.view.set_math(old)
             self._show_error(f"Math not saved to {rec.name}: {e}")
             return
-        self._math_last = new
-        self._math_gen += 1
-        self._rec = fresh
-        self._results = {k: v for k, v in self._results.items() if not (k[0] == fresh.npz and _is_math_id(k[1]))}
-        self._fill_channels(self.channel_combo.currentData())
-        self.view.set_emphasis(self.channel_combo.currentData())
-        self._apply_units()
-        self._fill_stored()
-        self._on_tool()
+        self._apply_verified_record(fresh)
         self.record_updated.emit(fresh)
 
     def apply_theme(self, dark: bool) -> None:

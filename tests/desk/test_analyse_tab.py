@@ -861,6 +861,44 @@ def test_late_run_does_not_undo_a_math_edit(rig, new):
     assert rig.tab.last_result is None or rig.tab.last_result.tool != "stats"
 
 
+def test_late_input_analysis_does_not_reject_an_open_math_edit(rig, monkeypatch):
+    from freescope.desk.library import reload
+
+    rec = _save_math(rig, [M1_MUL])
+    rig.select(rec)
+    rig.tab.select_tool("measurements")
+    _pick_channel(rig, 1)
+    bar = rig.tab.view.math_bar
+    opened = []
+    real_make = bar.make_editor
+
+    def make_editor(*args, **kwargs):
+        editor = real_make(*args, **kwargs)
+        opened.append(editor)
+        return editor
+
+    monkeypatch.setattr(bar, "make_editor", make_editor)
+    hold = _Hold(rig.tab)
+    try:
+        rig.tab.run_button.click()
+        rig.tab.view.edit_math([M1_ADD])
+        assert rig.win.lister.wait()
+        bar.chips["M1"].menu_button.click()
+        editor = opened[0]
+        editor.function_combo.setCurrentIndex(editor.function_combo.findData("sub"))
+    finally:
+        hold.release()
+    rig.qtbot.waitUntil(lambda: not rig.tab._tasks)
+    before = reload(rec)
+    assert before.math == [M1_ADD]
+    assert [(e["tool"], e["channel"]) for e in before.analyses] == [("measurements", 1)]
+
+    editor.accept()
+    after = reload(rec)
+    assert after.math == [M1_SUB], rig.tab.message_label.text()
+    assert after.analyses == before.analyses
+
+
 def test_stale_worker_failure_shows_no_error(rig, monkeypatch):
     rec = _save_math(rig, [M1_MUL])
     rig.select(rec)
@@ -1078,6 +1116,43 @@ def test_analyse_disables_unverified_library_row_and_recovers(rig, monkeypatch):
     rig.idle()
     assert rig.tab.view.math() == [M1_ADD]
     assert rig.tab.view._math_editable
+
+
+def test_analyse_disables_latest_when_listing_read_fails_without_stamp_change(rig, monkeypatch):
+    from pathlib import Path
+
+    rec = _save_math(rig, [M1_ADD], name="locked")
+    rig.win.latest_saved = rec
+    rig.select(rec)
+    combo = rig.tab.capture_combo
+    assert combo.currentIndex() == 0
+    assert rig.tab.view._math_editable
+    before = rec.sidecar.stat()
+    real_read = Path.read_bytes
+    failed = []
+
+    def fail_once(path):
+        if path == rec.sidecar and not failed:
+            failed.append(path)
+            raise PermissionError("locked")
+        return real_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_once)
+    rig.win.lister.refresh()
+    assert rig.win.lister.wait()
+    after = rec.sidecar.stat()
+    assert (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size)
+    assert failed == [rec.sidecar]
+    assert not combo.model().item(0).isEnabled()
+    assert not combo.model().item(1).isEnabled()
+    assert not rig.tab.view._math_editable
+
+    rig.win.lister.refresh()
+    assert rig.win.lister.wait()
+    rig.idle()
+    assert combo.currentIndex() == 0
+    assert rig.tab.view._math_editable
+    assert rig.tab.view.math() == [M1_ADD]
 
 
 def test_analyse_save_handler_skips_disabled_latest(rig, monkeypatch):
