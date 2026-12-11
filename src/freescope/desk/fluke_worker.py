@@ -650,10 +650,10 @@ class FlukeWorker(QObject):
         never on the bare `failed`, so the panel cannot mistake another request's failure for the write's
         answer. The backup the driver attaches on every exit after it was written decides the wording, by
         one rule: without a backup the write never started and its outcome says "the write was not
-        sent"; with one, the meter's definite answers - a `PS` refusal and a read-back mismatch - keep
-        their own words, and every other outcome - a service or connection loss, a takeover, a timeout,
-        a cancellation or shutdown during programming or verification, a decode failure - is uncertain
-        and says so. The path is appended whenever the text does not already name it (I4: the path
+        sent"; with one, the meter's definite answers - a `PS` refusal, a read-back mismatch, and a
+        recording guard that turned the `PS` away before it went out - keep their own words, and every
+        other outcome - a service or connection loss, a takeover, a timeout, a cancellation or shutdown
+        during programming or verification, a decode failure - is uncertain and says so. The path is appended whenever the text does not already name it (I4: the path
         decides, never the word "backup"). The takeover and outage recovery runs exactly as `_failure`
         runs it, on the original exception: the meter is dropped, and the outage is still reported once.
         A write an override aborted while it waited for the lock still answers with
@@ -691,7 +691,7 @@ class FlukeWorker(QObject):
             self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id)
             return
         reason = _write_reason(e)
-        if isinstance(e, (FlukeRejected, SetReadbackError)):
+        if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
             text = reason                   # the meter answered definitely: keep its own words
         else:
             if not isinstance(e, (DsoError, ValueError, TypeError)):

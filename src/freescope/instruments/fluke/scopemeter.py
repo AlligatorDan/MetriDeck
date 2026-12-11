@@ -1013,6 +1013,18 @@ class FlukeScopeMeter:
             nodes = {node.id: node.data for node in block.nodes}
         return setup_map.write_blocker(nodes)
 
+    def _program_setup_guarded(self, raw: bytes) -> None:
+        """Send one user-initiated `PS` block (final review finding 1): on a model whose queries stop a
+        TrendPlot recording, `IS` is read immediately before the block, so a recording that is active when
+        the `PS` goes out - already running, or started while the backup was being written - is refused
+        with `RecordingWouldStop` and nothing is sent. The caller holds the meter across its whole
+        transaction (`set_settings` does; `load_setup` takes the hold here), so this keeps the check as
+        close to the wire as the transport allows. Every user-initiated `PS` goes through here: the
+        edited set, its one ack-2 retry, and the setups restored from files and backups."""
+        if self.profile.queries_stop_recording:
+            self._check_not_recording("PS")
+        self._link.program_setup(raw)
+
     def set_settings(self, changes: dict[str, str], backup_dir: Path) -> SetResult:
         """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""
         if backup_dir is None:
@@ -1069,6 +1081,12 @@ class FlukeScopeMeter:
 
             def _rethrow_or_wrap(err: BaseException, context: str) -> None:
                 # An RPC deadline drops the connection. A timeout returned by the meter leaves it usable.
+                if isinstance(err, RecordingWouldStop):
+                    # The recording guard turned the write away before its PS went out (finding 1):
+                    # nothing was sent, and the refusal keeps its own words, with the backup named.
+                    with contextlib.suppress(AttributeError):
+                        err.backup = backup_path  # type: ignore[attr-defined]
+                    raise err
                 meter_timeout = isinstance(err, ScopeTimeout) and self.service_lost is None
                 if isinstance(err, ProtocolError) or meter_timeout:
                     wrapped = FlukeError(f"{context} ({err}); backup: {backup_path}")
@@ -1079,7 +1097,7 @@ class FlukeScopeMeter:
                 raise err
 
             try:
-                self._link.program_setup(edited_raw)
+                self._program_setup_guarded(edited_raw)
             except FlukeRejected as first_err:
                 if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map == "199c":
                     try:
@@ -1091,7 +1109,7 @@ class FlukeScopeMeter:
                     after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
                     if before_cmp == after_cmp:
                         try:
-                            self._link.program_setup(edited_raw)
+                            self._program_setup_guarded(edited_raw)
                         except FlukeRejected as second_err:
                             _raise_ps_refusal(second_err)
                         except Exception as link_err:
@@ -1136,8 +1154,12 @@ class FlukeScopeMeter:
     def load_setup(self, path: str | Path) -> None:
         """Give the meter the setup in a file from `save_setup`, byte for byte. `ValueError`, with
         nothing sent, unless the file is unchanged and from this model and firmware - and, for a family whose
-        members differ from each other, from a meter that identifies as the same member."""
-        self._link.program_setup(self._read_setup_file(Path(path)))
+        members differ from each other, from a meter that identifies as the same member. The block goes out
+        through the guarded send (final review finding 1): on a 199C a recording active when the `PS` would
+        go out refuses it with `RecordingWouldStop`, nothing sent."""
+        raw = self._read_setup_file(Path(path))
+        with self.hold():
+            self._program_setup_guarded(raw)
 
     def _read_setup_file(self, path: Path) -> bytes:
         """The setup block in the file. The manual warns that a wrong or altered block can crash the
@@ -1281,11 +1303,14 @@ class FlukeScopeMeter:
     # ---- transactions -----------------------------------------------------------------------------
 
     def _check_not_recording(self, command: str) -> None:
-        """Refuse a `QM` or `QW` that would end a TrendPlot recording the user did not ask to end.
+        """Refuse a `QM`, `QW` or user-initiated `PS` that would end a TrendPlot recording the user did not
+        ask to end.
 
         On a model whose TrendPlot a query ends (`queries_stop_recording`: the 199C, measured on the bench) any `QM`
         or `QW` puts the meter in HOLD and stops the recording, so it is asked about first, from the status word
-        (IS bit 4). A model whose queries leave a recording alone is sent nothing extra."""
+        (IS bit 4); a `PS` block likewise stops a recording, so every user-initiated `PS` is asked about
+        immediately before it goes out (final review finding 1). A model whose queries leave a recording alone
+        is sent nothing extra."""
         if not self.profile.queries_stop_recording:
             return
         if self._word("IS") & _RECORDING:
