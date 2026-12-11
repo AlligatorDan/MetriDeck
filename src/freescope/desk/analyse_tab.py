@@ -17,7 +17,8 @@ import copy
 
 from . import analyses, colours, math_channels as mc
 from . import quantities as qty
-from .library import CaptureRecord, Library, reload as reload_record, sidecar_current
+from .library import (CaptureRecord, Library, MathChangedError, reload as reload_record,
+                      sidecar_current)
 from .listing import CaptureLister
 from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours
@@ -877,7 +878,15 @@ class AnalyseTab(QWidget):
             name_of = lambda ch: qty.short_channel_label(ch, rec.settings)
             fresh = self.library.set_math(rec, new,
                                           refresh=lambda es: analyses.refresh_math_entries(es, new, cap,
-                                                                                           name_of=name_of))
+                                                                                           name_of=name_of),
+                                          expected_math=old)   # edited from this list, or nothing is written
+        except MathChangedError as e:
+            # The disk's math changed after this edit was made (a pending save's report, a page
+            # edit, another program): nothing was written. Show what the capture holds now and say
+            # the edit was not saved - never silently, and never auto-merged (math F1, review C1).
+            self.on_record_changed(reload_record(rec))
+            self._show_error(f"Math not saved to {rec.name}: {e}. The math on disk is shown.")
+            return
         except Exception as e:  # noqa: BLE001
             self.view.set_math(old)
             self._show_error(f"Math not saved to {rec.name}: {e}")

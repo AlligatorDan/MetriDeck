@@ -961,35 +961,47 @@ def test_analyse_edit_survives_a_pending_save(rig, qtbot):
     assert [d["id"] for d in reload(rec).math] == ["M1", "M2"]
 
 
-def test_analyse_edit_survives_a_transient_sidecar_read_failure(rig, qtbot, monkeypatch):
-    """C1 (review fix 1): a one-shot sidecar read failure while the pending save is reported must
-    not put a bare record in Analyse's first row: after the read recovers, both math edits survive."""
+def test_analyse_add_is_refused_when_the_first_row_is_stale_after_a_failed_reread(rig, qtbot, monkeypatch):
+    """C1 (review fix 2, re-review reproduction): M1 is present in the fresh Library listing but
+    absent from the editable first row - a one-shot failure during the stale first row's re-read
+    leaves the old cache in the enabled row. The M2 add made from that row must be refused (nothing
+    written) so M1 survives on disk. No auto-merge, no silent loss."""
+    import threading
+    from dataclasses import replace
     from pathlib import Path
 
     from freescope.desk.library import reload
 
     M2_ADD = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
-    rec = _save_math(rig, [], name="pending")
+    rec = _save_math(rig, [], name="stale")
     rig.select(rec)
-    rig.tab.view.edit_math([M1_ADD])                     # the edit a pending save must not erase
+    rig.tab.view.edit_math([M1_ADD])                     # M1 on disk; the sidecar advanced behind every cache
     assert [d["id"] for d in reload(rec).math] == ["M1"]
-    rig.win.lister.wait()                               # no background listing may race the one-shot
+    rig.win.lister.wait()                               # no listing may race the one-shot
+    stale = replace(rec, math=[], analyses=list(rec.analyses))   # a cache that predates the rewrite
+    rig.win.latest_saved = stale
 
     real, failed = Path.read_bytes, []
 
     def flaky(self):
-        if self == rec.sidecar and not failed:          # one shot: the report's re-read fails once
+        # one shot, on the GUI thread only: the stale first row's re-read fails while the background
+        # listing still reads the fresh sidecar - M1 in the listing, absent from the editable row
+        if (self == rec.sidecar and not failed
+                and threading.current_thread() is threading.main_thread()):
             failed.append(1)
             raise PermissionError("locked")
         return real(self)
 
     monkeypatch.setattr(Path, "read_bytes", flaky)
-    rig.win.capture_tab.capture_saved.emit(rec)         # the save's report; its re-read hits the failure
-    assert failed == [1]                               # the failure the fix must survive was hit
+    rig.win.lister.refresh()                             # the listing delivers; its rebuild re-reads the row
     rig.win.lister.wait()
+    assert failed == [1]
     rig.idle()
-    rig.tab.view.edit_math(rig.tab.view.math() + [M2_ADD])
-    assert [d["id"] for d in reload(rec).math] == ["M1", "M2"]
+    assert [d["id"] for d in rig.tab.view.math()] == []  # the row shows the stale cache...
+    rig.tab.view.edit_math(rig.tab.view.math() + [M2_ADD])   # ...and the add it invites is refused
+    assert [d["id"] for d in reload(rec).math] == ["M1"]     # nothing written: M1 survives
+    assert [d["id"] for d in rig.tab.view.math()] == ["M1"]  # the disk's math is now what is shown
+    assert not rig.tab.message_label.isHidden()              # and the user is told, visibly
 
 
 def test_analyse_rereads_the_first_row_when_the_sidecar_is_newer_than_the_cache(rig):

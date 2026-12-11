@@ -590,6 +590,53 @@ def test_set_math_keeps_unknown_op(tmp_path):
     assert lib.list_captures()[0].math == [new_mul, UNKNOWN_OP]
 
 
+def test_set_math_expected_math_is_a_compare_and_swap(tmp_path):
+    """Review fix 2: `expected_math` is the list the caller edited from. When the math read fresh
+    from the sidecar differs, nothing is written and MathChangedError says so; `None` keeps the
+    replace-whatever-is-stored behaviour."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="cas", settings={}, math=[MUL])
+    other = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+    lib.set_math(rec, [other])                            # another edit lands first
+    new = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    with pytest.raises(library.MathChangedError, match="changed on disk"):
+        lib.set_math(rec, [new], expected_math=[MUL])     # edited from the list the disk no longer holds
+    assert lib.list_captures()[0].math == [other]         # nothing was written
+    lib.set_math(rec, [new], expected_math=[other])       # editing from what is stored now: it lands
+    assert lib.list_captures()[0].math == [new]
+    lib.set_math(rec, [MUL])                              # None: today's behaviour, no check
+    assert lib.list_captures()[0].math == [MUL]
+
+
+def test_a_rewrite_between_the_stamp_and_the_read_is_not_labelled_current(tmp_path, monkeypatch):
+    """Review fix 2 (Critical): the sidecar stamp is taken BEFORE the bytes are read. A rewrite
+    landing in that gap must not label the old bytes with the new file's stamp - the freshness
+    check then rejects the old bytes (the safe direction) instead of accepting them as current."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="race", settings={}, math=[MUL])
+    sub = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}, "label": "rewritten"}
+    side = rec.sidecar
+    real, raced = Path.read_bytes, []
+
+    def race(self):
+        if self == side and not raced:            # one rewrite, in the gap between stamp and read
+            raced.append(1)
+            old = real(self)                      # the bytes as they are before the rewrite lands
+            raw = json.loads(old)
+            raw["math"] = [sub]
+            side.write_text(json.dumps(raw), encoding="utf-8")
+            return old                            # the in-flight read still gets the old bytes
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", race)
+    fresh = library.reload(rec)                   # stamped before the read; the rewrite lands in the gap
+    assert raced == [1]
+    assert fresh.math == [MUL]                    # the old bytes were parsed...
+    assert not library.sidecar_current(fresh)     # ...but they are never labelled the disk's content
+    again = library.reload_verified(fresh)        # the next read gets what the disk holds, verified
+    assert again is not None and again.math == [sub]
+
+
 def test_save_with_math_stores_only_input_channels_in_npz(tmp_path):
     import numpy as np
     lib = Library(tmp_path)

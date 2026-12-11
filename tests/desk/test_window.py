@@ -149,6 +149,38 @@ def test_latest_saved_is_reread_when_a_page_rewrite_reports_a_stale_record(made)
     assert win.latest_saved is not None and win.latest_saved.math == math
 
 
+def test_a_failed_reread_on_a_new_save_is_retried_on_the_next_listing(made, monkeypatch):
+    """Review fix 2 (Important): a one-shot read failure on a new save's report must not leave the
+    previous capture in the first row once the new sidecar is readable again. The save stays pending
+    and the next listing retries the verified re-read."""
+    from pathlib import Path
+
+    win, _w, _cfg = made
+    first = win.library.save_capture(make_capture(), name="first", settings={})
+    win.capture_tab.capture_saved.emit(first)
+    assert win.latest_saved is not None and win.latest_saved.npz == first.npz
+    win.lister.wait()                                # no listing may race the one-shot
+
+    second = win.library.save_capture(make_capture(), name="second", settings={})
+    real, failed = Path.read_bytes, []
+
+    def flaky(self):
+        if self == second.sidecar and not failed:    # one shot: the new save's re-read fails once
+            failed.append(1)
+            raise PermissionError("locked")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky)
+    win.capture_tab.capture_saved.emit(second)       # the report; its verified re-read hits the failure
+    assert failed == [1]
+    assert win.latest_saved is not None and win.latest_saved.npz == first.npz   # until recovery
+    win.lister.refresh()                             # the next listing retries the pending re-read
+    win.lister.wait()
+    assert win.latest_saved is not None and win.latest_saved.npz == second.npz  # the new capture takes the row
+    combo = win.analyse_tab.capture_combo
+    assert combo.itemData(0) is not None and combo.itemData(0).npz == second.npz
+
+
 def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):
     from freescope.desk.library import Library
 

@@ -210,6 +210,9 @@ class MainWindow(QMainWindow):
         self.lister = CaptureLister(self.library, self)     # one background listing, shared by the tabs
         self.current_record: CaptureRecord | None = None     # Report's current record: the latest saved, or the last opened
         self.latest_saved: CaptureRecord | None = None       # the newest capture this Desk saved (Analyse's first row)
+        # a save whose verified re-read failed once (a transient sidecar lock): kept pending so the
+        # next listing retries it and the first row follows the new capture as soon as it is readable
+        self._save_unverified: CaptureRecord | None = None
 
         self.tabs = QTabWidget()
         for name in TABS:
@@ -260,6 +263,8 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(0)            # replacing the placeholders left the last-inserted tab current
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.analyse_tab.message.connect(self.show_message)
+        # a save whose verified re-read failed once stays pending: every listing retries it (math F1)
+        self.lister.listed.connect(self._retry_unverified_save)
         self.instruments_page.capture_saved.connect(self._on_capture_saved)
         self.instruments_page.capture_saved.connect(self.library_tab.on_capture_saved)
         self.instruments_page.capture_saved.connect(self.analyse_tab.on_capture_saved)
@@ -735,11 +740,27 @@ class MainWindow(QMainWindow):
         # The report carries the record as the save read it; a page edit can rewrite its sidecar
         # while the save was still pending. Cache what the library holds now, but only from a
         # verified sidecar read: a bare .npz record (read failed) is not the capture's content and
-        # must never become the row Analyse edits from (math F1). Keeping the previous cache is
-        # safe: the next listing rebuilds the picker from the disk either way.
+        # must never become the row Analyse edits from (math F1). A failed re-read keeps the save
+        # pending: the next listing retries it (`_retry_unverified_save`), so the first row never
+        # stays on the previous capture once this one is readable (review, fix round 2).
         fresh = reload_verified(record)
         if fresh is not None:
             self.latest_saved = fresh
+            self._save_unverified = None
+        else:
+            self._save_unverified = record
+
+    def _retry_unverified_save(self, _records) -> None:
+        """Retry the verified re-read of a save whose first one failed (a transient sidecar lock), on
+        every listing: once it succeeds the new capture replaces the first row (math F1, review I1)."""
+        pending = self._save_unverified
+        if pending is None:
+            return
+        fresh = reload_verified(pending)
+        if fresh is not None:
+            self._save_unverified = None
+            self.latest_saved = fresh
+            self.analyse_tab.refresh()
 
     def _on_tab_changed(self, _i: int) -> None:
         w = self.tabs.currentWidget()

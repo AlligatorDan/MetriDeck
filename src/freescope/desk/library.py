@@ -196,6 +196,11 @@ def _sidecar_stamp(side: Path) -> tuple[int, int] | None:
     return stat.st_mtime_ns, stat.st_size
 
 
+class MathChangedError(OSError):
+    """The capture's math changed on disk between the caller's edit and the write: nothing was
+    written (`Library.set_math`'s `expected_math` compare-and-swap, math F1)."""
+
+
 def _check_current(rec: CaptureRecord) -> None:
     try:
         version = _file_version(rec.npz)
@@ -212,8 +217,13 @@ def _record_for(npz: Path, bare_cache: dict | None = None) -> CaptureRecord:
         return _from_npz(npz)
     side = npz.with_suffix(".json")
     try:
+        # The stamp goes before the read, never after: a rewrite landing in the gap would otherwise
+        # label the old bytes with the new file's stamp, and the freshness check would take the old
+        # bytes as current (review, fix round 2). Stamp-then-read can only ever leave the stamp
+        # older than the disk, which the next freshness check rejects - the safe direction.
+        stamp = _sidecar_stamp(side)
         rec = _parse_sidecar(npz, side.read_bytes())
-        return replace(rec, _file_version=version, _sidecar_version=_sidecar_stamp(side))
+        return replace(rec, _file_version=version, _sidecar_version=stamp)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     hit = bare_cache.get(npz) if bare_cache is not None else None
@@ -242,6 +252,7 @@ def sidecar_current(rec: CaptureRecord) -> bool:
     side = rec.sidecar
     stamp = _sidecar_stamp(side)
     if stamp is None:
+        # stat-ed nothing (or nothing left): current only when the record itself proves no sidecar
         return rec._sidecar_version is None and not side.exists()
     return rec._sidecar_version == stamp
 
@@ -489,12 +500,22 @@ class Library:
         return new
 
     def set_math(self, rec: CaptureRecord, math: list[dict], analyses: list[dict] | None = None, *,
-                 refresh: Callable[[list], list] | None = None) -> CaptureRecord:
+                 refresh: Callable[[list], list] | None = None,
+                 expected_math: list[dict] | None = None) -> CaptureRecord:
         """Store the capture's math-channel definitions in one write, with the analyses when given. `refresh`
         maps the analyses read fresh from the sidecar, under the record lock, to the list to store, so an
         analysis added since the caller read its record is kept. Each definition is kept as given, so an op
-        this Scope Desk does not know survives the rewrite."""
+        this Scope Desk does not know survives the rewrite.
+
+        `expected_math` is the list the caller edited from (compare-and-swap): under the record lock, the
+        math read fresh from the sidecar must equal it - normalised the same way a read normalises - or
+        nothing is written and `MathChangedError` says so. A write then never replaces a math list the
+        caller never saw (math F1: an edit made from a stale record). `None` keeps today's behaviour."""
+        expected = None if expected_math is None else to_json(parse_defs(expected_math))
+
         def change(r: CaptureRecord) -> None:
+            if expected is not None and r.math != expected:
+                raise MathChangedError(f"{rec.npz.name}: the math changed on disk after this edit was made")
             r.math = copy.deepcopy(list(math))
             if analyses is not None:
                 r.analyses = copy.deepcopy(list(analyses))
