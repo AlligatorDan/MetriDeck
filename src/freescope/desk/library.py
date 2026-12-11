@@ -116,6 +116,9 @@ class CaptureRecord:
     warning: str | None = None
     math: list[dict] = field(default_factory=list)   # the math-channel definitions, raw JSON form
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
+    # (mtime_ns, size) of the sidecar as it was when this record's sidecar data was read; None when
+    # the record was read from the .npz alone - no proof of what the sidecar holds (math F1)
+    _sidecar_version: tuple[int, int] | None = field(default=None, repr=False, compare=False)
 
     @property
     def sidecar(self) -> Path:
@@ -184,6 +187,15 @@ def _file_version(npz: Path) -> tuple[int, int, int, int]:
     return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
+def _sidecar_stamp(side: Path) -> tuple[int, int] | None:
+    """(mtime_ns, size) of a sidecar file as it is now; None when it cannot be stat-ed."""
+    try:
+        stat = side.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
 def _check_current(rec: CaptureRecord) -> None:
     try:
         version = _file_version(rec.npz)
@@ -198,9 +210,10 @@ def _record_for(npz: Path, bare_cache: dict | None = None) -> CaptureRecord:
         version = _file_version(npz)
     except OSError:
         return _from_npz(npz)
+    side = npz.with_suffix(".json")
     try:
-        rec = _parse_sidecar(npz, npz.with_suffix(".json").read_bytes())
-        return replace(rec, _file_version=version)
+        rec = _parse_sidecar(npz, side.read_bytes())
+        return replace(rec, _file_version=version, _sidecar_version=_sidecar_stamp(side))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     hit = bare_cache.get(npz) if bare_cache is not None else None
@@ -220,6 +233,25 @@ def reload(rec: CaptureRecord) -> CaptureRecord:
         return rec
     fresh = _record_for(rec.npz)
     return rec if fresh.error else fresh
+
+
+def sidecar_current(rec: CaptureRecord) -> bool:
+    """True when `rec`'s sidecar data is what the disk holds now: the stamp taken when its sidecar
+    was read matches the sidecar's (mtime_ns, size) now. A record read from the .npz alone carries
+    no stamp, and an unreadable sidecar carries none either: neither is ever current."""
+    side = rec.sidecar
+    stamp = _sidecar_stamp(side)
+    if stamp is None:
+        return rec._sidecar_version is None and not side.exists()
+    return rec._sidecar_version == stamp
+
+
+def reload_verified(rec: CaptureRecord) -> CaptureRecord | None:
+    """`rec` as stored now, but only when the sidecar read is verified: None when it could not be
+    read or parsed. A bare .npz record is not the capture's content - caching it as the latest
+    saved would let Analyse's next edit erase what the disk holds (math F1)."""
+    fresh = reload(rec)
+    return fresh if sidecar_current(fresh) else None
 
 
 def snapshot_sidecar(rec: CaptureRecord) -> tuple[CaptureRecord, bytes | None]:
@@ -314,6 +346,7 @@ class Library:
                             warning=f"metadata sidecar was not saved ({e}); group and settings metadata were not written",
                         )
                     raise
+                rec._sidecar_version = _sidecar_stamp(npz.with_suffix(".json"))
                 return rec
         except BaseException:
             if not published:

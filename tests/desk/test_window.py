@@ -134,6 +134,21 @@ def test_latest_saved_is_reread_when_a_pending_save_reports_a_rewritten_record(m
     assert win.latest_saved is not None and win.latest_saved.math == math
 
 
+def test_latest_saved_is_reread_when_a_page_rewrite_reports_a_stale_record(made):
+    """I1 (review fix 1): the page-rewrite notification goes through the Library re-read too: a
+    notification object older than the sidecar must not replace the cache."""
+    from dataclasses import replace
+
+    win, _w, _cfg = made
+    math = [{"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}]
+    rec = win.library.save_capture(make_capture(), name="cap", settings={})
+    win.capture_tab.capture_saved.emit(rec)               # the save's report: the cache is the sidecar's content
+    win.library.set_math(rec, math)                       # a page edit rewrites the sidecar
+    stale = replace(rec, math=[])                         # a notification object older than its own write
+    win.instruments_page.record_changed.emit(stale)       # the page-rewrite path
+    assert win.latest_saved is not None and win.latest_saved.math == math
+
+
 def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):
     from freescope.desk.library import Library
 

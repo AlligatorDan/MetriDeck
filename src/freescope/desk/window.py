@@ -27,7 +27,7 @@ from .analyse_tab import AnalyseTab
 from .capture_tab import CaptureTab
 from .config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
-from .library import CaptureRecord, Library, reload as reload_record
+from .library import CaptureRecord, Library, reload_verified
 from .library_tab import LibraryTab
 from .listing import CaptureLister
 from .log_tab import LogTab
@@ -733,10 +733,13 @@ class MainWindow(QMainWindow):
     def _on_capture_saved(self, record: CaptureRecord) -> None:
         self.current_record = record
         # The report carries the record as the save read it; a page edit can rewrite its sidecar
-        # while the save was still pending. Cache what the library holds now, so Analyse never
-        # prefers a cached record older than the sidecar on disk (math F1: a pending save whose
-        # report reverts an Analyse math edit).
-        self.latest_saved = reload_record(record)
+        # while the save was still pending. Cache what the library holds now, but only from a
+        # verified sidecar read: a bare .npz record (read failed) is not the capture's content and
+        # must never become the row Analyse edits from (math F1). Keeping the previous cache is
+        # safe: the next listing rebuilds the picker from the disk either way.
+        fresh = reload_verified(record)
+        if fresh is not None:
+            self.latest_saved = fresh
 
     def _on_tab_changed(self, _i: int) -> None:
         w = self.tabs.currentWidget()
@@ -769,10 +772,16 @@ class MainWindow(QMainWindow):
         self.report_tab.refresh()
 
     def _on_record_updated(self, record: CaptureRecord) -> None:
+        # A page rewrite (or an Analyse/Library edit) reports its record; the sidecar can have
+        # advanced since, so cache what the library holds now - from a verified read only, the
+        # same rule as the save report above (math F1, review I1). Unverified: keep the cache.
+        fresh = reload_verified(record)
+        if fresh is None:
+            return
         if self.current_record is not None and self.current_record.npz == record.npz:
-            self.current_record = record
+            self.current_record = fresh
         if self.latest_saved is not None and self.latest_saved.npz == record.npz:
-            self.latest_saved = record
+            self.latest_saved = fresh
 
     def _on_progress(self, done: int, total: int) -> None:
         self._capturing = True

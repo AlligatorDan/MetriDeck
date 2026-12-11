@@ -17,7 +17,7 @@ import copy
 
 from . import analyses, colours, math_channels as mc
 from . import quantities as qty
-from .library import CaptureRecord, Library, reload as reload_record
+from .library import CaptureRecord, Library, reload as reload_record, sidecar_current
 from .listing import CaptureLister
 from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours
@@ -447,6 +447,14 @@ class AnalyseTab(QWidget):
         combo.blockSignals(True)
         combo.clear()
         cur = self._current()
+        if cur is not None and not sidecar_current(cur):
+            # The cached first row can predate a sidecar rewrite (a page edit landed after the
+            # cache was filled, or another program wrote the sidecar): re-read it before it is
+            # shown or edited from, and never adopt a bare .npz record as the capture's content
+            # (math F1, review I1). Unreadable now: the row keeps its last verified content.
+            fresh = reload_record(cur)
+            if sidecar_current(fresh):
+                cur = fresh
         entries = [(_latest_label(cur), cur)]
         opened = self._opened
         if opened is not None and all(r.npz != opened.npz for r in recs):

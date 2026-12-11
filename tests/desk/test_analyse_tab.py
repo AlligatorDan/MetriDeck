@@ -961,6 +961,57 @@ def test_analyse_edit_survives_a_pending_save(rig, qtbot):
     assert [d["id"] for d in reload(rec).math] == ["M1", "M2"]
 
 
+def test_analyse_edit_survives_a_transient_sidecar_read_failure(rig, qtbot, monkeypatch):
+    """C1 (review fix 1): a one-shot sidecar read failure while the pending save is reported must
+    not put a bare record in Analyse's first row: after the read recovers, both math edits survive."""
+    from pathlib import Path
+
+    from freescope.desk.library import reload
+
+    M2_ADD = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    rec = _save_math(rig, [], name="pending")
+    rig.select(rec)
+    rig.tab.view.edit_math([M1_ADD])                     # the edit a pending save must not erase
+    assert [d["id"] for d in reload(rec).math] == ["M1"]
+    rig.win.lister.wait()                               # no background listing may race the one-shot
+
+    real, failed = Path.read_bytes, []
+
+    def flaky(self):
+        if self == rec.sidecar and not failed:          # one shot: the report's re-read fails once
+            failed.append(1)
+            raise PermissionError("locked")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky)
+    rig.win.capture_tab.capture_saved.emit(rec)         # the save's report; its re-read hits the failure
+    assert failed == [1]                               # the failure the fix must survive was hit
+    rig.win.lister.wait()
+    rig.idle()
+    rig.tab.view.edit_math(rig.tab.view.math() + [M2_ADD])
+    assert [d["id"] for d in reload(rec).math] == ["M1", "M2"]
+
+
+def test_analyse_rereads_the_first_row_when_the_sidecar_is_newer_than_the_cache(rig):
+    """I1 (review fix 1): Analyse does not adopt the cached first row without checking it is
+    fresh: a sidecar rewritten behind the cache is re-read before the row is shown."""
+    from dataclasses import replace
+
+    from freescope.desk.library import reload
+
+    rec = _save_math(rig, [], name="cache")
+    cached = replace(rec, math=list(rec.math), analyses=list(rec.analyses))   # the save's own record
+    rig.win.latest_saved = cached                          # cached before the sidecar advanced
+    rig.win.library.set_math(rec, [M1_ADD])                # the sidecar advances behind the cache
+    assert reload(rec).math == [M1_ADD]
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    rig.idle()
+    row0 = rig.tab.capture_combo.itemData(0)
+    assert row0 is not None and row0.math == [M1_ADD]      # the row was re-read, not the stale cache
+    assert [d["id"] for d in rig.tab.view.math()] == ["M1"]
+
+
 def test_stale_removal_frees_the_anchor_for_the_next_add(rig):
     """A stale editor removal of an absent id clears the real edit anchor, so the next + Math preset
     add succeeds instead of being rejected as a stale edit."""
