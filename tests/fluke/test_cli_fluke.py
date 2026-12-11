@@ -1004,8 +1004,10 @@ def test_set_ctrl_c_after_an_accepted_ps_keeps_exit_130_and_names_the_phase_and_
     assert backup.exists()
 
 
-def test_set_override_before_the_ps_names_the_phase_and_backup(ports, monkeypatch, tmp_path):
-    """Finding 7: an override as the PS goes out says the write ended before the PS, with the backup."""
+def test_set_override_as_the_ps_goes_out_names_the_phase_and_backup(ports, monkeypatch, tmp_path):
+    """The phase fix: an override as the block goes out - the block may be partly on the wire - says the
+    outcome is uncertain, with the backup, never "before PS" (which belongs to a guard refusal that sent
+    nothing) and never the bare takeover message alone."""
     _own_desk_config(monkeypatch, tmp_path)
     real_execute = sim123.FakeFluke123Port._execute
 
@@ -1018,8 +1020,31 @@ def test_set_override_before_the_ps_names_the_phase_and_backup(ports, monkeypatc
     result = run("set", "Timebase", "200us")
     assert result.exit_code == 2
     assert "lost hold" in result.stderr
-    assert "write phase: before PS" in result.stderr
+    assert "write phase: PS sent or sending, outcome uncertain" in result.stderr
     assert "backup: " in result.stderr
+
+
+def test_set_ctrl_c_during_the_ps_send_names_the_uncertain_phase(ports, monkeypatch, tmp_path):
+    """The phase fix (final-rereview "New breakage"): Ctrl+C after the block was written and acked -
+    during the link's post-ack settle, or with the acknowledge lost - keeps exit 130 and names the
+    uncertain phase and the backup, never "before PS"."""
+    _own_desk_config(monkeypatch, tmp_path)
+    real_execute = sim123.FakeFluke123Port._execute
+
+    def execute(self, name, argument):
+        result = real_execute(self, name, argument)
+        if name == "PS":
+            raise KeyboardInterrupt()       # the block went out and was acked: the settle-sleep interrupt
+        return result
+
+    monkeypatch.setattr(sim123.FakeFluke123Port, "_execute", execute)
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 130
+    assert "interrupted" in result.stderr
+    assert "write phase: PS sent or sending, outcome uncertain" in result.stderr
+    backup = next(Path(line.removeprefix("backup: "))
+                  for line in result.stderr.splitlines() if line.startswith("backup: "))
+    assert backup.exists()
 
 
 def test_set_override_after_the_ps_says_the_setup_waits_verification(ports, monkeypatch, tmp_path):

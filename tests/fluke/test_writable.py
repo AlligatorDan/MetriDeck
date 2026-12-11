@@ -1043,21 +1043,26 @@ def test_every_post_backup_exit_carries_the_backup_on_the_exception(tmp_path, mo
 
 @pytest.mark.parametrize("stage, expected_phase", [
     ("interrupt_after_ps", "PS sent, not verified"),
-    ("override_before_ps", "before PS"),
+    ("interrupt_during_ps", "PS sent or sending, outcome uncertain"),
+    ("override_during_ps", "PS sent or sending, outcome uncertain"),
     ("override_after_ps", "PS sent, not verified"),
-], ids=["Ctrl+C after an accepted PS", "override before the PS", "override after the PS"])
+], ids=["Ctrl+C after an accepted PS", "Ctrl+C as the block goes out",
+        "override as the block goes out", "override after the PS"])
 def test_every_exception_leaving_the_transaction_carries_its_phase(tmp_path, monkeypatch, stage, expected_phase):
-    """Final review finding 7: the driver records the phase (`before PS`, or `PS sent, not verified`) and
-    the backup path on ANY exception leaving the transaction after the backup - a KeyboardInterrupt or a
-    Preempted included - re-raised as its own class, so a caller can tell an unsent write from a sent
-    setup that awaits verification."""
+    """Final review finding 7, with the phase fix (final-rereview "New breakage"): the driver records the
+    phase and the backup path on ANY exception leaving the transaction after the backup - a
+    KeyboardInterrupt or a Preempted included - re-raised as its own class. The phase turns uncertain
+    immediately BEFORE the block goes out (between the guard's IS check and the `PS`), so an interrupt or
+    a takeover while the block is being sent - after its acknowledge, during the link's post-ack settle,
+    or with the acknowledge lost - reports the uncertain outcome, never "before PS"; only a guard refusal
+    that sent nothing still says "before PS"."""
     svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
     try:
         meter = FlukeScopeMeter.connect("fluke199c", name="test_phase")
         try:
-            cause = (KeyboardInterrupt() if stage == "interrupt_after_ps"
+            cause = (KeyboardInterrupt() if stage.startswith("interrupt")
                      else Preempted("lost hold", by={"name": "other"}))
-            if stage == "override_before_ps":
+            if stage.endswith("during_ps"):
                 monkeypatch.setattr(meter._link, "program_setup",
                                     lambda raw: (_ for _ in ()).throw(cause))
             else:

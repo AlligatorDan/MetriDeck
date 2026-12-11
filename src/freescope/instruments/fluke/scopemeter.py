@@ -43,10 +43,12 @@ log = logging.getLogger(__name__)
 _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does not have in its present state
 
 # The phase of a settings write, attached as `.phase` to every exception that leaves `set_settings` after its
-# backup was written (final review finding 7): the write ended before any PS was accepted, or after one was
-# accepted and before its read-back verified it. A caller can tell an unsent write from a sent setup that
-# awaits verification by this alone.
+# backup was written (final review finding 7, with the phase fix): the write ended before any PS was sent,
+# a PS is going out or has gone with its outcome unknown (an interrupt or a lost acknowledge mid-send), or
+# a PS was acknowledged and its read-back has not verified it yet. A caller can tell an unsent write from
+# a sent setup that awaits verification - and from one whose fate is unknown - by this alone.
 PHASE_BEFORE_PS = "before PS"
+PHASE_PS_UNCERTAIN = "PS sent or sending, outcome uncertain"
 PHASE_PS_SENT = "PS sent, not verified"
 
 # IS status bits
@@ -1046,7 +1048,7 @@ class FlukeScopeMeter:
             nodes = {node.id: node.data for node in block.nodes}
         return setup_map.write_blocker(nodes)
 
-    def _program_setup_guarded(self, raw: bytes) -> None:
+    def _program_setup_guarded(self, raw: bytes, mark_sent: Callable[[], None] | None = None) -> None:
         """Send one user-initiated `PS` block (final review finding 1): on a model whose queries stop a
         TrendPlot recording, `IS` is read immediately before the block, so a recording that is active when
         the `PS` goes out - already running, or started while the backup was being written - is refused
@@ -1055,9 +1057,16 @@ class FlukeScopeMeter:
         check needs the hold to stay next to the wire), so this keeps the check as close to the wire as
         the transport allows. Every user-initiated `PS` goes through here: the edited set, its one ack-2
         retry, and the setups restored from files and backups. On a model with no recording guard this is
-        the plain send, exactly as it was."""
+        the plain send, exactly as it was.
+
+        `mark_sent`, when given, is called between the guard's check and the block going out (final
+        review's phase fix): from that instant the write's outcome is uncertain - the block may be partly
+        on the wire, its acknowledge may be lost, or an interrupt may land in the link's post-ack settle -
+        so the caller's recorded phase turns uncertain here, not when the send returns."""
         if self.profile.queries_stop_recording:
             self._check_not_recording("PS")
+        if mark_sent is not None:
+            mark_sent()
         self._link.program_setup(raw)
 
     def set_settings(self, changes: dict[str, str], backup_dir: Path) -> SetResult:
@@ -1114,6 +1123,13 @@ class FlukeScopeMeter:
             # unsent write from a sent setup that awaits verification.
             phase = PHASE_BEFORE_PS
 
+            def _mark_sent() -> None:
+                # The phase fix: called between the guard's check and the block going out - from there the
+                # outcome is uncertain (a partly-sent block, a lost acknowledge, an interrupt in the
+                # link's post-ack settle), so the recorded phase turns uncertain before the send, not after.
+                nonlocal phase
+                phase = PHASE_PS_UNCERTAIN
+
             def _raise_ps_refusal(err: FlukeRejected) -> None:
                 explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
                 refused = FlukeRejected(err.command, err.ack, err.error_word, explanation)
@@ -1139,7 +1155,7 @@ class FlukeScopeMeter:
 
             try:
                 try:
-                    self._program_setup_guarded(edited_raw)
+                    self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
                     phase = PHASE_PS_SENT          # the meter acknowledged the block; verification is next
                 except FlukeRejected as first_err:
                     if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map == "199c":
@@ -1152,7 +1168,7 @@ class FlukeScopeMeter:
                         after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
                         if before_cmp == after_cmp:
                             try:
-                                self._program_setup_guarded(edited_raw)
+                                self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
                                 phase = PHASE_PS_SENT
                             except FlukeRejected as second_err:
                                 _raise_ps_refusal(second_err)

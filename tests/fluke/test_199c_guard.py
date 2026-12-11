@@ -159,10 +159,13 @@ def test_a_recording_started_during_the_backup_stops_the_write_before_its_ps(tmp
 
     meter._write_backup = backup_then_record
     port.log.clear()
-    with pytest.raises(RecordingWouldStop, match="PS would stop that recording"):
+    with pytest.raises(RecordingWouldStop, match="PS would stop that recording") as exc_info:
         meter.set_settings({"Timebase": "200us"}, backup_dir=tmp_path)
     assert "PS" not in port.log          # the pre-write QS and the backup happened; the PS did not
     assert port.recording is True and port.stopped_by is None
+    # The phase fix: a guard refusal sent nothing, so its phase is still "before PS" - the uncertain
+    # phase belongs to a block that is going out or has gone.
+    assert exc_info.value.phase == "before PS"
 
 
 def test_a_recording_started_after_the_retry_comparison_qs_stops_the_retry(tmp_path):
