@@ -22,6 +22,7 @@ Bench: input A on a 1 kHz, 2 V sine; input B on a 5 V, 1 kHz square; the meter i
 | `qw11_trend.bin`, `qw21_trend.bin` | `QW 11`, `QW 21` | TrendPlot of READING 1 (V rms) and READING 2 (Hz): 1825 steps of 0.2 s, signed 16-bit min/avg/max triplets (format 0xE2), trace_result 0x02 |
 | `qw11_s_trend.bin` | `QW 11,S` | the same record's administration block only |
 | `qp_scope.bin` | `QP 0,0` | the scope-mode screen: Epson graphics, 352-dot bands, a 320 x 240 picture |
+| `01_Aprobe00_backup.fluke-setup.json` | `QS` | scope mode, AUTO off, 1:1 probes, 50 µs/div (copied from `tests/fluke/setup_map/199c/write-probe/`) |
 
 Status words seen (`IS`, framing "190"): 12360 normal; 12364 = TrendPlot **recording** (bit 4); 12616 = in
 HOLD (bit 256), not recording; 12488 = normal with bit 128 "Calibration necessary" (set once the clock was

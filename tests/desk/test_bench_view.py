@@ -904,7 +904,9 @@ def test_capture_all_picks_up_b_turned_on_after_cached_b_off(qtbot, tmp_path, ri
     try:
         panel = page.panels[FLUKE.id]
         panel.refresh()
-        qtbot.waitUntil(lambda: panel.setting_values().get("B") == "off", timeout=10000)
+        # the 123's panel now has a settings form (its table from Task 8), so B is a form control and the
+        # read-only table no longer lists it (R7-6): the panel keeps the full decoded mapping in `_settings`
+        qtbot.waitUntil(lambda: panel._settings.get("B") == "off", timeout=10000)
 
         rig.port.setup = _qs_with_inputs(rig.port.setup, a_on=True, b_on=True)
         page.bench_page.capture_button.click()

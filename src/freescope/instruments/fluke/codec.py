@@ -455,6 +455,35 @@ def parse_setup(payload: bytes) -> list[SetupNode]:
     return nodes
 
 
+def build_setup(nodes: list[SetupNode]) -> bytes:
+    """Encode setup nodes into a QS/PS block (`#0`, nodes with 0x20/0xA0 headers, CR)."""
+    parts = [b"#0"]
+    for node in nodes:
+        header = 0xA0 if node.last else 0x20
+        parts.append(
+            bytes([header, node.id])
+            + len(node.data).to_bytes(2, "big")
+            + node.data
+            + bytes([sum(node.data) & 0xFF])
+        )
+    parts.append(b"\r")
+    return b"".join(parts)
+
+
+def edit_setup(raw: bytes, changes: dict[int, bytes]) -> bytes:
+    """Replace the data of each given node id in a raw setup block and recompute its checksum."""
+    nodes = parse_setup(raw)
+    known = {node.id for node in nodes}
+    missing = [node_id for node_id in changes if node_id not in known]
+    if missing:
+        raise ValueError(f"Unknown setup node id(s): {', '.join(map(str, missing))}")
+    updated = [
+        SetupNode(node.id, changes[node.id], node.last) if node.id in changes else node
+        for node in nodes
+    ]
+    return build_setup(updated)
+
+
 def setup_text(nodes: list[SetupNode]) -> str:
     """The readable words of the closing node (ranges, timebase, mode), for display and matching. The
     meter writes the micro sign as byte 0xB5 (Latin-1), e.g. ``T:500µs``; it is kept, other symbols

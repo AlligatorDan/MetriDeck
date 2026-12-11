@@ -35,7 +35,7 @@ from .instruments.fluke.f123 import READING_FIELDS
 from .instruments.fluke.link import SerialLink
 from .instruments.fluke.profiles import PROFILE_123, PROFILES, FlukeProfile
 from .instruments.fluke.remote import refuse_port_held_by_service
-from .instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
+from .instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter, writable_names
 from .instruments.models import MODELS
 from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 from .units import format_eng
@@ -615,16 +615,27 @@ def _direct_meter_for(profile: FlukeProfile, entry: InstrumentConfig | None, por
 
 
 def _open(ctx: click.Context) -> Fluke123:
-    """The meter of a `fluke` command."""
+    """The meter of a `fluke` command. The id its backup folder is filed under is left on the context here,
+    from the target this opener resolved - the service's instrument, the simulated meter, or the registry
+    entry's port and the model's profile for a direct open - so nothing reads the registry a second time
+    after the meter is open (review I7)."""
     _refuse_fake_of_other_model(ctx)
     if ctx.obj["fluke_fake"]:
+        ctx.obj["fluke_backup_ident"] = _MODEL
         return Fluke123.open(ctx.obj["fluke_port"], fake=True, fake_mode=_fake_mode())
     instrument = _service_instrument(ctx)
     if instrument is not None:
+        ctx.obj["fluke_backup_ident"] = instrument.id
         return _connect(ctx, instrument)
     profile = _named_fluke_profile(ctx)
     entry = _registry_entry(ctx)                            # read once: the port and the profile are its own
-    return _direct_meter_for(profile, entry, _direct_port(ctx, entry))
+    port = _direct_port(ctx, entry)
+    # Finding 9: the folder comes from the normalized port - `com6`, `COM6` and `\\.\COM6` are one meter
+    # on one port and file under one folder - with any remaining path separator replaced, so the ident
+    # stays one safe folder-name component.
+    ident_port = normalize_port(port).replace("\\", "_").replace("/", "_")
+    ctx.obj["fluke_backup_ident"] = f"{profile.model_id}-{ident_port}"
+    return _direct_meter_for(profile, entry, port)
 
 
 def _log_meter(ctx: click.Context) -> Fluke123:
@@ -1098,6 +1109,107 @@ def recall(ctx, meter: Fluke123, register):
     meter.recall_setup(register)
     _emit(ctx, {"command": "setup recall", "register": register}, f"setup recalled from register {register}")
     _note_held(meter)       # a Series II is left frozen by RS (p. 48); a 123 is never asked (review I2)
+
+
+# ---- settings -------------------------------------------------------------------------------------------
+
+_NO_WRITABLE = "No settings of this meter can be set yet"
+
+
+def _settings_model_id(ctx: click.Context) -> str:
+    """The registry model id of the meter these arguments are for, decided before anything is opened:
+    the one `-i` names, or the 123 this group drives by default (as `_named_fluke_profile` decides)."""
+    if ctx.obj.get("instrument_name") is not None:
+        selected = ctx.obj.get("instrument")
+        if selected is not None and selected.model in PROFILES:
+            return selected.model
+    return _MODEL
+
+
+def _settings_backup_dir(ctx: click.Context) -> Path:
+    """`<captures_dir>/setup-backups/<instrument id>`: the desk config's captures folder, as `log` takes
+    its log folder, under the id `_open` left on the context when it opened the meter - the instrument
+    list's id through the service, the simulated meter's own id, and `<model id>-<port>` for a meter
+    opened directly, from the same resolved target the opener used (review I7), never a second look at
+    the registry."""
+    from .desk.config import DeskConfig        # the captures folder, as `log` takes its log folder
+    from .instruments.fluke.backups import setup_backup_dir
+    ident = ctx.obj.get("fluke_backup_ident") or _MODEL    # `set` always opens through `_open` first
+    return setup_backup_dir(DeskConfig.load().captures_dir, ident)
+
+
+def _check_set(ctx: click.Context, kwargs) -> None:
+    """`set`'s NAME VALUE pairs, checked before the meter is opened and nothing is sent: at least one
+    complete pair, no name given twice, and names the model's table holds. Refused with a ValueError, as
+    every refusal here is (exit 2)."""
+    pairs = kwargs["pairs"]
+    if not pairs:
+        raise ValueError("settings are given as NAME VALUE pairs, and none were given (for example: "
+                         "freescope-cli fluke set 'Trigger source' B)")
+    if len(pairs) % 2:
+        raise ValueError(f"settings are given as NAME VALUE pairs, and {len(pairs)} arguments is not a "
+                         f"pair (for example: freescope-cli fluke set 'Trigger source' B)")
+    given = list(pairs[0::2])
+    duplicates = [name for name in dict.fromkeys(given) if given.count(name) > 1]
+    if duplicates:
+        raise ValueError(f"setting(s) given more than once: {', '.join(duplicates)}; give one value for "
+                         f"each setting (for example: freescope-cli fluke set 'Trigger source' B)")
+    names = writable_names(_settings_model_id(ctx))
+    if not names:
+        raise ValueError(_NO_WRITABLE)
+    unknown = [name for name in dict.fromkeys(given) if name not in names]
+    if unknown:
+        raise ValueError(f"unknown or read-only setting(s): {', '.join(unknown)}; the settings of this "
+                         f"meter are: {', '.join(names)}")
+
+
+@fluke.command(name="set")
+@click.argument("pairs", nargs=-1, metavar="NAME VALUE")
+@_meter_command(check=_check_set)
+def set_(ctx, meter: FlukeScopeMeter, pairs):
+    """Change the meter's settings, one NAME VALUE pair each, as one write: the setup is read, saved to
+    a backup, sent (PS) and read back. Values take the forms `fluke settings --choices` shows (200us,
+    2V, 10, 0.5); a set is refused while AUTO is on, or while a TrendPlot is recording."""
+    changes = dict(zip(pairs[0::2], pairs[1::2]))
+    backup_dir = _settings_backup_dir(ctx)
+    try:
+        result = meter.set_settings(changes, backup_dir)
+    except BaseException as e:
+        # Finding 7: the write's phase and its backup, for every exception that leaves the transaction -
+        # Ctrl+C and an override included - said before the exit-code mapping speaks for it. The phase
+        # tells the caller whether nothing was sent or a setup awaits verification on the meter.
+        phase = getattr(e, "phase", None)
+        if phase is not None:
+            click.echo(f"write phase: {phase}", err=True)
+        backup = getattr(e, "backup", None)
+        if backup is not None and str(backup) not in str(e):
+            click.echo(f"backup: {backup}", err=True)     # the setup was saved before the write went out
+        raise
+    lines = [f"{name} = {value}" for name, value in result.settings.items()]
+    lines.append(f"backup: {result.backup}")
+    _emit(ctx, {"command": "set", "settings": result.settings, "backup": str(result.backup)},
+          "\n".join(lines))
+
+
+def _check_settings(ctx: click.Context, kwargs) -> None:
+    """`settings` on a meter with no writable table: say so and exit 0, before anything is
+    opened."""
+    if not writable_names(_settings_model_id(ctx)):
+        click.echo(_NO_WRITABLE)
+        ctx.exit(0)
+
+
+@fluke.command(name="settings")
+@click.option("--choices", is_flag=True, help="List each writable setting with its current choices.")
+@_meter_command(check=_check_settings)
+def settings_(ctx, meter: FlukeScopeMeter, choices):
+    """The settings this FreeScope can change on this meter, in the order its table lists them."""
+    writable = meter.writable_settings()
+    if choices:
+        _emit(ctx, {"command": "settings", "choices": writable},
+              "\n".join(f"{name}: {', '.join(values)}" for name, values in writable.items()))
+    else:
+        _emit(ctx, {"command": "settings", "names": list(writable)}, "\n".join(writable))
 
 
 # ---- actions -------------------------------------------------------------------------------------------

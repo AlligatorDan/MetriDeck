@@ -184,7 +184,7 @@ class MainWindow(QMainWindow):
             from .fluke_worker import FlukeWorker
 
             def make_fluke_worker(instrument):
-                return FlukeWorker(instrument).start()
+                return FlukeWorker(instrument, captures_dir=config.captures_dir).start()
         self._make_fluke_worker = make_fluke_worker
         self.worker = worker
         self._me_pid = getattr(worker, "me_pid", os.getpid())

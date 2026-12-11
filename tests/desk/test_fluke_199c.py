@@ -102,15 +102,21 @@ def saved_logs(tmp_path: Path) -> list[Path]:
 
 # ---- what the panel shows ---------------------------------------------------------------------------
 
-def test_the_199c_panel_shows_two_readings_and_its_five_decoded_settings(qtbot, rig):
+def test_the_199c_panel_shows_two_readings_and_its_decoded_settings(qtbot, rig):
     """A 199C's readings are its two display slots, R1 and R2 (not inputs A and B), and its setup, which
-    decodes, fills the settings table with the five keys its setup map gives."""
-    panel, _port, worker = rig("scope")
+    decodes, fills the settings table with the 17 decoded 199C settings in decode order."""
+    from freescope.instruments.fluke.setup_map_199c import decode_settings
+
+    panel, port, worker = rig("scope")
     refresh(qtbot, panel, worker)
     rows = [panel.readings_table.item(row, 0).text() for row in range(panel.readings_table.rowCount())]
     assert rows == ["R1 · A", "R2 · A"]          # each slot's row names its source once the meter says it
     assert panel.reading_values()["R1"] not in ("", "–")
-    assert len(panel.setting_values()) == 5
+    expected = decode_settings(port.setup)
+    actual = panel.setting_values()
+    # R7-6: the table below the form lists only the decoded settings the form does not show
+    assert set(actual) == set(expected) - set(panel.form_controls)
+    assert set(panel._settings) == set(expected)          # the full decoded mapping stays with the panel
     assert panel.last_failure is None
 
 
@@ -537,10 +543,15 @@ def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings
 
 def test_a_refresh_on_a_199c_that_stops_recording_reads_its_settings_again(qtbot, rig):
     """Once the recording has stopped on the meter, the next Refresh reads the settings and hides the pause."""
+    from freescope.instruments.fluke.setup_map_199c import decode_settings
+
     panel, port, worker = rig("trend_stopped")
     refresh(qtbot, panel, worker)
     assert panel.settings_paused_label.isHidden()
-    assert len(panel.setting_values()) == 5
+    expected = decode_settings(port.setup)
+    actual = panel.setting_values()
+    assert set(actual) == set(expected) - set(panel.form_controls)   # R7-6: only what the form does not show
+    assert set(panel._settings) == set(expected)
 
 
 # ---- an override held while the consent question is open (final review I2, ruling I2) ------------------------

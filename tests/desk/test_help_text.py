@@ -103,6 +103,38 @@ def test_the_help_says_the_same_about_its_waveforms_field():
     assert "reading" in about.lower(), about
 
 
+def test_help_describes_fluke_settings_form():
+    """The Fluke panel's settings form: what it changes from the panel, that only values checked on the
+    real meter are offered, and that every change saves the meter's present setup to a backup first."""
+    about = _bullet("Fluke 123", "backup")
+    lowered = about.lower()
+    assert re.search(r"settings form", lowered), about
+    assert re.search(r"only values checked on the real meter", lowered), about
+    assert re.search(r"backup", lowered), about
+
+
+def test_help_describes_both_fluke_settings_forms():
+    """Final review 8: the help's Fluke entry describes the settings form on both bench-verified meters -
+    the 123 and the 199C - and each one's own gate on writes: the 199C refuses every write while AUTO is
+    on, and the 123's trigger level needs MANUAL on the meter."""
+    about = _bullet("Fluke 123", "backup")
+    assert "Fluke 123 and the Fluke 199C" in about, about
+    assert "AUTO" in about and "MANUAL" in about, about
+    assert "today, the Fluke 199C" not in about, "the help still says the 199C is the only meter"
+
+
+def test_readme_describes_both_fluke_settings_forms():
+    """Final review 8: the README's changing-settings paragraph describes the settings form on both
+    bench-verified meters - the 123 and the 199C - and their gates: the 199C refuses every write while
+    AUTO is on, and the 123's trigger level needs MANUAL on the meter."""
+    text = README.read_text(encoding="utf-8")
+    para = next((line for line in text.splitlines() if line.startswith("**Changing settings:**")), None)
+    assert para is not None, "the README has no changing-settings paragraph"
+    assert "Fluke 123 and the Fluke 199C" in para, para
+    assert "AUTO" in para and "MANUAL" in para, para
+    assert "123's writable table is still empty" not in para, para
+
+
 def test_help_describes_math_channels():
     """Math channels replaced the old A - B toggle: the help's waveform entry names the `+ Math` button and
     the M1 channel it makes, and no longer describes the Flip control that went with the toggle."""

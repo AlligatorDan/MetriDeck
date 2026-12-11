@@ -368,6 +368,16 @@ freescope-cli fluke power off                 # `power on`: only on the power ad
 freescope-cli fluke clear-memory --yes        # erases all of the meter's memories
 ```
 
+**Changing settings:** a meter whose settings FreeScope can change grows a settings form on its panel, and the same writes are on the command line. Today that is the Fluke 123 and the Fluke 199C, each with a table of values verified on the real meter. Each meter gates its writes its own way: the 199C refuses every write while AUTO is on, so AUTO must be off on the meter to change settings; the 123's trigger level is set by the meter while AUTO is on, so changing it needs MANUAL on the meter. `fluke199c` below is the instrument ID the meter was added with (`freescope-cli instruments add fluke199c COM6`); `-i` picks it, because the `fluke` group drives a 123 by default.
+
+```powershell
+freescope-cli -i fluke199c fluke settings                  # the settings this meter's table lets you change
+freescope-cli -i fluke199c fluke settings --choices        # their verified values
+freescope-cli -i fluke199c fluke set "A range" "2 V/div" "Trigger source" B
+```
+
+Every change saves the meter's present setup to a backup under `captures\setup-backups\<instrument id>` (the newest 50 per meter are kept) before the write goes out, then reads the meter back and checks every edited node. Only values checked on the real meter are offered or accepted.
+
 Try it without a meter with `freescope-cli fluke --fake readings`. The simulated meter is in scope mode; set `FREESCOPE_FLUKE_FAKE_MODE=trend` for TrendPlot.
 
 **Python:**

@@ -11,7 +11,7 @@ from importlib.resources import files
 import pytest
 
 from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
-from freescope.instruments.fluke.codec import split_waveform
+from freescope.instruments.fluke.codec import edit_setup, split_waveform
 from freescope.instruments.fluke.link import _CHAR_GAP_S, _PAUSE_S, _QUIET_S, _SETTLE_S, Reply, SerialLink
 from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
 
@@ -531,13 +531,15 @@ def test_no_command_waits_on_an_unbounded_flush(clock):
 
 
 def test_a_setup_block_is_written_whole_and_so_is_escape():
-    """The block is flow-controlled by the meter, and ESC must not wait behind a paced command."""
+    """The block goes out in 4-byte chunks, and ESC must not wait behind a paced command."""
     link = fake_link()
     port = link._port
     port.writes.clear()
     block = sim_data("qs_trend.bin")
     link.program_setup(block)
-    assert [write for write in port.writes if len(write) > 1] == [block]
+    cr_idx = port.writes.index(b"\r")
+    assert all(len(w) <= 4 for w in port.writes[cr_idx + 1:])
+    assert b"".join(port.writes[cr_idx + 1:]) == block
     port.writes.clear()
     port.lose_cr_of_next = "IS"
     with pytest.raises(ScopeTimeout):
@@ -684,15 +686,72 @@ def test_other_replies_have_a_ten_second_deadline():
 
 # ---- program_setup and resync -------------------------------------------------------------------------
 
+def _after_ps(block):
+    return edit_setup(block, {17: b"\x00\x01\x00\x99\x99\xb1", 27: b"\x00\x01\x00\x99\x99\xb1"})
+
+
 def test_program_setup_sends_the_block_unchanged_and_settles(clock):
     link = fake_link()
     port = link._port
     block = sim_data("qs_trend.bin")
     start = clock.now
     link.program_setup(block)
-    assert port.setup == block and clock.now - start >= 2.0
-    assert link.exchange("QS", Reply.SETUP) == block
+    expected = _after_ps(block)
+    assert port.setup == expected and clock.now - start >= 2.0
+    assert link.exchange("QS", Reply.SETUP) == expected
     assert port.first_command_after_block_ack_s() >= 2.0
+
+
+def test_program_setup_sends_the_block_in_paced_chunks(clock):
+    link = fake_link()
+    port = link._port
+    block = sim_data("qs_trend.bin")
+    writes: list[tuple[bytes, float]] = []
+    real_write = port.write
+
+    def spy_write(data):
+        writes.append((bytes(data), clock.now))
+        return real_write(data)
+
+    port.write = spy_write
+    link.program_setup(block)
+
+    # First comes the PS\r command (sent byte-by-byte); everything after its CR is the block.
+    cr_idx = next(i for i, (chunk, _) in enumerate(writes) if chunk == b"\r")
+    block_writes = writes[cr_idx + 1:]
+    assert len(block_writes) > 1
+    assert all(len(chunk) <= 4 for chunk, _ in block_writes)
+    assert b"".join(chunk for chunk, _ in block_writes) == block
+    gaps = [t2 - t1 for (_, t1), (_, t2) in zip(block_writes, block_writes[1:])]
+    assert all(gap == pytest.approx(_CHAR_GAP_S) for gap in gaps)
+
+
+def test_program_setup_stops_writing_chunks_past_deadline(clock):
+    link = fake_link()
+    port = link._port
+    block = sim_data("qs_trend.bin")
+    orig_write_timeout = port.write_timeout
+    real_write = port.write
+    block_writes: list[bytes] = []
+    write_timeouts: list[float] = []
+
+    def slow_block_write(data):
+        if port.xonxoff:
+            block_writes.append(bytes(data))
+            write_timeouts.append(port.write_timeout)
+            clock.now += 4.0
+        return real_write(data)
+
+    port.write = slow_block_write
+    with pytest.raises(ScopeTimeout):
+        link.program_setup(block)
+
+    assert len(block_writes) == 3
+    assert len(b"".join(block_writes)) < len(block)
+    assert all(t <= 10.0 for t in write_timeouts)
+    assert write_timeouts == sorted(write_timeouts, reverse=True)
+    assert port.write_timeout == orig_write_timeout
+    assert link.exchange("IS", Reply.LINE).isdigit() and port.meter_baud == 19200
 
 
 def test_a_meter_confused_by_the_speed_change_is_brought_back():
@@ -737,7 +796,7 @@ def test_program_setup_honours_the_meters_xoff(reaches_host):
     port.xon_xoff_reaches_host = reaches_host               # whether the driver hides them or passes them on
     write_timeout = port.write_timeout
     link.program_setup(sim_data("qs_trend.bin"))
-    assert port.block_flow_control == [True] and port.setup == sim_data("qs_trend.bin")
+    assert port.block_flow_control == [True] and port.setup == _after_ps(sim_data("qs_trend.bin"))
     assert port.xonxoff is False and port.write_timeout == write_timeout
     assert link.exchange("IS", Reply.LINE).isdigit()
 
@@ -854,7 +913,7 @@ def test_ctrl_c_at_the_ps_block_acknowledge_waits_out_the_settle_before_anything
         link.program_setup(block)
     assert port.first_command_after_block_ack_s() >= 2.0
     assert bool(fired) == second_ctrl_c
-    assert port.log.count("PS") == 1 and port.setup == block        # the action ran once, and was not repeated
+    assert port.log.count("PS") == 1 and port.setup == _after_ps(block)        # the action ran once, and was not repeated
     monkeypatch.setattr(time, "sleep", clock.sleep)
     assert link.exchange("IS", Reply.LINE).isdigit()
     link.close()
@@ -920,11 +979,12 @@ def test_the_settle_after_a_setup_block_counts_from_the_end_of_the_write(clock, 
     port = FakeFluke123Port(interrupt_at_block_ack=not fails)
     link = opened(port)
     block = sim_data("qs_trend.bin")
-    slow = SlowWrite(port, clock, lambda data: data == block, fails=fails)
+    last_chunk = block[-(len(block) % 4 or 4):]
+    slow = SlowWrite(port, clock, lambda data: data == last_chunk, fails=fails)
     with pytest.raises(OSError if fails else KeyboardInterrupt):
         link.program_setup(block)
     slow.assert_quiet_for_the_settle()
-    assert port.log.count("PS") == 1 and port.writes.count(block) == (0 if fails else 1)    # never sent again
+    assert port.log.count("PS") == 1 and port.writes.count(last_chunk) == (0 if fails else 1)    # never sent again
     link.close()
     assert port.meter_baud == 1200
 

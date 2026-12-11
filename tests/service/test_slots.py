@@ -19,6 +19,7 @@ import pytest
 from freescope.errors import DsoError, FlukeRejected
 from freescope.fake import FakeTransport
 from freescope.instruments.fluke import link as link_module
+from freescope.instruments.fluke.codec import edit_setup, parse_setup
 from freescope.instruments.fluke.link import Reply, SerialLink
 from freescope.instruments.fluke.sim123 import FakeFluke123Port, _Rejected, fake_link
 from freescope.instruments.registry import HANTEK, InstrumentConfig
@@ -480,6 +481,24 @@ def test_exchange_refuses_bad_arguments(rig, bad):
     assert rig.port.opens == 0
 
 
+def expected_setup_after_123_ps(block: bytes) -> bytes:
+    """The block a 123 stores after a `PS` of `block`: the uploaded block with the second byte of nodes 17
+    and 27 bumped (or the fixed value when the node was all zeros) - F5a, the transformation the 123
+    simulator applies as the meter does (sim123), and the nodes common.md exempts on the 123 in every
+    "other nodes unchanged" check. Built with `edit_setup` so checksums stay sound, and compared byte for
+    byte, so node order and duplicate ids are preserved (N3)."""
+    changes = {
+        node.id: (
+            b"\x00\x01\x00\x99\x99\xb1"
+            if node.data == b"\x00\x00\x00\x00\x00\x00"
+            else node.data[:1] + bytes([(node.data[1] + 1) & 0xFF]) + node.data[2:]
+        )
+        for node in parse_setup(block)
+        if node.id in (17, 27) and len(node.data) >= 2
+    }
+    return edit_setup(block, changes) if changes else block
+
+
 def test_fluke_program_setup(rig, monkeypatch):
     monkeypatch.setattr(link_module, "_SETTLE_S", SETTLE_S)
     block = rig.port.setup                                   # the recorded block, unmodified
@@ -488,7 +507,7 @@ def test_fluke_program_setup(rig, monkeypatch):
     started = time.perf_counter()                            # `monotonic` ticks only every 16 ms on Windows
     ok(fcall(f, {"op": "fluke_program_setup"}, block))
     assert time.perf_counter() - started >= 0.9 * SETTLE_S   # the settle is inside the service's call
-    assert rig.port.setup == block and "PS" in rig.port.log
+    assert rig.port.setup == expected_setup_after_123_ps(block) and "PS" in rig.port.log
 
 
 @pytest.mark.parametrize("payload", [b"", b"GD\r", b"#0garbage"])

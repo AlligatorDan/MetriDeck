@@ -14,7 +14,9 @@ from click.testing import CliRunner
 
 from freescope import cli_fluke
 from freescope.cli import main
+from freescope.errors import Preempted
 from freescope.instruments.fluke import Fluke123, sim123
+from freescope.instruments.fluke.codec import edit_setup
 from freescope.waveform import Capture
 
 
@@ -749,7 +751,7 @@ def test_fluke_setup_save_load_roundtrip(ports, tmp_path):
     raw = bytes.fromhex(json.loads(path.read_text(encoding="utf-8"))["raw_hex"])
     assert run_json("setup", "load", str(path)) == {"loaded": str(path)}
     assert ports[-1].log.count("PS") == 1
-    assert ports[-1].setup == raw
+    assert ports[-1].setup == edit_setup(raw, {17: b"\x00\x01\x00\x99\x99\xb1", 27: b"\x00\x01\x00\x99\x99\xb1"})
     assert_closed(ports)
 
 
@@ -944,3 +946,168 @@ def test_fluke_setup_show_empty_register_says_so():
 def test_fluke_file_outputs_refuse_a_directory(tmp_path, args):
     result = run(*args, str(tmp_path))
     assert result.exit_code == 2
+
+
+# ---- fluke set and fluke settings --choices (Task 6; the 123's table from Task 8) ----------------------------
+
+def _own_desk_config(monkeypatch, tmp_path):
+    """A desk config of this test's own, with its captures folder in `tmp_path`, so a `set`'s backup is
+    never filed under the user's folders (review I6, as the 199C's CLI tests do)."""
+    from freescope.desk.config import DeskConfig
+    config_path = tmp_path / "freescope.json"
+    DeskConfig(path=config_path, captures_dir=tmp_path / "captures").save()
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config_path))
+
+
+def test_123_set_writes_one_value_and_files_its_backup(ports, monkeypatch, tmp_path):
+    """The 123's table is the bench-verified one (F5c): `set` passes the name check, opens the meter,
+    writes one value, and prints the read-back and the backup under the test's own captures folder."""
+    _own_desk_config(monkeypatch, tmp_path)
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 0, result.output
+    assert "Timebase = 200 µs/div" in result.output
+    backup = next(Path(line.removeprefix("backup: "))
+                  for line in result.output.splitlines() if line.startswith("backup: "))
+    assert backup.exists()
+    assert backup.parent == tmp_path / "captures" / "setup-backups" / "fluke123"
+    assert ports and "PS" in sent(ports)
+    assert_closed(ports)
+
+
+def _fault_on_qs_count(monkeypatch, count, cause):
+    """Raise `cause` when the meter hears its `count`-th QS (the write's verification read is the second:
+    the first is the pre-write read)."""
+    real_execute = sim123.FakeFluke123Port._execute
+    qs_calls = []
+
+    def execute(self, name, argument):
+        if name == "QS":
+            qs_calls.append(argument)
+            if len(qs_calls) == count:
+                raise cause
+        return real_execute(self, name, argument)
+
+    monkeypatch.setattr(sim123.FakeFluke123Port, "_execute", execute)
+
+
+def test_set_ctrl_c_after_an_accepted_ps_keeps_exit_130_and_names_the_phase_and_backup(ports, monkeypatch, tmp_path):
+    """Finding 7: Ctrl+C as the verification read starts - the PS was accepted - keeps exit 130 and says
+    the phase and the backup before the word "interrupted"."""
+    _own_desk_config(monkeypatch, tmp_path)
+    _fault_on_qs_count(monkeypatch, 2, KeyboardInterrupt())
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 130
+    assert "interrupted" in result.stderr
+    assert "write phase: PS sent, not verified" in result.stderr
+    backup = next(Path(line.removeprefix("backup: "))
+                  for line in result.stderr.splitlines() if line.startswith("backup: "))
+    assert backup.exists()
+
+
+def test_set_override_as_the_ps_goes_out_names_the_phase_and_backup(ports, monkeypatch, tmp_path):
+    """The phase fix: an override as the block goes out - the block may be partly on the wire - says the
+    outcome is uncertain, with the backup, never "before PS" (which belongs to a guard refusal that sent
+    nothing) and never the bare takeover message alone."""
+    _own_desk_config(monkeypatch, tmp_path)
+    real_execute = sim123.FakeFluke123Port._execute
+
+    def execute(self, name, argument):
+        if name == "PS":
+            raise Preempted("lost hold", by={"name": "other"})
+        return real_execute(self, name, argument)
+
+    monkeypatch.setattr(sim123.FakeFluke123Port, "_execute", execute)
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 2
+    assert "lost hold" in result.stderr
+    assert "write phase: PS sent or sending, outcome uncertain" in result.stderr
+    assert "backup: " in result.stderr
+
+
+def test_set_ctrl_c_during_the_ps_send_names_the_uncertain_phase(ports, monkeypatch, tmp_path):
+    """The phase fix (final-rereview "New breakage"): Ctrl+C after the block was written and acked -
+    during the link's post-ack settle, or with the acknowledge lost - keeps exit 130 and names the
+    uncertain phase and the backup, never "before PS"."""
+    _own_desk_config(monkeypatch, tmp_path)
+    real_execute = sim123.FakeFluke123Port._execute
+
+    def execute(self, name, argument):
+        result = real_execute(self, name, argument)
+        if name == "PS":
+            raise KeyboardInterrupt()       # the block went out and was acked: the settle-sleep interrupt
+        return result
+
+    monkeypatch.setattr(sim123.FakeFluke123Port, "_execute", execute)
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 130
+    assert "interrupted" in result.stderr
+    assert "write phase: PS sent or sending, outcome uncertain" in result.stderr
+    backup = next(Path(line.removeprefix("backup: "))
+                  for line in result.stderr.splitlines() if line.startswith("backup: "))
+    assert backup.exists()
+
+
+def test_set_override_after_the_ps_says_the_setup_waits_verification(ports, monkeypatch, tmp_path):
+    """Finding 7: an override after the accepted PS says the setup was sent and not verified, with the
+    backup - never the bare takeover message alone."""
+    _own_desk_config(monkeypatch, tmp_path)
+    _fault_on_qs_count(monkeypatch, 2, Preempted("lost hold", by={"name": "other"}))
+    result = run("set", "Timebase", "200us")
+    assert result.exit_code == 2
+    assert "lost hold" in result.stderr
+    assert "write phase: PS sent, not verified" in result.stderr
+    backup = next(Path(line.removeprefix("backup: "))
+                  for line in result.stderr.splitlines() if line.startswith("backup: "))
+    assert backup.exists()
+
+
+@pytest.mark.parametrize("port", ["com6", "COM6", "\\\\.\\COM6"],
+                         ids=["lower case", "upper case", "windows device spelling"])
+def test_direct_backup_folder_is_one_folder_for_one_port(ports, monkeypatch, tmp_path, port):
+    """Finding 9: the direct-port backup folder comes from the normalized port - `com6`, `COM6` and
+    `\\\\.\\COM6` are one meter on one port and file their backups under one folder - with any remaining
+    path separator replaced, so the ident is one safe folder-name component."""
+    from freescope.instruments.fluke.scopemeter import SetResult
+    _own_desk_config(monkeypatch, tmp_path)
+
+    class StubMeter:
+        def __init__(self):
+            self.dir = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def set_settings(self, changes, backup_dir):
+            self.dir = backup_dir
+            backup = backup_dir / "20260101-000000.fluke-setup.json"
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_text("{}", encoding="utf-8")
+            return SetResult(settings={"Timebase": "200 µs/div"}, backup=backup)
+
+        def close(self):
+            pass
+
+    stub = StubMeter()
+    monkeypatch.setattr(cli_fluke, "_direct_meter_for", lambda profile, entry, p: stub)
+    result = CliRunner().invoke(main, ["fluke", "--direct", "--port", port, "set", "Timebase", "200us"])
+    assert result.exit_code == 0, result.output
+    assert stub.dir is not None
+    assert stub.dir.name == "fluke123-COM6"               # every spelling lands in the one folder
+    assert [p.name for p in (tmp_path / "captures" / "setup-backups").iterdir()] == ["fluke123-COM6"]
+
+
+def test_123_settings_choices_lists_the_verified_table(ports):
+    """`settings --choices` lists the 123's writable settings with their live choices (F5c), reading the
+    meter's present setup."""
+    result = run("settings", "--choices")
+    assert result.exit_code == 0, result.output
+    assert "A probe: 1:1, 10:1, 20:1, 100:1, 200:1, 1000:1" in result.output
+    assert "Trigger mode: free run, on trigger, single shot" in result.output
+    assert "A reading: V DC, V AC, V AC+DC, V peak-to-peak, crest factor, duty cycle +, Hz, " \
+           "pulse width +, dB V AC, dB V DC, dBm 50 Ω" in result.output
+    assert cli_fluke._NO_WRITABLE not in result.output
+    assert ports and "QS" in sent(ports)
+    assert_closed(ports)

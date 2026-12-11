@@ -19,8 +19,10 @@ from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, Si
 from ..datalog.trend import save_trend_log
 from ..errors import DsoError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ScopeBusy
 from ..instruments.fluke import Fluke123
+from ..instruments.fluke.backups import setup_backup_dir
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import active_channels
+from ..instruments.fluke.writable import SetReadbackError
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig, find_instrument, normalize_port
 from .worker import Cancelled, ScopeWorker, is_outage
@@ -120,6 +122,27 @@ def _explain(e: Exception) -> str:
     return str(e)
 
 
+def _write_reason(e: Exception) -> str:
+    """The exception's own words in a write's terminal outcome: the worker's plain sentence for the errors
+    it explains, the message itself for everything else, and a closing sentence when nothing is left to
+    say (an empty `Cancelled`, say)."""
+    if isinstance(e, (DsoError, ValueError, TypeError)):
+        return _explain(e)
+    return str(e) or "the worker is closing"
+
+
+def _with_backup(e: Exception) -> str:
+    """The failure text of an error raised after a setup backup was written, naming that backup for the
+    person, unless the text already says where it is (`set_settings` wraps its own link failures with
+    "; backup: <path>", and `SetReadbackError` names it too). Only a path the driver attached is said:
+    the takeover and outage classes keep their exact messages for classification."""
+    text = str(e)
+    backup = getattr(e, "backup", None)
+    if backup is not None and "backup" not in text:
+        return f"{text}; backup: {backup}"
+    return text
+
+
 class _FlukeControl(QObject):
     """Holder-management requests (`ask_release`, `override`) on a separate thread and service
     connection, so they never queue behind ordinary meter I/O."""
@@ -187,9 +210,12 @@ class FlukeWorker(QObject):
     ACQUIRE_WAIT_S = 5.0
 
     busy = Signal(bool)
+    writing = Signal(bool)                   # a `set_settings` job runs (ruling R7-5): the write's own flag,
+                                             # never the generic `busy`. R7-8: it may stay for other listeners,
+                                             # but the panel dispatches writes on their ids, never on this
     failed = Signal(str)
     identity = Signal(str)
-    settings = Signal(dict)                  # the meter's settings, as its panel shows them
+    settings = Signal(object)                # the meter's settings, as its panel shows them
     setup_block = Signal(object)             # the raw setup block (Plan 1 `SetupBlock`)
     readings = Signal(dict)
     reading_info = Signal(dict)              # for a meter that names its readings by slot: {name: (source, unit)}
@@ -211,12 +237,21 @@ class FlukeWorker(QObject):
     trend_log_notice = Signal(str)           # what the meter's clock has to say about that log's times
     done = Signal(str)                       # one action the panel asked for is finished
     released = Signal()                      # a meter taken by override() was let go again
+    writable = Signal(dict)                  # name -> the choices the form may pick, on each Refresh for a
+                                             # model with a writable table (`{}` for one without)
+    settings_written = Signal(dict, str, int)   # the settings read back after `set_settings`, the backup path
+                                                # and the write's id (ruling R7-8)
+    settings_write_failed = Signal(str, int)    # the terminal outcome of a failed `set_settings` (rulings R7-7,
+                                                # R7-8): the message and the write's id, said once per write,
+                                                # an aborted or never-sent write included
+    write_blocked = Signal(str)              # why writes are refused now ("" when they are allowed), on Refresh
 
     _release_timer_stop = Signal(int)
 
     ACTIONS = ("auto_set", "default_setup", "reset", "arm", "force_trigger", "clear_memory", "power_off")
 
     def __init__(self, instrument: InstrumentConfig | str, *, port: str | None = None,
+                 captures_dir: Path | None = None,
                  connect: Callable[..., Fluke123] = Fluke123.connect) -> None:
         super().__init__()
         if isinstance(instrument, InstrumentConfig):
@@ -235,6 +270,10 @@ class FlukeWorker(QObject):
                 self.instrument_id, found.model if found is not None else "fluke123",
                 normalize_port(raw_port) if raw_port else None)
         self._expect_port: str | None = normalize_port(raw_port) if raw_port else None
+        # where the setup backups of `set_settings` go: under the desk config's captures folder, named by
+        # this instrument's id (`backups.setup_backup_dir`, the same path the CLI's `fluke set` uses).
+        # None (a worker built without a config) simply says a write needs one.
+        self._captures_dir = Path(captures_dir) if captures_dir is not None else None
         # what this meter is, from the model list: it decides whether a refresh asks for the 123's decoded
         # setup at all (a Series II refuses that question), and which inputs a Capture all means here
         self.model = MODELS[self.config.model]
@@ -518,14 +557,27 @@ class FlukeWorker(QObject):
         signal.emit(*args)
 
     # ---- running a job ----------------------------------------------------------------
-    def _run(self, fn: Callable[[], object], *, name: str = "", busy: bool = True) -> object:
+    def _run(self, fn: Callable[[], object], *, name: str = "", busy: bool = True,
+             write: bool = False, write_id: int | None = None) -> object:
         """Run `fn` on this thread, turning every error into `failed`. A meter being busy or refusing one
-        command never ends the thread: the panel stays open and the next action works."""
+        command never ends the thread: the panel stays open and the next action works.
+
+        `write` marks the job as a settings write (ruling R7-5): it says `writing` instead of the generic
+        `busy`, and its failure is the write's own terminal outcome on `settings_write_failed` (rulings
+        R7-7, R7-8), with the takeover and outage recovery `_failure` would run, on the original exception.
+        `write_id` is the write's id (R7-8): every terminal outcome of the write carries it, including one
+        from a job that never ran."""
         if self._cleaned or self._stopping.is_set():
+            if write:
+                # R7-11: terminal write outcomes are never suppressed, even during shutdown.
+                self.settings_write_failed.emit(
+                    "the write was not sent: the worker is closing", write_id)
             return None
         self._job_seq += 1
         job = self._job_seq
-        if busy:
+        if write:
+            self._emit(self.writing, True)
+        elif busy:
             self._emit(self.busy, True)
         try:
             result = fn()
@@ -534,7 +586,10 @@ class FlukeWorker(QObject):
                 self._emit(self.done, name)
             return result
         except Exception as e:  # noqa: BLE001 - the worker thread must survive anything
-            self._failure(e)
+            if write:
+                self._write_failure(e, write_id)
+            else:
+                self._failure(e)
             return None
         finally:
             with self._state_lock:
@@ -545,7 +600,9 @@ class FlukeWorker(QObject):
                 # after this job was decided on stays with the job it was granted for.
                 release_override = self._override_held and job != self._override_job and not self._consent_pending
                 release_gen = self._override_gen
-            if busy:
+            if write:
+                self._emit(self.writing, False)
+            elif busy:
                 self._emit(self.busy, False)
             # an override is for one action: this job was the action it was granted for, or the next one
             if release_override:
@@ -580,10 +637,69 @@ class FlukeWorker(QObject):
                 self._emit(self.failed, str(e))
             return
         if isinstance(e, (DsoError, ValueError, TypeError)):
-            self._emit(self.failed, _explain(e))
+            self._emit(self.failed, _with_backup(_explain(e)))
             return
         log.exception("fluke worker job failed")
-        self._emit(self.failed, f"{type(e).__name__}: {e}")
+        backup = getattr(e, "backup", None)
+        suffix = f"; backup: {backup}" if backup is not None and "backup" not in str(e) else ""
+        self._emit(self.failed, f"{type(e).__name__}: {e}{suffix}")
+
+    def _write_failure(self, e: Exception, write_id: int | None) -> None:
+        """The terminal outcome of a failed `set_settings` (rulings R7-7, R7-8, R7-15): said once, tied to
+        the write's id, on `settings_write_failed` - every early return included, stopping or not - and
+        never on the bare `failed`, so the panel cannot mistake another request's failure for the write's
+        answer. The backup the driver attaches on every exit after it was written decides the wording, by
+        one rule: without a backup the write never started and its outcome says "the write was not
+        sent"; with one, the meter's definite answers - a `PS` refusal, a read-back mismatch, and a
+        recording guard that turned the `PS` away before it went out - keep their own words, and every
+        other outcome - a service or connection loss, a takeover, a timeout, a cancellation or shutdown
+        during programming or verification, a decode failure - is uncertain and says so. The path is appended whenever the text does not already name it (I4: the path
+        decides, never the word "backup"). The takeover and outage recovery runs exactly as `_failure`
+        runs it, on the original exception: the meter is dropped, and the outage is still reported once.
+        A write an override aborted while it waited for the lock still answers with
+        `settings_write_failed("the write was not sent: <reason>", write_id)` (R7-8, N3), so the panel
+        can reset from it instead of draining abandoned edits later."""
+        backup = getattr(e, "backup", None)      # the driver attaches the path on every exit after the backup
+        with self._state_lock:
+            overridden_wait = self._overridden_wait
+            if overridden_wait:
+                self._overridden_wait = False
+        if overridden_wait and is_outage(e) and backup is None:
+            # Override aborted a blocked lock wait on the I/O connection: the write was never sent, and
+            # R7-8 says even that ends in the write's own terminal outcome, carrying its id.
+            with self._state_lock:
+                meter, self._meter = self._meter, None
+                self._waiting_for_lock = False
+            if meter is not None:
+                try:
+                    meter.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.settings_write_failed.emit(
+                "the write was not sent: an override ended the wait for the meter", write_id)
+            return
+        # The takeover and outage recovery runs on the original exception, stopping or not (R7-15).
+        if isinstance(e, Preempted):        # another FreeScope took the meter for good
+            self._drop()
+        elif is_outage(e) or str(e).startswith(SLOT_STOPPING):
+            self._drop()                    # the next call reconnects to the service
+            if self._outage is None:
+                self._outage = str(e)
+        # One wording rule for every exit, the same whether or not the worker is stopping (R7-15 / N8).
+        if backup is None:
+            # No backup: the write never started, so nothing may have reached the meter.
+            self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id)
+            return
+        reason = _write_reason(e)
+        if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
+            text = reason                   # the meter answered definitely: keep its own words
+        else:
+            if not isinstance(e, (DsoError, ValueError, TypeError)):
+                log.exception("fluke settings write failed")
+            text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
+        if str(backup) not in text:         # I4: the path, not the word "backup", decides
+            text = f"{text}; backup: {backup}"
+        self.settings_write_failed.emit(text, write_id)
 
     def _ctrl_failure(self, e: Exception) -> None:
         if isinstance(e, Cancelled) or self._stopping.is_set():
@@ -631,16 +747,38 @@ class FlukeWorker(QObject):
     def _read_settings(self, meter) -> None:
         """The meter's decoded settings, or `SETTINGS_PAUSED` while a 199C's TrendPlot records. The recording is asked
         of IS first, so a Refresh sends no `QS` to a recording meter; a recording that starts after that check is
-        refused by the meter layer's guard, and is said the same way. Neither is an error."""
+        refused by the meter layer's guard, and reaches `settings_paused` the same way - never swallowed, and
+        never published after the fact. Neither is an error.
+
+        A model with a writable settings table also answers the panel's settings form, from the same one
+        guarded snapshot (ruling R7-4): one `setup()` read feeds the settings, the choices and the AUTO
+        blocker, and `settings`, `writable` and `write_blocked` are emitted together, so the values, the
+        choices and the gating state always describe one setup. A meter this FreeScope holds no writable
+        table for says `{}` and `""` without extra traffic."""
         if self._stops_recording and _recording_now(meter):
             self._emit(self.settings_paused, SETTINGS_PAUSED)
             return
+        table = getattr(meter, "writable_settings", None)
+        if table is None:
+            try:
+                settings = meter.settings()
+            except RecordingWouldStop:
+                self._emit(self.settings_paused, SETTINGS_PAUSED)
+                return
+            self._emit(self.settings, settings)
+            return
         try:
-            settings = meter.settings()
+            block = meter.setup()
+            settings = meter.settings_from(block)
+            choices = table(block)
+            blocker = getattr(meter, "write_blocker", None)
+            blocked = blocker(block) if blocker is not None else None
         except RecordingWouldStop:
             self._emit(self.settings_paused, SETTINGS_PAUSED)
             return
         self._emit(self.settings, settings)
+        self._emit(self.writable, choices)
+        self._emit(self.write_blocked, blocked or "")
 
     def _read_numbers(self, meter) -> None:
         """The meter's readings, or `READINGS_PAUSED` while its TrendPlot records and a reading would end it. A 199C
@@ -776,6 +914,29 @@ class FlukeWorker(QObject):
         def act() -> None:
             self._ensure().load_setup(path)
         self._run(act, name="load_setup")
+
+    @Slot(dict, int)
+    def set_settings(self, changes: dict, write_id: int) -> None:
+        """Validate, back up, program and read back a set of setting changes (`FlukeScopeMeter.set_settings`),
+        with the backup under the desk config's captures folder. Every write ends in exactly one terminal
+        outcome carrying its id (ruling R7-8): `settings_written` - the read-back settings, the backup's path
+        and the id - and then `settings`, or `settings_write_failed` - the message and the id - on failure,
+        an aborted or never-sent write included (ruling R7-7). The job is the write it is (ruling R7-5): it
+        says `writing`, never the generic `busy`, so the panel keeps the form enabled through the write."""
+        if self._cleaned or self._stopping.is_set():
+            self.settings_write_failed.emit(
+                "the write was not sent: the worker is closing", write_id)
+            return
+
+        def act() -> None:
+            if self._captures_dir is None:
+                raise DsoError("no captures folder is configured, and a setup backup is required "
+                               "before writing settings")
+            backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
+            result = self._ensure().set_settings(dict(changes), backup_dir)
+            self.settings_written.emit(result.settings, str(result.backup), write_id)
+            self._emit(self.settings, result.settings)
+        self._run(act, name="set_settings", write=True, write_id=write_id)
 
     @Slot(str)
     def save_screenshot(self, path: str) -> None:

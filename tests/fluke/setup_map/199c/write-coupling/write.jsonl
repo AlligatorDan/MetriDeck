@@ -1,0 +1,4 @@
+{"index": 1, "label": "A_AC", "node": 10, "value_hex": "c0 00", "backup": "01_A_AC_backup.fluke-setup.json", "readback": "01_A_AC_readback.bin", "screenshot": "01_A_AC.png", "time": "2026-12-09T21:11:45"}
+{"index": 2, "label": "B_AC", "node": 20, "value_hex": "c0 00", "backup": "02_B_AC_backup.fluke-setup.json", "readback": "02_B_AC_readback.bin", "screenshot": "02_B_AC.png", "time": "2026-12-09T21:12:10"}
+{"index": 3, "label": "B_DC", "node": 20, "value_hex": "80 00", "backup": "03_B_DC_backup.fluke-setup.json", "readback": "03_B_DC_readback.bin", "screenshot": null, "time": "2026-12-09T21:16:56"}
+{"index": 4, "label": "A_DC", "node": 10, "value_hex": "80 00", "backup": "04_A_DC_backup.fluke-setup.json", "readback": "04_A_DC_readback.bin", "screenshot": null, "time": "2026-12-09T21:17:04"}

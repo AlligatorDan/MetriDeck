@@ -46,10 +46,16 @@ _HELD_INTERRUPTS = 5           # Ctrl-C presses close() absorbs while it restore
 # the meter misheard 7 to 10 % of commands sent whole (acknowledge 1, or no answer until ESC); sent one
 # byte at a time about 15 ms apart there were none in 600, and at 1200 baud none in 401. The sleep is asked
 # for 10 ms because on Windows with Python 3.10 a sleep that short lasts about 15 ms, which is the gap that
-# was measured. A PS block is not paced (the meter flow-controls it) and neither is ESC. There is no flush()
+# was measured. ESC is not paced. A PS block goes out in 4-byte chunks with the same gap. Bench, 2026-12-09,
+# 199C at 19200 baud: 38/40 whole with 2 slow refusals and a stray XON, 40/40 at 1200 baud, 60/60 at
+# 2.7 s per block in 16-byte chunks 10 ms apart with the meter idle. Bench, 2026-12-10, with the meter
+# busy acquiring: 16-byte chunks were corrupted in transit (checksum error 16384, or no acknowledge and a
+# stray XON), while 4-byte chunks took 17/17 (about 10 s per set) and 1-byte chunks 17/17 (about 18 s).
+# There is no flush()
 # after a byte: pySerial's polls out_waiting on Windows with no timeout, so a stalled transmit queue would hang
 # the command. Each write is bounded by write_timeout, and the gap is about 30 times a byte's time on the wire.
 _CHAR_GAP_S = 0.01
+_PS_CHUNK = 4
 
 # The most body bytes a documented Fluke sample block can hold, so a corrupt length is refused instead of
 # asked for: pyserial's `read(n)` allocates a buffer of `n` before a byte of the reply arrives, and a 190
@@ -445,9 +451,17 @@ class SerialLink:
             write_timeout = self._port.write_timeout
             try:
                 self._port.xonxoff = True
-                self._port.write_timeout = _REPLY_DEADLINE_S
                 try:
-                    self._port.write(raw)
+                    for offset in range(0, len(raw), _PS_CHUNK):
+                        if offset:
+                            if deadline - time.monotonic() <= 0:
+                                raise self._silent()
+                            time.sleep(_CHAR_GAP_S)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise self._silent()
+                        self._port.write_timeout = remaining
+                        self._port.write(raw[offset:offset + _PS_CHUNK])
                 finally:
                     # The meter may act on the block as soon as it has it, so from the end of the write,
                     # whatever happens, it hears nothing for the settle time. A write that failed part-way

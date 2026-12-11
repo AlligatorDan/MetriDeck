@@ -16,28 +16,40 @@ import socket
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 
-from ...errors import DsoError, FlukeRejected, ProtocolError, RecordingWouldStop
+from ...errors import DsoError, FlukeError, FlukeRejected, ProtocolError, RecordingWouldStop, ScopeTimeout
 from ...waveform import Capture, Trace
 from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
-                    decode_epson, decode_samples, explain_error, parse_reading, parse_reading_table, parse_setup,
-                    png_bytes, sample_mask, setup_text, split_waveform, status_flags)
+                    decode_epson, decode_samples, edit_setup, explain_error, parse_reading, parse_reading_table,
+                    parse_setup, png_bytes, sample_mask, setup_text, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
-from .profiles import SERIES_II_READING_SOURCES, FlukeProfile
-from .setup_map_123 import decode_positions, decode_scales, decode_settings
-from .setup_map_199c import decode_scales as decode_scales_199c, decode_settings as decode_settings_199c
-from .setup_map_199c import decode_positions as decode_positions_199c
+from .profiles import PROFILES, SERIES_II_READING_SOURCES, FlukeProfile
+from .setup_map_123 import WRITABLE_123, decode_positions, decode_scales, decode_settings
+from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
+                             decode_scales as decode_scales_199c, decode_settings as decode_settings_199c,
+                             write_blocker_199c)
+from .writable import SetReadbackError, WritableSetting, choices, parse_value
 
 log = logging.getLogger(__name__)
 
 _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does not have in its present state
+
+# The phase of a settings write, attached as `.phase` to every exception that leaves `set_settings` after its
+# backup was written (final review finding 7, with the phase fix): the write ended before any PS was sent,
+# a PS is going out or has gone with its outcome unknown (an interrupt or a lost acknowledge mid-send), or
+# a PS was acknowledged and its read-back has not verified it yet. A caller can tell an unsent write from
+# a sent setup that awaits verification - and from one whose fate is unknown - by this alone.
+PHASE_BEFORE_PS = "before PS"
+PHASE_PS_UNCERTAIN = "PS sent or sending, outcome uncertain"
+PHASE_PS_SENT = "PS sent, not verified"
 
 # IS status bits
 _REMOTE, _TRIGGERED, _ON = 16, 4096, 8192
@@ -97,15 +109,86 @@ class SetupMap:
     scales: Callable[[bytes], dict[int, float]]
     positions: Callable[[bytes], dict[int, float]]
     settings: Callable[[bytes], dict[str, str]]
+    writable: Mapping[str, WritableSetting] = field(default_factory=dict)
+    write_blocker: Callable[[dict[int, bytes]], str | None] | None = None
+    dependent_nodes: frozenset[int] = frozenset()
+    # Where the family's Trigger level divisions are measured from (final review finding 3): "source_zero"
+    # - the source trace's own zero, the 199C - or "screen_centre" - screen centre, the 123, whose level
+    # counts run from the middle of the screen with the source's position between it and the trace zero.
+    level_origin: str = "source_zero"
 
 
 # Which map reads a model's setup nodes, by the name `FlukeProfile.setup_map` gives it (None, a model with no map,
 # is never a key). The 123's is decoded from the bench (`setup_map_123`) and the 199C's from its recorded replies
 # (`setup_map_199c`); a model with no map keeps its setup as it came, and is told so when its settings are asked for.
 _SETUP_MAPS: dict[str | None, SetupMap] = {
-    "123": SetupMap(decode_scales, decode_positions, decode_settings),
-    "199c": SetupMap(decode_scales_199c, decode_positions_199c, decode_settings_199c),
+    "123": SetupMap(
+        decode_scales,
+        decode_positions,
+        decode_settings,
+        writable=WRITABLE_123,
+        dependent_nodes=frozenset({17, 27}),
+        level_origin="screen_centre",     # F3: its trigger level counts run from screen centre (setup_map_123)
+    ),
+    "199c": SetupMap(
+        decode_scales_199c,
+        decode_positions_199c,
+        decode_settings_199c,
+        writable=WRITABLE_199C,
+        write_blocker=write_blocker_199c,
+        dependent_nodes=DEPENDENT_NODES_199C,
+    ),
 }
+
+
+@dataclass(frozen=True)
+class SetResult:
+    """The decoded settings read back after `set_settings()`, and the backup file written before `PS`."""
+
+    settings: dict[str, str]
+    backup: Path
+
+
+def writable_names(model_id: str) -> tuple[str, ...]:
+    """The writable setting names a model's table holds, in table order, for checking names before a meter
+    is opened. Empty for a model with no writable table, and for a model id this FreeScope has no
+    profile for."""
+    profile = PROFILES.get(model_id)
+    setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
+    return tuple(setup_map.writable) if setup_map is not None else ()
+
+
+def writable_choices(model_id: str, settings: dict[str, str]) -> dict[str, tuple[str, ...]]:
+    """The picking choices for a model's writable settings, from settings already decoded, with no meter
+    traffic. The desk's settings form uses it after a write, whose read-back has changed a probe or a range:
+    the choices that depend on them are rebuilt from what the meter now says, before the next write goes
+    out. Empty for a model with no writable table."""
+    profile = PROFILES.get(model_id)
+    setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
+    if setup_map is None or not setup_map.writable:
+        return {}
+    current = {str(name): str(value) for name, value in settings.items()}
+    return {name: choices(setting, current) for name, setting in setup_map.writable.items()}
+
+
+def writable_grid(model_id: str, name: str) -> tuple[Decimal, Decimal, Decimal] | None:
+    """The (low, high, step) division grid one of a model's writable settings resolves against, from the
+    model's own data with no meter traffic (final review finding 4): None for a model with no writable
+    table, a setting its table does not name, or a setting with no grid. The desk's settings form uses it
+    for Position and Level limits and steps instead of hard-coded ones."""
+    profile = PROFILES.get(model_id)
+    setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
+    setting = setup_map.writable.get(name) if setup_map is not None else None
+    return setting.grid if setting is not None else None
+
+
+def level_origin(model_id: str) -> str:
+    """Where a model's Trigger level divisions are measured from (final review finding 3): "source_zero" -
+    the source trace's own zero, the 199C - or "screen_centre" - screen centre, the 123. A model with no
+    setup map keeps the default, "source_zero"."""
+    profile = PROFILES.get(model_id)
+    setup_map = _SETUP_MAPS.get(profile.setup_map) if profile is not None else None
+    return setup_map.level_origin if setup_map is not None else "source_zero"
 
 
 @dataclass(frozen=True)
@@ -884,15 +967,17 @@ class FlukeScopeMeter:
             raise self._not_supported(f"the setup settings of framing {self.profile.framing!r}")
         return setup_map.settings(self.setup().raw)
 
-    def save_setup(self, path: str | Path) -> Path:
-        """Save the present setup to a file, adding ".fluke-setup.json" to a name without it, and
-        return the file's path. Nothing is written unless the whole setup arrived, and
-        an earlier file stays unless the new one is written whole."""
-        path = Path(path)
-        if not path.name.lower().endswith(_SETUP_SUFFIX):
-            path = path.with_name(path.name + _SETUP_SUFFIX)
-        _check_destination(path)
-        block = self.setup()
+    def settings_from(self, block: SetupBlock) -> dict[str, str]:
+        """The settings decoded from a setup block already read (ruling R7-4): one guarded snapshot can
+        answer the settings table, the form's choices and the write blocker without asking the meter
+        again. The same words `settings()` answers with its own read."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None:
+            raise self._not_supported(f"the setup settings of framing {self.profile.framing!r}")
+        return setup_map.settings(block.raw)
+
+    def _setup_file_bytes(self, block: SetupBlock) -> bytes:
+        """Serialize a setup block to `save_setup`'s JSON format."""
         setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         saved = {"format": _SETUP_FORMAT, "model": self.display_name, "firmware": self.firmware,
                  "saved": datetime.now().isoformat(timespec="seconds"), "text": block.text,
@@ -902,14 +987,264 @@ class FlukeScopeMeter:
             # which member of the family this came from. The profile's name covers them all, and a block made
             # for one can crash another, so the meter's own words are kept with it.
             saved["id_model"] = self.id_model
-        _write_whole(path, json.dumps(saved, indent=2, ensure_ascii=False).encode("utf-8"))
+        return json.dumps(saved, indent=2, ensure_ascii=False).encode("utf-8")
+
+    def save_setup(self, path: str | Path) -> Path:
+        """Save the present setup to a file, adding ".fluke-setup.json" to a name without it, and
+        return the file's path. Nothing is written unless the whole setup arrived, and
+        an earlier file stays unless the new one is written whole."""
+        path = Path(path)
+        if not path.name.lower().endswith(_SETUP_SUFFIX):
+            path = path.with_name(path.name + _SETUP_SUFFIX)
+        _check_destination(path)
+        _write_whole(path, self._setup_file_bytes(self.setup()))
         return path
+
+    def _write_backup(self, block: SetupBlock, backup_dir: Path) -> Path:
+        """Save a pre-PS setup backup in `backup_dir` and prune older backups to keep the newest 50."""
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = backup_dir / f"{stamp}{_SETUP_SUFFIX}"
+        index = 1
+        while path.exists():
+            path = backup_dir / f"{stamp}-{index}{_SETUP_SUFFIX}"
+            index += 1
+        _write_whole(path, self._setup_file_bytes(block))
+        existing = sorted(
+            (p for p in backup_dir.iterdir() if p.is_file() and p.name.endswith(_SETUP_SUFFIX)),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+        )
+        for old in existing[:-50]:
+            with contextlib.suppress(OSError):
+                old.unlink()
+        return path
+
+    def writable_settings(self, block: SetupBlock | None = None) -> dict[str, tuple[str, ...]]:
+        """The writable setting names and their current picking choices for this model. With `block`, the
+        choices are rescaled by that setup already read (ruling R7-4) and the meter is not asked again;
+        without, from the meter's present setup, as always."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None:
+            raise self._not_supported(f"writing settings for {self.display_name}")
+        if not setup_map.writable:
+            return {}
+        raw = block.raw if block is not None else self.setup().raw
+        current = setup_map.settings(raw)
+        return {name: choices(setting, current) for name, setting in setup_map.writable.items()}
+
+    def write_blocker(self, block: SetupBlock | None = None) -> str | None:
+        """The model's write-blocker message for the present setup, or None when writes are allowed.
+        A model with no write blocker is not asked for one; on a model whose
+        TrendPlot a query ends the guard checks IS first, so a recording meter is never asked. With
+        `block`, the blocker is applied to that setup already read (ruling R7-4) and the meter is not
+        asked again; without, the present setup is read here, under the recording guard as it was."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None or setup_map.write_blocker is None:
+            return None
+        if block is None:
+            raw = self._query("QS", Reply.SETUP, retry_rejected=True)
+            nodes = {node.id: node.data for node in parse_setup(raw)}
+        else:
+            nodes = {node.id: node.data for node in block.nodes}
+        return setup_map.write_blocker(nodes)
+
+    def _program_setup_guarded(self, raw: bytes, mark_sent: Callable[[], None] | None = None) -> None:
+        """Send one user-initiated `PS` block (final review finding 1): on a model whose queries stop a
+        TrendPlot recording, `IS` is read immediately before the block, so a recording that is active when
+        the `PS` goes out - already running, or started while the backup was being written - is refused
+        with `RecordingWouldStop` and nothing is sent. The caller holds the meter across its whole
+        transaction (`set_settings` does; `load_setup` takes the hold only on a guarded model, where the
+        check needs the hold to stay next to the wire), so this keeps the check as close to the wire as
+        the transport allows. Every user-initiated `PS` goes through here: the edited set, its one ack-2
+        retry, and the setups restored from files and backups. On a model with no recording guard this is
+        the plain send, exactly as it was.
+
+        `mark_sent`, when given, is called between the guard's check and the block going out (final
+        review's phase fix): from that instant the write's outcome is uncertain - the block may be partly
+        on the wire, its acknowledge may be lost, or an interrupt may land in the link's post-ack settle -
+        so the caller's recorded phase turns uncertain here, not when the send returns."""
+        if self.profile.queries_stop_recording:
+            self._check_not_recording("PS")
+        if mark_sent is not None:
+            mark_sent()
+        self._link.program_setup(raw)
+
+    def set_settings(self, changes: dict[str, str], backup_dir: Path) -> SetResult:
+        """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""
+        if backup_dir is None:
+            raise FlukeError("a backup directory is required before writing settings")
+        if not changes:
+            raise ValueError("no settings given: name at least one setting to change")
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None or not setup_map.writable:
+            raise FlukeError(f"writing settings is not yet supported for {self.display_name}")
+
+        unknown = [name for name in changes if name not in setup_map.writable]
+        if unknown:
+            raise ValueError(f"unknown or read-only setting(s): {', '.join(unknown)}")
+
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("PS")
+            pre_block = self.setup()
+            pre_nodes = {node.id: node.data for node in pre_block.nodes}
+
+            if setup_map.write_blocker is not None:
+                blocker = setup_map.write_blocker(pre_nodes)
+                if blocker is not None:
+                    raise FlukeError(blocker)
+
+            # Order: probes first, then Timebase (with node 113 clamp), then the rest in table order.
+            ordered_names = [
+                *(n for n in setup_map.writable if n in changes and n.endswith(" probe")),
+                *(["Timebase"] if "Timebase" in changes else ()),
+                *(n for n in setup_map.writable if n in changes and not n.endswith(" probe") and n != "Timebase"),
+            ]
+
+            working_nodes = dict(pre_nodes)
+            edited_nodes: dict[int, bytes] = {}
+            node_to_setting: dict[int, str] = {}
+            canonical_by_setting: dict[str, str] = {}
+            for name in ordered_names:
+                setting = setup_map.writable[name]
+                current = setup_map.settings(edit_setup(pre_block.raw, edited_nodes))
+                canonical = parse_value(setting, changes[name], current)
+                canonical_by_setting[name] = canonical
+                edits = setting.encode(canonical, working_nodes)
+                working_nodes.update(edits)
+                edited_nodes.update(edits)
+                for node_id in edits:
+                    node_to_setting[node_id] = name
+
+            edited_raw = edit_setup(pre_block.raw, edited_nodes)
+            backup_path = self._write_backup(pre_block, backup_dir)
+            # F7: the phase this transaction has reached, attached to every exception that leaves it
+            # from here on - including a KeyboardInterrupt or a Preempted - so a caller can tell an
+            # unsent write from a sent setup that awaits verification.
+            phase = PHASE_BEFORE_PS
+
+            def _mark_sent() -> None:
+                # The phase fix: called between the guard's check and the block going out - from there the
+                # outcome is uncertain (a partly-sent block, a lost acknowledge, an interrupt in the
+                # link's post-ack settle), so the recorded phase turns uncertain before the send, not after.
+                nonlocal phase
+                phase = PHASE_PS_UNCERTAIN
+
+            def _raise_ps_refusal(err: FlukeRejected) -> None:
+                explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
+                refused = FlukeRejected(err.command, err.ack, err.error_word, explanation)
+                refused.backup = backup_path  # type: ignore[attr-defined]   # R7-15: every exit after the backup carries it
+                raise refused from err
+
+            def _rethrow_or_wrap(err: BaseException, context: str) -> None:
+                # An RPC deadline drops the connection. A timeout returned by the meter leaves it usable.
+                if isinstance(err, RecordingWouldStop):
+                    # The recording guard turned the write away before its PS went out (finding 1):
+                    # nothing was sent, and the refusal keeps its own words, with the backup named.
+                    with contextlib.suppress(AttributeError):
+                        err.backup = backup_path  # type: ignore[attr-defined]
+                    raise err
+                meter_timeout = isinstance(err, ScopeTimeout) and self.service_lost is None
+                if isinstance(err, ProtocolError) or meter_timeout:
+                    wrapped = FlukeError(f"{context} ({err}); backup: {backup_path}")
+                    wrapped.backup = backup_path  # type: ignore[attr-defined]
+                    raise wrapped from err
+                with contextlib.suppress(AttributeError):
+                    err.backup = backup_path  # type: ignore[attr-defined]
+                raise err
+
+            try:
+                try:
+                    self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
+                    phase = PHASE_PS_SENT          # the meter acknowledged the block; verification is next
+                except FlukeRejected as first_err:
+                    if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map == "199c":
+                        try:
+                            check_nodes = {n.id: n.data for n in self.setup().nodes}
+                        except Exception as read_err:
+                            _rethrow_or_wrap(read_err, "write outcome uncertain")
+                        ignored = setup_map.dependent_nodes
+                        before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
+                        after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
+                        if before_cmp == after_cmp:
+                            try:
+                                self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
+                                phase = PHASE_PS_SENT
+                            except FlukeRejected as second_err:
+                                _raise_ps_refusal(second_err)
+                            except Exception as link_err:
+                                _rethrow_or_wrap(link_err, "write outcome uncertain")
+                        else:
+                            _raise_ps_refusal(first_err)
+                    else:
+                        _raise_ps_refusal(first_err)
+                except Exception as link_err:
+                    _rethrow_or_wrap(link_err, "write outcome uncertain")
+
+                try:
+                    post_block = self.setup()
+                except Exception as read_err:
+                    _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
+
+                post_nodes = {node.id: node.data for node in post_block.nodes}
+
+                def _mismatch(node_id: int) -> SetReadbackError:
+                    # Finding 6: the error carries what was asked for and what the meter actually has,
+                    # decoded, so the GUI can flash the affected field without reading the meter again.
+                    name = node_to_setting[node_id]
+                    try:
+                        readback = setup_map.settings(post_block.raw).get(name)
+                    except Exception:
+                        readback = None            # a post-write setup that does not decode says nothing
+                    return SetReadbackError(name, node_id, backup_path,
+                                            wanted=canonical_by_setting.get(name), readback=readback)
+
+                for node_id, expected in edited_nodes.items():
+                    got = post_nodes.get(node_id)
+                    if self.profile.setup_map == "123":
+                        if node_id in (17, 27):
+                            continue                    # F5a: the meter rewrites these on every PS
+                        if node_id == 110:
+                            # F5c: the meter sets byte 0 bit 0x80 of node 110 once a single shot has captured,
+                            # so this node is compared with that bit cleared on both sides.
+                            if (got is None or len(got) != len(expected)
+                                    or (got[0] & ~0x80) != (expected[0] & ~0x80) or got[1:] != expected[1:]):
+                                raise _mismatch(node_id)
+                            continue
+                    if got != expected:
+                        raise _mismatch(node_id)
+
+                try:
+                    decoded_settings = setup_map.settings(post_block.raw)
+                except Exception as decode_err:
+                    wrapped = FlukeError(f"the setup was sent, but not verified ({decode_err}); backup: {backup_path}")
+                    wrapped.backup = backup_path  # type: ignore[attr-defined]   # R7-15: every exit after the backup carries it
+                    raise wrapped from decode_err
+
+                return SetResult(settings=decoded_settings, backup=backup_path)
+            except BaseException as err:
+                # F7: every exception that leaves the transaction from here - whatever its class, a
+                # KeyboardInterrupt or a Preempted included - carries the phase reached and the backup's
+                # path, and is re-raised as itself.
+                with contextlib.suppress(AttributeError):
+                    err.backup = backup_path  # type: ignore[attr-defined]
+                    err.phase = phase  # type: ignore[attr-defined]
+                raise
 
     def load_setup(self, path: str | Path) -> None:
         """Give the meter the setup in a file from `save_setup`, byte for byte. `ValueError`, with
         nothing sent, unless the file is unchanged and from this model and firmware - and, for a family whose
-        members differ from each other, from a meter that identifies as the same member."""
-        self._link.program_setup(self._read_setup_file(Path(path)))
+        members differ from each other, from a meter that identifies as the same member. On a model whose
+        queries stop a recording, the block goes out through the guarded send inside one hold (final review
+        finding 1): `IS` is read immediately before the `PS`, so an active recording refuses it with
+        `RecordingWouldStop`, nothing sent. A model with no recording guard sends the block as it always
+        has - one command, not held - because there is nothing to check before it."""
+        raw = self._read_setup_file(Path(path))
+        if self.profile.queries_stop_recording:
+            with self.hold():
+                self._program_setup_guarded(raw)
+        else:
+            self._program_setup_guarded(raw)
 
     def _read_setup_file(self, path: Path) -> bytes:
         """The setup block in the file. The manual warns that a wrong or altered block can crash the
@@ -1053,11 +1388,14 @@ class FlukeScopeMeter:
     # ---- transactions -----------------------------------------------------------------------------
 
     def _check_not_recording(self, command: str) -> None:
-        """Refuse a `QM` or `QW` that would end a TrendPlot recording the user did not ask to end.
+        """Refuse a `QM`, `QW` or user-initiated `PS` that would end a TrendPlot recording the user did not
+        ask to end.
 
         On a model whose TrendPlot a query ends (`queries_stop_recording`: the 199C, measured on the bench) any `QM`
         or `QW` puts the meter in HOLD and stops the recording, so it is asked about first, from the status word
-        (IS bit 4). A model whose queries leave a recording alone is sent nothing extra."""
+        (IS bit 4); a `PS` block likewise stops a recording, so every user-initiated `PS` is asked about
+        immediately before it goes out (final review finding 1). A model whose queries leave a recording alone
+        is sent nothing extra."""
         if not self.profile.queries_stop_recording:
             return
         if self._word("IS") & _RECORDING:

@@ -565,3 +565,249 @@ def test_a_log_with_a_missing_slot_headlines_only_the_saved_channel(fake_199c, m
     assert "TrendPlot R1: logged" in result.output
     assert "TrendPlot R1 and R2" not in result.output
     assert "R2 left out of this log" in result.output
+
+
+# ---- fluke set and fluke settings --choices (Task 6) ------------------------------------------------------
+
+_MANUAL_199C_RAW = bytes.fromhex(
+    json.loads((Path(__file__).parent / "fixtures" / "199c" / "01_Aprobe00_backup.fluke-setup.json")
+               .read_text(encoding="utf-8"))["raw_hex"])
+
+
+def _serve_manual_199c(monkeypatch, captures_dir: Path):
+    """A service of this test's own serving a simulated 199C whose present setup is a recorded manual one
+    (`fixtures/199c`, AUTO off), so a `set` is allowed. The documents folder is redirected as `_serve_fakes`
+    does, and a test that looks for a service of its own is refused. The desk config is a real file written
+    here, with `captures_dir` set explicitly to `captures_dir` (review I6: the config is never the defaults
+    a missing file would give). Returns (`service`, `port`); the fixture that calls this stops the service."""
+    from freescope.desk import config as desk_config
+    from freescope.desk.config import DeskConfig
+    from freescope.fake import FakeTransport
+    from freescope.service import app as service_app
+    from freescope.service import launch
+    from freescope.service.endpoint import service_dir
+    from freescope.service.server import ScopeService
+
+    def refuse_start(*args, **kwargs):
+        raise AssertionError("a test tried to start a FreeScope service of its own")
+
+    monkeypatch.setattr(launch, "start_service", refuse_start)
+    monkeypatch.setenv(_FAKE190_ENV, "199c")
+    home = Path(os.environ["FREESCOPE_INSTRUMENTS"]).parent
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
+    monkeypatch.setattr(desk_config, "documents_dir", lambda: home / "Documents")
+    DeskConfig(captures_dir=captures_dir, path=home / "freescope.json").save()
+    port = FakeFluke199CPort(mode="scope")
+    port.setup = _MANUAL_199C_RAW
+
+    def served():
+        link = link_module.SerialLink(port.port, profile=PROFILE_199C,
+                                      open_port=lambda *args, **kwargs: port)
+        link.open()
+        return link
+
+    monkeypatch.setattr(sim199c, "fake_link", served)
+    arguments = service_app._instruments(fake=True)
+    service = ScopeService(lambda resource, ms: FakeTransport(), idle_s=None, endpoint_dir=service_dir(),
+                           **arguments)
+    service.start()
+    return service, port
+
+
+@pytest.fixture
+def manual_199c(monkeypatch, tmp_path):
+    """The service of this test's own on a simulated 199C with a manual (AUTO off) setup, stopped at
+    teardown, with a real desk config whose captures folder is `tmp_path/captures` (review I6). Yields the
+    simulated port, for its log and its faults."""
+    service, port = _serve_manual_199c(monkeypatch, tmp_path / "captures")
+    try:
+        yield port
+    finally:
+        service.stop()
+
+
+def _captures_root(tmp_path) -> Path:
+    """Where this test's desk config puts captures: the explicit folder written into its config file."""
+    return tmp_path / "captures"
+
+
+def test_set_one_value_prints_readback_and_backup(manual_199c, tmp_path):
+    result = run_cli("-i", "fluke199c", "fluke", "set", "Timebase", "200us")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert "Timebase = 200 µs/div" in result.output
+    backup_line = next(line for line in result.output.splitlines() if line.startswith("backup: "))
+    backup = Path(backup_line.removeprefix("backup: "))
+    assert backup.exists()
+    assert backup.parent == _captures_root(tmp_path) / "setup-backups" / "fluke199c"
+    assert backup.name.endswith(".fluke-setup.json")
+
+
+def test_set_one_write_takes_every_pair(manual_199c):
+    """One set for all pairs: the probe is applied first, so the range is offered at the new factor."""
+    result = run_cli("-i", "fluke199c", "fluke", "set", "A range", "5 V/div", "A probe", "10")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert "A probe = 10:1" in result.output
+    assert "A range = 5 V/div" in result.output
+    assert "backup: " in result.output
+
+
+def test_set_odd_pairs_refused_before_opening(fake_199c):
+    links = fake_199c()
+    result = run_cli("-i", "fluke199c", "fluke", "set", "Timebase")
+    assert result.exit_code == 2, result.output
+    assert "NAME VALUE pairs" in result.stderr
+    assert links == []                        # refused before the meter was opened: no link was made
+
+
+def test_set_unknown_name_refused_before_opening(fake_199c):
+    links = fake_199c()
+    result = run_cli("-i", "fluke199c", "fluke", "set", "Brightness", "5")
+    assert result.exit_code == 2, result.output
+    assert "unknown or read-only setting(s): Brightness" in result.stderr
+    assert links == []
+
+
+def test_set_unverified_value_lists_choices(manual_199c, tmp_path):
+    port = manual_199c
+    port.log.clear()
+    result = run_cli("-i", "fluke199c", "fluke", "set", "Timebase", "2 ns/div")
+    assert result.exit_code == 2, result.output
+    assert "5 ns/div" in result.stderr        # parse_value's words, listing the verified choices
+    assert "PS" not in port.log               # nothing was sent (the driver's IS/QS reads before parsing are allowed)
+    backups = _captures_root(tmp_path) / "setup-backups" / "fluke199c"
+    assert not backups.exists() or not list(backups.glob("*.fluke-setup.json"))   # and no backup was written
+
+
+def test_set_json_output(manual_199c, tmp_path):
+    result = run_cli("--json", "-i", "fluke199c", "fluke", "set", "Timebase", "200us")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["command"] == "set"
+    assert data["settings"]["Timebase"] == "200 µs/div"
+    backup = Path(data["backup"])
+    assert backup.exists()
+    assert backup.parent == _captures_root(tmp_path) / "setup-backups" / "fluke199c"
+
+
+def test_settings_choices_lists_writable(fake_199c):
+    fake_199c()
+    result = run_cli("-i", "fluke199c", "fluke", "settings", "--choices")
+    assert result.exit_code == 0, result.output
+    assert "Trigger slope: rising, falling" in result.output
+    assert "Trigger source: A, B, Ext" in result.output
+    assert "Timebase:" in result.output
+    assert "A probe:" in result.output
+
+
+# ---- fix round 1: I1, I3, I5, I7 -------------------------------------------------------------------------
+
+def test_set_zero_arguments_refused_before_opening(fake_199c):
+    """I1: a bare `set` with no arguments refuses with exit 2 before the meter is opened - it must not
+    reach `set_settings` with an empty dict and write the setup back unchanged."""
+    links = fake_199c()
+    result = run_cli("-i", "fluke199c", "fluke", "set")
+    assert result.exit_code == 2, result.output
+    assert "NAME VALUE pairs" in result.stderr
+    assert links == []                        # refused before the meter was opened: no link was made
+
+
+def test_set_duplicate_name_refused_before_opening(fake_199c):
+    """I3: a repeated NAME silently dropped the first value. It is refused instead, naming the duplicate,
+    before the meter is opened."""
+    links = fake_199c()
+    result = run_cli("-i", "fluke199c", "fluke", "set", "Timebase", "200us", "Timebase", "2ms")
+    assert result.exit_code == 2, result.output
+    assert "more than once" in result.stderr
+    assert "Timebase" in result.stderr
+    assert links == []
+
+
+def test_set_error_after_backup_prints_one_backup_line(manual_199c, monkeypatch):
+    """I5: a failure after the backup was written that carries `.backup` but not the path in its message:
+    exit 2, the original error on stderr, and exactly one `backup: <path>` line, pointing at the file
+    that was saved."""
+    port = manual_199c
+    ps_seen = []
+    original_receive = port._receive_block
+    original_command = port._command
+
+    def watch_receive(data):
+        original_receive(data)
+        if port._block is None:               # the PS block arrived whole
+            ps_seen.append(True)
+
+    def garble_readback(line):
+        if ps_seen and line.split(" ", 1)[0] == "QS":
+            raise RuntimeError("the setup read came back garbled")
+        return original_command(line)
+
+    monkeypatch.setattr(port, "_receive_block", watch_receive)
+    monkeypatch.setattr(port, "_command", garble_readback)
+    result = run_cli("-i", "fluke199c", "fluke", "set", "Timebase", "200us")
+    assert result.exit_code == 2, result.output
+    assert "the setup read came back garbled" in result.stderr
+    backup_lines = [line for line in result.stderr.splitlines() if line.startswith("backup: ")]
+    assert len(backup_lines) == 1, result.stderr
+    backup = Path(backup_lines[0].removeprefix("backup: "))
+    assert backup.exists()
+
+
+def test_set_ps_refusal_keeps_the_backup_path_once(manual_199c, monkeypatch):
+    """I5, second case: the meter refuses the PS (acknowledge 1). The refusal's own message already names
+    the backup, so the path appears exactly once on stderr - not twice."""
+    port = manual_199c
+
+    def refuse_ps(data):
+        port._block = None                    # the block is dropped, as a refusing meter drops it
+        port._error_word = sim123._BAD_FORMAT
+        port._acknowledge(1)
+
+    monkeypatch.setattr(port, "_receive_block", refuse_ps)
+    result = run_cli("-i", "fluke199c", "fluke", "set", "Timebase", "200us")
+    assert result.exit_code == 2, result.output
+    assert "refused the edited setup" in result.stderr
+    assert result.stderr.count("backup: ") == 1, result.stderr
+    backup = Path(result.stderr.split("backup: ", 1)[1].strip())
+    assert backup.exists()
+
+
+def test_set_direct_backup_id_is_the_port_the_opener_used(monkeypatch, tmp_path):
+    """I7: with --direct, the backup id is built from the target the opener resolved - the registry
+    entry's port at the moment it opened the meter. A registry change after the open (a concurrent
+    `instruments add` moving the meter to COM10) must not move the backup folder."""
+    from freescope import cli_fluke
+    from freescope.desk.config import DeskConfig
+    from freescope.instruments import registry
+    from freescope.instruments.registry import InstrumentConfig
+
+    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["FREESCOPE_INSTRUMENTS"]))
+    config_path = tmp_path / "freescope.json"
+    DeskConfig(captures_dir=tmp_path / "captures", path=config_path).save()
+    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config_path))
+
+    state = {"port": "COM9"}
+    real_load = cli_fluke.load_instruments
+
+    def load(*args, **kwargs):
+        return [c for c in real_load(*args, **kwargs) if c.id != "fluke199c"] + \
+            [InstrumentConfig("fluke199c", "fluke199c", state["port"])]
+
+    monkeypatch.setattr(cli_fluke, "load_instruments", load)
+    port = FakeFluke199CPort(mode="scope")
+    port.setup = _MANUAL_199C_RAW
+    real = link_module.SerialLink
+    opened = []
+
+    def serial_link(name, **kwargs):
+        opened.append(name)
+        state["port"] = "COM10"               # the registry changes after the opener resolved its port
+        return real(name, open_port=lambda *args, **kw: port, **kwargs)
+
+    monkeypatch.setattr(cli_fluke, "SerialLink", serial_link)
+    result = run_cli("-i", "fluke199c", "fluke", "--direct", "set", "Timebase", "200us")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert opened == ["COM9"], opened
+    backup_line = next(line for line in result.output.splitlines() if line.startswith("backup: "))
+    backup = Path(backup_line.removeprefix("backup: "))
+    assert backup.exists()
+    assert backup.parent == tmp_path / "captures" / "setup-backups" / "fluke199c-COM9"

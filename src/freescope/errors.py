@@ -18,6 +18,10 @@ class ProtocolError(DsoError):
     """The scope sent something that doesn't match the expected format."""
 
 
+class FlukeError(DsoError):
+    """A Fluke ScopeMeter operation was refused or could not be verified."""
+
+
 class FlukeRejected(ProtocolError):
     """A Fluke meter answered a command with a non-zero acknowledge.
 
