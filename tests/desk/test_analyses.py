@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from freescope.desk import analyses
+from freescope.desk import analyses, report
 from freescope.desk.math_channels import evaluate, parse_defs
 from freescope.waveform import Trace
 from .conftest import make_capture
@@ -258,10 +258,11 @@ def test_nan_tails_and_interior_gaps_in_analyses():
         assert r.error is not None and "gaps" in r.error
 
 
-def test_math_events_export_matches_times():
+def test_math_events_export_matches_times(tmp_path):
     """Events exported from a math trace with a leading NaN tail (division by zero at the head):
     the sample index counts from the untrimmed trace, so index x sample interval == the row's
-    time (the trigger sits on sample 0) (math F4)."""
+    time (the trigger sits on sample 0) (math F4). Checked on the rows the real export writer
+    emits, not only on the in-memory Event objects."""
     srate = 100_000.0
     n = 1000
     x = np.arange(n)
@@ -274,6 +275,12 @@ def test_math_events_export_matches_times():
     assert r.error is None and r.summary["count"] > 0
     for ev in r.events:
         assert ev.index * (1.0 / srate) == pytest.approx(ev.time)
+    csv_path = tmp_path / "m1_events.csv"
+    report._write_events_csv(csv_path, r.events)
+    rows = np.loadtxt(csv_path, delimiter=",", skiprows=1)
+    assert rows.shape == (len(r.events), 4)          # index, time_s, width_s, value
+    for index, time_s in zip(rows[:, 0], rows[:, 1]):
+        assert index * (1.0 / srate) == pytest.approx(time_s)
 
 
 def test_refresh_math_entries_stores_unit_error_instead_of_raising():
