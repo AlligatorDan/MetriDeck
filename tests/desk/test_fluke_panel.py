@@ -1300,6 +1300,27 @@ def test_removing_a_math_channel_with_stored_analyses_asks_first(qtbot, library,
     assert json.loads(record.sidecar.read_text(encoding="utf-8")).get("analyses") == []
 
 
+def test_no_during_rollover_keeps_new_capture_math(qtbot, library, tmp_path):
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    record, = capture_and_wait(qtbot, panel, library, 1)
+    library.set_math(record, [MUL], [{"tool": "stats", "channel": "M1", "params": {}, "result": {}}])
+    asked = []
+
+    def rollover(text):
+        asked.append(text)
+        # a new capture rolls over while the removal prompt is open: the page shows it, with its own math
+        panel.math_keeper.show(make_capture())
+        panel.view.set_math([SUB])
+        return False                                     # the person answers No
+
+    panel.math_keeper.confirm = rollover
+    edit_math(panel, [])
+    assert len(asked) == 1
+    assert panel.view.math() == [SUB]                    # the new capture's math stays: No was not its answer
+    assert device_math.get(FLUKE.id) == [MUL]            # No removes nothing from the setup
+    assert sidecar_math(record) == [MUL]
+
+
 def test_math_edit_while_a_second_capture_saves_rewrites_the_shown_one_and_the_new_one_follows_the_setup(qtbot, library, tmp_path, monkeypatch):
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     first, = capture_and_wait(qtbot, panel, library, 1)
