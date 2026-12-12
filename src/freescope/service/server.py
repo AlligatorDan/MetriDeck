@@ -644,8 +644,9 @@ class ScopeService:
             return
         protocol = PROTOCOL if h.get("protocol") == PROTOCOL else 1
         sub = Subscriber(conn.sock, None if cid is None else int(cid), protocol)
-        conn.send(_OK)
-        sub.start()
+        # Register first, then acknowledge: the OK means "registered", so a release request sent the moment the
+        # client sees it is delivered. Events queue up (the sender thread is not running yet) and none reaches
+        # the wire ahead of the OK, which is written before `start()`.
         with self._state:
             v1 = self._status_v1_locked()
             v2 = self._status_v2_locked(v1)
@@ -655,6 +656,12 @@ class ScopeService:
                     sub.put(self._status_event(sub, v1, v2))
         if not added:
             return
+        try:
+            conn.send(_OK)
+        except (ConnectionError, OSError, ValueError):
+            self._hub.remove(sub)                   # the client never learned it was registered
+            return
+        sub.start()
         try:
             while True:                    # nothing is expected from a subscriber; this notices it closing
                 recv_msg(conn.sock)

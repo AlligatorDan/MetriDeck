@@ -68,7 +68,7 @@ def test_demo_capture_glitch_and_report(tmp_path, monkeypatch, make_service, req
     analyse = win.analyse_tab
     assert win.tabs.currentWidget() is analyse
     # a library listing still in flight repopulates the picker, which discards a run started before it lands
-    win.lister.wait()
+    assert win.lister.wait(30_000), "the library listing did not finish"
     qtbot.waitUntil(lambda: analyse.run_button.isEnabled(), timeout=30000)
     analyse.select_tool("events")
     analyse.kind_combo.setCurrentText("pulses")
