@@ -19,7 +19,7 @@ import copy
 
 from . import analyses, colours, math_channels as mc
 from . import quantities as qty
-from .library import CaptureRecord, Library, MathChangedError, reload_verified, sidecar_current
+from .library import CaptureRecord, Library, MathChangedError, reload_verified, sidecar_absent, sidecar_current
 from .listing import CaptureLister
 from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours
@@ -469,7 +469,10 @@ class AnalyseTab(QWidget):
             entries.append((f"Opened – {opened.name}", opened))
         entries += [(f"{r.name}  ({r.created_label})", r) for r in recs]
         for i, (text, rec) in enumerate(entries):
-            if rec is not None and not rec.error and not sidecar_current(rec):
+            # A record whose sidecar is confirmed absent (no sidecar file, the .npz readable) is
+            # usable like a verified one (final review I1, R-A4); only an unreadable sidecar
+            # disables the row. Absence is checked now, on the file system.
+            if rec is not None and not rec.error and not sidecar_current(rec) and not sidecar_absent(rec):
                 rec = replace(rec, error=SIDECAR_UNVERIFIED)
             combo.addItem(text, rec)
             model.item(i).setEnabled(rec is not None and not rec.error)
@@ -524,7 +527,9 @@ class AnalyseTab(QWidget):
             self._select(None)
             return
         rec = combo.itemData(i) if combo.model().item(i).isEnabled() else None
-        if rec is not None and not sidecar_current(rec):
+        # A record with no sidecar (confirmed absent, R-A4) is selected as it is: there is nothing
+        # to verify against, and its writes compare-and-swap from here.
+        if rec is not None and not sidecar_current(rec) and not sidecar_absent(rec):
             rec = reload_verified(rec)
         if rec is None:
             combo.setCurrentIndex(-1)

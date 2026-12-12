@@ -206,6 +206,27 @@ def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_pat
     assert combo.itemText(1) == "Opened – outside"
 
 
+def test_an_outside_npz_without_a_sidecar_opens_and_stays_selected(made, qtbot, tmp_path):
+    """Final review I1: an external .npz with no sidecar (Open of a bare capture) is usable in
+    Analyse: its Opened row is enabled and stays selected, not disabled and not displaced."""
+    from freescope.desk.library import Library
+
+    win, w, _cfg = made
+    outside = Library(tmp_path / "elsewhere").save_capture(make_capture(), name="outside", settings={})
+    outside.sidecar.unlink()                          # the valid .npz with no sidecar
+    win._on_open_external(outside)
+    win.lister.wait()
+    combo = win.analyse_tab.capture_combo
+    rows = [i for i in range(combo.count()) if combo.itemData(i) is not None and combo.itemData(i).npz == outside.npz]
+    assert rows, "the opened capture is not in the picker"
+    i = rows[0]
+    assert combo.model().item(i).isEnabled()          # RED: disabled as "couldn't read - retrying"
+    assert combo.itemData(i).error is None
+    assert combo.currentIndex() == i and combo.currentData().npz == outside.npz
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    assert win.analyse_tab.view._math_editable
+
+
 def test_dark_by_default(made):
     win, w, cfg = made
     assert QApplication.instance().palette().color(QPalette.Window).lightness() < 80

@@ -27,7 +27,7 @@ from .analyse_tab import AnalyseTab
 from .capture_tab import CaptureTab
 from .config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
-from .library import CaptureRecord, Library, reload_verified
+from .library import CaptureRecord, Library, reload_verified, sidecar_absent
 from .library_tab import LibraryTab
 from .listing import CaptureLister
 from .log_tab import LogTab
@@ -746,6 +746,12 @@ class MainWindow(QMainWindow):
         fresh = reload_verified(record)
         if fresh is not None:
             self.latest_saved = fresh
+            self._save_unverified = None
+        elif sidecar_absent(record):
+            # Confirmed absent (final review I1, R-A4): a save whose metadata write warned left a
+            # valid bare .npz - the capture is usable as it is; the listing reads it bare and the
+            # next verified re-read (a sidecar appearing since) takes over from there.
+            self.latest_saved = record
             self._save_unverified = None
         else:
             self._save_unverified = record

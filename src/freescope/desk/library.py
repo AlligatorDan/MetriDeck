@@ -292,6 +292,19 @@ def sidecar_current(rec: CaptureRecord) -> bool:
     return rec._sidecar_version is not None and rec._sidecar_version == _sidecar_stamp(rec.sidecar)
 
 
+def sidecar_absent(rec: CaptureRecord) -> bool:
+    """True when `rec`'s metadata is confirmed absent: the .npz is readable and the sidecar file
+    does not exist - checked now (the file system), never cached from an old listing. A valid
+    capture with no sidecar (an Open of an outside .npz, a Capture all save whose metadata write
+    warned) is usable: viewable, analysable and math-editable; its writes still compare-and-swap,
+    and refuse if a sidecar has appeared since with different math (final review I1, R-A4). A
+    sidecar that exists but could not be read or parsed is not absent: it keeps the disabled
+    "couldn't read - retrying" treatment."""
+    if rec.error or not rec.npz.exists():
+        return False
+    return not rec.sidecar.exists()
+
+
 def reload_verified(rec: CaptureRecord) -> CaptureRecord | None:
     """`rec` as stored now, but only when the sidecar read is verified: None when it could not be
     read or parsed. A bare .npz record is not the capture's content - caching it as the latest

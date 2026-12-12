@@ -1300,6 +1300,57 @@ def test_analyse_rereads_the_first_row_when_the_sidecar_is_newer_than_the_cache(
     assert [d["id"] for d in rig.tab.view.math()] == ["M1"]
 
 
+def test_a_bare_capture_in_the_library_is_enabled_in_analyse(rig, qtbot):
+    """Final review I1: a valid .npz with no sidecar (a Capture all save whose metadata write
+    warned) is usable in Analyse: enabled after a rebuild, and stays selected when picked -
+    never "couldn't read - retrying", never displaced by another capture."""
+    rec = rig.save(name="bare")
+    rec.sidecar.unlink()                              # the valid .npz with no sidecar
+    rig.save(name="other")                            # a second capture: the picker must not jump to it
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    combo = rig.tab.capture_combo
+    rows = [i for i in range(combo.count()) if combo.itemData(i) is not None and combo.itemData(i).npz == rec.npz]
+    assert rows, "the bare capture is not in the picker"
+    i = rows[0]
+    assert combo.model().item(i).isEnabled()          # RED: disabled as "couldn't read - retrying"
+    assert combo.itemData(i).error is None
+    combo.setCurrentIndex(i)
+    rig.idle()
+    assert combo.currentIndex() == i and combo.currentData().npz == rec.npz
+    assert rig.tab.view._math_editable
+    assert rig.tab._cap is not None                   # the capture is viewable
+
+
+def test_a_sidecar_appearing_before_the_first_edit_is_respected(rig, qtbot):
+    """Final review I1 / R-A4: a bare capture is selectable and editable in Analyse; a sidecar
+    with different math that appears before the first math edit is respected - the edit is
+    refused with Task 4's "changed on disk" message and the sidecar keeps its math."""
+    from freescope.desk.library import reload
+
+    m2 = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    rec = rig.save(name="appeared")
+    rec.sidecar.unlink()
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    combo = rig.tab.capture_combo
+    rows = [i for i in range(combo.count()) if combo.itemData(i) is not None and combo.itemData(i).npz == rec.npz]
+    assert rows, "the bare capture is not in the picker"
+    i = rows[0]
+    assert combo.model().item(i).isEnabled()          # RED: disabled as "couldn't read - retrying"
+    combo.setCurrentIndex(i)
+    rig.idle()
+    assert rig.tab.view._math_editable
+    assert rig.tab.view.math() == []                  # the bare capture: no math on disk
+    bare = combo.itemData(i)
+    rig.win.library.set_math(bare, [M1_ADD])          # a sidecar with different math appears
+    assert reload(rec).math == [M1_ADD]
+    rig.tab.view.edit_math([M1_ADD, m2])              # the first edit, made from []
+    assert "changed on disk" in rig.tab.message_label.text()
+    assert reload(rec).math == [M1_ADD]               # the sidecar keeps its math
+    assert rig.tab.view.math() == [M1_ADD]            # the disk's math is shown
+
+
 def test_stale_removal_frees_the_anchor_for_the_next_add(rig):
     """A stale editor removal of an absent id clears the real edit anchor, so the next + Math preset
     add succeeds instead of being rejected as a stale edit."""
