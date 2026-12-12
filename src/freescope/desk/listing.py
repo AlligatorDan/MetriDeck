@@ -71,21 +71,23 @@ def _group_notes(library: Library, records: list) -> dict:
                 "instruments": list(manifest.get("instruments") or []),
             }
             for ident, filename in captured.items():
-                fp = prints.get(ident)
-                if isinstance(fp, str) and fp:
-                    by_fp[fp] = group_info
+                if ident in prints:                         # identity expected: only an equal fingerprint
+                    fp = prints[ident]
                     fp_names.add(str(filename))
-                    parts = fp.split("|")
-                    if len(parts) == 3:
-                        fp_instants.add(parts[1])
+                    if isinstance(fp, str) and fp:
+                        by_fp[fp] = group_info
+                        parts = fp.split("|")
+                        if len(parts) == 3:
+                            fp_instants.add(parts[1])       # null (unknown) matches nothing
                 elif isinstance(filename, str) and filename:
-                    by_filename[filename] = group_info
+                    by_filename[filename] = group_info      # legacy entry: a name hint only
         for rec in records:
             if getattr(rec, "group", None) is not None:
                 continue
+            matched = None
             if rec.npz.name in fp_names or rec.created.isoformat() in fp_instants:
                 matched = by_fp.get(_fingerprint(rec) or "")        # unreadable: matches nothing
-            else:
+            if matched is None:                                     # legacy entries stand on their own
                 matched = by_filename.get(rec.npz.name)
             if matched is not None:
                 rec.hint_group = dict(matched)

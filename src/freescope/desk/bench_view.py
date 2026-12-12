@@ -163,7 +163,7 @@ class BenchView(QWidget):
         self._outstanding: dict[str, object] = {}   # asked and not answered yet: instrument -> its tag
         self._asked: dict[str, object] = {}         # instrument -> the panel it was asked by, while it owes
         self._captured: dict[str, str] = {}         # instrument -> the file its record went to
-        self._captured_fp: dict[str, str] = {}     # instrument -> that record's fingerprint (its identity)
+        self._captured_fp: dict[str, str | None] = {}     # instrument -> that record's fingerprint (its identity)
         self._skipped: dict[str, str] = {}          # instrument -> why it was not captured
         self._warnings: dict[str, str] = {}         # instrument -> warning on a saved capture (e.g. sidecar)
         self._run_dir: Path | None = None           # starting captures folder, pinned for the run
@@ -391,9 +391,8 @@ class BenchView(QWidget):
         paint_lane = lane is not None and panel is live_panel
         if record is not None:
             self._captured[ident] = str(record.npz.name)
-            digest = capture_fingerprint(record.npz, record.created)
-            if digest:
-                self._captured_fp[ident] = digest
+            # None = identity expected but unknown (the read failed): the listing then matches it to nothing
+            self._captured_fp[ident] = capture_fingerprint(record.npz, record.created)
             warning = reason or getattr(record, "warning", None)
             if warning:
                 self._warnings[ident] = str(warning)

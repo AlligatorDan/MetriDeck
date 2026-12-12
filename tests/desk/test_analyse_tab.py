@@ -283,6 +283,7 @@ def test_library_delete_clears_the_opened_row(rig, qtbot, monkeypatch):
     opened = rig.save(name="opened")
     rig.tab.show_record(opened)
     rig.idle()
+    rig.win.current_record = rig.win.latest_saved = opened       # the window still points at it
     rig.win.library_tab.refresh()
     rig.win.lister.wait()
     monkeypatch.setattr(lib_mod.trash, "to_recycle_bin",
@@ -291,6 +292,7 @@ def test_library_delete_clears_the_opened_row(rig, qtbot, monkeypatch):
     rig.win.library_tab.captures_table.selectRow(0)
     rig.win.library_tab.delete_button.click()
     rig.win.lister.wait()
+    assert rig.win.current_record is None and rig.win.latest_saved is None      # only the signal clears these
     combo = rig.tab.capture_combo
     assert not any(combo.itemText(i).startswith("Opened") for i in range(combo.count()))
     assert combo.currentData() is None or combo.currentData().npz != opened.npz

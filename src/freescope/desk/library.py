@@ -62,10 +62,14 @@ def _normalize_manifest(data: object) -> dict | None:
     out = dict(data)
     if "started" in out and out["started"] is not None:
         out["started"] = str(out["started"])
-    for key in ("captured", "captured_fp", "skipped"):
+    for key in ("captured", "skipped"):
         if key in out:
             val = out[key]
             out[key] = {str(k): str(v) for k, v in val.items()} if isinstance(val, dict) else {}
+    if "captured_fp" in out:                                  # a null stays null: identity unknown, not a name
+        val = out["captured_fp"]
+        out["captured_fp"] = ({str(k): (None if v is None else str(v)) for k, v in val.items()}
+                              if isinstance(val, dict) else {})
     if "warnings" in out:
         val = out["warnings"]
         if isinstance(val, dict):

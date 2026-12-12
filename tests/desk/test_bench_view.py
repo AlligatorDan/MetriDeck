@@ -244,6 +244,16 @@ def _gate_first_save(monkeypatch, library: Library, entered: threading.Event, ga
 
 # ---- Capture all: one record per instrument, one group, one manifest --------------------------------
 
+def test_unreadable_fingerprint_is_written_as_null(qtbot, desk, monkeypatch):
+    """The fingerprint read fails: the entry is still written, with an explicit null (identity unknown)."""
+    from freescope.desk import bench_view
+    monkeypatch.setattr(bench_view, "capture_fingerprint", lambda npz, created: None)
+    desk.bench.capture_button.click()
+    manifest = desk.wait_for_manifest()
+    assert manifest["captured_fp"] == {HANTEK.id: None, FLUKE.id: None}
+    assert set(manifest["captured"]) == {HANTEK.id, FLUKE.id}
+
+
 def test_capture_all_one_record_per_instrument(qtbot, desk):
     desk.bench.capture_button.click()
     manifest = desk.wait_for_manifest()

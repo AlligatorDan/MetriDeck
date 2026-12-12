@@ -193,3 +193,31 @@ def test_fingerprints_are_read_only_for_candidates_and_once(tmp_path, monkeypatc
     reads.clear()
     _listed(lib)
     assert reads == []                                                          # unchanged files: cached
+
+
+def test_unknown_save_time_fingerprint_matches_nothing(tmp_path):
+    """Capture all could not fingerprint the file: the entry says so with an explicit null, and a replacement
+    that was copied in under the same name gets no hint (a null is not a legacy basename entry)."""
+    lib = Library(tmp_path / "lib")
+    lib.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:20", skipped={},
+                                  captured={"hantek": "x.npz"}, captured_fp={"hantek": None}))
+    assert lib.group_manifest(GROUP["id"])["captured_fp"] == {"hantek": None}   # null survives the read
+    _replacement().save(lib.dir / "x.npz")
+    make_capture().save(lib.dir / "y.npz")
+    by_name = _listed(lib)
+    assert by_name["x.npz"].hint_group is None and by_name["y.npz"].hint_group is None
+
+
+def test_unrelated_fingerprint_entry_does_not_block_a_legacy_hint(tmp_path):
+    """Another manifest's fingerprinted entry shares this file's instant but not its identity; the legacy
+    entry that names the file by basename still gives its hint."""
+    lib = Library(tmp_path / "lib")
+    other = dict(GROUP, id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    lib.write_group_manifest(dict(other, finished="2026-11-18T09:30:20", skipped={},
+                                  captured={"hantek": "a.npz"},
+                                  captured_fp={"hantek": capture_fingerprint(_away(tmp_path, _replacement()),
+                                                                              make_capture().timestamp)}))
+    lib.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:20", skipped={},
+                                  captured={"hantek": "x.npz"}))                    # legacy: no captured_fp
+    make_capture().save(lib.dir / "x.npz")
+    assert _listed(lib)["x.npz"].hint_group["id"] == GROUP["id"]
