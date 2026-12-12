@@ -25,28 +25,58 @@ def meter():
         yield model
 
 
-def test_sync_clock_sends_wt_for_the_coming_second(meter, monkeypatch):
-    fake = FakeTime(1_800_000_000.20)
-    monkeypatch.setattr(scopemeter, "_wall_time", fake.time)
-    monkeypatch.setattr(scopemeter, "_sleep", fake.sleep)
+def install_link(meter, monkeypatch, fake, wd_seconds=1.5):
+    """Record every command at the link; WD takes `wd_seconds` of fake time."""
     sent = []
 
-    def do(command):
+    def exchange(command, reply, **kwargs):
         sent.append((command, fake.now))
         if command.startswith("WD"):
-            fake.now += 1.5             # a slow date command
+            fake.now += wd_seconds
+        return b""
 
+    monkeypatch.setattr(meter._link, "exchange", exchange)
     monkeypatch.setattr(meter, "clock", lambda: datetime(2000, 1, 1))
-    monkeypatch.setattr(meter, "_do", do)
+    monkeypatch.setattr(scopemeter, "_wall_time", fake.time)
+    monkeypatch.setattr(scopemeter, "_sleep", fake.sleep)
+    return sent
+
+
+def test_sync_clock_sends_wt_for_the_coming_second(meter, monkeypatch):
+    fake = FakeTime(1_800_000_000.20)
+    sent = install_link(meter, monkeypatch, fake)
 
     meter.sync_clock()
 
+    assert [c.split()[0] for c, _ in sent] == ["WD", "WT"]
     command, at = sent[-1]
-    assert command.startswith("WT ")
     coming = math.floor(at) + 1
     assert 0.85 <= coming - at <= 0.95
     expected = datetime.fromtimestamp(coming)
     assert command == f"WT {expected.hour},{expected.minute},{expected.second}"
+    start = datetime.fromtimestamp(1_800_000_000.20)
+    assert sent[0][0] == f"WD {start.year},{start.month},{start.day}"
+
+
+def test_sync_clock_corrects_the_date_when_midnight_passes_during_wd(meter, monkeypatch):
+    midnight = datetime(2027, 1, 15).timestamp()
+    fake = FakeTime(midnight - 1.8)             # 23:59:58.2; WD takes 1.5 s and ends after midnight
+    sent = install_link(meter, monkeypatch, fake)
+
+    meter.sync_clock()
+
+    commands = [c for c, _ in sent]
+    assert commands[0] == "WD 2027,1,14"
+    assert commands[-1].startswith("WT ")
+    assert "WD 2027,1,15" in commands
+    last_wd = max(i for i, c in enumerate(commands) if c.startswith("WD"))
+    assert last_wd < len(commands) - 1
+    assert commands[last_wd] == "WD 2027,1,15"
+    at = sent[-1][1]
+    coming = datetime.fromtimestamp(math.floor(at) + 1)
+    assert coming.date() == datetime(2027, 1, 15).date()
+    assert commands[-1] == f"WT {coming.hour},{coming.minute},{coming.second}"
+    assert 0.85 <= math.floor(at) + 1 - at <= 0.95
 
 
 def test_sync_clock_explicit_now_is_sent_as_given_without_waiting(meter, monkeypatch):
