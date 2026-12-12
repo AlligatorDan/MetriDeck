@@ -273,6 +273,29 @@ def test_deleted_opened_capture_leaves_analyse(rig, qtbot):
     assert combo.currentData() is None or combo.currentData().npz != opened.npz
 
 
+def test_library_delete_clears_the_opened_row(rig, qtbot, monkeypatch):
+    """The Library's own delete (not a hand-called handler) takes the pinned Opened row out of Analyse."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from freescope.desk import library as lib_mod
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    opened = rig.save(name="opened")
+    rig.tab.show_record(opened)
+    rig.idle()
+    rig.win.library_tab.refresh()
+    rig.win.lister.wait()
+    monkeypatch.setattr(lib_mod.trash, "to_recycle_bin",
+                        lambda paths: [p.unlink() for p in paths if p.exists()])
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a: QMessageBox.StandardButton.Yes))
+    rig.win.library_tab.captures_table.selectRow(0)
+    rig.win.library_tab.delete_button.click()
+    rig.win.lister.wait()
+    combo = rig.tab.capture_combo
+    assert not any(combo.itemText(i).startswith("Opened") for i in range(combo.count()))
+    assert combo.currentData() is None or combo.currentData().npz != opened.npz
+
+
 def test_latest_label_names_client_and_time():
     from dataclasses import replace
     from datetime import datetime, timezone

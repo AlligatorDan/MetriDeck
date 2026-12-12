@@ -32,18 +32,27 @@ _GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
 _LOG_STEM = re.compile(r"\d{4}-\d{2}-\d{2}_\d{6}_.+\Z")
 
 
-def capture_digest(npz: Path) -> str | None:
-    """The capture's identity: a SHA-256 of its .npz bytes. The file is written once, atomically, and a rename
-    only moves it, so the digest follows the capture, and two different captures never share one (a timestamp
-    or a name can). None when the file cannot be read."""
-    h = hashlib.sha256()
+FINGERPRINT_BYTES = 64 * 1024
+
+
+def _read_head(npz: Path) -> tuple[int, bytes]:
+    """The size of the file and its first FINGERPRINT_BYTES (the one read a fingerprint costs)."""
+    with open(npz, "rb") as f:
+        head = f.read(FINGERPRINT_BYTES)
+        size = os.fstat(f.fileno()).st_size
+    return size, head
+
+
+def capture_fingerprint(npz: Path, created: datetime) -> str | None:
+    """A capture's identity: "<file size>|<captured_at>|<SHA-256 of the first 64 KiB>". The .npz is written
+    once, atomically, and a rename only moves it, so the fingerprint follows the capture; a different capture
+    with the same name or the same instant differs in size or content. One 64 KiB read, never the whole file.
+    None when the file cannot be read."""
     try:
-        with open(npz, "rb") as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
-                h.update(block)
+        size, head = _read_head(npz)
     except OSError:
         return None
-    return h.hexdigest()
+    return f"{size}|{created.isoformat()}|{hashlib.sha256(head).hexdigest()}"
 
 
 def _normalize_manifest(data: object) -> dict | None:
@@ -53,7 +62,7 @@ def _normalize_manifest(data: object) -> dict | None:
     out = dict(data)
     if "started" in out and out["started"] is not None:
         out["started"] = str(out["started"])
-    for key in ("captured", "captured_sha", "skipped"):
+    for key in ("captured", "captured_fp", "skipped"):
         if key in out:
             val = out[key]
             out[key] = {str(k): str(v) for k, v in val.items()} if isinstance(val, dict) else {}

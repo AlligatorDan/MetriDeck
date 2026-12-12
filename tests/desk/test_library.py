@@ -645,3 +645,15 @@ def test_save_with_math_stores_only_input_channels_in_npz(tmp_path):
         files = set(data.files)
     assert "ch1_volts" in files and "ch2_volts" in files
     assert not any("M1" in f or "math" in f for f in files)
+
+
+def test_inferred_group_is_never_written_to_a_sidecar(tmp_path):
+    """Every write path (notes, rename, analysis) leaves a record's display-only hint out of its sidecar."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="a", settings={})
+    rec.hint_group = {"id": "0f2c1a5b7d3e4f60a1b2c3d4e5f60718", "started": "2026-11-18T09:30:00",
+                      "instruments": ["hantek"]}
+    rec = lib.set_notes(rec, "note")
+    rec = lib.rename(rec, "b")
+    assert rec.group is None
+    assert "group" not in json.loads(rec.sidecar.read_text(encoding="utf-8"))

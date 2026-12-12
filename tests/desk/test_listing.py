@@ -15,7 +15,9 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QTimer  # noqa: E402
 
 from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.library import Library, capture_digest  # noqa: E402
+from freescope.desk.library import Library, capture_fingerprint  # noqa: E402
+from freescope.desk import library as lib_mod  # noqa: E402
+from freescope.desk import listing as listing_mod  # noqa: E402
 from freescope.desk.listing import _group_notes  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
 from freescope.waveform import Capture  # noqa: E402
@@ -103,37 +105,91 @@ def test_inferred_group_is_not_persisted(tmp_path):
     assert "group" not in json.loads(renamed.sidecar.read_text(encoding="utf-8"))
 
 
-def _digest_manifest(lib: Library, npz) -> None:
+def _fp_manifest(lib: Library, npz, name: str = "x.npz", cap: Capture | None = None, **extra) -> None:
+    cap = cap or make_capture()
     lib.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:20", skipped={},
-                                  captured={"hantek": "x.npz"},
-                                  captured_sha={"hantek": capture_digest(npz)}))
+                                  captured={"hantek": name},
+                                  captured_fp={"hantek": capture_fingerprint(npz, cap.timestamp)}, **extra))
+
+
+def _away(tmp_path, cap: Capture | None = None):
+    """The capture a manifest was written for, kept outside the library (the original was deleted)."""
+    (tmp_path / "away").mkdir(exist_ok=True)
+    mine = tmp_path / "away" / "original.npz"
+    (cap or make_capture()).save(mine)
+    return mine
+
+
+def _replacement(cap: Capture | None = None) -> Capture:
+    """The same instant and the same channels as make_capture, different samples: an unrelated capture."""
+    original = cap or make_capture()
+    traces = {ch: replace(tr, volts=tr.volts + 0.5) for ch, tr in original.traces.items()}
+    return Capture(traces, True, original.timestamp)
+
+
+def _listed(lib: Library) -> dict:
+    records = {r.npz.name: r for r in lib.list_captures()}
+    _group_notes(lib, list(records.values()))
+    return records
 
 
 def test_new_manifest_matches_by_capture_identity_not_by_name(tmp_path):
     lib = Library(tmp_path / "lib")
-    (tmp_path / "away").mkdir()
-    mine = tmp_path / "away" / "original.npz"
-    make_capture().save(mine)
-    _digest_manifest(lib, mine)
+    _fp_manifest(lib, _away(tmp_path))
     _other_capture(19).save(lib.dir / "x.npz")                # same name, another capture: no match
     make_capture().save(lib.dir / "z.npz")                    # another name, the same capture: a match
-    by_name = {r.npz.name: r for r in lib.list_captures()}
-    _group_notes(lib, list(by_name.values()))
+    by_name = _listed(lib)
     assert by_name["x.npz"].hint_group is None
     assert by_name["z.npz"].hint_group is not None and by_name["z.npz"].hint_group["id"] == GROUP["id"]
     assert by_name["z.npz"].group is None
 
 
-def test_same_timestamp_different_capture_gets_no_hint(tmp_path):
+def test_same_name_same_timestamp_replacement_gets_no_hint(tmp_path):
     lib = Library(tmp_path / "lib")
-    (tmp_path / "away").mkdir()
-    mine = tmp_path / "away" / "original.npz"
-    original = make_capture()
-    original.save(mine)
-    _digest_manifest(lib, mine)
-    traces = {ch: replace(tr, volts=tr.volts + 0.5) for ch, tr in original.traces.items()}
-    Capture(traces, True, original.timestamp).save(lib.dir / "y.npz")   # same instant, different samples
-    (rec,) = lib.list_captures()
-    assert rec.created == original.timestamp
-    _group_notes(lib, [rec])
-    assert rec.hint_group is None
+    _fp_manifest(lib, _away(tmp_path))
+    _replacement().save(lib.dir / "x.npz")                    # same basename, same instant, other samples
+    assert _listed(lib)["x.npz"].hint_group is None
+
+
+def test_unreadable_capture_matches_nothing(tmp_path, monkeypatch):
+    lib = Library(tmp_path / "lib")
+    _fp_manifest(lib, _away(tmp_path))
+    make_capture().save(lib.dir / "x.npz")                    # it IS the capture ...
+    listing_mod._FINGERPRINTS.clear()
+
+    def refuse(npz):
+        raise OSError("locked")
+    monkeypatch.setattr(lib_mod, "_read_head", refuse)       # ... but it cannot be read
+    assert _listed(lib)["x.npz"].hint_group is None           # no basename fallback for a fingerprinted entry
+
+
+def test_entry_without_fingerprint_is_a_name_hint_only(tmp_path):
+    """A fingerprint that could not be computed when the manifest was written leaves a basename entry."""
+    lib = Library(tmp_path / "lib")
+    lib.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:20", skipped={},
+                                  captured={"hantek": "x.npz"}, captured_fp={}))
+    make_capture().save(lib.dir / "x.npz")
+    (rec,) = _listed(lib).values()
+    assert rec.hint_group is not None and rec.group is None
+    renamed = lib.rename(rec, "renamed")
+    assert "group" not in json.loads(renamed.sidecar.read_text(encoding="utf-8"))
+
+
+def test_fingerprints_are_read_only_for_candidates_and_once(tmp_path, monkeypatch):
+    lib = Library(tmp_path / "lib")
+    _fp_manifest(lib, _away(tmp_path))
+    make_capture().save(lib.dir / "x.npz")                                      # candidate by name (genuine)
+    _replacement().save(lib.dir / "elsewhere.npz")                              # candidate by instant
+    for i in range(5):                                                          # standalone, other instants
+        _other_capture(10 + i).save(lib.dir / f"solo{i}.npz")
+    lib.save_capture(_other_capture(20), name="own", settings={})              # a valid sidecar, no group
+    lib.save_capture(make_capture(), name="grouped", settings={}, group=GROUP)  # group from its own sidecar
+    listing_mod._FINGERPRINTS.clear()
+    reads = []
+    real = lib_mod._read_head
+    monkeypatch.setattr(lib_mod, "_read_head", lambda npz: reads.append(npz.name) or real(npz))
+    _listed(lib)
+    assert sorted(reads) == ["elsewhere.npz", "x.npz"]                          # candidates only
+    reads.clear()
+    _listed(lib)
+    assert reads == []                                                          # unchanged files: cached

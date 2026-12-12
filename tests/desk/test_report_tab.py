@@ -261,3 +261,32 @@ def test_report_tab_lists_math_ids_and_counts_their_charts(rig):
     assert "3 charts" in rig.tab.summary_label.text()
     rig.tab.section_boxes["waveform_overlay"].setChecked(True)
     assert "4 charts" in rig.tab.summary_label.text()
+
+
+def test_whole_group_excludes_an_unrelated_replacement(rig):
+    """A standalone capture that is not one of the group's (same basename and instant as a deleted member,
+    other samples) is not hinted, and the whole-group button never takes a hinted capture in either."""
+    from dataclasses import replace as _replace
+
+    from freescope.desk.library import capture_fingerprint
+
+    library = rig.win.library
+    member = library.save_capture(make_capture(), name="scope member", settings={}, group=GROUP)
+    gone = make_capture()
+    tmp = library.dir.parent / "away.npz"
+    gone.save(tmp)
+    library.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:20", skipped={},
+                                      captured={"hantek": "gone.npz"},
+                                      captured_fp={"hantek": capture_fingerprint(tmp, gone.timestamp)}))
+    tmp.unlink()
+    other = _replace(gone, traces={ch: _replace(t, volts=t.volts + 0.5) for ch, t in gone.traces.items()})
+    other.save(library.dir / "gone.npz")                      # the unrelated replacement
+    rig.tab.refresh()
+    rig.win.lister.wait()
+    rows = {rig.tab.capture_list.item(i).data(Qt.UserRole).npz.name: i
+            for i in range(rig.tab.capture_list.count())}
+    assert rig.win.lister.records is not None
+    replacement = rig.tab.capture_list.item(rows["gone.npz"]).data(Qt.UserRole)
+    assert replacement.hint_group is None
+    rig.tab.add_group(member)
+    assert [r.npz for r in rig.tab._checked()] == [member.npz]
