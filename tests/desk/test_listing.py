@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 
 import pytest
@@ -14,7 +15,7 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QTimer  # noqa: E402
 
 from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
+from freescope.desk.library import Library, capture_digest  # noqa: E402
 from freescope.desk.listing import _group_notes  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
 from freescope.waveform import Capture  # noqa: E402
@@ -102,11 +103,18 @@ def test_inferred_group_is_not_persisted(tmp_path):
     assert "group" not in json.loads(renamed.sidecar.read_text(encoding="utf-8"))
 
 
-def test_new_manifest_matches_by_capture_identity_not_by_name(tmp_path):
-    lib = Library(tmp_path)
+def _digest_manifest(lib: Library, npz) -> None:
     lib.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:20", skipped={},
                                   captured={"hantek": "x.npz"},
-                                  captured_at={"hantek": "2026-11-18T09:30:15"}))
+                                  captured_sha={"hantek": capture_digest(npz)}))
+
+
+def test_new_manifest_matches_by_capture_identity_not_by_name(tmp_path):
+    lib = Library(tmp_path / "lib")
+    (tmp_path / "away").mkdir()
+    mine = tmp_path / "away" / "original.npz"
+    make_capture().save(mine)
+    _digest_manifest(lib, mine)
     _other_capture(19).save(lib.dir / "x.npz")                # same name, another capture: no match
     make_capture().save(lib.dir / "z.npz")                    # another name, the same capture: a match
     by_name = {r.npz.name: r for r in lib.list_captures()}
@@ -114,3 +122,18 @@ def test_new_manifest_matches_by_capture_identity_not_by_name(tmp_path):
     assert by_name["x.npz"].hint_group is None
     assert by_name["z.npz"].hint_group is not None and by_name["z.npz"].hint_group["id"] == GROUP["id"]
     assert by_name["z.npz"].group is None
+
+
+def test_same_timestamp_different_capture_gets_no_hint(tmp_path):
+    lib = Library(tmp_path / "lib")
+    (tmp_path / "away").mkdir()
+    mine = tmp_path / "away" / "original.npz"
+    original = make_capture()
+    original.save(mine)
+    _digest_manifest(lib, mine)
+    traces = {ch: replace(tr, volts=tr.volts + 0.5) for ch, tr in original.traces.items()}
+    Capture(traces, True, original.timestamp).save(lib.dir / "y.npz")   # same instant, different samples
+    (rec,) = lib.list_captures()
+    assert rec.created == original.timestamp
+    _group_notes(lib, [rec])
+    assert rec.hint_group is None

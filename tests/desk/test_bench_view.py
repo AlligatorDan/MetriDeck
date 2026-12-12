@@ -30,7 +30,7 @@ from freescope.desk.capture_tab import CaptureTab  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.instruments_page import BENCH, InstrumentsPage  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
+from freescope.desk.library import Library, capture_digest  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
 from freescope.desk.worker import ScopeWorker  # noqa: E402
 from freescope.errors import DsoError  # noqa: E402
@@ -259,7 +259,8 @@ def test_capture_all_one_record_per_instrument(qtbot, desk):
     assert records["Fluke 123 A+B"].created == METER_AT
     assert manifest["captured"] == {HANTEK.id: records["Capture 1"].npz.name,
                                     FLUKE.id: records["Fluke 123 A+B"].npz.name}
-    assert manifest["captured_at"] == {HANTEK.id: HANTEK_AT.isoformat(), FLUKE.id: METER_AT.isoformat()}
+    assert manifest["captured_sha"] == {HANTEK.id: capture_digest(records["Capture 1"].npz),
+                                        FLUKE.id: capture_digest(records["Fluke 123 A+B"].npz)}
     assert manifest["skipped"] == {} and manifest["finished"]
     answered = {ident: [done[2] for done in desk.dones_for(ident)] for ident in (HANTEK.id, FLUKE.id)}
     for ident, records_out in answered.items():

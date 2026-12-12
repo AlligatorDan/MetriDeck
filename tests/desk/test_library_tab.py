@@ -589,6 +589,17 @@ def test_two_logs_that_share_a_stem_in_two_folders_are_not_one_group():
     assert lt._group_key(old_desk) == lt._group_key(old_cli)                 # nothing to tell them apart
 
 
+def test_inferred_member_sorts_with_its_group():
+    """A bare record whose group was only inferred (a hint, nothing stored) still sorts with that group."""
+    group = {"id": "0f2c1a5b7d3e4f60a1b2c3d4e5f60718", "started": "2026-11-18T09:30:00+00:00",
+             "instruments": ["hantek"]}
+    saved = SimpleNamespace(group=dict(group), hint_group=None, created_epoch_seconds=5.0)
+    inferred = SimpleNamespace(group=None, hint_group=dict(group), created_epoch_seconds=5.0)
+    plain = SimpleNamespace(group=None, hint_group=None, created_epoch_seconds=5.0)
+    assert lt._group_key(inferred) == lt._group_key(saved)
+    assert lt._group_key(plain) != lt._group_key(saved)
+
+
 def test_library_lists_gui_and_cli_logs(rig):
     """Every log in the logs folder is listed, whoever wrote it - the desk's Log tab, the CLI, a TrendPlot
     download - and a log that never reached a row is listed too."""

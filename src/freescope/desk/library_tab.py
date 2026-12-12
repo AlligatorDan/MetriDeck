@@ -189,7 +189,7 @@ def _group_key(rec: CaptureRecord) -> tuple:
     it always did. Every row gets the same shape of key, or the table cannot compare a grouped row with an
     ordinary one."""
     own = rec.created_epoch_seconds
-    group = getattr(rec, "group", None)
+    group = display_group(rec)        # an inferred member sorts with its group, though nothing is stored
     if group is None:
         return (own, "", own)
     try:

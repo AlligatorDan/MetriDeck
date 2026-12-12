@@ -6,7 +6,7 @@ import time
 
 from PySide6.QtCore import QCoreApplication, QObject, QRunnable, QThreadPool, Signal
 
-from .library import Library
+from .library import Library, capture_digest
 
 log = logging.getLogger("freescope.desk")
 
@@ -32,30 +32,34 @@ def _group_notes(library: Library, records: list) -> dict:
             notes[ident] = library.group_manifest(ident)
     if has_bare:
         # A bare NPZ is matched to a Capture all only as a display hint (`hint_group`, never saved): by the
-        # capture's instant for an entry that carries one (the capture's identity), else by filename for an
-        # older manifest, which a different file of the same name could share.
-        by_instant: dict[str, dict] = {}
+        # capture's digest for an entry that carries one (its identity), else by filename for an older
+        # manifest, which a different file of the same name could share.
+        by_digest: dict[str, dict] = {}
         by_filename: dict[str, dict] = {}
         for gid, manifest in library.list_group_manifests().items():
             notes.setdefault(gid, manifest)
             captured = manifest.get("captured")
             if not isinstance(captured, dict):
                 continue
-            instants = manifest.get("captured_at") or {}
+            digests = manifest.get("captured_sha") or {}
             group_info = {
                 "id": str(manifest.get("id") or gid),
                 "started": str(manifest.get("started") or ""),
                 "instruments": list(manifest.get("instruments") or []),
             }
             for ident, filename in captured.items():
-                instant = instants.get(ident)
-                if isinstance(instant, str) and instant:
-                    by_instant[instant] = group_info
+                digest = digests.get(ident)
+                if isinstance(digest, str) and digest:
+                    by_digest[digest] = group_info
                 elif isinstance(filename, str) and filename:
                     by_filename[filename] = group_info
         for rec in records:
             if getattr(rec, "group", None) is None:
-                matched = by_instant.get(rec.created.isoformat()) or by_filename.get(rec.npz.name)
+                matched = None
+                if by_digest:
+                    matched = by_digest.get(capture_digest(rec.npz) or "")
+                if matched is None:
+                    matched = by_filename.get(rec.npz.name)
                 if matched is not None:
                     rec.hint_group = dict(matched)
     return notes

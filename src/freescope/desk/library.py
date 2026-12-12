@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import hashlib
 import uuid
 from typing import Callable
 from dataclasses import dataclass, field, replace
@@ -31,6 +32,20 @@ _GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
 _LOG_STEM = re.compile(r"\d{4}-\d{2}-\d{2}_\d{6}_.+\Z")
 
 
+def capture_digest(npz: Path) -> str | None:
+    """The capture's identity: a SHA-256 of its .npz bytes. The file is written once, atomically, and a rename
+    only moves it, so the digest follows the capture, and two different captures never share one (a timestamp
+    or a name can). None when the file cannot be read."""
+    h = hashlib.sha256()
+    try:
+        with open(npz, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
 def _normalize_manifest(data: object) -> dict | None:
     """Normalise optional manifest fields when read; ignore malformed warnings without dropping valid fields."""
     if not isinstance(data, dict):
@@ -38,7 +53,7 @@ def _normalize_manifest(data: object) -> dict | None:
     out = dict(data)
     if "started" in out and out["started"] is not None:
         out["started"] = str(out["started"])
-    for key in ("captured", "captured_at", "skipped"):
+    for key in ("captured", "captured_sha", "skipped"):
         if key in out:
             val = out[key]
             out[key] = {str(k): str(v) for k, v in val.items()} if isinstance(val, dict) else {}
@@ -88,7 +103,8 @@ def group_mark(group: dict | None) -> str:
 def display_group(rec: CaptureRecord) -> dict | None:
     """The group a row shows: the stored one, else the display hint inferred by the listing. Never used to
     select a whole group - that is `rec.group` alone."""
-    return rec.group if rec.group is not None else rec.hint_group
+    group = getattr(rec, "group", None)
+    return group if group is not None else getattr(rec, "hint_group", None)
 
 
 # Windows device names: "CON", "con.txt", "COM1.npz" ... open the device, never a file
