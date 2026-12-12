@@ -608,6 +608,24 @@ def test_set_math_expected_math_is_a_compare_and_swap(tmp_path):
     assert lib.list_captures()[0].math == [MUL]
 
 
+def test_set_math_tracks_expected_existence(tmp_path):
+    """Final review C1 (ledger triage, library.py:481): with `expected_math`, a deleted sidecar is
+    the empty list, not the caller's own stale record - the comparison must not pass on a deleted
+    sidecar and must create none. And a capture with no sidecar, edited from [], lands."""
+    lib = Library(tmp_path)
+    lib.save_capture(make_capture(), name="gone", settings={}, math=[MUL])
+    listed = lib.list_captures()[0]
+    listed.sidecar.unlink()                               # the sidecar is deleted: the disk's math is [] now
+    new = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    with pytest.raises(library.MathChangedError, match="changed on disk"):
+        lib.set_math(listed, [new], expected_math=[MUL])  # edited from what the disk no longer holds
+    assert not listed.sidecar.exists()                    # and no sidecar was created
+    bare = lib.list_captures()[0]                         # the capture as the listing reads it now
+    assert bare.math == []
+    lib.set_math(bare, [MUL], expected_math=[])           # a bare capture edited from []: it lands
+    assert lib.list_captures()[0].math == [MUL]
+
+
 def test_a_rewrite_between_the_stamp_and_the_read_is_not_labelled_current(tmp_path, monkeypatch):
     """Review fix 2 (Critical): the sidecar stamp is taken BEFORE the bytes are read. A rewrite
     landing in that gap must not label the old bytes with the new file's stamp - the freshness

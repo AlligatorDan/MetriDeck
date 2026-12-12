@@ -544,13 +544,21 @@ class Library:
 
         `expected_math` is the list the caller edited from (compare-and-swap): under the record lock, the
         math read fresh from the sidecar must equal it - normalised the same way a read normalises - or
-        nothing is written and `MathChangedError` says so. A write then never replaces a math list the
-        caller never saw (math F1: an edit made from a stale record). `None` keeps today's behaviour."""
+        nothing is written and `MathChangedError` says so. With no sidecar under the lock, the disk's math
+        is the empty list: a deleted sidecar is never the caller's own stale record. A write then never
+        replaces a math list the caller never saw (math F1: an edit made from a stale record). `None`
+        keeps today's behaviour."""
         expected = None if expected_math is None else to_json(parse_defs(expected_math))
 
         def change(r: CaptureRecord) -> None:
-            if expected is not None and r.math != expected:
-                raise MathChangedError(f"{rec.npz.name}: the math changed on disk after this edit was made")
+            if expected is not None:
+                # The disk's math: the sidecar's content when it exists, else the empty list. A
+                # deleted sidecar is not the caller's own stale record - the comparison must not
+                # pass on it (final review C1, ledger triage on library.py:481). Checked under the
+                # record lock, where `change` runs.
+                on_disk = r.math if rec.sidecar.exists() else []
+                if on_disk != expected:
+                    raise MathChangedError(f"{rec.npz.name}: the math changed on disk after this edit was made")
             r.math = copy.deepcopy(list(math))
             if analyses is not None:
                 r.analyses = copy.deepcopy(list(analyses))

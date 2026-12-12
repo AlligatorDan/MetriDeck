@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QMessageBox, QWidget
 
 from .analyses import refresh_math_entries
 from .config import DeviceMath
-from .library import reload as reload_record
+from .library import MathChangedError, reload as reload_record
 from .plot import WaveformView
 from .quantities import short_channel_label
 
@@ -65,6 +65,8 @@ class MathKeeper:
         self.confirm: Callable[[str], bool] = lambda text: ask_remove(parent, text)
         self.record = None                      # the saved record of the capture shown (None: not saved)
         self.capture = None                     # the capture shown, in memory (a live frame included)
+        self._conflicted = None                 # the record whose math changed elsewhere (Analyse): the page
+                                                # stops rewriting it until the page shows another capture (C1)
         self._shown_task = None                 # the save that is writing the shown capture's record
         self._tasks: list = []                  # saves in flight, oldest first
         self._pending: dict = {}                # save task -> the newest edit waiting for its record
@@ -96,11 +98,13 @@ class MathKeeper:
         if capture is not self.capture:
             self._shown_task = None             # another capture on show: an edit no longer waits for that save
         self.capture, self.record = capture, record
+        self._conflicted = None                 # another capture on show: its math is written again as before
         if record is not None:
             self._shown_task = None
 
     def forget(self) -> None:
         self.capture = self.record = self._shown_task = None
+        self._conflicted = None
 
     def saved(self, task, record, capture, shown: bool) -> None:
         """A save finished. `shown`: the page now shows this capture because of it; a frame that was already
@@ -140,7 +144,8 @@ class MathKeeper:
         self._last = new
         self._store(new)
         if self.record is not None:
-            self._rewrite(new, self.record, self.capture)
+            if self.record is not self._conflicted:    # its math changed elsewhere: the page leaves it alone
+                self._rewrite(new, self.record, self.capture)
         elif self._shown_task is not None:
             self._pending[self._shown_task] = new
 
@@ -148,8 +153,16 @@ class MathKeeper:
         try:
             name_of = lambda ch: short_channel_label(ch, rec.settings)
             fresh = self.library.set_math(rec, math,
+                                          expected_math=copy.deepcopy(rec.math),
                                           refresh=lambda entries: refresh_math_entries(entries, math, cap,
                                                                                        name_of=name_of))
+        except MathChangedError:
+            # The capture's math changed in Analyse (or elsewhere) after the page last saw it: the
+            # rewrite is refused, and the page stops rewriting this capture until it shows another
+            # (final review C1). The device's setup still changed; nothing is written over the disk.
+            self._conflicted = rec
+            self._report(f"Math not saved to {rec.name}: its math was changed in Analyse. Edit it there.")
+            return
         except Exception as e:  # noqa: BLE001 - the page says so and keeps the device's setup
             self._report(f"Math not saved to {rec.name}: {e}")
             return

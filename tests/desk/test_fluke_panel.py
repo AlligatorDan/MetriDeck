@@ -1393,6 +1393,99 @@ def test_math_rewrite_keeps_an_analysis_added_since_the_page_read_its_record(qtb
     assert asked == ["Remove M1? 1 stored analyses on M1 in this capture will be removed too."]
 
 
+# ---- final review C1: the page's rewrite must not replace math it never saw -----------------------------------------
+
+M2_DEF = {"id": "M2", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def test_page_edit_is_refused_when_analyse_added_math(qtbot, library, tmp_path):
+    """Final review C1: with M1 on the page, Analyse adds M2 and stores an analysis on it. The
+    page's edit of M1 is refused by the compare-and-swap - it never replaces the whole list with
+    the page's setup and drops M2 and its stored analysis."""
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    record, = capture_and_wait(qtbot, panel, library, 1)
+    other = reload(record)                                     # Analyse's own instance of the record
+    library.set_math(other, [MUL, M2_DEF], expected_math=[MUL])    # Analyse adds M2
+    library.add_analysis(other, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    edit_math(panel, [SUB])                                    # the page edits M1: mul -> sub
+    assert sidecar_math(record) == [MUL, M2_DEF]               # the rewrite was refused: Analyse's math stands
+    assert [e["channel"] for e in reload(record).analyses] == ["M2"]
+    assert device_math.get(FLUKE.id) == [SUB]                  # the device's setup still changed
+    said = panel.status_row.label.text()
+    assert said.startswith("Math not saved to ") and "changed in Analyse" in said
+
+
+def test_a_delayed_save_callback_is_refused_when_analyse_changed_the_disk(qtbot, library, tmp_path, monkeypatch):
+    """Final review C1, the delayed path: an edit made while the capture's save is in flight is
+    carried by the save's callback. When Analyse changes the disk before the callback lands, the
+    rewrite it carries is refused - it never replaces the whole list."""
+    import time
+
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    release = threading.Event()
+    real_save = library.save_capture
+
+    def held_save(*args, **kwargs):
+        release.wait(10)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(library, "save_capture", held_save)
+    panel.capture_ab_button.click()
+    qtbot.waitUntil(lambda: panel.saves_pending(), timeout=10000)
+    edit_math(panel, [SUB])                                    # held against the save: no record yet
+    release.set()
+    deadline = time.monotonic() + 10                           # the write half runs; no events are
+    while not library.list_captures() and time.monotonic() < deadline:    # processed, so the save's
+        time.sleep(0.01)                                       # report stays queued until after Analyse's edit
+    listed, = library.list_captures()
+    library.set_math(listed, [MUL, M2_DEF], expected_math=[MUL])    # Analyse changes the disk
+    library.add_analysis(listed, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    until(qtbot, lambda: not panel.saves_pending())            # the report lands: saved() rewrites [SUB]
+    assert sidecar_math(listed) == [MUL, M2_DEF]               # refused: Analyse's math stands
+    assert [e["channel"] for e in reload(listed).analyses] == ["M2"]
+    said = panel.status_row.label.text()
+    assert said.startswith("Math not saved to ") and "changed in Analyse" in said
+
+
+def test_two_page_edits_in_a_row_both_land(qtbot, library, tmp_path):
+    """R-A1: `set_math` copies the written math back into the record, so the keeper's baseline
+    advances with every write: two page edits in a row (no other writer) both land."""
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    record, = capture_and_wait(qtbot, panel, library, 1)
+    add = {"id": "M3", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    edit_math(panel, [SUB])
+    assert sidecar_math(record) == [SUB]
+    edit_math(panel, [SUB, add])
+    assert sidecar_math(record) == [SUB, add]
+    assert device_math.get(FLUKE.id) == [SUB, add]
+
+
+def test_after_a_refusal_the_page_stops_rewriting_until_it_shows_another_capture(qtbot, library, tmp_path):
+    """R-A2: on MathChangedError the keeper marks the capture: a further page edit still updates
+    the device's setup but leaves the record alone; `show()` of another capture clears the mark,
+    and the new capture's math is written again."""
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    record, = capture_and_wait(qtbot, panel, library, 1)
+    other = reload(record)                                     # Analyse's own instance of the record
+    library.set_math(other, [MUL, M2_DEF], expected_math=[MUL])    # Analyse adds M2
+    edit_math(panel, [SUB])                                    # refused: the disk's math changed in Analyse
+    assert sidecar_math(record) == [MUL, M2_DEF]
+    edit_math(panel, [SUB, M2_DEF])                            # a further edit: the record is left alone...
+    assert sidecar_math(record) == [MUL, M2_DEF]               # ...but the device's setup still updates
+    assert device_math.get(FLUKE.id) == [SUB, M2_DEF]
+    second = library.save_capture(make_capture(freq=2000), name="Second", settings={})
+    panel.math_keeper.show(second.load_capture(), second)      # another capture on show: the mark is gone
+    edit_math(panel, [SUB])
+    assert sidecar_math(second) == [SUB]
+    assert device_math.get(FLUKE.id) == [SUB]
+
+
 # ---- task 7c: the settings form (brief R7-1/R7-2) ------------------------------------------------------------------
 
 FLUKE199C = InstrumentConfig("fluke199c", "fluke199c", "COM9")
