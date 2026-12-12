@@ -1392,16 +1392,18 @@ class FlukeScopeMeter:
                 sent_date = datetime.fromtimestamp(_wall_time())
                 self._do_date(sent_date)
                 while True:
-                    t = _wall_time()
+                    t = _wall_time()            # one read decides the slot and the wait
                     next_second = math.floor(t) + 1
-                    if next_second - _CLOCK_LEAD_S - t < 0:     # too late for this second: aim for the one after
+                    wait = next_second - _CLOCK_LEAD_S - t
+                    if wait <= 0:               # too late for this second: aim for the one after
                         next_second += 1
+                        wait += 1.0
                     target = datetime.fromtimestamp(next_second)
                     if target.date() == sent_date.date():
                         break
                     self._do_date(target)       # midnight passed while WD went out: date again, then re-time
                     sent_date = target
-                _sleep(next_second - _CLOCK_LEAD_S - _wall_time())
+                _sleep(wait)
                 self._do(f"WT {target.hour},{target.minute},{target.second}")
             else:
                 self._do_date(now)

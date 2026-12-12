@@ -16,6 +16,8 @@ class FakeTime:
         return self.now
 
     def sleep(self, seconds):
+        if seconds < 0:
+            raise ValueError("sleep length must be non-negative")
         self.now += seconds
 
 
@@ -76,6 +78,29 @@ def test_sync_clock_corrects_the_date_when_midnight_passes_during_wd(meter, monk
     coming = datetime.fromtimestamp(math.floor(at) + 1)
     assert coming.date() == datetime(2027, 1, 15).date()
     assert commands[-1] == f"WT {coming.hour},{coming.minute},{coming.second}"
+    assert 0.85 <= math.floor(at) + 1 - at <= 0.95
+
+
+def test_sync_clock_never_sleeps_a_negative_time(meter, monkeypatch):
+    class Drifting(FakeTime):
+        """The clock jumps 0.5 s on its third read: past the send deadline between two reads."""
+        reads = 0
+
+        def time(self):
+            self.reads += 1
+            if self.reads == 3:
+                self.now += 0.5
+            return self.now
+
+    fake = Drifting(1_800_000_000.00)
+    sent = install_link(meter, monkeypatch, fake, wd_seconds=0.05)
+
+    meter.sync_clock()
+
+    assert [c.split()[0] for c, _ in sent] == ["WD", "WT"]
+    command, at = sent[-1]
+    coming = datetime.fromtimestamp(math.floor(at) + 1)
+    assert command == f"WT {coming.hour},{coming.minute},{coming.second}"
     assert 0.85 <= math.floor(at) + 1 - at <= 0.95
 
 
