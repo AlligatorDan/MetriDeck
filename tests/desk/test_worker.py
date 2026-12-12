@@ -182,6 +182,8 @@ def test_cancel_while_waiting_for_trigger(qtbot, desk):
     assert not recorder.progress
     with qtbot.waitSignal(worker.capture_finished, timeout=1500):
         worker.cancel()
+    # waitSignal's callback runs on the worker thread, ahead of the recorder's queued slot: wait for the recorder
+    until(qtbot, lambda: recorder.finished)
     assert recorder.finished == [(False, "cancelled")]
     assert not recorder.progress
 
@@ -630,8 +632,15 @@ def test_ask_release_reports_delivery(qtbot, desk):
         drv.ask_release.emit()
         until(qtbot, lambda: rec.release_asked == [False])         # holder has no handler
         client.transport.on_release_request(lambda req: None)
-        drv.ask_release.emit()
-        until(qtbot, lambda: rec.release_asked == [False, True])
+        # the service acknowledges a subscription just before it registers it, so an ask that lands in that
+        # gap is not delivered: ask again, one answer at a time, until one is
+        for _ in range(20):
+            answered = len(rec.release_asked)
+            drv.ask_release.emit()
+            until(qtbot, lambda: len(rec.release_asked) > answered)
+            if rec.release_asked[-1]:
+                break
+        assert rec.release_asked[0] is False and rec.release_asked[-1] is True
         assert rec.failed == []
     finally:
         client.close()

@@ -529,7 +529,7 @@ def test_worker_failure_does_not_stop_thread(qtbot, workers):
     until(qtbot, lambda: rec.args("failed"), timeout=5000)
     assert "QW 11" in rec.args("failed")[0][0]
     assert worker.qthread.isRunning()
-    assert rec.args("busy")[-1] == (False,)
+    until(qtbot, lambda: rec.args("busy") and rec.args("busy")[-1] == (False,))     # busy(False) follows failed
     drv.capture.emit("A", False, object(), None)
     until(qtbot, lambda: rec.args("captured"), timeout=5000)
     assert len(rec.args("failed")) == 1
@@ -918,6 +918,9 @@ def test_set_settings_writes_back_up_and_read_back(qtbot, workers, tmp_path):
     rec, drv = Recorder(worker), Driver(worker)
     drv.set_settings.emit({"A probe": "10:1"}, 7)
     until(qtbot, lambda: rec.args("settings_written") or rec.args("failed"), timeout=30000)
+    assert rec.args("failed") == []
+    # `settings_written` is not the last word: the read-back `settings` and `done` follow it
+    until(qtbot, lambda: ("set_settings",) in rec.args("done") or rec.args("failed"), timeout=30000)
     assert rec.args("failed") == []
     (settings, backup, wid), = rec.args("settings_written")
     assert wid == 7                                     # R7-8: the outcome carries the write's id

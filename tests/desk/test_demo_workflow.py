@@ -67,11 +67,13 @@ def test_demo_capture_glitch_and_report(tmp_path, monkeypatch, make_service, req
     sample_button.click()
     analyse = win.analyse_tab
     assert win.tabs.currentWidget() is analyse
-    qtbot.waitUntil(lambda: analyse.run_button.isEnabled())
+    # a library listing still in flight repopulates the picker, which discards a run started before it lands
+    win.lister.wait()
+    qtbot.waitUntil(lambda: analyse.run_button.isEnabled(), timeout=30000)
     analyse.select_tool("events")
     analyse.kind_combo.setCurrentText("pulses")
     analyse.fields["pulses"]["width_lt"].setText("20u")
-    with qtbot.waitSignal(analyse.analysed):
+    with qtbot.waitSignal(analyse.analysed, timeout=30000):     # a full-suite run loads the machine
         analyse.run_button.click()
     events = analyse.last_result.events
     assert len(events) == 1

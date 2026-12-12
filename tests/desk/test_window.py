@@ -585,7 +585,7 @@ def test_instrument_actions_follow_the_page_shown(made):
     assert all(a.isEnabled() for a in actions)
 
 
-def test_space_captures_on_the_meter_page(made):
+def test_space_captures_on_the_meter_page(made, qtbot):
     """Space on a meter's page asks that meter's own panel for its capture; the scope's worker hears nothing."""
     win, worker, _ = made
     add_meters(win, FLUKE)
@@ -598,6 +598,8 @@ def test_space_captures_on_the_meter_page(made):
     win.capture_action.trigger()
     assert len(asked) == 1, "the panel did not ask its worker for a capture"
     assert worker.calls.count("capture") == scope_before, "the Hantek worker received a capture"
+    # the panel's capture and save finish on their own threads: teardown must not close the window mid-capture
+    qtbot.waitUntil(lambda: not panel.capture_in_progress(), timeout=10000)
 
 
 def test_space_captures_the_one_input_that_is_on(made):
