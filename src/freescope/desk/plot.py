@@ -298,7 +298,8 @@ def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     separators keeping mixed blocks' gaps.
 
     Processed in bounded chunks so sparse NaNs never duplicate a deep record on the GUI thread: the
-    per-chunk temporaries stay within `_CHUNK_SAMPLES` samples. The *output* is not capped at
+    per-chunk temporaries stay within a few multiples of `_CHUNK_SAMPLES` (the mixed-run grids hold at
+    most about 2.5 slots per sample). The *output* is not capped at
     `MAX_PAIRS` pairs: a mixed block keeps each jointly finite run's boundary samples and its own
     lowest low and highest high, so heavily fragmented input can emit several finite points and
     separators per block and the retained output can grow with the record length."""
@@ -368,19 +369,18 @@ def _envelope_bounds(tr: Trace) -> tuple[float, float] | None:
     so a one-sided extreme survives even where the other side of its block is missing. A side with no
     finite sample at all falls back to the midpoint volts on that side only."""
     lo, hi = tr.envelope
-    lo_min = _finite_extreme(lo, want_min=True)
-    hi_max = _finite_extreme(hi, want_min=False)
-    if lo_min is None:
-        lo_min = _finite_extreme(tr.volts, want_min=True)
-    if hi_max is None:
-        hi_max = _finite_extreme(tr.volts, want_min=False)
-    if lo_min is None:
-        lo_min = hi_max
-    if hi_max is None:
-        hi_max = lo_min
-    if lo_min is None or hi_max is None:
+    # One candidate per side: its own finite extreme, or on a side with no finite sample the midpoint
+    # volts' extreme. The range is the min and max over all candidates, so a surviving bound is always
+    # inside it and a fallback can never reverse the pair.
+    candidates = [_finite_extreme(lo, want_min=True), _finite_extreme(hi, want_min=False)]
+    if candidates[0] is None:
+        candidates[0] = _finite_extreme(tr.volts, want_min=True)
+    if candidates[1] is None:
+        candidates[1] = _finite_extreme(tr.volts, want_min=False)
+    found = [c for c in candidates if c is not None]
+    if not found:
         return None
-    return (lo_min, hi_max)
+    return (min(found), max(found))
 
 
 def _band_polygon(bt: np.ndarray, blo: np.ndarray, bhi: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:

@@ -1642,6 +1642,23 @@ def test_fit_keeps_bound_when_other_side_missing(qtbot):
     assert y0 <= 0.0, "the missing lower side did not fall back to the midpoint's floor"
 
 
+def test_fit_one_sided_bound_never_reverses(qtbot):
+    """I4 (review fix 2): a missing lower side with a 100 V midpoint and a finite 0 V upper bound,
+    sharing the left axis with a 40-50 V trace on channel 3. The lower side's fallback must not reverse
+    the pair, and Fit's range must include the surviving 0 V bound and the 50 V trace."""
+    n = 1000
+    lo = np.full(n, np.nan)
+    hi = np.zeros(n)
+    tr1 = Trace(1, np.full(n, 100.0), 1e6, 1.0, 0.0, unit="V", trigger_offset=0, envelope=(lo, hi))
+    tr3 = Trace(3, np.where(np.arange(n) % 2, 40.0, 50.0), 1e6, 1.0, 0.0, unit="V", trigger_offset=0)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: tr1, 3: tr3}, True))
+    v.fit()
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y0 <= 0.0, f"Fit's range {y0:.2f}..{y1:.2f} V excludes the surviving 0 V bound"
+    assert y1 >= 50.0, f"Fit's range {y0:.2f}..{y1:.2f} V excludes the 50 V trace"
+
 # ---- channel names, four channels, one title format (GUI consistency task 3) -------------------------
 
 def _four_channel_capture(a_volts: float = 1.0, c_volts: float = 5.0, *, visible=(1, 2, 3, 4)) -> Capture:
