@@ -43,7 +43,7 @@ FLUKE, FLUKE2 = test_slots.FLUKE, test_slots.FLUKE2
 
 METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig` has its slots
 SIGNALS = ("busy", "writing", "failed", "identity", "settings", "setup_block", "readings", "reading_info",
-           "readings_paused", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
+           "readings_paused", "readings_stale", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
            "screenshot_saved", "setup_saved", "done", "released", "trend_log_saved", "trend_log_notice",
            "writable", "settings_written", "settings_write_failed", "write_blocked")
 FLUKE190_CONFIG = InstrumentConfig("fluke190", "fluke190", "FAKE190")
@@ -140,6 +140,8 @@ class Recorder(QObject):
     def _on_readings(self, v): self.events.append(("readings", (v,)))
     def _on_reading_info(self, v): self.events.append(("reading_info", (v,)))
     def _on_readings_paused(self, v): self.events.append(("readings_paused", (v,)))
+    @Slot(str)
+    def _on_readings_stale(self, v): self.events.append(("readings_stale", (v,)))
     def _on_settings_paused(self, v): self.events.append(("settings_paused", (v,)))
     @Slot(object)
     def _on_clock(self, v): self.events.append(("clock", (v,)))
@@ -741,6 +743,44 @@ def test_199c_recording_reads_no_sources(qtbot, workers):
     sent = [line.split(" ")[0] for line in port.log[mark:]]
     assert not [command for command in sent if command in ("QM", "QW")], sent
     assert port.recording and port.stopped_by is None
+
+
+def test_refresh_reports_display_change(qtbot, workers):
+    """A 199C whose display moves twice while a Refresh reads it: the worker says the display changed (not a generic
+    error), keeps the readings it already emitted, and the Refresh still reads the clock."""
+    link = sim199c.fake_link(mode="scope", table_changes=0)
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("done")) >= 1, timeout=20000)
+    assert len(rec.args("readings")) == 1 and rec.args("readings_stale") == []
+    port.table_changes, port._table_queries = 3, 0           # from now on the meter moves its displays mid-read
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("done")) >= 2 or rec.args("failed"), timeout=20000)
+    assert rec.args("failed") == []
+    assert rec.args("readings_stale") == [("The meter's display changed during the read; Refresh again",)]
+    assert len(rec.args("readings")) == 1                    # nothing new: the earlier values stay on the panel
+    assert len(rec.args("clock")) == 2                       # and the Refresh went on to the clock
+
+
+def test_malformed_123_reading_still_errors(qtbot, workers):
+    """A 123's malformed reading is a `ProtocolError` that is not a display change: it fails the Refresh, and no
+    reading is emitted that would show old values under a fresh read time."""
+    from freescope.errors import ProtocolError
+
+    class Malformed(StubMeter):
+        def readings(self):
+            self.calls.append("readings")
+            raise ProtocolError("Fluke returned an unreadable reading 'x'")
+
+    worker = workers(InstrumentConfig("fluke123", "fluke123", "FAKE123"), connect=lambda *a, **kw: Malformed())
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("failed"), timeout=10000)
+    assert "unreadable reading" in rec.args("failed")[0][0]
+    assert rec.args("readings") == [] and rec.args("readings_stale") == []
 
 
 # ---- writing settings from the panel (Task 7b) -------------------------------------------------------

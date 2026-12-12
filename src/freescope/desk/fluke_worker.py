@@ -17,7 +17,7 @@ from typing import Callable
 from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, SignalInstance, Slot
 
 from ..datalog.trend import save_trend_log
-from ..errors import DsoError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ScopeBusy
+from ..errors import DisplayChanged, DsoError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ScopeBusy
 from ..instruments.fluke import Fluke123
 from ..instruments.fluke.backups import setup_backup_dir
 from ..instruments.fluke.profiles import PROFILES
@@ -35,6 +35,9 @@ POLL_MIN_MS = 50                     # a readings poll may not spin
 # (`FlukeProfile.queries_stop_recording`), so the numbers wait for the recording to stop, or for a download the
 # person has said may stop it.
 READINGS_PAUSED = "Readings paused: TrendPlot is recording, and reading would stop it"
+# What the panel says when the meter moved its displays twice while one Refresh read them (`DisplayChanged`): the
+# readings it already shows stay, marked as not this Refresh's, and asking again is the answer.
+READINGS_STALE = "The meter's display changed during the read; Refresh again"
 # The same for the settings: a 199C's `QS` is a question its recording would stop too (ruling P17), so the settings
 # wait while it records, and the panel says so in place of the table.
 SETTINGS_PAUSED = "Settings paused: TrendPlot is recording, and reading would stop it"
@@ -228,6 +231,8 @@ class FlukeWorker(QObject):
                                              # that decodes no setup (a Fluke 190 Series II) answers that
                                              # question itself, on each Refresh (review I1)
     readings_paused = Signal(str)            # the readings wait: a 199C's TrendPlot is recording (`READINGS_PAUSED`)
+    readings_stale = Signal(str)             # the meter's display changed during the read: the readings the panel has
+                                             # stay, marked stale (`READINGS_STALE`); the Refresh goes on
     settings_paused = Signal(str)            # the settings wait the same way (`SETTINGS_PAUSED`)
     download_needs_consent = Signal(str, str)  # a 199C's download would end a recording: the channels and folder,
                                                # which the panel asks the person about before it sends them on
@@ -805,6 +810,12 @@ class FlukeWorker(QObject):
                 readings = meter.readings()
         except RecordingWouldStop:
             self._emit(self.readings_paused, READINGS_PAUSED)
+            return
+        except DisplayChanged as e:
+            # Only the driver's own "the display moved twice" - any other ProtocolError, a garbled reading included,
+            # is a real error and goes to `failed`. The readings the panel has stay, and the clock and HOLD still read.
+            log.warning("fluke readings not read: %s", e)
+            self._emit(self.readings_stale, READINGS_STALE)
             return
         self._emit(self.readings, readings)
 

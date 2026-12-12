@@ -13,7 +13,7 @@ from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QBrush
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
                                QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
@@ -424,6 +424,8 @@ class FlukePanel(QWidget):
             self.worker.reading_info.connect(self._on_reading_info)
         if hasattr(self.worker, "readings_paused"):     # a 199C's readings wait while its TrendPlot records
             self.worker.readings_paused.connect(self._on_readings_paused)
+        if hasattr(self.worker, "readings_stale"):      # a display that changed during the read: values stay, stale
+            self.worker.readings_stale.connect(self._on_readings_stale)
         if hasattr(self.worker, "settings_paused"):     # and its settings, which it asks no QS about
             self.worker.settings_paused.connect(self._on_settings_paused)
         if hasattr(self.worker, "writable"):            # the settings the form may pick, on each Refresh (7b)
@@ -959,6 +961,7 @@ class FlukePanel(QWidget):
     @Slot(dict)
     def _on_readings(self, readings: dict) -> None:
         self.paused_label.hide()              # numbers came back: the meter is not recording a reading away
+        self._set_readings_stale(False)
         self._mark_read()
         self._readings = {str(key): value for key, value in readings.items()}
         if self._slot_readings:
@@ -1006,6 +1009,22 @@ class FlukePanel(QWidget):
                 item = self.readings_table.item(row, column)
                 if item is not None:
                     item.setText("")
+
+    @Slot(str)
+    def _on_readings_stale(self, why: str) -> None:
+        """The meter's display changed while a Refresh read it, and nothing new came: the numbers in the table are the
+        last read, kept and dimmed, with the reason in the same place the pause is said. The next successful read
+        (`_on_readings`) clears both."""
+        self.paused_label.setText(why)
+        self.paused_label.setVisible(True)
+        self._set_readings_stale(True)
+
+    def _set_readings_stale(self, stale: bool) -> None:
+        for row in range(self.readings_table.rowCount()):
+            for column in range(1, self.readings_table.columnCount()):
+                item = self.readings_table.item(row, column)
+                if item is not None:
+                    item.setData(Qt.ForegroundRole, QBrush(Qt.gray) if stale else None)
 
     @Slot(str)
     def _on_settings_paused(self, why: str) -> None:

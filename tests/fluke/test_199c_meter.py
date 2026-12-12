@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError, RecordingWouldStop
+from freescope.errors import DisplayChanged, FlukeRejected, ProtocolError, RecordingWouldStop
 from freescope.instruments.fluke import sim123, sim190, sim199c
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
 from freescope.instruments.fluke.setup_map_199c import decode_settings
@@ -83,6 +83,18 @@ def test_trend_with_stop_recording_downloads_r1_and_ends_the_recording():
     assert np.nanmin(record.minimum) >= 0.69 and np.nanmax(record.maximum) <= 0.71
     assert record.meter_start == record.meter_stamp == datetime(1995, 1, 1, 0, 27, 26)
     assert port.recording is False
+    assert port.stopped_by.startswith("QW 11")
+
+
+def test_stop_recording_download_retries_once():
+    """The one download the caller authorised to end the recording is read-only, so a refusal that is only the meter
+    being busy (acknowledge 1) is answered as the other read-only queries are: the request goes again, once the link
+    has waited. The recording is ended by the first QW either way, so nothing more is put at risk."""
+    meter, port = recording_meter()
+    port.reject_next = [1]                           # the first QW of the download is refused
+    record = meter.trend("R1", stop_recording=True)
+    assert len(record.minimum) == 1825
+    assert [line for line in port.log if line.startswith("QW")] == ["QW 11", "QW 11"]      # refused, then sent again
     assert port.stopped_by.startswith("QW 11")
 
 
@@ -244,3 +256,21 @@ def test_a_refused_guarded_query_is_not_resent_after_the_recording_starts_betwee
     assert port.log.count("QM 11") == 1
     assert port.stopped_by is None
     assert port.recording is True
+
+
+# ---- a display that changes twice during one read ------------------------------------------------------------
+
+def test_a_display_that_changes_twice_mid_read_is_a_display_changed_error():
+    """The 199C names its readings by display slot. Its slot table disagreeing with itself on both passes is
+    `DisplayChanged`, a `ProtocolError` that only that case raises, so a caller can tell it from a garbled reply."""
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope", table_changes=3))
+    with pytest.raises(DisplayChanged, match="changed while they were being read") as raised:
+        meter.readings_with_sources()
+    assert isinstance(raised.value, ProtocolError)
+    assert "slot 21: A then B" in str(raised.value)
+
+
+def test_a_display_that_changes_once_mid_read_is_read_again():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope", table_changes=1))
+    readings = meter.readings_with_sources()
+    assert {name: reading.source for name, reading in readings.items()} == {"R1": "A", "R2": "B"}

@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ...errors import DsoError, FlukeError, FlukeRejected, ProtocolError, RecordingWouldStop, ScopeTimeout
+from ...errors import DisplayChanged, DsoError, FlukeError, FlukeRejected, ProtocolError, RecordingWouldStop, ScopeTimeout
 from ...waveform import Capture, Trace
 from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
                     decode_epson, decode_samples, edit_setup, explain_error, parse_reading, parse_reading_table,
@@ -643,9 +643,9 @@ class FlukeScopeMeter:
             if attempt == 1:
                 log.info("%s: its display slots changed while its readings were being read; taking them again",
                          self.display_name)
-        raise ProtocolError(f"{self.display_name}'s readings changed while they were being read "
-                            f"({_table_change(before, after, self.profile.reading_sources)}); "
-                            "its acquisition was not reported")
+        raise DisplayChanged(f"{self.display_name}'s readings changed while they were being read "
+                             f"({_table_change(before, after, self.profile.reading_sources)}); "
+                             "its acquisition was not reported")
 
     def _reading_as_named(self, name: str) -> Reading:
         """One reading of a model that names its readings by input: the name is the source, its `QM <no>` reply
@@ -882,8 +882,8 @@ class FlukeScopeMeter:
         if self.profile.framing not in WAVEFORM_FRAMINGS:
             raise self._not_supported(f"the {self.profile.framing!r} block framing")
         parts = {",S": ("administration",), ",V": ("sample",)}.get(part, ("administration", "sample"))
-        # A 123 that is busy re-acquiring refuses a good QW, then accepts it. A guarded QW (a 199C's) is sent once:
-        # `_query` never resends it (see `SerialLink._transact`).
+        # A 123 that is busy re-acquiring refuses a good QW, then accepts it. A guarded QW (a 199C's) is sent once,
+        # unless `allow_stop` says the caller asked for this download (see `_query`).
         payload = self._query(f"QW {number}{part}", Reply.BLOCKS, retry_rejected=True, allow_stop=allow_stop)
         admin_data, sample_data = split_waveform(payload, framing=self.profile.framing, parts=parts)
         admin = decode_admin(admin_data, framing=self.profile.framing) if admin_data is not None else None
@@ -1411,8 +1411,10 @@ class FlukeScopeMeter:
         The check (`IS`) and the request go out inside `hold()`, so through the service no other program's command can
         come between them; on a direct link nothing else can. The request itself is sent once: a refused or unanswered
         one is reported, never resent, because a resend would be a second request the check did not see. The link
-        resends only when `retry_rejected` is set (`SerialLink._transact`), and the guard turns that off. `allow_stop`
-        is for a download the caller has said may end the recording; nothing else passes it. What remains is the front
+        resends only when `retry_rejected` is set (`SerialLink._transact`), and the guard turns that off - except for
+        `allow_stop`, a download the caller has said may end the recording, which keeps the link's retry (a refusal,
+        or silence answered with ESC, is followed by a resend): there is no check for the resend to outrun, and the
+        recording is already ended. Nothing else passes `allow_stop`. What remains is the front
         panel, which can start a recording between the check and the request: `hold()` makes the gap as small as the
         transport allows, and it cannot close it."""
         if not self.profile.queries_stop_recording:
@@ -1420,7 +1422,9 @@ class FlukeScopeMeter:
         with self.hold():
             if not allow_stop:
                 self._check_not_recording(command)
-            return self._link.exchange(command, reply, retry_rejected=False)
+            # The one resend there is: a download the caller authorised to end the recording. The check is skipped for
+            # it, so there is nothing a resend could outrun, and the recording is already ended by the first request.
+            return self._link.exchange(command, reply, retry_rejected=retry_rejected and allow_stop)
 
     def _do(self, command: str) -> None:
         self._link.exchange(command, Reply.ACK)
