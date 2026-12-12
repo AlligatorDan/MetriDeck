@@ -752,7 +752,9 @@ def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qt
     assert len(asks) == WORKER_TRIES
     assert not win.isVisible()                     # hidden, and still open: it waits for its meter
     assert drained == [], "it drained the saves while a meter thread was still working"
-    qtbot.wait(1500)                               # the retry interval is a second
+    # the retry interval is a second, but when it fires depends on the loaded machine: wait for the
+    # drain and the hand-ended program, bounded at ten seconds, instead of assuming 1.5 s is enough
+    until(qtbot, lambda: drained == ["instruments_page"] and quits == [True])
     assert drained == ["instruments_page"], "it never finished closing"   # that page drains the Hantek's too
     assert not win._close_timer.isActive()
     assert len(asks) > WORKER_TRIES                # and it asked its meter again in the meantime
