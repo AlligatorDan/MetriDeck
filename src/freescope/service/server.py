@@ -661,8 +661,8 @@ class ScopeService:
         except (ConnectionError, OSError, ValueError):
             self._hub.remove(sub)                   # the client never learned it was registered
             return
-        sub.start()
         try:
+            sub.start()                             # a failure to start unregisters too, via the finally
             while True:                    # nothing is expected from a subscriber; this notices it closing
                 recv_msg(conn.sock)
         except (ConnectionError, OSError, ValueError):

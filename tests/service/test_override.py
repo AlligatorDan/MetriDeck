@@ -173,6 +173,35 @@ def test_subscriber_is_unregistered_when_its_ok_cannot_be_sent(fake_service, mon
         b.close()
 
 
+def test_subscriber_is_unregistered_when_its_thread_cannot_start(fake_service, monkeypatch):
+    """M1: a sender thread that fails to start must not leave the subscriber registered in the hub."""
+    import socket
+    import threading
+    from freescope.service.events import Subscriber
+    from freescope.service.server import _Conn
+    service, _, ep = fake_service
+
+    def broken_start(self):
+        raise RuntimeError("cannot start thread")
+    monkeypatch.setattr(Subscriber, "start", broken_start)
+    a, b = socket.socketpair()
+
+    def serve():
+        try:
+            service._serve_subscriber(_Conn(a), {"op": "subscribe", "token": ep.token, "client_id": None})
+        except RuntimeError:
+            pass                            # the injected failure propagates; the hub must be clean
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    t.join(3)
+    try:
+        assert not t.is_alive()
+        assert service._hub._subs == []                   # registered, then removed again
+    finally:
+        b.close()
+
+
 def test_scope_on_release_request(clients, fake_service):
     make, fake, _ = clients
     rt = make(name="A")
