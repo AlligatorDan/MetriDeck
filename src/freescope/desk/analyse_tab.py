@@ -461,6 +461,8 @@ class AnalyseTab(QWidget):
                 cur = listed or cur
         entries = [(_latest_label(cur), cur)]
         opened = self._opened
+        if opened is not None and not opened.npz.exists():
+            self._opened = opened = None     # deleted: its Opened row goes with it
         if opened is not None and all(r.npz != opened.npz for r in recs):
             if not opened.error and not sidecar_current(opened):
                 self._opened = opened = reload_verified(opened) or opened

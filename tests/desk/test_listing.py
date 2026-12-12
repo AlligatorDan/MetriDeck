@@ -1,7 +1,9 @@
 """Capture listing runs off the GUI thread, shared and coalesced by the three tabs (Qt offscreen)."""
+import json
 import os
 import threading
 import time
+from datetime import datetime
 
 import pytest
 
@@ -13,7 +15,9 @@ from PySide6.QtCore import QTimer  # noqa: E402
 
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.library import Library  # noqa: E402
+from freescope.desk.listing import _group_notes  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
+from freescope.waveform import Capture  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402
@@ -69,3 +73,44 @@ def test_refreshes_are_coalesced(slow_win, qtbot):
     assert win.library_tab.captures_table.rowCount() == 2
     assert win.report_tab.capture_list.count() == 2
     assert win.analyse_tab.capture_combo.count() == 3
+
+
+GROUP = {"id": "0f2c1a5b7d3e4f60a1b2c3d4e5f60718", "started": "2026-11-18T09:30:00",
+         "instruments": ["hantek"]}
+
+
+def _other_capture(day: int) -> Capture:
+    """The same waveform as make_capture, taken on another day: a different capture."""
+    return Capture(make_capture().traces, True, datetime(2026, 11, day, 8, 0, 0))
+
+
+def test_inferred_group_is_not_persisted(tmp_path):
+    lib = Library(tmp_path)
+    old = lib.save_capture(make_capture(), name="x", settings={}, group=GROUP)
+    lib.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:20", captured={"hantek": old.npz.name},
+                                  skipped={}))
+    name = old.npz.name
+    old.npz.unlink()                                          # the capture is deleted; its manifest stays
+    old.sidecar.unlink()
+    _other_capture(19).save(lib.dir / name)                   # a different standalone file, same name, copied in
+    listed = lib.list_captures()
+    _group_notes(lib, listed)                                 # what the Library listing does
+    (copy,) = listed
+    assert copy.group is None                                 # Report's whole-group selection skips it
+    renamed = lib.rename(copy, "renamed")
+    assert renamed.group is None
+    assert "group" not in json.loads(renamed.sidecar.read_text(encoding="utf-8"))
+
+
+def test_new_manifest_matches_by_capture_identity_not_by_name(tmp_path):
+    lib = Library(tmp_path)
+    lib.write_group_manifest(dict(GROUP, finished="2026-11-18T09:30:20", skipped={},
+                                  captured={"hantek": "x.npz"},
+                                  captured_at={"hantek": "2026-11-18T09:30:15"}))
+    _other_capture(19).save(lib.dir / "x.npz")                # same name, another capture: no match
+    make_capture().save(lib.dir / "z.npz")                    # another name, the same capture: a match
+    by_name = {r.npz.name: r for r in lib.list_captures()}
+    _group_notes(lib, list(by_name.values()))
+    assert by_name["x.npz"].hint_group is None
+    assert by_name["z.npz"].hint_group is not None and by_name["z.npz"].hint_group["id"] == GROUP["id"]
+    assert by_name["z.npz"].group is None

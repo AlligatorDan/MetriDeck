@@ -162,6 +162,7 @@ class BenchView(QWidget):
         self._outstanding: dict[str, object] = {}   # asked and not answered yet: instrument -> its tag
         self._asked: dict[str, object] = {}         # instrument -> the panel it was asked by, while it owes
         self._captured: dict[str, str] = {}         # instrument -> the file its record went to
+        self._captured_at: dict[str, str] = {}      # instrument -> that record's capture instant (its identity)
         self._skipped: dict[str, str] = {}          # instrument -> why it was not captured
         self._warnings: dict[str, str] = {}         # instrument -> warning on a saved capture (e.g. sidecar)
         self._run_dir: Path | None = None           # starting captures folder, pinned for the run
@@ -278,7 +279,7 @@ class BenchView(QWidget):
         self._names = {ident: display_name(ident, self._configs.get(ident))
                        for ident in self.group["instruments"]}
         self.manifest = None
-        self._captured, self._skipped, self._warnings = {}, {}, {}
+        self._captured, self._captured_at, self._skipped, self._warnings = {}, {}, {}, {}
         self._run_dir = Path(self.library.dir)
         self._seq, self._outstanding, self._asked = list(self.group["instruments"]), {}, {}
         self._aborted = self._advancing = self._finished = False
@@ -389,6 +390,7 @@ class BenchView(QWidget):
         paint_lane = lane is not None and panel is live_panel
         if record is not None:
             self._captured[ident] = str(record.npz.name)
+            self._captured_at[ident] = record.created.isoformat()
             warning = reason or getattr(record, "warning", None)
             if warning:
                 self._warnings[ident] = str(warning)
@@ -421,7 +423,8 @@ class BenchView(QWidget):
         self._finished = True
         self._asked = {}                        # the run holds no panel any more
         self.manifest = dict(self.group, finished=datetime.now().astimezone().isoformat(timespec="seconds"),
-                             captured=dict(self._captured), skipped=dict(self._skipped))
+                             captured=dict(self._captured), captured_at=dict(self._captured_at),
+                             skipped=dict(self._skipped))
         if self._warnings:
             self.manifest["warnings"] = dict(self._warnings)
         wrote = False

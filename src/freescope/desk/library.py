@@ -38,7 +38,7 @@ def _normalize_manifest(data: object) -> dict | None:
     out = dict(data)
     if "started" in out and out["started"] is not None:
         out["started"] = str(out["started"])
-    for key in ("captured", "skipped"):
+    for key in ("captured", "captured_at", "skipped"):
         if key in out:
             val = out[key]
             out[key] = {str(k): str(v) for k, v in val.items()} if isinstance(val, dict) else {}
@@ -83,6 +83,14 @@ def group_mark(group: dict | None) -> str:
         return f"Log {group['id']}"
     started = str(group.get("started") or "")
     return f"Capture all {started[11:16]}" if len(started) >= 16 else "Capture all"
+
+
+def display_group(rec: CaptureRecord) -> dict | None:
+    """The group a row shows: the stored one, else the display hint inferred by the listing. Never used to
+    select a whole group - that is `rec.group` alone."""
+    return rec.group if rec.group is not None else rec.hint_group
+
+
 # Windows device names: "CON", "con.txt", "COM1.npz" ... open the device, never a file
 RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"}
                            | {f"{p}{d}" for p in ("COM", "LPT") for d in "123456789¹²³"})
@@ -113,6 +121,9 @@ class CaptureRecord:
     group: dict | None = None    # whose this capture is part of: a Capture all's {"id", "started",
                                  # "instruments"}, or a log's - the same shape, plus "log": the CSV that log
                                  # was written to, wherever `--out` or `logs_dir` put it
+    # A Capture all this bare .npz looks like it belongs to, inferred by the listing from a manifest.
+    # Display only: never stored in the sidecar and never used to select a whole group (Report).
+    hint_group: dict | None = field(default=None, repr=False, compare=False)
     warning: str | None = None
     math: list[dict] = field(default_factory=list)   # the math-channel definitions, raw JSON form
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)

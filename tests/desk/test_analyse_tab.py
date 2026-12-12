@@ -251,6 +251,28 @@ def test_deleted_pick_is_dropped_and_the_next_save_is_followed(rig, qtbot):
     assert combo.currentIndex() == 0 and combo.currentData().npz == rig.win.current_record.npz
 
 
+def test_deleted_opened_capture_leaves_analyse(rig, qtbot):
+    """A capture opened from outside the Library gets a pinned 'Opened' row. Once it is in the Library
+    listing and is deleted, that row goes too: Analyse does not keep showing a capture that is gone."""
+    rig.tab.refresh()
+    rig.win.lister.wait()                    # the listing has no such capture yet
+    opened = rig.save(name="opened")
+    rig.tab.show_record(opened)              # not in that listing: it gets an Opened row
+    assert any(rig.tab.capture_combo.itemText(i).startswith("Opened") for i in range(rig.tab.capture_combo.count()))
+    rig.idle()                               # its load is done, so the file is no longer held open
+    rig.tab.refresh()
+    rig.win.lister.wait()                    # it now appears in the Library listing
+    assert not any(rig.tab.capture_combo.itemText(i).startswith("Opened")
+                   for i in range(rig.tab.capture_combo.count()))
+    opened.npz.unlink()
+    opened.sidecar.unlink()
+    rig.win._on_record_deleted(opened)
+    rig.win.lister.wait()
+    combo = rig.tab.capture_combo
+    assert not any(combo.itemText(i).startswith("Opened") for i in range(combo.count()))
+    assert combo.currentData() is None or combo.currentData().npz != opened.npz
+
+
 def test_latest_label_names_client_and_time():
     from dataclasses import replace
     from datetime import datetime, timezone

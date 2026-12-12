@@ -259,6 +259,7 @@ def test_capture_all_one_record_per_instrument(qtbot, desk):
     assert records["Fluke 123 A+B"].created == METER_AT
     assert manifest["captured"] == {HANTEK.id: records["Capture 1"].npz.name,
                                     FLUKE.id: records["Fluke 123 A+B"].npz.name}
+    assert manifest["captured_at"] == {HANTEK.id: HANTEK_AT.isoformat(), FLUKE.id: METER_AT.isoformat()}
     assert manifest["skipped"] == {} and manifest["finished"]
     answered = {ident: [done[2] for done in desk.dones_for(ident)] for ident in (HANTEK.id, FLUKE.id)}
     for ident, records_out in answered.items():

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineE
                                QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from .config import DeskConfig
-from .library import Library, group_mark, safe_name
+from .library import Library, display_group, group_mark, safe_name
 from .listing import CaptureLister
 from .math_channels import available_math_ids
 from .quantities import points, short_channel_label
@@ -147,7 +147,7 @@ class ReportTab(QWidget):
         self.capture_list.clear()
         for rec in recs:
             n = sum(isinstance(e, dict) for e in rec.analyses)
-            group = getattr(rec, "group", None)
+            group = display_group(rec)
             ch_names = [short_channel_label(c, rec.settings) for c in rec.channels] + available_math_ids(
                 rec.math, rec.channels)
             item = QListWidgetItem(f"{rec.created_label}  {rec.name}  ({points(rec.points)} points, "
