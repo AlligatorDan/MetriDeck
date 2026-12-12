@@ -245,6 +245,9 @@ class FlukeWorker(QObject):
                                                 # R7-8): the message and the write's id, said once per write,
                                                 # an aborted or never-sent write included
     write_blocked = Signal(str)              # why writes are refused now ("" when they are allowed), on Refresh
+    settings_write_readback = Signal(dict, int)  # a read-back mismatch's own value: {setting: decoded read-back}
+                                                # and the write's id, said just before its `settings_write_failed`
+                                                # (final review finding 6), so the form can flash from it
 
     _release_timer_stop = Signal(int)
 
@@ -691,6 +694,9 @@ class FlukeWorker(QObject):
             self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id)
             return
         reason = _write_reason(e)
+        if isinstance(e, SetReadbackError) and e.readback is not None:
+            # Finding 6: what the meter actually has, from the failed write itself - no refresh needed
+            self.settings_write_readback.emit({e.setting: e.readback}, write_id)
         if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
             text = reason                   # the meter answered definitely: keep its own words
         else:

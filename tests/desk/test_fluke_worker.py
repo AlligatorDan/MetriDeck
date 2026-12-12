@@ -45,7 +45,7 @@ METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig
 SIGNALS = ("busy", "writing", "failed", "identity", "settings", "setup_block", "readings", "reading_info",
            "readings_paused", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
            "screenshot_saved", "setup_saved", "done", "released", "trend_log_saved", "trend_log_notice",
-           "writable", "settings_written", "settings_write_failed", "write_blocked")
+           "writable", "settings_written", "settings_write_failed", "write_blocked", "settings_write_readback")
 FLUKE190_CONFIG = InstrumentConfig("fluke190", "fluke190", "FAKE190")
 FLUKE199C_CONFIG = InstrumentConfig("fluke199c", "fluke199c", "COM9")
 
@@ -140,6 +140,8 @@ class Recorder(QObject):
     def _on_readings(self, v): self.events.append(("readings", (v,)))
     def _on_reading_info(self, v): self.events.append(("reading_info", (v,)))
     def _on_readings_paused(self, v): self.events.append(("readings_paused", (v,)))
+    @Slot(dict, int)
+    def _on_settings_write_readback(self, a, b): self.events.append(("settings_write_readback", (a, b)))
     def _on_settings_paused(self, v): self.events.append(("settings_paused", (v,)))
     @Slot(object)
     def _on_clock(self, v): self.events.append(("clock", (v,)))
@@ -965,6 +967,11 @@ def test_a_readback_mismatch_is_said_with_both_values(qtbot, workers, tmp_path):
     assert "asked for 200 µs/div" in text
     assert "the meter has 50 µs/div" in text            # the manual setup's own timebase, decoded
     assert rec.args("failed") == []                     # a write's failure is the write's own, never generic
+    # F6: the failed write itself carries the meter's value, before its failure, tied to the same id
+    (readback, rid), = rec.args("settings_write_readback")
+    assert rid == 11 and readback == {"Timebase": "50 µs/div"}
+    names = [name for name, _ in rec.events]
+    assert names.index("settings_write_readback") < names.index("settings_write_failed")
 
 
 def test_set_settings_needs_a_captures_folder(qtbot, workers):

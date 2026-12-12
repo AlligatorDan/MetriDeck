@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
+from PySide6.QtCore import QObject, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
 from freescope.desk.fluke_panel import CONTROLS_MAX_W, FlukePanel  # noqa: E402
@@ -74,6 +74,7 @@ class StubFlukeWorker(QObject):
     settings_write_failed = Signal(str, int)    # the terminal outcome of a failed write (R7-7, R7-8):
                                                 # the message and the write's id
     write_blocked = Signal(str)
+    settings_write_readback = Signal(dict, int)   # a mismatch's own read-back, before its failure (F6)
     settings_paused = Signal(str)           # the settings wait while a 199C's TrendPlot records
 
     def __init__(self, instrument: InstrumentConfig | str = "fluke123") -> None:
@@ -2485,3 +2486,115 @@ def test_cleared_vdiv_during_write_restores_readback_drops_pending_and_shows_ref
     assert len(sets) == 1
     assert vdiv.text() == "500 mV"
     assert "Enter a number" in panel.status_row.label.text()
+
+
+def test_unoffered_value_stays_visible_after_write_blocked(qtbot, library):
+    """F5: a read-back value the form does not offer (a 199C's single shot) is the combo's current text,
+    display-only - not a pick - and the write_blocked repaint that follows every Refresh keeps it."""
+    panel, worker = build_199c(qtbot, library)
+    worker.settings.emit({**SETTINGS_199C, "Trigger mode": "single shot"})
+    worker.writable.emit(queued(writable_choices(**{"Trigger mode": "single shot"})))
+    worker.write_blocked.emit("")
+    sweep = panel.form_controls["Trigger mode"]
+    assert sweep.currentText() == "single shot"
+    assert "does not offer" in sweep.toolTip()
+    row = sweep.findText("single shot")
+    assert not (sweep.model().item(row).flags() & Qt.ItemFlag.ItemIsEnabled)    # not selectable: never a pick
+    worker.write_blocked.emit("")                                  # the repaint that used to blank it
+    assert sweep.currentText() == "single shot"
+    assert "does not offer" in sweep.toolTip()
+    worker.settings.emit(dict(SETTINGS_199C))                      # the meter is back on a choice
+    assert sweep.currentText() == "auto"
+    assert sweep.findText("single shot") == -1                    # the display-only item is gone again
+
+
+def test_unknown_numeric_replaces_old_text(qtbot, library):
+    """F5: a numeric field whose read-back decodes as 'unknown (...)' shows that text, not the value it had."""
+    panel, worker = build_199c(qtbot, library)
+    position = panel.form_controls["A position"]
+    assert position.currentText() == "0.5 div"
+    worker.settings.emit({**SETTINGS_199C, "A position": "unknown (0x01)"})
+    assert position.currentText() == "unknown (0x01)"
+    worker.settings.emit({**SETTINGS_199C, "Timebase": "unknown (0x07)"})
+    assert panel.form_controls["Timebase"].currentText() == "unknown (0x07)"
+
+
+def _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails: bool):
+    """A real panel and worker on a simulated 199C that accepts the PS and keeps its own A coupling (DC);
+    with `recovery_fails` the refresh after the failure cannot read the setup."""
+    from freescope.instruments.fluke import sim199c
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    raw = bytes.fromhex(json.loads(
+        (Path(__file__).parent.parent / "fluke" / "fixtures" / "199c" /
+         "01_Aprobe00_backup.fluke-setup.json").read_text(encoding="utf-8"))["raw_hex"])
+    link = sim199c.fake_link(mode="scope")
+    link._port.setup = raw
+    meter = FlukeScopeMeter(link)
+    port = link._port
+    orig_receive = port._receive_block
+    state = {"programmed": False, "reads_after": 0}
+
+    def accept_but_keep(data):
+        orig_receive(data)
+        if port._block is None:
+            port.setup = raw                  # the PS is acknowledged; the meter keeps its own setup
+            state["programmed"] = True
+
+    port._receive_block = accept_but_keep
+    if recovery_fails:
+        real_setup = meter.setup
+
+        def setup():
+            if state["programmed"]:
+                state["reads_after"] += 1
+                if state["reads_after"] > 1:      # the first read is the write's own verification
+                    raise OSError("the recovery read failed")
+            return real_setup()
+
+        meter.setup = setup
+    worker = FlukeWorker(FLUKE199C, connect=lambda *a, **kw: meter, captures_dir=tmp_path).start()
+    panel = FlukePanel(FLUKE199C, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    panel.refresh()
+    until(qtbot, lambda: panel.settings_form is not None and panel.form_controls["A coupling"].isEnabled())
+    return panel, worker
+
+
+def test_readback_mismatch_flashes_amber_without_refresh(qtbot, library, tmp_path):
+    """F6: the amber flash comes from the failed write's own read-back. The recovery refresh fails, yet the
+    field still shows the meter's value and flashes amber, and the failure text and backup path stay."""
+    from freescope.desk import setup_form
+    panel, worker = _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails=True)
+    try:
+        combo = panel.form_controls["A coupling"]
+        assert combo.currentText() == "DC"
+        pick(combo, "AC")
+        until(qtbot, lambda: "did not read back" in panel.status_row.label.text(), timeout=30000)
+        assert combo.styleSheet() == setup_form._DIFF_STYLE             # amber from the failed write itself
+        assert "you asked for AC" in combo.toolTip()
+        assert combo.currentText() == "DC"                              # the meter's value, not the pick
+        until(qtbot, lambda: "the recovery read failed" in (panel._failure or "") or not panel._busy, timeout=30000)
+        assert "backup:" in panel.status_row.label.text() or "backup" in (panel._write_failure or "")
+        assert "did not read back" in (panel._write_failure or "")
+        assert combo.styleSheet() == setup_form._DIFF_STYLE
+    finally:
+        worker.shutdown(10.0)
+
+
+def test_later_matching_snapshot_does_not_flash_green(qtbot, library):
+    """F6: after a mismatch the field is settled; a later snapshot that equals the value asked for flashes
+    nothing (it would be a green 'the meter took it' for a verified mismatch)."""
+    from freescope.desk import setup_form
+    panel, worker = build_199c(qtbot, library)
+    combo = panel.form_controls["A coupling"]
+    pick(combo, "AC")
+    worker.settings_write_readback.emit({"A coupling": "DC"}, 1)
+    worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1)
+    assert combo.styleSheet() == setup_form._DIFF_STYLE
+    combo.setStyleSheet("")                                         # the amber has run its course
+    until(qtbot, lambda: "refresh" in worker.calls)
+    worker.settings.emit({**SETTINGS_199C, "A coupling": "AC"})     # a later snapshot now equal to the ask
+    assert combo.currentText() == "AC"
+    assert combo.styleSheet() == ""                                 # nothing flashes, green or amber
