@@ -233,6 +233,8 @@ class FlukeWorker(QObject):
     readings_paused = Signal(str)            # the readings wait: a 199C's TrendPlot is recording (`READINGS_PAUSED`)
     readings_stale = Signal(str)             # the meter's display changed during the read: the readings the panel has
                                              # stay, marked stale (`READINGS_STALE`); the Refresh goes on
+    readings_failed = Signal()               # the readings did not come (an error, not a pause or a display change):
+                                             # the panel marks the numbers it has stale. Only readings say this
     settings_paused = Signal(str)            # the settings wait the same way (`SETTINGS_PAUSED`)
     download_needs_consent = Signal(str, str)  # a 199C's download would end a recording: the channels and folder,
                                                # which the panel asks the person about before it sends them on
@@ -817,6 +819,9 @@ class FlukeWorker(QObject):
             log.warning("fluke readings not read: %s", e)
             self._emit(self.readings_stale, READINGS_STALE)
             return
+        except Exception:
+            self._emit(self.readings_failed)       # then the Refresh fails as it did: this says which read it was
+            raise
         self._emit(self.readings, readings)
 
     def _note_held(self, meter) -> None:

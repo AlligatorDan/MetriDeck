@@ -318,7 +318,7 @@ def test_v2_hello_reply(rig):
     reply, _ = call(s, hello_header(rig.ep, protocol=2, instrument="fluke123-2", share=True))
     assert reply == {"ok": True, "client_id": reply["client_id"], "protocol": 2,
                      "instruments": ["hantek", "fluke123", "fluke123-2"], "instrument": "fluke123-2",
-                     "model": "fluke123"}
+                     "model": "fluke123", "features": ["single_resend"]}
     s.close()
     s = connect(rig.ep)
     reply, _ = call(s, hello_header(rig.ep, protocol=2, share=True))
@@ -445,6 +445,17 @@ def test_fluke_exchange_forwards_single_resend_to_the_link(rig):
     _, data = ok(exchange(f, "IS", single_resend=True))
     assert data == b"13416"
     assert rig.port.escapes == escapes + 1
+
+
+@pytest.mark.parametrize("command", ["AT", "HO", "WT 1,2,3", "SS 1", "RS 1", "LK", "ST", "PW"])
+def test_single_resend_is_refused_for_anything_but_a_read_only_query(rig, command):
+    """The ESC-and-resend policy would run a state-changing command twice if its acknowledge were lost."""
+    f = rig.fluke()
+    rig.port.reject_next = [1]
+    escapes, mark = rig.port.escapes, len(rig.port.log)
+    header = {"op": "fluke_exchange", "command": command, "reply": "ACK", "single_resend": True}
+    assert "single_resend" in err(fcall(f, header))
+    assert rig.port.escapes == escapes and rig.port.log[mark:] == []      # nothing was sent, so nothing replayed
 
 
 def test_fluke_identity(rig):

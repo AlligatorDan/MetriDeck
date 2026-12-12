@@ -382,6 +382,7 @@ class RecordingTransport:
 
 def test_each_op_sends_its_request_budget():
     transport = RecordingTransport()
+    transport.features = ["single_resend"]
     link = ServiceFlukeLink(transport, "fluke123")
     assert link.exchange("IS", Reply.LINE) == b"data"
     link.exchange("QW 11", Reply.BLOCKS, retry_rejected=True)
@@ -1032,3 +1033,16 @@ def test_connect_reports_every_socket(rig, meters, starts):
     meter = meters(cancel=threading.Event(), on_socket=socks.append)
     assert len(socks) == 3                              # discovery, the version probe, hello
     assert socks[-1] is meter._link.transport._sock
+
+
+@pytest.mark.parametrize("features, sent", [(["single_resend"], True), ([], False)],
+                         ids=["new service", "old service"])
+def test_single_resend_is_sent_only_to_a_service_that_offers_it(features, sent):
+    """An older protocol-2 service ignores the flag and would send the command once: it is not sent there, and the
+    download goes out as it did before the flag (no resend, no retry flag)."""
+    transport = RecordingTransport()
+    transport.features = features
+    ServiceFlukeLink(transport, "fluke199c").exchange("QW 11", Reply.BLOCKS, single_resend=True)
+    header = transport.calls[0][0]
+    assert ("single_resend" in header) is sent
+    assert header["retry_rejected"] is False

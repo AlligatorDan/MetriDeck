@@ -43,7 +43,7 @@ FLUKE, FLUKE2 = test_slots.FLUKE, test_slots.FLUKE2
 
 METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig` has its slots
 SIGNALS = ("busy", "writing", "failed", "identity", "settings", "setup_block", "readings", "reading_info",
-           "readings_paused", "readings_stale", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
+           "readings_paused", "readings_stale", "readings_failed", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
            "screenshot_saved", "setup_saved", "done", "released", "trend_log_saved", "trend_log_notice",
            "writable", "settings_written", "settings_write_failed", "write_blocked")
 FLUKE190_CONFIG = InstrumentConfig("fluke190", "fluke190", "FAKE190")
@@ -141,6 +141,8 @@ class Recorder(QObject):
     def _on_readings(self, v): self.events.append(("readings", (v,)))
     def _on_reading_info(self, v): self.events.append(("reading_info", (v,)))
     def _on_readings_paused(self, v): self.events.append(("readings_paused", (v,)))
+    @Slot()
+    def _on_readings_failed(self): self.events.append(("readings_failed", ()))
     @Slot(str)
     def _on_readings_stale(self, v): self.events.append(("readings_stale", (v,)))
     def _on_settings_paused(self, v): self.events.append(("settings_paused", (v,)))

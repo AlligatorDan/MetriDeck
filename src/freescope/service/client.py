@@ -57,6 +57,7 @@ class RemoteTransport:
         self.client_id: int | None = None
         self.protocol = 1                       # what the hello negotiated
         self.model: str | None = None           # the instrument's model (a protocol-2 hello says)
+        self.features: list[str] = []           # what the service offers beyond its protocol (an older one says none)
         self._ep: Endpoint | None = None
         self._subs: list[Callable[[], None]] = []      # unsubscribe functions of open subscriptions
 
@@ -98,6 +99,7 @@ class RemoteTransport:
             self.client_id = reply.get("client_id")
             self.protocol = reply.get("protocol", 1)
             self.model = reply.get("model")
+            self.features = list(reply.get("features", []))
             check_cancel(cancel)                    # cancelled while the reply was on its way
         except BaseException as e:
             self._drop_socket()

@@ -288,6 +288,7 @@ class FlukePanel(QWidget):
         self.read_at_label.setWordWrap(True)
         self.read_at_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._read_at: datetime | None = None
+        self._readings_stale = False                     # the numbers on show are not the latest read's
         self._readings_read_at: datetime | None = None   # when the numbers were last read, not the settings
         self.status_row = StatusRow()                   # busy, saving or failed: the bar's last row
 
@@ -425,6 +426,8 @@ class FlukePanel(QWidget):
             self.worker.reading_info.connect(self._on_reading_info)
         if hasattr(self.worker, "readings_paused"):     # a 199C's readings wait while its TrendPlot records
             self.worker.readings_paused.connect(self._on_readings_paused)
+        if hasattr(self.worker, "readings_failed"):     # the readings (not the clock, not a save) did not come
+            self.worker.readings_failed.connect(self._readings_not_current)
         if hasattr(self.worker, "readings_stale"):      # a display that changed during the read: values stay, stale
             self.worker.readings_stale.connect(self._on_readings_stale)
         if hasattr(self.worker, "settings_paused"):     # and its settings, which it asks no QS about
@@ -885,7 +888,6 @@ class FlukePanel(QWidget):
         A failed settings write is not answered here: the worker says it once on `settings_write_failed`
         (ruling R7-7), tied to the write, with its backup path."""
         self._failure = why
-        self._readings_not_current()
         outstanding = list(self._pending)
         if not self._tagged_failures:
             self._pending.clear()           # no tags: a bare failure is the answer to what was asked
@@ -963,6 +965,7 @@ class FlukePanel(QWidget):
     @Slot(dict)
     def _on_readings(self, readings: dict) -> None:
         self.paused_label.hide()              # numbers came back: the meter is not recording a reading away
+        self._readings_stale = False
         self._set_readings_stale(False)
         self._mark_read()
         self._readings_read_at = self._read_at          # the time of a good acquisition of the numbers
@@ -1006,6 +1009,7 @@ class FlukePanel(QWidget):
         before the pause, not the meter's now, so they are cleared until the next successful read (review M2)."""
         self.paused_label.setText(why)
         self.paused_label.setVisible(True)
+        self._readings_stale = False          # nothing is on show to be stale
         self._readings = {}
         for row in range(self.readings_table.rowCount()):
             for column in range(1, self.readings_table.columnCount()):
@@ -1028,6 +1032,7 @@ class FlukePanel(QWidget):
         the header says when they were really read."""
         if not self._readings or self._readings_read_at is None:
             return
+        self._readings_stale = True
         self._set_readings_stale(True)
         self.read_at_label.setText(f"Readings from {self._readings_read_at:%H:%M:%S}; the latest read failed")
 
@@ -1963,6 +1968,8 @@ class FlukePanel(QWidget):
         self.status_label.setVisible(colour != "green")
 
     def _mark_read(self) -> None:
+        if self._readings_stale:
+            return          # the header dates the numbers on show: only a good readings read moves it again
         self._read_at = datetime.now()
         self.read_at_label.setText(f"Read from the meter at {self._read_at:%H:%M:%S}")
 

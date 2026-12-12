@@ -97,7 +97,10 @@ class ServiceFlukeLink(FlukeLink):
         request = {"op": "fluke_exchange", "command": command, "reply": reply.name, "timeout_s": timeout_s,
                    "retry_rejected": retry_rejected}
         if single_resend:
-            request["single_resend"] = True
+            # Only to a service that says it has it: an older one would ignore the flag and send the command once.
+            # Then the download is sent as it was before the flag, with no resend, rather than looking resent.
+            if "single_resend" in getattr(self.transport, "features", ()):
+                request["single_resend"] = True
         return self.transport._request(request, deadline_s=exchange_budget_s(reply, timeout_s))[1]
 
     def program_setup(self, raw: bytes) -> None:

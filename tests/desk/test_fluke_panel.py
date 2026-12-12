@@ -74,6 +74,7 @@ class StubFlukeWorker(QObject):
     settings_write_failed = Signal(str, int, object)    # the terminal outcome of a failed write (R7-7, R7-8):
                                                 # the message and the write's id
     write_blocked = Signal(str)
+    readings_failed = Signal()              # the readings did not come: the numbers on show are not the latest
     readings_stale = Signal(str)            # the display changed during the read: the readings stay, marked stale
     settings_paused = Signal(str)           # the settings wait while a 199C's TrendPlot records
 
@@ -2704,3 +2705,34 @@ def test_a_malformed_123_reading_leaves_no_old_numbers_under_a_fresh_time(qtbot,
     finally:
         assert worker.shutdown(5.0) is True
         panel.shutdown()
+
+
+def test_a_settings_only_readback_after_a_failed_read_keeps_the_stale_marker_and_the_old_time(qtbot, library):
+    """Round 2 (c): the readings' freshness is its own state. Settings that read back after the readings failed
+    neither clear the marker nor give the numbers a new time."""
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    good_time, good_text = panel._read_at, None
+    worker.readings_failed.emit()
+    assert _stale_colour(panel) is not None
+    stale_text = panel.read_at_label.text()
+    assert "failed" in stale_text
+    worker.settings.emit({"Input": "A DC coupled"})              # a settings-only readback
+    assert _stale_colour(panel) is not None
+    assert panel.read_at_label.text() == stale_text and panel._read_at == good_time
+
+
+def test_a_clock_failure_after_a_good_read_does_not_mark_the_readings_stale(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    fresh = panel.read_at_label.text()
+    worker.failed.emit("Fluke RT rejected (acknowledge 1)")      # the clock, which a Refresh reads after the numbers
+    assert _stale_colour(panel) is None and panel.read_at_label.text() == fresh
+
+
+def test_a_save_setup_failure_does_not_mark_the_readings_stale(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    fresh = panel.read_at_label.text()
+    worker.failed.emit("could not save the setup: disk full")
+    assert _stale_colour(panel) is None and panel.read_at_label.text() == fresh
