@@ -1384,8 +1384,11 @@ class FlukeScopeMeter:
     def sync_clock(self, now: datetime | None = None) -> datetime:
         """Set the meter's clock to `now` and return what it showed before. With no `now`, set it to this
         computer's local time: WD first, then wait until 0.9 s before the next whole second and send WT
-        for that second, so the meter is late by about the WT transmission time, not by how long WD took.
-        An explicit `now` is sent as given, with no waiting."""
+        for that second, so how long WD took does not decide the offset. What the bench measured
+        (2026-12-12): with the 0.9 s lead and about 0.15 s of paced send, the 123 landed +0.15 to
+        +1.03 s ahead of the PC over 40 read-only reads - the meter is ahead, not late; retest a
+        shorter lead before changing the shared default. An explicit `now` is sent as given, with no
+        waiting."""
         with self.hold():
             previous = self.clock()
             if now is None:

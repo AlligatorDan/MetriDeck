@@ -605,7 +605,8 @@ def _tabular_font(base: QFont) -> QFont:
 
 def _fmt_cursor(value: float | None, unit: str = "", digits: int = 4) -> str:
     """Format `value` with `digits` significant digits, keeping trailing zeros (e.g. '4.510 V', '0.000 V');
-    a dimensionless value is a plain number with no SI prefix (e.g. '-0.03101')."""
+    a nonzero dimensionless value is a plain number with no SI prefix, in general format, so it keeps
+    no trailing zeros (e.g. '-0.03101')."""
     if value is None or not math.isfinite(value):
         return "–"
     if value == 0:
