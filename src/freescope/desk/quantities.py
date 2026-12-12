@@ -22,7 +22,7 @@ def normalize_channel(ch: object) -> int | None:
         return ch
     if isinstance(ch, str):
         try:
-            return int(ch)                  # what int() accepts ("0_1", " 2 "); a huge digit string raises
+            return int(ch.strip())          # what int() accepts ("0_1", " 2 "); a huge digit string raises
         except ValueError:
             return None
     return None

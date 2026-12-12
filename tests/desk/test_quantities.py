@@ -231,7 +231,7 @@ def test_dimensionless_value_has_no_si_prefix():
     assert q.fmt(float("nan"), "V") == "–"
 
 
-def test_huge_digit_channel_is_invalid_not_fatal():
+def test_huge_digit_channel_is_invalid_not_fatal(int_digit_limit):
     assert q.normalize_channel("1" * 5000) is None
     assert q.normalize_channel("-" + "9" * 5000) is None
 
@@ -239,3 +239,7 @@ def test_huge_digit_channel_is_invalid_not_fatal():
 def test_underscore_channel_accepted():
     assert q.normalize_channel("0_1") == 1
     assert q.normalize_channel(" 2 ") == 2
+
+
+def test_channel_padded_with_separator_control_characters_is_accepted():
+    assert q.normalize_channel("\x1c2\x1f") == 2

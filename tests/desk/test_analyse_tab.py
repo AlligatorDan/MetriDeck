@@ -1330,7 +1330,7 @@ def test_stale_removal_frees_the_anchor_for_the_next_add(rig):
     assert rig.tab.message_label.isHidden()
 
 
-def test_stored_list_survives_a_huge_digit_channel(rig):
+def test_stored_list_survives_a_huge_digit_channel(rig, int_digit_limit):
     """P6: a stored channel of thousands of digits must not abort filling the list."""
     import json
 

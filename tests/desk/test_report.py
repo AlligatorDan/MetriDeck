@@ -817,7 +817,7 @@ def test_export_report_bundles_same_sidecar_it_rendered(tmp_path, monkeypatch):
     assert bundled["math"] == [m1_mul]
 
 
-def test_report_skips_bad_entry_and_keeps_the_next(tmp_path):
+def test_report_skips_bad_entry_and_keeps_the_next(tmp_path, int_digit_limit):
     """P6: a stored channel of thousands of digits is one bad entry, not an aborted export."""
     import json
 

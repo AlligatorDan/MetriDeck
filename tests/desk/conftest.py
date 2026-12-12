@@ -188,3 +188,18 @@ def _no_modal_dialogs(monkeypatch):
     yield
     if shown:
         pytest.fail(f"unexpected modal dialog(s): {shown}")
+
+
+@pytest.fixture
+def int_digit_limit():
+    """A known integer-string conversion limit (4300), restored afterwards; a no-op where Python has none."""
+    import sys
+    if not hasattr(sys, "get_int_max_str_digits"):
+        yield
+        return
+    old = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        yield
+    finally:
+        sys.set_int_max_str_digits(old)
