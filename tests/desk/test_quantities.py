@@ -232,8 +232,21 @@ def test_dimensionless_value_has_no_si_prefix():
 
 
 def test_huge_digit_channel_is_invalid_not_fatal(int_digit_limit):
+    if not int_digit_limit:
+        pytest.skip("this Python build has no integer-string digit limit to test")
     assert q.normalize_channel("1" * 5000) is None
     assert q.normalize_channel("-" + "9" * 5000) is None
+
+
+def test_huge_digit_test_skips_where_no_digit_limit_exists(monkeypatch, request):
+    """I3 demo: on a Python build without `sys.get_int_max_str_digits` there is no digit limit to
+    test - the fixture reports the limit inactive, and the huge-digit test skips its
+    limit-specific assertions instead of failing on that build."""
+    import sys
+    monkeypatch.delattr(sys, "get_int_max_str_digits", raising=False)
+    assert request.getfixturevalue("int_digit_limit") is False
+    with pytest.raises(pytest.skip.Exception):
+        test_huge_digit_channel_is_invalid_not_fatal(False)
 
 
 def test_underscore_channel_accepted():
