@@ -137,102 +137,171 @@ def _time_span(tr: Trace) -> tuple[float, float]:
 
 
 def _chunk_band_data(lo_b: np.ndarray, hi_b: np.ndarray, base_offset: int,
-                     trigger_index: float, srate: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                     trigger_index: float, srate: float,
+                     prev_missing: bool = False, next_missing: bool = False,
+                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Per-row `(t, lo, hi)` for a chunk of `(r, k)` envelope blocks, keeping NaN separators in mixed blocks.
 
-    Each jointly finite span of a mixed block is decimated separately, keeping its first and last
-    sample and their timestamps, so the fill keeps its gaps and keeps a width over the valid spans."""
-    r, k = lo_b.shape
-    lo_nan = np.isnan(lo_b)
-    hi_nan = np.isnan(hi_b)
-    any_nan = lo_nan | hi_nan
-    row_has_nan = any_nan.any(axis=1)
-    if not row_has_nan.any():
-        t = (base_offset + np.arange(r, dtype=np.float64) * k + k // 2 - trigger_index) / srate
-        return t, lo_b.min(axis=1), hi_b.max(axis=1)
+    A jointly finite run is a maximal stretch of samples where both sides are finite; an infinite
+    sample is missing, exactly like a NaN. Every run of a mixed block is decimated on its own and
+    keeps its first and last sample, its own lowest low and highest high at the samples they occur
+    on, and the NaN separator that keeps the next run (or the block's trailing edge) apart, so the
+    fill keeps its gaps and its width over the valid spans and no peak inside a run is dropped.
 
-    finite_rows = ~row_has_nan
-    all_nan_rows = row_has_nan & (lo_nan.all(axis=1) | hi_nan.all(axis=1))
-    mixed_rows = row_has_nan & ~all_nan_rows
+    A fully finite block keeps its midpoint representative, plus its first or last sample when the
+    run it belongs to actually starts or ends there: `prev_missing` says the sample before this
+    chunk is missing (or the chunk opens the record) and `next_missing` the same after it, so a gap
+    at a block or chunk boundary never drops the boundary sample that belongs to its run."""
+    r, k = lo_b.shape
+    joint = np.isfinite(lo_b) & np.isfinite(hi_b)
+    row_full = joint.all(axis=1)
+    row_has_joint = joint.any(axis=1)
+    mixed_rows = ~row_full & row_has_joint
+    empty_rows = ~row_has_joint
     mix_idx = np.flatnonzero(mixed_rows)
 
-    # A mixed block keeps one slot per jointly finite span: the span's first and last sample plus the
-    # NaN separator that keeps the next span (or the block's trailing edge) apart. Count the spans
-    # first, so the grids below are only as wide as the chunk needs.
-    n_spans = np.zeros(r, dtype=np.int64)
-    span_diff = None
+    # One slot per kept sample of the widest row. A fully finite block needs at most three (its
+    # first sample, its midpoint representative and its last sample); a mixed block needs a leading
+    # separator plus, per run, up to four samples and one separator. Counting the runs first keeps
+    # the grids only as wide as the chunk needs.
+    n_runs = np.zeros(r, dtype=np.int64)
+    run_diff = None
     if mix_idx.size:
         padded = np.zeros((mix_idx.size, k + 2), dtype=bool)
-        padded[:, 1:-1] = ~any_nan[mix_idx]
-        span_diff = np.diff(padded.astype(np.int8), axis=1)  # +1 where a span starts, -1 where it ends
-        n_spans[mix_idx] = (span_diff == 1).sum(axis=1)
-    width = 1 + 3 * int(n_spans.max())
+        padded[:, 1:-1] = joint[mix_idx]
+        run_diff = np.diff(padded.astype(np.int8), axis=1)   # +1 where a run starts, -1 where it ends
+        n_runs[mix_idx] = (run_diff == 1).sum(axis=1)
+    width = max(3, 1 + 5 * int(n_runs.max()))
 
     keep = np.zeros((r, width), dtype=bool)
     t_grid = np.empty((r, width), dtype=np.float64)
     lo_grid = np.full((r, width), np.nan, dtype=np.float64)
     hi_grid = np.full((r, width), np.nan, dtype=np.float64)
 
-    if finite_rows.any():
-        keep[finite_rows, 0] = True
-        t_grid[finite_rows, 0] = base_offset + np.flatnonzero(finite_rows) * k + k // 2
-        lo_grid[finite_rows, 0] = lo_b[finite_rows].min(axis=1)
-        hi_grid[finite_rows, 0] = hi_b[finite_rows].max(axis=1)
+    # ---- fully finite blocks: the midpoint representative, plus run-boundary edge samples ----
+    starts = np.empty(r, dtype=bool)                       # the run begins at this block's first sample
+    starts[0] = prev_missing
+    starts[1:] = ~joint[:-1, k - 1]
+    ends = np.empty(r, dtype=bool)                         # the run ends at this block's last sample
+    ends[-1] = next_missing
+    ends[:-1] = ~joint[1:, 0]
+    first = np.flatnonzero(row_full & starts)
+    if first.size:
+        keep[first, 0] = True                              # the run's first sample, at its time
+        t_grid[first, 0] = base_offset + first * k
+        lo_grid[first, 0] = lo_b[first, 0]
+        hi_grid[first, 0] = hi_b[first, 0]
+    mid = np.flatnonzero(row_full & ~ends & ~starts)       # an interior block owes only its midpoint
+    if mid.size:
+        keep[mid, 0] = True
+        t_grid[mid, 0] = base_offset + mid * k + k // 2
+        lo_grid[mid, 0] = lo_b[mid].min(axis=1)
+        hi_grid[mid, 0] = hi_b[mid].max(axis=1)
+    mid2 = np.flatnonzero(row_full & starts & ~ends)       # first sample in slot 0, midpoint in slot 1
+    if mid2.size:
+        keep[mid2, 1] = True
+        t_grid[mid2, 1] = base_offset + mid2 * k + k // 2
+        lo_grid[mid2, 1] = lo_b[mid2].min(axis=1)
+        hi_grid[mid2, 1] = hi_b[mid2].max(axis=1)
+    last = np.flatnonzero(row_full & ends & ~starts)
+    if last.size:
+        keep[last, 0] = True                               # midpoint representative ...
+        t_grid[last, 0] = base_offset + last * k + k // 2
+        lo_grid[last, 0] = lo_b[last].min(axis=1)
+        hi_grid[last, 0] = hi_b[last].max(axis=1)
+        keep[last, 2] = True                               # ... and the run's last sample, at its time
+        t_grid[last, 2] = base_offset + last * k + k - 1
+        lo_grid[last, 2] = lo_b[last, k - 1]
+        hi_grid[last, 2] = hi_b[last, k - 1]
+    whole = np.flatnonzero(row_full & starts & ends)       # one block is the whole run
+    if whole.size:
+        keep[whole, 1] = True                              # its midpoint representative
+        t_grid[whole, 1] = base_offset + whole * k + k // 2
+        lo_grid[whole, 1] = lo_b[whole].min(axis=1)
+        hi_grid[whole, 1] = hi_b[whole].max(axis=1)
+        keep[whole, 2] = True                              # its last sample
+        t_grid[whole, 2] = base_offset + whole * k + k - 1
+        lo_grid[whole, 2] = lo_b[whole, k - 1]
+        hi_grid[whole, 2] = hi_b[whole, k - 1]
 
-    if all_nan_rows.any():
-        keep[all_nan_rows, 0] = True                          # the whole block is a gap
-        t_grid[all_nan_rows, 0] = base_offset + np.flatnonzero(all_nan_rows) * k + k // 2
+    # ---- blocks with no jointly finite sample at all: one separator ----
+    empty_idx = np.flatnonzero(empty_rows)
+    if empty_idx.size:
+        keep[empty_idx, 0] = True
+        t_grid[empty_idx, 0] = base_offset + empty_idx * k + k // 2
 
+    # ---- mixed blocks: every jointly finite run on its own, all runs at once ----
     if mix_idx.size:
+        rm = mix_idx.size
         m_lo = lo_b[mix_idx]
         m_hi = hi_b[mix_idx]
-        m_joint = ~any_nan[mix_idx]
-        rm = mix_idx.size
-        max_spans = int(n_spans[mix_idx].max())
+        m_joint = joint[mix_idx]
         row_starts = base_offset + mix_idx * k
-        span = np.arange(max_spans)[None, :] < n_spans[mix_idx][:, None]
-
-        def _span_columns(mask: np.ndarray) -> np.ndarray:
-            """Each mixed row's True columns of `mask`, in order, right-padded with k (never kept)."""
-            out = np.full((rm, max_spans), k, dtype=np.int64)
-            rank = np.cumsum(mask, axis=1) - 1
-            rows, cols = np.nonzero(mask & (rank < max_spans))
-            out[rows, rank[rows, cols]] = cols
-            return out
-
-        span_first = _span_columns(span_diff == 1)
-        span_last = _span_columns(span_diff == -1) - 1
-
-        keep[mix_idx, 0] = ~m_joint[:, 0]                     # the block opens on a missing sample
+        keep[mix_idx, 0] = ~m_joint[:, 0]                  # the block opens on a missing sample
         t_grid[mix_idx, 0] = row_starts
-        for i in range(max_spans):
-            has = span[:, i]
-            a_col = span_first[:, i]
-            b_col = span_last[:, i]
-            rows = mix_idx[has]
-            keep[rows, 1 + 3 * i] = True                      # the span's first sample
-            t_grid[rows, 1 + 3 * i] = row_starts[has] + a_col[has]
-            lo_grid[rows, 1 + 3 * i] = m_lo[has, a_col[has]]
-            hi_grid[rows, 1 + 3 * i] = m_hi[has, a_col[has]]
-            wider = has & (b_col != a_col)                    # a span wider than one sample
-            keep[mix_idx[wider], 2 + 3 * i] = True            # its last sample
-            t_grid[mix_idx[wider], 2 + 3 * i] = row_starts[wider] + b_col[wider]
-            lo_grid[mix_idx[wider], 2 + 3 * i] = m_lo[wider, b_col[wider]]
-            hi_grid[mix_idx[wider], 2 + 3 * i] = m_hi[wider, b_col[wider]]
-            # The separator after the span: the first missing sample past it, kept when another span
-            # or the block's own trailing edge follows (so no fill bridges the gap).
-            sep = has & ((i + 1 < n_spans[mix_idx]) | (b_col + 1 < k))
-            keep[mix_idx[sep], 3 + 3 * i] = True
-            t_grid[mix_idx[sep], 3 + 3 * i] = row_starts[sep] + b_col[sep] + 1
+
+        # Every run as (row, first column, last column); run_diff is +1 at a run's first sample and -1
+        # at the sample after its last. Runs come out in row-major order, so a run's rank in its row
+        # is its index minus the row's first index.
+        g_row, g_first = np.nonzero(run_diff == 1)
+        g_last = np.nonzero(run_diff == -1)[1] - 1
+        n_g = g_row.size
+        g_rank = np.arange(n_g) - np.searchsorted(g_row, g_row, side="left")
+
+        # Each run's lowest low and highest high, found over the flat samples of the mixed rows: a
+        # run is one segment of a reduceat, and the samples between runs are masked to +/-inf. The
+        # column is the first sample in the run that attains the extreme.
+        flat_n = rm * k
+        seg_start = g_row * k + g_first                    # flat index of each run's first sample
+        flat_joint = m_joint.ravel()
+        flat_lo = np.where(flat_joint, m_lo.ravel(), np.inf)
+        flat_hi = np.where(flat_joint, m_hi.ravel(), -np.inf)
+        is_start = np.zeros(flat_n, dtype=bool)
+        is_start[seg_start] = True
+        seg = np.maximum(np.cumsum(is_start) - 1, 0)      # the run each flat sample belongs to
+        ids = np.arange(flat_n)
+        lo_min = np.minimum.reduceat(flat_lo, seg_start)
+        hi_max = np.maximum.reduceat(flat_hi, seg_start)
+        lo_at = np.minimum.reduceat(
+            np.where(flat_joint & (flat_lo == lo_min[seg]), ids, flat_n), seg_start)
+        hi_at = np.minimum.reduceat(
+            np.where(flat_joint & (flat_hi == hi_max[seg]), ids, flat_n), seg_start)
+
+        # Each run keeps its first and last sample plus its lowest low and highest high, in time order,
+        # deduplicated (a shared column is kept once), so the fill never sees a run out of order.
+        cand = np.sort(np.stack([seg_start, lo_at, hi_at, g_row * k + g_last], axis=1), axis=1)
+        distinct = np.ones(cand.shape, dtype=bool)
+        distinct[:, 1:] = cand[:, 1:] != cand[:, :-1]
+        n_runs_mix = n_runs[mix_idx]
+        for j in range(4):
+            sel = distinct[:, j]
+            flat = cand[sel, j]
+            rows = g_row[sel]
+            slot = 1 + 5 * g_rank[sel] + j
+            keep[mix_idx[rows], slot] = True
+            t_grid[mix_idx[rows], slot] = base_offset + mix_idx[rows] * k + flat % k
+            lo_grid[mix_idx[rows], slot] = m_lo.ravel()[flat]
+            hi_grid[mix_idx[rows], slot] = m_hi.ravel()[flat]
+
+        # The separator after each run: the first missing sample past it, kept when another run or the
+        # block's own trailing edge follows (so no fill bridges the gap).
+        sep = (g_rank + 1 < n_runs_mix[g_row]) | (g_last + 1 < k)
+        rows = g_row[sep]
+        keep[mix_idx[rows], 5 + 5 * g_rank[sep]] = True
+        t_grid[mix_idx[rows], 5 + 5 * g_rank[sep]] = base_offset + mix_idx[rows] * k + g_last[sep] + 1
 
     return ((t_grid[keep] - trigger_index) / srate, lo_grid[keep], hi_grid[keep])
 
 
 def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """A min/max trace's band for the screen: at most `MAX_PAIRS` low and high points (plus NaN separators
-    for mixed blocks), and their times.
+    """A min/max trace's band for the screen: decimated `(t, lo, hi)` points and their times, with NaN
+    separators keeping mixed blocks' gaps.
 
-    Processed in bounded chunks so sparse NaNs never duplicate a deep record on the GUI thread."""
+    Processed in bounded chunks so sparse NaNs never duplicate a deep record on the GUI thread: the
+    per-chunk temporaries stay within `_CHUNK_SAMPLES` samples. The *output* is not capped at
+    `MAX_PAIRS` pairs: a mixed block keeps each jointly finite run's boundary samples and its own
+    lowest low and highest high, so heavily fragmented input can emit several finite points and
+    separators per block and the retained output can grow with the record length."""
     lo, hi = (np.asarray(a) for a in tr.envelope)
     n = len(lo)
     if n <= MAX_PAIRS:
@@ -241,6 +310,12 @@ def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     m = n // k
     rem = n - m * k
     chunk_rows = max(1, _CHUNK_SAMPLES // max(k, 1))
+
+    def _missing(i: int) -> bool:
+        """Sample `i` is not jointly finite; past either end of the record counts as missing, so a
+        run that starts or ends at a chunk or record boundary keeps its boundary sample."""
+        return i < 0 or i >= n or not (np.isfinite(lo[i]) and np.isfinite(hi[i]))
+
     ts: list[np.ndarray] = []
     los: list[np.ndarray] = []
     his: list[np.ndarray] = []
@@ -251,6 +326,8 @@ def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             lo[start_row * k : end_row * k].reshape(rows, k),
             hi[start_row * k : end_row * k].reshape(rows, k),
             start_row * k, tr.trigger_index, tr.srate,
+            prev_missing=_missing(start_row * k - 1),
+            next_missing=_missing(end_row * k),
         )
         ts.append(ct)
         los.append(clo)
@@ -258,6 +335,8 @@ def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if rem:
         ct, clo, chi = _chunk_band_data(
             lo[m * k :][None, :], hi[m * k :][None, :], m * k, tr.trigger_index, tr.srate,
+            prev_missing=_missing(m * k - 1),
+            next_missing=True,
         )
         ts.append(ct)
         los.append(clo)
@@ -267,23 +346,38 @@ def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return np.concatenate(ts), np.concatenate(los), np.concatenate(his)
 
 
+def _finite_extreme(arr: np.ndarray, want_min: bool) -> float | None:
+    """The smallest (or largest) finite sample of `arr`, scanned in `_CHUNK_SAMPLES` pieces so no
+    full-record mask or copy is made on the GUI thread; None when no sample is finite."""
+    best: float | None = None
+    for start in range(0, len(arr), _CHUNK_SAMPLES):
+        finite = arr[start:start + _CHUNK_SAMPLES]
+        finite = finite[np.isfinite(finite)]
+        if not len(finite):
+            continue
+        value = float(finite.min() if want_min else finite.max())
+        if best is None:
+            best = value
+        else:
+            best = min(best, value) if want_min else max(best, value)
+    return best
+
+
 def _envelope_bounds(tr: Trace) -> tuple[float, float] | None:
-    """Fit bounds for a min/max record: each side's finite samples give its own bound, computed in
-    bounded chunks, so a one-sided extreme survives even where the other side of its block is missing."""
+    """Fit bounds for a min/max record. Each side's finite samples give that side's bound on their own,
+    so a one-sided extreme survives even where the other side of its block is missing. A side with no
+    finite sample at all falls back to the midpoint volts on that side only."""
     lo, hi = tr.envelope
-    lo_min: float | None = None
-    hi_max: float | None = None
-    for side, is_lo in ((lo, True), (hi, False)):
-        for start in range(0, len(side), _CHUNK_SAMPLES):
-            finite = side[start:start + _CHUNK_SAMPLES]
-            finite = finite[np.isfinite(finite)]
-            if not len(finite):
-                continue
-            value = float(finite.min() if is_lo else finite.max())
-            if is_lo:
-                lo_min = value if lo_min is None else min(lo_min, value)
-            else:
-                hi_max = value if hi_max is None else max(hi_max, value)
+    lo_min = _finite_extreme(lo, want_min=True)
+    hi_max = _finite_extreme(hi, want_min=False)
+    if lo_min is None:
+        lo_min = _finite_extreme(tr.volts, want_min=True)
+    if hi_max is None:
+        hi_max = _finite_extreme(tr.volts, want_min=False)
+    if lo_min is None:
+        lo_min = hi_max
+    if hi_max is None:
+        hi_max = lo_min
     if lo_min is None or hi_max is None:
         return None
     return (lo_min, hi_max)
@@ -668,7 +762,7 @@ class WaveformView(QWidget):
         self._dark = True
         self._bg, self._fg = _THEMES[True]
         self._traces: dict[int, Trace] = {}
-        self._envelope: dict[int, tuple[float, float]] = {}    # the whole record's min and max per channel
+        self._envelope: dict[int, tuple[float, float] | None] = {}    # the whole record's min and max per channel
         self._settings: dict = {}
         self._channel_names: dict[int, str] = {1: "CH1", 2: "CH2"}   # what a capture's settings do not name
         self._emphasis: int | str | None = None
@@ -1335,10 +1429,10 @@ class WaveformView(QWidget):
 
     def _fit_envelope(self, ch: int, tr: Trace | None) -> tuple[float, float] | None:
         env = self._envelope.get(ch)
-        if env is None and tr is not None and len(tr.volts):
-            finite = tr.volts[np.isfinite(tr.volts)]
-            if len(finite):
-                return float(finite.min()), float(finite.max())
+        if env is None and tr is not None:
+            lo, hi = _finite_extreme(tr.volts, want_min=True), _finite_extreme(tr.volts, want_min=False)
+            if lo is not None and hi is not None:
+                return lo, hi
         return env
 
     def _scale_vertical(self, channels: tuple[int, ...] = (1, 2)) -> None:
