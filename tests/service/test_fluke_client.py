@@ -387,6 +387,7 @@ def test_each_op_sends_its_request_budget():
     link.exchange("QW 11", Reply.BLOCKS, retry_rejected=True)
     link.exchange("QP 0,0", Reply.SCREEN)
     link.exchange("AS", Reply.ACK, timeout_s=30)
+    link.exchange("QW 11", Reply.BLOCKS, single_resend=True)
     assert link.identity == "FLUKE 123;V9" and link.identity == "FLUKE 123;V9"
     link.program_setup(b"block")
     link.settle_command("DS")
@@ -395,6 +396,7 @@ def test_each_op_sends_its_request_budget():
     assert [(h["op"], budget) for h, _, budget in transport.calls] == [
         ("fluke_exchange", worst_case_s(Reply.LINE)), ("fluke_exchange", worst_case_s(Reply.BLOCKS)),
         ("fluke_exchange", worst_case_s(Reply.SCREEN)), ("fluke_exchange", worst_case_s(Reply.ACK, 30)),
+        ("fluke_exchange", worst_case_s(Reply.BLOCKS)),
         ("fluke_identity", remote.IDENTITY_BUDGET_S), ("fluke_program_setup", remote.PROGRAM_SETUP_BUDGET_S),
         ("fluke_settle_command", remote.SETTLE_COMMAND_BUDGET_S), ("fluke_resync", remote.RESYNC_BUDGET_S),
         ("fluke_power_off", remote.POWER_OFF_BUDGET_S)]
@@ -402,8 +404,9 @@ def test_each_op_sends_its_request_budget():
     assert budgets[2] > budgets[0] and budgets[3] > budgets[0]     # a longer reply deadline, a longer budget
     assert transport.calls[1][0] == {"op": "fluke_exchange", "command": "QW 11", "reply": "BLOCKS",
                                      "timeout_s": None, "retry_rejected": True}
+    assert transport.calls[4][0]["single_resend"] is True and "single_resend" not in transport.calls[1][0]
     assert [p for h, p, _ in transport.calls if h["op"] == "fluke_program_setup"] == [b"block"]
-    assert transport.calls[6][0] == {"op": "fluke_settle_command", "command": "DS"}
+    assert transport.calls[7][0] == {"op": "fluke_settle_command", "command": "DS"}
 
 
 @pytest.mark.parametrize("command", [b"IS", b"IS\r", "is", "I", "ISX", "IS\r", "IS\nGD", "", " IS", 5, None])

@@ -288,6 +288,7 @@ class FlukePanel(QWidget):
         self.read_at_label.setWordWrap(True)
         self.read_at_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._read_at: datetime | None = None
+        self._readings_read_at: datetime | None = None   # when the numbers were last read, not the settings
         self.status_row = StatusRow()                   # busy, saving or failed: the bar's last row
 
         # ---- what the panel asks for ---------------------------------------------------------------
@@ -884,6 +885,7 @@ class FlukePanel(QWidget):
         A failed settings write is not answered here: the worker says it once on `settings_write_failed`
         (ruling R7-7), tied to the write, with its backup path."""
         self._failure = why
+        self._readings_not_current()
         outstanding = list(self._pending)
         if not self._tagged_failures:
             self._pending.clear()           # no tags: a bare failure is the answer to what was asked
@@ -963,6 +965,7 @@ class FlukePanel(QWidget):
         self.paused_label.hide()              # numbers came back: the meter is not recording a reading away
         self._set_readings_stale(False)
         self._mark_read()
+        self._readings_read_at = self._read_at          # the time of a good acquisition of the numbers
         self._readings = {str(key): value for key, value in readings.items()}
         if self._slot_readings:
             # the Series II's own display slots: one row each, the reading named for the slot, in its unit
@@ -1017,7 +1020,16 @@ class FlukePanel(QWidget):
         (`_on_readings`) clears both."""
         self.paused_label.setText(why)
         self.paused_label.setVisible(True)
+        self._readings_not_current()
+
+    def _readings_not_current(self) -> None:
+        """A request failed. The settings of a Refresh come before its readings and stamp the header, so a reading that
+        then fails (a 123's malformed one) would leave old numbers under that fresh time: they are marked stale, and
+        the header says when they were really read."""
+        if not self._readings or self._readings_read_at is None:
+            return
         self._set_readings_stale(True)
+        self.read_at_label.setText(f"Readings from {self._readings_read_at:%H:%M:%S}; the latest read failed")
 
     def _set_readings_stale(self, stale: bool) -> None:
         for row in range(self.readings_table.rowCount()):

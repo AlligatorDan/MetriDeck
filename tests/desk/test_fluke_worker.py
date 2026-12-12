@@ -116,7 +116,8 @@ class Recorder(QObject):
         super().__init__()
         self.events: list[tuple[str, tuple]] = []
         for name in SIGNALS:
-            getattr(w, name).connect(getattr(self, f"_on_{name}"))
+            if hasattr(w, name):                 # a signal this worker has: one it lacks is a missing feature, not a setup error
+                getattr(w, name).connect(getattr(self, f"_on_{name}"))
 
     def args(self, name: str) -> list[tuple]:
         return [arguments for signal, arguments in self.events if signal == name]

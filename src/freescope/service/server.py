@@ -1035,6 +1035,7 @@ class ScopeService:
         self._meter_only(conn)
         command, reply = h.get("command"), h.get("reply")
         timeout_s, retry = h.get("timeout_s"), h.get("retry_rejected", False)
+        single = h.get("single_resend", False)
         if payload or "command_hex" in h:
             raise DsoError("fluke_exchange takes a text command only, no raw bytes")
         if not isinstance(command, str) or not FLUKE_COMMAND.fullmatch(command):
@@ -1048,8 +1049,10 @@ class ScopeService:
             raise DsoError(f"fluke_exchange: timeout_s must be more than 0 and at most {_MAX_TIMEOUT_S}")
         if not isinstance(retry, bool):
             raise DsoError("fluke_exchange: retry_rejected must be true or false")
+        if not isinstance(single, bool):
+            raise DsoError("fluke_exchange: single_resend must be true or false")
         data = self._meter_op(conn, lambda link: link.exchange(command, Reply[reply], timeout_s=timeout_s,
-                                                               retry_rejected=retry))
+                                                               retry_rejected=retry, single_resend=single))
         return _OK, data
 
     def _op_fluke_program_setup(self, conn: _Conn, h: dict, payload: bytes):

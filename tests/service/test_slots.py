@@ -436,6 +436,17 @@ def test_fluke_exchange_binary_reply_and_optional_fields(rig):
     assert data == b""
 
 
+def test_fluke_exchange_forwards_single_resend_to_the_link(rig):
+    """The service route carries the stop download's own retry policy to the serial link: one resend after ESC."""
+    f = rig.fluke()
+    ok(exchange(f, "IS"))
+    rig.port.reject_next = [1]
+    escapes = rig.port.escapes
+    _, data = ok(exchange(f, "IS", single_resend=True))
+    assert data == b"13416"
+    assert rig.port.escapes == escapes + 1
+
+
 def test_fluke_identity(rig):
     f = rig.fluke()
     reply, _ = ok(fcall(f, {"op": "fluke_identity"}))
@@ -472,7 +483,7 @@ def test_connection_is_still_usable_after_refused_exchanges(rig):
     {"reply": "line"}, {"reply": "HEX"}, {"reply": None},
     {"timeout_s": 0}, {"timeout_s": -1}, {"timeout_s": 120.001}, {"timeout_s": True}, {"timeout_s": "5"},
     {"timeout_s": math.nan}, {"timeout_s": math.inf},
-    {"retry_rejected": "yes"},
+    {"retry_rejected": "yes"}, {"single_resend": "yes"}, {"single_resend": 1},
 ])
 def test_exchange_refuses_bad_arguments(rig, bad):
     f = rig.fluke()

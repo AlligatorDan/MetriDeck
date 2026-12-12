@@ -90,12 +90,14 @@ class ServiceFlukeLink(FlukeLink):
         return self._identity
 
     def exchange(self, command: str | bytes, reply: Reply, *, timeout_s: float | None = None,
-                 retry_rejected: bool = False) -> bytes:
+                 retry_rejected: bool = False, single_resend: bool = False) -> bytes:
         """As `SerialLink.exchange`, for a text command. Raw bytes reach a meter only as a setup block."""
         if not isinstance(command, str) or not FLUKE_COMMAND.fullmatch(command):
             raise ValueError(f"not one Fluke command as text: {command!r}")
         request = {"op": "fluke_exchange", "command": command, "reply": reply.name, "timeout_s": timeout_s,
                    "retry_rejected": retry_rejected}
+        if single_resend:
+            request["single_resend"] = True
         return self.transport._request(request, deadline_s=exchange_budget_s(reply, timeout_s))[1]
 
     def program_setup(self, raw: bytes) -> None:

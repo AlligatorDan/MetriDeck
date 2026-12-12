@@ -145,7 +145,7 @@ class FlukeLink(Protocol):
     identity: str
 
     def exchange(self, command: str | bytes, reply: Reply, *, timeout_s: float | None = None,
-                 retry_rejected: bool = False) -> bytes: ...
+                 retry_rejected: bool = False, single_resend: bool = False) -> bytes: ...
 
     def program_setup(self, raw: bytes) -> None: ...
 
@@ -430,14 +430,16 @@ class SerialLink:
     # ---- transactions -----------------------------------------------------------------------------
 
     def exchange(self, command: str | bytes, reply: Reply, *, timeout_s: float | None = None,
-                 retry_rejected: bool = False) -> bytes:
+                 retry_rejected: bool = False, single_resend: bool = False) -> bytes:
         """Send one command and return its reply without the acknowledge. A `str` gets its CR here;
-        `bytes` are sent as given. `retry_rejected` resends up to three times after acknowledge 1, 3 or 4."""
+        `bytes` are sent as given. `retry_rejected` resends up to three times after acknowledge 1, 3 or 4.
+        `single_resend` is the other policy: after acknowledge 1 or silence, ESC and then one resend, and no more
+        (the 199C's authorised stop-recording download, which the generic retry would resend up to three times)."""
         if isinstance(command, str):
             name, wire = command, command.encode("ascii") + b"\r"
         else:
             name, wire = command.rstrip(b"\r").decode("ascii", "replace"), command
-        return self._transact(name, wire, reply, timeout_s, retry_rejected)
+        return self._transact(name, wire, reply, timeout_s, retry_rejected, single_resend=single_resend)
 
     def program_setup(self, raw: bytes) -> None:
         """PS: send a setup block exactly as given (it ends in its own CR) and let the meter settle."""
@@ -519,12 +521,15 @@ class SerialLink:
             log.warning("%s: resync failed: %s", self._who, e)
 
     def _transact(self, name: str, wire: bytes, reply: Reply, timeout_s: float | None = None,
-                  retry_rejected: bool = False, retry_unanswered: bool | None = None) -> bytes:
+                  retry_rejected: bool = False, retry_unanswered: bool | None = None,
+                  single_resend: bool = False) -> bytes:
         """`retry_rejected`: resend after acknowledge 1, 3 or 4. `retry_unanswered` (default: the same):
         also resend, after ESC, when no acknowledge comes within 2 s. Seen on the bench: the meter now and
         then misses part of a command (it then waits for the rest, or refuses it glued to the next one)."""
         if timeout_s is None:
             timeout_s = _SCREEN_DEADLINE_S if reply is Reply.SCREEN else _REPLY_DEADLINE_S
+        if single_resend:
+            retry_rejected, retry_unanswered = False, True      # its own policy, below
         if retry_unanswered is None:
             retry_unanswered = retry_rejected
         self._reply_kind, self._reply_acked, self._reply_started = reply, False, False
@@ -535,10 +540,12 @@ class SerialLink:
         try:
             deadline = time.monotonic() + timeout_s
             ack = self._send_or_none(wire, deadline, retry_unanswered, settles)
-            for pause in _RETRY_PAUSES_S if retry_rejected else ():
+            for pause in _RETRY_PAUSES_S[:1] if single_resend else _RETRY_PAUSES_S if retry_rejected else ():
                 if ack is None:
                     self._abort()               # ESC clears the half command the meter is holding
-                elif ack not in _RETRIED_ACKS:
+                elif single_resend and ack == 1:
+                    self._abort()               # the one resend of a stop download goes after ESC on either trigger
+                elif ack not in _RETRIED_ACKS or single_resend:
                     break
                 time.sleep(pause)
                 self._port.reset_input_buffer()

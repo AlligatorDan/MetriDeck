@@ -74,6 +74,7 @@ class StubFlukeWorker(QObject):
     settings_write_failed = Signal(str, int, object)    # the terminal outcome of a failed write (R7-7, R7-8):
                                                 # the message and the write's id
     write_blocked = Signal(str)
+    readings_stale = Signal(str)            # the display changed during the read: the readings stay, marked stale
     settings_paused = Signal(str)           # the settings wait while a 199C's TrendPlot records
 
     def __init__(self, instrument: InstrumentConfig | str = "fluke123") -> None:
@@ -2641,3 +2642,65 @@ def test_later_matching_snapshot_does_not_flash_green(qtbot, library):
     worker.settings.emit({**SETTINGS_199C, "A coupling": "AC"})     # a later snapshot now equal to the ask
     assert combo.currentText() == "AC"
     assert combo.styleSheet() == ""                                 # nothing flashes, green or amber
+
+
+# ---- readings that did not come: stale, never fresh (Task 9 fix round 1) ------------------------------------
+
+def _stale_colour(panel: FlukePanel):
+    item = next(panel.readings_table.item(row, column)
+                for row in range(panel.readings_table.rowCount())
+                for column in range(1, panel.readings_table.columnCount())
+                if panel.readings_table.item(row, column) is not None
+                and panel.readings_table.item(row, column).text())
+    return item.data(Qt.ForegroundRole)
+
+
+def test_a_stale_event_dims_the_readings_and_the_next_good_read_clears_it(qtbot, library):
+    """M1: the display changed during a read - the numbers stay, marked stale, with the reason shown - and the next
+    successful read clears both."""
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    shown = panel.reading_values()
+    assert _stale_colour(panel) is None
+    worker.readings_stale.emit("The meter's display changed during the read; Refresh again")
+    assert panel.reading_values() == shown                           # kept
+    assert _stale_colour(panel) is not None                          # and marked
+    assert panel.paused_label.text() == "The meter's display changed during the read; Refresh again"
+    assert not panel.paused_label.isHidden()
+    worker.readings.emit({"A.main": 9.0, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    assert _stale_colour(panel) is None and panel.paused_label.isHidden()
+    assert panel.reading_values() != shown
+
+
+def test_a_malformed_123_reading_leaves_no_old_numbers_under_a_fresh_time(qtbot, library, tmp_path):
+    """I2, end to end: the 123 simulator answers a good Refresh, then a reading it cannot parse. Settings come
+    first in a Refresh and stamp the header; the error is shown, the old numbers are marked stale, and the header
+    says when they were really read."""
+    from freescope.instruments.fluke import sim123
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    link = sim123.fake_link(mode="scope")
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    worker = FlukeWorker(FLUKE, connect=lambda *a, **kw: meter, captures_dir=tmp_path).start()
+    panel = FlukePanel(FLUKE, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    try:
+        with qtbot.waitSignal(worker.done, timeout=20000):
+            panel.refresh_button.click()
+        until(qtbot, lambda: not panel._busy)
+        good = panel.reading_values()
+        good_time = panel._read_at              # the last thing a Refresh reads is the numbers
+        assert any(good.values()) and good_time is not None and panel.last_failure is None
+        assert _stale_colour(panel) is None
+        port.replies["QM 11"] = b"not a reading\r"
+        with qtbot.waitSignal(worker.failed, timeout=20000):
+            panel.refresh_button.click()
+        until(qtbot, lambda: panel.last_failure is not None and not panel._busy)
+        assert "unreadable reading" in panel.last_failure
+        assert panel.reading_values() == good                        # nothing new was published
+        assert _stale_colour(panel) is not None                      # and the old numbers say they are old
+        assert f"{good_time:%H:%M:%S}" in panel.read_at_label.text() and "failed" in panel.read_at_label.text()
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()

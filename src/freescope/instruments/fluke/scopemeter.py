@@ -1412,9 +1412,9 @@ class FlukeScopeMeter:
         come between them; on a direct link nothing else can. The request itself is sent once: a refused or unanswered
         one is reported, never resent, because a resend would be a second request the check did not see. The link
         resends only when `retry_rejected` is set (`SerialLink._transact`), and the guard turns that off - except for
-        `allow_stop`, a download the caller has said may end the recording, which keeps the link's retry (a refusal,
-        or silence answered with ESC, is followed by a resend): there is no check for the resend to outrun, and the
-        recording is already ended. Nothing else passes `allow_stop`. What remains is the front
+        `allow_stop`, a download the caller has said may end the recording, which gets exactly one resend after ESC
+        (acknowledge 1 or silence; `single_resend`): there is no check for the resend to outrun, and the recording is
+        already ended. Nothing else passes `allow_stop`. What remains is the front
         panel, which can start a recording between the check and the request: `hold()` makes the gap as small as the
         transport allows, and it cannot close it."""
         if not self.profile.queries_stop_recording:
@@ -1424,7 +1424,10 @@ class FlukeScopeMeter:
                 self._check_not_recording(command)
             # The one resend there is: a download the caller authorised to end the recording. The check is skipped for
             # it, so there is nothing a resend could outrun, and the recording is already ended by the first request.
-            return self._link.exchange(command, reply, retry_rejected=retry_rejected and allow_stop)
+            # Its own policy, not the generic one: ESC, then one resend, after acknowledge 1 or silence.
+            if allow_stop:
+                return self._link.exchange(command, reply, single_resend=True)
+            return self._link.exchange(command, reply, retry_rejected=False)
 
     def _do(self, command: str) -> None:
         self._link.exchange(command, Reply.ACK)

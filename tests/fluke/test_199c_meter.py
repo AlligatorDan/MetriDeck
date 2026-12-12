@@ -86,16 +86,51 @@ def test_trend_with_stop_recording_downloads_r1_and_ends_the_recording():
     assert port.stopped_by.startswith("QW 11")
 
 
+def _with_escapes_logged(port):
+    """The port's log, with each ESC it hears put in order among the commands."""
+    stop = port._stop
+
+    def logged_stop():
+        port.log.append("ESC")
+        stop()
+
+    port._stop = logged_stop
+
+
+def _qw_and_escapes(port):
+    return [line for line in port.log if line.startswith("QW") or line == "ESC"]
+
+
 def test_stop_recording_download_retries_once():
-    """The one download the caller authorised to end the recording is read-only, so a refusal that is only the meter
-    being busy (acknowledge 1) is answered as the other read-only queries are: the request goes again, once the link
-    has waited. The recording is ended by the first QW either way, so nothing more is put at risk."""
+    """The one download the caller authorised to end the recording gets one resend, after ESC, when the meter
+    refuses it (acknowledge 1). The first QW ended the recording already, so nothing more is put at risk."""
     meter, port = recording_meter()
+    _with_escapes_logged(port)
     port.reject_next = [1]                           # the first QW of the download is refused
     record = meter.trend("R1", stop_recording=True)
     assert len(record.minimum) == 1825
-    assert [line for line in port.log if line.startswith("QW")] == ["QW 11", "QW 11"]      # refused, then sent again
+    assert _qw_and_escapes(port) == ["QW 11", "ESC", "QW 11"]      # exactly two QWs, ESC before the resend
     assert port.stopped_by.startswith("QW 11")
+
+
+def test_stop_recording_download_retries_once_after_silence():
+    meter, port = recording_meter()
+    _with_escapes_logged(port)
+    port._deaf = True                                # the meter hears the QW and says nothing until ESC
+    record = meter.trend("R1", stop_recording=True)
+    assert len(record.minimum) == 1825
+    assert _qw_and_escapes(port) == ["QW 11", "ESC", "QW 11"]
+
+
+@pytest.mark.parametrize("failures", [[1, 1], ["silent", 1]], ids=["refused-twice", "silent-then-refused"])
+def test_a_second_failure_ends_the_stop_download_with_an_error(failures):
+    meter, port = recording_meter()
+    _with_escapes_logged(port)
+    port._deaf = failures[0] == "silent"
+    port.reject_next = [1, 1] if failures[0] == 1 else [1]
+    with pytest.raises(FlukeRejected):
+        meter.trend("R1", stop_recording=True)
+    assert _qw_and_escapes(port) == ["QW 11", "ESC", "QW 11"]      # never a third QW
 
 
 def test_trend_with_stop_recording_downloads_r2_in_hertz():
