@@ -434,8 +434,6 @@ class FlukePanel(QWidget):
             self.worker.settings_written.connect(self._on_settings_written)
         if hasattr(self.worker, "writing"):             # a settings write is running (ruling R7-5): the form
             self.worker.writing.connect(self._on_writing)   # stays usable, the meter's other actions do not
-        if hasattr(self.worker, "settings_write_readback"):   # a mismatch's own read-back, before its failure (F6)
-            self.worker.settings_write_readback.connect(self._on_settings_write_readback)
         if hasattr(self.worker, "settings_write_failed"):   # a failed write's own terminal outcome (R7-7)
             self.worker.settings_write_failed.connect(self._on_settings_write_failed)
         if hasattr(self.worker, "set_settings"):
@@ -838,30 +836,28 @@ class FlukePanel(QWidget):
         """Passive mirror of the worker's `writing` signal; dispatch and gating use `_inflight` (R7-8)."""
         self._writing = bool(on)
 
-    @Slot(dict, int)
-    def _on_settings_write_readback(self, readback: dict, write_id: int) -> None:
-        """What the meter actually has for a setting whose write failed its read-back (final review finding 6):
-        the worker says it just before the write's failure, so the field shows it and flashes amber from the
-        failed write itself - with no refresh. The field is then settled: a later snapshot that happens to
-        equal the value asked for flashes nothing."""
-        if write_id != self._inflight or self.settings_form is None:
-            return
-        got = {str(name): str(value) for name, value in dict(readback).items() if str(name) in self.form_controls}
-        sent = {name: value for name, value in self._sent_settings.items() if name in got}
-        if not got:
-            return
-        self._show_form_values({**self._settings, **got}, sent, dict(self._sent_widgets))
-        self._sent_settings = {n: v for n, v in self._sent_settings.items() if n not in got}
-        self._sent_widgets = {n: w for n, w in self._sent_widgets.items() if n not in got}
+    def _settle_mismatch(self, mismatch: dict) -> None:
+        """A verified read-back mismatch, from the failed write itself (final review finding 6): the field shows
+        what the meter actually has and flashes amber with no refresh. Every mismatched setting is then settled
+        - even one with no decoded value - so a later snapshot equal to the value asked for flashes nothing."""
+        names = [str(n) for n in mismatch.get("settings", ())]
+        got = {str(n): str(v) for n, v in dict(mismatch.get("readback", {})).items() if str(n) in self.form_controls}
+        if got and self.settings_form is not None:
+            sent = {n: v for n, v in self._sent_settings.items() if n in got}
+            self._show_form_values({**self._settings, **got}, sent, dict(self._sent_widgets))
+        self._sent_settings = {n: v for n, v in self._sent_settings.items() if n not in names}
+        self._sent_widgets = {n: w for n, w in self._sent_widgets.items() if n not in names}
 
-    @Slot(str, int)
-    def _on_settings_write_failed(self, why: str, write_id: int) -> None:
+    @Slot(str, int, object)
+    def _on_settings_write_failed(self, why: str, write_id: int, mismatch: object = None) -> None:
         """A settings write went wrong: the write's own terminal outcome (R7-7, R7-8). Stale/duplicate
         ids are ignored; otherwise pending intents are dropped, the message is pinned over 'Working…'
         through the recovery read, and a fresh read is requested."""
         if write_id != self._inflight:
             return
         self._inflight = None
+        if isinstance(mismatch, dict):
+            self._settle_mismatch(mismatch)
         self._pending_settings.clear()
         # Finding 6: what the write sent stays as mismatch context - the recovery read flashes the fields
         # it touched amber where the meter's value differs - and is consumed when that read lands.
@@ -1710,8 +1706,7 @@ class FlukePanel(QWidget):
                 if isinstance(widget, QComboBox) and widget.isEditable():
                     widget.setEditText(MISSING)
                 elif isinstance(widget, QComboBox):
-                    self._drop_display_only(widget)
-                    widget.setCurrentIndex(-1)
+                    self._show_display_only(widget, MISSING)    # the marker is visible; the control stays gated
                 else:
                     widget.setText(MISSING)
                 widget.shown = MISSING
@@ -1738,6 +1733,8 @@ class FlukePanel(QWidget):
                 elif name in ("A position", "B position", "Trigger position"):
                     self._set_step(widget, float(Decimal(value.removesuffix(" div").strip())))
                 elif name == "Trigger level":
+                    # a present value that does not decode ("unknown (...)") is shown before any volts conversion
+                    divs = Decimal(value.removesuffix(" div").strip())
                     if volts is None:
                         # I3: no source input, no volts to show - the field is blank, and greyed with it
                         widget.setCurrentIndex(-1)
@@ -1745,7 +1742,6 @@ class FlukePanel(QWidget):
                     else:
                         # finding 3: the model's own reference - the 123's divisions run from screen
                         # centre, so the source's position comes out of the volts
-                        divs = Decimal(value.removesuffix(" div").strip())
                         shown = self._level_volts(divs, volts, self._settings.get("Trigger source", "A"))
                         self._set_step(widget, float(shown))
             except (ValueError, ArithmeticError):
@@ -1770,6 +1766,18 @@ class FlukePanel(QWidget):
                 combo.removeItem(i)
         combo.setProperty("meter_has_tip", None)
 
+    def _show_display_only(self, combo, text: str) -> None:
+        """`text` as the choice combo's current text without making it a choice: an item that is greyed and not
+        selectable, marked so the next repaint takes it away."""
+        self._drop_display_only(combo)
+        combo.addItem(text)
+        i = combo.count() - 1
+        combo.setItemData(i, True, DISPLAY_ONLY_ROLE)
+        item = combo.model().item(i)
+        if item is not None:
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+        combo.setCurrentIndex(i)
+
     def _set_combo(self, combo, text: str) -> None:
         self._drop_display_only(combo)
         i = combo.findText(text)
@@ -1781,13 +1789,7 @@ class FlukePanel(QWidget):
             # Finding 5: a read-back value this form does not offer is shown as the combo's current text -
             # a display-only item, greyed and not selectable, so it is never a pick and never a stale pick
             # left on screen - with a tip saying what the meter has. It is rebuilt on every repaint.
-            combo.addItem(text)
-            i = combo.count() - 1
-            combo.setItemData(i, True, DISPLAY_ONLY_ROLE)
-            item = combo.model().item(i)
-            if item is not None:
-                item.setFlags(Qt.ItemFlag.NoItemFlags)
-            combo.setCurrentIndex(i)
+            self._show_display_only(combo, text)
             tip = f"the meter has {text}, which this form does not offer"
             combo.setProperty("meter_has_tip", tip)
             combo.setToolTip(tip)

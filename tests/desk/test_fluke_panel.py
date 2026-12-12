@@ -71,10 +71,9 @@ class StubFlukeWorker(QObject):
     released = Signal()
     writable = Signal(dict)
     settings_written = Signal(dict, str, int)   # the read-back, the backup path and the write's id (R7-8)
-    settings_write_failed = Signal(str, int)    # the terminal outcome of a failed write (R7-7, R7-8):
+    settings_write_failed = Signal(str, int, object)    # the terminal outcome of a failed write (R7-7, R7-8):
                                                 # the message and the write's id
     write_blocked = Signal(str)
-    settings_write_readback = Signal(dict, int)   # a mismatch's own read-back, before its failure (F6)
     settings_paused = Signal(str)           # the settings wait while a 199C's TrendPlot records
 
     def __init__(self, instrument: InstrumentConfig | str = "fluke123") -> None:
@@ -1550,7 +1549,7 @@ def test_failed_write_drops_pending_and_shows_meter_state(qtbot, library):
     pick(panel.form_controls["B coupling"], "AC")             # the write that is running
     pick(panel.form_controls["A coupling"], "AC")             # a pick merged into `_pending`
     worker.settings_write_failed.emit("B coupling (node 20) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)", 1)   # R7-7: the write's own outcome
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1, None)   # R7-7: the write's own outcome
     assert "backup: C:\\bk\\s.fluke-setup" in panel.status_row.label.text()
     until(qtbot, lambda: "refresh" in worker.calls)           # a fresh read of the meter is asked for
     worker.settings.emit(dict(SETTINGS_199C))                 # the meter's own state answers
@@ -1911,7 +1910,7 @@ def test_a_failed_write_keeps_its_words_through_the_recovery_read(qtbot, library
     pick(panel.form_controls["B coupling"], "AC")
     pick(panel.form_controls["A coupling"], "AC")
     worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)", 1)
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1, None)
     assert panel.status_row.label.text() == ("A coupling (node 10) did not read back as written "
                                              "(backup: C:\\bk\\s.fluke-setup)")
     until(qtbot, lambda: "refresh" in worker.calls)
@@ -1934,7 +1933,7 @@ def test_a_failed_write_flashes_the_touched_field_amber_on_the_recovery_read(qtb
     pick(panel.form_controls["A coupling"], "AC")               # the write that is running
     worker.settings_values = dict(SETTINGS_199C)                # what the recovery read answers with
     worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)", 1)
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1, None)
     until(qtbot, lambda: "refresh" in worker.calls)
     worker.settings.emit(dict(SETTINGS_199C))                   # the recovery read: the meter kept DC
     assert panel.form_controls["A coupling"].currentText() == "DC"       # the meter's value, not the pick
@@ -1952,7 +1951,7 @@ def test_edits_wait_for_a_fresh_snapshot_after_a_failed_write(qtbot, library):
     panel, worker = build_199c(qtbot, library)
     pick(panel.form_controls["A coupling"], "AC")
     worker.settings_write_failed.emit("write outcome uncertain (the link dropped); "
-                                      "backup: C:\\bk\\s.fluke-setup", 1)
+                                      "backup: C:\\bk\\s.fluke-setup", 1, None)
     assert not panel.form_controls["A coupling"].isEnabled()    # edits gated until the fresh read
     worker.failed.emit("Refresh failed (a read timed out)")     # the recovery read itself fails
     assert not panel.form_controls["A coupling"].isEnabled()    # ... and stays disabled
@@ -1969,7 +1968,7 @@ def test_a_missing_key_blanks_its_field_until_the_value_arrives(qtbot, library):
     assert panel.form_controls["A coupling"].currentText() == "DC"
     worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "A coupling"})
     combo = panel.form_controls["A coupling"]
-    assert combo.currentIndex() == -1                 # blank, not the stale "DC"
+    assert combo.currentText() == MISSING             # the marker, not the stale "DC"
     assert not combo.isEnabled()
     worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "Timebase"})
     tb = panel.form_controls["Timebase"]
@@ -1977,7 +1976,8 @@ def test_a_missing_key_blanks_its_field_until_the_value_arrives(qtbot, library):
     assert not tb.isEnabled()
     worker.settings.emit(dict(SETTINGS_199C))         # the values arrive again
     assert tb.currentText() != MISSING and tb.isEnabled()
-    assert combo.currentIndex() >= 0 and combo.isEnabled()
+    assert combo.currentText() == "DC" and combo.isEnabled()
+    assert combo.findText(MISSING) == -1              # the marker item is gone with the value
 
 
 def test_123_trigger_position_row_is_disabled_with_a_reason(qtbot, library):
@@ -2211,7 +2211,7 @@ def test_stale_and_duplicate_write_outcomes_are_ignored(qtbot, library):
     assert panel._inflight == 1
     # Stale/wrong id outcomes are ignored
     worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 99)
-    worker.settings_write_failed.emit("stale failure", 99)
+    worker.settings_write_failed.emit("stale failure", 99, None)
     assert panel._inflight == 1
     assert len([c for c in worker.calls if c.startswith("set_settings")]) == 1
     assert panel.status_row.label.text() != "stale failure"
@@ -2561,25 +2561,68 @@ def _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails: boo
     return panel, worker
 
 
-def test_readback_mismatch_flashes_amber_without_refresh(qtbot, library, tmp_path):
+@pytest.mark.parametrize("name, ask", [("Timebase", "200us"), ("A coupling", "AC")])
+def test_readback_mismatch_flashes_amber_without_refresh(qtbot, library, tmp_path, name, ask):
     """F6: the amber flash comes from the failed write's own read-back. The recovery refresh fails, yet the
     field still shows the meter's value and flashes amber, and the failure text and backup path stay."""
     from freescope.desk import setup_form
     panel, worker = _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails=True)
     try:
-        combo = panel.form_controls["A coupling"]
-        assert combo.currentText() == "DC"
-        pick(combo, "AC")
-        until(qtbot, lambda: "did not read back" in panel.status_row.label.text(), timeout=30000)
-        assert combo.styleSheet() == setup_form._DIFF_STYLE             # amber from the failed write itself
-        assert "you asked for AC" in combo.toolTip()
-        assert combo.currentText() == "DC"                              # the meter's value, not the pick
-        until(qtbot, lambda: "the recovery read failed" in (panel._failure or "") or not panel._busy, timeout=30000)
-        assert "backup:" in panel.status_row.label.text() or "backup" in (panel._write_failure or "")
+        widget = panel.form_controls[name]
+        before = widget.currentText()
+        if name == "Timebase":
+            widget.setEditText(ask)
+            widget.lineEdit().editingFinished.emit()
+        else:
+            pick(widget, ask)
+        until(qtbot, lambda: "the recovery read failed" in panel.status_row.label.text() + (panel._failure or ""),
+              timeout=30000)
+        backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
+        assert len(backups) == 1
+        text = panel.status_row.label.text()
         assert "did not read back" in (panel._write_failure or "")
-        assert combo.styleSheet() == setup_form._DIFF_STYLE
+        assert str(backups[0]) in (panel._write_failure or "") and str(backups[0]) in text
+        assert widget.currentText() == before                          # the meter's value, not the ask
+        flashed = widget.lineEdit() if widget.isEditable() else widget    # a step field flashes its line
+        assert flashed.styleSheet() == setup_form._DIFF_STYLE
     finally:
         worker.shutdown(10.0)
+
+
+def test_a_mismatch_without_a_decoded_value_does_not_flash_green_later(qtbot, library):
+    """Review I2: a mismatch that names its setting but carries no decoded value settles that field; a later
+    recovery snapshot equal to the value asked for flashes nothing."""
+    panel, worker = build_199c(qtbot, library)
+    combo = panel.form_controls["A coupling"]
+    pick(combo, "AC")
+    worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1,
+                                      {"settings": ["A coupling"], "readback": {}})
+    assert "did not read back" in panel.status_row.label.text()      # the terminal slot took the failure
+    assert panel._sent_settings == {}                               # the mismatched field is settled
+    until(qtbot, lambda: "refresh" in worker.calls)
+    worker.settings.emit({**SETTINGS_199C, "A coupling": "AC"})
+    assert combo.currentText() == "AC"
+    assert combo.styleSheet() == ""
+
+
+def test_trigger_level_unknown_shows_even_without_a_usable_source(qtbot, library):
+    """Review I3: a decoded 'unknown (...)' Trigger level is shown whatever the source is (Ext has no volts
+    per division), and the field stays gated by the existing rules."""
+    panel, worker = build_199c(qtbot, library)
+    level = panel.form_controls["Trigger level"]
+    worker.settings.emit({**SETTINGS_199C, "Trigger source": "Ext", "Trigger level": "unknown (0x01)"})
+    assert level.currentText() == "unknown (0x01)"
+    assert not level.isEnabled()
+
+
+def test_a_missing_trigger_mode_shows_the_unavailable_marker(qtbot, library):
+    """Review I4: a choice the read-back has no value for shows the en dash marker and stays disabled."""
+    from freescope.desk.fluke_panel import MISSING
+    panel, worker = build_199c(qtbot, library)
+    worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "Trigger mode"})
+    sweep = panel.form_controls["Trigger mode"]
+    assert sweep.currentText() == MISSING and not sweep.isEnabled()
 
 
 def test_later_matching_snapshot_does_not_flash_green(qtbot, library):
@@ -2589,9 +2632,9 @@ def test_later_matching_snapshot_does_not_flash_green(qtbot, library):
     panel, worker = build_199c(qtbot, library)
     combo = panel.form_controls["A coupling"]
     pick(combo, "AC")
-    worker.settings_write_readback.emit({"A coupling": "DC"}, 1)
     worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)", 1)
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1,
+                                      {"settings": ["A coupling"], "readback": {"A coupling": "DC"}})
     assert combo.styleSheet() == setup_form._DIFF_STYLE
     combo.setStyleSheet("")                                         # the amber has run its course
     until(qtbot, lambda: "refresh" in worker.calls)

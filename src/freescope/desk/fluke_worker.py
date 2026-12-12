@@ -241,13 +241,11 @@ class FlukeWorker(QObject):
                                              # model with a writable table (`{}` for one without)
     settings_written = Signal(dict, str, int)   # the settings read back after `set_settings`, the backup path
                                                 # and the write's id (ruling R7-8)
-    settings_write_failed = Signal(str, int)    # the terminal outcome of a failed `set_settings` (rulings R7-7,
-                                                # R7-8): the message and the write's id, said once per write,
-                                                # an aborted or never-sent write included
+    settings_write_failed = Signal(str, int, object)    # the terminal outcome of a failed `set_settings` (rulings R7-7,
+                                                # R7-8): the message, the write's id and - for a read-back mismatch -
+                                                # {"settings": [names], "readback": {name: decoded value}}, else None;
+                                                # said once per write, an aborted or never-sent write included
     write_blocked = Signal(str)              # why writes are refused now ("" when they are allowed), on Refresh
-    settings_write_readback = Signal(dict, int)  # a read-back mismatch's own value: {setting: decoded read-back}
-                                                # and the write's id, said just before its `settings_write_failed`
-                                                # (final review finding 6), so the form can flash from it
 
     _release_timer_stop = Signal(int)
 
@@ -574,7 +572,7 @@ class FlukeWorker(QObject):
             if write:
                 # R7-11: terminal write outcomes are never suppressed, even during shutdown.
                 self.settings_write_failed.emit(
-                    "the write was not sent: the worker is closing", write_id)
+                    "the write was not sent: the worker is closing", write_id, None)
             return None
         self._job_seq += 1
         job = self._job_seq
@@ -679,7 +677,7 @@ class FlukeWorker(QObject):
                 except Exception:  # noqa: BLE001
                     pass
             self.settings_write_failed.emit(
-                "the write was not sent: an override ended the wait for the meter", write_id)
+                "the write was not sent: an override ended the wait for the meter", write_id, None)
             return
         # The takeover and outage recovery runs on the original exception, stopping or not (R7-15).
         if isinstance(e, Preempted):        # another FreeScope took the meter for good
@@ -691,12 +689,15 @@ class FlukeWorker(QObject):
         # One wording rule for every exit, the same whether or not the worker is stopping (R7-15 / N8).
         if backup is None:
             # No backup: the write never started, so nothing may have reached the meter.
-            self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id)
+            self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id, None)
             return
         reason = _write_reason(e)
-        if isinstance(e, SetReadbackError) and e.readback is not None:
-            # Finding 6: what the meter actually has, from the failed write itself - no refresh needed
-            self.settings_write_readback.emit({e.setting: e.readback}, write_id)
+        mismatch = None
+        if isinstance(e, SetReadbackError):
+            # Finding 6: the setting that failed its read-back, and what the meter actually has when the
+            # post-write setup decoded it, from the failed write itself - no refresh needed
+            mismatch = {"settings": [e.setting],
+                        "readback": {e.setting: e.readback} if e.readback is not None else {}}
         if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
             text = reason                   # the meter answered definitely: keep its own words
         else:
@@ -705,7 +706,7 @@ class FlukeWorker(QObject):
             text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
         if str(backup) not in text:         # I4: the path, not the word "backup", decides
             text = f"{text}; backup: {backup}"
-        self.settings_write_failed.emit(text, write_id)
+        self.settings_write_failed.emit(text, write_id, mismatch)
 
     def _ctrl_failure(self, e: Exception) -> None:
         if isinstance(e, Cancelled) or self._stopping.is_set():
@@ -931,7 +932,7 @@ class FlukeWorker(QObject):
         says `writing`, never the generic `busy`, so the panel keeps the form enabled through the write."""
         if self._cleaned or self._stopping.is_set():
             self.settings_write_failed.emit(
-                "the write was not sent: the worker is closing", write_id)
+                "the write was not sent: the worker is closing", write_id, None)
             return
 
         def act() -> None:
