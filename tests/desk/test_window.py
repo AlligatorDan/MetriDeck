@@ -227,6 +227,61 @@ def test_an_outside_npz_without_a_sidecar_opens_and_stays_selected(made, qtbot, 
     assert win.analyse_tab.view._math_editable
 
 
+def test_the_page_and_analyse_do_not_share_a_warning_save_record(made, qtbot, monkeypatch):
+    """Re-review Critical (C1 not addressed): a Capture-all save whose metadata write warned leaves
+    a bare .npz the page's MathKeeper holds. With the listing held back, Analyse's first row must
+    not be that same object: Analyse adding M2 and storing an analysis on it must not advance the
+    keeper's baseline in place, so the page's next edit is refused by the compare-and-swap and the
+    sidecar keeps M2 and its analysis."""
+    from freescope.desk import library as library_mod
+    from freescope.desk.library import reload
+
+    win, w, cfg = made
+    win.worker.status_changed.emit(GREEN)
+    win.lister.wait()                                         # the listing that started at construction lands
+    monkeypatch.setattr(win.lister, "refresh", lambda: None)  # no listing from here on: held back
+
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = win.library.save_capture(make_capture(), name="warned", settings={}, math=[],
+                                      group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    cap = warned.load_capture()
+    task = object()
+    win.capture_tab.math_keeper.begin(task, cap)              # the page's save holds the record...
+    win.capture_tab.math_keeper.saved(task, warned, cap, True)
+    win.capture_tab.capture_saved.emit(warned)                # ...and reports it, as capture_tab does
+
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    combo = win.analyse_tab.capture_combo
+    row = combo.itemData(0)
+    assert row is not None and row.npz == warned.npz
+    assert combo.model().item(0).isEnabled()
+
+    m2 = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    win.library.set_math(row, [m2], expected_math=[])         # Analyse adds M2 (the disk held no math)...
+    win.library.add_analysis(row, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    assert warned.math == []                                  # ...and stores an analysis on it: the
+    assert warned.analyses == []                              # keeper's record never advances (shared: RED)
+
+    m1 = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    win.capture_tab.view.set_math([m1])                       # the page adds M1...
+    win.capture_tab.view.math_changed.emit([m1])
+    said = json.loads(warned.sidecar.read_text(encoding="utf-8"))
+    assert said["math"] == [m2]                               # RED: the page replaced Analyse's math
+    assert [e["channel"] for e in reload(warned).analyses] == ["M2"]
+    assert "Math not saved" in win.capture_tab.error_label.text()
+    assert win.capture_tab.math_keeper._conflicted is warned
+
+
 def test_dark_by_default(made):
     win, w, cfg = made
     assert QApplication.instance().palette().color(QPalette.Window).lightness() < 80

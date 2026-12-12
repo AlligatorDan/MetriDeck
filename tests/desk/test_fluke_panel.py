@@ -1464,25 +1464,69 @@ def test_two_page_edits_in_a_row_both_land(qtbot, library, tmp_path):
     assert device_math.get(FLUKE.id) == [SUB, add]
 
 
-def test_after_a_refusal_the_page_stops_rewriting_until_it_shows_another_capture(qtbot, library, tmp_path):
-    """R-A2: on MathChangedError the keeper marks the capture: a further page edit still updates
-    the device's setup but leaves the record alone; `show()` of another capture clears the mark,
-    and the new capture's math is written again."""
+def test_after_a_refusal_the_page_stops_rewriting_until_it_shows_another_capture(qtbot, library, tmp_path, monkeypatch):
+    """R-A2 + re-review round 2: on MathChangedError the keeper marks the capture: a further page
+    edit still updates the device's setup but leaves the record alone - no second `set_math` call
+    at all, not a refused retry (the disk math stays divergent, so a retry would look the same
+    from the disk alone). `show()` of another capture clears the mark, and the new capture's math
+    is written again."""
     from freescope.desk.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     record, = capture_and_wait(qtbot, panel, library, 1)
     other = reload(record)                                     # Analyse's own instance of the record
     library.set_math(other, [MUL, M2_DEF], expected_math=[MUL])    # Analyse adds M2
+    calls = []
+    real_set_math = library.set_math
+
+    def counting(rec, math, **kw):
+        calls.append(list(math))
+        return real_set_math(rec, math, **kw)
+
+    monkeypatch.setattr(library, "set_math", counting)
     edit_math(panel, [SUB])                                    # refused: the disk's math changed in Analyse
+    assert calls == [[SUB]]                                    # the refused write was the only call
     assert sidecar_math(record) == [MUL, M2_DEF]
     edit_math(panel, [SUB, M2_DEF])                            # a further edit: the record is left alone...
+    assert calls == [[SUB]]                                    # ...and no second call is made at all
     assert sidecar_math(record) == [MUL, M2_DEF]               # ...but the device's setup still updates
     assert device_math.get(FLUKE.id) == [SUB, M2_DEF]
     second = library.save_capture(make_capture(freq=2000), name="Second", settings={})
     panel.math_keeper.show(second.load_capture(), second)      # another capture on show: the mark is gone
     edit_math(panel, [SUB])
+    assert calls == [[SUB], [SUB]]                             # the mark is cleared: written again
     assert sidecar_math(second) == [SUB]
+    assert device_math.get(FLUKE.id) == [SUB]
+
+
+def test_a_save_whose_metadata_write_failed_is_not_a_false_conflict(qtbot, library, tmp_path, monkeypatch):
+    """Re-review round 2 (R-A7): a Capture-all save whose metadata write warned keeps a record
+    whose math was never written. The next page edit compares against what the disk holds ([] - no
+    sidecar), not against that unwritten math: the edit lands, and the keeper is not marked."""
+    from freescope.desk import library as library_mod
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    cap = make_capture()
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = library.save_capture(cap, name="warned", settings={}, math=[MUL],
+                                  group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    task = object()
+    panel.math_keeper.begin(task, cap)                         # the save's report: the keeper holds it
+    panel.math_keeper.saved(task, warned, cap, True)
+    edit_math(panel, [SUB])                                    # the next page edit
+    assert warned.sidecar.exists() and sidecar_math(warned) == [SUB]   # RED: a false conflict, nothing written
+    assert panel.math_keeper._conflicted is None
+    assert "Math not saved" not in panel.status_row.label.text()
     assert device_math.get(FLUKE.id) == [SUB]
 
 

@@ -626,6 +626,18 @@ def test_set_math_tracks_expected_existence(tmp_path):
     assert lib.list_captures()[0].math == [MUL]
 
 
+def test_the_bare_cache_does_not_share_its_lists(tmp_path):
+    """Re-review round 2 (R-A6): the listing's bare cache must not share its mutable lists with the
+    records it hands out - a write on one read must not advance the next read of the same bare .npz."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="bare", settings={}, math=[MUL])
+    rec.sidecar.unlink()
+    a, b = lib.list_captures()[0], lib.list_captures()[0]      # the same bare cache entry, two reads
+    lib.set_math(a, [MUL], expected_math=[])
+    assert b.math == []                                         # RED: the cache's list advanced in place
+    assert lib.list_captures()[0].math == [MUL]                 # the disk's truth: the written sidecar
+
+
 def test_a_rewrite_between_the_stamp_and_the_read_is_not_labelled_current(tmp_path, monkeypatch):
     """Review fix 2 (Critical): the sidecar stamp is taken BEFORE the bytes are read. A rewrite
     landing in that gap must not label the old bytes with the new file's stamp - the freshness

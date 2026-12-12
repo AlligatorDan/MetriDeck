@@ -268,13 +268,16 @@ def _record_for(npz: Path, bare_cache: dict | None = None) -> CaptureRecord:
         pass
     hit = bare_cache.get(npz) if bare_cache is not None else None
     if hit is not None and hit[0] == version:
-        return replace(hit[1], channels=list(hit[1].channels))
+        # copies, never the cache's own lists: a write on one read must not advance the next read
+        # of the same bare .npz (final review round 2, R-A6)
+        return replace(hit[1], channels=list(hit[1].channels), math=list(hit[1].math),
+                       analyses=list(hit[1].analyses))
     rec = _from_npz(npz)
     rec._file_version = version
     if bare_cache is None:
         return rec
     bare_cache[npz] = (version, rec)
-    return replace(rec, channels=list(rec.channels))
+    return replace(rec, channels=list(rec.channels), math=list(rec.math), analyses=list(rec.analyses))
 
 
 def reload(rec: CaptureRecord) -> CaptureRecord:
@@ -488,13 +491,20 @@ class Library:
         return _record_for(Path(path))
 
     def _fresh(self, rec: CaptureRecord) -> CaptureRecord:
-        """The record as stored on disk now (callers may hold a stale object). Without a sidecar: `rec`.
-        An unreadable sidecar raises instead: writing over it would wipe the user's entries, name and notes."""
+        """The record as stored on disk now (callers may hold a stale object). Without a sidecar: a
+        fresh read of the .npz alone - the disk holds no math, no analyses, and the caller's own
+        object (with whatever metadata it carries) is never the disk's truth: a save whose metadata
+        write warned or a deleted sidecar must not write its unwritten math back (final review round 2,
+        R-A5). An unreadable sidecar raises instead: writing over it would wipe the user's entries,
+        name and notes."""
         side = rec.sidecar
         if not side.exists():
             if rec.error:
                 raise ValueError(f"{rec.npz} is not a usable capture: {rec.error}")
-            return rec
+            fresh = _from_npz(rec.npz)
+            if fresh.error:
+                raise ValueError(f"{rec.npz} is not a usable capture: {fresh.error}")
+            return replace(fresh, _file_version=rec._file_version)
         for attempt in range(READ_TRIES):
             try:
                 return replace(_parse_sidecar(rec.npz, side.read_bytes()), _file_version=rec._file_version)

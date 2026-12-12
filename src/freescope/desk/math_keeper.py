@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QMessageBox, QWidget
 
 from .analyses import refresh_math_entries
 from .config import DeviceMath
-from .library import MathChangedError, reload as reload_record
+from .library import MathChangedError, reload as reload_record, sidecar_absent
 from .plot import WaveformView
 from .quantities import short_channel_label
 
@@ -152,8 +152,13 @@ class MathKeeper:
     def _rewrite(self, math: list[dict], rec, cap) -> None:
         try:
             name_of = lambda ch: short_channel_label(ch, rec.settings)
+            # The math to compare against: [] when the record's sidecar is confirmed absent - a save
+            # whose metadata write warned left math the disk never held, and a deleted sidecar holds
+            # nothing; the record's own math in those cases was never written and would raise a false
+            # conflict (final review round 2, R-A7). Otherwise the keeper's own baseline.
+            expected = [] if sidecar_absent(rec) else copy.deepcopy(rec.math)
             fresh = self.library.set_math(rec, math,
-                                          expected_math=copy.deepcopy(rec.math),
+                                          expected_math=expected,
                                           refresh=lambda entries: refresh_math_entries(entries, math, cap,
                                                                                        name_of=name_of))
         except MathChangedError:

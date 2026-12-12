@@ -1351,6 +1351,34 @@ def test_a_sidecar_appearing_before_the_first_edit_is_respected(rig, qtbot):
     assert rig.tab.view.math() == [M1_ADD]            # the disk's math is shown
 
 
+def test_a_deleted_sidecar_leaves_no_stale_metadata_in_analyse(rig, tmp_path):
+    """Re-review Important (R-A5 + R-A8): an Opened capture whose JSON is deleted carries no
+    metadata: the row shows the bare .npz (no math), and a physical-channel analysis writes a
+    sidecar without the deleted math - the deleted record's math is never recreated."""
+    import json
+
+    from freescope.desk.library import Library, reload
+
+    outside = Library(tmp_path / "elsewhere")
+    rec = outside.save_capture(make_capture(), name="deleted", settings={}, math=[M1_ADD])
+    assert reload(rec).math == [M1_ADD]
+    rec.sidecar.unlink()                              # the JSON is deleted
+    rig.win._on_open_external(rec)
+    rig.win.lister.wait()
+    rig.idle()
+    combo = rig.tab.capture_combo
+    rows = [i for i in range(combo.count()) if combo.itemData(i) is not None and combo.itemData(i).npz == rec.npz]
+    assert rows, "the opened capture is not in the picker"
+    i = rows[0]
+    assert combo.model().item(i).isEnabled()
+    assert rig.tab.view.math() == []                  # RED: the deleted M1 is still shown
+    rig.tab.select_tool("measurements")
+    rig.run()                                        # a physical-channel analysis
+    raw = json.loads(rec.sidecar.read_text(encoding="utf-8"))
+    assert "math" not in raw                         # RED: the deleted math is recreated
+    assert [e["tool"] for e in raw["analyses"]] == ["measurements"]
+
+
 def test_stale_removal_frees_the_anchor_for_the_next_add(rig):
     """A stale editor removal of an absent id clears the real edit anchor, so the next + Math preset
     add succeeds instead of being rejected as a stale edit."""

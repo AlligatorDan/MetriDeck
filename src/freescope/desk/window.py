@@ -27,7 +27,7 @@ from .analyse_tab import AnalyseTab
 from .capture_tab import CaptureTab
 from .config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
-from .library import CaptureRecord, Library, reload_verified, sidecar_absent
+from .library import CaptureRecord, Library, reload, reload_verified, sidecar_absent
 from .library_tab import LibraryTab
 from .listing import CaptureLister
 from .log_tab import LogTab
@@ -750,8 +750,12 @@ class MainWindow(QMainWindow):
         elif sidecar_absent(record):
             # Confirmed absent (final review I1, R-A4): a save whose metadata write warned left a
             # valid bare .npz - the capture is usable as it is; the listing reads it bare and the
-            # next verified re-read (a sidecar appearing since) takes over from there.
-            self.latest_saved = record
+            # next verified re-read (a sidecar appearing since) takes over from there. Analyse gets
+            # its own fresh .npz-only read, never this record object: the page's MathKeeper holds
+            # it, and a successful Analyse write copies the written math back into the record's math
+            # in place, which would silently advance the keeper's baseline and let a page edit
+            # replace math Analyse added (final review round 2, R-A6).
+            self.latest_saved = reload(record)
             self._save_unverified = None
         else:
             self._save_unverified = record

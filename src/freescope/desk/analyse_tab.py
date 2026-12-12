@@ -19,7 +19,7 @@ import copy
 
 from . import analyses, colours, math_channels as mc
 from . import quantities as qty
-from .library import CaptureRecord, Library, MathChangedError, reload_verified, sidecar_absent, sidecar_current
+from .library import CaptureRecord, Library, MathChangedError, reload, reload_verified, sidecar_absent, sidecar_current
 from .listing import CaptureLister
 from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours
@@ -68,6 +68,17 @@ def _latest_label(rec: CaptureRecord | None) -> str:
     when = _clock(rec.created)
     who = f"{rec.client}, {when}" if rec.client else when
     return f"Latest saved capture – {rec.name} ({who})"
+
+
+def _bare_record(rec: CaptureRecord) -> CaptureRecord:
+    """A record whose sidecar is confirmed absent: the capture is the bare .npz, with no math and no
+    analyses. A record that still carries metadata - math, analyses or a sidecar stamp, read before
+    the sidecar was deleted - is re-read from the .npz alone, so Analyse shows and selects what the
+    disk holds, never the stale record's (final review round 2, R-A8); a record already bare is
+    returned as it is."""
+    if rec.math or rec.analyses or rec._sidecar_version is not None:
+        return reload(rec)
+    return rec
 
 
 class _FreqAxis(pg.AxisItem):
@@ -471,9 +482,11 @@ class AnalyseTab(QWidget):
         for i, (text, rec) in enumerate(entries):
             # A record whose sidecar is confirmed absent (no sidecar file, the .npz readable) is
             # usable like a verified one (final review I1, R-A4); only an unreadable sidecar
-            # disables the row. Absence is checked now, on the file system.
-            if rec is not None and not rec.error and not sidecar_current(rec) and not sidecar_absent(rec):
-                rec = replace(rec, error=SIDECAR_UNVERIFIED)
+            # disables the row. Absence is checked now, on the file system. A stale record whose
+            # sidecar is gone is shown as the bare .npz read, never with metadata the disk no
+            # longer holds (final review round 2, R-A8).
+            if rec is not None and not rec.error and not sidecar_current(rec):
+                rec = _bare_record(rec) if sidecar_absent(rec) else replace(rec, error=SIDECAR_UNVERIFIED)
             combo.addItem(text, rec)
             model.item(i).setEnabled(rec is not None and not rec.error)
             if rec is not None and rec.error:
@@ -528,9 +541,10 @@ class AnalyseTab(QWidget):
             return
         rec = combo.itemData(i) if combo.model().item(i).isEnabled() else None
         # A record with no sidecar (confirmed absent, R-A4) is selected as it is: there is nothing
-        # to verify against, and its writes compare-and-swap from here.
-        if rec is not None and not sidecar_current(rec) and not sidecar_absent(rec):
-            rec = reload_verified(rec)
+        # to verify against, and its writes compare-and-swap from here. A stale record whose
+        # sidecar is gone is selected as the bare .npz read instead (final review round 2, R-A8).
+        if rec is not None and not sidecar_current(rec):
+            rec = _bare_record(rec) if sidecar_absent(rec) else reload_verified(rec)
         if rec is None:
             combo.setCurrentIndex(-1)
             return
