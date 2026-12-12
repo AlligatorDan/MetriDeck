@@ -12,7 +12,6 @@ from datetime import datetime
 from ..units import eng_scale, format_eng, parse_eng
 
 _PEAK = re.compile(r"^(?:peak|h)(\d+)_(hz|amp)$")
-_INT_CHANNEL = re.compile(r"[+-]?[0-9]+")
 
 
 def normalize_channel(ch: object) -> int | None:
@@ -22,9 +21,10 @@ def normalize_channel(ch: object) -> int | None:
     if isinstance(ch, int):
         return ch
     if isinstance(ch, str):
-        s = ch.strip()
-        if _INT_CHANNEL.fullmatch(s):
-            return int(s)
+        try:
+            return int(ch)                  # what int() accepts ("0_1", " 2 "); a huge digit string raises
+        except ValueError:
+            return None
     return None
 
 LABELS = {

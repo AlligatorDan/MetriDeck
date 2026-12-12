@@ -229,3 +229,13 @@ def test_dimensionless_value_has_no_si_prefix():
     assert q.fmt(-0.03101, "") == "-0.03101"
     assert q.fmt(float("nan")) == "–"
     assert q.fmt(float("nan"), "V") == "–"
+
+
+def test_huge_digit_channel_is_invalid_not_fatal():
+    assert q.normalize_channel("1" * 5000) is None
+    assert q.normalize_channel("-" + "9" * 5000) is None
+
+
+def test_underscore_channel_accepted():
+    assert q.normalize_channel("0_1") == 1
+    assert q.normalize_channel(" 2 ") == 2

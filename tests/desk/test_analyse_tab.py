@@ -1328,3 +1328,17 @@ def test_stale_removal_frees_the_anchor_for_the_next_add(rig):
     rig.tab.view.math_bar.add_button.click()                # the next + Math: the preset add succeeds
     assert [d["id"] for d in reload(rec_b).math] == ["M1"]
     assert rig.tab.message_label.isHidden()
+
+
+def test_stored_list_survives_a_huge_digit_channel(rig):
+    """P6: a stored channel of thousands of digits must not abort filling the list."""
+    import json
+
+    rec = rig.save(name="hugech")
+    rec = rig.win.library.add_analysis(rec, {"tool": "stats", "channel": 1, "params": {"kind": "periods", "level": 0.5}})
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [{"tool": "measurements", "channel": "9" * 5000, "params": {}}] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), encoding="utf-8")
+
+    rig.select(rig.win.library.list_captures()[0])
+    assert rig.tab.stored_list.count() == 2
