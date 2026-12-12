@@ -11,11 +11,13 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import socket
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -99,6 +101,11 @@ def _table_change(before: dict[int, ReadingInfo], after: dict[int, ReadingInfo],
     source numbers: a Series II's unless the caller's profile says otherwise."""
     return "; ".join(f"slot {number}: {_slot_difference(before.get(number), after.get(number), sources)}"
                      for number in sorted(set(before) | set(after)) if before.get(number) != after.get(number))
+
+
+_wall_time = time.time      # module-level so tests can inject a fake clock
+_sleep = time.sleep
+_CLOCK_LEAD_S = 0.9         # sync_clock sends WT this long before the second it carries
 
 
 @dataclass(frozen=True)
@@ -1375,15 +1382,30 @@ class FlukeScopeMeter:
             raise ProtocolError(f"Fluke returned an unreadable clock: date {date!r}, time {clock!r}") from e
 
     def sync_clock(self, now: datetime | None = None) -> datetime:
-        """Set the meter's clock to `now` (default: this computer's local time, to the second) and
-        return what it showed before."""
+        """Set the meter's clock to `now` and return what it showed before. With no `now`, set it to this
+        computer's local time: WD first, then wait until 0.9 s before the next whole second and send WT
+        for that second, so the meter is late by about the WT transmission time, not by how long WD took.
+        An explicit `now` is sent as given, with no waiting."""
         with self.hold():
             previous = self.clock()
             if now is None:
-                now = datetime.now()        # taken after the reads above, which take a while
-            self._do(f"WD {now.year},{now.month},{now.day}")
-            self._do(f"WT {now.hour},{now.minute},{now.second}")
+                self._do_date(datetime.fromtimestamp(_wall_time()))
+                t = _wall_time()
+                next_second = math.floor(t) + 1
+                wait = next_second - _CLOCK_LEAD_S - t
+                if wait < 0:                # too late for this second: aim for the one after
+                    next_second += 1
+                    wait += 1.0
+                _sleep(wait)
+                now = datetime.fromtimestamp(next_second)
+                self._do(f"WT {now.hour},{now.minute},{now.second}")
+            else:
+                self._do_date(now)
+                self._do(f"WT {now.hour},{now.minute},{now.second}")
         return previous
+
+    def _do_date(self, now: datetime) -> None:
+        self._do(f"WD {now.year},{now.month},{now.day}")
 
     # ---- transactions -----------------------------------------------------------------------------
 
