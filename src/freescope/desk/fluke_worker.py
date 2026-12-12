@@ -799,10 +799,11 @@ class FlukeWorker(QObject):
         that is recording is seen from IS, so no QM is sent to find that out; the guard in `readings()` still
         answers for a recording that starts between the two. That is a state the meter is in, not a failure: no
         error is raised and nothing is sent to stop it."""
-        if self._stops_recording and _recording_now(meter):
-            self._emit(self.readings_paused, READINGS_PAUSED)
-            return
         try:
+            # the whole acquisition, the recording preflight included: a timeout of that status query is a failed read
+            if self._stops_recording and _recording_now(meter):
+                self._emit(self.readings_paused, READINGS_PAUSED)
+                return
             if meter.reads_slots:
                 # a slot meter says what each slot holds, and its unit, with the values (one acquisition)
                 found = meter.readings_with_sources()

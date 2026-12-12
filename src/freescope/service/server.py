@@ -49,9 +49,10 @@ STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters
 # Not through fluke_exchange: a setup block, the baud rate, the commands the meter must settle after and
 # power off and on. Each has an operation that does the whole job, or is not available through the service.
 _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
-# The read-only queries `fluke_exchange` may resend after ESC under `single_resend`: asking again changes nothing on
-# the meter. Anything else (a setting, a stop, a clock write) would run twice if its acknowledge were lost.
-_READ_ONLY_QUERIES = ("QM", "QW", "QS", "QP", "IS", "ID", "RT", "RD")
+# The one command `fluke_exchange` may resend after ESC under `single_resend`: the authorised stop-recording download
+# (`QW`). The driver's recording guard decides whether a QW may go out at all; the retry does not. Anything else would
+# run twice if its acknowledge were lost, or resend a query the guard did not mean to repeat.
+_SINGLE_RESEND_COMMANDS = ("QW",)
 FEATURES = ["single_resend"]          # what this service's `fluke_exchange` offers beyond protocol 2, said in its hello
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
@@ -1056,9 +1057,9 @@ class ScopeService:
             raise DsoError("fluke_exchange: retry_rejected must be true or false")
         if not isinstance(single, bool):
             raise DsoError("fluke_exchange: single_resend must be true or false")
-        if single and command[:2] not in _READ_ONLY_QUERIES:
-            raise DsoError(f"fluke_exchange: single_resend is only for read-only queries "
-                           f"({', '.join(_READ_ONLY_QUERIES)}), not {command[:2]}")
+        if single and command[:2] not in _SINGLE_RESEND_COMMANDS:
+            raise DsoError(f"fluke_exchange: single_resend is only for the stop-recording download "
+                           f"({', '.join(_SINGLE_RESEND_COMMANDS)}), not {command[:2]}")
         data = self._meter_op(conn, lambda link: link.exchange(command, Reply[reply], timeout_s=timeout_s,
                                                                retry_rejected=retry, single_resend=single))
         return _OK, data

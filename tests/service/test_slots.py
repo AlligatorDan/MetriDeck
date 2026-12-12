@@ -442,14 +442,16 @@ def test_fluke_exchange_forwards_single_resend_to_the_link(rig):
     ok(exchange(f, "IS"))
     rig.port.reject_next = [1]
     escapes = rig.port.escapes
-    _, data = ok(exchange(f, "IS", single_resend=True))
-    assert data == b"13416"
+    _, data = ok(exchange(f, "QW 11", reply="BLOCKS", single_resend=True))
+    assert data.startswith(b"#0")
     assert rig.port.escapes == escapes + 1
 
 
-@pytest.mark.parametrize("command", ["AT", "HO", "WT 1,2,3", "SS 1", "RS 1", "LK", "ST", "PW"])
-def test_single_resend_is_refused_for_anything_but_a_read_only_query(rig, command):
-    """The ESC-and-resend policy would run a state-changing command twice if its acknowledge were lost."""
+@pytest.mark.parametrize("command", ["AT", "HO", "WT 1,2,3", "SS 1", "RS 1", "LK", "ST", "PW",
+                                     "QM 11", "QS", "QP 0,0", "IS", "ID", "RT", "RD"])
+def test_single_resend_is_refused_for_anything_but_the_qw_download(rig, command):
+    """The ESC-and-resend policy is the authorised stop download's alone (QW): a state-changing command would run
+    twice if its acknowledge were lost, and any other query is the guard's business, not the retry's."""
     f = rig.fluke()
     rig.port.reject_next = [1]
     escapes, mark = rig.port.escapes, len(rig.port.log)
