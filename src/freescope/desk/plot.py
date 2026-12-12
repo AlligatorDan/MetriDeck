@@ -165,12 +165,14 @@ def _chunk_band_data(lo_b: np.ndarray, hi_b: np.ndarray, base_offset: int,
     # separator plus, per run, up to four samples and one separator. Counting the runs first keeps
     # the grids only as wide as the chunk needs.
     n_runs = np.zeros(r, dtype=np.int64)
-    run_diff = None
+    m_joint = None
     if mix_idx.size:
-        padded = np.zeros((mix_idx.size, k + 2), dtype=bool)
-        padded[:, 1:-1] = joint[mix_idx]
-        run_diff = np.diff(padded.astype(np.int8), axis=1)   # +1 where a run starts, -1 where it ends
-        n_runs[mix_idx] = (run_diff == 1).sum(axis=1)
+        m_joint = joint[mix_idx]
+        m_starts = m_joint.copy()                     # a run starts where the sample before it is missing
+        m_starts[:, 1:] &= ~m_joint[:, :-1]
+        m_ends = m_joint.copy()                       # a run ends where the sample after it is missing
+        m_ends[:, :-1] &= ~m_joint[:, 1:]
+        n_runs[mix_idx] = m_starts.sum(axis=1)
     width = max(3, 1 + 5 * int(n_runs.max()))
 
     keep = np.zeros((r, width), dtype=bool)
@@ -232,44 +234,62 @@ def _chunk_band_data(lo_b: np.ndarray, hi_b: np.ndarray, base_offset: int,
 
     # ---- mixed blocks: every jointly finite run on its own, all runs at once ----
     if mix_idx.size:
-        rm = mix_idx.size
-        m_lo = lo_b[mix_idx]
-        m_hi = hi_b[mix_idx]
-        m_joint = joint[mix_idx]
         row_starts = base_offset + mix_idx * k
         keep[mix_idx, 0] = ~m_joint[:, 0]                  # the block opens on a missing sample
         t_grid[mix_idx, 0] = row_starts
 
-        # Every run as (row, first column, last column); run_diff is +1 at a run's first sample and -1
-        # at the sample after its last. Runs come out in row-major order, so a run's rank in its row
-        # is its index minus the row's first index.
-        g_row, g_first = np.nonzero(run_diff == 1)
-        g_last = np.nonzero(run_diff == -1)[1] - 1
+        # Every run as (row, first column, last column): the flat positions of the run starts and
+        # ends, in row-major order, so a run's rank in its row is its index minus the row's first.
+        g_row, g_first = np.divmod(np.flatnonzero(m_starts.ravel()), k)
+        g_last = np.divmod(np.flatnonzero(m_ends.ravel()), k)[1]
         n_g = g_row.size
         g_rank = np.arange(n_g) - np.searchsorted(g_row, g_row, side="left")
 
-        # Each run's lowest low and highest high, found over the flat samples of the mixed rows: a
-        # run is one segment of a reduceat, and the samples between runs are masked to +/-inf. The
-        # column is the first sample in the run that attains the extreme.
-        flat_n = rm * k
-        seg_start = g_row * k + g_first                    # flat index of each run's first sample
-        flat_joint = m_joint.ravel()
-        flat_lo = np.where(flat_joint, m_lo.ravel(), np.inf)
-        flat_hi = np.where(flat_joint, m_hi.ravel(), -np.inf)
-        is_start = np.zeros(flat_n, dtype=bool)
-        is_start[seg_start] = True
-        seg = np.maximum(np.cumsum(is_start) - 1, 0)      # the run each flat sample belongs to
-        ids = np.arange(flat_n)
-        lo_min = np.minimum.reduceat(flat_lo, seg_start)
-        hi_max = np.maximum.reduceat(flat_hi, seg_start)
-        lo_at = np.minimum.reduceat(
-            np.where(flat_joint & (flat_lo == lo_min[seg]), ids, flat_n), seg_start)
-        hi_at = np.minimum.reduceat(
-            np.where(flat_joint & (flat_hi == hi_max[seg]), ids, flat_n), seg_start)
+        # Each run's lowest low and highest high over the record's own flat samples, with no copy
+        # of the mixed rows and no per-sample mask: the reduction's segment for a run is exactly
+        # the run's samples - [its first sample, the first sample past its last] - so a missing
+        # sample, NaN or infinite, sits in a discarded gap segment and can never enter a run's
+        # extreme. The run extremes are the reductions at the even segment positions.
+        n = r * k
+        seg_start = mix_idx[g_row] * k + g_first           # full-flat index of each run's first sample
+        seg_end = mix_idx[g_row] * k + g_last + 1          # full-flat index past each run's last
+        bounds = np.empty(2 * n_g, dtype=np.int64)
+        bounds[0::2] = seg_start
+        bounds[1::2] = seg_end
+        if bounds[-1] == n:                                # the last run ends at the record's end:
+            bounds = bounds[:-1]                           # [seg_start, n) is its segment and the
+        flat_lo = lo_b.ravel()                             # dangling end index goes away
+        flat_hi = hi_b.ravel()
+        lo_min = np.fmin.reduceat(flat_lo, bounds)[0::2]
+        hi_max = np.fmax.reduceat(flat_hi, bounds)[0::2]
+
+        # The column is the first sample in the run that attains the extreme. A run whose first
+        # sample already attains it needs no search - and where the envelope is constant that is
+        # every run, so the per-sample expansion is skipped entirely.
+        lo_at = np.empty(n_g, dtype=np.int64)
+        hi_at = np.empty(n_g, dtype=np.int64)
+        seg = None
+        for hits_src, want, out in ((flat_lo, lo_min, lo_at), (flat_hi, hi_max, hi_at)):
+            if (hits_src[seg_start] == want).all():        # every run's first sample attains it
+                out[:] = seg_start
+                continue
+            if seg is None:
+                # A hit only counts where it falls inside its run's own [seg_start, seg_end): the
+                # comparison runs over the samples from the first run's start on, and samples of
+                # fully finite or empty rows - finite but no run's - can never stand in for one.
+                seg = np.repeat(np.arange(n_g), np.diff(np.concatenate((seg_start, [n]))))
+                allowed = (joint & ~row_full[:, None]).ravel()
+                lead = int(seg_start[0])
+            hits = np.flatnonzero((hits_src[lead:] == want[seg]) & allowed[lead:]) + lead
+            run_of_hit = seg[hits - lead]                  # hits are ascending, so they come out
+            first = np.ones(hits.size, dtype=bool)         # run by run; the first of each is the
+            first[1:] = run_of_hit[1:] != run_of_hit[:-1]
+            out[:] = seg_start                             # a run with no hit keeps its first sample
+            out[run_of_hit[first]] = hits[first]
 
         # Each run keeps its first and last sample plus its lowest low and highest high, in time order,
         # deduplicated (a shared column is kept once), so the fill never sees a run out of order.
-        cand = np.sort(np.stack([seg_start, lo_at, hi_at, g_row * k + g_last], axis=1), axis=1)
+        cand = np.sort(np.stack([seg_start, lo_at, hi_at, seg_end - 1], axis=1), axis=1)
         distinct = np.ones(cand.shape, dtype=bool)
         distinct[:, 1:] = cand[:, 1:] != cand[:, :-1]
         n_runs_mix = n_runs[mix_idx]
@@ -279,9 +299,9 @@ def _chunk_band_data(lo_b: np.ndarray, hi_b: np.ndarray, base_offset: int,
             rows = g_row[sel]
             slot = 1 + 5 * g_rank[sel] + j
             keep[mix_idx[rows], slot] = True
-            t_grid[mix_idx[rows], slot] = base_offset + mix_idx[rows] * k + flat % k
-            lo_grid[mix_idx[rows], slot] = m_lo.ravel()[flat]
-            hi_grid[mix_idx[rows], slot] = m_hi.ravel()[flat]
+            t_grid[mix_idx[rows], slot] = base_offset + flat
+            lo_grid[mix_idx[rows], slot] = flat_lo[flat]
+            hi_grid[mix_idx[rows], slot] = flat_hi[flat]
 
         # The separator after each run: the first missing sample past it, kept when another run or the
         # block's own trailing edge follows (so no fill bridges the gap).
