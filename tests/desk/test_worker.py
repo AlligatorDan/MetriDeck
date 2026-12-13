@@ -1021,7 +1021,7 @@ def test_status_changed_still_carries_statusview(qtbot, desk):
     drv.capture.emit(None)
     until(qtbot, lambda: rec.captured, timeout=10000)
     assert rec.views and all(isinstance(v, StatusView) for v in rec.views)
-    assert w.last_view is rec.views[-1]
+    until(qtbot, lambda: w.last_view is rec.views[-1], timeout=1000)
     assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Free")
     until(qtbot, lambda: rec.service_statuses and "instruments" in rec.service_statuses[-1])
     assert w.last_service_status == rec.service_statuses[-1]

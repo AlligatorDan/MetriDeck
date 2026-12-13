@@ -708,9 +708,12 @@ class ScopeWorker(QObject):
             self._fresh_view(scope)
             return True
         if not self._run(probe, busy=False, live=True, quiet=True):
-            if self._scope is None and self._outage is None and self._view is not None \
-                    and self._view.reason == st.SCOPE_DOWN:
-                self._outage = "scope"      # still the same outage (quiet): nothing more is announced
+            if self._scope is None and self._outage is None and self._view is not None:
+                if self._view.reason == st.SCOPE_DOWN:
+                    self._outage = "scope"      # still the same outage (quiet): nothing more is announced
+                elif self._view.reason == st.SERVICE_DOWN:
+                    self._outage = "service"    # service stopped mid-probe: _poll clears it when it is back
+                    self._probe_at = None
             return False
         self._probe_at = None
         return True

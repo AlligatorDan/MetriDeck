@@ -495,14 +495,28 @@ def test_stop_closes_connection_before_hello(make_service):
     s.close()
 
 
-def test_stop_survives_a_locked_endpoint_file(fake_service, tmp_path, caplog):
+def test_stop_survives_a_locked_endpoint_file(fake_service, tmp_path, caplog, monkeypatch):
     """Another process holding service.json open must not stop stop() from finishing (WinError 32)."""
     import logging
+    import os
     import threading
+    from pathlib import Path
 
     service, fake, ep = fake_service
+    target = tmp_path / "service.json"
+    if os.name != "nt":
+        # POSIX permits unlinking an open file; simulate WinError 32 to exercise the same retry-and-warn path.
+        real_unlink = Path.unlink
+
+        def locked_unlink(self, *args, **kwargs):
+            if self == target:
+                raise PermissionError("service.json is held open by another process")
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", locked_unlink)
+
     done = threading.Thread(target=service.stop, daemon=True)
-    with open(tmp_path / "service.json", "rb"), caplog.at_level(logging.WARNING, logger="metrideck.service"):
+    with open(target, "rb"), caplog.at_level(logging.WARNING, logger="metrideck.service"):
         done.start()
         done.join(10)
         assert not done.is_alive()

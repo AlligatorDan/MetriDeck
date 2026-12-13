@@ -478,6 +478,7 @@ class AnalyseTab(QWidget):
             if not opened.error and not sidecar_current(opened):
                 self._opened = opened = reload_verified(opened) or opened
             entries.append((f"Opened – {opened.name}", opened))
+        n_header = len(entries)
         entries += [(f"{r.name}  ({r.created_label})", r) for r in recs]
         for i, (text, rec) in enumerate(entries):
             # A record whose sidecar is confirmed absent (no sidecar file, the .npz readable) is
@@ -486,7 +487,14 @@ class AnalyseTab(QWidget):
             # sidecar is gone is shown as the bare .npz read, never with metadata the disk no
             # longer holds (final review round 2, R-A8).
             if rec is not None and not rec.error and not sidecar_current(rec):
-                rec = _bare_record(rec) if sidecar_absent(rec) else replace(rec, error=SIDECAR_UNVERIFIED)
+                if sidecar_absent(rec):
+                    rec = _bare_record(rec)
+                elif i >= n_header and rec._sidecar_version is not None:
+                    # A verified listing record whose sidecar has since advanced on disk (e.g. a
+                    # concurrent analysis save): re-read it once instead of marking it unverified.
+                    rec = reload_verified(rec) or replace(rec, error=SIDECAR_UNVERIFIED)
+                else:
+                    rec = replace(rec, error=SIDECAR_UNVERIFIED)
             combo.addItem(text, rec)
             model.item(i).setEnabled(rec is not None and not rec.error)
             if rec is not None and rec.error:

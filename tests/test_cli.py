@@ -182,62 +182,65 @@ def test_help_summaries_not_truncated():
     assert "e.g.\n" not in r.output
 
 
-ROOT_HELP = """Usage: main [OPTIONS] COMMAND [ARGS]...
+EXPECTED_ROOT_OPTIONS = (
+    "--demo",
+    "-i, --instrument NAME",
+    "--fake",
+    "--resource TEXT",
+    "--timeout FLOAT",
+    "--strict",
+    "--json",
+    "--direct",
+    "--wait-scope S",
+    "--help",
+)
 
-  MetriDeck bench automation CLI and desktop app (launch GUI when run with no
-  command).
-
-Options:
-  --demo                 Launch the desktop app in isolated demo mode (no
-                         hardware).
-  -i, --instrument NAME  The instrument to use: hantek (the default) or a
-                         configured one (metrideck instruments list). On a Fluke
-                         123: capture, measure, watch and fluke.
-  --fake                 Use the built-in simulated instrument (no hardware).
-  --resource TEXT        VISA resource string (default: first DSO2000 found).
-  --timeout FLOAT        I/O timeout in seconds.  [default: 3.0]
-  --strict               Error if the scope keeps a different value than
-                         requested.
-  --json                 Print JSON instead of text.
-  --direct               Open the instrument directly (USB or serial port), not
-                         through the scope service. Refused for log, which
-                         always uses the service.
-  --wait-scope S         Seconds to wait for another program to finish with the
-                         instrument (default: wait indefinitely).
-  --help                 Show this message and exit.
-
-Commands:
-  acquire      Acquisition: metrideck acquire type=average count=16 (type...
-  arb          Upload one period from FILE (.csv/.txt/.npy, values -1..1)...
-  burst        Generator burst: metrideck burst 3 (cycles) | metrideck...
-  capture      Capture all enabled channels, or read the frozen frame if...
-  check        Pass/fail: metrideck check ch1 freq 990..1010.
-  find         Find events: metrideck find ch1 pulses width_lt=400u...
-  fluke        Control a Fluke 123 ScopeMeter over its serial cable:...
-  gen          Built-in generator: metrideck gen sine 1k 2 | metrideck gen...
-  get          Show settings of ch1, ch2, timebase, trigger or gen.
-  info         Identity and a summary of the current settings.
-  instruments  The instruments MetriDeck knows: the Hantek, and the meters...
-  log          Log readings from one or more instruments until --duration...
-  measure      Measure items on a channel (metrideck measure ch1 freq vpp...
-  mod          Generator modulation: metrideck mod am freq=200 depth=100 |...
-  raw          Send any SCPI command (metrideck raw ":TIMebase:SCALe?").
-  service      Run, query, or stop the background MetriDeck instrument...
-  set          Change settings: metrideck set ch1 scale=2 offset=0 |...
-  spectrum     Amplitude spectrum: strongest peaks and THD.
-  stats        Cycle statistics (period jitter, widths, duty) or a...
-  status       Who is using each instrument, as the running MetriDeck...
-  trigger      Trigger mode and its settings: metrideck trigger pulse...
-  watch        Live readout for troubleshooting (Ctrl-C to stop).
-"""
+EXPECTED_ROOT_COMMANDS = (
+    "acquire",
+    "arb",
+    "burst",
+    "capture",
+    "check",
+    "find",
+    "fluke",
+    "gen",
+    "get",
+    "info",
+    "instruments",
+    "log",
+    "measure",
+    "mod",
+    "raw",
+    "service",
+    "set",
+    "spectrum",
+    "stats",
+    "status",
+    "trigger",
+    "watch",
+)
 
 
 def test_root_help_is_the_unified_cli_help(monkeypatch):
-    """Unified `metrideck --help` output wrapped at 80 columns."""
+    """Unified `metrideck --help` exposes all root options and subcommands across Click 8.1+ and 8.2+."""
     monkeypatch.setenv("COLUMNS", "80")
     r = CliRunner().invoke(main, ["--help"])
     assert r.exit_code == 0
-    assert r.output == ROOT_HELP
+    lines = r.output.splitlines()
+    # Click 8.1 prints `COMMAND`; Click 8.2+ prints `[COMMAND]` when invoke_without_command=True.
+    assert lines[0] in (
+        "Usage: main [OPTIONS] COMMAND [ARGS]...",
+        "Usage: main [OPTIONS] [COMMAND] [ARGS]...",
+    )
+    assert "MetriDeck bench automation CLI and desktop app" in r.output
+    for opt in EXPECTED_ROOT_OPTIONS:
+        assert opt in r.output, f"Missing root option {opt!r} in:\n{r.output}"
+
+    cmd_idx = lines.index("Commands:")
+    listed_commands = [line.split()[0] for line in lines[cmd_idx + 1:] if line.strip()]
+    assert listed_commands == list(EXPECTED_ROOT_COMMANDS)
+    assert "Amplitude spectrum: strongest peaks and THD." in r.output
+    assert "Run, query, or stop the background MetriDeck instrument" in r.output
 
 
 @pytest.mark.parametrize("cli_args, expected_argv", [

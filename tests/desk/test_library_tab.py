@@ -484,39 +484,67 @@ def test_logs_are_listed_by_when_they_happened(rig):
     assert legacy.name.startswith("2026-11-18_093015")      # its bare face, read as this machine's clock
 
 
-def test_one_impossible_date_does_not_take_the_log_listing_down(rig):
+def test_one_impossible_date_does_not_take_the_log_listing_down(rig, monkeypatch):
     """A legacy sidecar can hold a date this platform cannot place: `9999-12-31T23:59:59` parses as a time,
-    and asking this machine's clock what offset that face had refuses it - year 1 the same way, at the other
+    and asking Windows's clock what offset that face had refuses it - year 1 the same way, at the other
     end. One such file used to end the listing, so a folder with one old sidecar in it showed no logs at all.
     An unusable time sorts last, as an unreadable one already did, and the logs beside it are still listed.
 
     "Last" has to mean last, though. A log from before this machine's clock counts from zero has a negative
     instant, and a fallback of zero - the epoch - put every unreadable date ahead of it: a 1969 recording
     listed below a sidecar holding a date no clock can mean."""
+    def _platform_rejects(iso: str) -> bool:
+        try:
+            datetime.fromisoformat(iso).astimezone().timestamp()
+            return False
+        except (OSError, OverflowError):
+            return True
+
     write_log(rig.cfg.logs_dir, "Ordinary", 2, started=datetime(2026, 11, 18, 9, 30, 15))
     write_log(rig.cfg.logs_dir, "Before the epoch", 2,
               started=datetime(1969, 12, 31, 0, 0, tzinfo=timezone.utc))
-    for name, started in (("Far future", "9999-12-31T23:59:59"), ("Year one", "0001-01-01T00:00:00")):
+    for name, started in (
+        ("Far future", "9999-12-31T23:59:59"),
+        ("Year one", "0001-01-01T00:00:00"),
+        ("Unreadable", "not a time"),
+    ):
         path = write_log(rig.cfg.logs_dir, name, 2, started=datetime(2026, 11, 18, 9, 30, 15))
         sidecar = path.with_suffix(".json")
         data = json.loads(sidecar.read_text(encoding="utf-8"))
         data["started"] = started                       # as a sidecar from an older program left it
         sidecar.write_text(json.dumps(data), encoding="utf-8")
 
-    assert lt.log_sort_key("9999-12-31T23:59:59") == lt.log_sort_key("not a time")
-    assert lt.log_sort_key("0001-01-01T00:00:00") == lt.log_sort_key("not a time")
     epoch = lt.log_sort_key("1969-12-31T00:00:00+00:00")
     assert epoch < lt.log_sort_key("2026-11-18T09:30:15"), "a pre-epoch instant did not sort before this one"
     assert lt.log_sort_key("not a time") < epoch, "an unreadable date sorted ahead of a valid one"
 
+    rejects_future = _platform_rejects("9999-12-31T23:59:59")
+    rejects_year1 = _platform_rejects("0001-01-01T00:00:00")
+    if rejects_future:
+        assert lt.log_sort_key("9999-12-31T23:59:59") == lt.log_sort_key("not a time")
+    if rejects_year1:
+        assert lt.log_sort_key("0001-01-01T00:00:00") == lt.log_sort_key("not a time")
+
     rig.tab.refresh()
     t = rig.tab.logs_table
     listed = [t.item(r, 1).text() for r in range(t.rowCount())]
-    assert set(listed) == {"Ordinary", "Before the epoch", "Far future", "Year one"}, \
+    assert set(listed) == {"Ordinary", "Before the epoch", "Far future", "Year one", "Unreadable"}, \
         "one bad sidecar ended the whole listing"
-    assert listed[0] == "Ordinary", "the log with a date this machine cannot place sorted first"
-    assert listed[1] == "Before the epoch", "a recording from before this clock counts from zero sorted last"
-    assert set(listed[2:]) == {"Far future", "Year one"}
+    assert listed.index("Ordinary") < listed.index("Before the epoch")
+    assert listed.index("Before the epoch") < listed.index("Unreadable"), \
+        "a recording from before this clock counts from zero sorted after an unreadable date"
+    if rejects_future and rejects_year1:
+        assert listed[0] == "Ordinary", "the log with a date this machine cannot place sorted first"
+        assert listed[1] == "Before the epoch", "a recording from before this clock counts from zero sorted last"
+        assert set(listed[2:]) == {"Far future", "Year one", "Unreadable"}
+    else:
+        # On 64-bit POSIX where glibc accepts year 1 and year 9999, still verify OSError fallback directly.
+        class _RefusingDatetime(datetime):
+            def astimezone(self, tz=None):
+                raise OSError("platform clock refused year")
+
+        monkeypatch.setattr(lt, "datetime", _RefusingDatetime)
+        assert lt.log_sort_key("9999-12-31T23:59:59") == float("-inf")
 
 
 def test_a_logged_waveform_names_the_folder_its_log_is_really_in(rig):
