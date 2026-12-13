@@ -1530,6 +1530,98 @@ def test_a_save_whose_metadata_write_failed_is_not_a_false_conflict(qtbot, libra
     assert device_math.get(FLUKE.id) == [SUB]
 
 
+def test_the_page_keeps_its_own_baseline_when_the_shared_record_moves(qtbot, library, tmp_path, monkeypatch):
+    """Re-review round 3 (R-A9): the keeper's baseline is its own deep copy, taken when the page
+    shows the record - not the record's math, which any other holder of the record object can
+    advance in place. A warned save's record, mutated by Analyse's write and the disk changed
+    behind the page: the page's edit is still refused by the compare-and-swap, and the sidecar
+    keeps the math and the analysis stored on it since."""
+    from freescope.desk import library as library_mod
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: []})
+    cap = make_capture()
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = library.save_capture(cap, name="warned", settings={}, math=[],
+                                  group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    task = object()
+    panel.math_keeper.begin(task, cap)
+    panel.math_keeper.saved(task, warned, cap, True)       # the page shows the record: the baseline is [] (no sidecar)
+
+    # another holder of the record: Analyse writes M2 to the disk and advances the record's math
+    # in place - what `Library.set_math` does to the record it writes through (library.py:591).
+    library.set_math(warned, [M2_DEF], expected_math=[])
+    library.add_analysis(warned, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    assert warned.math == [M2_DEF]                         # the record object moved under the page...
+
+    edit_math(panel, [MUL])                                # ...the page adds M1: refused by the keeper's own baseline
+    assert sidecar_math(warned) == [M2_DEF]                # the sidecar keeps M2...
+    assert [e["channel"] for e in reload(warned).analyses] == ["M2"]   # ...and its analysis
+    assert panel.math_keeper._conflicted is warned
+    assert panel.status_row.label.text().startswith("Math not saved to ")
+    assert device_math.get(FLUKE.id) == [MUL]              # the device's setup still changed
+
+
+def test_a_later_write_recovers_the_save_settings_and_the_report_shows_them(qtbot, library, tmp_path, monkeypatch):
+    """Re-review round 3 (New Breakage, Important): a Capture-all save whose metadata write warned
+    keeps its name, settings and client; a later page edit writes them to the sidecar (R-A10), and
+    the Report for the capture shows the save's channel labels - not CH1/CH2 - and its setup."""
+    from freescope.desk import library as library_mod, report
+    from freescope.desk.library import reload
+
+    openpyxl = pytest.importorskip("openpyxl")
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    cap = make_capture()
+    settings = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                "Serial port": "COM6"}
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = library.save_capture(cap, name="warned run", settings=settings, math=[MUL],
+                                  group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    task = object()
+    panel.math_keeper.begin(task, cap)
+    panel.math_keeper.saved(task, warned, cap, True)
+    edit_math(panel, [SUB])                                # the next page edit writes the sidecar
+    assert warned.sidecar.exists() and sidecar_math(warned) == [SUB]
+    raw = json.loads(warned.sidecar.read_text(encoding="utf-8"))
+    assert raw["name"] == "warned run"                     # RED: the file stem; the settings never written
+    assert raw["settings"] == settings
+    assert raw["client"] == "FreeScope"
+    assert panel.math_keeper._conflicted is None
+    assert "Math not saved" not in panel.status_row.label.text()
+
+    rec = reload(warned)                                   # read back through the Report's own path
+    out = report.export_report([rec], name="warned", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=datetime(2026, 11, 18, 14, 32))
+    wb = openpyxl.load_workbook(next(out.glob("*.xlsx")))
+    try:
+        txt = "\n".join(str(c.value) for ws in wb for row in ws.iter_rows() for c in row if c.value is not None)
+        assert "warned run" in txt                         # the save's name
+        assert "Meter setup" in txt                        # the save's settings, not "(no settings...)"
+        assert "CH1" not in txt and "CH2" not in txt       # the save's channel labels: A and B
+    finally:
+        wb.close()
+
+
 # ---- task 7c: the settings form (brief R7-1/R7-2) ------------------------------------------------------------------
 
 FLUKE199C = InstrumentConfig("fluke199c", "fluke199c", "COM9")

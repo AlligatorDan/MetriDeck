@@ -491,12 +491,13 @@ class Library:
         return _record_for(Path(path))
 
     def _fresh(self, rec: CaptureRecord) -> CaptureRecord:
-        """The record as stored on disk now (callers may hold a stale object). Without a sidecar: a
-        fresh read of the .npz alone - the disk holds no math, no analyses, and the caller's own
-        object (with whatever metadata it carries) is never the disk's truth: a save whose metadata
-        write warned or a deleted sidecar must not write its unwritten math back (final review round 2,
-        R-A5). An unreadable sidecar raises instead: writing over it would wipe the user's entries,
-        name and notes."""
+        """The record as stored on disk now (callers may hold a stale object). Without a sidecar: the
+        disk holds no math and no analyses - the record starts from empty lists - but the capture's
+        description is the caller's, copied: a save whose metadata write warned recovers its name,
+        notes, settings and client on the next write instead of the file stem (final review round 3,
+        R-A10). The caller's own object is never the disk's truth: deleted or never-written math and
+        analyses are not written back (R-A5). An unreadable sidecar raises instead: writing over it
+        would wipe the user's entries, name and notes."""
         side = rec.sidecar
         if not side.exists():
             if rec.error:
@@ -504,7 +505,11 @@ class Library:
             fresh = _from_npz(rec.npz)
             if fresh.error:
                 raise ValueError(f"{rec.npz} is not a usable capture: {fresh.error}")
-            return replace(fresh, _file_version=rec._file_version)
+            return replace(fresh, name=rec.name, notes=rec.notes,
+                           settings=dict(rec.settings), client=rec.client,
+                           group=dict(rec.group) if rec.group is not None else None,
+                           hint_group=rec.hint_group, warning=rec.warning,
+                           _file_version=rec._file_version)
         for attempt in range(READ_TRIES):
             try:
                 return replace(_parse_sidecar(rec.npz, side.read_bytes()), _file_version=rec._file_version)

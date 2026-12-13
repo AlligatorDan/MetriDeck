@@ -67,6 +67,9 @@ class MathKeeper:
         self.capture = None                     # the capture shown, in memory (a live frame included)
         self._conflicted = None                 # the record whose math changed elsewhere (Analyse): the page
                                                 # stops rewriting it until the page shows another capture (C1)
+        self._baseline: list[dict] | None = None  # the keeper's own deep copy of the math it believes the shown
+                                                # record's sidecar holds: no other holder of the record object can
+                                                # move it (final review round 3, R-A9)
         self._shown_task = None                 # the save that is writing the shown capture's record
         self._tasks: list = []                  # saves in flight, oldest first
         self._pending: dict = {}                # save task -> the newest edit waiting for its record
@@ -86,6 +89,14 @@ class MathKeeper:
         else:
             self._device_math.set(self.device_id, math)
 
+    # ---- the keeper's own baseline -------------------------------------------------------------------
+    def _baseline_of(self, rec) -> list[dict]:
+        """What the keeper believes `rec`'s sidecar holds: nothing when the sidecar is confirmed absent
+        (a save whose metadata write warned left math the disk never held; a deleted sidecar holds
+        nothing), else a deep copy of the record's math - taken at this moment (final review round 3,
+        R-A9). The copy is the keeper's own: no other holder of the record object can move it."""
+        return [] if sidecar_absent(rec) else copy.deepcopy(rec.math)
+
     # ---- what the page shows and saves ---------------------------------------------------------------
     def begin(self, task, capture) -> None:
         """A save of `capture` has started. If that capture is the one shown, it is the one an edit waits for."""
@@ -99,12 +110,14 @@ class MathKeeper:
             self._shown_task = None             # another capture on show: an edit no longer waits for that save
         self.capture, self.record = capture, record
         self._conflicted = None                 # another capture on show: its math is written again as before
+        self._baseline = None if record is None else self._baseline_of(record)
         if record is not None:
             self._shown_task = None
 
     def forget(self) -> None:
         self.capture = self.record = self._shown_task = None
         self._conflicted = None
+        self._baseline = None
 
     def saved(self, task, record, capture, shown: bool) -> None:
         """A save finished. `shown`: the page now shows this capture because of it; a frame that was already
@@ -119,11 +132,15 @@ class MathKeeper:
                 self.show(capture, record)
             elif record is not None:
                 self.record, self._shown_task = record, None
+                self._baseline = self._baseline_of(record)   # the save's record becomes the shown one
         if record is None:
             return
         target = self._last if displayed else pending
         if target is not None and record.math != target:
-            self._rewrite(target, record, capture)
+            # The expected list: the keeper's own baseline for the shown record; for a held edit no
+            # longer shown, computed from the record itself, at this moment (R-A9).
+            expected = self._baseline if displayed else self._baseline_of(record)
+            self._rewrite(target, record, capture, expected)
 
     # ---- an edit through the math bar ----------------------------------------------------------------
     def _on_changed(self, new: list) -> None:
@@ -145,18 +162,13 @@ class MathKeeper:
         self._store(new)
         if self.record is not None:
             if self.record is not self._conflicted:    # its math changed elsewhere: the page leaves it alone
-                self._rewrite(new, self.record, self.capture)
+                self._rewrite(new, self.record, self.capture, self._baseline)
         elif self._shown_task is not None:
             self._pending[self._shown_task] = new
 
-    def _rewrite(self, math: list[dict], rec, cap) -> None:
+    def _rewrite(self, math: list[dict], rec, cap, expected: list[dict]) -> None:
         try:
             name_of = lambda ch: short_channel_label(ch, rec.settings)
-            # The math to compare against: [] when the record's sidecar is confirmed absent - a save
-            # whose metadata write warned left math the disk never held, and a deleted sidecar holds
-            # nothing; the record's own math in those cases was never written and would raise a false
-            # conflict (final review round 2, R-A7). Otherwise the keeper's own baseline.
-            expected = [] if sidecar_absent(rec) else copy.deepcopy(rec.math)
             fresh = self.library.set_math(rec, math,
                                           expected_math=expected,
                                           refresh=lambda entries: refresh_math_entries(entries, math, cap,
@@ -171,5 +183,7 @@ class MathKeeper:
         except Exception as e:  # noqa: BLE001 - the page says so and keeps the device's setup
             self._report(f"Math not saved to {rec.name}: {e}")
             return
+        if rec is self.record:
+            self._baseline = copy.deepcopy(fresh.math)   # R-A9: the keeper's own baseline advances with its write
         if self._on_rewritten is not None:
             self._on_rewritten(fresh)

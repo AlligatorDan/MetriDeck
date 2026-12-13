@@ -282,6 +282,114 @@ def test_the_page_and_analyse_do_not_share_a_warning_save_record(made, qtbot, mo
     assert win.capture_tab.math_keeper._conflicted is warned
 
 
+def test_the_warned_save_is_not_shared_when_the_window_read_of_it_fails(made, qtbot, monkeypatch):
+    """Re-review round 3 (C1, the variant): the window's read of a warned save fails transiently.
+    The first row must still not be the save's record object - the page's MathKeeper holds it -
+    whatever the read did: Analyse adding M2 and storing an analysis on it must not advance the
+    keeper in place, so the page's next edit is refused and the sidecar keeps M2 and its analysis,
+    the same result as when the read succeeds."""
+    from datetime import datetime
+
+    from freescope.desk import library as library_mod
+    from freescope.desk.library import reload
+
+    win, w, cfg = made
+    win.worker.status_changed.emit(GREEN)
+    win.lister.wait()                                         # the listing that started at construction lands
+    monkeypatch.setattr(win.lister, "refresh", lambda: None)  # no listing from here on: held back
+
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = win.library.save_capture(make_capture(), name="warned", settings={}, math=[],
+                                      group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    cap = warned.load_capture()
+    task = object()
+    win.capture_tab.math_keeper.begin(task, cap)              # the page's save holds the record...
+    win.capture_tab.math_keeper.saved(task, warned, cap, True)
+
+    # the save's read fails transiently: the record read comes back unreadable, as a OneDrive lock
+    # or a busy disk would; once the report lands, reads recover.
+    real_record_for = library_mod._record_for
+    during_report = {"on": False}
+
+    def flaky_record_for(npz, bare_cache=None):
+        if during_report["on"]:
+            return library_mod.CaptureRecord(npz, npz.stem, "", datetime(2026, 1, 1), 0, [], {}, "", [],
+                                             error="OSError: the capture could not be read")
+        return real_record_for(npz, bare_cache)
+
+    monkeypatch.setattr(library_mod, "_record_for", flaky_record_for)
+    during_report["on"] = True
+    win.capture_tab.capture_saved.emit(warned)                # ...and reports it, as capture_tab does: its read fails
+    during_report["on"] = False
+
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    combo = win.analyse_tab.capture_combo
+    row = combo.itemData(0)
+    assert row is not None and row.npz == warned.npz
+    assert combo.model().item(0).isEnabled()
+
+    m2 = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    win.library.set_math(row, [m2], expected_math=[])         # Analyse adds M2 (the disk held no math)...
+    win.library.add_analysis(row, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    assert warned.math == []                                  # ...and stores an analysis on it: the
+    assert warned.analyses == []                              # keeper's record never advances (shared: RED)
+
+    m1 = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    win.capture_tab.view.set_math([m1])                       # the page adds M1...
+    win.capture_tab.view.math_changed.emit([m1])
+    said = json.loads(warned.sidecar.read_text(encoding="utf-8"))
+    assert said["math"] == [m2]                               # RED: the page replaced Analyse's math
+    assert [e["channel"] for e in reload(warned).analyses] == ["M2"]
+    assert "Math not saved" in win.capture_tab.error_label.text()
+    assert win.capture_tab.math_keeper._conflicted is warned
+
+
+def test_the_warned_save_first_analyse_row_keeps_the_save_name(made, qtbot, monkeypatch):
+    """Re-review round 3 (Minor + R-A11): the warned save's first Analyse row shows the save-time
+    name and client, not the timestamped file stem: Analyse's row is an independent copy of the
+    save's record - the same description, no math, no analyses - with no disk read to fail."""
+    from freescope.desk import library as library_mod
+
+    win, w, cfg = made
+    win.worker.status_changed.emit(GREEN)
+    win.lister.wait()                                         # the listing that started at construction lands
+    monkeypatch.setattr(win.lister, "refresh", lambda: None)  # no listing from here on: held back
+
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = win.library.save_capture(make_capture(), name="bench run", settings={}, math=[],
+                                      group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    cap = warned.load_capture()
+    task = object()
+    win.capture_tab.math_keeper.begin(task, cap)
+    win.capture_tab.math_keeper.saved(task, warned, cap, True)
+    win.capture_tab.capture_saved.emit(warned)
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    combo = win.analyse_tab.capture_combo
+    assert combo.itemText(0).startswith("Latest saved capture – bench run (FreeScope, ")
+    assert combo.itemData(0).name == "bench run"              # RED: the timestamped file stem
+    assert combo.model().item(0).isEnabled()
+
+
 def test_dark_by_default(made):
     win, w, cfg = made
     assert QApplication.instance().palette().color(QPalette.Window).lightness() < 80

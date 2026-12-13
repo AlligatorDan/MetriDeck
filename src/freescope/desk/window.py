@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 
+from dataclasses import replace
 from datetime import datetime
 
 from pathlib import Path
@@ -27,7 +28,7 @@ from .analyse_tab import AnalyseTab
 from .capture_tab import CaptureTab
 from .config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
-from .library import CaptureRecord, Library, reload, reload_verified, sidecar_absent
+from .library import CaptureRecord, Library, reload_verified, sidecar_absent
 from .library_tab import LibraryTab
 from .listing import CaptureLister
 from .log_tab import LogTab
@@ -749,13 +750,14 @@ class MainWindow(QMainWindow):
             self._save_unverified = None
         elif sidecar_absent(record):
             # Confirmed absent (final review I1, R-A4): a save whose metadata write warned left a
-            # valid bare .npz - the capture is usable as it is; the listing reads it bare and the
-            # next verified re-read (a sidecar appearing since) takes over from there. Analyse gets
-            # its own fresh .npz-only read, never this record object: the page's MathKeeper holds
-            # it, and a successful Analyse write copies the written math back into the record's math
-            # in place, which would silently advance the keeper's baseline and let a page edit
-            # replace math Analyse added (final review round 2, R-A6).
-            self.latest_saved = reload(record)
+            # valid bare .npz - the capture is usable as it is. Analyse gets an independent copy of
+            # the save's record - the same description, copied lists, no math and no analyses - with
+            # no disk read: it cannot fail, cannot fall back to the caller's object the page's
+            # MathKeeper holds, and the row keeps the save-time name and client (final review round
+            # 3, R-A11). A verified re-read (a sidecar appearing since) takes over on the next listing.
+            self.latest_saved = replace(record, math=[], analyses=[],
+                                        channels=list(record.channels), settings=dict(record.settings),
+                                        group=dict(record.group) if record.group is not None else None)
             self._save_unverified = None
         else:
             self._save_unverified = record
