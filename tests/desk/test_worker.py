@@ -1024,7 +1024,7 @@ def test_status_changed_still_carries_statusview(qtbot, desk):
     until(qtbot, lambda: w.last_view is rec.views[-1], timeout=1000)
     assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Free")
     until(qtbot, lambda: rec.service_statuses and "instruments" in rec.service_statuses[-1])
-    assert w.last_service_status == rec.service_statuses[-1]
+    until(qtbot, lambda: w.last_service_status == rec.service_statuses[-1], timeout=2000)
 
     n = len(rec.service_statuses)
     nb = RemoteTransport.connect(ep, name="notebook", pid=77, share=True)   # follows changes, not just polls

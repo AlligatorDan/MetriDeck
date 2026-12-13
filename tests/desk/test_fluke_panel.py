@@ -764,7 +764,8 @@ def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
     slot_state = rig.meter_status()
     assert slot_state["state"] == "error"
     panel.set_status(slot_state, ME)
-    assert not panel.capture_ab_button.isEnabled() and panel.refresh_button.isEnabled()
+    until(qtbot, lambda: panel.refresh_button.isEnabled(), timeout=5000)
+    assert not panel.capture_ab_button.isEnabled()
 
     rig.bench.failures = []                                # the meter is back; the slot has not noticed
     assert rig.meter_status()["state"] == "error"
@@ -776,7 +777,7 @@ def test_fluke_panel_recovers_after_error(qtbot, real_panel, rig):
     assert after["state"] in ("open", "closed") and after["error"] is None, after
     assert rig.port.opens >= 1 and rig.port2.opens == 0     # only its own meter was ever opened
     panel.set_status(after, ME)
-    assert panel.capture_ab_button.isEnabled()
+    until(qtbot, lambda: panel.capture_ab_button.isEnabled(), timeout=5000)
 
 
 def test_fluke_capture_through_the_service_enters_the_library_once(qtbot, real_panel, rig, library):
