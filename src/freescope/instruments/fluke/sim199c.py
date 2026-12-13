@@ -49,7 +49,7 @@ class FakeFluke199CPort(FakeFluke123Port):
 
     _PS_BUMP_NODES: tuple[int, ...] = ()           # 199C stores a received PS block unchanged
 
-    def __init__(self, *, mode: str = "scope", **port_kwargs: Any):
+    def __init__(self, *, mode: str = "scope", table_changes: int = 0, **port_kwargs: Any):
         if mode not in ("scope", "meter", "trend", "trend_stopped"):
             raise ValueError(f"a simulated 199C is in 'scope', 'meter', 'trend' or 'trend_stopped', not {mode!r}")
         # the 123's constructor reads its own setup for `mode`: start it as a scope and set the 199C's own state
@@ -61,6 +61,8 @@ class FakeFluke199CPort(FakeFluke123Port):
         self.in_hold = False                    # IS bit 256: set by a request that ends a recording, and by HO
         self.stopped_by: str | None = None      # the request whose text ended the recording
         self.stored: dict[int, bytes] = {}      # SS n: the setups held in registers 1 to 15
+        self.table_changes = table_changes      # how many times its display slots move while it is read
+        self._table_queries = 0
 
     # ---- inside the meter --------------------------------------------------------------------------
 
@@ -110,8 +112,9 @@ class FakeFluke199CPort(FakeFluke123Port):
     def _reading(self, argument: str) -> bytes:
         """`QM` (the table), `QM <no>` and `QM 11,21`. Readings other than 11 and 21 are refused (acknowledge 2)."""
         if not argument:
-            return _recorded("qm_table_meter.bin" if self.mode == "meter" else
-                         "qm_table_trend.bin" if self.mode.startswith("trend") else "qm_table_scope.bin")
+            table = _recorded("qm_table_meter.bin" if self.mode == "meter" else
+                              "qm_table_trend.bin" if self.mode.startswith("trend") else "qm_table_scope.bin")
+            return self._moved(table)
         if self.mode == "meter":
             if argument == "11":
                 return _recorded("qm11_meter.bin")
@@ -123,6 +126,18 @@ class FakeFluke199CPort(FakeFluke123Port):
             raise _Rejected(2, 0)
         values = [_recorded(f"qm{number}_scope.bin").rstrip(b"\r") for number in numbers]   # scope values in both
         return b",".join(values) + b"\r"
+
+    def _moved(self, table: bytes) -> bytes:
+        """The slot table, with display slot 21 moved between inputs A and B on the table queries after the
+        first, up to `table_changes` times (back and forth): a meter that changes its displays in the middle of an acquisition (as the
+        Series II simulator's `table_changes`). One change is settled by the retry; three never are."""
+        moves = min(self._table_queries, self.table_changes)
+        self._table_queries += 1
+        if moves % 2 == 0:
+            return table
+        fields = table.rstrip(b"\r").split(b",")
+        fields[fields.index(b"21") + 2] = b"2"          # `no,valid,source,...`: slot 21's source, A (1) to B (2)
+        return b",".join(fields) + b"\r"
 
     def _waveform(self, argument: str) -> bytes:
         """`QW <trace>[,S]`. Only a scope (`QW 10`, `QW 20`) or a TrendPlot (`QW 11`, `QW 21`) trace is answered,

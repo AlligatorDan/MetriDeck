@@ -6,9 +6,29 @@ import time
 
 from PySide6.QtCore import QCoreApplication, QObject, QRunnable, QThreadPool, Signal
 
-from .library import Library
+from .library import Library, capture_fingerprint
 
 log = logging.getLogger("freescope.desk")
+
+
+_FINGERPRINTS: dict[tuple, str] = {}                       # (path, size, mtime_ns) -> fingerprint
+
+
+def _fingerprint(rec) -> str | None:
+    """The record's fingerprint, read once per file version: a refresh does not reread an unchanged file."""
+    try:
+        st = rec.npz.stat()
+    except OSError:
+        return None
+    key = (str(rec.npz), st.st_size, st.st_mtime_ns, rec.created.isoformat())
+    fp = _FINGERPRINTS.get(key)
+    if fp is None:
+        fp = capture_fingerprint(rec.npz, rec.created)
+        if fp is not None:
+            if len(_FINGERPRINTS) > 4096:
+                _FINGERPRINTS.clear()
+            _FINGERPRINTS[key] = fp
+    return fp
 
 
 class _Done(QObject):
@@ -31,26 +51,46 @@ def _group_notes(library: Library, records: list) -> dict:
         if ident not in notes:
             notes[ident] = library.group_manifest(ident)
     if has_bare:
+        # A bare NPZ is matched to a Capture all only as a display hint (`hint_group`, never saved). An entry
+        # with a fingerprint matches only a file with that fingerprint, which is computed only for a record
+        # that could be it (its name or its capture instant is in the manifest), and cached by file version.
+        # An entry without one (an older manifest) matches by filename: a hint, nothing more.
+        by_fp: dict[str, dict] = {}
         by_filename: dict[str, dict] = {}
+        fp_names: set[str] = set()
+        fp_instants: set[str] = set()
         for gid, manifest in library.list_group_manifests().items():
             notes.setdefault(gid, manifest)
             captured = manifest.get("captured")
             if not isinstance(captured, dict):
                 continue
+            prints = manifest.get("captured_fp") or {}
             group_info = {
                 "id": str(manifest.get("id") or gid),
                 "started": str(manifest.get("started") or ""),
                 "instruments": list(manifest.get("instruments") or []),
             }
-            for filename in captured.values():
-                if isinstance(filename, str) and filename:
-                    by_filename[filename] = group_info
-        if by_filename:
-            for rec in records:
-                if getattr(rec, "group", None) is None:
-                    matched = by_filename.get(rec.npz.name)
-                    if matched is not None:
-                        rec.group = dict(matched)
+            for ident, filename in captured.items():
+                if ident in prints:                         # identity expected: only an equal fingerprint
+                    fp = prints[ident]
+                    fp_names.add(str(filename))
+                    if isinstance(fp, str) and fp:
+                        by_fp[fp] = group_info
+                        parts = fp.split("|")
+                        if len(parts) == 3:
+                            fp_instants.add(parts[1])       # null (unknown) matches nothing
+                elif isinstance(filename, str) and filename:
+                    by_filename[filename] = group_info      # legacy entry: a name hint only
+        for rec in records:
+            if getattr(rec, "group", None) is not None:
+                continue
+            matched = None
+            if rec.npz.name in fp_names or rec.created.isoformat() in fp_instants:
+                matched = by_fp.get(_fingerprint(rec) or "")        # unreadable: matches nothing
+            if matched is None:                                     # legacy entries stand on their own
+                matched = by_filename.get(rec.npz.name)
+            if matched is not None:
+                rec.hint_group = dict(matched)
     return notes
 
 

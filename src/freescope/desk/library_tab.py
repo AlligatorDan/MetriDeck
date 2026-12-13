@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFi
                                QVBoxLayout, QWidget)
 
 from .config import DeskConfig
-from .library import CaptureRecord, Library, group_mark, is_log_group
+from .library import CaptureRecord, Library, display_group, group_mark, is_log_group
 from .listing import CaptureLister
 from .quantities import eng, points, short_channel_label
 from .swatch import channels_icon
@@ -189,7 +189,7 @@ def _group_key(rec: CaptureRecord) -> tuple:
     it always did. Every row gets the same shape of key, or the table cannot compare a grouped row with an
     ordinary one."""
     own = rec.created_epoch_seconds
-    group = getattr(rec, "group", None)
+    group = display_group(rec)        # an inferred member sorts with its group, though nothing is stored
     if group is None:
         return (own, "", own)
     try:
@@ -364,7 +364,7 @@ class LibraryTab(QWidget):
     def _group_note(self, rec: CaptureRecord) -> str:
         """The tooltip of a Capture all's row: what became of the whole run. Its manifest came with the
         listing (`CaptureLister.group_notes`), so filling a row reads no file."""
-        group = getattr(rec, "group", None)
+        group = display_group(rec)
         if group is None:
             return ""
         if is_log_group(group):
@@ -404,7 +404,7 @@ class LibraryTab(QWidget):
             for r, rec in enumerate(recs):
                 n = sum(isinstance(e, dict) for e in rec.analyses)
                 tb = _timebase(rec.settings)
-                group = getattr(rec, "group", None)
+                group = display_group(rec)
                 # Time sorts by the group key too: that is what keeps a Capture all's members side by side in
                 # the default (newest first) order, with each row still showing its own capture time.
                 cells = ((rec.created_label, _group_key(rec)),

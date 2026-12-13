@@ -12,18 +12,21 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFormLayout, QHBoxL
                                QListWidget, QListWidgetItem, QPushButton, QSpinBox, QSplitter, QStackedWidget,
                                QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
+from dataclasses import replace
+
 from ..analysis import WINDOWS
 import copy
 
 from . import analyses, colours, math_channels as mc
 from . import quantities as qty
-from .library import CaptureRecord, Library, reload as reload_record
+from .library import CaptureRecord, Library, MathChangedError, reload, reload_verified, sidecar_absent, sidecar_current
 from .listing import CaptureLister
 from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours
 from .swatch import channel_icon, swatch_icon
 
 MIN_SAMPLES = 10
+SIDECAR_UNVERIFIED = "couldn't read - retrying"
 
 
 def _is_math_id(ch: object) -> bool:
@@ -65,6 +68,17 @@ def _latest_label(rec: CaptureRecord | None) -> str:
     when = _clock(rec.created)
     who = f"{rec.client}, {when}" if rec.client else when
     return f"Latest saved capture – {rec.name} ({who})"
+
+
+def _bare_record(rec: CaptureRecord) -> CaptureRecord:
+    """A record whose sidecar is confirmed absent: the capture is the bare .npz, with no math and no
+    analyses. A record that still carries metadata - math, analyses or a sidecar stamp, read before
+    the sidecar was deleted - is re-read from the .npz alone, so Analyse shows and selects what the
+    disk holds, never the stale record's (final review round 2, R-A8); a record already bare is
+    returned as it is."""
+    if rec.math or rec.analyses or rec._sidecar_version is not None:
+        return reload(rec)
+    return rec
 
 
 class _FreqAxis(pg.AxisItem):
@@ -114,13 +128,14 @@ class AnalyseTab(QWidget):
         self._pool.setMaxThreadCount(1)
         self._tasks: set = set()                        # kept alive until they report
         self._cap = None
-        self._math_gen = 0                              # bumped by every saved math edit: older runs are dropped
+        self._math_gen = 0                              # bumped when the shown math definitions change
         self._edit_anchor: tuple | None = None          # (npz, _gen, _math_gen) when the math editor opened
         self._math_last: list[dict] = []                # the shown capture's math, as last saved
         self.confirm = lambda text: ask_remove(self, text)   # overridable: the removal question
         self._gen = 0                                   # bumped on every picker change
         self._srate = None                              # sample rate of the shown result's channel
         self._rec: CaptureRecord | None = None
+        self._record_verified = False
         self.last_result: analyses.AnalysisResult | None = None
         self._events: list = []
         self._aux_channel = 1                           # the channel of the spectrum/histogram shown
@@ -434,10 +449,10 @@ class AnalyseTab(QWidget):
     # ---- picker --------------------------------------------------------------------------------
     def refresh(self) -> None:
         """Rebuild the picker now (with the last listing) and again when a fresh background listing arrives."""
-        self._rebuild(self.lister.records or [])
+        self._rebuild(self.lister.records or [], retry_latest=True)
         self.lister.refresh()
 
-    def _rebuild(self, recs: list) -> None:
+    def _rebuild(self, recs: list, *, retry_latest: bool = False) -> None:
         """The picker: the latest saved capture, an opened record from outside the Library (if any), then the
         library newest first, keeping the selection."""
         shown = self._rec.npz if self._rec else None
@@ -447,19 +462,39 @@ class AnalyseTab(QWidget):
         combo.blockSignals(True)
         combo.clear()
         cur = self._current()
+        if cur is not None and not cur.error:
+            listed = next((r for r in recs if r.npz == cur.npz), None)
+            # Use the listing's read result for both rows. Only a new read can replace an
+            # unverified listing, even if the cached record still matches the file stamp.
+            if not sidecar_current(cur) or (retry_latest and listed is not None and not sidecar_current(listed)):
+                cur = reload_verified(cur) or listed or cur
+            else:
+                cur = listed or cur
         entries = [(_latest_label(cur), cur)]
         opened = self._opened
+        if opened is not None and not opened.npz.exists():
+            self._opened = opened = None     # deleted: its Opened row goes with it
         if opened is not None and all(r.npz != opened.npz for r in recs):
+            if not opened.error and not sidecar_current(opened):
+                self._opened = opened = reload_verified(opened) or opened
             entries.append((f"Opened – {opened.name}", opened))
         entries += [(f"{r.name}  ({r.created_label})", r) for r in recs]
         for i, (text, rec) in enumerate(entries):
+            # A record whose sidecar is confirmed absent (no sidecar file, the .npz readable) is
+            # usable like a verified one (final review I1, R-A4); only an unreadable sidecar
+            # disables the row. Absence is checked now, on the file system. A stale record whose
+            # sidecar is gone is shown as the bare .npz read, never with metadata the disk no
+            # longer holds (final review round 2, R-A8).
+            if rec is not None and not rec.error and not sidecar_current(rec):
+                rec = _bare_record(rec) if sidecar_absent(rec) else replace(rec, error=SIDECAR_UNVERIFIED)
             combo.addItem(text, rec)
-            model.item(i).setEnabled(rec is not None and rec.error is None)
+            model.item(i).setEnabled(rec is not None and not rec.error)
             if rec is not None and rec.error:
                 combo.setItemData(i, rec.error, Qt.ToolTipRole)
+
         def usable(i: int) -> bool:
-            r = entries[i][1]
-            return r is not None and r.npz == keep and not r.error
+            return model.item(i).isEnabled() and combo.itemData(i).npz == keep
+
         # a pinned pick is a Library row, even when row 0 is the same capture
         pick = next((i for i in (range(1, len(entries)) if self._pinned else range(len(entries))) if usable(i)), -1)
         if pick < 0:
@@ -471,8 +506,8 @@ class AnalyseTab(QWidget):
         rec = combo.currentData() if pick >= 0 else None
         if rec is None or rec.npz != shown:
             self._select(rec)
-        elif self._rec is not None and (rec.math != self._rec.math or rec.analyses != self._rec.analyses):
-            self.on_record_changed(rec)
+        elif not self._record_verified or rec.math != self._math_last or rec.analyses != self._rec.analyses:
+            self._apply_verified_record(rec)
 
     def on_capture_saved(self, _rec) -> None:
         self.refresh()
@@ -496,11 +531,28 @@ class AnalyseTab(QWidget):
         self.refresh()
 
     def _select_latest(self) -> None:
-        if self.capture_combo.itemData(0) is not None:      # the new capture is the latest saved one
+        if self.capture_combo.model().item(0).isEnabled():
             self.capture_combo.setCurrentIndex(0)
 
-    def _on_pick(self, _i: int) -> None:
-        self._select(self.capture_combo.currentData())
+    def _on_pick(self, i: int) -> None:
+        combo = self.capture_combo
+        if i < 0:
+            self._select(None)
+            return
+        rec = combo.itemData(i) if combo.model().item(i).isEnabled() else None
+        # A record with no sidecar (confirmed absent, R-A4) is selected as it is: there is nothing
+        # to verify against, and its writes compare-and-swap from here. A stale record whose
+        # sidecar is gone is selected as the bare .npz read instead (final review round 2, R-A8).
+        if rec is not None and not sidecar_current(rec):
+            rec = _bare_record(rec) if sidecar_absent(rec) else reload_verified(rec)
+        if rec is None:
+            combo.setCurrentIndex(-1)
+            return
+        self._select(rec)
+
+    def _set_record_verified(self, verified: bool) -> None:
+        self._record_verified = verified
+        self.view.set_math_editable(verified)
 
     def _on_activated(self, i: int) -> None:
         """Only a person's click pins: a Library row stays put when a capture is saved; row 0 follows saves."""
@@ -521,6 +573,7 @@ class AnalyseTab(QWidget):
         self._apply_units()
         self._fill_stored()
         self._update_run()
+        self._set_record_verified(rec is not None)
 
     def _on_channel(self, _i: int) -> None:
         self.view.set_emphasis(self.channel_combo.currentData())
@@ -689,10 +742,9 @@ class AnalyseTab(QWidget):
                      and task.tool == TAB_TOOLS[self.tool_tabs.currentIndex()])
         stale = task.math_gen != self._math_gen         # the math was edited while it ran
         if stale and _is_math_id(task.channel):
-            if value is not None and value[2] is not None and self._rec is not None                     and self._rec.npz == value[2].npz:
-                self._rec = reload_record(self._rec)    # the run's record predates the edit
-                self._fill_stored()
-                self.record_updated.emit(self._rec)
+            if (value is not None and value[2] is not None and self._rec is not None
+                    and self._rec.npz == value[2].npz):
+                self._refresh_after_run()              # the run's record predates the edit
             return                                      # a result (or failure) of the old definition: dropped
         if error is not None:                           # a bad parameter: nothing ran
             if same_view:
@@ -701,9 +753,7 @@ class AnalyseTab(QWidget):
         result, srate, fresh, record_error = value      # always saved to the record it was run on
         if stale:
             if fresh is not None and self._rec is not None and self._rec.npz == fresh.npz:
-                self._rec = reload_record(self._rec)
-                self._fill_stored()
-                self.record_updated.emit(self._rec)
+                self._refresh_after_run()
             fresh = None
         if fresh is not None:
             if self._rec is not None and self._rec.npz == fresh.npz:
@@ -725,6 +775,14 @@ class AnalyseTab(QWidget):
         else:
             self._on_tool()
         self.analysed.emit(result)
+
+    def _refresh_after_run(self) -> None:
+        fresh = reload_verified(self._rec)
+        if fresh is not None:
+            self._apply_verified_record(fresh)
+            self.record_updated.emit(fresh)
+        else:
+            self._set_record_verified(False)
 
     # ---- results ---------------------------------------------------------------------------------
     def _clear_table(self) -> None:
@@ -824,18 +882,31 @@ class AnalyseTab(QWidget):
 
     def on_record_changed(self, rec: CaptureRecord) -> None:
         """A page rewrote `rec`'s math: keep Analyse in sync when it shows that capture."""
+        opened = self._opened is not None and self._opened.npz == rec.npz
+        shown = self._rec is not None and self._rec.npz == rec.npz
+        if not (opened or shown):
+            return
+        verified = rec if not rec.error and sidecar_current(rec) else reload_verified(rec)
+        if verified is not None:
+            self._apply_verified_record(verified)
+        elif shown:
+            self._set_record_verified(False)
+
+    def _apply_verified_record(self, rec: CaptureRecord) -> None:
         if self._opened is not None and self._opened.npz == rec.npz:
             self._opened = rec
         if self._rec is None or self._rec.npz != rec.npz:
             return
         self._rec = rec
-        self._math_last = copy.deepcopy(list(rec.math))
-        self.view.set_math(self._math_last)
-        self._math_gen += 1
-        self._results = {k: v for k, v in self._results.items() if not (k[0] == rec.npz and _is_math_id(k[1]))}
-        self._fill_channels(self.channel_combo.currentData())
-        self.view.set_emphasis(self.channel_combo.currentData())
-        self._apply_units()
+        if rec.math != self._math_last:
+            self._math_last = copy.deepcopy(list(rec.math))
+            self.view.set_math(self._math_last)
+            self._math_gen += 1
+            self._results = {k: v for k, v in self._results.items() if not (k[0] == rec.npz and _is_math_id(k[1]))}
+            self._fill_channels(self.channel_combo.currentData())
+            self.view.set_emphasis(self.channel_combo.currentData())
+            self._apply_units()
+        self._set_record_verified(True)
         self._fill_stored()
         self._on_tool()
 
@@ -851,14 +922,17 @@ class AnalyseTab(QWidget):
             self.view.set_math(old)
             self._show_error("The capture changed while the math editor was open; nothing was changed.")
             return
-        if rec is None or cap is None:
+        if not self._record_verified or rec is None or cap is None:
             self.view.set_math(old)
             return
         snap = (rec.npz, self._gen, self._math_gen)
         if not confirm_removal(old, new, lambda mid: stored_count(rec, mid), self.confirm):
-            self.view.set_math(old)             # does not emit: nothing is written
+            if (self._rec.npz if self._rec else None, self._gen, self._math_gen) == snap:
+                self.view.set_math(old)            # does not emit: nothing is written
+            # the shown capture changed while the question was open: the No belongs to the capture it
+            # was asked for; the view now shows another capture's math and is left as it is
             return
-        if (self._rec.npz if self._rec else None, self._gen, self._math_gen) != snap:
+        if not self._record_verified or (self._rec.npz if self._rec else None, self._gen, self._math_gen) != snap:
             self.view.set_math(self._math_last)
             self._show_error("The capture changed while the math editor was open; nothing was changed.")
             return
@@ -866,20 +940,29 @@ class AnalyseTab(QWidget):
             name_of = lambda ch: qty.short_channel_label(ch, rec.settings)
             fresh = self.library.set_math(rec, new,
                                           refresh=lambda es: analyses.refresh_math_entries(es, new, cap,
-                                                                                           name_of=name_of))
+                                                                                           name_of=name_of),
+                                          expected_math=old)   # edited from this list, or nothing is written
+        except MathChangedError as e:
+            # The disk's math changed after this edit was made (a pending save's report, a page
+            # edit, another program): nothing was written. Show what the capture holds now - from
+            # a verified read only - and say the edit was not saved: never silently, never
+            # auto-merged, never empty math as if it came from disk (math F1, reviews C1/I1).
+            verified = reload_verified(rec)
+            if verified is not None:
+                self._apply_verified_record(verified)
+                self._show_error(f"Math not saved to {rec.name}: {e}. The math on disk is shown.")
+            else:
+                # Nothing verified to show: the unsaved edit is not shown as if it landed, and the
+                # view stays read-only until a re-read succeeds (review New-A).
+                self.view.set_math(old)
+                self._set_record_verified(False)
+                self._show_error(f"Math not saved to {rec.name}: {e}. Couldn't re-read the capture; try again.")
+            return
         except Exception as e:  # noqa: BLE001
             self.view.set_math(old)
             self._show_error(f"Math not saved to {rec.name}: {e}")
             return
-        self._math_last = new
-        self._math_gen += 1
-        self._rec = fresh
-        self._results = {k: v for k, v in self._results.items() if not (k[0] == fresh.npz and _is_math_id(k[1]))}
-        self._fill_channels(self.channel_combo.currentData())
-        self.view.set_emphasis(self.channel_combo.currentData())
-        self._apply_units()
-        self._fill_stored()
-        self._on_tool()
+        self._apply_verified_record(fresh)
         self.record_updated.emit(fresh)
 
     def apply_theme(self, dark: bool) -> None:

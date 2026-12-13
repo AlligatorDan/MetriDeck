@@ -23,8 +23,9 @@ class UnusableSignal(ValueError):
 
 @dataclass(frozen=True)
 class Event:
-    """One found event. `index` is the sample it starts at; `time` is seconds from the trigger; `width` is its
-    duration in s (0 for instants); `value` is the peak (runts, outside excursions) or the level used."""
+    """One found event. `index` is the sample it starts at, counted from the first sample of the trace as
+    given (non-finite ends included); `time` is seconds from the trigger; `width` is its duration in s
+    (0 for instants); `value` is the peak (runts, outside excursions) or the level used."""
     kind: str
     index: int
     time: float
@@ -34,27 +35,35 @@ class Event:
 
 def trim_nonfinite(volts, trigger_index: int | None = None) -> tuple[np.ndarray, int]:
     """Trim leading and trailing non-finite samples, adjusting `trigger_index` so times stay unchanged."""
+    v, tref, _ = _trim(volts, trigger_index)
+    return v, tref
+
+
+def _trim(volts, trigger_index: int | None = None) -> tuple[np.ndarray, int, int]:
+    """As `trim_nonfinite`, and also the number of leading samples trimmed: an event's `index` counts from
+    the untrimmed trace, so the finders add this offset back before building an `Event`."""
     v = np.asarray(volts, dtype=float)
     tref = _tref(len(v), trigger_index)
     finite = np.isfinite(v)
     if finite.all():
-        return v, tref
+        return v, tref, 0
     if not finite.any():
-        return np.zeros(0, dtype=float), 0
+        return np.zeros(0, dtype=float), 0, 0
     first = int(np.argmax(finite))
     last = len(v) - 1 - int(np.argmax(finite[::-1]))
-    return v[first:last + 1], tref - first
+    return v[first:last + 1], tref - first, first
 
 
-def _contiguous(volts, trigger_index: int | None = None) -> tuple[np.ndarray, int]:
-    """Trim outer non-finite tails and require a gap-free interior signal."""
-    v, tref = trim_nonfinite(volts, trigger_index)
+def _contiguous(volts, trigger_index: int | None = None) -> tuple[np.ndarray, int, int]:
+    """Trim outer non-finite tails and require a gap-free interior signal. Returns the trimmed samples,
+    the trigger reference in trimmed coordinates, and the leading-trim offset."""
+    v, tref, offset = _trim(volts, trigger_index)
     if len(v) == 0:
         raise UnusableSignal("signal has no finite samples")
     if not np.isfinite(v).all():
         raise UnusableSignal("has gaps (division by zero or no data) inside the capture; "
                              "timing, events and Spectrum need a gap-free signal")
-    return v, tref
+    return v, tref, offset
 
 
 # ---------------------------------------------------------------- edges
@@ -102,7 +111,7 @@ def edges(volts, level: float | None = None, hysteresis: float | None = None, *,
     span. `count` is one ADC count in volts: with it, a signal spanning under 3 counts (or an explicit hysteresis
     under 3 counts) raises ValueError, as does a level outside the signal.
     """
-    v, _ = _contiguous(volts)
+    v, _, _ = _contiguous(volts)
     _, hi, lo = _thresholds(v, level, hysteresis, count, min_counts_span)
     return _edges_at(v, hi, lo)
 
@@ -114,21 +123,22 @@ def _edges_at(v: np.ndarray, hi: float, lo: float) -> tuple[np.ndarray, np.ndarr
 
 
 def _edges_and_level(v, level, count, trigger_index: int | None = None):
-    v, tref = _contiguous(v, trigger_index)
+    v, tref, offset = _contiguous(v, trigger_index)
     lvl, hi, lo = _thresholds(v, level, None, count, MIN_COUNTS)
     r, f = _edges_at(v, hi, lo)
-    return v, lvl, r, f, tref
+    return v, lvl, r, f, tref, offset
 
 
 def _tref(n: int, trigger_index: int | None) -> int:
     return n // 2 if trigger_index is None else int(trigger_index)
 
 
-def _events(kind, idx, widths, values, srate, tref) -> list[Event]:
+def _events(kind, idx, widths, values, srate, tref, offset) -> list[Event]:
     idx = np.asarray(idx, dtype=np.int64)
     widths = np.broadcast_to(np.asarray(widths, dtype=float), idx.shape)
     values = np.broadcast_to(np.asarray(values, dtype=float), idx.shape)
     times = (idx - tref) / srate
+    idx = idx + offset                          # the index counts from the untrimmed trace
     return [Event(kind, int(i), float(t), float(w), float(x))
             for i, t, w, x in zip(idx.tolist(), times.tolist(), widths.tolist(), values.tolist())]
 
@@ -158,7 +168,7 @@ def pulses(volts, srate: float, *, trigger_index: int | None = None, polarity: s
         both = [pulses(volts, srate, trigger_index=trigger_index, polarity=p, width_lt=width_lt,
                        width_gt=width_gt, level=level, count=count) for p in ("positive", "negative")]
         return sorted(both[0] + both[1], key=lambda e: e.index)
-    v, lvl, r, f, tref = _edges_and_level(volts, level, count, trigger_index)
+    v, lvl, r, f, tref, offset = _edges_and_level(volts, level, count, trigger_index)
     start, end = (r, f) if polarity == "positive" else (f, r)
     j = np.searchsorted(end, start, side="right")
     ok = j < len(end)
@@ -169,7 +179,7 @@ def pulses(volts, srate: float, *, trigger_index: int | None = None, polarity: s
         keep &= w < width_lt
     if width_gt is not None:
         keep &= w > width_gt
-    return _events("pulse", start[keep], w[keep], lvl, srate, tref)
+    return _events("pulse", start[keep], w[keep], lvl, srate, tref, offset)
 
 
 def gaps(volts, srate: float, *, longer_than: float, trigger_index: int | None = None,
@@ -180,7 +190,7 @@ def gaps(volts, srate: float, *, longer_than: float, trigger_index: int | None =
     unless `include_ends=False`: the record is centred on the trigger, so its ends hold no edges whenever the
     signal's half-period is longer than half the record - a stretch there says nothing about the signal.
     """
-    v, lvl, r, f, tref = _edges_and_level(volts, level, count, trigger_index)
+    v, lvl, r, f, tref, offset = _edges_and_level(volts, level, count, trigger_index)
     e = np.sort(np.concatenate([r, f]))
     bounds = np.concatenate([[0], e, [len(v)]])
     w = np.diff(bounds) / srate
@@ -188,7 +198,7 @@ def gaps(volts, srate: float, *, longer_than: float, trigger_index: int | None =
     if not include_ends:
         keep[0] = False                 # the record's ends are not a dropout between two edges
         keep[-1] = False
-    return _events("gap", bounds[:-1][keep], w[keep], lvl, srate, tref)
+    return _events("gap", bounds[:-1][keep], w[keep], lvl, srate, tref, offset)
 
 
 def _span_check(v: np.ndarray, count: float | None) -> None:
@@ -209,7 +219,7 @@ def runts(volts, srate: float, *, low: float, high: float, polarity: str = "posi
         raise ValueError(f"low ({low:g}) must be below high ({high:g})")
     if polarity not in ("positive", "negative"):
         raise ValueError(f"polarity must be 'positive' or 'negative', not {polarity!r}")
-    v, tref = _contiguous(volts, trigger_index)
+    v, tref, offset = _contiguous(volts, trigger_index)
     _span_check(v, count)
     edge = low if polarity == "positive" else high
     if not v.min() < edge < v.max():
@@ -225,7 +235,7 @@ def runts(volts, srate: float, *, low: float, high: float, polarity: str = "posi
     masked = np.where(mask, v, -np.inf if polarity == "positive" else np.inf)
     peak = (np.maximum.reduceat(masked, s) if polarity == "positive" else np.minimum.reduceat(masked, s))
     bad = peak < high if polarity == "positive" else peak > low
-    return _events("runt", s[bad], (e - s)[bad] / srate, peak[bad], srate, tref)
+    return _events("runt", s[bad], (e - s)[bad] / srate, peak[bad], srate, tref, offset)
 
 
 def outside(volts, srate: float, *, lo: float, hi: float, trigger_index: int | None = None,
@@ -234,14 +244,14 @@ def outside(volts, srate: float, *, lo: float, hi: float, trigger_index: int | N
     With `count`, a signal spanning under 3 ADC counts (no signal) raises UnusableSignal."""
     if not lo < hi:
         raise ValueError(f"lo ({lo:g}) must be below hi ({hi:g})")
-    v, tref = _contiguous(volts, trigger_index)
+    v, tref, offset = _contiguous(volts, trigger_index)
     _span_check(v, count)
     out = []
     for mask, red, fill in ((v > hi, np.maximum, -np.inf), (v < lo, np.minimum, np.inf)):
         s, e = _runs(mask)
         if len(s):
             peak = red.reduceat(np.where(mask, v, fill), s)
-            out += _events("outside", s, (e - s) / srate, peak, srate, tref)
+            out += _events("outside", s, (e - s) / srate, peak, srate, tref, offset)
     return sorted(out, key=lambda ev: ev.index)
 
 
@@ -250,13 +260,13 @@ def period_outliers(volts, srate: float, *, tol: float = 0.02, expected: float |
                     count: float | None = None) -> list[Event]:
     """Cycles (rising edge to rising edge) whose period differs from `expected` (default: the median period)
     by more than `tol` (relative). `width` is the cycle's period."""
-    v, lvl, r, _f, tref = _edges_and_level(volts, level, count, trigger_index)
+    v, lvl, r, _f, tref, offset = _edges_and_level(volts, level, count, trigger_index)
     if len(r) < 2:
         return []
     p = np.diff(r) / srate
     ref = float(np.median(p)) if expected is None else float(expected)
     bad = np.abs(p - ref) > tol * ref
-    return _events("period", r[:-1][bad], p[bad], lvl, srate, tref)
+    return _events("period", r[:-1][bad], p[bad], lvl, srate, tref, offset)
 
 
 # ---------------------------------------------------------------- cycle statistics
@@ -291,7 +301,7 @@ def describe(values) -> Stats:
 
 
 def cycles(volts, srate: float, *, level: float | None = None, count: float | None = None) -> Cycles:
-    _v, _lvl, r, f, _tref = _edges_and_level(volts, level, count)
+    _v, _lvl, r, f, _tref, _offset = _edges_and_level(volts, level, count)
     if len(r) < 2:
         empty = np.zeros(0)
         return Cycles(np.zeros(0, dtype=np.int64), empty, empty, empty, empty)
@@ -447,7 +457,7 @@ def spectrum(volts, srate: float, *, window: str = "hann", unit: str = "dBV", re
         raise ValueError(f"unknown window {window!r}; choose from {', '.join(WINDOWS)}")
     if unit not in UNITS:
         raise ValueError(f"unknown unit {unit!r}; choose from {', '.join(UNITS)}")
-    v, _ = _contiguous(volts)
+    v, _, _ = _contiguous(volts)
     if remove_dc:
         v = v - v.mean()
     w = _window(window, len(v))

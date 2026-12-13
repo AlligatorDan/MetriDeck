@@ -318,7 +318,7 @@ def test_v2_hello_reply(rig):
     reply, _ = call(s, hello_header(rig.ep, protocol=2, instrument="fluke123-2", share=True))
     assert reply == {"ok": True, "client_id": reply["client_id"], "protocol": 2,
                      "instruments": ["hantek", "fluke123", "fluke123-2"], "instrument": "fluke123-2",
-                     "model": "fluke123"}
+                     "model": "fluke123", "features": ["single_resend"]}
     s.close()
     s = connect(rig.ep)
     reply, _ = call(s, hello_header(rig.ep, protocol=2, share=True))
@@ -436,6 +436,30 @@ def test_fluke_exchange_binary_reply_and_optional_fields(rig):
     assert data == b""
 
 
+def test_fluke_exchange_forwards_single_resend_to_the_link(rig):
+    """The service route carries the stop download's own retry policy to the serial link: one resend after ESC."""
+    f = rig.fluke()
+    ok(exchange(f, "IS"))
+    rig.port.reject_next = [1]
+    escapes = rig.port.escapes
+    _, data = ok(exchange(f, "QW 11", reply="BLOCKS", single_resend=True))
+    assert data.startswith(b"#0")
+    assert rig.port.escapes == escapes + 1
+
+
+@pytest.mark.parametrize("command", ["AT", "HO", "WT 1,2,3", "SS 1", "RS 1", "LK", "ST", "PW",
+                                     "QM 11", "QS", "QP 0,0", "IS", "ID", "RT", "RD"])
+def test_single_resend_is_refused_for_anything_but_the_qw_download(rig, command):
+    """The ESC-and-resend policy is the authorised stop download's alone (QW): a state-changing command would run
+    twice if its acknowledge were lost, and any other query is the guard's business, not the retry's."""
+    f = rig.fluke()
+    rig.port.reject_next = [1]
+    escapes, mark = rig.port.escapes, len(rig.port.log)
+    header = {"op": "fluke_exchange", "command": command, "reply": "ACK", "single_resend": True}
+    assert "single_resend" in err(fcall(f, header))
+    assert rig.port.escapes == escapes and rig.port.log[mark:] == []      # nothing was sent, so nothing replayed
+
+
 def test_fluke_identity(rig):
     f = rig.fluke()
     reply, _ = ok(fcall(f, {"op": "fluke_identity"}))
@@ -472,7 +496,7 @@ def test_connection_is_still_usable_after_refused_exchanges(rig):
     {"reply": "line"}, {"reply": "HEX"}, {"reply": None},
     {"timeout_s": 0}, {"timeout_s": -1}, {"timeout_s": 120.001}, {"timeout_s": True}, {"timeout_s": "5"},
     {"timeout_s": math.nan}, {"timeout_s": math.inf},
-    {"retry_rejected": "yes"},
+    {"retry_rejected": "yes"}, {"single_resend": "yes"}, {"single_resend": 1},
 ])
 def test_exchange_refuses_bad_arguments(rig, bad):
     f = rig.fluke()

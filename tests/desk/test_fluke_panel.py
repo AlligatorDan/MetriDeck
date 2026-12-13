@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
+from PySide6.QtCore import QObject, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
 from freescope.desk.fluke_panel import CONTROLS_MAX_W, FlukePanel  # noqa: E402
@@ -71,9 +71,11 @@ class StubFlukeWorker(QObject):
     released = Signal()
     writable = Signal(dict)
     settings_written = Signal(dict, str, int)   # the read-back, the backup path and the write's id (R7-8)
-    settings_write_failed = Signal(str, int)    # the terminal outcome of a failed write (R7-7, R7-8):
+    settings_write_failed = Signal(str, int, object)    # the terminal outcome of a failed write (R7-7, R7-8):
                                                 # the message and the write's id
     write_blocked = Signal(str)
+    readings_failed = Signal()              # the readings did not come: the numbers on show are not the latest
+    readings_stale = Signal(str)            # the display changed during the read: the readings stay, marked stale
     settings_paused = Signal(str)           # the settings wait while a 199C's TrendPlot records
 
     def __init__(self, instrument: InstrumentConfig | str = "fluke123") -> None:
@@ -1300,6 +1302,55 @@ def test_removing_a_math_channel_with_stored_analyses_asks_first(qtbot, library,
     assert json.loads(record.sidecar.read_text(encoding="utf-8")).get("analyses") == []
 
 
+def test_no_during_rollover_keeps_new_capture_math(qtbot, library, tmp_path):
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    record, = capture_and_wait(qtbot, panel, library, 1)
+    library.set_math(record, [MUL], [{"tool": "stats", "channel": "M1", "params": {}, "result": {}}])
+    asked = []
+
+    def rollover(text):
+        asked.append(text)
+        # a new capture rolls over while the removal prompt is open: the page shows it, with its own math
+        panel.math_keeper.show(make_capture())
+        panel.view.set_math([SUB])
+        return False                                     # the person answers No
+
+    panel.math_keeper.confirm = rollover
+    edit_math(panel, [])
+    assert len(asked) == 1
+    assert panel.view.math() == [SUB]                    # the new capture's math stays: No was not its answer
+    assert device_math.get(FLUKE.id) == [MUL]            # No removes nothing from the setup
+    assert sidecar_math(record) == [MUL]
+
+
+def test_yes_during_rollover_removes_only_from_the_original_capture(qtbot, library, tmp_path):
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    first, = capture_and_wait(qtbot, panel, library, 1)
+    library.set_math(first, [MUL], [{"tool": "stats", "channel": "M1", "params": {}, "result": {}}])
+    second = library.save_capture(make_capture(freq=2000), name="Second", settings={}, math=[SUB])
+    library.set_math(second, [SUB], [{"tool": "stats", "channel": 1, "params": {}, "result": {}}])
+    asked = []
+
+    def rollover(text):
+        asked.append(text)
+        # the second capture's save completes while the prompt is open: the page shows it, with its own math
+        panel.math_keeper.show(second.load_capture(), second)
+        panel.view.set_math([SUB])
+        return True                                      # the person answers Yes
+
+    panel.math_keeper.confirm = rollover
+    edit_math(panel, [])
+    assert len(asked) == 1
+    assert panel.view.math() == [SUB]                    # the newly shown capture keeps its view and math
+    assert sidecar_math(second) == [SUB]                 # ...its math...
+    assert [(e["tool"], e["channel"]) for e in reload(second).analyses] == [("stats", 1)]
+    assert sidecar_math(first) == [MUL]                  # the stale Yes removed nothing from anywhere
+    assert len(reload(first).analyses) == 1
+    assert device_math.get(FLUKE.id) == [MUL]
+
+
 def test_math_edit_while_a_second_capture_saves_rewrites_the_shown_one_and_the_new_one_follows_the_setup(qtbot, library, tmp_path, monkeypatch):
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     first, = capture_and_wait(qtbot, panel, library, 1)
@@ -1340,6 +1391,235 @@ def test_math_rewrite_keeps_an_analysis_added_since_the_page_read_its_record(qtb
     panel.math_keeper.confirm = lambda text: asked.append(text) or False
     edit_math(panel, [])
     assert asked == ["Remove M1? 1 stored analyses on M1 in this capture will be removed too."]
+
+
+# ---- final review C1: the page's rewrite must not replace math it never saw -----------------------------------------
+
+M2_DEF = {"id": "M2", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+def test_page_edit_is_refused_when_analyse_added_math(qtbot, library, tmp_path):
+    """Final review C1: with M1 on the page, Analyse adds M2 and stores an analysis on it. The
+    page's edit of M1 is refused by the compare-and-swap - it never replaces the whole list with
+    the page's setup and drops M2 and its stored analysis."""
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    record, = capture_and_wait(qtbot, panel, library, 1)
+    other = reload(record)                                     # Analyse's own instance of the record
+    library.set_math(other, [MUL, M2_DEF], expected_math=[MUL])    # Analyse adds M2
+    library.add_analysis(other, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    edit_math(panel, [SUB])                                    # the page edits M1: mul -> sub
+    assert sidecar_math(record) == [MUL, M2_DEF]               # the rewrite was refused: Analyse's math stands
+    assert [e["channel"] for e in reload(record).analyses] == ["M2"]
+    assert device_math.get(FLUKE.id) == [SUB]                  # the device's setup still changed
+    said = panel.status_row.label.text()
+    assert said.startswith("Math not saved to ") and "changed in Analyse" in said
+
+
+def test_a_delayed_save_callback_is_refused_when_analyse_changed_the_disk(qtbot, library, tmp_path, monkeypatch):
+    """Final review C1, the delayed path: an edit made while the capture's save is in flight is
+    carried by the save's callback. When Analyse changes the disk before the callback lands, the
+    rewrite it carries is refused - it never replaces the whole list."""
+    import time
+
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    release = threading.Event()
+    real_save = library.save_capture
+
+    def held_save(*args, **kwargs):
+        release.wait(10)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(library, "save_capture", held_save)
+    panel.capture_ab_button.click()
+    qtbot.waitUntil(lambda: panel.saves_pending(), timeout=10000)
+    edit_math(panel, [SUB])                                    # held against the save: no record yet
+    release.set()
+    deadline = time.monotonic() + 10                           # the write half runs; no events are
+    while not library.list_captures() and time.monotonic() < deadline:    # processed, so the save's
+        time.sleep(0.01)                                       # report stays queued until after Analyse's edit
+    listed, = library.list_captures()
+    library.set_math(listed, [MUL, M2_DEF], expected_math=[MUL])    # Analyse changes the disk
+    library.add_analysis(listed, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    until(qtbot, lambda: not panel.saves_pending())            # the report lands: saved() rewrites [SUB]
+    assert sidecar_math(listed) == [MUL, M2_DEF]               # refused: Analyse's math stands
+    assert [e["channel"] for e in reload(listed).analyses] == ["M2"]
+    said = panel.status_row.label.text()
+    assert said.startswith("Math not saved to ") and "changed in Analyse" in said
+
+
+def test_two_page_edits_in_a_row_both_land(qtbot, library, tmp_path):
+    """R-A1: `set_math` copies the written math back into the record, so the keeper's baseline
+    advances with every write: two page edits in a row (no other writer) both land."""
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    record, = capture_and_wait(qtbot, panel, library, 1)
+    add = {"id": "M3", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    edit_math(panel, [SUB])
+    assert sidecar_math(record) == [SUB]
+    edit_math(panel, [SUB, add])
+    assert sidecar_math(record) == [SUB, add]
+    assert device_math.get(FLUKE.id) == [SUB, add]
+
+
+def test_after_a_refusal_the_page_stops_rewriting_until_it_shows_another_capture(qtbot, library, tmp_path, monkeypatch):
+    """R-A2 + re-review round 2: on MathChangedError the keeper marks the capture: a further page
+    edit still updates the device's setup but leaves the record alone - no second `set_math` call
+    at all, not a refused retry (the disk math stays divergent, so a retry would look the same
+    from the disk alone). `show()` of another capture clears the mark, and the new capture's math
+    is written again."""
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    record, = capture_and_wait(qtbot, panel, library, 1)
+    other = reload(record)                                     # Analyse's own instance of the record
+    library.set_math(other, [MUL, M2_DEF], expected_math=[MUL])    # Analyse adds M2
+    calls = []
+    real_set_math = library.set_math
+
+    def counting(rec, math, **kw):
+        calls.append(list(math))
+        return real_set_math(rec, math, **kw)
+
+    monkeypatch.setattr(library, "set_math", counting)
+    edit_math(panel, [SUB])                                    # refused: the disk's math changed in Analyse
+    assert calls == [[SUB]]                                    # the refused write was the only call
+    assert sidecar_math(record) == [MUL, M2_DEF]
+    edit_math(panel, [SUB, M2_DEF])                            # a further edit: the record is left alone...
+    assert calls == [[SUB]]                                    # ...and no second call is made at all
+    assert sidecar_math(record) == [MUL, M2_DEF]               # ...but the device's setup still updates
+    assert device_math.get(FLUKE.id) == [SUB, M2_DEF]
+    second = library.save_capture(make_capture(freq=2000), name="Second", settings={})
+    panel.math_keeper.show(second.load_capture(), second)      # another capture on show: the mark is gone
+    edit_math(panel, [SUB])
+    assert calls == [[SUB], [SUB]]                             # the mark is cleared: written again
+    assert sidecar_math(second) == [SUB]
+    assert device_math.get(FLUKE.id) == [SUB]
+
+
+def test_a_save_whose_metadata_write_failed_is_not_a_false_conflict(qtbot, library, tmp_path, monkeypatch):
+    """Re-review round 2 (R-A7): a Capture-all save whose metadata write warned keeps a record
+    whose math was never written. The next page edit compares against what the disk holds ([] - no
+    sidecar), not against that unwritten math: the edit lands, and the keeper is not marked."""
+    from freescope.desk import library as library_mod
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    cap = make_capture()
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = library.save_capture(cap, name="warned", settings={}, math=[MUL],
+                                  group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    task = object()
+    panel.math_keeper.begin(task, cap)                         # the save's report: the keeper holds it
+    panel.math_keeper.saved(task, warned, cap, True)
+    edit_math(panel, [SUB])                                    # the next page edit
+    assert warned.sidecar.exists() and sidecar_math(warned) == [SUB]   # RED: a false conflict, nothing written
+    assert panel.math_keeper._conflicted is None
+    assert "Math not saved" not in panel.status_row.label.text()
+    assert device_math.get(FLUKE.id) == [SUB]
+
+
+def test_the_page_keeps_its_own_baseline_when_the_shared_record_moves(qtbot, library, tmp_path, monkeypatch):
+    """Re-review round 3 (R-A9): the keeper's baseline is its own deep copy, taken when the page
+    shows the record - not the record's math, which any other holder of the record object can
+    advance in place. A warned save's record, mutated by Analyse's write and the disk changed
+    behind the page: the page's edit is still refused by the compare-and-swap, and the sidecar
+    keeps the math and the analysis stored on it since."""
+    from freescope.desk import library as library_mod
+    from freescope.desk.library import reload
+
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: []})
+    cap = make_capture()
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = library.save_capture(cap, name="warned", settings={}, math=[],
+                                  group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    task = object()
+    panel.math_keeper.begin(task, cap)
+    panel.math_keeper.saved(task, warned, cap, True)       # the page shows the record: the baseline is [] (no sidecar)
+
+    # another holder of the record: Analyse writes M2 to the disk and advances the record's math
+    # in place - what `Library.set_math` does to the record it writes through (library.py:591).
+    library.set_math(warned, [M2_DEF], expected_math=[])
+    library.add_analysis(warned, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    assert warned.math == [M2_DEF]                         # the record object moved under the page...
+
+    edit_math(panel, [MUL])                                # ...the page adds M1: refused by the keeper's own baseline
+    assert sidecar_math(warned) == [M2_DEF]                # the sidecar keeps M2...
+    assert [e["channel"] for e in reload(warned).analyses] == ["M2"]   # ...and its analysis
+    assert panel.math_keeper._conflicted is warned
+    assert panel.status_row.label.text().startswith("Math not saved to ")
+    assert device_math.get(FLUKE.id) == [MUL]              # the device's setup still changed
+
+
+def test_a_later_write_recovers_the_save_settings_and_the_report_shows_them(qtbot, library, tmp_path, monkeypatch):
+    """Re-review round 3 (New Breakage, Important): a Capture-all save whose metadata write warned
+    keeps its name, settings and client; a later page edit writes them to the sidecar (R-A10), and
+    the Report for the capture shows the save's channel labels - not CH1/CH2 - and its setup."""
+    from freescope.desk import library as library_mod, report
+    from freescope.desk.library import reload
+
+    openpyxl = pytest.importorskip("openpyxl")
+    panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
+    cap = make_capture()
+    settings = {"Instrument": "Fluke 123", "Channel 1 label": "A", "Channel 2 label": "B",
+                "Serial port": "COM6"}
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = library.save_capture(cap, name="warned run", settings=settings, math=[MUL],
+                                  group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    task = object()
+    panel.math_keeper.begin(task, cap)
+    panel.math_keeper.saved(task, warned, cap, True)
+    edit_math(panel, [SUB])                                # the next page edit writes the sidecar
+    assert warned.sidecar.exists() and sidecar_math(warned) == [SUB]
+    raw = json.loads(warned.sidecar.read_text(encoding="utf-8"))
+    assert raw["name"] == "warned run"                     # RED: the file stem; the settings never written
+    assert raw["settings"] == settings
+    assert raw["client"] == "FreeScope"
+    assert panel.math_keeper._conflicted is None
+    assert "Math not saved" not in panel.status_row.label.text()
+
+    rec = reload(warned)                                   # read back through the Report's own path
+    out = report.export_report([rec], name="warned", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=datetime(2026, 11, 18, 14, 32))
+    wb = openpyxl.load_workbook(next(out.glob("*.xlsx")))
+    try:
+        txt = "\n".join(str(c.value) for ws in wb for row in ws.iter_rows() for c in row if c.value is not None)
+        assert "warned run" in txt                         # the save's name
+        assert "Meter setup" in txt                        # the save's settings, not "(no settings...)"
+        assert "CH1" not in txt and "CH2" not in txt       # the save's channel labels: A and B
+    finally:
+        wb.close()
 
 
 # ---- task 7c: the settings form (brief R7-1/R7-2) ------------------------------------------------------------------
@@ -1500,7 +1780,7 @@ def test_failed_write_drops_pending_and_shows_meter_state(qtbot, library):
     pick(panel.form_controls["B coupling"], "AC")             # the write that is running
     pick(panel.form_controls["A coupling"], "AC")             # a pick merged into `_pending`
     worker.settings_write_failed.emit("B coupling (node 20) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)", 1)   # R7-7: the write's own outcome
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1, None)   # R7-7: the write's own outcome
     assert "backup: C:\\bk\\s.fluke-setup" in panel.status_row.label.text()
     until(qtbot, lambda: "refresh" in worker.calls)           # a fresh read of the meter is asked for
     worker.settings.emit(dict(SETTINGS_199C))                 # the meter's own state answers
@@ -1861,7 +2141,7 @@ def test_a_failed_write_keeps_its_words_through_the_recovery_read(qtbot, library
     pick(panel.form_controls["B coupling"], "AC")
     pick(panel.form_controls["A coupling"], "AC")
     worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)", 1)
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1, None)
     assert panel.status_row.label.text() == ("A coupling (node 10) did not read back as written "
                                              "(backup: C:\\bk\\s.fluke-setup)")
     until(qtbot, lambda: "refresh" in worker.calls)
@@ -1884,7 +2164,7 @@ def test_a_failed_write_flashes_the_touched_field_amber_on_the_recovery_read(qtb
     pick(panel.form_controls["A coupling"], "AC")               # the write that is running
     worker.settings_values = dict(SETTINGS_199C)                # what the recovery read answers with
     worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
-                                      "(backup: C:\\bk\\s.fluke-setup)", 1)
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1, None)
     until(qtbot, lambda: "refresh" in worker.calls)
     worker.settings.emit(dict(SETTINGS_199C))                   # the recovery read: the meter kept DC
     assert panel.form_controls["A coupling"].currentText() == "DC"       # the meter's value, not the pick
@@ -1902,7 +2182,7 @@ def test_edits_wait_for_a_fresh_snapshot_after_a_failed_write(qtbot, library):
     panel, worker = build_199c(qtbot, library)
     pick(panel.form_controls["A coupling"], "AC")
     worker.settings_write_failed.emit("write outcome uncertain (the link dropped); "
-                                      "backup: C:\\bk\\s.fluke-setup", 1)
+                                      "backup: C:\\bk\\s.fluke-setup", 1, None)
     assert not panel.form_controls["A coupling"].isEnabled()    # edits gated until the fresh read
     worker.failed.emit("Refresh failed (a read timed out)")     # the recovery read itself fails
     assert not panel.form_controls["A coupling"].isEnabled()    # ... and stays disabled
@@ -1919,7 +2199,7 @@ def test_a_missing_key_blanks_its_field_until_the_value_arrives(qtbot, library):
     assert panel.form_controls["A coupling"].currentText() == "DC"
     worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "A coupling"})
     combo = panel.form_controls["A coupling"]
-    assert combo.currentIndex() == -1                 # blank, not the stale "DC"
+    assert combo.currentText() == MISSING             # the marker, not the stale "DC"
     assert not combo.isEnabled()
     worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "Timebase"})
     tb = panel.form_controls["Timebase"]
@@ -1927,7 +2207,8 @@ def test_a_missing_key_blanks_its_field_until_the_value_arrives(qtbot, library):
     assert not tb.isEnabled()
     worker.settings.emit(dict(SETTINGS_199C))         # the values arrive again
     assert tb.currentText() != MISSING and tb.isEnabled()
-    assert combo.currentIndex() >= 0 and combo.isEnabled()
+    assert combo.currentText() == "DC" and combo.isEnabled()
+    assert combo.findText(MISSING) == -1              # the marker item is gone with the value
 
 
 def test_123_trigger_position_row_is_disabled_with_a_reason(qtbot, library):
@@ -2161,7 +2442,7 @@ def test_stale_and_duplicate_write_outcomes_are_ignored(qtbot, library):
     assert panel._inflight == 1
     # Stale/wrong id outcomes are ignored
     worker.settings_written.emit(dict(SETTINGS_199C, **{"B coupling": "AC"}), "backup", 99)
-    worker.settings_write_failed.emit("stale failure", 99)
+    worker.settings_write_failed.emit("stale failure", 99, None)
     assert panel._inflight == 1
     assert len([c for c in worker.calls if c.startswith("set_settings")]) == 1
     assert panel.status_row.label.text() != "stale failure"
@@ -2436,3 +2717,251 @@ def test_cleared_vdiv_during_write_restores_readback_drops_pending_and_shows_ref
     assert len(sets) == 1
     assert vdiv.text() == "500 mV"
     assert "Enter a number" in panel.status_row.label.text()
+
+
+def test_unoffered_value_stays_visible_after_write_blocked(qtbot, library):
+    """F5: a read-back value the form does not offer (a 199C's single shot) is the combo's current text,
+    display-only - not a pick - and the write_blocked repaint that follows every Refresh keeps it."""
+    panel, worker = build_199c(qtbot, library)
+    worker.settings.emit({**SETTINGS_199C, "Trigger mode": "single shot"})
+    worker.writable.emit(queued(writable_choices(**{"Trigger mode": "single shot"})))
+    worker.write_blocked.emit("")
+    sweep = panel.form_controls["Trigger mode"]
+    assert sweep.currentText() == "single shot"
+    assert "does not offer" in sweep.toolTip()
+    row = sweep.findText("single shot")
+    assert not (sweep.model().item(row).flags() & Qt.ItemFlag.ItemIsEnabled)    # not selectable: never a pick
+    worker.write_blocked.emit("")                                  # the repaint that used to blank it
+    assert sweep.currentText() == "single shot"
+    assert "does not offer" in sweep.toolTip()
+    worker.settings.emit(dict(SETTINGS_199C))                      # the meter is back on a choice
+    assert sweep.currentText() == "auto"
+    assert sweep.findText("single shot") == -1                    # the display-only item is gone again
+
+
+def test_unknown_numeric_replaces_old_text(qtbot, library):
+    """F5: a numeric field whose read-back decodes as 'unknown (...)' shows that text, not the value it had."""
+    panel, worker = build_199c(qtbot, library)
+    position = panel.form_controls["A position"]
+    assert position.currentText() == "0.5 div"
+    worker.settings.emit({**SETTINGS_199C, "A position": "unknown (0x01)"})
+    assert position.currentText() == "unknown (0x01)"
+    worker.settings.emit({**SETTINGS_199C, "Timebase": "unknown (0x07)"})
+    assert panel.form_controls["Timebase"].currentText() == "unknown (0x07)"
+
+
+def _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails: bool):
+    """A real panel and worker on a simulated 199C that accepts the PS and keeps its own A coupling (DC);
+    with `recovery_fails` the refresh after the failure cannot read the setup."""
+    from freescope.instruments.fluke import sim199c
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    raw = bytes.fromhex(json.loads(
+        (Path(__file__).parent.parent / "fluke" / "fixtures" / "199c" /
+         "01_Aprobe00_backup.fluke-setup.json").read_text(encoding="utf-8"))["raw_hex"])
+    link = sim199c.fake_link(mode="scope")
+    link._port.setup = raw
+    meter = FlukeScopeMeter(link)
+    port = link._port
+    orig_receive = port._receive_block
+    state = {"programmed": False, "reads_after": 0}
+
+    def accept_but_keep(data):
+        orig_receive(data)
+        if port._block is None:
+            port.setup = raw                  # the PS is acknowledged; the meter keeps its own setup
+            state["programmed"] = True
+
+    port._receive_block = accept_but_keep
+    if recovery_fails:
+        real_setup = meter.setup
+
+        def setup():
+            if state["programmed"]:
+                state["reads_after"] += 1
+                if state["reads_after"] > 1:      # the first read is the write's own verification
+                    raise OSError("the recovery read failed")
+            return real_setup()
+
+        meter.setup = setup
+    worker = FlukeWorker(FLUKE199C, connect=lambda *a, **kw: meter, captures_dir=tmp_path).start()
+    panel = FlukePanel(FLUKE199C, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    panel.refresh()
+    until(qtbot, lambda: panel.settings_form is not None and panel.form_controls["A coupling"].isEnabled())
+    return panel, worker
+
+
+@pytest.mark.parametrize("name, ask", [("Timebase", "200us"), ("A coupling", "AC")])
+def test_readback_mismatch_flashes_amber_without_refresh(qtbot, library, tmp_path, name, ask):
+    """F6: the amber flash comes from the failed write's own read-back. The recovery refresh fails, yet the
+    field still shows the meter's value and flashes amber, and the failure text and backup path stay."""
+    from freescope.desk import setup_form
+    panel, worker = _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails=True)
+    try:
+        widget = panel.form_controls[name]
+        before = widget.currentText()
+        if name == "Timebase":
+            widget.setEditText(ask)
+            widget.lineEdit().editingFinished.emit()
+        else:
+            pick(widget, ask)
+        until(qtbot, lambda: "the recovery read failed" in panel.status_row.label.text() + (panel._failure or ""),
+              timeout=30000)
+        backups = list((tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json"))
+        assert len(backups) == 1
+        text = panel.status_row.label.text()
+        assert "did not read back" in (panel._write_failure or "")
+        assert str(backups[0]) in (panel._write_failure or "") and str(backups[0]) in text
+        assert widget.currentText() == before                          # the meter's value, not the ask
+        flashed = widget.lineEdit() if widget.isEditable() else widget    # a step field flashes its line
+        assert flashed.styleSheet() == setup_form._DIFF_STYLE
+    finally:
+        worker.shutdown(10.0)
+
+
+def test_a_mismatch_without_a_decoded_value_does_not_flash_green_later(qtbot, library):
+    """Review I2: a mismatch that names its setting but carries no decoded value settles that field; a later
+    recovery snapshot equal to the value asked for flashes nothing."""
+    panel, worker = build_199c(qtbot, library)
+    combo = panel.form_controls["A coupling"]
+    pick(combo, "AC")
+    worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1,
+                                      {"settings": ["A coupling"], "readback": {}})
+    assert "did not read back" in panel.status_row.label.text()      # the terminal slot took the failure
+    assert panel._sent_settings == {}                               # the mismatched field is settled
+    until(qtbot, lambda: "refresh" in worker.calls)
+    worker.settings.emit({**SETTINGS_199C, "A coupling": "AC"})
+    assert combo.currentText() == "AC"
+    assert combo.styleSheet() == ""
+
+
+def test_trigger_level_unknown_shows_even_without_a_usable_source(qtbot, library):
+    """Review I3: a decoded 'unknown (...)' Trigger level is shown whatever the source is (Ext has no volts
+    per division), and the field stays gated by the existing rules."""
+    panel, worker = build_199c(qtbot, library)
+    level = panel.form_controls["Trigger level"]
+    worker.settings.emit({**SETTINGS_199C, "Trigger source": "Ext", "Trigger level": "unknown (0x01)"})
+    assert level.currentText() == "unknown (0x01)"
+    assert not level.isEnabled()
+
+
+def test_a_missing_trigger_mode_shows_the_unavailable_marker(qtbot, library):
+    """Review I4: a choice the read-back has no value for shows the en dash marker and stays disabled."""
+    from freescope.desk.fluke_panel import MISSING
+    panel, worker = build_199c(qtbot, library)
+    worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "Trigger mode"})
+    sweep = panel.form_controls["Trigger mode"]
+    assert sweep.currentText() == MISSING and not sweep.isEnabled()
+
+
+def test_later_matching_snapshot_does_not_flash_green(qtbot, library):
+    """F6: after a mismatch the field is settled; a later snapshot that equals the value asked for flashes
+    nothing (it would be a green 'the meter took it' for a verified mismatch)."""
+    from freescope.desk import setup_form
+    panel, worker = build_199c(qtbot, library)
+    combo = panel.form_controls["A coupling"]
+    pick(combo, "AC")
+    worker.settings_write_failed.emit("A coupling (node 10) did not read back as written "
+                                      "(backup: C:\\bk\\s.fluke-setup)", 1,
+                                      {"settings": ["A coupling"], "readback": {"A coupling": "DC"}})
+    assert combo.styleSheet() == setup_form._DIFF_STYLE
+    combo.setStyleSheet("")                                         # the amber has run its course
+    until(qtbot, lambda: "refresh" in worker.calls)
+    worker.settings.emit({**SETTINGS_199C, "A coupling": "AC"})     # a later snapshot now equal to the ask
+    assert combo.currentText() == "AC"
+    assert combo.styleSheet() == ""                                 # nothing flashes, green or amber
+
+
+# ---- readings that did not come: stale, never fresh (Task 9 fix round 1) ------------------------------------
+
+def _stale_colour(panel: FlukePanel):
+    item = next(panel.readings_table.item(row, column)
+                for row in range(panel.readings_table.rowCount())
+                for column in range(1, panel.readings_table.columnCount())
+                if panel.readings_table.item(row, column) is not None
+                and panel.readings_table.item(row, column).text())
+    return item.data(Qt.ForegroundRole)
+
+
+def test_a_stale_event_dims_the_readings_and_the_next_good_read_clears_it(qtbot, library):
+    """M1: the display changed during a read - the numbers stay, marked stale, with the reason shown - and the next
+    successful read clears both."""
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    shown = panel.reading_values()
+    assert _stale_colour(panel) is None
+    worker.readings_stale.emit("The meter's display changed during the read; Refresh again")
+    assert panel.reading_values() == shown                           # kept
+    assert _stale_colour(panel) is not None                          # and marked
+    assert panel.paused_label.text() == "The meter's display changed during the read; Refresh again"
+    assert not panel.paused_label.isHidden()
+    worker.readings.emit({"A.main": 9.0, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    assert _stale_colour(panel) is None and panel.paused_label.isHidden()
+    assert panel.reading_values() != shown
+
+
+def test_a_malformed_123_reading_leaves_no_old_numbers_under_a_fresh_time(qtbot, library, tmp_path):
+    """I2, end to end: the 123 simulator answers a good Refresh, then a reading it cannot parse. Settings come
+    first in a Refresh and stamp the header; the error is shown, the old numbers are marked stale, and the header
+    says when they were really read."""
+    from freescope.instruments.fluke import sim123
+    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    link = sim123.fake_link(mode="scope")
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    worker = FlukeWorker(FLUKE, connect=lambda *a, **kw: meter, captures_dir=tmp_path).start()
+    panel = FlukePanel(FLUKE, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    try:
+        with qtbot.waitSignal(worker.done, timeout=20000):
+            panel.refresh_button.click()
+        until(qtbot, lambda: not panel._busy)
+        good = panel.reading_values()
+        good_time = panel._read_at              # the last thing a Refresh reads is the numbers
+        assert any(good.values()) and good_time is not None and panel.last_failure is None
+        assert _stale_colour(panel) is None
+        port.replies["QM 11"] = b"not a reading\r"
+        with qtbot.waitSignal(worker.failed, timeout=20000):
+            panel.refresh_button.click()
+        until(qtbot, lambda: panel.last_failure is not None and not panel._busy)
+        assert "unreadable reading" in panel.last_failure
+        assert panel.reading_values() == good                        # nothing new was published
+        assert _stale_colour(panel) is not None                      # and the old numbers say they are old
+        assert f"{good_time:%H:%M:%S}" in panel.read_at_label.text() and "failed" in panel.read_at_label.text()
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_a_settings_only_readback_after_a_failed_read_keeps_the_stale_marker_and_the_old_time(qtbot, library):
+    """Round 2 (c): the readings' freshness is its own state. Settings that read back after the readings failed
+    neither clear the marker nor give the numbers a new time."""
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    good_time, good_text = panel._read_at, None
+    worker.readings_failed.emit()
+    assert _stale_colour(panel) is not None
+    stale_text = panel.read_at_label.text()
+    assert "failed" in stale_text
+    worker.settings.emit({"Input": "A DC coupled"})              # a settings-only readback
+    assert _stale_colour(panel) is not None
+    assert panel.read_at_label.text() == stale_text and panel._read_at == good_time
+
+
+def test_a_clock_failure_after_a_good_read_does_not_mark_the_readings_stale(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    fresh = panel.read_at_label.text()
+    worker.failed.emit("Fluke RT rejected (acknowledge 1)")      # the clock, which a Refresh reads after the numbers
+    assert _stale_colour(panel) is None and panel.read_at_label.text() == fresh
+
+
+def test_a_save_setup_failure_does_not_mark_the_readings_stale(qtbot, library):
+    panel, worker = build(qtbot, library)
+    worker.readings.emit({"A.main": 1.5, "A.sub": 0.5, "B.main": 2.5, "B.sub": 0.25})
+    fresh = panel.read_at_label.text()
+    worker.failed.emit("could not save the setup: disk full")
+    assert _stale_colour(panel) is None and panel.read_at_label.text() == fresh

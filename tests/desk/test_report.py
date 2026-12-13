@@ -815,3 +815,25 @@ def test_export_report_bundles_same_sidecar_it_rendered(tmp_path, monkeypatch):
     out = report.export_report([rec], name="rep", sections={"details": True}, reports_dir=tmp_path / "reports")
     bundled = json.loads((out / rec.sidecar.name).read_text(encoding="utf-8"))
     assert bundled["math"] == [m1_mul]
+
+
+def test_report_skips_bad_entry_and_keeps_the_next(tmp_path, int_digit_limit):
+    """P6: a stored channel of thousands of digits is one bad entry, not an aborted export."""
+    import json
+
+    lib, rec = _record(tmp_path)
+    rec = lib.add_analysis(rec, analyses.entry(analyses.run(rec.load_capture().channel(1), "measurements", {})))
+    raw = json.loads(rec.sidecar.read_text("utf-8"))
+    raw["analyses"] = [{"tool": "measurements", "channel": "9" * 5000, "params": {}},
+                       {"tool": "measurements", "channel": "0_1", "params": {}}] + raw["analyses"]
+    rec.sidecar.write_text(json.dumps(raw), "utf-8")
+    rec = lib.list_captures()[0]
+
+    out = report.export_report([rec], name="huge_ch", sections=report.selection({}),
+                               reports_dir=tmp_path / "rep", now=NOW)
+    wb, txt = _text(next(out.glob("*.xlsx")))
+    try:
+        assert txt.count("Could not run:") == 1
+        assert txt.count("Frequency") >= 2                  # the "0_1" entry and the stored int entry ran
+    finally:
+        wb.close()

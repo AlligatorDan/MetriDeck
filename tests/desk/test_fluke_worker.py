@@ -43,7 +43,7 @@ FLUKE, FLUKE2 = test_slots.FLUKE, test_slots.FLUKE2
 
 METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig` has its slots
 SIGNALS = ("busy", "writing", "failed", "identity", "settings", "setup_block", "readings", "reading_info",
-           "readings_paused", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
+           "readings_paused", "readings_stale", "readings_failed", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
            "screenshot_saved", "setup_saved", "done", "released", "trend_log_saved", "trend_log_notice",
            "writable", "settings_written", "settings_write_failed", "write_blocked")
 FLUKE190_CONFIG = InstrumentConfig("fluke190", "fluke190", "FAKE190")
@@ -116,7 +116,8 @@ class Recorder(QObject):
         super().__init__()
         self.events: list[tuple[str, tuple]] = []
         for name in SIGNALS:
-            getattr(w, name).connect(getattr(self, f"_on_{name}"))
+            if hasattr(w, name):                 # a signal this worker has: one it lacks is a missing feature, not a setup error
+                getattr(w, name).connect(getattr(self, f"_on_{name}"))
 
     def args(self, name: str) -> list[tuple]:
         return [arguments for signal, arguments in self.events if signal == name]
@@ -140,6 +141,10 @@ class Recorder(QObject):
     def _on_readings(self, v): self.events.append(("readings", (v,)))
     def _on_reading_info(self, v): self.events.append(("reading_info", (v,)))
     def _on_readings_paused(self, v): self.events.append(("readings_paused", (v,)))
+    @Slot()
+    def _on_readings_failed(self): self.events.append(("readings_failed", ()))
+    @Slot(str)
+    def _on_readings_stale(self, v): self.events.append(("readings_stale", (v,)))
     def _on_settings_paused(self, v): self.events.append(("settings_paused", (v,)))
     @Slot(object)
     def _on_clock(self, v): self.events.append(("clock", (v,)))
@@ -166,7 +171,10 @@ class Recorder(QObject):
     @Slot(dict, str, int)
     def _on_settings_written(self, v, path, wid): self.events.append(("settings_written", (v, path, wid)))
     @Slot(str, int)
-    def _on_settings_write_failed(self, v, wid): self.events.append(("settings_write_failed", (v, wid)))
+    def _on_settings_write_failed(self, v, wid, mismatch):
+        self.events.append(("settings_write_failed", (v, wid)))
+        if mismatch is not None:
+            self.events.append(("write_mismatch", (mismatch, wid)))
     @Slot(str)
     def _on_write_blocked(self, v): self.events.append(("write_blocked", (v,)))
 
@@ -521,7 +529,7 @@ def test_worker_failure_does_not_stop_thread(qtbot, workers):
     until(qtbot, lambda: rec.args("failed"), timeout=5000)
     assert "QW 11" in rec.args("failed")[0][0]
     assert worker.qthread.isRunning()
-    assert rec.args("busy")[-1] == (False,)
+    until(qtbot, lambda: rec.args("busy") and rec.args("busy")[-1] == (False,))     # busy(False) follows failed
     drv.capture.emit("A", False, object(), None)
     until(qtbot, lambda: rec.args("captured"), timeout=5000)
     assert len(rec.args("failed")) == 1
@@ -740,6 +748,44 @@ def test_199c_recording_reads_no_sources(qtbot, workers):
     assert port.recording and port.stopped_by is None
 
 
+def test_refresh_reports_display_change(qtbot, workers):
+    """A 199C whose display moves twice while a Refresh reads it: the worker says the display changed (not a generic
+    error), keeps the readings it already emitted, and the Refresh still reads the clock."""
+    link = sim199c.fake_link(mode="scope", table_changes=0)
+    port = link._port
+    meter = FlukeScopeMeter(link)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("done")) >= 1, timeout=20000)
+    assert len(rec.args("readings")) == 1 and rec.args("readings_stale") == []
+    port.table_changes, port._table_queries = 3, 0           # from now on the meter moves its displays mid-read
+    drv.refresh.emit()
+    until(qtbot, lambda: len(rec.args("done")) >= 2 or rec.args("failed"), timeout=20000)
+    assert rec.args("failed") == []
+    assert rec.args("readings_stale") == [("The meter's display changed during the read; Refresh again",)]
+    assert len(rec.args("readings")) == 1                    # nothing new: the earlier values stay on the panel
+    assert len(rec.args("clock")) == 2                       # and the Refresh went on to the clock
+
+
+def test_malformed_123_reading_still_errors(qtbot, workers):
+    """A 123's malformed reading is a `ProtocolError` that is not a display change: it fails the Refresh, and no
+    reading is emitted that would show old values under a fresh read time."""
+    from freescope.errors import ProtocolError
+
+    class Malformed(StubMeter):
+        def readings(self):
+            self.calls.append("readings")
+            raise ProtocolError("Fluke returned an unreadable reading 'x'")
+
+    worker = workers(InstrumentConfig("fluke123", "fluke123", "FAKE123"), connect=lambda *a, **kw: Malformed())
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.refresh.emit()
+    until(qtbot, lambda: rec.args("failed"), timeout=10000)
+    assert "unreadable reading" in rec.args("failed")[0][0]
+    assert rec.args("readings") == [] and rec.args("readings_stale") == []
+
+
 # ---- writing settings from the panel (Task 7b) -------------------------------------------------------
 
 def test_refresh_of_a_199c_says_what_it_can_write(qtbot, workers, tmp_path):
@@ -873,6 +919,9 @@ def test_set_settings_writes_back_up_and_read_back(qtbot, workers, tmp_path):
     drv.set_settings.emit({"A probe": "10:1"}, 7)
     until(qtbot, lambda: rec.args("settings_written") or rec.args("failed"), timeout=30000)
     assert rec.args("failed") == []
+    # `settings_written` is not the last word: the read-back `settings` and `done` follow it
+    until(qtbot, lambda: ("set_settings",) in rec.args("done") or rec.args("failed"), timeout=30000)
+    assert rec.args("failed") == []
     (settings, backup, wid), = rec.args("settings_written")
     assert wid == 7                                     # R7-8: the outcome carries the write's id
     assert settings["A probe"] == "10:1"
@@ -965,6 +1014,10 @@ def test_a_readback_mismatch_is_said_with_both_values(qtbot, workers, tmp_path):
     assert "asked for 200 µs/div" in text
     assert "the meter has 50 µs/div" in text            # the manual setup's own timebase, decoded
     assert rec.args("failed") == []                     # a write's failure is the write's own, never generic
+    # F6: the failed write's own signal carries the meter's value and the mismatched setting, same id
+    (mismatch, rid), = rec.args("write_mismatch")
+    assert rid == 11
+    assert mismatch == {"settings": ["Timebase"], "readback": {"Timebase": "50 µs/div"}}
 
 
 def test_set_settings_needs_a_captures_folder(qtbot, workers):
@@ -1910,3 +1963,30 @@ def test_worker_classifies_propagated_set_settings_service_errors_as_takeover_or
 
     assert worker._meter is None
     assert rec.args("failed") == [(str(exc),)]
+
+
+def test_a_readback_mismatch_without_a_decoded_value_still_names_its_setting(qtbot, workers, tmp_path):
+    """Review I2: when the post-write setup carries no value for the edited node, the failure still names the
+    setting, with an empty read-back, so the panel can settle that field; other failures carry None."""
+    from freescope.errors import DsoError
+    from freescope.instruments.fluke.writable import SetReadbackError
+    meter = StubMeter()
+    worker = workers(connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec = Recorder(worker)
+    worker._meter = meter
+
+    def absent(changes, backup_dir):
+        raise SetReadbackError("A coupling", 10, tmp_path / "bk.json", wanted="AC", readback=None)
+
+    meter.set_settings = absent
+    worker.set_settings({"A coupling": "AC"}, 21)
+    until(qtbot, lambda: rec.args("settings_write_failed"), timeout=10000)
+    assert rec.args("write_mismatch") == [({"settings": ["A coupling"], "readback": {}}, 21)]
+
+    def other(changes, backup_dir):
+        raise DsoError("nope")
+
+    meter.set_settings = other
+    worker.set_settings({"A coupling": "AC"}, 22)
+    until(qtbot, lambda: len(rec.args("settings_write_failed")) == 2, timeout=10000)
+    assert len(rec.args("write_mismatch")) == 1               # only a read-back mismatch carries one

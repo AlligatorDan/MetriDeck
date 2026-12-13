@@ -656,7 +656,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             try:
                 if not is_int_ch:
                     raise ValueError(f"invalid channel {raw_ch!r}")
-                res = analyses.rerun(e, cap, rec.math, name_of=name_of)
+                res = analyses.rerun({**e, "channel": ch}, cap, rec.math, name_of=name_of)
                 problem = res.error
             except Exception as ex:          # one bad entry must not stop the export
                 missing = name_of(ch) if is_int_ch else f"CH{raw_ch}"

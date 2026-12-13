@@ -17,7 +17,7 @@ from typing import Callable
 from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, SignalInstance, Slot
 
 from ..datalog.trend import save_trend_log
-from ..errors import DsoError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ScopeBusy
+from ..errors import DisplayChanged, DsoError, FlukeRejected, Preempted, ProtocolError, RecordingWouldStop, ScopeBusy
 from ..instruments.fluke import Fluke123
 from ..instruments.fluke.backups import setup_backup_dir
 from ..instruments.fluke.profiles import PROFILES
@@ -35,6 +35,9 @@ POLL_MIN_MS = 50                     # a readings poll may not spin
 # (`FlukeProfile.queries_stop_recording`), so the numbers wait for the recording to stop, or for a download the
 # person has said may stop it.
 READINGS_PAUSED = "Readings paused: TrendPlot is recording, and reading would stop it"
+# What the panel says when the meter moved its displays twice while one Refresh read them (`DisplayChanged`): the
+# readings it already shows stay, marked as not this Refresh's, and asking again is the answer.
+READINGS_STALE = "The meter's display changed during the read; Refresh again"
 # The same for the settings: a 199C's `QS` is a question its recording would stop too (ruling P17), so the settings
 # wait while it records, and the panel says so in place of the table.
 SETTINGS_PAUSED = "Settings paused: TrendPlot is recording, and reading would stop it"
@@ -228,6 +231,10 @@ class FlukeWorker(QObject):
                                              # that decodes no setup (a Fluke 190 Series II) answers that
                                              # question itself, on each Refresh (review I1)
     readings_paused = Signal(str)            # the readings wait: a 199C's TrendPlot is recording (`READINGS_PAUSED`)
+    readings_stale = Signal(str)             # the meter's display changed during the read: the readings the panel has
+                                             # stay, marked stale (`READINGS_STALE`); the Refresh goes on
+    readings_failed = Signal()               # the readings did not come (an error, not a pause or a display change):
+                                             # the panel marks the numbers it has stale. Only readings say this
     settings_paused = Signal(str)            # the settings wait the same way (`SETTINGS_PAUSED`)
     download_needs_consent = Signal(str, str)  # a 199C's download would end a recording: the channels and folder,
                                                # which the panel asks the person about before it sends them on
@@ -241,9 +248,10 @@ class FlukeWorker(QObject):
                                              # model with a writable table (`{}` for one without)
     settings_written = Signal(dict, str, int)   # the settings read back after `set_settings`, the backup path
                                                 # and the write's id (ruling R7-8)
-    settings_write_failed = Signal(str, int)    # the terminal outcome of a failed `set_settings` (rulings R7-7,
-                                                # R7-8): the message and the write's id, said once per write,
-                                                # an aborted or never-sent write included
+    settings_write_failed = Signal(str, int, object)    # the terminal outcome of a failed `set_settings` (rulings R7-7,
+                                                # R7-8): the message, the write's id and - for a read-back mismatch -
+                                                # {"settings": [names], "readback": {name: decoded value}}, else None;
+                                                # said once per write, an aborted or never-sent write included
     write_blocked = Signal(str)              # why writes are refused now ("" when they are allowed), on Refresh
 
     _release_timer_stop = Signal(int)
@@ -571,7 +579,7 @@ class FlukeWorker(QObject):
             if write:
                 # R7-11: terminal write outcomes are never suppressed, even during shutdown.
                 self.settings_write_failed.emit(
-                    "the write was not sent: the worker is closing", write_id)
+                    "the write was not sent: the worker is closing", write_id, None)
             return None
         self._job_seq += 1
         job = self._job_seq
@@ -676,7 +684,7 @@ class FlukeWorker(QObject):
                 except Exception:  # noqa: BLE001
                     pass
             self.settings_write_failed.emit(
-                "the write was not sent: an override ended the wait for the meter", write_id)
+                "the write was not sent: an override ended the wait for the meter", write_id, None)
             return
         # The takeover and outage recovery runs on the original exception, stopping or not (R7-15).
         if isinstance(e, Preempted):        # another FreeScope took the meter for good
@@ -688,9 +696,15 @@ class FlukeWorker(QObject):
         # One wording rule for every exit, the same whether or not the worker is stopping (R7-15 / N8).
         if backup is None:
             # No backup: the write never started, so nothing may have reached the meter.
-            self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id)
+            self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id, None)
             return
         reason = _write_reason(e)
+        mismatch = None
+        if isinstance(e, SetReadbackError):
+            # Finding 6: the setting that failed its read-back, and what the meter actually has when the
+            # post-write setup decoded it, from the failed write itself - no refresh needed
+            mismatch = {"settings": [e.setting],
+                        "readback": {e.setting: e.readback} if e.readback is not None else {}}
         if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
             text = reason                   # the meter answered definitely: keep its own words
         else:
@@ -699,7 +713,7 @@ class FlukeWorker(QObject):
             text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
         if str(backup) not in text:         # I4: the path, not the word "backup", decides
             text = f"{text}; backup: {backup}"
-        self.settings_write_failed.emit(text, write_id)
+        self.settings_write_failed.emit(text, write_id, mismatch)
 
     def _ctrl_failure(self, e: Exception) -> None:
         if isinstance(e, Cancelled) or self._stopping.is_set():
@@ -785,10 +799,11 @@ class FlukeWorker(QObject):
         that is recording is seen from IS, so no QM is sent to find that out; the guard in `readings()` still
         answers for a recording that starts between the two. That is a state the meter is in, not a failure: no
         error is raised and nothing is sent to stop it."""
-        if self._stops_recording and _recording_now(meter):
-            self._emit(self.readings_paused, READINGS_PAUSED)
-            return
         try:
+            # the whole acquisition, the recording preflight included: a timeout of that status query is a failed read
+            if self._stops_recording and _recording_now(meter):
+                self._emit(self.readings_paused, READINGS_PAUSED)
+                return
             if meter.reads_slots:
                 # a slot meter says what each slot holds, and its unit, with the values (one acquisition)
                 found = meter.readings_with_sources()
@@ -799,6 +814,15 @@ class FlukeWorker(QObject):
         except RecordingWouldStop:
             self._emit(self.readings_paused, READINGS_PAUSED)
             return
+        except DisplayChanged as e:
+            # Only the driver's own "the display moved twice" - any other ProtocolError, a garbled reading included,
+            # is a real error and goes to `failed`. The readings the panel has stay, and the clock and HOLD still read.
+            log.warning("fluke readings not read: %s", e)
+            self._emit(self.readings_stale, READINGS_STALE)
+            return
+        except Exception:
+            self._emit(self.readings_failed)       # then the Refresh fails as it did: this says which read it was
+            raise
         self._emit(self.readings, readings)
 
     def _note_held(self, meter) -> None:
@@ -925,7 +949,7 @@ class FlukeWorker(QObject):
         says `writing`, never the generic `busy`, so the panel keeps the form enabled through the write."""
         if self._cleaned or self._stopping.is_set():
             self.settings_write_failed.emit(
-                "the write was not sent: the worker is closing", write_id)
+                "the write was not sent: the worker is closing", write_id, None)
             return
 
         def act() -> None:

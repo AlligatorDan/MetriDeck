@@ -119,6 +119,73 @@ def test_open_keeps_the_opened_record_selected_while_saves_come_in(made, qtbot):
     assert win.latest_saved.name in combo.itemText(0)
 
 
+def test_latest_saved_is_reread_when_a_pending_save_reports_a_rewritten_record(made):
+    """math F1: a panel reports a save with the record as it read it. A page edit that rewrote the
+    sidecar while the save was pending must not be cached away: `latest_saved` is what the library
+    holds now, so Analyse never prefers a cached record older than the sidecar on disk."""
+    from dataclasses import replace
+
+    win, _w, _cfg = made
+    math = [{"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}]
+    rec = win.library.save_capture(make_capture(), name="pending", settings={})
+    reported = replace(rec, math=list(rec.math))     # the record the save carries, as it read it
+    win.library.set_math(rec, math)                  # a page edit rewrites the sidecar while it is pending
+    win.capture_tab.capture_saved.emit(reported)
+    assert win.latest_saved is not None and win.latest_saved.math == math
+
+
+def test_latest_saved_is_reread_when_a_page_rewrite_reports_a_stale_record(made):
+    """I1 (review fix 1): the page-rewrite notification goes through the Library re-read too: a
+    notification object older than the sidecar must not replace the cache."""
+    from dataclasses import replace
+
+    win, _w, _cfg = made
+    math = [{"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}]
+    rec = win.library.save_capture(make_capture(), name="cap", settings={})
+    win.capture_tab.capture_saved.emit(rec)               # the save's report: the cache is the sidecar's content
+    win.library.set_math(rec, math)                       # a page edit rewrites the sidecar
+    stale = replace(rec, math=[])                         # a notification object older than its own write
+    win.instruments_page.record_changed.emit(stale)       # the page-rewrite path
+    assert win.latest_saved is not None and win.latest_saved.math == math
+
+
+def test_a_failed_reread_on_a_new_save_is_retried_on_the_next_listing(made, qtbot, monkeypatch):
+    """Review fix 2 (Important) + New-B: a one-shot read failure on a new save's report must not
+    leave the previous capture in the first row once the new sidecar is readable again, and the
+    recovery must move an unpinned selection to the new capture just as a normal save's report does."""
+    from pathlib import Path
+
+    win, _w, _cfg = made
+    first = win.library.save_capture(make_capture(), name="first", settings={})
+    win.capture_tab.capture_saved.emit(first)
+    assert win.latest_saved is not None and win.latest_saved.npz == first.npz
+    win.lister.wait()                                # no listing may race the one-shot
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+
+    second = win.library.save_capture(make_capture(), name="second", settings={})
+    real, failed = Path.read_bytes, []
+
+    def flaky(self):
+        if self == second.sidecar and not failed:    # one shot: the new save's re-read fails once
+            failed.append(1)
+            raise PermissionError("locked")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky)
+    win.capture_tab.capture_saved.emit(second)       # the report; its verified re-read hits the failure
+    assert failed == [1]
+    assert win.latest_saved is not None and win.latest_saved.npz == first.npz   # until recovery
+    win.lister.refresh()                             # the next listing retries the pending re-read
+    win.lister.wait()
+    assert win.latest_saved is not None and win.latest_saved.npz == second.npz  # the new capture takes the row
+    combo = win.analyse_tab.capture_combo
+    assert combo.itemData(0) is not None and combo.itemData(0).npz == second.npz
+    # New-B: the unpinned selection follows the recovered capture, not the old one's Library row
+    assert combo.currentIndex() == 0
+    assert combo.currentData() is not None and combo.currentData().npz == second.npz
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+
+
 def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):
     from freescope.desk.library import Library
 
@@ -137,6 +204,190 @@ def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_pat
     qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
     assert combo.currentIndex() == 1 and combo.currentData().npz == outside.npz
     assert combo.itemText(1) == "Opened – outside"
+
+
+def test_an_outside_npz_without_a_sidecar_opens_and_stays_selected(made, qtbot, tmp_path):
+    """Final review I1: an external .npz with no sidecar (Open of a bare capture) is usable in
+    Analyse: its Opened row is enabled and stays selected, not disabled and not displaced."""
+    from freescope.desk.library import Library
+
+    win, w, _cfg = made
+    outside = Library(tmp_path / "elsewhere").save_capture(make_capture(), name="outside", settings={})
+    outside.sidecar.unlink()                          # the valid .npz with no sidecar
+    win._on_open_external(outside)
+    win.lister.wait()
+    combo = win.analyse_tab.capture_combo
+    rows = [i for i in range(combo.count()) if combo.itemData(i) is not None and combo.itemData(i).npz == outside.npz]
+    assert rows, "the opened capture is not in the picker"
+    i = rows[0]
+    assert combo.model().item(i).isEnabled()          # RED: disabled as "couldn't read - retrying"
+    assert combo.itemData(i).error is None
+    assert combo.currentIndex() == i and combo.currentData().npz == outside.npz
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    assert win.analyse_tab.view._math_editable
+
+
+def test_the_page_and_analyse_do_not_share_a_warning_save_record(made, qtbot, monkeypatch):
+    """Re-review Critical (C1 not addressed): a Capture-all save whose metadata write warned leaves
+    a bare .npz the page's MathKeeper holds. With the listing held back, Analyse's first row must
+    not be that same object: Analyse adding M2 and storing an analysis on it must not advance the
+    keeper's baseline in place, so the page's next edit is refused by the compare-and-swap and the
+    sidecar keeps M2 and its analysis."""
+    from freescope.desk import library as library_mod
+    from freescope.desk.library import reload
+
+    win, w, cfg = made
+    win.worker.status_changed.emit(GREEN)
+    win.lister.wait()                                         # the listing that started at construction lands
+    monkeypatch.setattr(win.lister, "refresh", lambda: None)  # no listing from here on: held back
+
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = win.library.save_capture(make_capture(), name="warned", settings={}, math=[],
+                                      group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    cap = warned.load_capture()
+    task = object()
+    win.capture_tab.math_keeper.begin(task, cap)              # the page's save holds the record...
+    win.capture_tab.math_keeper.saved(task, warned, cap, True)
+    win.capture_tab.capture_saved.emit(warned)                # ...and reports it, as capture_tab does
+
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    combo = win.analyse_tab.capture_combo
+    row = combo.itemData(0)
+    assert row is not None and row.npz == warned.npz
+    assert combo.model().item(0).isEnabled()
+
+    m2 = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    win.library.set_math(row, [m2], expected_math=[])         # Analyse adds M2 (the disk held no math)...
+    win.library.add_analysis(row, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    assert warned.math == []                                  # ...and stores an analysis on it: the
+    assert warned.analyses == []                              # keeper's record never advances (shared: RED)
+
+    m1 = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    win.capture_tab.view.set_math([m1])                       # the page adds M1...
+    win.capture_tab.view.math_changed.emit([m1])
+    said = json.loads(warned.sidecar.read_text(encoding="utf-8"))
+    assert said["math"] == [m2]                               # RED: the page replaced Analyse's math
+    assert [e["channel"] for e in reload(warned).analyses] == ["M2"]
+    assert "Math not saved" in win.capture_tab.error_label.text()
+    assert win.capture_tab.math_keeper._conflicted is warned
+
+
+def test_the_warned_save_is_not_shared_when_the_window_read_of_it_fails(made, qtbot, monkeypatch):
+    """Re-review round 3 (C1, the variant): the window's read of a warned save fails transiently.
+    The first row must still not be the save's record object - the page's MathKeeper holds it -
+    whatever the read did: Analyse adding M2 and storing an analysis on it must not advance the
+    keeper in place, so the page's next edit is refused and the sidecar keeps M2 and its analysis,
+    the same result as when the read succeeds."""
+    from datetime import datetime
+
+    from freescope.desk import library as library_mod
+    from freescope.desk.library import reload
+
+    win, w, cfg = made
+    win.worker.status_changed.emit(GREEN)
+    win.lister.wait()                                         # the listing that started at construction lands
+    monkeypatch.setattr(win.lister, "refresh", lambda: None)  # no listing from here on: held back
+
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = win.library.save_capture(make_capture(), name="warned", settings={}, math=[],
+                                      group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    cap = warned.load_capture()
+    task = object()
+    win.capture_tab.math_keeper.begin(task, cap)              # the page's save holds the record...
+    win.capture_tab.math_keeper.saved(task, warned, cap, True)
+
+    # the save's read fails transiently: the record read comes back unreadable, as a OneDrive lock
+    # or a busy disk would; once the report lands, reads recover.
+    real_record_for = library_mod._record_for
+    during_report = {"on": False}
+
+    def flaky_record_for(npz, bare_cache=None):
+        if during_report["on"]:
+            return library_mod.CaptureRecord(npz, npz.stem, "", datetime(2026, 1, 1), 0, [], {}, "", [],
+                                             error="OSError: the capture could not be read")
+        return real_record_for(npz, bare_cache)
+
+    monkeypatch.setattr(library_mod, "_record_for", flaky_record_for)
+    during_report["on"] = True
+    win.capture_tab.capture_saved.emit(warned)                # ...and reports it, as capture_tab does: its read fails
+    during_report["on"] = False
+
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    combo = win.analyse_tab.capture_combo
+    row = combo.itemData(0)
+    assert row is not None and row.npz == warned.npz
+    assert combo.model().item(0).isEnabled()
+
+    m2 = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    win.library.set_math(row, [m2], expected_math=[])         # Analyse adds M2 (the disk held no math)...
+    win.library.add_analysis(row, {"tool": "stats", "channel": "M2", "params": {}, "result": {}})
+    assert warned.math == []                                  # ...and stores an analysis on it: the
+    assert warned.analyses == []                              # keeper's record never advances (shared: RED)
+
+    m1 = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    win.capture_tab.view.set_math([m1])                       # the page adds M1...
+    win.capture_tab.view.math_changed.emit([m1])
+    said = json.loads(warned.sidecar.read_text(encoding="utf-8"))
+    assert said["math"] == [m2]                               # RED: the page replaced Analyse's math
+    assert [e["channel"] for e in reload(warned).analyses] == ["M2"]
+    assert "Math not saved" in win.capture_tab.error_label.text()
+    assert win.capture_tab.math_keeper._conflicted is warned
+
+
+def test_the_warned_save_first_analyse_row_keeps_the_save_name(made, qtbot, monkeypatch):
+    """Re-review round 3 (Minor + R-A11): the warned save's first Analyse row shows the save-time
+    name and client, not the timestamped file stem: Analyse's row is an independent copy of the
+    save's record - the same description, no math, no analyses - with no disk read to fail."""
+    from freescope.desk import library as library_mod
+
+    win, w, cfg = made
+    win.worker.status_changed.emit(GREEN)
+    win.lister.wait()                                         # the listing that started at construction lands
+    monkeypatch.setattr(win.lister, "refresh", lambda: None)  # no listing from here on: held back
+
+    real_write = library_mod._write_sidecar
+
+    def warn_on_group(rec):
+        if rec.group is not None:
+            raise OSError("metadata write failed")
+        return real_write(rec)
+
+    monkeypatch.setattr(library_mod, "_write_sidecar", warn_on_group)
+    warned = win.library.save_capture(make_capture(), name="bench run", settings={}, math=[],
+                                      group={"id": "0123456789abcdef", "started": "2026-12-11T09:30:00"})
+    monkeypatch.setattr(library_mod, "_write_sidecar", real_write)
+    assert warned.warning is not None and not warned.sidecar.exists()
+
+    cap = warned.load_capture()
+    task = object()
+    win.capture_tab.math_keeper.begin(task, cap)
+    win.capture_tab.math_keeper.saved(task, warned, cap, True)
+    win.capture_tab.capture_saved.emit(warned)
+    qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
+    combo = win.analyse_tab.capture_combo
+    assert combo.itemText(0).startswith("Latest saved capture – bench run (FreeScope, ")
+    assert combo.itemData(0).name == "bench run"              # RED: the timestamped file stem
+    assert combo.model().item(0).isEnabled()
 
 
 def test_dark_by_default(made):
@@ -518,7 +769,7 @@ def test_instrument_actions_follow_the_page_shown(made):
     assert all(a.isEnabled() for a in actions)
 
 
-def test_space_captures_on_the_meter_page(made):
+def test_space_captures_on_the_meter_page(made, qtbot):
     """Space on a meter's page asks that meter's own panel for its capture; the scope's worker hears nothing."""
     win, worker, _ = made
     add_meters(win, FLUKE)
@@ -531,6 +782,8 @@ def test_space_captures_on_the_meter_page(made):
     win.capture_action.trigger()
     assert len(asked) == 1, "the panel did not ask its worker for a capture"
     assert worker.calls.count("capture") == scope_before, "the Hantek worker received a capture"
+    # the panel's capture and save finish on their own threads: teardown must not close the window mid-capture
+    qtbot.waitUntil(lambda: not panel.capture_in_progress(), timeout=10000)
 
 
 def test_space_captures_the_one_input_that_is_on(made):
@@ -662,7 +915,9 @@ def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qt
     assert len(asks) == WORKER_TRIES
     assert not win.isVisible()                     # hidden, and still open: it waits for its meter
     assert drained == [], "it drained the saves while a meter thread was still working"
-    qtbot.wait(1500)                               # the retry interval is a second
+    # the retry interval is a second, but when it fires depends on the loaded machine: wait for the
+    # drain and the hand-ended program, bounded at ten seconds, instead of assuming 1.5 s is enough
+    until(qtbot, lambda: drained == ["instruments_page"] and quits == [True])
     assert drained == ["instruments_page"], "it never finished closing"   # that page drains the Hantek's too
     assert not win._close_timer.isActive()
     assert len(asks) > WORKER_TRIES                # and it asked its meter again in the meantime

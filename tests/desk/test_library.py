@@ -590,6 +590,83 @@ def test_set_math_keeps_unknown_op(tmp_path):
     assert lib.list_captures()[0].math == [new_mul, UNKNOWN_OP]
 
 
+def test_set_math_expected_math_is_a_compare_and_swap(tmp_path):
+    """Review fix 2: `expected_math` is the list the caller edited from. When the math read fresh
+    from the sidecar differs, nothing is written and MathChangedError says so; `None` keeps the
+    replace-whatever-is-stored behaviour."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="cas", settings={}, math=[MUL])
+    other = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+    lib.set_math(rec, [other])                            # another edit lands first
+    new = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    with pytest.raises(library.MathChangedError, match="changed on disk"):
+        lib.set_math(rec, [new], expected_math=[MUL])     # edited from the list the disk no longer holds
+    assert lib.list_captures()[0].math == [other]         # nothing was written
+    lib.set_math(rec, [new], expected_math=[other])       # editing from what is stored now: it lands
+    assert lib.list_captures()[0].math == [new]
+    lib.set_math(rec, [MUL])                              # None: today's behaviour, no check
+    assert lib.list_captures()[0].math == [MUL]
+
+
+def test_set_math_tracks_expected_existence(tmp_path):
+    """Final review C1 (ledger triage, library.py:481): with `expected_math`, a deleted sidecar is
+    the empty list, not the caller's own stale record - the comparison must not pass on a deleted
+    sidecar and must create none. And a capture with no sidecar, edited from [], lands."""
+    lib = Library(tmp_path)
+    lib.save_capture(make_capture(), name="gone", settings={}, math=[MUL])
+    listed = lib.list_captures()[0]
+    listed.sidecar.unlink()                               # the sidecar is deleted: the disk's math is [] now
+    new = {"id": "M1", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
+    with pytest.raises(library.MathChangedError, match="changed on disk"):
+        lib.set_math(listed, [new], expected_math=[MUL])  # edited from what the disk no longer holds
+    assert not listed.sidecar.exists()                    # and no sidecar was created
+    bare = lib.list_captures()[0]                         # the capture as the listing reads it now
+    assert bare.math == []
+    lib.set_math(bare, [MUL], expected_math=[])           # a bare capture edited from []: it lands
+    assert lib.list_captures()[0].math == [MUL]
+
+
+def test_the_bare_cache_does_not_share_its_lists(tmp_path):
+    """Re-review round 2 (R-A6): the listing's bare cache must not share its mutable lists with the
+    records it hands out - a write on one read must not advance the next read of the same bare .npz."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="bare", settings={}, math=[MUL])
+    rec.sidecar.unlink()
+    a, b = lib.list_captures()[0], lib.list_captures()[0]      # the same bare cache entry, two reads
+    lib.set_math(a, [MUL], expected_math=[])
+    assert b.math == []                                         # RED: the cache's list advanced in place
+    assert lib.list_captures()[0].math == [MUL]                 # the disk's truth: the written sidecar
+
+
+def test_a_rewrite_between_the_stamp_and_the_read_is_not_labelled_current(tmp_path, monkeypatch):
+    """Review fix 2 (Critical): the sidecar stamp is taken BEFORE the bytes are read. A rewrite
+    landing in that gap must not label the old bytes with the new file's stamp - the freshness
+    check then rejects the old bytes (the safe direction) instead of accepting them as current."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="race", settings={}, math=[MUL])
+    sub = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}, "label": "rewritten"}
+    side = rec.sidecar
+    real, raced = Path.read_bytes, []
+
+    def race(self):
+        if self == side and not raced:            # one rewrite, in the gap between stamp and read
+            raced.append(1)
+            old = real(self)                      # the bytes as they are before the rewrite lands
+            raw = json.loads(old)
+            raw["math"] = [sub]
+            side.write_text(json.dumps(raw), encoding="utf-8")
+            return old                            # the in-flight read still gets the old bytes
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", race)
+    fresh = library.reload(rec)                   # stamped before the read; the rewrite lands in the gap
+    assert raced == [1]
+    assert fresh.math == [MUL]                    # the old bytes were parsed...
+    assert not library.sidecar_current(fresh)     # ...but they are never labelled the disk's content
+    again = library.reload_verified(fresh)        # the next read gets what the disk holds, verified
+    assert again is not None and again.math == [sub]
+
+
 def test_save_with_math_stores_only_input_channels_in_npz(tmp_path):
     import numpy as np
     lib = Library(tmp_path)
@@ -598,3 +675,15 @@ def test_save_with_math_stores_only_input_channels_in_npz(tmp_path):
         files = set(data.files)
     assert "ch1_volts" in files and "ch2_volts" in files
     assert not any("M1" in f or "math" in f for f in files)
+
+
+def test_inferred_group_is_never_written_to_a_sidecar(tmp_path):
+    """Every write path (notes, rename, analysis) leaves a record's display-only hint out of its sidecar."""
+    lib = Library(tmp_path)
+    rec = lib.save_capture(make_capture(), name="a", settings={})
+    rec.hint_group = {"id": "0f2c1a5b7d3e4f60a1b2c3d4e5f60718", "started": "2026-11-18T09:30:00",
+                      "instruments": ["hantek"]}
+    rec = lib.set_notes(rec, "note")
+    rec = lib.rename(rec, "b")
+    assert rec.group is None
+    assert "group" not in json.loads(rec.sidecar.read_text(encoding="utf-8"))

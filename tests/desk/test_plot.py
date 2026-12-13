@@ -621,6 +621,55 @@ def test_cursor_readout_missing_out_of_span_nan_empty_and_single_ch2(qtbot):
     assert "CH1" not in v.readout_text()
 
 
+def test_cursor_off_the_record_shows_dash(qtbot):
+    """CH2's record ends at +1 µs while the capture runs to +4 µs: a cursor past CH2's last
+    sample shows '–' for CH2 and for the delta."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({
+        1: Trace(1, np.arange(1.0, 11.0), 1e6, 2.0, 0.0, trigger_offset=5),        # -5 .. +4 µs
+        2: Trace(2, np.array([1.0, 2.0, 3.0, 4.0]), 1e6, 2.0, 0.0, trigger_offset=2),  # -2 .. +1 µs
+    }, True))
+    v.set_cursors(0.0, 2e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "3.000 V"      # CH2 at 0 µs: its third sample
+    assert lines[2].split("\t")[-1] == "–"            # +2 µs is past CH2's last sample (+1 µs)
+    assert lines[3].split("\t")[-1] == "–"            # the delta needs both cursors on the record
+
+    # Within one sample of an endpoint but off the record: still '–', not the endpoint's value
+    v.set_cursors(0.0, 1.25e-6)                       # +1.25 µs rounds onto CH2's last sample (+1 µs)
+    lines = v.readout_text().splitlines()
+    assert lines[2].split("\t")[-1] == "–"
+    assert lines[3].split("\t")[-1] == "–"
+    v.set_cursors(-2.25e-6, 0.0)                      # -2.25 µs rounds onto CH2's first sample (-2 µs)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "–"
+    assert lines[3].split("\t")[-1] == "–"
+
+    # Exactly on an endpoint is a valid reading
+    v.set_cursors(-2e-6, 1e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "1.000 V"      # CH2's first sample
+    assert lines[2].split("\t")[-1] == "4.000 V"      # CH2's last sample
+    assert lines[3].split("\t")[-1] == "3.000 V"      # the delta of the two endpoints
+
+
+def test_cursor_on_nan_sample_shows_dash(qtbot):
+    """A cursor on a NaN sample of a math trace shows '–' for the trace and for the delta."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({
+        1: Trace(1, np.array([1.0, 2.0, 3.0, 4.0]), 1e6, 2.0, 0.0, trigger_offset=2),
+        2: Trace(2, np.array([1.0, 2.0, np.nan, 4.0]), 1e6, 2.0, 0.0, trigger_offset=2),
+    }, True))
+    _diff(v)                                          # M1 = CH1 - CH2: NaN at the trigger sample
+    v.set_cursors(0.0, 1e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "–"            # M1 at 0 µs: NaN sample
+    assert lines[2].split("\t")[-1] == "0.000 V"      # M1 at +1 µs: 4.0 - 4.0
+    assert lines[3].split("\t")[-1] == "–"
+
+
 @pytest.mark.parametrize("value,unit,expected", [
     (9.9994e-13, "s", "9.999e-13 s"),
     (9.9996e-13, "s", "1.000 ps"),
@@ -644,6 +693,7 @@ def test_cursor_readout_missing_out_of_span_nan_empty_and_single_ch2(qtbot):
     (-12.5e-3, "V", "-12.50 mV"),
     (4.51, "V", "4.510 V"),
     (1e-120, "s", "1.000e-120 s"),
+    (-0.03101, "", "-0.03101"),          # F7: dimensionless, never an SI prefix
 ])
 def test_fmt_cursor_fits_column_width_and_keeps_trailing_zeros(qtbot, value, unit, expected):
     from PySide6.QtGui import QFontMetrics
@@ -1388,6 +1438,227 @@ def test_deep_record_decimation_bounded_time_and_memory(qtbot):
     assert t_band < 20.0, f"_band_data took {t_band:.2f} s"
 
 
+# ---- P3/P4: band decimation reduces each finite span separately; Fit sees one-sided extremes ---------
+
+def _sparse_nan_band(n, every=113):
+    """A ±1 V envelope whose two sides are both missing at every `every`-th sample."""
+    lo = np.full(n, -1.0)
+    hi = np.full(n, 1.0)
+    lo[::every] = np.nan
+    hi[::every] = np.nan
+    return lo, hi
+
+
+def _fill_area(bx: np.ndarray, by: np.ndarray) -> float:
+    """Total shoelace area of the finite spans of a `_band_polygon` result."""
+    ok = np.isfinite(bx) & np.isfinite(by)
+    padded = np.concatenate(([False], ok, [False]))
+    d = np.diff(padded.astype(np.int8))
+    total = 0.0
+    for s, e in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+        x, y = bx[s:e], by[s:e]
+        total += 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+    return total
+
+
+def _fill_covers(bx: np.ndarray, by: np.ndarray, x0: float, x1: float) -> bool:
+    """True if any edge of a closed fill subpath spans the open interval (x0, x1) in seconds: the fill
+    draws over the interval even when no vertex sits inside it. An edge that only touches an end (a
+    vertical edge at x0 or x1) is not a crossing; the 1 ps tolerance absorbs rounding at the ends."""
+    tol = 1e-12
+    ok = np.isfinite(bx) & np.isfinite(by)
+    padded = np.concatenate(([False], ok, [False]))
+    d = np.diff(padded.astype(np.int8))
+    for s, e in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+        pts = list(zip(bx[s:e], by[s:e]))
+        pts.append(pts[0])                       # every subpath closes on itself
+        for (xa, _), (xb, _) in zip(pts, pts[1:]):
+            if min(xa, xb) < x1 - tol and max(xa, xb) > x0 + tol:
+                return True
+    return False
+
+
+def test_band_fill_excludes_missing_samples(qtbot):
+    """P3: 80,001 points, one k=5 block with samples 101-103 missing, and a gap at sample 105 that
+    starts the next block. In each case the fill contains the valid samples on both sides of the gap,
+    nothing at any missing location, and no polygon edge crosses the missing interval: a vertex-only
+    check can pass while an edge spans the gap, and the collapsed midpoint used to draw such an edge."""
+    n = 80_001
+    for missing, before, after in (((101, 102, 103), 100.0, 104.0), ((105,), 104.0, 106.0)):
+        lo = np.full(n, -1.0)
+        hi = np.full(n, 1.0)
+        lo[list(missing)] = np.nan
+        hi[list(missing)] = np.nan
+        cap = Capture({1: Trace(1, (lo + hi) / 2.0, 1e6, 1.0, 0.0, unit="V", trigger_offset=0,
+                                envelope=(lo, hi))}, True)
+        v = WaveformView()
+        qtbot.addWidget(v)
+        v.show_capture(cap)
+        bx, by = v.bands[1].getData()            # the enclosed fill: closed polygons + NaN separators
+        drawn = bx[np.isfinite(bx) & np.isfinite(by)] * 1e6
+        for gap in missing:
+            assert not np.any(np.isclose(drawn, float(gap))), f"the fill covers the missing sample at {gap} µs"
+        assert not _fill_covers(bx, by, before * 1e-6, after * 1e-6), (
+            f"a fill edge crosses the gap between {before} and {after} µs")
+        assert np.any(np.isclose(drawn, before)) and np.any(np.isclose(drawn, after))
+
+
+def test_band_keeps_run_boundary_samples(qtbot):
+    """I1: a gap at a block boundary dropped the boundary sample of the neighbouring fully finite
+    block, which emitted only its midpoint. A gap at sample 105 (k=5) must keep the run's last
+    sample at 104 µs; a gap at sample 100 must keep the previous block's last sample at 99 µs; and
+    the record's own endpoints survive a gap anywhere in the middle."""
+    n = 80_001
+
+    def drawn_us(gap_at):
+        lo = np.full(n, -1.0)
+        hi = np.full(n, 1.0)
+        lo[gap_at] = np.nan
+        hi[gap_at] = np.nan
+        tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", trigger_offset=0, envelope=(lo, hi))
+        v = WaveformView()
+        qtbot.addWidget(v)
+        v.show_capture(Capture({1: tr}, True))
+        bx, by = v.bands[1].getData()
+        return bx[np.isfinite(bx) & np.isfinite(by)] * 1e6
+
+    drawn = drawn_us(105)
+    assert np.any(np.isclose(drawn, 104.0)), "the run's last sample before a gap at a block edge was dropped"
+    drawn = drawn_us(100)
+    assert np.any(np.isclose(drawn, 99.0)), "the run's last sample before a gap at the record start was dropped"
+    drawn = drawn_us(40_000)
+    assert np.any(np.isclose(drawn, 0.0)), "the record's first sample was dropped"
+    assert np.any(np.isclose(drawn, float(n - 1))), "the record's last sample was dropped"
+
+
+def test_band_keeps_fill_with_sparse_nans(qtbot):
+    """P3: 8,000,000 points with one NaN every 113 samples. Each jointly finite span keeps its own
+    non-zero-width fill, so the band's polygons have non-zero total area; the collapsed midpoint
+    left every retained point isolated between separators, with zero area."""
+    from freescope.desk.plot import _band_data, _band_polygon
+
+    n = 8_000_000
+    lo, hi = _sparse_nan_band(n)
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", envelope=(lo, hi))
+    bt, blo, bhi = _band_data(tr)
+    bx, by, _ = _band_polygon(bt, blo, bhi)
+    assert _fill_area(bx, by) > 0.0, "the band lost its fill over valid spans"
+
+
+def test_fit_sees_one_sided_spike(qtbot):
+    """P4: a block whose lower envelope is all NaN and whose upper envelope holds one 80 V sample.
+    Fit's top is ≥ 80 V: each side's finite samples give Fit its own bound, so a one-sided extreme
+    is not dropped by the decimation."""
+    n = 80_001                                   # k=5: samples 50,000-50,004 share block 10,000
+    lo = np.zeros(n)
+    hi = np.zeros(n)
+    lo[50_000:50_005] = np.nan                   # that block's lower envelope is all missing
+    hi[50_000] = 80.0                            # one 80 V sample on the upper envelope
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", trigger_offset=0, envelope=(lo, hi))
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: tr}, True))
+    v.fit()
+    _y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y1 >= 80.0
+
+
+def test_band_decimation_time_budget(qtbot):
+    """Guard against a big slowdown, not a benchmark: 2,000,000 points with one NaN every 113
+    samples decimate in under 0.5 s (best of two runs)."""
+    from freescope.desk.plot import _band_data
+
+    n = 2_000_000
+    lo, hi = _sparse_nan_band(n)
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", envelope=(lo, hi))
+    runs = []
+    for _ in range(2):
+        t0 = time.perf_counter()
+        _band_data(tr)
+        runs.append(time.perf_counter() - t0)
+    best = min(runs)
+    assert best < 0.5, f"band decimation of 2 M points took {best:.2f} s (runs: {runs})"
+
+
+def test_band_keeps_run_interior_peak(qtbot):
+    """I2: mixed-block decimation kept only a run's endpoints, dropping an interior peak that the
+    pre-decimation row max had shown. Samples 100–102 jointly finite, 103 missing, an 80 V upper
+    spike at 101: the drawn band must contain the spike at its own sample time, not just the run's
+    1 V endpoints."""
+    from freescope.desk.plot import _band_data
+
+    n = 80_001
+    lo = np.full(n, -1.0)
+    hi = np.full(n, 1.0)
+    lo[103] = np.nan
+    hi[103] = np.nan
+    hi[101] = 80.0
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", trigger_offset=0, envelope=(lo, hi))
+    bt, blo, bhi = _band_data(tr)
+    assert np.any(np.isclose(bhi, 80.0)), "the run's interior peak was decimated away"
+    assert np.any(np.isclose(bt[np.isclose(bhi, 80.0)] * 1e6, 101.0)), "the peak lost its sample time"
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: tr}, True))
+    bx, by = v.bands[1].getData()
+    drawn = by[np.isfinite(bx) & np.isfinite(by)]
+    assert np.any(np.isclose(drawn, 80.0)), "the drawn band lost the interior peak"
+
+
+def test_band_treats_infinity_as_missing(qtbot):
+    """I3: an infinite envelope sample is missing, exactly like a NaN. An upper +inf at sample 102
+    in an otherwise finite block (k=5) must not become a single infinite representative: the runs
+    through 101 and from 103 survive, and no infinite point is emitted."""
+    from freescope.desk.plot import _band_data
+
+    n = 80_001
+    lo = np.full(n, -1.0)
+    hi = np.full(n, 1.0)
+    hi[102] = np.inf
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", trigger_offset=0, envelope=(lo, hi))
+    bt, blo, bhi = _band_data(tr)
+    assert not np.any(np.isinf(bt) | np.isinf(blo) | np.isinf(bhi)), "an infinite point was emitted"
+    drawn = bt * 1e6
+    for keep in (100.0, 101.0, 103.0, 104.0):
+        assert np.any(np.isclose(drawn[np.isfinite(blo) & np.isfinite(bhi)], keep)), (
+            f"the runs through the infinite sample lost {keep} µs")
+
+
+def test_fit_keeps_bound_when_other_side_missing(qtbot):
+    """I4: an all-NaN lower side and an upper side with an 80 V spike. Each side's bound stands on
+    its own: the surviving upper bound reaches Fit even though the lower side has no finite sample,
+    instead of the whole record falling back to the midpoint."""
+    n = 80_001
+    lo = np.full(n, np.nan)
+    hi = np.zeros(n)
+    hi[50_000] = 80.0
+    tr = Trace(1, np.zeros(n), 1e6, 1.0, 0.0, unit="V", trigger_offset=0, envelope=(lo, hi))
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: tr}, True))
+    v.fit()
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y1 >= 80.0, "the surviving upper bound was discarded"
+    assert y0 <= 0.0, "the missing lower side did not fall back to the midpoint's floor"
+
+
+def test_fit_one_sided_bound_never_reverses(qtbot):
+    """I4 (review fix 2): a missing lower side with a 100 V midpoint and a finite 0 V upper bound,
+    sharing the left axis with a 40-50 V trace on channel 3. The lower side's fallback must not reverse
+    the pair, and Fit's range must include the surviving 0 V bound and the 50 V trace."""
+    n = 1000
+    lo = np.full(n, np.nan)
+    hi = np.zeros(n)
+    tr1 = Trace(1, np.full(n, 100.0), 1e6, 1.0, 0.0, unit="V", trigger_offset=0, envelope=(lo, hi))
+    tr3 = Trace(3, np.where(np.arange(n) % 2, 40.0, 50.0), 1e6, 1.0, 0.0, unit="V", trigger_offset=0)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: tr1, 3: tr3}, True))
+    v.fit()
+    y0, y1 = v.plot.getPlotItem().vb.viewRange()[1]
+    assert y0 <= 0.0, f"Fit's range {y0:.2f}..{y1:.2f} V excludes the surviving 0 V bound"
+    assert y1 >= 50.0, f"Fit's range {y0:.2f}..{y1:.2f} V excludes the 50 V trace"
+
 # ---- channel names, four channels, one title format (GUI consistency task 3) -------------------------
 
 def _four_channel_capture(a_volts: float = 1.0, c_volts: float = 5.0, *, visible=(1, 2, 3, 4)) -> Capture:
@@ -1566,6 +1837,25 @@ def test_all_nan_math_fit_does_not_raise(qtbot):
     v.reset_view()
     v.set_cursors(0.0, 1e-5)
     assert v.readout_text().splitlines()[1].split("\t")[-1] == "–"
+
+
+def test_dimensionless_math_cursor_readout_has_no_si_prefix(qtbot):
+    """F7: M1 = CH1 ÷ CH2 with equal units is dimensionless; the readout shows a plain number,
+    never an SI prefix ('-31.01 m' reads as metres)."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({
+        1: Trace(1, np.array([0.0, 0.0, -0.03101, 0.0]), 1e6, 1.0, 0.0, trigger_offset=2),
+        2: Trace(2, np.ones(4), 1e6, 1.0, 0.0, trigger_offset=2),
+    }, True))
+    v.set_math([_math("div")])
+    assert v.math_status()["M1"] is None
+    assert v.math_traces()["M1"].unit == ""                    # equal units divide out: dimensionless
+    v.set_cursors(0.0, 1e-6)
+    lines = v.readout_text().splitlines()
+    assert lines[1].split("\t")[-1] == "-0.03101"              # M1 at 0 µs: -0.03101 / 1.0
+    assert lines[2].split("\t")[-1] == "0.000"                 # M1 at +1 µs: 0.0 / 1.0
+    assert lines[3].split("\t")[-1] == "0.03101"               # the delta, likewise plain
 
 
 def test_math_visible_toggle(qtbot):

@@ -525,6 +525,7 @@ class MathBar(QWidget):
         idx = next((i for i, m in enumerate(out) if isinstance(m, dict) and m.get("id") == mid), None)
         if res is None:
             if idx is None:
+                self.edit_rejected.emit()     # the id is already gone: free the edit anchor, write nothing
                 return
             del out[idx]
         elif idx is None:

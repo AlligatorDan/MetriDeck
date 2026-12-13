@@ -42,6 +42,14 @@ class RecordingWouldStop(ProtocolError):
     """
 
 
+class DisplayChanged(ProtocolError):
+    """A meter that names its readings by display slot moved its displays twice while one Refresh read them.
+
+    Raised only by the driver, where two `QM` slot tables of one acquisition disagree and the acquisition was
+    taken again and still disagreed. The readings were not reported; asking again is the answer. Every other
+    `ProtocolError`, a garbled reading included, is a real error and is not this."""
+
+
 class NoTrigger(DsoError):
     """No trigger / no waveform data arrived before the timeout (e.g. Normal sweep, no signal)."""
 

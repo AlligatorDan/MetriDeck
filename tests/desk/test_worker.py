@@ -182,6 +182,8 @@ def test_cancel_while_waiting_for_trigger(qtbot, desk):
     assert not recorder.progress
     with qtbot.waitSignal(worker.capture_finished, timeout=1500):
         worker.cancel()
+    # waitSignal's callback runs on the worker thread, ahead of the recorder's queued slot: wait for the recorder
+    until(qtbot, lambda: recorder.finished)
     assert recorder.finished == [(False, "cancelled")]
     assert not recorder.progress
 

@@ -49,6 +49,11 @@ STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters
 # Not through fluke_exchange: a setup block, the baud rate, the commands the meter must settle after and
 # power off and on. Each has an operation that does the whole job, or is not available through the service.
 _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
+# The one command `fluke_exchange` may resend after ESC under `single_resend`: the authorised stop-recording download
+# (`QW`). The driver's recording guard decides whether a QW may go out at all; the retry does not. Anything else would
+# run twice if its acknowledge were lost, or resend a query the guard did not mean to repeat.
+_SINGLE_RESEND_COMMANDS = ("QW",)
+FEATURES = ["single_resend"]          # what this service's `fluke_exchange` offers beyond protocol 2, said in its hello
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
 # stopped answering takes about 24 s; the client gives up on a reply after 30 s.
@@ -639,8 +644,9 @@ class ScopeService:
             return
         protocol = PROTOCOL if h.get("protocol") == PROTOCOL else 1
         sub = Subscriber(conn.sock, None if cid is None else int(cid), protocol)
-        conn.send(_OK)
-        sub.start()
+        # Register first, then acknowledge: the OK means "registered", so a release request sent the moment the
+        # client sees it is delivered. Events queue up (the sender thread is not running yet) and none reaches
+        # the wire ahead of the OK, which is written before `start()`.
         with self._state:
             v1 = self._status_v1_locked()
             v2 = self._status_v2_locked(v1)
@@ -651,6 +657,12 @@ class ScopeService:
         if not added:
             return
         try:
+            conn.send(_OK)
+        except (ConnectionError, OSError, ValueError):
+            self._hub.remove(sub)                   # the client never learned it was registered
+            return
+        try:
+            sub.start()                             # a failure to start unregisters too, via the finally
             while True:                    # nothing is expected from a subscriber; this notices it closing
                 recv_msg(conn.sock)
         except (ConnectionError, OSError, ValueError):
@@ -854,7 +866,8 @@ class ScopeService:
             reply = {"ok": True, "client_id": c.id}
             if protocol >= PROTOCOL:
                 model = HANTEK.model if conn.slot is None else conn.slot.config.model
-                reply.update(protocol=PROTOCOL, instruments=configured, instrument=instrument, model=model)
+                reply.update(protocol=PROTOCOL, instruments=configured, instrument=instrument, model=model,
+                             features=FEATURES)
             self._conns.append(conn)
             self._pending.discard(conn.sock)
             if self._idle is not None:
@@ -1035,6 +1048,7 @@ class ScopeService:
         self._meter_only(conn)
         command, reply = h.get("command"), h.get("reply")
         timeout_s, retry = h.get("timeout_s"), h.get("retry_rejected", False)
+        single = h.get("single_resend", False)
         if payload or "command_hex" in h:
             raise DsoError("fluke_exchange takes a text command only, no raw bytes")
         if not isinstance(command, str) or not FLUKE_COMMAND.fullmatch(command):
@@ -1048,8 +1062,13 @@ class ScopeService:
             raise DsoError(f"fluke_exchange: timeout_s must be more than 0 and at most {_MAX_TIMEOUT_S}")
         if not isinstance(retry, bool):
             raise DsoError("fluke_exchange: retry_rejected must be true or false")
+        if not isinstance(single, bool):
+            raise DsoError("fluke_exchange: single_resend must be true or false")
+        if single and command[:2] not in _SINGLE_RESEND_COMMANDS:
+            raise DsoError(f"fluke_exchange: single_resend is only for the stop-recording download "
+                           f"({', '.join(_SINGLE_RESEND_COMMANDS)}), not {command[:2]}")
         data = self._meter_op(conn, lambda link: link.exchange(command, Reply[reply], timeout_s=timeout_s,
-                                                               retry_rejected=retry))
+                                                               retry_rejected=retry, single_resend=single))
         return _OK, data
 
     def _op_fluke_program_setup(self, conn: _Conn, h: dict, payload: bytes):

@@ -106,6 +106,102 @@ def test_ask_release_delivered_to_handler(clients):
         assert a.ask_release() is False             # the holder itself
 
 
+def _slow_registration(monkeypatch, delay=0.3):
+    """The hub takes `delay` seconds to register a subscriber (a loaded machine), so a subscribe that is
+    acknowledged before it registers is caught every time."""
+    import time
+    from freescope.service.events import EventHub
+    real = EventHub.add
+
+    def slow(self, sub):
+        time.sleep(delay)
+        return real(self, sub)
+    monkeypatch.setattr(EventHub, "add", slow)
+
+
+def test_release_request_right_after_subscribe_is_delivered(clients, monkeypatch):
+    """The subscribe OK means "registered": one request sent the moment `on_release_request` returns reaches
+    the holder, and is reported delivered (no retry)."""
+    make, _, _ = clients
+    a = make(name="A", share=True)
+    got: queue.Queue = queue.Queue()
+    g = make(name="G", kind="gui")
+    a.query("*IDN?")
+    with a.hold():
+        _slow_registration(monkeypatch)
+        a.on_release_request(got.put)
+        assert g.ask_release() is True                  # ONE request, straight after the subscription
+        assert got.get(timeout=2)["name"] == "G"
+
+
+def test_subscribe_ok_is_the_first_message_on_the_wire(fake_service, monkeypatch):
+    """Registering before the OK must not let an event overtake it: the OK comes first, then the queued status."""
+    _, _, ep = fake_service
+    _slow_registration(monkeypatch, 0.1)
+    s = connect(ep)
+    try:
+        s.settimeout(3)
+        from freescope.service.protocol import recv_msg, send_msg
+        send_msg(s, {"op": "subscribe", "token": ep.token, "client_id": None})
+        first, _ = recv_msg(s)
+        second, _ = recv_msg(s)
+        assert first.get("ok") is True and "event" not in first
+        assert second.get("event") == "status"
+    finally:
+        s.close()
+
+
+def test_subscriber_is_unregistered_when_its_ok_cannot_be_sent(fake_service, monkeypatch):
+    import socket
+    import threading
+    from freescope.service.server import _Conn
+    service, _, ep = fake_service
+
+    def broken(self, header, payload=b""):
+        raise OSError("peer gone")
+    monkeypatch.setattr(_Conn, "send", broken)
+    a, b = socket.socketpair()
+    try:
+        t = threading.Thread(target=service._serve_subscriber,
+                             args=(_Conn(a), {"op": "subscribe", "token": ep.token, "client_id": None}),
+                             daemon=True)
+        t.start()
+        t.join(3)
+        assert not t.is_alive()
+        assert service._hub._subs == []                   # registered, then removed again
+    finally:
+        b.close()
+
+
+def test_subscriber_is_unregistered_when_its_thread_cannot_start(fake_service, monkeypatch):
+    """M1: a sender thread that fails to start must not leave the subscriber registered in the hub."""
+    import socket
+    import threading
+    from freescope.service.events import Subscriber
+    from freescope.service.server import _Conn
+    service, _, ep = fake_service
+
+    def broken_start(self):
+        raise RuntimeError("cannot start thread")
+    monkeypatch.setattr(Subscriber, "start", broken_start)
+    a, b = socket.socketpair()
+
+    def serve():
+        try:
+            service._serve_subscriber(_Conn(a), {"op": "subscribe", "token": ep.token, "client_id": None})
+        except RuntimeError:
+            pass                            # the injected failure propagates; the hub must be clean
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    t.join(3)
+    try:
+        assert not t.is_alive()
+        assert service._hub._subs == []                   # registered, then removed again
+    finally:
+        b.close()
+
+
 def test_scope_on_release_request(clients, fake_service):
     make, fake, _ = clients
     rt = make(name="A")
@@ -233,10 +329,9 @@ def test_late_subscriber_after_stop_is_closed(fake_service):
                          args=(_Conn(a), {"op": "subscribe", "token": ep.token, "client_id": None}),
                          daemon=True)
     t.start()
-    assert recv_msg(b)[0]["ok"]
     t.join(2)
     assert not t.is_alive()
-    with pytest.raises((ConnectionError, OSError)):          # the service closed its end
+    with pytest.raises((ConnectionError, OSError)):          # the service closed its end: no OK for a stopped hub
         while True:
             recv_msg(b)
     b.close()

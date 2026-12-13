@@ -11,11 +11,13 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import socket
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -25,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ...errors import DsoError, FlukeError, FlukeRejected, ProtocolError, RecordingWouldStop, ScopeTimeout
+from ...errors import DisplayChanged, DsoError, FlukeError, FlukeRejected, ProtocolError, RecordingWouldStop, ScopeTimeout
 from ...waveform import Capture, Trace
 from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
                     decode_epson, decode_samples, edit_setup, explain_error, parse_reading, parse_reading_table,
@@ -99,6 +101,11 @@ def _table_change(before: dict[int, ReadingInfo], after: dict[int, ReadingInfo],
     source numbers: a Series II's unless the caller's profile says otherwise."""
     return "; ".join(f"slot {number}: {_slot_difference(before.get(number), after.get(number), sources)}"
                      for number in sorted(set(before) | set(after)) if before.get(number) != after.get(number))
+
+
+_wall_time = time.time      # module-level so tests can inject a fake clock
+_sleep = time.sleep
+_CLOCK_LEAD_S = 0.9         # sync_clock sends WT this long before the second it carries
 
 
 @dataclass(frozen=True)
@@ -643,9 +650,9 @@ class FlukeScopeMeter:
             if attempt == 1:
                 log.info("%s: its display slots changed while its readings were being read; taking them again",
                          self.display_name)
-        raise ProtocolError(f"{self.display_name}'s readings changed while they were being read "
-                            f"({_table_change(before, after, self.profile.reading_sources)}); "
-                            "its acquisition was not reported")
+        raise DisplayChanged(f"{self.display_name}'s readings changed while they were being read "
+                             f"({_table_change(before, after, self.profile.reading_sources)}); "
+                             "its acquisition was not reported")
 
     def _reading_as_named(self, name: str) -> Reading:
         """One reading of a model that names its readings by input: the name is the source, its `QM <no>` reply
@@ -882,8 +889,8 @@ class FlukeScopeMeter:
         if self.profile.framing not in WAVEFORM_FRAMINGS:
             raise self._not_supported(f"the {self.profile.framing!r} block framing")
         parts = {",S": ("administration",), ",V": ("sample",)}.get(part, ("administration", "sample"))
-        # A 123 that is busy re-acquiring refuses a good QW, then accepts it. A guarded QW (a 199C's) is sent once:
-        # `_query` never resends it (see `SerialLink._transact`).
+        # A 123 that is busy re-acquiring refuses a good QW, then accepts it. A guarded QW (a 199C's) is sent once,
+        # unless `allow_stop` says the caller asked for this download (see `_query`).
         payload = self._query(f"QW {number}{part}", Reply.BLOCKS, retry_rejected=True, allow_stop=allow_stop)
         admin_data, sample_data = split_waveform(payload, framing=self.profile.framing, parts=parts)
         admin = decode_admin(admin_data, framing=self.profile.framing) if admin_data is not None else None
@@ -1375,15 +1382,39 @@ class FlukeScopeMeter:
             raise ProtocolError(f"Fluke returned an unreadable clock: date {date!r}, time {clock!r}") from e
 
     def sync_clock(self, now: datetime | None = None) -> datetime:
-        """Set the meter's clock to `now` (default: this computer's local time, to the second) and
-        return what it showed before."""
+        """Set the meter's clock to `now` and return what it showed before. With no `now`, set it to this
+        computer's local time: WD first, then wait until 0.9 s before the next whole second and send WT
+        for that second, so how long WD took does not decide the offset. What the bench measured
+        (2026-12-12): with the 0.9 s lead and about 0.15 s of paced send, the 123 landed +0.15 to
+        +1.03 s ahead of the PC over 40 read-only reads - the meter is ahead, not late; retest a
+        shorter lead before changing the shared default. An explicit `now` is sent as given, with no
+        waiting."""
         with self.hold():
             previous = self.clock()
             if now is None:
-                now = datetime.now()        # taken after the reads above, which take a while
-            self._do(f"WD {now.year},{now.month},{now.day}")
-            self._do(f"WT {now.hour},{now.minute},{now.second}")
+                sent_date = datetime.fromtimestamp(_wall_time())
+                self._do_date(sent_date)
+                while True:
+                    t = _wall_time()            # one read decides the slot and the wait
+                    next_second = math.floor(t) + 1
+                    wait = next_second - _CLOCK_LEAD_S - t
+                    if wait <= 0:               # too late for this second: aim for the one after
+                        next_second += 1
+                        wait += 1.0
+                    target = datetime.fromtimestamp(next_second)
+                    if target.date() == sent_date.date():
+                        break
+                    self._do_date(target)       # midnight passed while WD went out: date again, then re-time
+                    sent_date = target
+                _sleep(wait)
+                self._do(f"WT {target.hour},{target.minute},{target.second}")
+            else:
+                self._do_date(now)
+                self._do(f"WT {now.hour},{now.minute},{now.second}")
         return previous
+
+    def _do_date(self, now: datetime) -> None:
+        self._do(f"WD {now.year},{now.month},{now.day}")
 
     # ---- transactions -----------------------------------------------------------------------------
 
@@ -1411,8 +1442,10 @@ class FlukeScopeMeter:
         The check (`IS`) and the request go out inside `hold()`, so through the service no other program's command can
         come between them; on a direct link nothing else can. The request itself is sent once: a refused or unanswered
         one is reported, never resent, because a resend would be a second request the check did not see. The link
-        resends only when `retry_rejected` is set (`SerialLink._transact`), and the guard turns that off. `allow_stop`
-        is for a download the caller has said may end the recording; nothing else passes it. What remains is the front
+        resends only when `retry_rejected` is set (`SerialLink._transact`), and the guard turns that off - except for
+        `allow_stop`, a download the caller has said may end the recording, which gets exactly one resend after ESC
+        (acknowledge 1 or silence; `single_resend`): there is no check for the resend to outrun, and the recording is
+        already ended. Nothing else passes `allow_stop`. What remains is the front
         panel, which can start a recording between the check and the request: `hold()` makes the gap as small as the
         transport allows, and it cannot close it."""
         if not self.profile.queries_stop_recording:
@@ -1420,6 +1453,11 @@ class FlukeScopeMeter:
         with self.hold():
             if not allow_stop:
                 self._check_not_recording(command)
+            # The one resend there is: a download the caller authorised to end the recording. The check is skipped for
+            # it, so there is nothing a resend could outrun, and the recording is already ended by the first request.
+            # Its own policy, not the generic one: ESC, then one resend, after acknowledge 1 or silence.
+            if allow_stop:
+                return self._link.exchange(command, reply, single_resend=True)
             return self._link.exchange(command, reply, retry_rejected=False)
 
     def _do(self, command: str) -> None:

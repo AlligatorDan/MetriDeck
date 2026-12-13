@@ -124,6 +124,36 @@ def test_trace_find_all_kinds_available():
     assert tr.find.outside(lo=-1, hi=6) == []
 
 
+def test_event_index_counts_from_the_untrimmed_trace():
+    """Events on a trace with a leading NaN tail (math F4): `index` counts from the untrimmed trace -
+    the same index the same wave without the NaNs gives, and the sample the event's time names."""
+    n = 1000
+    x = np.arange(n)
+    trig, srate = 500, 1e6
+    square = np.where((x % 100) < 50, 1.0, -1.0)
+    tailed = square.copy()
+    tailed[:37] = np.nan
+    evs = Trace(1, tailed, srate, 2.0, 0.0, trigger_offset=trig).find.pulses(width_gt=10e-6)
+    ref = Trace(1, square, srate, 2.0, 0.0, trigger_offset=trig).find.pulses(width_gt=10e-6)
+    assert evs and [e.index for e in evs] == [e.index for e in ref]
+    for e in evs:                      # the index is the untrimmed sample the event's time names
+        assert e.index == round(e.time * srate) + trig
+
+
+def test_rise_fall_thresholds_keep_input_dtype():
+    """A float32 trace whose 10 % level lands exactly on a sample keeps main's threshold membership
+    (math F4): the 10/90 % levels are compared in the input dtype, not after promoting the samples
+    to float64. The literals are main's (45cc039) float32 result for this trace."""
+    n = 400
+    x = np.arange(n)
+    v = np.where((x % 200) < 100, 0.0, 3.0).astype(np.float32)
+    v[99] = np.float32(0.30000001192092896)     # float32(0.3): exactly the 10 % level of the 0..3 V swing
+    v[200] = np.float32(0.30000001192092896)
+    tr = Trace(1, v, 1e6, 2.0, 0.0)
+    assert tr.rise_time() == 1e-06
+    assert tr.fall_time() == 1e-06
+
+
 def test_trace_find_small_signal_raises():
     tr = Trace(1, np.array([0.0, 0.08] * 2000), 1e6, 2.0, 0.0)       # 1 count p-p at 2 V/div
     with pytest.raises(ValueError, match="too small"):

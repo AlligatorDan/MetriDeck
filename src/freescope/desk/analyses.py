@@ -60,6 +60,9 @@ def _call(fn, **kw):
 
 
 def _events(tr: Trace, p: dict) -> AnalysisResult:
+    """Event analysis on one trace. The `Event` objects are forwarded unchanged from the finders: `index`
+    counts from the first sample of the trace as given (non-finite ends included) and `time` is seconds from
+    the trigger; the report export writes both fields as they are (math F4)."""
     kind = p.get("kind")
     if kind not in EVENT_KINDS:
         raise ValueError(f"unknown event kind {kind!r}; choose from {', '.join(EVENT_KINDS)}")

@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError, RecordingWouldStop
+from freescope.errors import DisplayChanged, FlukeRejected, ProtocolError, RecordingWouldStop
 from freescope.instruments.fluke import sim123, sim190, sim199c
 from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
 from freescope.instruments.fluke.setup_map_199c import decode_settings
@@ -84,6 +84,53 @@ def test_trend_with_stop_recording_downloads_r1_and_ends_the_recording():
     assert record.meter_start == record.meter_stamp == datetime(1995, 1, 1, 0, 27, 26)
     assert port.recording is False
     assert port.stopped_by.startswith("QW 11")
+
+
+def _with_escapes_logged(port):
+    """The port's log, with each ESC it hears put in order among the commands."""
+    stop = port._stop
+
+    def logged_stop():
+        port.log.append("ESC")
+        stop()
+
+    port._stop = logged_stop
+
+
+def _qw_and_escapes(port):
+    return [line for line in port.log if line.startswith("QW") or line == "ESC"]
+
+
+def test_stop_recording_download_retries_once():
+    """The one download the caller authorised to end the recording gets one resend, after ESC, when the meter
+    refuses it (acknowledge 1). The first QW ended the recording already, so nothing more is put at risk."""
+    meter, port = recording_meter()
+    _with_escapes_logged(port)
+    port.reject_next = [1]                           # the first QW of the download is refused
+    record = meter.trend("R1", stop_recording=True)
+    assert len(record.minimum) == 1825
+    assert _qw_and_escapes(port) == ["QW 11", "ESC", "QW 11"]      # exactly two QWs, ESC before the resend
+    assert port.stopped_by.startswith("QW 11")
+
+
+def test_stop_recording_download_retries_once_after_silence():
+    meter, port = recording_meter()
+    _with_escapes_logged(port)
+    port._deaf = True                                # the meter hears the QW and says nothing until ESC
+    record = meter.trend("R1", stop_recording=True)
+    assert len(record.minimum) == 1825
+    assert _qw_and_escapes(port) == ["QW 11", "ESC", "QW 11"]
+
+
+@pytest.mark.parametrize("failures", [[1, 1], ["silent", 1]], ids=["refused-twice", "silent-then-refused"])
+def test_a_second_failure_ends_the_stop_download_with_an_error(failures):
+    meter, port = recording_meter()
+    _with_escapes_logged(port)
+    port._deaf = failures[0] == "silent"
+    port.reject_next = [1, 1] if failures[0] == 1 else [1]
+    with pytest.raises(FlukeRejected):
+        meter.trend("R1", stop_recording=True)
+    assert _qw_and_escapes(port) == ["QW 11", "ESC", "QW 11"]      # never a third QW
 
 
 def test_trend_with_stop_recording_downloads_r2_in_hertz():
@@ -244,3 +291,21 @@ def test_a_refused_guarded_query_is_not_resent_after_the_recording_starts_betwee
     assert port.log.count("QM 11") == 1
     assert port.stopped_by is None
     assert port.recording is True
+
+
+# ---- a display that changes twice during one read ------------------------------------------------------------
+
+def test_a_display_that_changes_twice_mid_read_is_a_display_changed_error():
+    """The 199C names its readings by display slot. Its slot table disagreeing with itself on both passes is
+    `DisplayChanged`, a `ProtocolError` that only that case raises, so a caller can tell it from a garbled reply."""
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope", table_changes=3))
+    with pytest.raises(DisplayChanged, match="changed while they were being read") as raised:
+        meter.readings_with_sources()
+    assert isinstance(raised.value, ProtocolError)
+    assert "slot 21: A then B" in str(raised.value)
+
+
+def test_a_display_that_changes_once_mid_read_is_read_again():
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope", table_changes=1))
+    readings = meter.readings_with_sources()
+    assert {name: reading.source for name, reading in readings.items()} == {"R1": "A", "R2": "B"}

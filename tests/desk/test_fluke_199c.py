@@ -20,7 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import QObject, Signal  # noqa: E402
+from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
 from freescope.desk import log_worker  # noqa: E402
@@ -801,3 +801,31 @@ def test_math_sends_nothing(qtbot, rig):
     panel.view.math_changed.emit([])
     assert len(port.log) == sent
     assert port.stopped_by is None
+
+
+def test_a_readings_preflight_timeout_marks_the_readings_stale(qtbot, rig, monkeypatch):
+    """Round 3: the 199C's recording check (IS) before its readings is part of reading them. When it times out
+    after a good read, the old numbers say they are old and the header keeps the last good time."""
+    from freescope.errors import ScopeTimeout
+
+    panel, port, worker = rig("scope")
+    refresh(qtbot, panel, worker)
+    good, good_time = panel.reading_values(), panel._read_at
+    assert good["R1"] not in ("", "–") and panel.last_failure is None
+    real_status = FlukeScopeMeter.status
+    calls = []
+
+    def status(self):
+        calls.append(1)
+        if len(calls) == 2:                     # the settings' check is the first of a Refresh, the readings' the second
+            raise ScopeTimeout("the meter did not answer IS")
+        return real_status(self)
+
+    monkeypatch.setattr(FlukeScopeMeter, "status", status)
+    panel.refresh_button.click()
+    qtbot.waitUntil(lambda: panel.last_failure is not None, timeout=20000)
+    qtbot.waitUntil(lambda: not panel._busy, timeout=10000)
+    assert panel.reading_values() == good
+    item = panel.readings_table.item(0, 1)
+    assert item.data(Qt.ForegroundRole) is not None                    # marked stale
+    assert f"{good_time:%H:%M:%S}" in panel.read_at_label.text() and "failed" in panel.read_at_label.text()

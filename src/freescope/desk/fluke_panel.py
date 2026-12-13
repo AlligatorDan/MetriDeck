@@ -13,7 +13,7 @@ from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QBrush
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
                                QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
                                QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
@@ -51,6 +51,7 @@ NO_METER = "not read yet"
 NOT_READ_YET = "Not read yet"     # the header, until the meter has been read
 DOWNLOAD_QUESTION = "Downloading stops the meter's TrendPlot recording. Download anyway?"   # a 199C, while it records
 MISSING = "–"                       # a value the meter did not give (en dash)
+DISPLAY_ONLY_ROLE = Qt.ItemDataRole.UserRole + 1    # marks a combo item that shows the meter's value, not a choice
 ACTION_COLUMNS = 2                  # the meter's action buttons to a row in the controls column
 CONTROLS_MAX_W = 360                # the controls column starts no wider than this (px)
 SENDING_SETUP = "Sending the setup to the meter…"     # the status row while a settings write runs
@@ -287,6 +288,8 @@ class FlukePanel(QWidget):
         self.read_at_label.setWordWrap(True)
         self.read_at_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._read_at: datetime | None = None
+        self._readings_stale = False                     # the numbers on show are not the latest read's
+        self._readings_read_at: datetime | None = None   # when the numbers were last read, not the settings
         self.status_row = StatusRow()                   # busy, saving or failed: the bar's last row
 
         # ---- what the panel asks for ---------------------------------------------------------------
@@ -423,6 +426,10 @@ class FlukePanel(QWidget):
             self.worker.reading_info.connect(self._on_reading_info)
         if hasattr(self.worker, "readings_paused"):     # a 199C's readings wait while its TrendPlot records
             self.worker.readings_paused.connect(self._on_readings_paused)
+        if hasattr(self.worker, "readings_failed"):     # the readings (not the clock, not a save) did not come
+            self.worker.readings_failed.connect(self._readings_not_current)
+        if hasattr(self.worker, "readings_stale"):      # a display that changed during the read: values stay, stale
+            self.worker.readings_stale.connect(self._on_readings_stale)
         if hasattr(self.worker, "settings_paused"):     # and its settings, which it asks no QS about
             self.worker.settings_paused.connect(self._on_settings_paused)
         if hasattr(self.worker, "writable"):            # the settings the form may pick, on each Refresh (7b)
@@ -835,14 +842,28 @@ class FlukePanel(QWidget):
         """Passive mirror of the worker's `writing` signal; dispatch and gating use `_inflight` (R7-8)."""
         self._writing = bool(on)
 
-    @Slot(str, int)
-    def _on_settings_write_failed(self, why: str, write_id: int) -> None:
+    def _settle_mismatch(self, mismatch: dict) -> None:
+        """A verified read-back mismatch, from the failed write itself (final review finding 6): the field shows
+        what the meter actually has and flashes amber with no refresh. Every mismatched setting is then settled
+        - even one with no decoded value - so a later snapshot equal to the value asked for flashes nothing."""
+        names = [str(n) for n in mismatch.get("settings", ())]
+        got = {str(n): str(v) for n, v in dict(mismatch.get("readback", {})).items() if str(n) in self.form_controls}
+        if got and self.settings_form is not None:
+            sent = {n: v for n, v in self._sent_settings.items() if n in got}
+            self._show_form_values({**self._settings, **got}, sent, dict(self._sent_widgets))
+        self._sent_settings = {n: v for n, v in self._sent_settings.items() if n not in names}
+        self._sent_widgets = {n: w for n, w in self._sent_widgets.items() if n not in names}
+
+    @Slot(str, int, object)
+    def _on_settings_write_failed(self, why: str, write_id: int, mismatch: object = None) -> None:
         """A settings write went wrong: the write's own terminal outcome (R7-7, R7-8). Stale/duplicate
         ids are ignored; otherwise pending intents are dropped, the message is pinned over 'Working…'
         through the recovery read, and a fresh read is requested."""
         if write_id != self._inflight:
             return
         self._inflight = None
+        if isinstance(mismatch, dict):
+            self._settle_mismatch(mismatch)
         self._pending_settings.clear()
         # Finding 6: what the write sent stays as mismatch context - the recovery read flashes the fields
         # it touched amber where the meter's value differs - and is consumed when that read lands.
@@ -944,7 +965,10 @@ class FlukePanel(QWidget):
     @Slot(dict)
     def _on_readings(self, readings: dict) -> None:
         self.paused_label.hide()              # numbers came back: the meter is not recording a reading away
+        self._readings_stale = False
+        self._set_readings_stale(False)
         self._mark_read()
+        self._readings_read_at = self._read_at          # the time of a good acquisition of the numbers
         self._readings = {str(key): value for key, value in readings.items()}
         if self._slot_readings:
             # the Series II's own display slots: one row each, the reading named for the slot, in its unit
@@ -985,12 +1009,39 @@ class FlukePanel(QWidget):
         before the pause, not the meter's now, so they are cleared until the next successful read (review M2)."""
         self.paused_label.setText(why)
         self.paused_label.setVisible(True)
+        self._readings_stale = False          # nothing is on show to be stale
         self._readings = {}
         for row in range(self.readings_table.rowCount()):
             for column in range(1, self.readings_table.columnCount()):
                 item = self.readings_table.item(row, column)
                 if item is not None:
                     item.setText("")
+
+    @Slot(str)
+    def _on_readings_stale(self, why: str) -> None:
+        """The meter's display changed while a Refresh read it, and nothing new came: the numbers in the table are the
+        last read, kept and dimmed, with the reason in the same place the pause is said. The next successful read
+        (`_on_readings`) clears both."""
+        self.paused_label.setText(why)
+        self.paused_label.setVisible(True)
+        self._readings_not_current()
+
+    def _readings_not_current(self) -> None:
+        """A request failed. The settings of a Refresh come before its readings and stamp the header, so a reading that
+        then fails (a 123's malformed one) would leave old numbers under that fresh time: they are marked stale, and
+        the header says when they were really read."""
+        if not self._readings or self._readings_read_at is None:
+            return
+        self._readings_stale = True
+        self._set_readings_stale(True)
+        self.read_at_label.setText(f"Readings from {self._readings_read_at:%H:%M:%S}; the latest read failed")
+
+    def _set_readings_stale(self, stale: bool) -> None:
+        for row in range(self.readings_table.rowCount()):
+            for column in range(1, self.readings_table.columnCount()):
+                item = self.readings_table.item(row, column)
+                if item is not None:
+                    item.setData(Qt.ForegroundRole, QBrush(Qt.gray) if stale else None)
 
     @Slot(str)
     def _on_settings_paused(self, why: str) -> None:
@@ -1118,7 +1169,7 @@ class FlukePanel(QWidget):
         cleared on every emission - a successful AUTO-off Refresh takes an earlier AUTO tip away."""
         self._write_blocked = why
         for widget in self.form_controls.values():
-            default = self._form_tips.get(widget, "")
+            default = widget.property("meter_has_tip") or self._form_tips.get(widget, "")
             widget.setToolTip(why or default)
         self._paint_status_row()
         self._paint_controls()
@@ -1234,6 +1285,7 @@ class FlukePanel(QWidget):
                 vdiv.set_values([self._number(c) for c in self._range_choices(letter)])
             probe = self.form_controls.get(f"{letter} probe")
             if probe is not None:
+                self._drop_display_only(probe)      # the next repaint shows the meter's value again
                 words = [v.split(":")[0] for v in self._writable.get(f"{letter} probe", ())]
                 if [probe.itemText(i) for i in range(probe.count())] != words:
                     shown = probe.currentText()
@@ -1252,6 +1304,7 @@ class FlukePanel(QWidget):
                               if (v := self._level_volts(Decimal(d), volts, src)) is not None])
         sweep = self.form_controls.get("Trigger mode")
         if sweep is not None:
+            self._drop_display_only(sweep)
             items = self._sweep_items()
             if [sweep.itemText(i) for i in range(sweep.count())] != items:
                 shown = sweep.currentText()
@@ -1689,7 +1742,7 @@ class FlukePanel(QWidget):
                 if isinstance(widget, QComboBox) and widget.isEditable():
                     widget.setEditText(MISSING)
                 elif isinstance(widget, QComboBox):
-                    widget.setCurrentIndex(-1)
+                    self._show_display_only(widget, MISSING)    # the marker is visible; the control stays gated
                 else:
                     widget.setText(MISSING)
                 widget.shown = MISSING
@@ -1702,17 +1755,22 @@ class FlukePanel(QWidget):
                 elif name in ("A probe", "B probe"):
                     self._set_combo(widget, value.split(":")[0])
                 elif name == "Trigger slope":
-                    self._set_combo(widget, next((w for w, c in SLOPE_WORDS.items() if c == value), value))
+                    word = next((w for w, c in SLOPE_WORDS.items() if c == value), value)
+                    self._set_combo(widget, word if widget.findText(word) >= 0 else value)
                 elif name == "Trigger mode":
-                    self._set_combo(widget, next((w for w, c in SWEEP_WORDS.items() if c == value), value))
+                    word = next((w for w, c in SWEEP_WORDS.items() if c == value), value)
+                    # a value the form does not offer is shown in the meter's own words, not the form's
+                    self._set_combo(widget, word if widget.findText(word) >= 0 else value)
                 elif name == "B":
                     with QSignalBlocker(widget):
                         widget.setChecked(value == "on")
                 elif name in ("A range", "B range", "Timebase"):
-                    self._set_step(widget, self._number(value))
+                    self._set_step(widget, self._number(value), raw=value)
                 elif name in ("A position", "B position", "Trigger position"):
                     self._set_step(widget, float(Decimal(value.removesuffix(" div").strip())))
                 elif name == "Trigger level":
+                    # a present value that does not decode ("unknown (...)") is shown before any volts conversion
+                    divs = Decimal(value.removesuffix(" div").strip())
                     if volts is None:
                         # I3: no source input, no volts to show - the field is blank, and greyed with it
                         widget.setCurrentIndex(-1)
@@ -1720,11 +1778,13 @@ class FlukePanel(QWidget):
                     else:
                         # finding 3: the model's own reference - the 123's divisions run from screen
                         # centre, so the source's position comes out of the volts
-                        divs = Decimal(value.removesuffix(" div").strip())
                         shown = self._level_volts(divs, volts, self._settings.get("Trigger source", "A"))
                         self._set_step(widget, float(shown))
             except (ValueError, ArithmeticError):
-                continue                      # a value the meter would not decode: the field keeps what it had
+                # Finding 5: a value the meter has but the form cannot decode ("unknown (0x01)") is shown as
+                # the meter's own words - never the previous value left on screen as if it were current
+                if isinstance(widget, QComboBox) and widget.isEditable():
+                    widget.setEditText(value)
             shown_text = widget.text() if hasattr(widget, "text") else widget.currentText()
             widget.shown = shown_text
             self._form_readback[name] = shown_text
@@ -1734,22 +1794,49 @@ class FlukePanel(QWidget):
                                    f"The meter chose {value} (you asked for {sent[name]})")
         self._paint_controls()          # finding 5: the missing fields' gating takes effect with this paint
 
+    @staticmethod
+    def _drop_display_only(combo) -> None:
+        """Take the display-only item (see `_set_combo`) out of a choice combo, if it has one."""
+        for i in range(combo.count() - 1, -1, -1):
+            if combo.itemData(i, DISPLAY_ONLY_ROLE):
+                combo.removeItem(i)
+        combo.setProperty("meter_has_tip", None)
+
+    def _show_display_only(self, combo, text: str) -> None:
+        """`text` as the choice combo's current text without making it a choice: an item that is greyed and not
+        selectable, marked so the next repaint takes it away."""
+        self._drop_display_only(combo)
+        combo.addItem(text)
+        i = combo.count() - 1
+        combo.setItemData(i, True, DISPLAY_ONLY_ROLE)
+        item = combo.model().item(i)
+        if item is not None:
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+        combo.setCurrentIndex(i)
+
     def _set_combo(self, combo, text: str) -> None:
+        self._drop_display_only(combo)
         i = combo.findText(text)
         if i >= 0:
             combo.setCurrentIndex(i)
             if combo.toolTip().startswith("the meter has "):
                 combo.setToolTip(self._form_tips.get(combo, ""))   # finding 5: the offer tip lifts
         else:
-            # Finding 5: a read-back value this form does not offer is shown blank - never added as a
-            # pickable choice, and never a stale pick left on screen - with a tip saying what the meter has.
-            combo.setCurrentIndex(-1)
-            combo.setToolTip(f"the meter has {text}, which this form does not offer")
+            # Finding 5: a read-back value this form does not offer is shown as the combo's current text -
+            # a display-only item, greyed and not selectable, so it is never a pick and never a stale pick
+            # left on screen - with a tip saying what the meter has. It is rebuilt on every repaint.
+            self._show_display_only(combo, text)
+            tip = f"the meter has {text}, which this form does not offer"
+            combo.setProperty("meter_has_tip", tip)
+            combo.setToolTip(tip)
 
-    def _set_step(self, combo, value: float) -> None:
+    def _set_step(self, combo, value: float, raw: str | None = None) -> None:
         """A step field onto the value it holds: the list's own item when there is one, else the value in the
-        same words the list uses (I1: '79 mV', '-0.8 div'), never a bare `str(value)`."""
+        same words the list uses (I1: '79 mV', '-0.8 div'), never a bare `str(value)`. A value that does not
+        decode (nan) shows `raw`, the meter's own words, when there are some."""
         if value != value:                    # nan: a value the meter would not decode
+            if raw is not None:
+                combo.setEditText(raw)
             return
         for i in range(combo.count()):
             if abs(combo.itemData(i) - value) <= 1e-9 * max(abs(value), 1e-12):
@@ -1881,6 +1968,8 @@ class FlukePanel(QWidget):
         self.status_label.setVisible(colour != "green")
 
     def _mark_read(self) -> None:
+        if self._readings_stale:
+            return          # the header dates the numbers on show: only a good readings read moves it again
         self._read_at = datetime.now()
         self.read_at_label.setText(f"Read from the meter at {self._read_at:%H:%M:%S}")
 

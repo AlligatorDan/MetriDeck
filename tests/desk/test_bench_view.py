@@ -30,7 +30,7 @@ from freescope.desk.capture_tab import CaptureTab  # noqa: E402
 from freescope.desk.config import DeskConfig  # noqa: E402
 from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
 from freescope.desk.instruments_page import BENCH, InstrumentsPage  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
+from freescope.desk.library import Library, capture_fingerprint  # noqa: E402
 from freescope.desk.window import MainWindow  # noqa: E402
 from freescope.desk.worker import ScopeWorker  # noqa: E402
 from freescope.errors import DsoError  # noqa: E402
@@ -244,6 +244,16 @@ def _gate_first_save(monkeypatch, library: Library, entered: threading.Event, ga
 
 # ---- Capture all: one record per instrument, one group, one manifest --------------------------------
 
+def test_unreadable_fingerprint_is_written_as_null(qtbot, desk, monkeypatch):
+    """The fingerprint read fails: the entry is still written, with an explicit null (identity unknown)."""
+    from freescope.desk import bench_view
+    monkeypatch.setattr(bench_view, "capture_fingerprint", lambda npz, created: None)
+    desk.bench.capture_button.click()
+    manifest = desk.wait_for_manifest()
+    assert manifest["captured_fp"] == {HANTEK.id: None, FLUKE.id: None}
+    assert set(manifest["captured"]) == {HANTEK.id, FLUKE.id}
+
+
 def test_capture_all_one_record_per_instrument(qtbot, desk):
     desk.bench.capture_button.click()
     manifest = desk.wait_for_manifest()
@@ -259,6 +269,8 @@ def test_capture_all_one_record_per_instrument(qtbot, desk):
     assert records["Fluke 123 A+B"].created == METER_AT
     assert manifest["captured"] == {HANTEK.id: records["Capture 1"].npz.name,
                                     FLUKE.id: records["Fluke 123 A+B"].npz.name}
+    assert manifest["captured_fp"] == {HANTEK.id: capture_fingerprint(records["Capture 1"].npz, HANTEK_AT),
+                                       FLUKE.id: capture_fingerprint(records["Fluke 123 A+B"].npz, METER_AT)}
     assert manifest["skipped"] == {} and manifest["finished"]
     answered = {ident: [done[2] for done in desk.dones_for(ident)] for ident in (HANTEK.id, FLUKE.id)}
     for ident, records_out in answered.items():
