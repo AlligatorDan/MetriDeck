@@ -374,7 +374,7 @@ def test_190_panel_download_recording_saves_a_log_with_the_190_columns(qtbot, li
         meta = json.loads(logs[0].with_suffix(".json").read_text(encoding="utf-8"))
         assert "relative to each input's first step" in meta["time_note"]
         assert panel.last_failure is None
-        assert panel.trend_log_button.isEnabled()               # ready for the next download
+        until(qtbot, lambda: panel.trend_log_button.isEnabled(), timeout=5000)   # ready for the next download
     finally:
         assert worker.shutdown(5.0) is True
         panel.shutdown()

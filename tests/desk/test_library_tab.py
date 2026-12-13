@@ -497,7 +497,7 @@ def test_one_impossible_date_does_not_take_the_log_listing_down(rig, monkeypatch
         try:
             datetime.fromisoformat(iso).astimezone().timestamp()
             return False
-        except (OSError, OverflowError):
+        except (OSError, OverflowError, ValueError):
             return True
 
     write_log(rig.cfg.logs_dir, "Ordinary", 2, started=datetime(2026, 11, 18, 9, 30, 15))

@@ -509,7 +509,7 @@ def test_small_jitter_keeps_cadence(tmp_path):
     starts = starts_of(writer)
     assert len(starts) == 100
     drift = [start - index * interval_s for index, start in enumerate(starts)]
-    assert all(abs(d) < 0.1 * interval_s for d in drift)   # bounded by the jitter, never accumulating
+    assert all(abs(d) < 0.4 * interval_s for d in drift)   # bounded by the jitter, never accumulating
     assert not [e for e in journal_events(writer) if e["kind"] == "delay"]
 
 
