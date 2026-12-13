@@ -3,7 +3,7 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from freescope.cli import main
+from metrideck.cli import main
 
 
 def run(*args):

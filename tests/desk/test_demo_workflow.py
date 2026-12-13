@@ -5,21 +5,21 @@ def test_demo_launcher_does_not_reuse_an_existing_service(tmp_path, monkeypatch,
     import os
     from pathlib import Path
 
-    from freescope.desk import demo, launch
-    from freescope.service.client import RemoteTransport
-    from freescope.service.launch import find_service
+    from metrideck.desk import demo, launch
+    from metrideck.service.client import RemoteTransport
+    from metrideck.service.launch import find_service
 
     root = tmp_path / "demo"
     unrelated, endpoint = make_service(lambda resource, timeout: pytest.fail("unrelated service received USB work"),
                                        endpoint_dir=root / "service")
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(root / "service"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(root / "service"))
     monkeypatch.setattr(demo, "demo_root", lambda: root)
     demo_dirs = []
 
     def show_window(config, *, is_demo):
         assert is_demo
         assert config.captures_dir == root / "captures"
-        directory = Path(os.environ["FREESCOPE_SERVICE_DIR"])
+        directory = Path(os.environ["METRIDECK_SERVICE_DIR"])
         demo_dirs.append(directory)
         assert directory != root / "service"
         ep = find_service(directory)
@@ -32,8 +32,8 @@ def test_demo_launcher_does_not_reuse_an_existing_service(tmp_path, monkeypatch,
         return 0
 
     monkeypatch.setattr(launch, "_show_window", show_window)
-    assert launch.main(["freescope", "--demo"]) == 0
-    assert os.environ["FREESCOPE_SERVICE_DIR"] == str(root / "service")
+    assert launch.main(["metrideck", "--demo"]) == 0
+    assert os.environ["METRIDECK_SERVICE_DIR"] == str(root / "service")
     assert find_service(root / "service") == endpoint
     assert not demo_dirs[0].exists()
 
@@ -44,12 +44,12 @@ def test_demo_capture_glitch_and_report(tmp_path, monkeypatch, make_service, req
     openpyxl = pytest.importorskip("openpyxl")
     from PySide6.QtWidgets import QPushButton
 
-    from freescope.desk import demo
-    from freescope.desk.window import MainWindow
-    from freescope.fake import FakeTransport
+    from metrideck.desk import demo
+    from metrideck.desk.window import MainWindow
+    from metrideck.fake import FakeTransport
 
     qtbot = request.getfixturevalue("qtbot")
-    monkeypatch.setenv("FREESCOPE_SERVICE_EXTRA_ARGS", "")
+    monkeypatch.setenv("METRIDECK_SERVICE_EXTRA_ARGS", "")
     cfg = demo.configure(tmp_path / "demo")
     make_service(lambda resource, timeout: FakeTransport(), endpoint_dir=tmp_path / "demo" / "service")
     win = MainWindow(cfg)

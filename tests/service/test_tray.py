@@ -13,10 +13,10 @@ pytest.importorskip("pytestqt")
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
-from freescope.fake import FakeTransport  # noqa: E402
-from freescope.instruments.registry import HANTEK  # noqa: E402
-from freescope.service.theme import apply_dark  # noqa: E402
-from freescope.service.tray import ServiceTray  # noqa: E402
+from metrideck.fake import FakeTransport  # noqa: E402
+from metrideck.instruments.registry import HANTEK  # noqa: E402
+from metrideck.service.theme import apply_dark  # noqa: E402
+from metrideck.service.tray import ServiceTray  # noqa: E402
 
 from . import test_slots  # noqa: E402
 from .conftest import call, raw_client, wait_until  # noqa: E402
@@ -29,7 +29,7 @@ no_link_pauses = test_slots.no_link_pauses                  # autouse here too
 def _gc_on_gui_thread():
     """Automatic GC off during a test, a full collection on the GUI thread after it: a ServiceTray and its
     widgets are reference cycles, and the cyclic GC must not destroy them on a service thread (the deadlock
-    class fixed in FreeScope, see tests/desk/test_gc.py)."""
+    class fixed in MetriDeck, see tests/desk/test_gc.py)."""
     was = gc.isenabled()
     gc.disable()
     yield
@@ -123,8 +123,8 @@ def test_tray_app_path_collects_garbage_on_the_gui_thread(qtbot, monkeypatch):
     GUI-thread timer instead."""
     from types import SimpleNamespace
 
-    from freescope.service import app as service_app
-    from freescope.service import tray as tray_mod
+    from metrideck.service import app as service_app
+    from metrideck.service import tray as tray_mod
 
     monkeypatch.setattr(tray_mod, "ServiceTray",
                         lambda service, app: SimpleNamespace(stopped=SimpleNamespace(connect=lambda f: None),

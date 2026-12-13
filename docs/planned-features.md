@@ -1,10 +1,10 @@
-# Planned features
+# MetriDeck planned features
 
-FreeScope already supports capture, offline analysis, Excel reporting, and scripted tests. Future work focuses on making those workflows repeatable across boards and benches. These are proposed features with no release dates.
+**MetriDeck** is an open-source Python bench automation suite for electronics test instrumentation (oscilloscopes, Fluke ScopeMeters, LCR meters, SCPI instrumentation, and bench fixtures). MetriDeck already supports capture, offline analysis, Excel reporting, and scripted tests. Future work focuses on making those workflows repeatable across boards and benches (see [metrideck-strategic-roadmap.md](metrideck-strategic-roadmap.md) for the full roadmap). These are proposed features with no release dates.
 
 | Feature | What it would let you do |
 | --- | --- |
 | Acquisition presets | Save and reuse channel, trigger, timebase, and memory-depth settings. Preview changes before applying them, including any change to generator output. |
 | Reference-trace overlays | Align a known-good trace with a new capture at the trigger, label each trace, and toggle them independently. |
 | Shareable capture bundles | Move waveforms, notes, settings, and analysis results together. Keep existing NPZ captures readable. |
-| Reusable pass/fail recipes | Define measurement limits and event checks once, run them in FreeScope or from the CLI, and attach the capture as evidence. |
+| Reusable pass/fail recipes | Define measurement limits and event checks once, run them in MetriDeck or from the CLI, and attach the capture as evidence. |

@@ -2,9 +2,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from freescope import Scope
-from freescope.desk.library import Library
-from freescope.waveform import Capture
+from metrideck import Scope
+from metrideck.desk.library import Library
+from metrideck.waveform import Capture
 
 from .conftest import make_capture
 
@@ -75,7 +75,7 @@ def test_report_names_newest_checked_capture_with_mixed_dates(tmp_path, request)
 def test_report_keeps_timezone_with_excel_datetime(tmp_path):
     openpyxl = pytest.importorskip("openpyxl")
     pytest.importorskip("xlsxwriter")
-    from freescope.desk.report import export_report
+    from metrideck.desk.report import export_report
 
     cap = make_capture()
     cap.timestamp = cap.timestamp.replace(tzinfo=timezone(timedelta(hours=-5)))

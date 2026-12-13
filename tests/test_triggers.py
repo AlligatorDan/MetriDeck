@@ -1,6 +1,6 @@
 import pytest
 
-from freescope import NoTrigger, Scope
+from metrideck import NoTrigger, Scope
 
 
 @pytest.fixture

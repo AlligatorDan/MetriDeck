@@ -8,7 +8,7 @@ from datetime import datetime
 import numpy as np
 import pytest
 
-from freescope.waveform import Capture, Trace
+from metrideck.waveform import Capture, Trace
 
 # the in-process fake scope service (and its safety net) from the service tests
 from service.conftest import _stop_stray_services, fake_service, make_service, wait_until  # noqa: E402,F401
@@ -30,8 +30,8 @@ def make_capture(points: int = 4000, freq: float = 1e3, channels=(1, 2)) -> Capt
 
 @pytest.fixture
 def tmp_config(tmp_path, monkeypatch):
-    path = tmp_path / "freescope.json"
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(path))
+    path = tmp_path / "metrideck.json"
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(path))
     return path
 
 
@@ -64,12 +64,12 @@ def _gc_on_gui_thread():
 
 @pytest.fixture(autouse=True)
 def _desk_home(tmp_path_factory, monkeypatch):
-    """Never touch the user's real FreeScope config or Documents library: a default DeskConfig() in a test
+    """Never touch the user's real MetriDeck config or Documents library: a default DeskConfig() in a test
     points at a private temp folder."""
-    from freescope.desk import config
+    from metrideck.desk import config
 
     home = tmp_path_factory.mktemp("desk_home")
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(home / "metrideck.json"))
     monkeypatch.setattr(config, "documents_dir", lambda: home / "Documents")
     return home
 
@@ -78,17 +78,17 @@ def _desk_home(tmp_path_factory, monkeypatch):
 def _temp_registry(tmp_path, monkeypatch):
     """No desk test may read, write or lock the owner's instrument registry: every one gets a private, empty
     file (as the service tests do). A test that wants meters writes entries into that file itself."""
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
 
 
 @pytest.fixture(autouse=True)
 def _private_service_dir(tmp_path, monkeypatch):
     """No desk test may talk to the owner's running scope service. `registry.find_instrument` - which the
     Capture tab's instrument list, the meter worker and the Log tab all fall back to - asks whatever
-    service has an endpoint file in `FREESCOPE_SERVICE_DIR`, so every desk test gets a private, empty
+    service has an endpoint file in `METRIDECK_SERVICE_DIR`, so every desk test gets a private, empty
     service folder (as `tests/fluke/conftest.py` and the service tests do). A test that wants a service
     starts one in that folder, or points the variable at its own, as `test_fluke190_panel.py` does."""
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "service"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "service"))
 
 
 @pytest.fixture(autouse=True)
@@ -100,7 +100,7 @@ def _no_service_process(monkeypatch):
 
     def guarded(args, *a, **k):
         text = " ".join(map(str, args)) if isinstance(args, (list, tuple)) else str(args)
-        if "freescope.service" in text:
+        if "metrideck.service" in text:
             spawned.append(text)
             raise AssertionError(f"a desk test tried to start a scope service process: {text}")
         return real(args, *a, **k)
@@ -117,9 +117,9 @@ _WORKERS: "weakref.WeakSet" = weakref.WeakSet()
 def _track_workers():
     """Record every worker thread started in the session (checked after each test by `_no_leaked_workers`)."""
     pytest.importorskip("PySide6")
-    from freescope.desk.fluke_worker import FlukeWorker
-    from freescope.desk.log_worker import LogWorker
-    from freescope.desk.worker import ScopeWorker
+    from metrideck.desk.fluke_worker import FlukeWorker
+    from metrideck.desk.log_worker import LogWorker
+    from metrideck.desk.worker import ScopeWorker
 
     reals = {cls: cls.start for cls in (ScopeWorker, FlukeWorker, LogWorker)}
     for cls, real in reals.items():

@@ -1,4 +1,4 @@
-# A Hantek capture's text exactly as FreeScope wrote it at 8ac9316, before Task 5 (units, A/B
+# A Hantek capture's text exactly as MetriDeck wrote it at 8ac9316, before Task 5 (units, A/B
 # labels and envelopes). test_hantek_text_unchanged compares today's output with this: regenerate
 # with tools/hantek_text_golden.py only if the owner agrees the wording may change.
 

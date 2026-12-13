@@ -26,15 +26,15 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
-from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
-from freescope.desk import library as library_mod  # noqa: E402
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
-from freescope.desk import log_tab as log_tab_mod  # noqa: E402
-from freescope.desk.log_tab import MAX_VIEW_NOTICES, STOP_ROWS, LogTab  # noqa: E402
-from freescope.desk.log_worker import MAX_NOTICES, LogState, LogWorker, notice_text  # noqa: E402
-from freescope.errors import DsoError  # noqa: E402
-from freescope.instruments.models import MODELS  # noqa: E402
+from metrideck.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
+from metrideck.desk import library as library_mod  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk import log_tab as log_tab_mod  # noqa: E402
+from metrideck.desk.log_tab import MAX_VIEW_NOTICES, STOP_ROWS, LogTab  # noqa: E402
+from metrideck.desk.log_worker import MAX_NOTICES, LogState, LogWorker, notice_text  # noqa: E402
+from metrideck.errors import DsoError  # noqa: E402
+from metrideck.instruments.models import MODELS  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 
@@ -259,7 +259,7 @@ def test_start_stop_writes_csv(qtbot, worker, bench, tmp_path):
 
     # the connect was a shared GUI client, cancellable, on the same event the runner stops on
     kw = bench.calls["hantek"]
-    assert kw["kind"] == "gui" and kw["share"] is True and kw["name"] == "FreeScope log"
+    assert kw["kind"] == "gui" and kw["share"] is True and kw["name"] == "MetriDeck log"
     assert kw["cancel"] is w.stop_event
     tracker = bench.calls["hantek"]["on_socket"]
     assert tracker.window is not None                    # its sockets are the worker's to close while that
@@ -406,14 +406,14 @@ def stalled(monkeypatch, where: str) -> StalledConnect:
     instrument, which needs a service to have been found - so that one is answered with an endpoint of
     this test's, never by starting a service process."""
     stall = StalledConnect()
-    from freescope.service import launch
+    from metrideck.service import launch
 
     if where == "discovery":
         monkeypatch.setattr(launch, "ensure_service", stall)
     elif where == "hello":
-        from freescope.instruments.fluke import remote
-        from freescope.service.client import RemoteTransport
-        from freescope.service.endpoint import Endpoint
+        from metrideck.instruments.fluke import remote
+        from metrideck.service.client import RemoteTransport
+        from metrideck.service.endpoint import Endpoint
 
         monkeypatch.setattr(launch, "ensure_service",
                             lambda *a, **k: Endpoint(port=1, token="x", pid=os.getpid()))
@@ -427,8 +427,8 @@ def stalled(monkeypatch, where: str) -> StalledConnect:
 @pytest.fixture
 def meter_registry(tmp_path, monkeypatch):
     """An instrument list with the bench's meter in it: a real Fluke connect needs its port."""
-    from freescope.instruments.registry import instruments_path
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from metrideck.instruments.registry import instruments_path
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
 
@@ -440,7 +440,7 @@ def test_stop_during_startup(qtbot, monkeypatch, tmp_path, meter_registry, instr
     nothing written and every socket of that connect closed, no service started and no port opened."""
     stall = stalled(monkeypatch, where)
     opened = []
-    from freescope.transport import VisaTransport
+    from metrideck.transport import VisaTransport
     monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, *a, **k: opened.append(a)))
 
     w = LogWorker()                                        # the real connectors: this test is about them
@@ -803,7 +803,7 @@ class StubLogWorker(QObject):
 
     def snapshot(self):
         """Nothing to show: this stub never runs a log, it only answers Stop and close."""
-        from freescope.desk.log_worker import LogState
+        from metrideck.desk.log_worker import LogState
 
         return LogState(rows=0, row=None, notices=(), dropped=0, notice_events=0, elapsed_s=0.0,
                         finished=None)
@@ -820,7 +820,7 @@ class StubLogWorker(QObject):
 @pytest.fixture
 def window(qtbot, tmp_path):
     """The main window over stub workers, plus a `LogWorker` stub the test can drive."""
-    from freescope.desk.window import MainWindow
+    from metrideck.desk.window import MainWindow
     from .test_fluke_panel import StubFlukeWorker
     from .test_window import StubWorker
 

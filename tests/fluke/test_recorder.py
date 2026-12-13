@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from freescope.instruments.fluke.sim123 import FakeFluke123Port
+from metrideck.instruments.fluke.sim123 import FakeFluke123Port
 
 from .wire import sent
 
@@ -211,8 +211,8 @@ def test_both_restore_failures_are_reported_and_the_generator_instructions_are_n
     monkeypatch.setattr(recorder.Meter, "restore_baud", cannot)
     with pytest.raises(recorder.RecorderError, match="THE GENERATOR WAS NOT RESTORED") as e:
         with recorder.meter_session("COM6"):
-            raise recorder.RecorderError("THE GENERATOR WAS NOT RESTORED (x). Run: freescope-cli gen sine 1000")
-    assert "Run: freescope-cli gen sine 1000" in str(e.value)
+            raise recorder.RecorderError("THE GENERATOR WAS NOT RESTORED (x). Run: metrideck gen sine 1000")
+    assert "Run: metrideck gen sine 1000" in str(e.value)
     assert "COULD NOT CONFIRM THE METER AT 1200 BAUD" in capsys.readouterr().out
 
 

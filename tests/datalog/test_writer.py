@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from freescope.datalog import writer as writer_module
-from freescope.datalog import CsvLogWriter, LogDefinition, LogWriteError, ReadingRef
-from freescope.datalog.trend import save_trend_log
-from freescope.desk.library_tab import log_sidecar
+from metrideck.datalog import writer as writer_module
+from metrideck.datalog import CsvLogWriter, LogDefinition, LogWriteError, ReadingRef
+from metrideck.datalog.trend import save_trend_log
+from metrideck.desk.library_tab import log_sidecar
 
 from .test_trend import START, FakeMeter, record, stats
 

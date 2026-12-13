@@ -13,16 +13,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import freescope
-from freescope.errors import FlukeRejected, ProtocolError
-from freescope.instruments.fluke import Fluke123, f123
-from freescope.instruments.fluke.codec import decode_epson
-from freescope.instruments.fluke.f123 import READING_FIELDS, MeterStatus
-from freescope.instruments.fluke.sim123 import FakeFluke123Port
+import metrideck
+from metrideck.errors import FlukeRejected, ProtocolError
+from metrideck.instruments.fluke import Fluke123, f123
+from metrideck.instruments.fluke.codec import decode_epson
+from metrideck.instruments.fluke.f123 import READING_FIELDS, MeterStatus
+from metrideck.instruments.fluke.sim123 import FakeFluke123Port
 
 from .wire import sent_lines
 
-SIM = files("freescope.instruments.fluke") / "sim_data/123"
+SIM = files("metrideck.instruments.fluke") / "sim_data/123"
 MAIN_SUB = ["A.main", "A.sub", "B.main", "B.sub"]
 
 
@@ -117,12 +117,12 @@ def test_leaving_the_context_closes_the_link_even_on_an_error():
     assert port.meter_baud == 1200 and not port.is_open
 
 
-def test_neither_freescope_nor_the_model_needs_pyserial():
+def test_neither_metrideck_nor_the_model_needs_pyserial():
     code = ("import sys; sys.modules['serial'] = None\n"             # makes `import serial` fail
-            "import freescope\n"
-            "from freescope.instruments.fluke import Fluke123\n"
+            "import metrideck\n"
+            "from metrideck.instruments.fluke import Fluke123\n"
             "with Fluke123.open(None, fake=True) as meter: print(meter.firmware)\n")
-    env = {**os.environ, "PYTHONPATH": str(Path(freescope.__file__).parents[1])}
+    env = {**os.environ, "PYTHONPATH": str(Path(metrideck.__file__).parents[1])}
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "V02.04"
@@ -284,7 +284,7 @@ def test_actions_send_expected_commands(meter, action, command):
 @pytest.fixture
 def ports(monkeypatch):
     """Every simulated meter port opened from here on."""
-    from freescope.instruments.fluke import sim123
+    from metrideck.instruments.fluke import sim123
     made = []
 
     class RecordedPort(sim123.FakeFluke123Port):
@@ -320,8 +320,8 @@ def test_switch_on_can_stay_open_and_then_identifies_the_meter_normally(ports):
 
 
 def test_switch_on_closes_the_port_when_the_meter_does_not_answer(ports, monkeypatch):
-    from freescope.errors import ScopeTimeout
-    from freescope.instruments.fluke import sim123
+    from metrideck.errors import ScopeTimeout
+    from metrideck.instruments.fluke import sim123
     original = sim123.FakeFluke123Port.__init__
 
     def deaf(self, *args, **kwargs):

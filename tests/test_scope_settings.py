@@ -2,9 +2,9 @@ import logging
 
 import pytest
 
-from freescope import Scope
-from freescope.errors import ScopeNotFound, SettingMismatch
-from freescope.transport import VisaTransport
+from metrideck import Scope
+from metrideck.errors import ScopeNotFound, SettingMismatch
+from metrideck.transport import VisaTransport
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def test_context_manager_closes():
 def test_open_not_found(monkeypatch):
     def nothing(cls, resource=None, timeout_ms=3000):
         raise ScopeNotFound("no Hantek DSO2000 scope found on USB")
-    monkeypatch.setattr("freescope.service.launch.find_service", lambda: None)
+    monkeypatch.setattr("metrideck.service.launch.find_service", lambda: None)
     monkeypatch.setattr(VisaTransport, "open", classmethod(nothing))
     with pytest.raises(ScopeNotFound):
         Scope.open(direct=True)

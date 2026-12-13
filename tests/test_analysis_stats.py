@@ -4,7 +4,7 @@ import time
 import numpy as np
 import pytest
 
-from freescope.analysis import Cycles, Spectrum, Stats, cycles, describe, histogram, spectrum
+from metrideck.analysis import Cycles, Spectrum, Stats, cycles, describe, histogram, spectrum
 
 
 def square(n=20_000, period=1000, duty=0.5, lo=0.0, hi=5.0, phase=0):

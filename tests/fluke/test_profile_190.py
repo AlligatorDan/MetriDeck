@@ -18,9 +18,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
-from freescope.instruments.fluke import profiles
-from freescope.instruments.fluke.codec import (
+from metrideck.errors import FlukeRejected, ProtocolError, ScopeTimeout
+from metrideck.instruments.fluke import profiles
+from metrideck.instruments.fluke.codec import (
     ReadingInfo,
     SetupNode,
     build_setup,
@@ -32,11 +32,11 @@ from freescope.instruments.fluke.codec import (
     status_flags,
     waveform_framing,
 )
-from freescope.instruments.fluke.link import MAX_SAMPLE_BLOCK_BYTES, Reply, SerialLink
-from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter, Reading, _table_change
-from freescope.instruments.fluke.sim123 import fake_link as fake_123_link
-from freescope.instruments.fluke.sim190 import FakeFluke190Port, fake_link
+from metrideck.instruments.fluke.link import MAX_SAMPLE_BLOCK_BYTES, Reply, SerialLink
+from metrideck.instruments.fluke.profiles import PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter, Reading, _table_change
+from metrideck.instruments.fluke.sim123 import fake_link as fake_123_link
+from metrideck.instruments.fluke.sim190 import FakeFluke190Port, fake_link
 
 FIXTURES = Path(__file__).parent / "fixtures" / "190"
 SCOPE = (FIXTURES / "qw10_scope.bin").read_bytes()
@@ -456,7 +456,7 @@ def test_the_simulator_s_trend_record_is_read_by_value_not_by_place():
 def test_a_trend_step_says_the_same_whatever_order_its_values_arrive_in():
     """The one place the reference contradicts itself - "Min/Max/Average" where it defines the format byte and
     Appendix G's interpreter reads it (pp. 68, 76), "Min/Average/Max" in the note on the count (p. 68) - cannot
-    change a number FreeScope reports. Here the last two values of every step are exchanged, which no checksum
+    change a number MetriDeck reports. Here the last two values of every step are exchanged, which no checksum
     can catch because a sum is a sum and nothing changes length; the minimum and maximum stay as they were,
     because an average always lies between them."""
     link = fake_link(model="fluke190", mode="trend")
@@ -551,7 +551,7 @@ def test_a_meter_that_moves_its_displays_once_is_acquired_again_from_the_new_tab
     """Ruling T2-c: no single Fluke query answers a value and its source together, so the values are bracketed
     by the slot table on both sides. A meter that changes its displays in between cannot be labelled from the
     table on one side of the change, so it is asked again - and the second time both tables agree, which is the
-    answer FreeScope reports."""
+    answer MetriDeck reports."""
     link = fake_link(model="fluke190-2ch", table_changes=1)
     with FlukeScopeMeter(link) as meter:
         readings = meter.readings_with_sources()
@@ -858,7 +858,7 @@ def test_a_fixed_baud_meter_that_cannot_be_reached_is_reported_at_its_own_speed(
     link._port.meter_baud = 2400
     with pytest.raises(ScopeTimeout):
         link.resync()
-    with caplog.at_level(logging.WARNING, logger="freescope.instruments.fluke.link"):
+    with caplog.at_level(logging.WARNING, logger="metrideck.instruments.fluke.link"):
         link.close()
 
     assert link.unrestored == "no reply proved the meter is at 9600 baud"

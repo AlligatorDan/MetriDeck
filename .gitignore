@@ -6,12 +6,12 @@ htmlcov/
 *.npz
 *.png
 !tools/desk_shots/*.png
-!docs/images/freescope-*.png
+!docs/images/metrideck-*.png
 !tests/fluke/setup_map/*/shots/*.png
 *.csv
 .remember/
 .superpowers/
-freescope-artifacts/
+metrideck-artifacts/
 build/
 dist/
 .tmp_svc/

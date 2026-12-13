@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import SetupNode, parse_setup
-from freescope.instruments.fluke.setup_map_123 import decode_settings
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.fluke.codec import SetupNode, parse_setup
+from metrideck.instruments.fluke.setup_map_123 import decode_settings
 
 MAP = Path(__file__).parent / "setup_map"
 
@@ -193,7 +193,7 @@ def test_settings_on_the_model_decode_the_present_setup():
 
 
 def test_decode_scales_returns_numeric_volts_per_div_with_probe_applied():
-    from freescope.instruments.fluke.setup_map_123 import decode_scales
+    from metrideck.instruments.fluke.setup_map_123 import decode_scales
 
     assert decode_scales((MAP / "01_trend_off.bin").read_bytes()) == {1: 0.5, 2: 2.0}
     assert decode_scales((MAP / "15_a_probe_10to1.bin").read_bytes()) == {1: 2.0, 2: 5.0}
@@ -207,7 +207,7 @@ def test_decode_scales_returns_numeric_volts_per_div_with_probe_applied():
 
 
 def test_decode_positions_for_17_block_and_ohms_mode():
-    from freescope.instruments.fluke.setup_map_123 import POSITION_COUNTS_PER_DIV, decode_positions
+    from metrideck.instruments.fluke.setup_map_123 import POSITION_COUNTS_PER_DIV, decode_positions
 
     assert POSITION_COUNTS_PER_DIV == 252
     raw17 = (MAP / "17_positions_a-3_b-3.bin").read_bytes()
@@ -239,7 +239,7 @@ def test_decode_positions_for_17_block_and_ohms_mode():
 ])
 def test_decode_positions_derives_bench_table_from_hex(node_id, channel, key, hex_bytes, expected_divs,
                                                        expected_text):
-    from freescope.instruments.fluke.setup_map_123 import decode_positions
+    from metrideck.instruments.fluke.setup_map_123 import decode_positions
 
     raw = rebuild(BASE, {node_id: bytes.fromhex(hex_bytes)})
     assert decode_positions(raw)[channel] == pytest.approx(expected_divs)
@@ -247,7 +247,7 @@ def test_decode_positions_derives_bench_table_from_hex(node_id, channel, key, he
 
 
 def test_decode_positions_skips_missing_or_wrong_length_nodes():
-    from freescope.instruments.fluke.setup_map_123 import decode_positions
+    from metrideck.instruments.fluke.setup_map_123 import decode_positions
 
     missing = rebuild(BASE, drop=(13,))
     assert 1 not in decode_positions(missing) and 2 in decode_positions(missing)

@@ -3,8 +3,8 @@ with a non-empty table. Each case reads the present value, sets a neighbouring v
 read-back, sets the original back, and puts back anything a dependent node moved; the model's session restores
 the setup saved as found at the start and verifies it, so the meter is left as it was.
 
-The file is skipped unless a bench port env var names its port (per model: `FREESCOPE_HW_199C_PORT` for the
-199C, `FREESCOPE_FLUKE_PORT` for the 123), and like every hardware test it is deselected by default. A model
+The file is skipped unless a bench port env var names its port (per model: `METRIDECK_HW_199C_PORT` for the
+199C, `METRIDECK_FLUKE_PORT` for the 123), and like every hardware test it is deselected by default. A model
 whose port env var is unset or whose writable table is empty (today the 123, until its bench task fills it)
 skips with its reason.
 
@@ -14,7 +14,7 @@ meter's as-found state made that setting unavailable (the driver's own reason is
 level while the source is Ext, a `B` off while a reading uses B, a range whose probe is not a voltage ratio),
 and every other refusal or mismatch is a failure.
 
-    $env:FREESCOPE_HW_199C_PORT="COM6"; python -m pytest -m hardware tests/hardware/test_hw_fluke_set.py -v -rs
+    $env:METRIDECK_HW_199C_PORT="COM6"; python -m pytest -m hardware tests/hardware/test_hw_fluke_set.py -v -rs
 
 Per model, the session fixture opens the meter, skips when a TrendPlot is recording or AUTO is on (with the
 meter's own words), saves the setup as found to pytest's temp folder, and at teardown restores it with the
@@ -40,7 +40,7 @@ from fluke_set_hw import MODELS, open_session, restore, run_case_guarded
 pytestmark = pytest.mark.hardware
 
 if not any(os.environ.get(entry[1]) for entry in MODELS.values()):
-    pytest.skip("set FREESCOPE_HW_199C_PORT or FREESCOPE_FLUKE_PORT (for example COM6) to run the "
+    pytest.skip("set METRIDECK_HW_199C_PORT or METRIDECK_FLUKE_PORT (for example COM6) to run the "
                 "Fluke settings hardware test", allow_module_level=True)
 
 _CASES = [(model_id, name) for model_id, entry in MODELS.items() for name in entry[2]]

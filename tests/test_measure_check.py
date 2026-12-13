@@ -2,9 +2,9 @@ import time
 
 import pytest
 
-from freescope import Scope
-from freescope.errors import CheckFailed, DsoError, InvalidMeasurement, NoTrigger, ProtocolError
-from freescope.fake import FakeTransport
+from metrideck import Scope
+from metrideck.errors import CheckFailed, DsoError, InvalidMeasurement, NoTrigger, ProtocolError
+from metrideck.fake import FakeTransport
 
 
 @pytest.fixture
@@ -232,7 +232,7 @@ def test_stale_first_frame_is_retried(scope, monkeypatch):
 def test_persistently_stale_frame_raises(scope, monkeypatch):
     import dataclasses
 
-    import freescope.scope as scope_mod
+    import metrideck.scope as scope_mod
     real = scope_mod.read_transfer
 
     def stale(t, **kw):

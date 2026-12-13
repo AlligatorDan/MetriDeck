@@ -4,10 +4,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from freescope.arb import arb_codes
-from freescope.errors import CheckFailed
-from freescope.scope import Scope
-from freescope.service.client import RemoteTransport
+from metrideck.arb import arb_codes
+from metrideck.errors import CheckFailed
+from metrideck.scope import Scope
+from metrideck.service.client import RemoteTransport
 
 
 @pytest.fixture(params=["direct", "remote"])

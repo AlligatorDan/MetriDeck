@@ -9,9 +9,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from freescope.desk.math_bar import MathEditor  # noqa: E402
-from freescope.desk.plot import WaveformView  # noqa: E402
-from freescope.waveform import Capture, Trace  # noqa: E402
+from metrideck.desk.math_bar import MathEditor  # noqa: E402
+from metrideck.desk.plot import WaveformView  # noqa: E402
+from metrideck.waveform import Capture, Trace  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 

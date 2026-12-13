@@ -1,4 +1,4 @@
-"""`freescope-cli fluke ...`, run with CliRunner against the simulated meter. The meter behind each run
+"""`metrideck fluke ...`, run with CliRunner against the simulated meter. The meter behind each run
 is the real `Fluke123` on a real `SerialLink`; only the serial port is simulated. Time is simulated too."""
 import csv
 import json
@@ -12,12 +12,12 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from freescope import cli_fluke
-from freescope.cli import main
-from freescope.errors import Preempted
-from freescope.instruments.fluke import Fluke123, sim123
-from freescope.instruments.fluke.codec import edit_setup
-from freescope.waveform import Capture
+from metrideck import cli_fluke
+from metrideck.cli import main
+from metrideck.errors import Preempted
+from metrideck.instruments.fluke import Fluke123, sim123
+from metrideck.instruments.fluke.codec import edit_setup
+from metrideck.waveform import Capture
 
 
 class SimClock:
@@ -42,8 +42,8 @@ def clock(monkeypatch):
 @pytest.fixture(autouse=True)
 def environment(monkeypatch):
     """No bench settings leak in: every test says what it wants."""
-    monkeypatch.delenv("FREESCOPE_FLUKE_PORT", raising=False)
-    monkeypatch.delenv("FREESCOPE_FLUKE_FAKE_MODE", raising=False)
+    monkeypatch.delenv("METRIDECK_FLUKE_PORT", raising=False)
+    monkeypatch.delenv("METRIDECK_FLUKE_FAKE_MODE", raising=False)
 
 
 @pytest.fixture
@@ -133,7 +133,7 @@ def test_fluke_missing_port_is_a_usage_error(monkeypatch):
     monkeypatch.setattr(Fluke123, "open", lambda *a, **k: pytest.fail("the meter was opened"))
     result = CliRunner().invoke(main, ["fluke", "id"])
     assert result.exit_code == 2
-    assert "--port" in result.stderr and "FREESCOPE_FLUKE_PORT" in result.stderr
+    assert "--port" in result.stderr and "METRIDECK_FLUKE_PORT" in result.stderr
 
 
 @pytest.mark.parametrize("args, env, expected", [
@@ -150,7 +150,7 @@ def test_fluke_port_comes_from_the_option_or_the_environment(monkeypatch, args, 
 
     monkeypatch.setattr(Fluke123, "open", open_meter)
     if env:
-        monkeypatch.setenv("FREESCOPE_FLUKE_PORT", env)
+        monkeypatch.setenv("METRIDECK_FLUKE_PORT", env)
     result = CliRunner().invoke(main, ["fluke", *args, "id"])
     assert result.exit_code == 2
     assert opened == [(expected, {"fake": False, "fake_mode": "scope"})]
@@ -163,10 +163,10 @@ def test_fluke_help_needs_no_port():
 
 
 def test_fluke_unknown_fake_mode_is_an_error(monkeypatch):
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "tren")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "tren")
     result = run("id")
     assert result.exit_code == 2
-    assert "FREESCOPE_FLUKE_FAKE_MODE" in result.stderr
+    assert "METRIDECK_FLUKE_FAKE_MODE" in result.stderr
 
 
 def test_fluke_open_failure_is_exit_2_without_a_traceback(monkeypatch):
@@ -262,7 +262,7 @@ def test_fluke_capture_with_one_unwritable_file_creates_neither(tmp_path):
 
 @pytest.mark.parametrize("args, mode", [(["capture"], "scope"), (["trend", "download", "A"], "trend")])
 def test_fluke_csv_write_that_fails_part_way_leaves_the_old_file_alone(monkeypatch, tmp_path, args, mode):
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", mode)
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", mode)
     out = tmp_path / "a.csv"
     out.write_text("earlier data\n", encoding="utf-8")
     real_writer = csv.writer
@@ -615,8 +615,8 @@ def test_fluke_capture_ab_minmax_csv_columns(tmp_path):
 
 
 def test_write_fluke_csv_pads_the_shorter_channel_and_names_each_unit(tmp_path):
-    from freescope.cli_fluke import write_fluke_csv
-    from freescope.waveform import Trace
+    from metrideck.cli_fluke import write_fluke_csv
+    from metrideck.waveform import Trace
 
     a = Trace(1, np.array([1.0, 2.0, 3.0]), 10.0, 0.0, 0.0, trigger_offset=1, unit="A")
     b = Trace(2, np.array([4.0]), 10.0, 0.0, 0.0, trigger_offset=0)
@@ -629,7 +629,7 @@ def test_write_fluke_csv_pads_the_shorter_channel_and_names_each_unit(tmp_path):
 
 
 def test_fluke_rejection_message_explains_state(monkeypatch, ports, tmp_path):
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "roll")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "roll")
     result = run("capture", "--npz", str(tmp_path / "x.npz"), "--csv", str(tmp_path / "x.csv"))
     assert result.exit_code == 2
     assert "present state" in result.stderr
@@ -641,7 +641,7 @@ def test_fluke_rejection_message_explains_state(monkeypatch, ports, tmp_path):
 # ---- TrendPlot ----------------------------------------------------------------------------------------
 
 def test_fluke_trend_download_csv_header_has_unit(monkeypatch, tmp_path):
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     out = tmp_path / "trend.csv"
     data = run_json("trend", "download", "A", "--csv", str(out))
     table = rows(out)
@@ -654,14 +654,14 @@ def test_fluke_trend_download_csv_header_has_unit(monkeypatch, tmp_path):
 
 
 def test_fluke_trend_download_json(monkeypatch):
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     data = run_json("trend", "download", "b")
     assert data == {"channel": "B", "unit": "V", "step_s": 0.5, "meter_start": "1995-01-01T06:00:37.500000",
                     "meter_stamp": "1995-01-01T06:02:10", "pairs": 240, "nan": 55}
 
 
 def test_fluke_trend_download_unreadable_stamp_is_null(monkeypatch):
-    from freescope.instruments.fluke.f123 import TrendRecord
+    from metrideck.instruments.fluke.f123 import TrendRecord
 
     record = TrendRecord("A", "V", 2.0, None, np.array([1.0, np.nan]), np.array([2.0, np.nan]), None)
     monkeypatch.setattr(Fluke123, "trend", lambda self, channel: record)
@@ -672,7 +672,7 @@ def test_fluke_trend_download_unreadable_stamp_is_null(monkeypatch):
 
 def test_fluke_ohms_on_a_pipe_that_cannot_encode_them(monkeypatch, tmp_path):
     """Windows pipes use cp1252, which has no ohm sign: the text says "ohm", the CSV keeps the sign."""
-    from freescope.instruments.fluke.f123 import TrendRecord
+    from metrideck.instruments.fluke.f123 import TrendRecord
 
     record = TrendRecord("A", "Ω", 1.0, None, np.array([1000.0]), np.array([1001.0]), None)
     monkeypatch.setattr(Fluke123, "trend", lambda self, channel: record)
@@ -693,7 +693,7 @@ def test_fluke_trend_download_without_trendplot(ports, tmp_path):
 
 
 def test_fluke_trend_stats(monkeypatch):
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     data = run_json("trend", "stats")
     assert list(data) == [f"{ch}.{name}" for ch in "AB"
                           for name in ("max", "avg", "min", "max_time", "avg_time", "min_time")]
@@ -931,7 +931,7 @@ def test_fluke_unexpected_error_is_exit_2_and_closes(monkeypatch, ports):
 
 def test_fluke_setup_show_register(ports, faulty):
     # each run opens a new simulated meter: give it a setup stored in register 3
-    faulty(registers={3: (files("freescope.instruments.fluke") / "sim_data/123/qs_scope.bin").read_bytes()})
+    faulty(registers={3: (files("metrideck.instruments.fluke") / "sim_data/123/qs_scope.bin").read_bytes()})
     data = run_json("setup", "show", "--register", "3")
     assert data["nodes"] == 29 and "AUTO" in data["text"]
     assert "QS 3" in sent(ports)
@@ -953,10 +953,10 @@ def test_fluke_file_outputs_refuse_a_directory(tmp_path, args):
 def _own_desk_config(monkeypatch, tmp_path):
     """A desk config of this test's own, with its captures folder in `tmp_path`, so a `set`'s backup is
     never filed under the user's folders (review I6, as the 199C's CLI tests do)."""
-    from freescope.desk.config import DeskConfig
-    config_path = tmp_path / "freescope.json"
+    from metrideck.desk.config import DeskConfig
+    config_path = tmp_path / "metrideck.json"
     DeskConfig(path=config_path, captures_dir=tmp_path / "captures").save()
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config_path))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config_path))
 
 
 def test_123_set_writes_one_value_and_files_its_backup(ports, monkeypatch, tmp_path):
@@ -1067,7 +1067,7 @@ def test_direct_backup_folder_is_one_folder_for_one_port(ports, monkeypatch, tmp
     """Finding 9: the direct-port backup folder comes from the normalized port - `com6`, `COM6` and
     `\\\\.\\COM6` are one meter on one port and file their backups under one folder - with any remaining
     path separator replaced, so the ident is one safe folder-name component."""
-    from freescope.instruments.fluke.scopemeter import SetResult
+    from metrideck.instruments.fluke.scopemeter import SetResult
     _own_desk_config(monkeypatch, tmp_path)
 
     class StubMeter:

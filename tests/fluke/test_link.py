@@ -10,14 +10,14 @@ from importlib.resources import files
 
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
-from freescope.instruments.fluke.codec import edit_setup, split_waveform
-from freescope.instruments.fluke.link import _CHAR_GAP_S, _PAUSE_S, _QUIET_S, _SETTLE_S, Reply, SerialLink
-from freescope.instruments.fluke.sim123 import FakeFluke123Port, fake_link
+from metrideck.errors import FlukeRejected, ProtocolError, ScopeTimeout
+from metrideck.instruments.fluke.codec import edit_setup, split_waveform
+from metrideck.instruments.fluke.link import _CHAR_GAP_S, _PAUSE_S, _QUIET_S, _SETTLE_S, Reply, SerialLink
+from metrideck.instruments.fluke.sim123 import FakeFluke123Port, fake_link
 
 from .wire import sent, sent_lines
 
-SIM = files("freescope.instruments.fluke") / "sim_data/123"
+SIM = files("metrideck.instruments.fluke") / "sim_data/123"
 
 
 def sim_data(name):
@@ -282,7 +282,7 @@ def test_close_logs_instead_of_raising_when_the_meter_is_gone(caplog):
     link = fake_link()
     port = link._port
     port.meter_baud = 2400                                  # unplugged, as far as the host can tell
-    with caplog.at_level(logging.WARNING, logger="freescope.instruments.fluke.link"):
+    with caplog.at_level(logging.WARNING, logger="metrideck.instruments.fluke.link"):
         link.close()
     assert not port.is_open and "1200 baud" in caplog.text
 

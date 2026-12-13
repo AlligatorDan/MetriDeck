@@ -3,10 +3,10 @@ import time
 import numpy as np
 import pytest
 
-from freescope import hardware as hw
-from freescope.analysis import pulses
-from freescope.fake import FakeTransport
-from freescope.waveform import counts_to_volts, deinterleave, parse_header, read_transfer
+from metrideck import hardware as hw
+from metrideck.analysis import pulses
+from metrideck.fake import FakeTransport
+from metrideck.waveform import counts_to_volts, deinterleave, parse_header, read_transfer
 
 
 def _fake(chans=1, points=4000, tb=500e-6):
@@ -146,7 +146,7 @@ def test_fake_depth_change_mid_transfer_keeps_sending_the_old_transfer():
 
 def test_fake_drain_then_depth_change_and_run_cycle_is_normal():
     # probe 10 case E
-    from freescope.waveform import drain_transfer
+    from metrideck.waveform import drain_transfer
     t = _fake()
     _part_read(t)
     assert drain_transfer(t) == 97
@@ -186,7 +186,7 @@ def test_fake_reopen_does_not_clear_the_jam():
 def test_fake_jam_resumes_the_old_transfer_at_its_own_depth():
     # probe 10 cases C/E (and 9d G): after a jam, setting the abandoned transfer's depth and run-cycling resumed
     # that transfer at its cursor (offset 40 000 after 10 packets read); it could then be read to the end
-    from freescope.waveform import drain_transfer
+    from metrideck.waveform import drain_transfer
     t = _jammed_fake()                                  # abandoned at 400K after 3 packets
     t.write(":ACQuire:POINts 40000")
     _run_cycle(t)

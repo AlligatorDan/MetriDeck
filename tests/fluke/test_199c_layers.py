@@ -1,19 +1,19 @@
 """The Fluke 199C as an instrument: its model description, the registry's and the scan's way of adding it, the
 service's link to it, and the simulated slot a fake service gives it (Task 4).
 
-Nothing here touches a serial port, a real meter, the user's instrument registry or a real FreeScope service:
+Nothing here touches a serial port, a real meter, the user's instrument registry or a real MetriDeck service:
 the meters are `sim199c.FakeFluke199CPort`, the registry is the empty one `tests/fluke/conftest.py` points every
 test here at, and the service's link is a recorder, so no port is opened."""
 from __future__ import annotations
 
 import pytest
 
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_199C, PROFILES
-from freescope.instruments.fluke.sim199c import FakeFluke199CPort
-from freescope.instruments.models import MODELS
-from freescope.instruments.registry import HANTEK, Found, InstrumentConfig, add_instrument, load_instruments, scan
-from freescope.service import app, server
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke.profiles import PROFILE_123, PROFILE_199C, PROFILES
+from metrideck.instruments.fluke.sim199c import FakeFluke199CPort
+from metrideck.instruments.models import MODELS
+from metrideck.instruments.registry import HANTEK, Found, InstrumentConfig, add_instrument, load_instruments, scan
+from metrideck.service import app, server
 
 
 @pytest.fixture(autouse=True)
@@ -86,27 +86,27 @@ def test_the_service_opens_a_199c_slot_with_the_199c_profile(monkeypatch):
 
 
 def test_the_fake_service_gives_a_199c_slot_on_its_own_port(monkeypatch):
-    """`FREESCOPE_FAKE_FLUKE190=199c` (any case) adds a `fluke199c` slot on port FAKE199C, opened as the
+    """`METRIDECK_FAKE_FLUKE190=199c` (any case) adds a `fluke199c` slot on port FAKE199C, opened as the
     simulated 199C with the 199C's profile; `2` still gives the two-channel 190 and `1` the four-channel one."""
-    monkeypatch.setenv("FREESCOPE_FAKE_FLUKE190", "199c")
+    monkeypatch.setenv("METRIDECK_FAKE_FLUKE190", "199c")
     arguments = app._instruments(fake=True)
     assert InstrumentConfig("fluke199c", "fluke199c", "FAKE199C") in arguments["instruments"]
     meter = arguments["open_fluke_link"](InstrumentConfig("fluke199c", "fluke199c", "FAKE199C"))
     assert meter.profile is PROFILE_199C
     assert meter.identity.split(";")[0] == "FLUKE 199C"
-    monkeypatch.setenv("FREESCOPE_FAKE_FLUKE190", "199C")
+    monkeypatch.setenv("METRIDECK_FAKE_FLUKE190", "199C")
     assert InstrumentConfig("fluke199c", "fluke199c", "FAKE199C") in app._instruments(fake=True)["instruments"]
 
-    monkeypatch.setenv("FREESCOPE_FAKE_FLUKE190", "2")
+    monkeypatch.setenv("METRIDECK_FAKE_FLUKE190", "2")
     arguments = app._instruments(fake=True)
     assert InstrumentConfig("fluke190-2ch", "fluke190-2ch", "FAKE190") in arguments["instruments"]
     assert not any(config.model == "fluke199c" for config in arguments["instruments"])
 
-    monkeypatch.setenv("FREESCOPE_FAKE_FLUKE190", "1")
+    monkeypatch.setenv("METRIDECK_FAKE_FLUKE190", "1")
     assert InstrumentConfig("fluke190", "fluke190", "FAKE190") in app._instruments(fake=True)["instruments"]
 
 
 def test_an_unknown_fake_shape_names_the_199c_too(monkeypatch):
-    monkeypatch.setenv("FREESCOPE_FAKE_FLUKE190", "3")
+    monkeypatch.setenv("METRIDECK_FAKE_FLUKE190", "3")
     with pytest.raises(ValueError, match="199C"):
         app._instruments(fake=True)

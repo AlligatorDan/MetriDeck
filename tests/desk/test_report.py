@@ -4,9 +4,9 @@ from datetime import datetime
 import numpy as np
 import pytest
 
-from freescope.desk import analyses, colours, quantities as qty, report
-from freescope.desk.library import Library
-from freescope.waveform import Capture, Trace
+from metrideck.desk import analyses, colours, quantities as qty, report
+from metrideck.desk.library import Library
+from metrideck.waveform import Capture, Trace
 
 from .conftest import make_capture
 
@@ -306,7 +306,7 @@ def _hex(c):
 
 
 def test_key_numbers_and_headings_in_channel_colours(tmp_path):
-    from freescope.desk import colours
+    from metrideck.desk import colours
     lib, rec = _record(tmp_path)
     cap = rec.load_capture()
     rec = lib.add_analysis(rec, analyses.entry(analyses.run(cap.channel(2), "measurements", {})))
@@ -337,7 +337,7 @@ def test_four_channel_report_colours_c_and_d(tmp_path):
     row) and in the charts' series, as A and B do. Only the channels the app colours are tinted."""
     import zipfile
 
-    from freescope.desk import colours
+    from metrideck.desk import colours
     lib, rec = _record(tmp_path, cap=make_capture(channels=(1, 2, 3, 4)))
     out = report.export_report([rec], name="four", sections=report.selection({}), reports_dir=tmp_path / "rep",
                                now=NOW)
@@ -789,8 +789,8 @@ def test_dimensionless_csv_header_and_no_empty_parens(tmp_path):
 
 def test_export_report_bundles_same_sidecar_it_rendered(tmp_path, monkeypatch):
     import json
-    from freescope.desk import library, report
-    from freescope.waveform import Capture
+    from metrideck.desk import library, report
+    from metrideck.waveform import Capture
 
     lib = library.Library(tmp_path / "lib")
     t = np.arange(200) / 1e5

@@ -10,8 +10,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from freescope.desk.plot import WaveformView  # noqa: E402
-from freescope.waveform import Capture, Trace  # noqa: E402
+from metrideck.desk.plot import WaveformView  # noqa: E402
+from metrideck.waveform import Capture, Trace  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 
@@ -78,7 +78,7 @@ def test_theme_colours_and_trigger_marker(qtbot):
 
 
 def test_each_channel_has_its_own_axis_title_and_trigger_level(qtbot):
-    from freescope.desk.plot import capture_title
+    from metrideck.desk.plot import capture_title
     v = WaveformView()
     qtbot.addWidget(v)
     cap = make_capture()
@@ -98,7 +98,7 @@ def test_each_channel_has_its_own_axis_title_and_trigger_level(qtbot):
 
 
 def test_scope_divisions_shared_grid_and_fit(qtbot):
-    from freescope.desk.plot import DIVS, division_range
+    from metrideck.desk.plot import DIVS, division_range
     v = WaveformView()
     qtbot.addWidget(v)
     cap = make_capture()
@@ -148,8 +148,8 @@ def test_level_line_hidden_for_other_trigger_modes_and_dimmed(qtbot):
 def test_a_long_record_is_decimated_but_keeps_its_envelope(qtbot):
     """The screen shows the whole record, but not a copy of it: the pairs keep every extreme."""
     import numpy as np
-    from freescope.desk.plot import MAX_PAIRS
-    from freescope.waveform import Capture, Trace
+    from metrideck.desk.plot import MAX_PAIRS
+    from metrideck.waveform import Capture, Trace
 
     n = 200_000
     volts = np.zeros(n)
@@ -169,7 +169,7 @@ def test_a_long_record_is_decimated_but_keeps_its_envelope(qtbot):
     assert shown_y.min() == volts.min() and shown_y.max() == volts.max()
 
 def _span(cap):
-    from freescope.desk.plot import _time_span
+    from metrideck.desk.plot import _time_span
     return _time_span(next(iter(cap.traces.values())))
 
 
@@ -230,7 +230,7 @@ def test_view_mode_buttons_show_which_is_active(qtbot):
 
 @pytest.mark.parametrize("dark", [True, False])
 def test_active_view_mode_is_filled(qtbot, dark):
-    from freescope.desk import colours
+    from metrideck.desk import colours
     v = WaveformView()
     qtbot.addWidget(v)
     v.apply_theme(dark)
@@ -243,7 +243,7 @@ def test_active_view_mode_is_filled(qtbot, dark):
 
 
 def test_clear_restores_pyqtgraphs_own_unlimited_range(qtbot):
-    from freescope.desk.plot import NO_LIMIT
+    from metrideck.desk.plot import NO_LIMIT
     v = WaveformView()
     qtbot.addWidget(v)
     v.show_capture(make_capture())
@@ -291,7 +291,7 @@ def _golden_sections():
 
 
 def test_plot_axis_label_and_unit(qtbot):
-    from freescope.desk.plot import channel_label, short_channel_label
+    from metrideck.desk.plot import channel_label, short_channel_label
     assert channel_label(1, None) == "CH1 (V)"                      # today's text, for every existing call
     assert channel_label(1, {":CHANnel1:SCALe": "2"}) == "CH1 (V) · 2 V/div"
     assert short_channel_label(1, None) == "CH1" and short_channel_label(1, {}) == "CH1"
@@ -345,9 +345,9 @@ def test_hantek_text_unchanged(qtbot, tmp_path):
     openpyxl = pytest.importorskip("openpyxl")
     import re
     import zipfile
-    from freescope.desk import report
-    from freescope.desk.library import Library
-    from freescope.desk.plot import capture_title
+    from metrideck.desk import report
+    from metrideck.desk.library import Library
+    from metrideck.desk.plot import capture_title
 
     golden = _golden_sections()
     cap = make_capture()
@@ -425,8 +425,8 @@ def test_fluke_scope_view_uses_recorded_scale_centered_on_zero(qtbot):
 
 
 def test_fluke_title_shows_capture_time_and_keeps_channel_labels_when_fresh_is_none(qtbot):
-    from freescope.desk.plot import capture_title
-    from freescope.desk.quantities import is_fluke_settings
+    from metrideck.desk.plot import capture_title
+    from metrideck.desk.quantities import is_fluke_settings
 
     ts = datetime(2026, 12, 1, 19, 39, 20)
     cap = Capture({
@@ -698,7 +698,7 @@ def test_cursor_on_nan_sample_shows_dash(qtbot):
 def test_fmt_cursor_fits_column_width_and_keeps_trailing_zeros(qtbot, value, unit, expected):
     from PySide6.QtGui import QFontMetrics
     from PySide6.QtWidgets import QWidget
-    from freescope.desk.plot import _column_width, _fmt_cursor, _tabular_font
+    from metrideck.desk.plot import _column_width, _fmt_cursor, _tabular_font
 
     host = QWidget()
     qtbot.addWidget(host)
@@ -735,7 +735,7 @@ def test_readout_grid_stable_for_extreme_scientific_values(qtbot):
 
 
 def test_cursor_readout_empty_unit_omits_empty_parens(qtbot):
-    from freescope.desk.plot import channel_label
+    from metrideck.desk.plot import channel_label
     assert channel_label(1, None, unit="") == "CH1"
     v = WaveformView()
     qtbot.addWidget(v)
@@ -900,7 +900,7 @@ def test_math_sub_values_and_fluke_labels(qtbot):
 
 def test_math_colour_curve_dashed_and_follows_theme(qtbot):
     from PySide6.QtCore import Qt
-    from freescope.desk.colours import math_colour
+    from metrideck.desk.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -1035,7 +1035,7 @@ def test_math_fit_covers_ch1_and_math(qtbot):
 # ---- Z3 & R2/R3: Fluke zero-marker positions and review fixes -----------------------------------------
 
 def test_fluke_scope_view_follows_zero_markers_and_math_uses_ch1_divisions(qtbot):
-    from freescope.desk.plot import division_range
+    from metrideck.desk.plot import division_range
 
     tr1 = Trace(1, np.array([0.1, 0.6, 1.1, 0.6]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
     tr2 = Trace(2, np.array([-2.0, 0.0, 2.0, 0.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
@@ -1147,8 +1147,8 @@ def test_readout_grid_stays_compact_on_left_at_wide_width(qtbot):
 
 
 def test_fluke_division_range_snaps_to_screen_pixel_and_clean_ticks(qtbot):
-    from freescope.desk.plot import division_range
-    from freescope.desk.quantities import readable_fluke_settings
+    from metrideck.desk.plot import division_range
+    from metrideck.desk.quantities import readable_fluke_settings
 
     tr_a = Trace(1, np.array([0.0, 1.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
     tr_b = Trace(2, np.array([-2.0, 2.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
@@ -1242,7 +1242,7 @@ def test_bottom_bar_glyphs_and_checked_button_widths(qtbot):
 # ---- F8: decimation keeps final partial block and NaN-aware extrema -------------------------------
 
 def test_band_decimation_includes_final_partial_block_and_nan_blocks(qtbot):
-    from freescope.desk.plot import MAX_PAIRS
+    from metrideck.desk.plot import MAX_PAIRS
 
     n = MAX_PAIRS + 1                               # 20,001: final sample sits in a 1-sample partial block
     lo = np.zeros(n)
@@ -1271,7 +1271,7 @@ def test_band_decimation_includes_final_partial_block_and_nan_blocks(qtbot):
 
 
 def test_math_decimation_includes_final_partial_block_and_nan_extrema(qtbot):
-    from freescope.desk.plot import MAX_PAIRS
+    from metrideck.desk.plot import MAX_PAIRS
 
     n = 2 * MAX_PAIRS + 1                           # 40,001: k=3, m=13,333, rem=2
     v1 = np.zeros(n)
@@ -1342,7 +1342,7 @@ def test_gaps_survive_the_pixel_downsample_on_a_shown_trace(qtbot):
     extrema and Fit must stay right (the F8 checks)."""
     from PySide6.QtWidgets import QApplication
 
-    from freescope.desk.plot import MAX_PAIRS
+    from metrideck.desk.plot import MAX_PAIRS
 
     n = 2 * MAX_PAIRS + 1                            # 40,001: k=3
     v1 = np.zeros(n)
@@ -1372,7 +1372,7 @@ def test_band_never_bridges_a_gap_and_keeps_its_extrema(qtbot):
     (connect='all'); it must be drawn as separate finite spans, with the extrema still in it."""
     from PySide6.QtWidgets import QApplication
 
-    from freescope.desk.plot import MAX_PAIRS
+    from metrideck.desk.plot import MAX_PAIRS
 
     n = MAX_PAIRS + 1
     lo = np.zeros(n)
@@ -1420,7 +1420,7 @@ def test_deep_record_decimation_bounded_time_and_memory(qtbot):
     """N5: 8,000,000 float64 points with a NaN every 113 samples. The NaN fallback used to copy nearly
     the whole record several times over on the GUI thread (~191 MiB / ~123 MiB measured at review).
     Each pass must keep its temporary allocations under 64 MiB."""
-    from freescope.desk.plot import _band_data, _display_data
+    from metrideck.desk.plot import _band_data, _display_data
 
     n = 8_000_000
     volts = np.zeros(n)
@@ -1535,7 +1535,7 @@ def test_band_keeps_fill_with_sparse_nans(qtbot):
     """P3: 8,000,000 points with one NaN every 113 samples. Each jointly finite span keeps its own
     non-zero-width fill, so the band's polygons have non-zero total area; the collapsed midpoint
     left every retained point isolated between separators, with zero area."""
-    from freescope.desk.plot import _band_data, _band_polygon
+    from metrideck.desk.plot import _band_data, _band_polygon
 
     n = 8_000_000
     lo, hi = _sparse_nan_band(n)
@@ -1566,7 +1566,7 @@ def test_fit_sees_one_sided_spike(qtbot):
 def test_band_decimation_time_budget(qtbot):
     """Guard against a big slowdown, not a benchmark: 2,000,000 points with one NaN every 113
     samples decimate in under 0.5 s (best of two runs)."""
-    from freescope.desk.plot import _band_data
+    from metrideck.desk.plot import _band_data
 
     n = 2_000_000
     lo, hi = _sparse_nan_band(n)
@@ -1585,7 +1585,7 @@ def test_band_keeps_run_interior_peak(qtbot):
     pre-decimation row max had shown. Samples 100–102 jointly finite, 103 missing, an 80 V upper
     spike at 101: the drawn band must contain the spike at its own sample time, not just the run's
     1 V endpoints."""
-    from freescope.desk.plot import _band_data
+    from metrideck.desk.plot import _band_data
 
     n = 80_001
     lo = np.full(n, -1.0)
@@ -1609,7 +1609,7 @@ def test_band_treats_infinity_as_missing(qtbot):
     """I3: an infinite envelope sample is missing, exactly like a NaN. An upper +inf at sample 102
     in an otherwise finite block (k=5) must not become a single infinite representative: the runs
     through 101 and from 103 survive, and no infinite point is emitted."""
-    from freescope.desk.plot import _band_data
+    from metrideck.desk.plot import _band_data
 
     n = 80_001
     lo = np.full(n, -1.0)
@@ -1718,7 +1718,7 @@ def test_left_axis_names_shared_channels(qtbot):
 
 
 def test_title_has_timestamp_for_hantek():
-    from freescope.desk.plot import capture_title
+    from metrideck.desk.plot import capture_title
     cap = Capture({1: Trace(1, np.zeros(10), 1e6, 1.0, 0.0)}, True)
     assert capture_title("Capture 1", cap, {}).endswith(f"{cap.timestamp.astimezone():%Y-%m-%d %H:%M:%S}")
 
@@ -1767,7 +1767,7 @@ def _vi_capture(points=200):
 
 
 def test_set_math_draws_curve_and_readout(qtbot):
-    from freescope.desk.colours import math_colour
+    from metrideck.desk.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -1890,7 +1890,7 @@ def test_live_skip_rule(qtbot, monkeypatch):
         now[0] += 5.0                               # one evaluation "takes" 5 s
         return real(*a, **k)
 
-    from freescope.desk import math_channels, plot
+    from metrideck.desk import math_channels, plot
     real = math_channels.evaluate
     monkeypatch.setattr(plot.mc, "evaluate", slow_evaluate)
 
@@ -1920,7 +1920,7 @@ def test_live_skip_rule(qtbot, monkeypatch):
 def test_live_skip_recovers_at_a_steady_cadence(qtbot, monkeypatch):
     """One slow evaluation must not freeze the math: at most one frame in a row is skipped, and the cost
     is measured again each time it evaluates."""
-    from freescope.desk import math_channels, plot
+    from metrideck.desk import math_channels, plot
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -1958,7 +1958,7 @@ def test_math_names_follow_channel_names(qtbot):
 
 
 def test_math_emphasis_and_four_channels(qtbot):
-    from freescope.desk.colours import math_colour
+    from metrideck.desk.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -1990,7 +1990,7 @@ def test_clear_keeps_math_definitions(qtbot):
 
 
 def test_math_in_other_units_keeps_a_coloured_axis_label(qtbot):
-    from freescope.desk.colours import math_colour
+    from metrideck.desk.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -2007,7 +2007,7 @@ def test_math_in_other_units_keeps_a_coloured_axis_label(qtbot):
 
 
 def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
-    from freescope.desk.colours import math_colour
+    from metrideck.desk.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -2021,7 +2021,7 @@ def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
 
 
 def test_show_saved_capture_evaluates_math_once(qtbot, monkeypatch):
-    from freescope.desk import math_channels, plot
+    from metrideck.desk import math_channels, plot
 
     v = WaveformView()
     qtbot.addWidget(v)

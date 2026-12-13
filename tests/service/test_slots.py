@@ -16,25 +16,25 @@ import time
 
 import pytest
 
-from freescope.errors import DsoError, FlukeRejected
-from freescope.fake import FakeTransport
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke.codec import edit_setup, parse_setup
-from freescope.instruments.fluke.link import Reply, SerialLink
-from freescope.instruments.fluke.sim123 import FakeFluke123Port, _Rejected, fake_link
-from freescope.instruments.registry import HANTEK, InstrumentConfig
-from freescope.service import app, slots
-from freescope.service import client as client_module
-from freescope.service.broker import Broker, ClientInfo
-from freescope.service.client import RemoteTransport
-from freescope.service.launch import fetch_status
-from freescope.service.protocol import raise_for, recv_msg, send_msg
+from metrideck.errors import DsoError, FlukeRejected
+from metrideck.fake import FakeTransport
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke.codec import edit_setup, parse_setup
+from metrideck.instruments.fluke.link import Reply, SerialLink
+from metrideck.instruments.fluke.sim123 import FakeFluke123Port, _Rejected, fake_link
+from metrideck.instruments.registry import HANTEK, InstrumentConfig
+from metrideck.service import app, slots
+from metrideck.service import client as client_module
+from metrideck.service.broker import Broker, ClientInfo
+from metrideck.service.client import RemoteTransport
+from metrideck.service.launch import fetch_status
+from metrideck.service.protocol import raise_for, recv_msg, send_msg
 
 from .conftest import call, connect, hello_header, raw_client, wait_until
 
 FLUKE = InstrumentConfig("fluke123", "fluke123", "COM6")
 FLUKE2 = InstrumentConfig("fluke123-2", "fluke123", "COM7")
-CLOSER = "FreeScope service (closing port)"
+CLOSER = "MetriDeck service (closing port)"
 REMOVED = "instrument 'fluke123' was removed"
 V1_KEYS = {"usb", "resource", "holder", "waiting", "clients"}
 PUBLIC_KEYS = {"id", "name", "pid", "kind", "share"}
@@ -389,7 +389,7 @@ def test_hello_for_another_port_than_the_slots_is_refused_before_anything(rig, p
     reply = hello_for(rig, port=port)
     assert reply == {"ok": False, "error": "DsoError", "message":
                      f"instrument 'fluke123' is on COM6 in the running service, not {shown} (the registry "
-                     "changed; run freescope-cli instruments list)"}
+                     "changed; run metrideck instruments list)"}
     assert names(rig.status()["clients"]) == ["A"] and rig.meter_status()["waiting"] == []
     assert rig.port.opens == 0 and holder_name(rig.meter_status()) == "A"
 
@@ -795,7 +795,7 @@ def test_status_shows_the_port_open_during_its_first_transaction(rig):
 def test_override_only_for_gui_and_per_instrument(rig):
     a = rig.fluke("A", share=False)
     c = rig.fluke("C")
-    assert err(call(c, {"op": "override"})) == "only FreeScope can override"
+    assert err(call(c, {"op": "override"})) == "only MetriDeck can override"
     other = rig.scope("HG", kind="gui")
     reply, _ = ok(call(other, {"op": "override"}))            # nobody holds the Hantek
     assert reply == {"ok": True, "revoked": None}
@@ -943,9 +943,9 @@ def test_stop_reports_a_meter_it_could_not_put_back(rig, no_retry_pauses, tmp_pa
     if closed_before_the_stop:
         assert rig.slot.idle_close() is True
     caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="freescope.service"):
+    with caplog.at_level(logging.WARNING, logger="metrideck.service"):
         rig.service.stop()
-    said = [r.getMessage() for r in caplog.records if r.name == "freescope.service" and "COM6" in r.getMessage()]
+    said = [r.getMessage() for r in caplog.records if r.name == "metrideck.service" and "COM6" in r.getMessage()]
     assert any("stopping" in line and UNRESTORED in line for line in said), said
     report = json.loads((tmp_path / "stopping.json").read_text(encoding="utf-8"))
     assert report["ports"] == [] and list(report["unrestored"]) == ["COM6"]
@@ -1483,7 +1483,7 @@ def test_stop_writes_stopping_file_with_busy_ports(rig, tmp_path, monkeypatch):
     try:
         assert between.wait(5)
         assert rig.slot.broker.holder is not None
-        assert err(exchange(c, "IS")) == "the FreeScope service is stopping"
+        assert err(exchange(c, "IS")) == "the MetriDeck service is stopping"
         assert rig.port2.opens == 0
     finally:
         proceed.set()

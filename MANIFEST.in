@@ -2,12 +2,12 @@ include README.md
 include CONTRIBUTING.md
 include pyproject.toml
 include examples/test_example_board.py
-include src/freescope/desk/freescope.ico
-include src/freescope/desk/help.html
-recursive-include src/freescope/instruments/fluke/sim_data *
+include src/metrideck/desk/metrideck.ico
+include src/metrideck/desk/help.html
+recursive-include src/metrideck/instruments/fluke/sim_data *
 prune tests
 prune docs
 prune tools
-prune freescope-artifacts
+prune metrideck-artifacts
 prune .github
 prune .claude

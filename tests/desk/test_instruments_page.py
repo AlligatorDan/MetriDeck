@@ -13,13 +13,13 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Signal  # noqa: E402
 from PySide6.QtWidgets import QWidget  # noqa: E402
 
-from freescope.desk import colours  # noqa: E402
-from freescope.desk.instruments_page import (ADD_LABEL, BENCH, BENCH_LABEL, WORKER_TRIES,  # noqa: E402
+from metrideck.desk import colours  # noqa: E402
+from metrideck.desk.instruments_page import (ADD_LABEL, BENCH, BENCH_LABEL, WORKER_TRIES,  # noqa: E402
                                              InstrumentsPage)
-from freescope.desk.library import Library  # noqa: E402
-from freescope.desk.plot import WaveformView  # noqa: E402
-from freescope.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
-from freescope.desk.instruments_page import LIST_WIDTH  # noqa: E402
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk.plot import WaveformView  # noqa: E402
+from metrideck.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
+from metrideck.desk.instruments_page import LIST_WIDTH  # noqa: E402
 
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 
@@ -116,7 +116,7 @@ def _slot(ident: str, port: str, **kw) -> dict:
 def registry(tmp_path, monkeypatch):
     """The instrument list the page reads: the Hantek, then whatever `write` puts in the file."""
     path = tmp_path / "instruments.json"
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(path))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(path))
 
     def write(*configs: InstrumentConfig) -> None:
         path.write_text(json.dumps({"format": 1, "instruments": [
@@ -379,7 +379,7 @@ def test_reassigned_meter_rebuilds_panel_and_files_captures_with_new_port(qtbot,
     are built for the new config, and captures are filed with the new port."""
     seen_configs: list[object] = []
 
-    from freescope.desk.fluke_panel import FlukePanel
+    from metrideck.desk.fluke_panel import FlukePanel
 
     registry(FLUKE)
     capture_tab = StubCaptureTab()
@@ -460,7 +460,7 @@ def test_replaced_meter_with_save_in_flight_finishes_save_then_destroys_panel(qt
     import threading
     import weakref
     from PySide6.QtCore import QCoreApplication, QEvent
-    from freescope.desk import fluke_panel as fluke_module
+    from metrideck.desk import fluke_panel as fluke_module
 
     monkeypatch.setattr(fluke_module, "SAVE_WAIT_MS", 50)
     registry(FLUKE)

@@ -1,0 +1,1112 @@
+"""ScopeService: the loopback TCP server that owns the scope's USB connection and the meters' serial ports.
+
+One thread per client connection, and one connection per instrument. Every USB operation and the broker's
+cleanup run under one USB mutex; inside it each op re-checks that its client still holds the scope, because a
+drop or revoke can end a lock while the old holder's op is still in flight. Each configured Fluke meter is an
+`InstrumentSlot` with its own lock and I/O mutex (slots.py, which also states the lock order), so a meter
+never waits for the scope, nor the scope for a meter. `reload_instruments` changes the set of slots while the
+service runs; a slot in use is retired and replaced only once its port has been closed. It answers once that
+is done for every slot nobody held, and does not wait for the others.
+
+Protocol 1 sees the Hantek only. Protocol 2 (asked for in `hello` and `subscribe`) sees every instrument.
+"""
+from __future__ import annotations
+
+import itertools
+import json
+import logging
+import os
+import secrets
+import select
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from ..errors import DsoError, ScopeNotFound, ScopeTimeout
+from ..instruments.fluke.codec import parse_setup
+from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
+from ..instruments.fluke.profiles import PROFILE_123, PROFILES
+from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, RegistryLocked, normalize_port,
+                                    registry_lock)
+from ..transport import Transport
+from .broker import Broker, ClientInfo
+from .endpoint import Endpoint, InstanceLocked, instance_lock, remove_endpoint, service_dir, write_endpoint
+from .events import EventHub, Subscriber
+from .guard import TransferGuard
+from .protocol import (FLUKE_COMMAND, PROTOCOL, drain_payload, error_header, recv_header, recv_msg,
+                       recv_payload, send_msg)
+from .slots import InstrumentSlot
+
+log = logging.getLogger("metrideck.service")
+
+_OK = {"ok": True}
+# A reload waits this long for its two locks together: its client waits 30 s, and closing ports may take 27.
+_REGISTRY_LOCK_WAIT_S = 2.0
+
+STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters still being waited for
+# Not through fluke_exchange: a setup block, the baud rate, the commands the meter must settle after and
+# power off and on. Each has an operation that does the whole job, or is not available through the service.
+_RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
+# The one command `fluke_exchange` may resend after ESC under `single_resend`: the authorised stop-recording download
+# (`QW`). The driver's recording guard decides whether a QW may go out at all; the retry does not. Anything else would
+# run twice if its acknowledge were lost, or resend a query the guard did not mean to repeat.
+_SINGLE_RESEND_COMMANDS = ("QW",)
+FEATURES = ["single_resend"]          # what this service's `fluke_exchange` offers beyond protocol 2, said in its hello
+_MAX_TIMEOUT_S = 120
+# The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
+# stopped answering takes about 24 s; the client gives up on a reply after 30 s.
+_CLOSE_WAIT_S = 27.0
+
+
+def _open_serial_link(config: InstrumentConfig) -> FlukeLink:
+    """The link to a configured meter, driven by its model's profile: a 199C slot is opened, sped up and closed
+    as a 199C, and a 123 slot as it always was (`PROFILE_123`, the profile `SerialLink` defaults to)."""
+    link = SerialLink(config.port, profile=PROFILES.get(config.model, PROFILE_123))
+    link.open()
+    return link
+
+
+class _Closed(Exception):
+    """End this connection (after the reply already sent)."""
+
+
+class _Conn:
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self.client: ClientInfo | None = None
+        self.timeout_ms = 3000
+        self.wait_s: float | None = None
+        self.activity: str | None = None
+        self.implicit = False          # holds an implicit (per-op) lock
+        self.explicit = 0              # outstanding explicit `acquire`s
+        self.bye = False               # clean end requested: close after the reply
+        self.stop_after = False        # stop the whole service once the reply has been sent
+        self.release_after_reply = False   # end the lock once the reply is out (its cleanup may take minutes)
+        self.slot: InstrumentSlot | None = None     # the meter this connection is for; None: the Hantek
+        self.protocol = 1
+        self.send_lock = threading.Lock()
+        self.activity_pub = float("-inf")   # when this client's activity last went out as an event
+        self.prebuf = bytearray()      # bytes the close-watcher read while the client was queued
+
+    def recv(self, n: int) -> bytes:
+        """socket.recv, serving bytes the close-watcher buffered first (used by recv_msg)."""
+        if self.prebuf:
+            chunk = bytes(self.prebuf[:n])
+            del self.prebuf[:n]
+            return chunk
+        return self.sock.recv(n)
+
+    def send(self, header: dict, payload: bytes = b"") -> None:
+        with self.send_lock:
+            send_msg(self.sock, header, payload)
+
+
+class ScopeService:
+    def __init__(
+        self,
+        open_transport: Callable[[str | None, int], Transport],
+        *,
+        token: str | None = None,
+        port: int = 0,
+        idle_s: float | None = 600.0,
+        endpoint_dir: Path | None = None,
+        publish_endpoint: bool = True,
+        hello_timeout_s: float = 10.0,
+        instruments: list[InstrumentConfig] | None = None,
+        open_fluke_link: Callable[[InstrumentConfig], FlukeLink] | None = None,
+        load_registry: Callable[[], list[InstrumentConfig]] | None = None,
+        registry_path: Path | None = None,
+    ):
+        """`load_registry` is what `reload_instruments` reads; without it the instruments never change.
+        `registry_path` is the file it reads, whose lock a reload takes (None: `instruments_path()`)."""
+        self._open_transport = open_transport
+        self.token = token if token is not None else secrets.token_hex(16)
+        self._port = port
+        self._idle_s = idle_s
+        self._endpoint_dir = endpoint_dir
+        self._publish = publish_endpoint
+        self._hello_timeout_s = hello_timeout_s
+        self.endpoint: Endpoint | None = None
+        self._listeners: list[Callable[[], None]] = []   # called on every status change (any thread)
+
+        # clients, idle timer, stopping, the set of slots. Re-entrant: a change made under it (a slot's
+        # `broker.retire()`) publishes the status, which takes it again.
+        self._state = threading.RLock()
+        self._usb_mutex = threading.RLock()       # all USB I/O and the broker cleanup
+        self._broker = Broker(self._cleanup, self._changed)
+        self._hub = EventHub()
+        self._pub_lock = threading.Lock()         # snapshot + enqueue of status events stay in order
+        self._conns: list[_Conn] = []
+        self._pending: set[socket.socket] = set()   # connected, no successful hello yet
+        self._threads: list[threading.Thread] = []
+        self._ids = itertools.count(1)
+        self._guard: TransferGuard | None = None
+        self._usb = "closed"
+        self._resource: str | None = None
+        self._listener: socket.socket | None = None
+        self._idle: threading.Timer | None = None
+        self._stopping = False
+        self._stopped = threading.Event()
+        # The meters; the Hantek has the fields above. `_wanted` is what the registry last said; `_slots` is
+        # what exists. They differ while a removed or re-pointed slot, still in use, keeps its id and port.
+        self._open_fluke_link = open_fluke_link or _open_serial_link
+        self._load_registry = load_registry
+        self._registry_path = registry_path
+        # reloads publish in the order they read. Taken in this order: this, the service folder's lock
+        # (`instance_lock`), the registry's lock, `_state`
+        self._reload_lock = threading.Lock()
+        self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
+        self._slots: dict[str, InstrumentSlot] = {}
+        self._add_wanted_slots_locked()             # nothing else sees this object yet
+        self._stopping_file_lock = threading.Lock()
+        self._draining = False                      # stopping, with every broker closed
+        self._ops = {
+            "hello": self._op_hello, "acquire": self._op_acquire, "release": self._op_release,
+            "write": self._op_write, "write_raw": self._op_write_raw, "read_raw": self._op_read_raw,
+            "query": self._op_query, "timeout": self._op_timeout, "status": self._op_status,
+            "activity": self._op_activity, "bye": self._op_bye,
+            "ask_release": self._op_ask_release, "override": self._op_override,
+            "shutdown": self._op_shutdown, "reload_instruments": self._op_reload_instruments,
+            "fluke_identity": self._op_fluke_identity, "fluke_exchange": self._op_fluke_exchange,
+            "fluke_program_setup": self._op_fluke_program_setup,
+            "fluke_settle_command": self._op_fluke_settle_command, "fluke_resync": self._op_fluke_resync,
+            "fluke_power_off": self._op_fluke_power_off,
+        }
+
+    def _new_slot(self, config: InstrumentConfig,
+                  open_link: Callable[[InstrumentConfig], FlukeLink]) -> InstrumentSlot:
+        # a client queued for a meter is told, whether it asked for the lock or only for one op
+        return InstrumentSlot(config, open_link, self._slot_changed,
+                              acquire=lambda conn: self._acquire(conn, conn.wait_s, notify=True),
+                              ended=self._meter_lock_ended)
+
+    # ---- lifecycle -------------------------------------------------------------------
+    def start(self) -> Endpoint:
+        lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lst.bind(("127.0.0.1", self._port))
+        lst.listen(16)
+        lst.settimeout(0.2)
+        self._listener = lst
+        if self._publish and self._endpoint_dir is None:
+            # the folder this service publishes into is fixed now: its endpoint, its stopping report and their
+            # removal all go to the one folder it started in, whatever the environment names later
+            self._endpoint_dir = service_dir()
+        if self._publish:
+            self._remove_stale_stopping_file()
+        self.endpoint = Endpoint(port=lst.getsockname()[1], token=self.token, pid=os.getpid())
+        if self._publish:
+            write_endpoint(self.endpoint, self._endpoint_dir)
+        t = threading.Thread(target=self._accept_loop, name="scope-service-accept", daemon=True)
+        t.start()
+        with self._state:
+            self._threads.append(t)
+            self._arm_idle_locked()
+        log.info("scope service listening on 127.0.0.1:%s", self.endpoint.port)
+        return self.endpoint
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block until the service has stopped (or `timeout` s pass); True if it has stopped."""
+        return self._stopped.wait(timeout)
+
+    def is_stopped(self) -> bool:
+        return self._stopped.is_set()
+
+    def stop(self) -> None:
+        with self._state:
+            if self._stopping:
+                return
+            self._stopping = True
+            if self._idle is not None:
+                self._idle.cancel()
+                self._idle = None
+            conns = list(self._conns)
+            pending = list(self._pending)
+            threads = list(self._threads)
+            slots = list(self._slots.values())
+        try:
+            # First, so that from here no meter op is admitted, even for a client that already holds one: what
+            # stopping.json lists below is then all there is to wait for.
+            for slot in slots:
+                slot.stop_admitting()
+            if self._listener is not None:
+                try:
+                    self._listener.close()
+                except OSError:
+                    pass
+            # The queue is cancelled first: a queued client must not be handed the scope while the
+            # service shuts down (it would open USB after _close_usb() and leak the handle).
+            self._broker.close()
+            for slot in slots:
+                slot.broker.close()
+            self._draining = True
+            self._write_stopping_file()
+            for sock in pending:
+                self._close_sock(sock)
+            for conn in conns:
+                self._close_sock(conn.sock)
+            self._hub.close_all()
+            # the Hantek's clients first: dropping a meter's holder waits for its transaction
+            for conn in sorted(conns, key=lambda conn: conn.slot is not None):
+                if conn.client is not None:
+                    self._broker_of(conn).drop(conn.client)
+            me = threading.current_thread()
+            for t in threads:
+                if t is not me:
+                    t.join(2.0)
+            for slot in slots:
+                try:
+                    slot.close()        # waits for the transaction in flight, which has its own deadlines
+                except Exception:  # noqa: BLE001
+                    log.exception("closing %s failed", slot.config.port)
+            self._report_unrestored(slots)
+            self._close_usb("closed")
+            if self._publish and self.endpoint is not None:
+                remove_endpoint(self._endpoint_dir, pid=self.endpoint.pid)
+            log.info("scope service stopped")
+        except Exception:  # noqa: BLE001
+            log.exception("error while stopping the scope service")
+        finally:
+            self._stopped.set()
+
+    def _arm_idle_locked(self) -> None:
+        if self._idle_s is None:
+            return
+        if self._idle is not None:
+            self._idle.cancel()
+        timer = threading.Timer(self._idle_s, lambda: self._idle_fire(timer))
+        timer.daemon = True
+        self._idle = timer
+        timer.start()
+
+    def _idle_fire(self, timer: threading.Timer) -> None:
+        """The idle timer fired: stop the service, unless a newer timer was armed in the meantime."""
+        with self._state:
+            if self._stopping or self._conns or self._idle is not timer:
+                return
+        log.info("no clients for %s s: stopping", self._idle_s)
+        self.stop()
+
+    @staticmethod
+    def _close_sock(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _accept_loop(self) -> None:
+        while not self._stopping:
+            try:
+                sock, _ = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            sock.settimeout(None)
+            t = threading.Thread(target=self._serve, args=(sock,), name="scope-service-conn", daemon=True)
+            with self._state:
+                if self._stopping:
+                    self._close_sock(sock)
+                    break
+                self._threads = [x for x in self._threads if x.is_alive()]
+                self._threads.append(t)
+            t.start()
+
+    def _pending_count(self) -> int:
+        with self._state:
+            return len(self._pending)
+
+    # ---- status ----------------------------------------------------------------------
+    def status(self) -> dict:
+        return self.status_v1()
+
+    def status_v1(self) -> dict:
+        """Protocol 1's status: the Hantek, and only the Hantek's clients."""
+        with self._state:
+            return self._status_v1_locked()
+
+    def status_v2(self) -> dict:
+        """Protocol 1's fields, but with every connection among the clients, and every instrument."""
+        with self._state:
+            return self._status_v2_locked(self._status_v1_locked())
+
+    def _status_v1_locked(self) -> dict:
+        holder = self._broker.holder
+        since = self._broker.since
+        waiting = self._broker.waiting
+        conns = [c for c in self._conns if c.client is not None and c.slot is None]
+        h = None
+        if holder is not None:
+            activity = next((c.activity for c in conns if c.client is holder), None)
+            h = {**holder.public(), "since": since, "activity": activity}
+        return {"usb": self._usb, "resource": self._resource, "holder": h,
+                "waiting": [w.public() for w in waiting], "clients": [c.client.public() for c in conns]}
+
+    def _status_v2_locked(self, v1: dict) -> dict:
+        clients = [{**c.client.public(), "instrument": HANTEK.id if c.slot is None else c.slot.config.id}
+                   for c in self._conns if c.client is not None]
+        instruments = {HANTEK.id: {k: v1[k] for k in ("usb", "resource", "holder", "waiting")}}
+        for ident, slot in self._slots.items():
+            instruments[ident] = slot.public()
+        # for a scan: the port of every slot (a retiring one until it has closed and gone) and of every meter
+        # still waiting for its slot
+        reserved = {slot.config.port for slot in self._slots.values()}
+        reserved.update(config.port for config in self._wanted.values())
+        return {"protocol": PROTOCOL, **v1, "clients": clients, "instruments": instruments,
+                "reserved_ports": sorted(reserved)}
+
+    @staticmethod
+    def _status_event(sub: Subscriber, v1: dict, v2: dict) -> dict | None:
+        if sub.protocol >= PROTOCOL:
+            return {"event": "status", "status": v2}
+        if v1 == sub.last_status:
+            return None                     # nothing a protocol-1 subscriber can see has changed
+        sub.last_status = v1
+        return {"event": "status", "status": v1}
+
+    def _changed(self) -> None:
+        """Broker, port or activity state changed: tell the subscribers (queued, never sent from here)."""
+        with self._state:                   # held until the events are queued: they stay in order
+            v1 = self._status_v1_locked()
+            v2 = self._status_v2_locked(v1)
+            with self._pub_lock:
+                self._hub.publish(lambda sub: self._status_event(sub, v1, v2))
+        for fn in list(self._listeners):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                log.exception("change listener failed")
+
+    def add_change_listener(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """Call `fn()` (on whatever thread changed it) after every status change. Returns a remover."""
+        self._listeners.append(fn)
+
+        def remove() -> None:
+            try:
+                self._listeners.remove(fn)
+            except ValueError:
+                pass
+        return remove
+
+    # ---- meters ----------------------------------------------------------------------
+    def _slot_changed(self) -> None:
+        if self._draining:
+            self._write_stopping_file()
+        self._changed()
+
+    def _stopping_path(self) -> Path:
+        return (self._endpoint_dir or service_dir()) / STOPPING_FILE
+
+    def _report_unrestored(self, slots: list[InstrumentSlot]) -> None:
+        """The last words about each meter that may not be back at 1200 baud: to the log, and for `--stop`."""
+        unrestored = {}
+        for slot in slots:
+            report = slot.unrestored_report()
+            if report is not None:
+                unrestored[slot.config.port] = report
+                log.warning("stopping: %s on %s: %s", slot.config.id, slot.config.port, report)
+        if unrestored:
+            self._write_stopping_file(unrestored)
+
+    def _write_stopping_file(self, unrestored: dict[str, str] | None = None) -> None:
+        """For `--stop`, which says what it is waiting for: the ports of the meters still busy or open. At the
+        end, also which meters may not be back at 1200 baud (`unrestored`)."""
+        if not self._publish or not self._slots:
+            return
+        with self._stopping_file_lock:          # an older list never overwrites a newer one
+            ports = [slot.config.port for slot in list(self._slots.values()) if slot.busy()]
+            report = {"ports": ports, **({"unrestored": unrestored} if unrestored else {})}
+            try:
+                path = self._stopping_path()
+                tmp = path.with_name(f"{STOPPING_FILE}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(report), encoding="utf-8")
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, path)
+                        break
+                    except PermissionError:     # being read just now
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05)
+            except OSError as e:
+                log.warning("could not write %s: %s", STOPPING_FILE, e)
+
+    def _remove_stale_stopping_file(self) -> None:
+        try:
+            self._stopping_path().unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("could not remove an old %s: %s", STOPPING_FILE, e)
+
+    def _meter_lock_ended(self, c: ClientInfo) -> None:
+        """What the Hantek's `_cleanup` also does for its client's connection."""
+        with self._state:
+            for conn in self._conns:
+                if conn.client is c:
+                    conn.activity = None
+                    conn.implicit = False
+
+    # ---- the set of meters -----------------------------------------------------------
+    def reload_instruments(self) -> dict:
+        """Take the registry as it is now: `{"added": [ids], "removed": [ids], "replaced": [ids]}`, against
+        what it said last time.
+
+        A retired slot nobody held is closed and gone, and what was waiting only for such slots is created,
+        when this returns (unless the close takes more than `_CLOSE_WAIT_S`). It does not wait for a slot in
+        use to be removed or replaced."""
+        if self._load_registry is None:
+            return {"added": [], "removed": [], "replaced": []}
+        with self._reload_lock:                 # held from the read to the publish, both here
+            # The two locks a scan holds: this service folder's, which a scan shares whatever registry it
+            # reads, and this registry's, which its changes take. No slot appears on a port while a scan runs,
+            # and none starts between the read and the publish, when a port is on its way to being used.
+            deadline = time.monotonic() + _REGISTRY_LOCK_WAIT_S
+            try:
+                with instance_lock(self._endpoint_dir, wait_s=_REGISTRY_LOCK_WAIT_S), registry_lock(
+                        self._registry_path, wait_s=max(0.0, deadline - time.monotonic())):
+                    try:
+                        configs = self._load_registry()
+                    except (OSError, ValueError, DsoError) as e:
+                        raise DsoError(f"the instruments were not reloaded: {e}") from e
+                    changes, closing = self._publish_instruments(configs)
+            except (InstanceLocked, RegistryLocked) as e:
+                raise DsoError(RELOAD_LOCKED) from e
+            except OSError as e:                # a lock file cannot be made or opened
+                raise DsoError(f"the instruments were not reloaded: {e}") from e
+        self._join_closing(closing)             # with no lock held: closing a port takes time
+        return changes
+
+    def _publish_instruments(
+            self, configs: list[InstrumentConfig]) -> tuple[dict, list[tuple[InstrumentSlot, threading.Thread]]]:
+        """The changes, and each slot retired with no holder, with the thread that is closing it."""
+        closing = []
+        wanted = {config.id: config for config in configs if config.id != HANTEK.id}
+        with self._state:                       # serialized with `hello` and `stop`
+            if self._stopping:
+                raise DsoError("the MetriDeck service is stopping")
+            old, self._wanted = self._wanted, wanted
+            changes = {"added": [i for i in wanted if i not in old],
+                       "removed": [i for i in old if i not in wanted],
+                       "replaced": [i for i in wanted if i in old and wanted[i] != old[i]]}
+            for ident, slot in list(self._slots.items()):
+                if not slot.retiring and wanted.get(ident) != slot.config:
+                    log.info("%s on %s was removed from the registry or changed", ident, slot.config.port)
+                    free = slot.retire(f"instrument '{ident}' was removed")
+                    thread = threading.Thread(target=self._finish_retiring, args=(slot,),
+                                              name="scope-service-retire", daemon=True)
+                    thread.start()
+                    if free:
+                        closing.append((slot, thread))
+            self._add_wanted_slots_locked()
+        self._changed()
+        return changes, closing
+
+    @staticmethod
+    def _join_closing(closing: list[tuple[InstrumentSlot, threading.Thread]]) -> None:
+        """Wait for these retirements, which no client holds up, under one deadline: they run side by side."""
+        deadline = time.monotonic() + _CLOSE_WAIT_S
+        for slot, thread in closing:
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                log.warning("%s on %s has not closed after %g s: answering the reload without waiting longer",
+                            slot.config.id, slot.config.port, _CLOSE_WAIT_S)
+
+    def _add_wanted_slots_locked(self) -> None:
+        """Create each wanted meter that has no slot, unless a slot, a retiring one included, still has its id
+        or its port: that one is created when the retiring slot has closed."""
+        ports = {slot.config.port for slot in self._slots.values()}
+        for ident, config in self._wanted.items():
+            if ident not in self._slots and config.port not in ports:
+                self._slots[ident] = self._new_slot(config, self._open_fluke_link)
+                ports.add(config.port)
+
+    def _finish_retiring(self, slot: InstrumentSlot) -> None:
+        """On its own thread: once the retired slot is free and its port closed, forget it and create what was
+        waiting for its id or port. `_state` is taken only after the close."""
+        if not slot.close_when_free():
+            return
+        with self._state:
+            if self._stopping:
+                return
+            del self._slots[slot.config.id]
+            self._add_wanted_slots_locked()
+        log.info("%s on %s is gone", slot.config.id, slot.config.port)
+        self._changed()
+
+    # ---- broker cleanup --------------------------------------------------------------
+    def _cleanup(self, c: ClientInfo, abnormal: bool) -> None:
+        with self._state:
+            for conn in self._conns:
+                if conn.client is c:
+                    conn.activity = None
+                    conn.implicit = False
+        with self._usb_mutex:
+            g = self._guard
+            if g is None:
+                return
+            restore = abnormal or c.restore_depth      # (a bye from a capture it couldn't finish asks for it)
+            if g.unread_reply or g.pending_transfer:
+                # never hand over a half-read reply or transfer; a clean end keeps a depth set on purpose
+                actions = g.recover(restore_depth=restore, restore_panel=restore)
+            elif restore:
+                actions = g.recover()
+            else:
+                g.reset()
+                actions = []
+            for action in actions:
+                log.info("after %s (PID %s): %s", c.name, c.pid, action)
+
+    # ---- connection ------------------------------------------------------------------
+    def _serve(self, sock: socket.socket) -> None:
+        conn = _Conn(sock)
+        with self._state:
+            if self._stopping:
+                self._close_sock(sock)
+                return
+            self._pending.add(sock)
+        try:
+            sock.settimeout(self._hello_timeout_s)
+            header, plen = recv_header(sock)
+            op = header.get("op") if isinstance(header, dict) else None
+            if op not in ("hello", "subscribe"):
+                drain_payload(sock, plen)
+                sock.settimeout(None)
+                conn.send(error_header(DsoError("the first request must be hello")))
+                return
+            if not secrets.compare_digest(str(header.get("token", "")), self.token):
+                # The token is checked before the payload is read: an unauthenticated local process must
+                # not make the service allocate a buffer of the announced size.
+                drain_payload(sock, plen)
+                sock.settimeout(None)
+                conn.send(error_header(DsoError("bad service token")))
+                return
+            payload = recv_payload(sock, plen)
+            sock.settimeout(None)
+            if op == "subscribe":
+                self._serve_subscriber(conn, header)
+                return
+            try:
+                conn.send(self._op_hello(conn, header, payload)[0])
+            except _Closed:
+                return
+            except Exception as e:  # noqa: BLE001
+                conn.send(error_header(e))
+                return
+            while True:
+                header, payload = recv_msg(conn)
+                if not isinstance(header, dict):
+                    return
+                op = header.get("op")
+                # a malformed op (a JSON list, say) must not raise out of the dict lookup
+                handler = self._ops.get(op) if isinstance(op, str) and op != "hello" else None
+                try:
+                    if handler is None:
+                        raise DsoError(f"unknown op {op!r}")
+                    reply, data = handler(conn, header, payload)
+                except DsoError as e:
+                    reply, data = error_header(e), b""
+                except Exception as e:  # noqa: BLE001
+                    log.exception("op %r failed", op)
+                    reply, data = error_header(e), b""
+                conn.send(reply, data)
+                if conn.release_after_reply:
+                    conn.release_after_reply = False
+                    self._end_lock(conn)
+                if conn.stop_after:
+                    threading.Thread(target=self.stop, name="scope-service-shutdown", daemon=True).start()
+                if conn.bye:
+                    return
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            with self._state:
+                self._pending.discard(sock)
+            self._close_sock(sock)
+            self._disconnect(conn)
+
+    def _serve_subscriber(self, conn: _Conn, h: dict) -> None:
+        """A one-way event stream: not a client (holds nothing, never keeps USB open or blocks idle stop)."""
+        conn.sock.settimeout(None)
+        if not secrets.compare_digest(str(h.get("token", "")), self.token):
+            conn.send(error_header(DsoError("bad service token")))
+            return
+        cid = h.get("client_id")
+        with self._state:
+            known = cid is None or any(c.client is not None and c.client.id == cid for c in self._conns)
+            if known:
+                self._pending.discard(conn.sock)
+        if not known:
+            conn.send(error_header(DsoError(f"no connected client with id {cid!r}")))
+            return
+        protocol = PROTOCOL if h.get("protocol") == PROTOCOL else 1
+        sub = Subscriber(conn.sock, None if cid is None else int(cid), protocol)
+        # Register first, then acknowledge: the OK means "registered", so a release request sent the moment the
+        # client sees it is delivered. Events queue up (the sender thread is not running yet) and none reaches
+        # the wire ahead of the OK, which is written before `start()`.
+        with self._state:
+            v1 = self._status_v1_locked()
+            v2 = self._status_v2_locked(v1)
+            with self._pub_lock:
+                added = self._hub.add(sub)
+                if added:
+                    sub.put(self._status_event(sub, v1, v2))
+        if not added:
+            return
+        try:
+            conn.send(_OK)
+        except (ConnectionError, OSError, ValueError):
+            self._hub.remove(sub)                   # the client never learned it was registered
+            return
+        try:
+            sub.start()                             # a failure to start unregisters too, via the finally
+            while True:                    # nothing is expected from a subscriber; this notices it closing
+                recv_msg(conn.sock)
+        except (ConnectionError, OSError, ValueError):
+            pass
+        finally:
+            self._hub.remove(sub)
+
+    def _disconnect(self, conn: _Conn) -> None:
+        with self._state:
+            if conn in self._conns:
+                self._conns.remove(conn)
+        if conn.client is None:
+            return
+        self._broker_of(conn).drop(conn.client)
+        if conn.slot is not None:           # a meter's client never waits for the USB mutex
+            with self._state:
+                if not self._conns and not self._stopping:
+                    self._arm_idle_locked()
+            return
+        with self._usb_mutex:
+            with self._state:
+                if self._stopping:
+                    return
+                if not self._conns:
+                    self._arm_idle_locked()
+                if any(other.slot is None for other in self._conns):
+                    return
+            # Keep "error" sticky until a subsequent USB open succeeds so the tray and GUI stay red
+            # while the scope is unplugged instead of flashing green "Free".
+            self._close_usb("error" if self._usb == "error" else "closed")
+
+    def _close_usb(self, state: str) -> None:
+        with self._usb_mutex:
+            guard, self._guard = self._guard, None
+            if guard is not None:
+                if state == "closed" and (guard.unread_reply or guard.pending_transfer):
+                    try:
+                        for action in guard.recover():
+                            log.info("closing USB: %s", action)
+                    except Exception:  # noqa: BLE001
+                        log.exception("recovering the scope before closing USB failed")
+                try:
+                    guard.close()
+                except Exception:  # noqa: BLE001
+                    log.exception("closing USB failed")
+            self._usb = state
+            if state == "closed":
+                self._resource = None
+        self._changed()
+
+    # ---- locking helpers -------------------------------------------------------------
+    def _broker_of(self, conn: _Conn) -> Broker:
+        return self._broker if conn.slot is None else conn.slot.broker
+
+    def _acquire(self, conn: _Conn, wait_s: float | None, notify: bool) -> None:
+        """broker.acquire, dropping the client if its socket closes while it waits."""
+        c = conn.client
+        broker = self._broker_of(conn)
+        done = threading.Event()
+        watchers: list[threading.Thread] = []
+
+        def on_wait(holder: ClientInfo | None) -> None:
+            # The watcher starts BEFORE the notice: it is the only thing that notices a queued client's
+            # socket closing (the connection thread is blocked in the broker and never reads it). A
+            # failing notice must not skip it, or the waiter would stay in the queue for ever.
+            t = threading.Thread(target=self._watch, args=(conn, done), daemon=True)
+            watchers.append(t)
+            t.start()
+            if not notify:
+                return
+            try:
+                conn.send({"waiting": None if holder is None else holder.public()})
+            except Exception:  # noqa: BLE001 - the peer is gone (EPIPE/ECONNRESET): drop it, never leave a ghost
+                log.info("could not tell %s (PID %s) that it is waiting: dropping it", c.name, c.pid)
+                broker.drop(c)
+
+        try:
+            broker.acquire(c, wait_s, on_wait)
+        finally:
+            done.set()
+            for t in watchers:
+                t.join()       # quick (select timeout 0.05 s); the watcher must not read after we do
+
+    def _watch(self, conn: _Conn, done: threading.Event) -> None:
+        """While a client waits for the lock, notice its socket closing (Ctrl-C, kill).
+
+        The connection thread is blocked in the broker meanwhile, so nothing else reads the socket. Data
+        the client sends while queued is kept in `conn.prebuf` (read later, in order), so a close after it
+        is still seen.
+        """
+        while not done.is_set():
+            try:
+                readable, _, _ = select.select([conn.sock], [], [], 0.05)
+                if not readable:
+                    continue
+                data = conn.sock.recv(65536)
+            except (OSError, ValueError):
+                data = b""
+            if not data:
+                if not done.is_set():
+                    self._broker_of(conn).drop(conn.client)
+                return
+            conn.prebuf += data
+
+    def _usb_op(self, conn: _Conn, fn: Callable[[TransferGuard], object]):
+        c = conn.client
+        self._broker.check(c)
+        if self._broker.holder is not c:
+            if c.lifetime:
+                raise DsoError("lost the scope lock")
+            self._acquire(conn, conn.wait_s, notify=False)
+            conn.implicit = True
+        keep = False
+        try:
+            with self._usb_mutex:
+                self._broker.check(c)
+                if self._broker.holder is not c:
+                    conn.implicit = False
+                    raise DsoError("lost the scope lock")
+                guard = self._open_usb(c, conn.timeout_ms)
+                owned = self._resource
+                if c.resource is not None and owned is not None and c.resource != owned:
+                    raise ScopeNotFound(f"the service owns {owned}, not {c.resource}")
+                guard.timeout_ms = conn.timeout_ms
+                try:
+                    result = fn(guard)
+                except ScopeTimeout:
+                    if conn.implicit and (guard.unread_reply or guard.pending_transfer):
+                        # don't keep a per-op lock for a reply that may never come
+                        for action in guard.recover(restore_depth=False):
+                            log.info("after timeout of %s (PID %s): %s", c.name, c.pid, action)
+                    raise
+                except ScopeNotFound:
+                    self._close_usb("error")
+                    raise
+                except DsoError as e:
+                    if str(e).startswith("USB I/O error"):
+                        self._close_usb("error")
+                    raise
+                finally:
+                    g = self._guard
+                    keep = g is not None and (g.unread_reply or g.pending_transfer)
+            return result
+        finally:
+            if conn.implicit and not keep:
+                conn.implicit = False
+                self._broker.release(c)
+
+    def _open_usb(self, c: ClientInfo, timeout_ms: int) -> TransferGuard:
+        """Under the USB mutex."""
+        if self._guard is None:
+            try:
+                inner = self._open_transport(c.resource, timeout_ms)
+            except Exception:
+                self._usb = "error"
+                self._changed()
+                raise
+            self._guard = TransferGuard(inner)
+            self._usb = "open"
+            self._resource = c.resource or getattr(inner, "resource_name", None)
+            log.info("USB open (%s) for %s (PID %s)", self._resource or "first scope found", c.name, c.pid)
+            self._changed()
+        return self._guard
+
+    # ---- ops -------------------------------------------------------------------------
+    def _op_hello(self, conn: _Conn, h: dict, payload: bytes):
+        if not secrets.compare_digest(str(h.get("token", "")), self.token):
+            conn.send(error_header(DsoError("bad service token")))
+            raise _Closed()
+        kind = h.get("kind", "client")
+        if kind not in ("client", "gui"):
+            raise DsoError(f"bad client kind {kind!r}")
+        protocol = PROTOCOL if h.get("protocol") == PROTOCOL else 1
+        instrument = h.get("instrument", HANTEK.id)
+        if instrument != HANTEK.id and protocol < PROTOCOL:
+            raise DsoError(f"the instrument {instrument!r} needs protocol {PROTOCOL}")
+        # the serial port the client believes the instrument is on (protocol 2 only)
+        expected = h.get("port") if protocol >= PROTOCOL else None
+        if expected is not None and not isinstance(expected, str):
+            raise DsoError(f"bad port {expected!r}")
+        resource = h.get("resource")
+        owned = self._resource          # single attribute read: never wait for a USB op here
+        if instrument == HANTEK.id and resource is not None and owned is not None and resource != owned:
+            raise ScopeNotFound(f"the service owns {owned}, not {resource}")
+        c = ClientInfo(id=next(self._ids), name=str(h.get("name", "?")), pid=int(h.get("pid", 0)),
+                       kind=kind, share=bool(h.get("share", False)), resource=resource)
+        conn.timeout_ms = int(h.get("timeout_ms") or 3000)
+        conn.wait_s = h.get("wait_s")
+        with self._state:
+            if self._stopping:
+                raise _Closed()
+            configured = self._instrument_ids_locked()          # without the retiring ones
+            if instrument not in configured:                    # refused before any lock is taken
+                raise DsoError(f"no instrument named {instrument!r} (configured: {', '.join(configured)})")
+            slot = None if instrument == HANTEK.id else self._slots[instrument]
+            if expected is not None:                            # refused before anything is bound or taken
+                self._check_port(instrument, slot, expected)
+            conn.slot = slot
+            conn.protocol = protocol
+            conn.client = c
+            reply = {"ok": True, "client_id": c.id}
+            if protocol >= PROTOCOL:
+                model = HANTEK.model if conn.slot is None else conn.slot.config.model
+                reply.update(protocol=PROTOCOL, instruments=configured, instrument=instrument, model=model,
+                             features=FEATURES)
+            self._conns.append(conn)
+            self._pending.discard(conn.sock)
+            if self._idle is not None:
+                self._idle.cancel()
+                self._idle = None
+        self._changed()
+        log.info("client %s (PID %s, %s%s) connected", c.name, c.pid, kind, ", share" if c.share else "")
+        if c.lifetime:
+            try:
+                self._acquire(conn, conn.wait_s, notify=True)
+            except DsoError as e:
+                conn.send(error_header(e))
+                raise _Closed() from e
+        return reply, b""
+
+    @staticmethod
+    def _check_port(instrument: str, slot: InstrumentSlot | None, expected: str) -> None:
+        """The client resolved `instrument` against a registry that may be newer than this service's slots: a
+        command meant for the meter on one port must never reach the meter on another."""
+        expected = normalize_port(expected)
+        if slot is None:
+            raise DsoError(f"instrument '{instrument}' is on no serial port in the running service, not {expected}")
+        if slot.config.port != expected:
+            raise DsoError(f"instrument '{instrument}' is on {slot.config.port} in the running service, not "
+                           f"{expected} (the registry changed; run metrideck instruments list)")
+
+    def _instrument_ids_locked(self) -> list[str]:
+        ids = [HANTEK.id]
+        for ident, slot in self._slots.items():
+            with slot.state_lock:
+                if not slot.retiring:
+                    ids.append(ident)
+        return ids
+
+    def _op_acquire(self, conn: _Conn, h: dict, payload: bytes):
+        self._broker_of(conn).check(conn.client)
+        self._acquire(conn, h.get("wait_s", conn.wait_s), notify=True)
+        conn.explicit += 1
+        return _OK, b""
+
+    def _op_release(self, conn: _Conn, h: dict, payload: bytes):
+        """Undo one explicit acquire. A lifetime client can't release below its hello-level lock."""
+        broker = self._broker_of(conn)
+        broker.check(conn.client)
+        if conn.explicit > 0:
+            conn.explicit -= 1
+            broker.release(conn.client)
+        elif conn.implicit:
+            conn.implicit = False
+            broker.release(conn.client)
+        return _OK, b""
+
+    def _op_bye(self, conn: _Conn, h: dict, payload: bytes):
+        """Clean end: the lock ends normally (no depth restore unless the bye asks for it), then the connection
+        closes.
+
+        The lock is released AFTER the reply was sent: releasing it may drain an abandoned transfer (minutes
+        at 4 M points) and the client's socket timeout is 30 s - it must not see the service as gone."""
+        c = conn.client
+        c.restore_depth = bool(h.get("restore_depth"))
+        conn.explicit, conn.implicit, conn.bye = 0, False, True
+        conn.release_after_reply = True
+        return _OK, b""
+
+    def _end_lock(self, conn: _Conn) -> None:
+        """End the client's lock (after its bye reply was sent).
+
+        The cleanup runs under the USB mutex, so the scope stays out of other clients' hands until an
+        abandoned transfer has been drained."""
+        c = conn.client
+        broker = self._broker_of(conn)
+        try:
+            while broker.holder is c:
+                broker.release(c)
+        except Exception:  # noqa: BLE001
+            log.exception("could not end the lock of %s (PID %s)", c.name, c.pid)
+
+    @staticmethod
+    def _hantek_only(conn: _Conn) -> None:
+        if conn.slot is not None:
+            raise DsoError("not a Hantek connection")
+
+    def _op_write(self, conn: _Conn, h: dict, payload: bytes):
+        self._hantek_only(conn)
+        cmd = str(h["cmd"])
+        self._usb_op(conn, lambda g: g.write(cmd))
+        return _OK, b""
+
+    def _op_write_raw(self, conn: _Conn, h: dict, payload: bytes):
+        self._hantek_only(conn)
+        self._usb_op(conn, lambda g: g.write_raw(payload))
+        return _OK, b""
+
+    def _op_read_raw(self, conn: _Conn, h: dict, payload: bytes):
+        self._hantek_only(conn)
+        return _OK, self._usb_op(conn, lambda g: g.read_raw())
+
+    def _op_query(self, conn: _Conn, h: dict, payload: bytes):
+        self._hantek_only(conn)
+        cmd = str(h["cmd"])
+        return {"ok": True, "reply": self._usb_op(conn, lambda g: g.query(cmd))}, b""
+
+    def _op_timeout(self, conn: _Conn, h: dict, payload: bytes):
+        conn.timeout_ms = int(h["ms"])
+        return _OK, b""
+
+    def _op_status(self, conn: _Conn, h: dict, payload: bytes):
+        status = self.status_v2() if conn.protocol >= PROTOCOL else self.status_v1()
+        return {"ok": True, "status": status}, b""
+
+    def _op_activity(self, conn: _Conn, h: dict, payload: bytes):
+        text = h.get("text")
+        text = None if text is None else str(text)
+        changed = text != conn.activity
+        conn.activity = text
+        now = time.monotonic()
+        if changed and (text is None or now - conn.activity_pub >= 1.0):
+            conn.activity_pub = now
+            self._changed()
+        return _OK, b""
+
+    def _op_ask_release(self, conn: _Conn, h: dict, payload: bytes):
+        """Ask the holder (through its event subscription) to let go. Delivered only if it listens."""
+        broker = self._broker_of(conn)
+        broker.check(conn.client)
+        holder = broker.holder
+        if holder is None or holder is conn.client:
+            return {"ok": True, "delivered": False}, b""
+        event = {"event": "release_request", "target": holder.id, "from": conn.client.public()}
+        delivered = self._publish_about(conn, event, lambda s: s.client_id == holder.id)
+        return {"ok": True, "delivered": delivered}, b""
+
+    def _publish_about(self, conn: _Conn, event: dict, wanted: Callable[[Subscriber], bool]) -> bool:
+        """Publish an event about `conn`'s instrument. A meter's go to protocol-2 subscriptions only."""
+        lowest = 1 if conn.slot is None else PROTOCOL
+        return self._hub.publish(lambda s: event if s.protocol >= lowest and wanted(s) else None)
+
+    def _op_override(self, conn: _Conn, h: dict, payload: bytes):
+        """Pre-empt the holder for good and take the scope (MetriDeck only).
+
+        Replies after the holder's cleanup has run, with the caller already holding (ahead of the queue)."""
+        c = conn.client
+        if c.kind != "gui":
+            raise DsoError("only MetriDeck can override")
+        broker = self._broker_of(conn)
+        broker.check(c)
+        if broker.holder is c:
+            return {"ok": True, "revoked": None}, b""
+        prev = broker.revoke(c)
+        if prev is None:
+            if broker.holder is c:           # it waited while a meter's port was closed, and was then granted
+                conn.explicit += 1
+                return {"ok": True, "revoked": None, "granted": True}, b""
+            return {"ok": True, "revoked": None}, b""
+        conn.explicit += 1                   # the overrider holds now; its normal `release` lets go
+        log.info("%s (PID %s) pre-empted %s (PID %s)", c.name, c.pid, prev.name, prev.pid)
+        self._publish_about(conn, {"event": "preempted", "target": prev.id, "by": c.public()},
+                            lambda s: s.client_id in (None, prev.id))
+        return {"ok": True, "revoked": prev.public()}, b""
+
+    # ---- meter ops -------------------------------------------------------------------
+    # Each checks its arguments before the slot sees it: a refused op neither queues nor opens the port.
+    @staticmethod
+    def _meter_only(conn: _Conn) -> None:
+        if conn.slot is None:
+            raise DsoError("not a Fluke connection")
+
+    @staticmethod
+    def _meter_op(conn: _Conn, fn: Callable[[FlukeLink], object], **options):
+        """The `started` frame tells the client that any queueing is over: its deadline runs from here."""
+        return conn.slot.run(conn, fn, started=lambda: conn.send({"started": True}), **options)
+
+    def _op_fluke_identity(self, conn: _Conn, h: dict, payload: bytes):
+        self._meter_only(conn)
+        return {"ok": True, "identity": self._meter_op(conn, lambda link: link.identity)}, b""
+
+    def _op_fluke_exchange(self, conn: _Conn, h: dict, payload: bytes):
+        self._meter_only(conn)
+        command, reply = h.get("command"), h.get("reply")
+        timeout_s, retry = h.get("timeout_s"), h.get("retry_rejected", False)
+        single = h.get("single_resend", False)
+        if payload or "command_hex" in h:
+            raise DsoError("fluke_exchange takes a text command only, no raw bytes")
+        if not isinstance(command, str) or not FLUKE_COMMAND.fullmatch(command):
+            raise DsoError(f"fluke_exchange: {command!r} is not one Fluke command")
+        if command[:2] in _RESERVED_COMMANDS:
+            raise DsoError(f"fluke_exchange does not send {command[:2]}: it has an operation of its own, "
+                           "or is not available through the service")
+        if not isinstance(reply, str) or reply not in Reply.__members__:
+            raise DsoError(f"fluke_exchange: reply must be one of {', '.join(Reply.__members__)}")
+        if timeout_s is not None and not (type(timeout_s) in (int, float) and 0 < timeout_s <= _MAX_TIMEOUT_S):
+            raise DsoError(f"fluke_exchange: timeout_s must be more than 0 and at most {_MAX_TIMEOUT_S}")
+        if not isinstance(retry, bool):
+            raise DsoError("fluke_exchange: retry_rejected must be true or false")
+        if not isinstance(single, bool):
+            raise DsoError("fluke_exchange: single_resend must be true or false")
+        if single and command[:2] not in _SINGLE_RESEND_COMMANDS:
+            raise DsoError(f"fluke_exchange: single_resend is only for the stop-recording download "
+                           f"({', '.join(_SINGLE_RESEND_COMMANDS)}), not {command[:2]}")
+        data = self._meter_op(conn, lambda link: link.exchange(command, Reply[reply], timeout_s=timeout_s,
+                                                               retry_rejected=retry, single_resend=single))
+        return _OK, data
+
+    def _op_fluke_program_setup(self, conn: _Conn, h: dict, payload: bytes):
+        self._meter_only(conn)
+        parse_setup(payload)                 # only a whole, sound setup block ever goes to the meter
+        self._meter_op(conn, lambda link: link.program_setup(payload))
+        return _OK, b""
+
+    def _op_fluke_settle_command(self, conn: _Conn, h: dict, payload: bytes):
+        self._meter_only(conn)
+        command = h.get("command")
+        if command not in ("RI", "DS"):
+            raise DsoError(f"fluke_settle_command takes RI or DS, not {command!r}")
+        self._meter_op(conn, lambda link: link.settle_command(command))
+        return _OK, b""
+
+    def _op_fluke_resync(self, conn: _Conn, h: dict, payload: bytes):
+        self._meter_only(conn)
+        self._meter_op(conn, lambda link: link.resync())
+        return _OK, b""
+
+    def _op_fluke_power_off(self, conn: _Conn, h: dict, payload: bytes):
+        self._meter_only(conn)
+        self._meter_op(conn, lambda link: link.power_off(), powers_off=True)
+        return _OK, b""
+
+    def _op_reload_instruments(self, conn: _Conn, h: dict, payload: bytes):
+        if conn.protocol < PROTOCOL:
+            raise DsoError(f"reload_instruments needs protocol {PROTOCOL}")
+        return {"ok": True, **self.reload_instruments()}, b""
+
+    def _op_shutdown(self, conn: _Conn, h: dict, payload: bytes):
+        """Stop the service (reply first). Refused while other clients are connected, unless `force`."""
+        if not h.get("force"):
+            with self._state:
+                others = [c.client for c in self._conns if c.client is not None and c is not conn]
+            if others:
+                raise DsoError("clients connected: " + ", ".join(f"{o.name} (PID {o.pid})" for o in others))
+        conn.bye = True                      # the reply goes out, then this connection ends
+        conn.stop_after = True
+        return _OK, b""

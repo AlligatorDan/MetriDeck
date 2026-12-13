@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from freescope.instruments.fluke.codec import parse_setup
-from freescope.instruments.fluke.setup_map_199c import decode_positions, decode_scales, decode_settings
+from metrideck.instruments.fluke.codec import parse_setup
+from metrideck.instruments.fluke.setup_map_199c import decode_positions, decode_scales, decode_settings
 
 FIXTURES = Path(__file__).parent / "fixtures" / "199c"
 

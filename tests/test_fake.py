@@ -1,7 +1,7 @@
 import pytest
 
-from freescope.errors import ScopeTimeout
-from freescope.fake import FakeTransport
+from metrideck.errors import ScopeTimeout
+from metrideck.fake import FakeTransport
 
 
 def test_identity():

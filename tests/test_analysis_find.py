@@ -3,7 +3,7 @@ import time
 import numpy as np
 import pytest
 
-from freescope.analysis import Event, edges, gaps, outside, period_outliers, pulses, runts
+from metrideck.analysis import Event, edges, gaps, outside, period_outliers, pulses, runts
 
 SR = 1e6
 

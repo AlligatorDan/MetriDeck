@@ -23,21 +23,21 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
-from freescope.desk import log_worker  # noqa: E402
-from freescope.desk.add_instrument import AddInstrumentDialog  # noqa: E402
-from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
-from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.instruments_page import InstrumentsPage  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
-from freescope.desk.log_worker import LogWorker  # noqa: E402
-from freescope.instruments.fluke import sim199c  # noqa: E402
-from freescope.instruments.fluke.scopemeter import MeterStatus  # noqa: E402
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
-from freescope.instruments.models import MODELS  # noqa: E402
-from freescope.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
+from metrideck.desk import log_worker  # noqa: E402
+from metrideck.desk.add_instrument import AddInstrumentDialog  # noqa: E402
+from metrideck.desk.fluke_panel import FlukePanel  # noqa: E402
+from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
+from metrideck.desk.instruments_page import InstrumentsPage  # noqa: E402
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk.log_worker import LogWorker  # noqa: E402
+from metrideck.instruments.fluke import sim199c  # noqa: E402
+from metrideck.instruments.fluke.scopemeter import MeterStatus  # noqa: E402
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
+from metrideck.instruments.models import MODELS  # noqa: E402
+from metrideck.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
 
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
 
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 from .test_instruments_page import StubCaptureTab  # noqa: E402
@@ -105,7 +105,7 @@ def saved_logs(tmp_path: Path) -> list[Path]:
 def test_the_199c_panel_shows_two_readings_and_its_decoded_settings(qtbot, rig):
     """A 199C's readings are its two display slots, R1 and R2 (not inputs A and B), and its setup, which
     decodes, fills the settings table with the 17 decoded 199C settings in decode order."""
-    from freescope.instruments.fluke.setup_map_199c import decode_settings
+    from metrideck.instruments.fluke.setup_map_199c import decode_settings
 
     panel, port, worker = rig("scope")
     refresh(qtbot, panel, worker)
@@ -253,7 +253,7 @@ def test_the_log_tab_reads_a_199c_through_the_serial_fluke123_door(monkeypatch):
     monkeypatch.setattr(log_worker, "Fluke123", Door)
     connector = LogWorker()._connector("fluke199c")
     assert connector is log_worker.open_fluke
-    with connector(ident="fluke199c", port="COM9", kind="gui", share=True, name="FreeScope", cancel=None,
+    with connector(ident="fluke199c", port="COM9", kind="gui", share=True, name="MetriDeck", cancel=None,
                    on_socket=None) as source:
         values = source.read(["R1"])
     assert values["R1"][0] == pytest.approx(0.699)
@@ -352,7 +352,7 @@ def test_a_guarded_download_that_hits_a_recording_asks_too(qtbot, rig, monkeypat
     """Review I3's second case: the fresh IS said "not recording", but the recording started in between and the
     guard refuses the first QW with RecordingWouldStop. That is the question, never a failure, and No sends
     nothing more."""
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
 
     panel, port, worker = rig("trend_stopped")
     refresh(qtbot, panel, worker)
@@ -516,7 +516,7 @@ def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings
     readings use, with no error dialog; nothing the Refresh sent ended the recording. The header keeps the time of
     the last successful read: the paused Refresh does not stamp it again (the clock here is controlled, so a wrong
     re-stamp would show 10:05:00, not the same second)."""
-    from freescope.desk import fluke_panel as fluke_panel_module
+    from metrideck.desk import fluke_panel as fluke_panel_module
     now = [datetime(2026, 12, 7, 10, 0, 0)]
 
     class Clock(datetime):
@@ -543,7 +543,7 @@ def test_a_refresh_on_a_recording_199c_sends_no_qs_qm_qw_or_qp_and_says_settings
 
 def test_a_refresh_on_a_199c_that_stops_recording_reads_its_settings_again(qtbot, rig):
     """Once the recording has stopped on the meter, the next Refresh reads the settings and hides the pause."""
-    from freescope.instruments.fluke.setup_map_199c import decode_settings
+    from metrideck.instruments.fluke.setup_map_199c import decode_settings
 
     panel, port, worker = rig("trend_stopped")
     refresh(qtbot, panel, worker)
@@ -806,7 +806,7 @@ def test_math_sends_nothing(qtbot, rig):
 def test_a_readings_preflight_timeout_marks_the_readings_stale(qtbot, rig, monkeypatch):
     """Round 3: the 199C's recording check (IS) before its readings is part of reading them. When it times out
     after a good read, the old numbers say they are old and the header keeps the last good time."""
-    from freescope.errors import ScopeTimeout
+    from metrideck.errors import ScopeTimeout
 
     panel, port, worker = rig("scope")
     refresh(qtbot, panel, worker)

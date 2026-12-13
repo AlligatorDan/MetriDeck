@@ -10,15 +10,15 @@ from pathlib import Path
 
 import pytest
 
-from freescope import hardware as hw
-from freescope.cli import main
-from freescope.instruments import registry
-from freescope.instruments.fluke.f123 import READING_FIELDS
-from freescope.instruments.models import MODELS
-from freescope.instruments.registry import (HANTEK, InstrumentConfig, add_instrument, instruments_path,
+from metrideck import hardware as hw
+from metrideck.cli import main
+from metrideck.instruments import registry
+from metrideck.instruments.fluke.f123 import READING_FIELDS
+from metrideck.instruments.models import MODELS
+from metrideck.instruments.registry import (HANTEK, InstrumentConfig, add_instrument, instruments_path,
                                             load_instruments, normalize_port, remove_instrument)
-from freescope.service import launch
-from freescope.service.endpoint import Endpoint
+from metrideck.service import launch
+from metrideck.service.endpoint import Endpoint
 
 
 @pytest.fixture
@@ -116,7 +116,7 @@ def test_hantek_cannot_be_removed(reg):
     b'{"format": 1}', b'{"format": 1, "instruments": {}}', b'{"format": true, "instruments": []}'])
 def test_registry_tolerates_bad_file(reg, caplog, content):
     reg.write_bytes(content)
-    with caplog.at_level(logging.WARNING, logger="freescope"):
+    with caplog.at_level(logging.WARNING, logger="metrideck"):
         assert load_instruments(reg) == [HANTEK]
     assert any(str(reg) in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
     with pytest.raises(ValueError) as e:
@@ -164,7 +164,7 @@ def test_registry_tolerates_bad_file_entries(reg, caplog):
            _entry("z", model="dso2d15", port="COM11")]
     _write(reg, _entry("good"), _entry("same-port", port="com6"), _entry("good", port="COM7"), *bad,
            _entry("later", port="COM8"))
-    with caplog.at_level(logging.WARNING, logger="freescope"):
+    with caplog.at_level(logging.WARNING, logger="metrideck"):
         got = load_instruments(reg)
     assert got == [HANTEK, InstrumentConfig("good", "fluke123", "COM6"),
                    InstrumentConfig("later", "fluke123", "COM8")]
@@ -205,16 +205,19 @@ def test_concurrent_adds_both_kept(reg, monkeypatch):
 
 def test_relative_override_resolved(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", "reg.json")
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", "reg.json")
     path = instruments_path()
     assert path.is_absolute() and path == (tmp_path / "reg.json").resolve()
     add_instrument("fluke123", "COM6")                     # no path argument: the override is used
     assert path.exists() and [c.port for c in load_instruments()] == [None, "COM6"]
     remove_instrument("fluke123")
     assert load_instruments() == [HANTEK]
-    monkeypatch.delenv("FREESCOPE_INSTRUMENTS")
-    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
-    assert instruments_path() == tmp_path / "appdata" / "freescope" / "instruments.json"
+    monkeypatch.delenv("METRIDECK_INSTRUMENTS")
+    calls = []
+    monkeypatch.setattr(registry.platformdirs, "user_config_path",
+                        lambda *a, **kw: calls.append((a, kw)) or (tmp_path / "appdata" / "MetriDeck"))
+    assert instruments_path() == (tmp_path / "appdata" / "MetriDeck" / "instruments.json").absolute()
+    assert calls == [(("MetriDeck",), {"appauthor": False, "roaming": True})]
 
 
 def test_start_service_passes_absolute_registry(tmp_path, monkeypatch):
@@ -222,16 +225,17 @@ def test_start_service_passes_absolute_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(launch.subprocess, "Popen", lambda args, **kw: spawned.append(kw))
     monkeypatch.setattr(launch, "find_service", lambda directory=None: Endpoint(1, "t", os.getpid()))
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", "reg.json")
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", "reg.json")
     service = tmp_path / "service"
     launch.start_service(service)
     assert spawned[0]["cwd"] == str(service)               # the child runs elsewhere: the path must be absolute
-    assert spawned[0]["env"]["FREESCOPE_INSTRUMENTS"] == str((tmp_path / "reg.json").resolve())
-    monkeypatch.delenv("FREESCOPE_INSTRUMENTS")
-    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    assert spawned[0]["env"]["METRIDECK_INSTRUMENTS"] == str((tmp_path / "reg.json").resolve())
+    monkeypatch.delenv("METRIDECK_INSTRUMENTS")
+    monkeypatch.setattr(registry.platformdirs, "user_config_path",
+                        lambda *a, **kw: tmp_path / "appdata" / "MetriDeck")
     launch.start_service(service)
-    assert spawned[1]["env"]["FREESCOPE_INSTRUMENTS"] == str(
-        tmp_path / "appdata" / "freescope" / "instruments.json")
+    assert spawned[1]["env"]["METRIDECK_INSTRUMENTS"] == str(
+        (tmp_path / "appdata" / "MetriDeck" / "instruments.json").absolute())
 
 
 def test_models_describe_fluke_and_hantek():

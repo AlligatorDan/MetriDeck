@@ -6,18 +6,18 @@ import time
 
 import pytest
 
-from freescope.instruments.fluke import Fluke123
-from freescope.service import app, launch
-from freescope.service.client import RemoteTransport
+from metrideck.instruments.fluke import Fluke123
+from metrideck.service import app, launch
+from metrideck.service.client import RemoteTransport
 
 
 @pytest.fixture
 def service_run(tmp_path, monkeypatch):
     """A real service process with a simulated scope and meter, started by whoever first needs it, with its
     folder and the instrument list under tmp_path. Whatever is running there is stopped at teardown."""
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
-    monkeypatch.setenv("FREESCOPE_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
     yield
     if launch.find_service() is not None:
         app.main(["--stop", "--force"])             # returns once the service's process has ended
@@ -37,7 +37,7 @@ def _wait_for(condition, timeout_s: float = 5.0) -> None:
 
 @contextlib.contextmanager
 def _overriding_the_meter(flag, done):
-    """While the block runs: once the file `flag` appears, FreeScope takes the meter over, then creates `done`.
+    """While the block runs: once the file `flag` appears, MetriDeck takes the meter over, then creates `done`.
     It keeps the meter until the block ends. Yields what it found: `by_name`, whose hold it ended."""
     found, finished = {}, threading.Event()
 
@@ -47,7 +47,7 @@ def _overriding_the_meter(flag, done):
             if finished.is_set() or time.monotonic() > deadline:
                 return
             time.sleep(0.01)
-        gui = RemoteTransport.connect(launch.find_service(), name="FreeScope", kind="gui", instrument="fluke123",
+        gui = RemoteTransport.connect(launch.find_service(), name="MetriDeck", kind="gui", instrument="fluke123",
                                       protocol=2)
         try:
             found["by_name"] = gui.override()["name"]
@@ -74,7 +74,7 @@ def test_fixture_fake_pass(pytester):
             scope.timebase.scale = 500e-6
             assert scope.check(1, "freq", 990, 1010).passed
     """)
-    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=1)
 
 
@@ -85,11 +85,11 @@ def test_failure_writes_artifacts(pytester):
             scope.capture()
             scope.check(1, "freq", 2000, 3000)
     """)
-    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(failed=1)
-    art = pytester.path / "freescope-artifacts"
+    art = pytester.path / "metrideck-artifacts"
     assert list(art.glob("*.npz")), list(art.iterdir()) if art.exists() else "no artifacts dir"
-    r.stdout.fnmatch_lines(["*FreeScope: saved capture*"])
+    r.stdout.fnmatch_lines(["*MetriDeck: saved capture*"])
 
 
 def test_failure_without_capture_still_records_one(pytester):
@@ -97,7 +97,7 @@ def test_failure_without_capture_still_records_one(pytester):
         def test_board(scope):
             scope.check(1, "freq", 2000, 3000)
     """)
-    r = pytester.runpytest("--freescope-fake", "--freescope-artifacts", "evidence", "-p", "no:cacheprovider")
+    r = pytester.runpytest("--metrideck-fake", "--metrideck-artifacts", "evidence", "-p", "no:cacheprovider")
     r.assert_outcomes(failed=1)
     assert list((pytester.path / "evidence").glob("*.npz"))
 
@@ -107,9 +107,9 @@ def test_passing_test_writes_no_artifacts(pytester):
         def test_board(scope):
             scope.capture()
     """)
-    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=1)
-    assert not (pytester.path / "freescope-artifacts").exists()
+    assert not (pytester.path / "metrideck-artifacts").exists()
 
 
 def test_settings_restored_between_tests(pytester):
@@ -123,19 +123,19 @@ def test_settings_restored_between_tests(pytester):
             assert scope.ch1.scale == 10.0
             assert scope.gen.enabled is False
     """)
-    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=2)
 
 
 def test_session_is_shared(pytester):
     pytester.makepyfile("""
         seen = []
-        def test_one(freescope_session):
-            seen.append(id(freescope_session))
-        def test_two(freescope_session):
-            assert seen == [id(freescope_session)]
+        def test_one(metrideck_session):
+            seen.append(id(metrideck_session))
+        def test_two(metrideck_session):
+            assert seen == [id(metrideck_session)]
     """)
-    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=2)
 
 
@@ -143,8 +143,8 @@ def test_session_is_shared(pytester):
 
 def test_instrument_fixture_through_service(pytester, service_run):
     pytester.makepyfile("""
-        from freescope.instruments.fluke import Fluke123
-        from freescope.service import launch
+        from metrideck.instruments.fluke import Fluke123
+        from metrideck.service import launch
 
         seen = []
 
@@ -167,7 +167,7 @@ def test_instrument_fixture_through_service(pytester, service_run):
 
 def test_fluke_only_run_leaves_hantek_free(pytester, service_run):
     pytester.makepyfile("""
-        from freescope.service import launch
+        from metrideck.service import launch
 
         def test_meter(instrument):
             instrument("fluke123").readings()
@@ -206,7 +206,7 @@ def test_override_ends_run(pytester, service_run, tmp_path):
         r = pytester.runpytest("-p", "no:cacheprovider")
     out = r.stdout.str()
     assert r.ret == pytest.ExitCode.INTERRUPTED, out
-    assert "pre-empted by FreeScope" in out
+    assert "pre-empted by MetriDeck" in out
     assert "remaining tests not run" in out
     assert "failed" not in r.parseoutcomes()
     assert not (tmp_path / "read-after").exists()
@@ -240,7 +240,7 @@ def test_later():
         r = pytester.runpytest("-p", "no:cacheprovider")
     out = r.stdout.str()
     assert r.ret == pytest.ExitCode.INTERRUPTED, out
-    assert "pre-empted by FreeScope" in out
+    assert "pre-empted by MetriDeck" in out
     assert "remaining tests not run" in out
     assert "ERROR" not in out, out
     assert not (tmp_path / "later-ran").exists()
@@ -250,7 +250,7 @@ def test_instrument_wait_notice_names_the_meter(pytester, service_run):
     holder = Fluke123.connect("fluke123", name="holder-app")
     try:
         pytester.makepyfile("def test_x(instrument):\n    instrument('fluke123')\n")
-        r = pytester.runpytest("--freescope-wait-scope", "0.3", "-p", "no:cacheprovider")
+        r = pytester.runpytest("--metrideck-wait-scope", "0.3", "-p", "no:cacheprovider")
     finally:
         holder.close()
     r.assert_outcomes(failed=1)
@@ -269,15 +269,15 @@ def test_instrument_hantek_is_the_scope_fixture(pytester):
         def test_two(instrument):                      # restored, as with the `scope` fixture
             assert instrument("hantek").ch1.scale == 10.0
     """)
-    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=2)
 
 
 def test_instrument_fake_uses_no_service(pytester, tmp_path, monkeypatch):
     def no_service(*args, **kwargs):
-        raise AssertionError("--freescope-fake must not use the service")
+        raise AssertionError("--metrideck-fake must not use the service")
 
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
     monkeypatch.setattr(launch, "ensure_service", no_service)
     pytester.makepyfile("""
         def test_meter(instrument):
@@ -285,5 +285,5 @@ def test_instrument_fake_uses_no_service(pytester, tmp_path, monkeypatch):
             assert meter.readings()["A.main"] is not None
             assert instrument("fluke123") is meter
     """)
-    r = pytester.runpytest("--freescope-fake", "-p", "no:cacheprovider")
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=1)

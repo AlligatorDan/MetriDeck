@@ -3,35 +3,74 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "freescope"
-version = "0.1.0"
-description = "Control a Hantek DSO2000-series oscilloscope (DSO2D15) over USB: settings, measurements, generator, captures and pass/fail checks."
+name = "metrideck"
+version = "0.2.0a1"
+description = "Open-source Python bench automation suite for oscilloscopes, Fluke ScopeMeters, LCR meters, SCPI instrumentation, auxiliary fixture I/O, and automated hardware test workflows."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
-dependencies = ["numpy", "pyvisa", "pyvisa-py", "pyusb", "libusb-package", "click"]
+keywords = [
+    "oscilloscope",
+    "scopemeter",
+    "fluke",
+    "hantek",
+    "scpi",
+    "lcr-meter",
+    "test-equipment",
+    "electronics",
+    "bench-automation",
+    "hardware-testing",
+    "pytest",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "numpy",
+    "pyvisa",
+    "pyvisa-py",
+    "pyusb",
+    "libusb-package",
+    "click",
+    "platformdirs",
+    "xlsxwriter",
+]
+
+[project.urls]
+Homepage = "https://github.com/AlligatorDan/MetriDeck"
+Repository = "https://github.com/AlligatorDan/MetriDeck"
+Issues = "https://github.com/AlligatorDan/MetriDeck/issues"
 
 [project.optional-dependencies]
 plot = ["matplotlib"]
-gui = ["PySide6", "pyqtgraph", "xlsxwriter"]
+gui = ["PySide6", "pyqtgraph"]
 fluke = ["pyserial>=3.5"]
 dev = ["pytest>=8", "pytest-qt", "openpyxl"]   # the plugin uses hookimpl(wrapper=True); Qt and report tests
 
 [project.scripts]
-freescope-cli = "freescope.cli:main"
-freescope-service = "freescope.service.app:main_entry"
+metrideck = "metrideck.cli:main"
 
 [project.gui-scripts]
-freescope-gui = "freescope.desk.window:main_entry"
-freescope = "freescope.desk.launch:main_entry"
+metrideck-gui = "metrideck.desk.launch:main_entry"
 
 [project.entry-points.pytest11]
-freescope = "freescope.pytest_plugin"
+metrideck = "metrideck.pytest_plugin"
+
+[project.entry-points."metrideck.drivers"]
 
 [tool.setuptools.package-data]
-"freescope.desk" = ["*.ico", "*.html"]
-"freescope.instruments.fluke" = ["sim_data/123/*", "sim_data/199c/*"]
+"metrideck.desk" = ["*.ico", "*.html"]
+"metrideck.instruments.fluke" = ["sim_data/123/*", "sim_data/199c/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

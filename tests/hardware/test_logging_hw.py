@@ -1,12 +1,12 @@
 """One log across two real instruments, and a TrendPlot download with the meter's clock knowingly wrong.
-Like every hardware test these two are deselected by default; they also need `FREESCOPE_FLUKE_PORT` to name
+Like every hardware test these two are deselected by default; they also need `METRIDECK_FLUKE_PORT` to name
 the meter's port, and say so when it is not set.
 
 Bench wiring (assumed, as in the other Hantek hardware tests): the scope's 5 V / 1 kHz probe-compensation
 reference on Hantek CH1, and the scope's built-in generator output on Hantek CH2 and on the meter's input
-A. The meter's optical cable is on FREESCOPE_FLUKE_PORT, as in docs/hardware-notes.md (Fluke 123 section),
-and that port is in the instrument list (`freescope-cli instruments add fluke123 COM6`, once). Close
-FreeScope and any other program using either instrument: everything here reaches them through the running
+A. The meter's optical cable is on METRIDECK_FLUKE_PORT, as in docs/hardware-notes.md (Fluke 123 section),
+and that port is in the instrument list (`metrideck instruments add fluke123 COM6`, once). Close
+MetriDeck and any other program using either instrument: everything here reaches them through the running
 scope service. Leave the scope running with CH1 on, at about 5 ms/div - the settings the per-read cost in
 docs/hardware-notes.md was measured at.
 
@@ -15,9 +15,9 @@ skips and says what to change:
 
 1. scope mode (TrendPlot off), A and B on, manual ranging, A about 200-500 mV/div, timebase 0.5 ms/div
    (up to 5 ms/div), not on HOLD:
-   $env:FREESCOPE_FLUKE_PORT="COM6"; python -m pytest -m "hardware and not trend" tests/hardware/test_logging_hw.py -v
+   $env:METRIDECK_FLUKE_PORT="COM6"; python -m pytest -m "hardware and not trend" tests/hardware/test_logging_hw.py -v
 2. TrendPlot on with A and B, running for at least 60 s:
-   $env:FREESCOPE_FLUKE_PORT="COM6"; python -m pytest -m "hardware and trend" tests/hardware/test_logging_hw.py -v
+   $env:METRIDECK_FLUKE_PORT="COM6"; python -m pytest -m "hardware and trend" tests/hardware/test_logging_hw.py -v
 
 What is changed, and what is put back:
 
@@ -41,8 +41,8 @@ What is changed, and what is put back:
   setup, memory or front-panel commands, and every meter session ends through its client, which leaves the
   meter at 1200 baud.
 
-Nothing here writes into the owner's `Documents\\FreeScope`: both tests log into their own `tmp_path`, and
-`FREESCOPE_DESK_CONFIG` points at a desk config in `tmp_path` whose captures, reports and logs folders are
+Nothing here writes into the owner's `Documents\\MetriDeck`: both tests log into their own `tmp_path`, and
+`METRIDECK_DESK_CONFIG` points at a desk config in `tmp_path` whose captures, reports and logs folders are
 all in `tmp_path`. The instrument registry and the scope service are the owner's, and only read: the
 meter's port comes from the registry (ruling L3) and a log always goes through the service (ruling L9), so
 neither is redirected.
@@ -57,7 +57,7 @@ its `started` frame. A Ctrl-C that lands while the test waits gets the same trea
 cut off, bounded join. A connection that has been cut is never used again - recovery opens a fresh one - and
 a phase that ran out of time is a failure even if its worker comes back afterwards.
 
-The log is run here through `LogRunner` and `CsvLogWriter`, built the way `freescope-cli log` builds it
+The log is run here through `LogRunner` and `CsvLogWriter`, built the way `metrideck log` builds it
 (`_log_source`: shared, service-only connections, and the meter with `expect_port` from the registry),
 rather than as a CLI subprocess: the test has to measure what a row costs before it can choose the cadence,
 and has to hold a second connection to the scope while the log runs - neither of which a subprocess can
@@ -78,17 +78,17 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
-from freescope.datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, ReadingRef,
+from metrideck.datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, ReadingRef,
                                header_units)
-from freescope.datalog.runner import MAX_ROW_WAIT_S, pc_now
-from freescope.datalog.trend import save_trend_log
-from freescope.desk.config import DeskConfig
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.setup_map_123 import active_channels, decode_settings
-from freescope.instruments.registry import InstrumentConfig, load_instruments, normalize_port
-from freescope.scope import SNAPSHOT_KEYS, Scope, _query_cmd, _write_cmd
+from metrideck.datalog.runner import MAX_ROW_WAIT_S, pc_now
+from metrideck.datalog.trend import save_trend_log
+from metrideck.desk.config import DeskConfig
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.fluke.setup_map_123 import active_channels, decode_settings
+from metrideck.instruments.registry import InstrumentConfig, load_instruments, normalize_port
+from metrideck.scope import SNAPSHOT_KEYS, Scope, _query_cmd, _write_cmd
 
-PORT = os.environ.get("FREESCOPE_FLUKE_PORT")
+PORT = os.environ.get("METRIDECK_FLUKE_PORT")
 
 pytestmark = pytest.mark.hardware
 
@@ -135,7 +135,7 @@ ACQUISITION_KEYS = (":ACQuire:POINts", ":RUNning")
 # the unsuffixed header under whichever type is selected: the recovery words have to say both.
 MODE_TYPE_KEY = ":DDS:MODE:TYPE"
 CONFIRMED = "confirmed"       # a clock restore's verified result; anything else is not one
-LOG_CLIENT = "freescope-log-hw-log"           # what the broker names the log's own scope client
+LOG_CLIENT = "metrideck-log-hw-log"           # what the broker names the log's own scope client
 _TIME_UNITS_S = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 
 
@@ -145,14 +145,14 @@ _TIME_UNITS_S = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 def real_bench(request):
     """Both tests are about the real service sharing two instruments, so the plugin's fake and direct
     options are not this file's bench."""
-    if request.config.getoption("--freescope-fake") or request.config.getoption("--freescope-direct"):
-        pytest.skip("this file tests the real service: run it without --freescope-fake or --freescope-direct")
+    if request.config.getoption("--metrideck-fake") or request.config.getoption("--metrideck-direct"):
+        pytest.skip("this file tests the real service: run it without --metrideck-fake or --metrideck-direct")
 
 
 @pytest.fixture(scope="module")
 def meter_entry() -> InstrumentConfig:
-    """The configured meter FREESCOPE_FLUKE_PORT names ("fluke123" on the owner's bench). The instrument
-    list is only read here: adding an entry is the owner's `freescope-cli instruments add`, never this test,
+    """The configured meter METRIDECK_FLUKE_PORT names ("fluke123" on the owner's bench). The instrument
+    list is only read here: adding an entry is the owner's `metrideck instruments add`, never this test,
     because the service reads that same list to know which port the meter is on. It is read strictly: a
     registry this test cannot make sense of is an error, not a reason to skip.
 
@@ -160,11 +160,11 @@ def meter_entry() -> InstrumentConfig:
     (they are hardware-marked) instead of skipping the file, and an explicit hardware run without the port
     still gets the same instruction."""
     if not PORT:
-        pytest.skip("set FREESCOPE_FLUKE_PORT (for example COM6) to run the logging bench tests")
+        pytest.skip("set METRIDECK_FLUKE_PORT (for example COM6) to run the logging bench tests")
     port = normalize_port(PORT)
     entry = next((c for c in load_instruments(strict=True) if c.port == port), None)
     if entry is None:
-        pytest.skip(f"no configured meter on {port}: run `freescope-cli instruments add fluke123 {port}` first")
+        pytest.skip(f"no configured meter on {port}: run `metrideck instruments add fluke123 {port}` first")
     if entry.model != "fluke123":
         pytest.skip(f"the instrument on {port} is a {entry.model} ({entry.id}), not a Fluke 123: these tests "
                     "are written for the 123's TrendPlot and clock commands")
@@ -174,14 +174,14 @@ def meter_entry() -> InstrumentConfig:
 @pytest.fixture
 def logs_dir(tmp_path, monkeypatch) -> Path:
     """Where this test's log goes: a folder of its own in `tmp_path`, never the owner's
-    `Documents\\FreeScope\\logs`. The desk config is redirected with it, all three of its folders inside
+    `Documents\\MetriDeck\\logs`. The desk config is redirected with it, all three of its folders inside
     `tmp_path`, so nothing that reads a desk config can reach the owner's folders. A bare
-    `FREESCOPE_DESK_CONFIG` pointing at a file that does not exist would not be enough: `DeskConfig.load`
+    `METRIDECK_DESK_CONFIG` pointing at a file that does not exist would not be enough: `DeskConfig.load`
     falls back to the defaults, which are the owner's Documents folders."""
     folder = tmp_path / "logs"
     DeskConfig(captures_dir=tmp_path / "captures", reports_dir=tmp_path / "reports", logs_dir=folder,
                path=tmp_path / "desk.json").save()
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(tmp_path / "desk.json"))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(tmp_path / "desk.json"))
     return folder
 
 
@@ -205,9 +205,9 @@ def wait_s(request) -> float:
     """How long a connection or hold waits for another program's turn. This file never takes the plugin's
     default of waiting forever: a service that stops answering must not be able to hold the test away from
     the code that puts the instruments back, so the wait is capped at `_WAIT_S`, and a shorter
-    `--freescope-wait-scope` is honoured. It is the broker's limit, not the test's: the test's own deadlines
+    `--metrideck-wait-scope` is honoured. It is the broker's limit, not the test's: the test's own deadlines
     are in `_Guard`."""
-    asked = request.config.getoption("--freescope-wait-scope")
+    asked = request.config.getoption("--metrideck-wait-scope")
     return _WAIT_S if asked is None else min(float(asked), _WAIT_S)
 
 
@@ -451,7 +451,7 @@ class _Guard:
 
 def _fluke_bench():
     """The other Fluke bench tests' module, for their mode guards. Imported inside the tests, not at the top
-    of this file: that module skips itself when FREESCOPE_FLUKE_PORT is unset, and this one has to collect
+    of this file: that module skips itself when METRIDECK_FLUKE_PORT is unset, and this one has to collect
     without it so the default run deselects these tests."""
     import test_fluke123_hw
     return test_fluke123_hw
@@ -474,9 +474,9 @@ def _on_wait(tell, what: str, seen: list[dict] | None = None):
 def _open_scope(name: str, wait_s: float, tell, *, strict: bool = False,
                 seen: list[dict] | None = None, cancel: threading.Event | None = None,
                 on_socket: Callable[[Any], None] | None = None) -> Scope:
-    """One shared client of the scope service, named so `freescope-cli status` says what is using the
+    """One shared client of the scope service, named so `metrideck status` says what is using the
     scope. `share=True` is what lets the log, the generator connection and the second connection take
-    turns; `service_only=True` is how `freescope-cli log` opens (ruling L9): never a fallback to USB.
+    turns; `service_only=True` is how `metrideck log` opens (ruling L9): never a fallback to USB.
     `strict=True` is for the connection that changes the scope: a write the scope does not take is an error
     there, not a warning in the log. `cancel`/`on_socket` are the library's own hooks for ending an open that
     is waiting - for the lock or for an answer that never comes - from another thread."""
@@ -695,7 +695,7 @@ def _unconfirmed_words(outcome: _Outcome, note: Any) -> str:
 def _by_hand_words(saved: dict[str, str], keys: tuple[str, ...]) -> str:
     """How to put the scope's settings back by hand, in the order it is safe to do it.
 
-    Every command goes through `freescope-cli raw`, which sends what it is given and answers `ok` without
+    Every command goes through `metrideck raw`, which sends what it is given and answers `ok` without
     checking anything, so each write is followed by its own readback. A CLI that cannot reach the service
     opens the scope over USB itself, so the text says the service has to be running. The modulation
     depth/deviation header holds whichever modulation type is selected - the snapshot keeps one value per
@@ -707,7 +707,7 @@ def _by_hand_words(saved: dict[str, str], keys: tuple[str, ...]) -> str:
     outstanding tail out without a run-cycle, or recover a jam at the interrupted transfer's own depth, which
     is 4000 for every transfer this test starts - and gates both writes on a normal frame coming back."""
     def raw(cmd: str) -> str:
-        return f'freescope-cli raw "{cmd}"'
+        return f'metrideck raw "{cmd}"'
 
     steps: list[str] = []
     mode = saved.get(MODE_TYPE_KEY)
@@ -723,7 +723,7 @@ def _by_hand_words(saved: dict[str, str], keys: tuple[str, ...]) -> str:
     if mode is not None:
         steps.append(raw(_write_cmd(MODE_TYPE_KEY, mode)))
         steps.append(f"{raw(_query_cmd(MODE_TYPE_KEY))} (expect {mode})")
-    text = ("With the FreeScope service running (freescope-cli status shows it; without it `raw` opens the "
+    text = ("With the MetriDeck service running (metrideck status shows it; without it `raw` opens the "
             "scope over USB directly), put these back one at a time, reading each back: " + "; ".join(steps))
     acquisition = [key for key in ACQUISITION_KEYS if key in saved and key in keys]
     if acquisition:
@@ -770,7 +770,7 @@ def _restore_scope_settings(scope: Scope | None, fresh_open: Callable[..., Any],
         if outcome.verified and outcome.value == CONFIRMED:
             return
         tell(f"the {name} is not confirmed back yet ({_unconfirmed_words(outcome, outcome.value)})")
-    fresh = guard.open(fresh_open, "freescope-log-hw-scope-restore")
+    fresh = guard.open(fresh_open, "metrideck-log-hw-scope-restore")
     if fresh is None:
         guard.problems.append("THE SCOPE'S SETTINGS ARE UNCONFIRMED: they could not be put back on this test's "
                               "connection and no connection could be opened to do it. "
@@ -807,7 +807,7 @@ def _clock_by_hand(port: str) -> str:
     """The command that sets the meter's clock at the bench, and the condition under which it is the right one
     to run: through the service, which means the service has to be up and that port has to be the meter's
     configured port. A port nothing is configured on makes the CLI open the serial port itself."""
-    return (f"run `freescope-cli fluke --port {port} clock --sync` with the FreeScope service running and "
+    return (f"run `metrideck fluke --port {port} clock --sync` with the MetriDeck service running and "
             f"{port} configured as this meter's port - that is what makes the command go through the service; "
             f"{port} as an unconfigured port makes the CLI open the serial port itself")
 
@@ -834,7 +834,7 @@ def _restore_meter_clock(meter: Fluke123 | None, fresh_open: Callable[..., Any],
         if outcome.verified and outcome.value == CONFIRMED:
             return
         tell(f"the meter's clock is not back yet ({_unconfirmed_words(outcome, outcome.value)})")
-    fresh = guard.open(fresh_open, "freescope-log-hw-clock")
+    fresh = guard.open(fresh_open, "metrideck-log-hw-clock")
     if fresh is None:
         guard.problems.append("THE METER'S CLOCK IS UNCONFIRMED: it could not be set back to this computer's "
                               f"and no connection could be opened to do it. To fix it by hand, {_clock_by_hand(port)}")
@@ -907,10 +907,10 @@ def test_hw_log_hantek_and_fluke(meter_entry: InstrumentConfig, logs_dir: Path, 
         # the opens are guarded like everything else: a service that hangs on a `hello` has to end this test
         # with whatever it had already opened closed, not hang it before teardown can start
         log_scope = open_client(_scope_opener(wait_s, tell), LOG_CLIENT, "the log's scope connection")
-        gen_scope = open_client(_scope_opener(wait_s, tell, strict=True), "freescope-log-hw-generator",
+        gen_scope = open_client(_scope_opener(wait_s, tell, strict=True), "metrideck-log-hw-generator",
                                 "the generator scope connection")
         probe_waits: list[dict] = []
-        probe_scope = open_client(_scope_opener(wait_s, tell, seen=probe_waits), "freescope-log-hw-probe",
+        probe_scope = open_client(_scope_opener(wait_s, tell, seen=probe_waits), "metrideck-log-hw-probe",
                                   "the probe's scope connection")
         meter = open_client(_meter_opener(meter_entry, wait_s, tell), LOG_CLIENT, "the meter connection")
         log_client_id = getattr(log_scope.transport, "client_id", None)
@@ -1151,7 +1151,7 @@ def test_hw_trend_download_clock_offset(meter_entry: InstrumentConfig, logs_dir:
     try:
         # opened under the guard like every other service call: a `hello` that never answers must end the test
         # with a problem, not hang it with the meter half-connected
-        meter = guard.open(_meter_opener(meter_entry, wait_s, tell), "freescope-log-hw-trend")
+        meter = guard.open(_meter_opener(meter_entry, wait_s, tell), "metrideck-log-hw-trend")
         if meter is None:
             raise AssertionError("never got the meter connection")
 

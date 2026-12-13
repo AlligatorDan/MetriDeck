@@ -14,13 +14,13 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QTimer  # noqa: E402
 
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.library import Library, capture_fingerprint  # noqa: E402
-from freescope.desk import library as lib_mod  # noqa: E402
-from freescope.desk import listing as listing_mod  # noqa: E402
-from freescope.desk.listing import _group_notes  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
-from freescope.waveform import Capture  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.library import Library, capture_fingerprint  # noqa: E402
+from metrideck.desk import library as lib_mod  # noqa: E402
+from metrideck.desk import listing as listing_mod  # noqa: E402
+from metrideck.desk.listing import _group_notes  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.waveform import Capture  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402

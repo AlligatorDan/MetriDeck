@@ -1,6 +1,6 @@
 """Record real Fluke 190 Series II replies, to check the simulator's assumptions and as test data.
 
-Standalone: needs pyserial only (no FreeScope imports), so it checks FreeScope's 190 decoding instead of
+Standalone: needs pyserial only (no MetriDeck imports), so it checks MetriDeck's 190 decoding instead of
 relying on it. The meter only ever receives the read-only queries ID IS ST QM QS QW QP RD RT, and ESC to
 end an unfinished transfer. It never changes the meter's mode, setup, HOLD, clock or keypad (no AS AT CM
 DS GD GL GR HO PC PS RI RP RS SO SS TA WD WT): the owner sets the meter up by hand.
@@ -27,7 +27,7 @@ from pathlib import Path
 ESC = b"\x1b"
 XON = b"\x11"
 CR = b"\r"
-CHAR_GAP_S = 0.01        # paced like freescope's link: harmless on the 190's USB serial port
+CHAR_GAP_S = 0.01        # paced like metrideck's link: harmless on the 190's USB serial port
 ACK_DEADLINE_S = 15.0    # first byte of the acknowledge
 QUIET_S = 1.0            # a payload has ended after this long without a byte
 SCREEN_QUIET_S = 3.0

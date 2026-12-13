@@ -1,8 +1,8 @@
 from PySide6.QtCore import QSize
 from PySide6.QtGui import QColor
 
-from freescope.desk import colours
-from freescope.desk.swatch import channel_icon, channel_slots, channels_icon, swatch_icon
+from metrideck.desk import colours
+from metrideck.desk.swatch import channel_icon, channel_slots, channels_icon, swatch_icon
 
 SLOT1, SLOT2 = (5, 5), (17, 5)          # slot centres in a 24 x 10 two-slot icon (10 px slots, 2 px gap)
 

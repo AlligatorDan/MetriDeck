@@ -3,10 +3,10 @@ import time
 import numpy as np
 import pytest
 
-from freescope import analysis
-from freescope.fake import FakeTransport
-from freescope.scope import Scope
-from freescope.waveform import Capture, Trace
+from metrideck import analysis
+from metrideck.fake import FakeTransport
+from metrideck.scope import Scope
+from metrideck.waveform import Capture, Trace
 
 
 # ---- reference: the per-sample implementation Trace used before the analysis module ----

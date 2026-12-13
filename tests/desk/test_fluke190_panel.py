@@ -8,9 +8,9 @@ hold - shows in the Capture tab, captures through the service, and enters the Li
 
 Isolation, as the other desk tests: the autouse fixtures of `tests/desk/conftest.py` give a private
 empty instrument list and desk config; every service here is an in-process `ScopeService` on the
-simulated meters of `sim123`/`sim190`, publishing in a private `FREESCOPE_SERVICE_DIR` and stopped
+simulated meters of `sim123`/`sim190`, publishing in a private `METRIDECK_SERVICE_DIR` and stopped
 at teardown; `launch.start_service` is patched to refuse, so nothing can spawn the user's service.
-Nothing opens a serial port, a real service, %APPDATA%\freescope or Documents\FreeScope."""
+Nothing opens a serial port, a real service, %APPDATA%\MetriDeck or Documents\MetriDeck."""
 from __future__ import annotations
 
 import json
@@ -25,18 +25,18 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from freescope.desk import report  # noqa: E402
+from metrideck.desk import report  # noqa: E402
 from PySide6.QtCore import QPoint  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from freescope.desk.fluke_panel import FlukePanel  # noqa: E402
-from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.instruments_page import InstrumentsPage  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
-from freescope.desk.log_worker import LogWorker  # noqa: E402
-from freescope.instruments.fluke.scopemeter import HELD_MESSAGE  # noqa: E402
-from freescope.instruments.registry import InstrumentConfig  # noqa: E402
-from freescope.waveform import Capture, Trace  # noqa: E402
+from metrideck.desk.fluke_panel import FlukePanel  # noqa: E402
+from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
+from metrideck.desk.instruments_page import InstrumentsPage  # noqa: E402
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk.log_worker import LogWorker  # noqa: E402
+from metrideck.instruments.fluke.scopemeter import HELD_MESSAGE  # noqa: E402
+from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
+from metrideck.waveform import Capture, Trace  # noqa: E402
 
 from fluke.test_190_layers import (  # noqa: E402
     TREND_HEADER_123,
@@ -55,7 +55,7 @@ NOW = datetime(2026, 12, 4, 10, 0)
 
 
 def _refuse_start(*args, **kwargs):
-    raise AssertionError("a desk test tried to start a FreeScope service of its own")
+    raise AssertionError("a desk test tried to start a MetriDeck service of its own")
 
 
 @pytest.fixture
@@ -66,17 +66,17 @@ def library(tmp_path) -> Library:
 @pytest.fixture
 def fake_190_service(monkeypatch, tmp_path):
     """The fake service of the fluke tests, in this process: `service.app._instruments(fake=True)` with
-    `FREESCOPE_FAKE_FLUKE190=1`, so it serves the simulated scope, a simulated 123 and a simulated
+    `METRIDECK_FAKE_FLUKE190=1`, so it serves the simulated scope, a simulated 123 and a simulated
     four-channel 190 slot (`fluke190` on port `FAKE190`). It publishes in a private service folder
-    that is also what `FREESCOPE_SERVICE_DIR` points at, and is stopped at teardown."""
-    from freescope.fake import FakeTransport
-    from freescope.service import app as service_app, launch
-    from freescope.service.server import ScopeService
+    that is also what `METRIDECK_SERVICE_DIR` points at, and is stopped at teardown."""
+    from metrideck.fake import FakeTransport
+    from metrideck.service import app as service_app, launch
+    from metrideck.service.server import ScopeService
 
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "service"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "service"))
     monkeypatch.setattr(launch, "start_service", _refuse_start)
     no_meter_pauses(monkeypatch)
-    monkeypatch.setenv("FREESCOPE_FAKE_FLUKE190", "1")
+    monkeypatch.setenv("METRIDECK_FAKE_FLUKE190", "1")
     service = ScopeService(lambda resource, ms: FakeTransport(), idle_s=None,
                            endpoint_dir=tmp_path / "service", **service_app._instruments(fake=True))
     service.start()
@@ -90,14 +90,14 @@ def fake_190_service(monkeypatch, tmp_path):
 def held_190_service(monkeypatch, tmp_path):
     """A service of this test's own with one simulated 190 slot left in HOLD (the meter on the bench
     was frozen), as `test_190_layers.py`'s `service_with_held_190` builds one."""
-    from freescope.fake import FakeTransport
-    from freescope.instruments.fluke.link import SerialLink
-    from freescope.instruments.fluke.profiles import PROFILE_190_II
-    from freescope.instruments.fluke.sim190 import FakeFluke190Port
-    from freescope.service import launch
-    from freescope.service.server import ScopeService
+    from metrideck.fake import FakeTransport
+    from metrideck.instruments.fluke.link import SerialLink
+    from metrideck.instruments.fluke.profiles import PROFILE_190_II
+    from metrideck.instruments.fluke.sim190 import FakeFluke190Port
+    from metrideck.service import launch
+    from metrideck.service.server import ScopeService
 
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "service"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "service"))
     monkeypatch.setattr(launch, "start_service", _refuse_start)
     no_meter_pauses(monkeypatch)
 
@@ -124,15 +124,15 @@ def trend_190_service(monkeypatch, tmp_path):
     traces hold a record to download (the `mode="trend"` knob `test_190_layers.py`'s trend-download test
     uses), and the 123's decoded settings say its TrendPlot is on - so one service answers both halves of
     the review I1 panel test."""
-    from freescope.fake import FakeTransport
-    from freescope.instruments.fluke import sim123, sim190
-    from freescope.service import app as service_app, launch
-    from freescope.service.server import ScopeService
+    from metrideck.fake import FakeTransport
+    from metrideck.instruments.fluke import sim123, sim190
+    from metrideck.service import app as service_app, launch
+    from metrideck.service.server import ScopeService
 
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "service"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "service"))
     monkeypatch.setattr(launch, "start_service", _refuse_start)
     no_meter_pauses(monkeypatch)
-    monkeypatch.setenv("FREESCOPE_FAKE_FLUKE190", "1")
+    monkeypatch.setenv("METRIDECK_FAKE_FLUKE190", "1")
     arguments = service_app._instruments(fake=True)
     served = arguments["open_fluke_link"]
 
@@ -280,8 +280,8 @@ def test_panel_shows_hold_and_clears_it_after_arm(qtbot, library, held_190_servi
 def test_a_status_that_refuses_shows_no_hold(qtbot, library, held_190_service, monkeypatch):
     """Advisory, as the CLI's `_note_held`: a refused status word says nothing about HOLD - the panel
     shows no HOLD message - and the refresh itself carries on and still shows the readings."""
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
-    from freescope.errors import ProtocolError
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.errors import ProtocolError
 
     _service, port = held_190_service
     real = FlukeScopeMeter.status
@@ -314,8 +314,8 @@ def test_a_refused_status_withdraws_an_earlier_hold_claim(qtbot, library, held_1
     """Advisory both ways. A refresh that read a HOLD shows the message; the next refresh's refused status
     word hides it rather than keeping a claim it can no longer check. Nothing crashes, and that refresh's
     readings still arrive - and the refusal changed nothing on the meter itself."""
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
-    from freescope.errors import ProtocolError
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.errors import ProtocolError
 
     _service, port = held_190_service
     real = FlukeScopeMeter.status
@@ -431,11 +431,11 @@ def test_the_123s_download_button_still_follows_its_decoded_settings(qtbot, libr
 # ---- the Capture tab reaches the service's 190 ----------------------------------------------------
 
 def test_the_capture_tab_lists_the_190_the_service_reports(qtbot, fake_190_service, library):
-    """The GUI half of `test_190_reachable_from_every_entry_point`: with `FREESCOPE_FAKE_FLUKE190=1`
+    """The GUI half of `test_190_reachable_from_every_entry_point`: with `METRIDECK_FAKE_FLUKE190=1`
     the Capture tab's instrument list shows the service's `fluke190`, its panel opens, a capture of
     A-D goes through the service, and the Library holds exactly one record with channels 1-4
     labelled A-D. The instrument list on disk is never touched."""
-    registry_file = Path(os.environ["FREESCOPE_INSTRUMENTS"])
+    registry_file = Path(os.environ["METRIDECK_INSTRUMENTS"])
     before = registry_file.read_bytes() if registry_file.exists() else None
 
     started: list[FlukeWorker] = []
@@ -482,9 +482,9 @@ def test_the_log_tab_resolves_the_190_the_service_reports(fake_190_service):
     """`fluke190:R1` in the Log tab resolves through the running service's report - the instrument
     list cannot hold that model - and the list on disk is left exactly as it was. A meter the Log
     tab can read is any model the meter layer has a profile for, not the 123 alone."""
-    from freescope.datalog.definition import LogDefinition, ReadingRef
+    from metrideck.datalog.definition import LogDefinition, ReadingRef
 
-    registry_file = Path(os.environ["FREESCOPE_INSTRUMENTS"])
+    registry_file = Path(os.environ["METRIDECK_INSTRUMENTS"])
     before = registry_file.read_bytes() if registry_file.exists() else None
 
     worker = LogWorker()
@@ -590,8 +590,8 @@ def test_190_readings_sit_directly_under_the_settings_note(qtbot, panel_190):
 def test_190_refresh_through_the_real_worker_shows_source_and_unit(qtbot, library):
     """A Series II refreshed through the real FlukeWorker on the simulated meter: each display slot's row says
     which input it reads, and each value carries the unit the meter's own table gives for that slot."""
-    from freescope.instruments.fluke import sim190
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.instruments.fluke import sim190
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 
     meter = FlukeScopeMeter(sim190.fake_link(model="fluke190", mode="scope"))
     worker = FlukeWorker(FLUKE190, connect=lambda *a, **kw: meter).start()

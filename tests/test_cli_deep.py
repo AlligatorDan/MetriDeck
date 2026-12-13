@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from freescope.cli import main
-from freescope.waveform import Capture, Trace
+from metrideck.cli import main
+from metrideck.waveform import Capture, Trace
 
 
 def run(*args, fake=True):
@@ -170,7 +170,7 @@ def test_stats_bad_kind_exit_2():
 
 
 def test_from_never_opens_the_scope(clean_npz, monkeypatch):
-    from freescope import cli
+    from metrideck import cli
 
     def boom(*a, **kw):
         raise AssertionError("opened the scope")

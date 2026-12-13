@@ -9,10 +9,10 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtWidgets import QGroupBox  # noqa: E402
 
-from freescope.desk import colours  # noqa: E402
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.status import StatusView  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
+from metrideck.desk import colours  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.status import StatusView  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import AMBER, GREEN, StubWorker  # noqa: E402
@@ -57,12 +57,12 @@ def test_capture_saved_before_shown(rig, qtbot):
         rig.worker.captured.emit(make_capture(), {":TIMebase:SCALe": "1e-3"}, False)
     assert order == ["save", "show", "signal"]
     rec = rig.win.current_record
-    assert rec.npz.exists() and rec.name == "my cap" and rec.client == "FreeScope"
+    assert rec.npz.exists() and rec.name == "my cap" and rec.client == "MetriDeck"
     assert rec.settings == {":TIMebase:SCALe": "1e-3"}
 
 
 def test_frozen_capture_is_labeled_on_capture_and_reopened_analysis(rig, qtbot):
-    from freescope import Scope
+    from metrideck import Scope
 
     with Scope.open(fake=True) as scope:
         scope.capture()
@@ -332,7 +332,7 @@ def test_read_settings_button(rig):
 
 def test_setup_panel_reads_only_panel_keys(rig):
     """Every setting the panel shows is in PANEL_KEYS, so the small startup read fills all fields."""
-    from freescope.scope import PANEL_KEYS
+    from metrideck.scope import PANEL_KEYS
 
     class Spy(dict):
         def __init__(self, *a):
@@ -360,7 +360,7 @@ def test_capture_controls_are_outside_the_scrolling_setup_panel(rig):
 
 
 def test_setup_panel_greyed_and_blank_until_the_first_read(qtbot, tmp_path):
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     worker = StubWorker()
     win = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps"), worker)
     qtbot.addWidget(win)
@@ -377,7 +377,7 @@ def test_setup_panel_greyed_and_blank_until_the_first_read(qtbot, tmp_path):
 
 
 def test_an_edit_says_it_is_being_sent_until_the_read_back(rig):
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     rig.tab.vdiv_edits[1].setText("1")
     rig.tab.vdiv_edits[1].editingFinished.emit()
     assert rig.tab.settings_state.text() == ct.SENDING
@@ -413,7 +413,7 @@ def test_cancel_shows_cancelling(rig):
 
 def test_trigger_dialog_has_a_form_per_mode(rig):
     from PySide6.QtWidgets import QComboBox, QLineEdit
-    from freescope.desk.capture_tab import TriggerModeDialog
+    from metrideck.desk.capture_tab import TriggerModeDialog
     dlg = TriggerModeDialog()
     dlg.mode.setCurrentText("pulse")
     form = dlg.forms["pulse"]
@@ -440,7 +440,7 @@ def test_messages_are_kept(rig):
 
 
 def test_read_settings_feedback_and_waiting_capture(rig):
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     rig.tab.read_button.click()
     assert rig.tab.settings_state.text() == ct.READING and not rig.tab.read_button.isEnabled()
     rig.win._apply_controls()                       # the registry must not switch it back on mid-read
@@ -455,7 +455,7 @@ def test_read_settings_feedback_and_waiting_capture(rig):
 
 
 def test_changed_value_flashes_and_differs(rig):
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     t = rig.tab
     t.vdiv_edits[1].setText("300 mV")
     t.vdiv_edits[1].editingFinished.emit()
@@ -484,7 +484,7 @@ def test_name_counts_up_and_cancel_is_not_an_error(rig, qtbot):
 
 def test_trigger_dialog_opens_on_the_current_mode_and_can_go_back_to_edge(rig, monkeypatch):
     from PySide6.QtWidgets import QDialog
-    from freescope.desk.capture_tab import TriggerModeDialog
+    from metrideck.desk.capture_tab import TriggerModeDialog
     dlg = TriggerModeDialog(current="runt")
     assert dlg.mode_name() == "runt"
     dlg.mode.setCurrentText(TriggerModeDialog.EDGE)
@@ -495,7 +495,7 @@ def test_trigger_dialog_opens_on_the_current_mode_and_can_go_back_to_edge(rig, m
     assert rig.applied[-1] == {"trigger_mode": {"mode": "edge"}}
 
 def test_trigger_dialog_opens_on_edge_for_an_edge_trigger(rig):
-    from freescope.desk.capture_tab import TriggerModeDialog
+    from metrideck.desk.capture_tab import TriggerModeDialog
     assert TriggerModeDialog(current="edge").mode_name() == "edge"
     assert TriggerModeDialog(current="pulse").mode_name() == "pulse"
 
@@ -527,7 +527,7 @@ def test_generator_line_follows_the_output_box_at_once(rig):
 
 def test_a_capture_failure_is_not_reported_as_a_rejected_change(rig):
     """A capture that fails while a change is in flight says nothing about the change."""
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     t = rig.tab
     t.vdiv_edits[1].setText("1")
     t.vdiv_edits[1].editingFinished.emit()             # a change is sent
@@ -549,7 +549,7 @@ def test_a_rejected_change_is_reported_in_the_panel(rig):
 
 def test_a_failed_automatic_read_does_not_stick_the_panel(qtbot, tmp_path):
     """The automatic first read can fail too: the panel must not stay on "Reading the settings…"."""
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     worker = StubWorker()
     win = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps"), worker)
     qtbot.addWidget(win)
@@ -634,7 +634,7 @@ def _left_pixel(button):
 
 
 def test_capture_button_fill(rig, qtbot):
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     rig.win.show()
     qtbot.waitExposed(rig.win)
     b = rig.tab.capture_button
@@ -652,7 +652,7 @@ def test_capture_button_fill(rig, qtbot):
 
 
 def test_live_green_only_while_running(rig):
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     t, live = rig.tab, rig.tab.live_button
     live.setChecked(True)
     assert live.styleSheet() == ""                      # pressed, but no frame yet

@@ -1,4 +1,4 @@
-"""`freescope-cli log`: the definition first, then the instruments, then one row at a time.
+"""`metrideck log`: the definition first, then the instruments, then one row at a time.
 
 Everything runs in this process: the service is the in-process fake of `service/test_slots.py` (a
 `FakeTransport` for the Hantek, a simulated Fluke 123 behind a real `SerialLink` for the meter), and the
@@ -16,15 +16,15 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from freescope import cli
-from freescope.cli import main
-from freescope.datalog import sources as sources_module
-from freescope.desk import library as library_mod
-from freescope.fake import FakeTransport
-from freescope.instruments.registry import add_instrument, load_instruments
-from freescope.scope import Scope
-from freescope.service import launch
-from freescope.service.server import ScopeService
+from metrideck import cli
+from metrideck.cli import main
+from metrideck.datalog import sources as sources_module
+from metrideck.desk import library as library_mod
+from metrideck.fake import FakeTransport
+from metrideck.instruments.registry import add_instrument, load_instruments
+from metrideck.scope import Scope
+from metrideck.service import launch
+from metrideck.service.server import ScopeService
 
 from service.test_slots import Bench, MeterPort, no_link_pauses  # noqa: F401 - the autouse fixture
 
@@ -32,7 +32,7 @@ from service.test_slots import Bench, MeterPort, no_link_pauses  # noqa: F401 - 
 @pytest.fixture(autouse=True)
 def no_service_process(tmp_path, monkeypatch):
     """The CLI finds the in-process service below; it must never start, stop or reach another one."""
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "svc"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "svc"))
 
     def start_service(*args, **kwargs):
         raise AssertionError("a test tried to start a scope service process")
@@ -63,7 +63,7 @@ class MeterBench(Bench):
 
 
 class FakeService:
-    """An in-process FreeScope service: the simulated scope and meters, its endpoint in the temp folder."""
+    """An in-process MetriDeck service: the simulated scope and meters, its endpoint in the temp folder."""
 
     def __init__(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
@@ -161,7 +161,7 @@ def test_cli_log_fluke_only(service, tmp_path):
         run_log("--read", "fluke123:A.main", "--every", "0.5", "--rows", "3", "--out", str(out))))
     thread.start()
     try:
-        _wait_until(lambda: any(c["name"] == "freescope-cli log" for c in service.clients()),
+        _wait_until(lambda: any(c["name"] == "metrideck log" for c in service.clients()),
                     "the log never connected")
         during = service.status()                   # what the service sees while the log is running
     finally:
@@ -459,8 +459,8 @@ def test_a_cli_log_that_cannot_reach_the_service_never_opens_usb(configured, tmp
     """The other half of ruling L9: a log is a shared client, so it holds the scope for one row at a time and
     gives it back. A service it cannot reach is therefore the run's ending, in words - never a scope taken
     directly on USB, which is where that sharing stops working and another program's session is cut."""
-    from freescope.errors import DsoError
-    from freescope.transport import VisaTransport
+    from metrideck.errors import DsoError
+    from metrideck.transport import VisaTransport
 
     def ensure(*args, **kwargs):
         raise DsoError("the scope service would not start")
@@ -522,9 +522,9 @@ def test_cli_log_json_preset_leaves_stdout_empty(service, tmp_path):
 def test_cli_log_default_folder_follows_config(service, tmp_path, monkeypatch):
     """No `--out`: the log goes to the desk config's log folder, so the Library lists it."""
     logs = tmp_path / "chosen logs"
-    config = tmp_path / "freescope.json"
+    config = tmp_path / "metrideck.json"
     config.write_text(json.dumps({"logs_dir": str(logs)}), encoding="utf-8")
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config))
 
     r = run_log("--read", "fluke123:A.main", "--every", "0.2", "--rows", "1")
     assert r.exit_code == 0, r.stderr
@@ -536,9 +536,9 @@ def test_cli_log_default_folder_follows_config(service, tmp_path, monkeypatch):
 def test_cli_log_waveforms_join_the_library(service, tmp_path, monkeypatch):
     """`--waveform-every` saves each waveform into the Library's captures folder, grouped by the log."""
     logs, captures = tmp_path / "logs", tmp_path / "captures"
-    config = tmp_path / "freescope.json"
+    config = tmp_path / "metrideck.json"
     config.write_text(json.dumps({"logs_dir": str(logs), "captures_dir": str(captures)}), encoding="utf-8")
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config))
 
     r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "3", "--waveform-every", "2",
                 "--name", "With waves", "--out", str(logs))
@@ -549,7 +549,7 @@ def test_cli_log_waveforms_join_the_library(service, tmp_path, monkeypatch):
     assert "With waves row 1 hantek" in npzs[0].name, npzs[0].name
     meta = json.loads(npzs[0].with_suffix(".json").read_text(encoding="utf-8"))
     csv_path, sidecar, events = log_files(logs)
-    assert meta["client"] == "freescope-cli log"
+    assert meta["client"] == "metrideck log"
     assert meta["group"]["id"] == csv_path.stem
     assert meta["group"]["instruments"] == ["hantek"]
     assert meta["group"]["log"] == str(csv_path)      # where this log really is, not where logs usually go
@@ -565,10 +565,10 @@ def test_a_waveform_of_a_log_written_elsewhere_says_where_that_log_is(service, t
     runs that started in the same second, one from the CLI to its own folder and one from the desk to the
     configured one, share a stem and are not the same log."""
     elsewhere, captures = tmp_path / "cli-logs", tmp_path / "captures"
-    config = tmp_path / "freescope.json"
+    config = tmp_path / "metrideck.json"
     config.write_text(json.dumps({"logs_dir": str(tmp_path / "usual-logs"),
                                   "captures_dir": str(captures)}), encoding="utf-8")
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config))
 
     r = run_log("--read", "hantek:ch1.freq", "--every", "0.2", "--rows", "3", "--waveform-every", "2",
                 "--name", "Elsewhere", "--out", str(elsewhere))
@@ -591,10 +591,10 @@ def test_a_relative_out_path_names_the_log_it_was_written_as(service, tmp_path, 
     stem without being one log. The saved path is absolute - taken while the program still knew the directory
     its folder name was relative to, which is the only moment that does."""
     captures = tmp_path / "captures"
-    config = tmp_path / "freescope.json"
+    config = tmp_path / "metrideck.json"
     config.write_text(json.dumps({"logs_dir": str(tmp_path / "usual-logs"),
                                   "captures_dir": str(captures)}), encoding="utf-8")
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config))
 
     desks = []
     for name in ("one", "two"):
@@ -623,10 +623,10 @@ def test_a_drive_relative_out_path_is_stored_fully_qualified(service, tmp_path, 
     no folder to anything reading it later, and two such logs are one log again. The drive here is the one
     this test is already on, so nothing is written outside its temp folder."""
     captures = tmp_path / "captures"
-    config = tmp_path / "freescope.json"
+    config = tmp_path / "metrideck.json"
     config.write_text(json.dumps({"logs_dir": str(tmp_path / "usual-logs"),
                                   "captures_dir": str(captures)}), encoding="utf-8")
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config))
 
     desk = tmp_path / "one"
     desk.mkdir()
@@ -651,9 +651,9 @@ def test_a_waveform_that_lost_its_metadata_is_said_out_loud(service, tmp_path, m
     ordinary waveform. The warning is in the journal beside the waveform, in the sidecar's `recent` tail, and
     on stderr where the person watching the log can see it."""
     logs, captures = tmp_path / "logs", tmp_path / "captures"
-    config = tmp_path / "freescope.json"
+    config = tmp_path / "metrideck.json"
     config.write_text(json.dumps({"logs_dir": str(logs), "captures_dir": str(captures)}), encoding="utf-8")
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config))
     monkeypatch.setattr(library_mod, "_write_sidecar",
                         lambda _rec: (_ for _ in ()).throw(OSError(13, "denied")))
 

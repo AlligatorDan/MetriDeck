@@ -2,22 +2,22 @@ from pathlib import Path
 
 import numpy as np
 
-from freescope.desk import demo
-from freescope.desk.library import Library
-from freescope.instruments.registry import load_instruments
+from metrideck.desk import demo
+from metrideck.desk.library import Library
+from metrideck.instruments.registry import load_instruments
 
 
 def test_demo_isolation_and_sample(tmp_path, monkeypatch):
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "real-service"))
-    monkeypatch.setenv("FREESCOPE_SERVICE_EXTRA_ARGS", "--real")
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "real-service"))
+    monkeypatch.setenv("METRIDECK_SERVICE_EXTRA_ARGS", "--real")
     cfg = demo.configure(tmp_path / "demo")
     assert cfg.captures_dir == tmp_path / "demo" / "captures"
     assert cfg.reports_dir == tmp_path / "demo" / "reports"
     assert cfg.logs_dir == tmp_path / "demo" / "logs"
     assert cfg.path == tmp_path / "demo" / "desk.json"
     import os
-    assert os.environ["FREESCOPE_SERVICE_DIR"] == str(tmp_path / "demo" / "service")
-    assert "--fake" in os.environ["FREESCOPE_SERVICE_EXTRA_ARGS"]
+    assert os.environ["METRIDECK_SERVICE_DIR"] == str(tmp_path / "demo" / "service")
+    assert "--fake" in os.environ["METRIDECK_SERVICE_EXTRA_ARGS"]
     lib = Library(cfg.captures_dir)
     first = demo.sample(lib)
     second = demo.sample(lib)
@@ -27,11 +27,22 @@ def test_demo_isolation_and_sample(tmp_path, monkeypatch):
     assert trace.volts.max() == 2
 
 
+def test_demo_root_uses_env_or_platformdirs(tmp_path, monkeypatch):
+    monkeypatch.setenv("METRIDECK_DEMO_DIR", str(tmp_path / "custom-demo"))
+    assert demo.demo_root() == tmp_path / "custom-demo"
+    monkeypatch.delenv("METRIDECK_DEMO_DIR")
+    calls = []
+    monkeypatch.setattr(demo.platformdirs, "user_data_path",
+                        lambda *a, **kw: calls.append((a, kw)) or (tmp_path / "data" / "MetriDeck Demo"))
+    assert demo.demo_root() == tmp_path / "data" / "MetriDeck Demo"
+    assert calls == [(("MetriDeck Demo",), {"appauthor": False})]
+
+
 def test_demo_has_its_own_instrument_list(tmp_path, monkeypatch):
     """The demo never reads or writes the owner's meters: its registry lives in its own folder and already
     holds the simulated meter its service serves."""
     monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "owner" / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "owner" / "instruments.json"))
     (tmp_path / "owner").mkdir()
     (tmp_path / "owner" / "instruments.json").write_text("{}", encoding="utf-8")
     with demo.session():
@@ -51,8 +62,8 @@ def test_demo_logs_redirected(tmp_path, monkeypatch, qtbot):
 
     import os
 
-    from freescope.desk.config import DeskConfig
-    from freescope.desk.window import MainWindow
+    from metrideck.desk.config import DeskConfig
+    from metrideck.desk.window import MainWindow
     from .test_fluke_panel import StubFlukeWorker
     from .test_library_tab import write_log
     from .test_window import StubWorker
@@ -61,7 +72,7 @@ def test_demo_logs_redirected(tmp_path, monkeypatch, qtbot):
     with demo.session() as cfg:
         assert cfg.logs_dir == tmp_path / "demo" / "logs"
         assert DeskConfig.load().logs_dir == cfg.logs_dir   # what this process reads, window or CLI
-        assert os.environ["FREESCOPE_DESK_CONFIG"] == str(tmp_path / "demo" / "desk.json")  # ... and a child's
+        assert os.environ["METRIDECK_DESK_CONFIG"] == str(tmp_path / "demo" / "desk.json")  # ... and a child's
         write_log(cfg.logs_dir, "Demo log", 2)
         win = MainWindow(cfg, StubWorker(), make_fluke_worker=StubFlukeWorker)
         qtbot.addWidget(win)
@@ -75,8 +86,8 @@ def test_demo_logs_redirected(tmp_path, monkeypatch, qtbot):
 
 
 def test_demo_captures_the_simulated_meter(tmp_path, monkeypatch, qtbot):
-    """`freescope --demo` can be walked through with a meter: select it, capture it, it lands in the Library."""
-    from freescope.desk.window import MainWindow
+    """`metrideck --demo` can be walked through with a meter: select it, capture it, it lands in the Library."""
+    from metrideck.desk.window import MainWindow
 
     monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
     with demo.session() as cfg:

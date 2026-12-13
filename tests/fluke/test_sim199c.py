@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from freescope.errors import FlukeRejected
-from freescope.instruments.fluke.codec import SetupNode, build_setup, edit_setup, parse_setup
-from freescope.instruments.fluke.link import Reply
-from freescope.instruments.fluke.profiles import PROFILE_199C
-from freescope.instruments.fluke.sim199c import fake_link
+from metrideck.errors import FlukeRejected
+from metrideck.instruments.fluke.codec import SetupNode, build_setup, edit_setup, parse_setup
+from metrideck.instruments.fluke.link import Reply
+from metrideck.instruments.fluke.profiles import PROFILE_199C
+from metrideck.instruments.fluke.sim199c import fake_link
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "199c"
 
@@ -41,7 +41,7 @@ def admin_block(whole: bytes) -> bytes:
 # ---- the answers, compared with the recorded replies -----------------------------------------------------
 
 def test_fixtures_and_simulator_copies_are_identical():
-    sim_dir = Path(__file__).parents[2] / "src" / "freescope" / "instruments" / "fluke" / "sim_data" / "199c"
+    sim_dir = Path(__file__).parents[2] / "src" / "metrideck" / "instruments" / "fluke" / "sim_data" / "199c"
     names = sorted(path.name for path in _FIXTURES.glob("*.bin"))
     assert names and names == sorted(path.name for path in sim_dir.glob("*.bin"))
     for name in names:

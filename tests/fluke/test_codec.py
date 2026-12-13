@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError
-from freescope.instruments.fluke.codec import (
+from metrideck.errors import FlukeRejected, ProtocolError
+from metrideck.instruments.fluke.codec import (
     ACK_TEXT,
     ERROR_BITS,
     STATUS_BITS,
@@ -33,7 +33,7 @@ from freescope.instruments.fluke.codec import (
     status_flags,
 )
 
-SIM = files("freescope.instruments.fluke") / "sim_data/123"
+SIM = files("metrideck.instruments.fluke") / "sim_data/123"
 MANIFEST = json.loads((SIM / "manifest.json").read_text(encoding="utf-8"))
 
 

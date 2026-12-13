@@ -22,19 +22,19 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QThreadPool  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 
-from freescope.desk.add_instrument import AddInstrumentDialog  # noqa: E402
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.instruments_page import ADD_LABEL, InstrumentsPage  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
-from freescope.errors import DsoError  # noqa: E402
-from freescope.fake import FakeTransport  # noqa: E402
-from freescope.instruments import registry  # noqa: E402
-from freescope.instruments.registry import HANTEK, Found, InstrumentConfig  # noqa: E402
-from freescope.service import client as client_module  # noqa: E402
-from freescope.service import launch  # noqa: E402
-from freescope.service.client import RemoteTransport  # noqa: E402
+from metrideck.desk.add_instrument import AddInstrumentDialog  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
+from metrideck.desk.instruments_page import ADD_LABEL, InstrumentsPage  # noqa: E402
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.errors import DsoError  # noqa: E402
+from metrideck.fake import FakeTransport  # noqa: E402
+from metrideck.instruments import registry  # noqa: E402
+from metrideck.instruments.registry import HANTEK, Found, InstrumentConfig  # noqa: E402
+from metrideck.service import client as client_module  # noqa: E402
+from metrideck.service import launch  # noqa: E402
+from metrideck.service.client import RemoteTransport  # noqa: E402
 
 from service import test_slots  # noqa: E402
 from service.conftest import call, wait_until  # noqa: E402
@@ -82,13 +82,13 @@ def rig(make_service):
 @pytest.fixture(autouse=True)
 def _own_service_dir(tmp_path, monkeypatch):
     """Never the owner's running service: the endpoint file of these tests lives in this test's folder."""
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
 
 
 @pytest.fixture(autouse=True)
 def _no_job_outlives_the_test(_own_service_dir):
     """Every dialog job runs on the global pool, which no dialog waits for: wait here, before monkeypatch puts
-    the owner's FREESCOPE_SERVICE_DIR / FREESCOPE_INSTRUMENTS back (this fixture depends on the one that set
+    the owner's METRIDECK_SERVICE_DIR / METRIDECK_INSTRUMENTS back (this fixture depends on the one that set
     them, so it is torn down first). A job that outlived its test could reach the owner's running service."""
     yield
     assert QThreadPool.globalInstance().waitForDone(30_000), "a dialog job was still running 30 s after its test"
@@ -97,7 +97,7 @@ def _no_job_outlives_the_test(_own_service_dir):
 @pytest.fixture
 def registry_file(tmp_path, monkeypatch):
     """The instrument list the dialog and the page read: the Hantek, then whatever `write` puts in the file."""
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
 
     def write(*configs: InstrumentConfig) -> None:
         registry.instruments_path().write_text(json.dumps({"format": 1, "instruments": [
@@ -266,7 +266,7 @@ def test_demo_mode_switches_the_scan_off_in_the_dialog_it_opens(make_page):
 
 
 def test_the_demo_marks_its_window_so_the_dialog_cannot_scan(qtbot, tmp_path, registry_file):
-    from freescope.desk import demo
+    from metrideck.desk import demo
 
     registry_file()
     win = MainWindow(DeskConfig(path=tmp_path / "cfg.json"), StubWorker(), make_fluke_worker=StubFlukeWorker)
@@ -339,7 +339,7 @@ def test_the_closed_dialog_is_deleted_once_its_job_lands(qtbot, make_page, gated
 
 def test_closing_the_window_while_the_dialog_job_runs_does_not_wait_for_it(qtbot, tmp_path, registry_file,
                                                                           gated_add):
-    """Closing FreeScope must not wait on a dialog job either, and the job that lands afterwards may not
+    """Closing MetriDeck must not wait on a dialog job either, and the job that lands afterwards may not
     touch what has gone: its change stays saved, its dialog goes, and nothing is raised."""
     registry_file(FLUKE)
     win = MainWindow(DeskConfig(path=tmp_path / "cfg.json"), StubWorker(), make_fluke_worker=StubFlukeWorker)
@@ -449,7 +449,7 @@ def test_add_with_no_running_service_says_so(qtbot, make_page):
     page.widget.message.connect(told.append)
     press_add(page.open_add_dialog(), "COM6")
     qtbot.waitUntil(lambda: bool(told), timeout=10000)
-    assert "no freescope service is running" in told[-1].lower() and "restart" not in told[-1].lower()
+    assert "no metrideck service is running" in told[-1].lower() and "restart" not in told[-1].lower()
     assert registry.load_instruments() == [HANTEK, FLUKE]
     qtbot.waitUntil(lambda: FLUKE.id in page.panels, timeout=10000)
 
@@ -516,7 +516,7 @@ def test_the_connection_that_tells_the_service_owns_nothing(qtbot, rig, make_pag
     real_send = client_module.send_msg
 
     def send(sock, header, payload=b""):
-        if header.get("op") == "hello" and header.get("name") == "FreeScope":
+        if header.get("op") == "hello" and header.get("name") == "MetriDeck":
             hello.update(header)
         if hello:
             ops.append(header["op"])
@@ -528,13 +528,13 @@ def test_the_connection_that_tells_the_service_owns_nothing(qtbot, rig, make_pag
     wait_until(lambda: NEW.id in rig.status()["instruments"], timeout=20)
     assert "instrument" not in hello and "port" not in hello
     assert (hello["kind"], hello["share"], hello["protocol"]) == ("client", True, 2)
-    assert hello["name"] == "FreeScope"
+    assert hello["name"] == "MetriDeck"
     wait_until(lambda: ops == ["hello", "reload_instruments", "bye"], timeout=10)
 
 
 def test_closing_the_window_takes_the_add_dialog_with_it(qtbot, tmp_path, registry_file):
     """The dialog is a window of its own. Left open it would be the last window of the program, so closing
-    the FreeScope window closes it."""
+    the MetriDeck window closes it."""
     from PySide6.QtWidgets import QApplication
 
     registry_file()
@@ -588,7 +588,7 @@ def test_a_scan_that_finds_nothing_says_so(qtbot, registry_file):
 
 def test_a_scan_that_cannot_run_is_explained(qtbot, registry_file):
     def scan(**kw):
-        raise DsoError("COM6 cannot be opened while the FreeScope service owns it")
+        raise DsoError("COM6 cannot be opened while the MetriDeck service owns it")
 
     told: list[str] = []
     dialog = build_dialog(qtbot, scan=scan, list_ports=lambda: [])
@@ -647,7 +647,7 @@ def test_removing_an_instrument_with_no_service_running_still_removes_it(qtbot, 
     dialog.select_configured(FLUKE.id)
     dialog.remove_button.click()
     qtbot.waitUntil(lambda: bool(told), timeout=10000)
-    assert "no freescope service is running" in told[-1].lower() and "restart" not in told[-1].lower()
+    assert "no metrideck service is running" in told[-1].lower() and "restart" not in told[-1].lower()
     assert registry.load_instruments() == [HANTEK]
     qtbot.waitUntil(lambda: FLUKE.id not in page.panels, timeout=10000)
     assert "shutdown" in page.workers[0].calls
@@ -686,9 +686,9 @@ def test_remove_during_transfer(qtbot, rig, make_page, tmp_path):
 # ---- the demo's own service (G7) ---------------------------------------------------------------------
 
 def test_the_demo_service_really_reloads_its_instruments(qtbot, tmp_path, monkeypatch):
-    """`freescope --demo` has an in-process service. It reads the demo's own instrument list on a reload, so
+    """`metrideck --demo` has an in-process service. It reads the demo's own instrument list on a reload, so
     Add in the demo shows a new meter at once instead of only after a restart."""
-    from freescope.desk import demo
+    from metrideck.desk import demo
 
     monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
     with demo.session():
@@ -698,7 +698,7 @@ def test_the_demo_service_really_reloads_its_instruments(qtbot, tmp_path, monkey
         dialog.change_finished.connect(told.append)
         press_add(dialog, "COM6")
         qtbot.waitUntil(lambda: bool(told), timeout=20000)
-        assert "restart" not in told[-1].lower() and "no freescope service is running" not in told[-1].lower()
+        assert "restart" not in told[-1].lower() and "no metrideck service is running" not in told[-1].lower()
         live = launch.fetch_status(launch.find_service(), protocol=2)
         assert live["instruments"]["fluke123-2"]["port"] == "COM6"    # its simulated meter, a new slot
         assert registry.load_instruments()[-1] == InstrumentConfig("fluke123-2", "fluke123", "COM6")
@@ -706,16 +706,16 @@ def test_the_demo_service_really_reloads_its_instruments(qtbot, tmp_path, monkey
 
 
 def test_the_demo_service_reads_the_list_it_started_with(tmp_path, monkeypatch):
-    """The demo reloads the list `configure` wrote it, not wherever `FREESCOPE_INSTRUMENTS` points when the
+    """The demo reloads the list `configure` wrote it, not wherever `METRIDECK_INSTRUMENTS` points when the
     reload happens: that environment belongs to whoever set it last (another program, or a later test)."""
-    from freescope.desk import demo
+    from metrideck.desk import demo
 
     monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
     with demo.session():
-        monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "somewhere_else.json"))
+        monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "somewhere_else.json"))
         endpoint = launch.find_service()
         assert endpoint is not None
-        connection = RemoteTransport.connect(endpoint, kind="client", share=True, protocol=2, name="FreeScope")
+        connection = RemoteTransport.connect(endpoint, kind="client", share=True, protocol=2, name="MetriDeck")
         try:
             connection.reload_instruments()
         finally:

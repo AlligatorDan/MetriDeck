@@ -1,20 +1,21 @@
 """Build and/or verify Windows release artifacts (sdist + wheel) in clean environments outside the checkout.
 
 Checks performed:
-1. Inspects both .whl and .tar.gz for required packaged runtime resources (freescope.ico, help.html)
-   and entry points (freescope-cli, freescope-service, freescope-gui, freescope, pytest11).
+1. Inspects both .whl and .tar.gz for required packaged runtime resources (metrideck.ico, help.html)
+   and entry points (metrideck, metrideck-gui, pytest11).
 2. Rebuilds a wheel from the sdist in an isolated temp directory and verifies its resources too.
 3. Installs the wheel (CLI-only, no PySide6) into a clean venv outside the checkout, verifies package
-   import location, simulated CLI capture, offline find/stats/spectrum, isolated freescope-service start/
-   status/client/stop, and the installed pytest `scope` fixture.
+   import location, simulated CLI capture, offline find/stats/spectrum, isolated `metrideck service`
+   start/status/client/stop, and the installed pytest `scope` fixture.
 4. Installs the wheel with `[gui]` into a second independent clean venv outside the checkout,
-   verifies `freescope` / `freescope-gui` launchers, packaged resources, offscreen demo workflow
+   verifies `metrideck` / `metrideck-gui` launchers, packaged resources, offscreen demo workflow
    (capture, glitch sample, pulse analysis, Excel export), installed Help -> User guide dialog,
-   Help -> Copy diagnostics, and isolated freescope-service.
+   Help -> Copy diagnostics, and isolated `metrideck service`.
 """
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import os
 import shutil
@@ -28,11 +29,11 @@ import zipfile
 from pathlib import Path
 
 REQUIRED_RESOURCES = (
-    "freescope/desk/freescope.ico",
-    "freescope/desk/help.html",
+    "metrideck/desk/metrideck.ico",
+    "metrideck/desk/help.html",
 )
-REQUIRED_SCRIPTS = ("freescope-cli", "freescope-service")
-REQUIRED_GUI_SCRIPTS = ("freescope-gui", "freescope")
+REQUIRED_SCRIPTS = ("metrideck",)
+REQUIRED_GUI_SCRIPTS = ("metrideck-gui",)
 
 
 def _run(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -62,12 +63,14 @@ def _isolated_env(sandbox: Path) -> dict[str, str]:
         p.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
-    env.pop("FREESCOPE_SERVICE_EXTRA_ARGS", None)
+    env.pop("METRIDECK_SERVICE_EXTRA_ARGS", None)
     env["LOCALAPPDATA"] = str(local_app)
     env["APPDATA"] = str(roaming_app)
     env["USERPROFILE"] = str(user_profile)
-    env["FREESCOPE_SERVICE_DIR"] = str(svc_dir)
-    env["FREESCOPE_DESK_CONFIG"] = str(roaming_app / "freescope" / "freescope.json")
+    env["METRIDECK_SERVICE_DIR"] = str(svc_dir)
+    env["METRIDECK_DESK_CONFIG"] = str(roaming_app / "MetriDeck" / "metrideck.json")
+    env["METRIDECK_INSTRUMENTS"] = str(roaming_app / "MetriDeck" / "instruments.json")
+    env["METRIDECK_DEMO_DIR"] = str(local_app / "MetriDeck Demo")
     env["QT_QPA_PLATFORM"] = "offscreen"
     return env
 
@@ -89,17 +92,26 @@ def _inspect_wheel(wheel: Path) -> None:
         if not ep_candidates:
             raise AssertionError(f"Wheel {wheel.name} is missing entry_points.txt")
         ep_text = zf.read(ep_candidates[0]).decode("utf-8")
-        for token in (*REQUIRED_SCRIPTS, *REQUIRED_GUI_SCRIPTS, "pytest11"):
-            if token not in ep_text:
-                raise AssertionError(f"Wheel {wheel.name} entry_points.txt missing {token!r}")
+        # Note: setuptools omits empty entry-point groups (such as metrideck.drivers) from entry_points.txt.
+        ep = configparser.ConfigParser()
+        ep.read_string(ep_text)
+        console_scripts = set(ep["console_scripts"]) if ep.has_section("console_scripts") else set()
+        gui_scripts = set(ep["gui_scripts"]) if ep.has_section("gui_scripts") else set()
+        pytest11 = set(ep["pytest11"]) if ep.has_section("pytest11") else set()
+        if console_scripts != set(REQUIRED_SCRIPTS):
+            raise AssertionError(f"Wheel {wheel.name} console_scripts={sorted(console_scripts)}, expected {list(REQUIRED_SCRIPTS)}")
+        if gui_scripts != set(REQUIRED_GUI_SCRIPTS):
+            raise AssertionError(f"Wheel {wheel.name} gui_scripts={sorted(gui_scripts)}, expected {list(REQUIRED_GUI_SCRIPTS)}")
+        if pytest11 != {"metrideck"}:
+            raise AssertionError(f"Wheel {wheel.name} pytest11={sorted(pytest11)}, expected ['metrideck']")
     print(f"[ok] wheel contents verified: {wheel.name}")
 
 
 def _inspect_sdist(sdist: Path) -> None:
     with tarfile.open(sdist, "r:gz") as tf:
         names = tf.getnames()
-    for suffix in ("/pyproject.toml", "/README.md", "/LICENSE", "/NOTICE", "/src/freescope/desk/freescope.ico",
-                   "/src/freescope/desk/help.html"):
+    for suffix in ("/pyproject.toml", "/README.md", "/LICENSE", "/NOTICE", "/src/metrideck/desk/metrideck.ico",
+                   "/src/metrideck/desk/help.html"):
         if not any(n.endswith(suffix) for n in names):
             raise AssertionError(f"sdist {sdist.name} is missing {suffix}")
     print(f"[ok] sdist contents verified: {sdist.name} ({len(names)} entries)")
@@ -132,10 +144,9 @@ def _install_into_venv(py: Path, specs: list[str], *, cwd: Path, env: dict[str, 
 
 
 def _exercise_isolated_service(scripts_dir: Path, *, workdir: Path, env: dict[str, str], label: str) -> None:
-    dso_service = scripts_dir / ("freescope-service.exe" if os.name == "nt" else "freescope-service")
-    dso_cli = scripts_dir / ("freescope-cli.exe" if os.name == "nt" else "freescope-cli")
+    cli = scripts_dir / ("metrideck.exe" if os.name == "nt" else "metrideck")
     proc = subprocess.Popen(
-        [str(dso_service), "--fake", "--no-tray", "--idle-minutes", "1"],
+        [str(cli), "service", "--fake", "--no-tray", "--idle-minutes", "1"],
         cwd=str(workdir),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -149,34 +160,34 @@ def _exercise_isolated_service(scripts_dir: Path, *, workdir: Path, env: dict[st
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 out, err = proc.communicate(timeout=5)
-                raise RuntimeError(f"freescope-service exited early ({proc.returncode}):\n{out}\n{err}")
-            st = _run([str(dso_service), "--status"], cwd=workdir, env=env, check=False)
+                raise RuntimeError(f"metrideck service exited early ({proc.returncode}):\n{out}\n{err}")
+            st = _run([str(cli), "service", "--status"], cwd=workdir, env=env, check=False)
             if st.returncode == 0:
                 status_data = json.loads(st.stdout)
                 break
             time.sleep(0.2)
         if status_data is None:
-            raise TimeoutError("freescope-service did not report ready within 15 s")
+            raise TimeoutError("metrideck service did not report ready within 15 s")
 
-        # Exercise CLI talking to the isolated fake service (without --fake on `freescope-cli`)
-        info = _run([str(dso_cli), "--json", "info"], cwd=workdir, env=env)
+        # Exercise CLI talking to the isolated fake service (without --fake on `metrideck`)
+        info = _run([str(cli), "--json", "info"], cwd=workdir, env=env)
         payload = json.loads(info.stdout)
         model = payload.get("identity", {}).get("model") or payload.get("model")
         if model != "DSO2D15":
-            raise AssertionError(f"Unexpected `freescope-cli --json info` payload via service: {payload}")
+            raise AssertionError(f"Unexpected `metrideck --json info` payload via service: {payload}")
 
-        _run([str(dso_service), "--stop"], cwd=workdir, env=env)
+        _run([str(cli), "service", "--stop"], cwd=workdir, env=env)
         proc.wait(timeout=15)
         if proc.returncode != 0:
-            raise AssertionError(f"freescope-service exited with {proc.returncode} after --stop")
+            raise AssertionError(f"metrideck service exited with {proc.returncode} after --stop")
     finally:
         if proc.poll() is None:
-            _run([str(dso_service), "--stop", "--force"], cwd=workdir, env=env, check=False)
+            _run([str(cli), "service", "--stop", "--force"], cwd=workdir, env=env, check=False)
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-    print(f"[ok] {label}: isolated freescope-service start, status, CLI query, and stop passed")
+    print(f"[ok] {label}: isolated metrideck service start, status, CLI query, and stop passed")
 
 
 def _smoke_cli_only(wheel: Path, repo_root: Path, temp_root: Path, *, pip_args: list[str]) -> None:
@@ -189,12 +200,15 @@ def _smoke_cli_only(wheel: Path, repo_root: Path, temp_root: Path, *, pip_args: 
     py = _make_venv(venv_dir)
     _install_into_venv(py, [str(wheel), "pytest>=8"], cwd=workdir, env=env, pip_args=pip_args)
     scripts = _venv_scripts(venv_dir)
-    cli = scripts / ("freescope-cli.exe" if os.name == "nt" else "freescope-cli")
+    cli = scripts / ("metrideck.exe" if os.name == "nt" else "metrideck")
 
-    # 1. Verify import path is inside the clean venv (outside repo checkout) and PySide6 is absent
+    # 1. Verify import path is inside the clean venv (outside repo checkout), PySide6 is absent,
+    #    and headless report dependencies import without PySide6.
     check_import = f"""
-import importlib.util, pathlib, freescope
-pkg = pathlib.Path(freescope.__file__).resolve()
+import importlib.util, pathlib, metrideck
+import xlsxwriter, platformdirs
+import metrideck.desk.report
+pkg = pathlib.Path(metrideck.__file__).resolve()
 repo = pathlib.Path({str(repo_root)!r}).resolve()
 venv_dir = pathlib.Path({str(venv_dir)!r}).resolve()
 assert venv_dir in pkg.parents, f"Expected package inside venv, got {{pkg}}"
@@ -204,10 +218,22 @@ print("import ok:", pkg)
 """
     _run([str(py), "-c", check_import], cwd=workdir, env=env)
 
-    # 2. Simulated CLI info + capture + offline analysis (find, stats, spectrum)
-    info = _run([str(cli), "--json", "--fake", "info"], cwd=workdir, env=env)
-    info_json = json.loads(info.stdout)
-    assert info_json["identity"]["model"] == "DSO2D15"
+    # 2. Simulated CLI info + `metrideck --demo` refusal without GUI extras + capture + offline analysis
+    for info_cmd in ([str(cli), "--json", "--fake", "info"], [str(py), "-m", "metrideck", "--json", "--fake", "info"]):
+        info = _run(info_cmd, cwd=workdir, env=env)
+        info_json = json.loads(info.stdout)
+        assert info_json["identity"]["model"] == "DSO2D15"
+
+    demo_dir = Path(env["METRIDECK_DEMO_DIR"])
+    demo_res = _run([str(cli), "--demo"], cwd=workdir, env=env, check=False)
+    assert demo_res.returncode == 2, (
+        f"Expected exit 2 for `metrideck --demo` in CLI-only venv, got {demo_res.returncode}: {demo_res.stderr}"
+    )
+    assert "metrideck[gui]" in demo_res.stderr, f"Expected `metrideck[gui]` hint in stderr: {demo_res.stderr}"
+    assert "Traceback" not in demo_res.stderr, f"Unexpected traceback in stderr: {demo_res.stderr}"
+    assert not demo_dir.exists() or not any(demo_dir.iterdir()), (
+        f"METRIDECK_DEMO_DIR must remain empty when GUI extras are absent: {demo_dir}"
+    )
 
     npz_path = workdir / "sim_capture.npz"
     csv_path = workdir / "sim_capture.csv"
@@ -215,7 +241,7 @@ print("import ok:", pkg)
     assert npz_path.is_file() and csv_path.is_file()
 
     verify_npz = f"""
-from freescope import Capture
+from metrideck import Capture
 cap = Capture.load({str(npz_path)!r})
 assert cap.fresh is True, f"Expected fresh=True, got {{cap.fresh!r}}"
 assert cap.ch1 is not None and len(cap.ch1.volts) > 0
@@ -248,7 +274,7 @@ assert cap.ch1 is not None and len(cap.ch1.volts) > 0
         encoding="utf-8",
     )
     _run(
-        [str(py), "-m", "pytest", str(test_file), "-v", "--freescope-fake", "--freescope-artifacts", str(workdir / "artifacts")],
+        [str(py), "-m", "pytest", str(test_file), "-v", "--metrideck-fake", "--metrideck-artifacts", str(workdir / "artifacts")],
         cwd=workdir,
         env=env,
     )
@@ -266,12 +292,14 @@ def _smoke_desktop_extra(wheel: Path, repo_root: Path, temp_root: Path, *, pip_a
     _install_into_venv(py, [f"{wheel}[gui]"], cwd=workdir, env=env, pip_args=pip_args)
     scripts = _venv_scripts(venv_dir)
 
-    for exe in ("freescope.exe", "freescope-gui.exe", "freescope-cli.exe", "freescope-service.exe"):
-        if os.name == "nt" and not (scripts / exe).is_file():
-            raise AssertionError(f"Expected launcher script missing in desktop venv: {scripts / exe}")
+    if os.name == "nt":
+        for exe in ("metrideck.exe", "metrideck-gui.exe"):
+            if not (scripts / exe).is_file():
+                raise AssertionError(f"Expected launcher script missing in desktop venv: {scripts / exe}")
 
-    # Launcher CLI help check
-    _run([str(py), "-m", "freescope.desk", "--help"], cwd=workdir, env=env)
+    # Launcher CLI help checks
+    _run([str(py), "-m", "metrideck.desk", "--help"], cwd=workdir, env=env)
+    _run([str(py), "-m", "metrideck", "--help"], cwd=workdir, env=env)
 
     # Full offscreen desktop demo + packaged Help + Copy diagnostics + Excel report check
     desktop_script = f"""
@@ -279,18 +307,18 @@ import importlib.resources, pathlib, time, zipfile
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QApplication, QPushButton, QTextBrowser
 
-import freescope
-from freescope.desk import launch, window
+import metrideck
+from metrideck.desk import launch, window
 
-pkg = pathlib.Path(freescope.__file__).resolve()
+pkg = pathlib.Path(metrideck.__file__).resolve()
 repo = pathlib.Path({str(repo_root)!r}).resolve()
 venv_dir = pathlib.Path({str(venv_dir)!r}).resolve()
 assert venv_dir in pkg.parents, f"Expected package inside venv, got {{pkg}}"
 assert repo not in pkg.parents, f"Package leaked from checkout: {{pkg}}"
 
 # Verify packaged resources exist via importlib.resources
-desk_res = importlib.resources.files("freescope.desk")
-assert desk_res.joinpath("freescope.ico").is_file()
+desk_res = importlib.resources.files("metrideck.desk")
+assert desk_res.joinpath("metrideck.ico").is_file()
 assert desk_res.joinpath("help.html").is_file()
 assert window._help_file_path().is_file()
 
@@ -314,7 +342,7 @@ def exercise(win):
             browser = dlg.findChild(QTextBrowser)
             assert browser is not None
             guide = browser.toPlainText()
-            assert "freescope --demo" in guide
+            assert "metrideck --demo" in guide
             assert "WinUSB" in guide
             assert "Copy diagnostics" in guide
             assert "Rollback WinUSB driver" in guide
@@ -325,7 +353,7 @@ def exercise(win):
         spin_until(lambda: win.desk_status.text() == "Free", "simulator connection")
         win.copy_diagnostics()
         diag = QApplication.clipboard().text()
-        assert "FreeScope version:" in diag
+        assert "MetriDeck version:" in diag
         assert "Connection: available" in diag
         assert str(venv_dir) not in diag
         assert "FAKE0001" not in diag
@@ -347,7 +375,7 @@ def exercise(win):
         sample = win.current_record
         assert sample is not None and sample.name == "Demo glitch"
         spin_until(lambda: analyse.run_button.isEnabled() and analyse._rec is not None
-                   and analyse._rec.npz == sample.npz, "glitch sample to load")
+                   and analyse._rec.npz == sample.npz and not win.lister.busy(), "glitch sample to load")
         analyse.select_tool("events")
         analyse.kind_combo.setCurrentIndex(analyse.kind_combo.findData("pulses"))
         analyse.fields["pulses"]["width_lt"].setText("20u")
@@ -384,13 +412,13 @@ class SmokeWindow(window.MainWindow):
         QTimer.singleShot(0, lambda: exercise(self))
 
 window.MainWindow = SmokeWindow
-assert launch.main(["freescope", "--demo"]) == 0
+assert launch.main(["metrideck", "--demo"]) == 0
 if errors:
     raise errors[0]
 print("desktop demo + installed help + report export ok")
 """
     _run([str(py), "-c", desktop_script], cwd=workdir, env=env)
-    print("[ok] desktop-gui: installed FreeScope demo, Help guide, diagnostics, and Excel export passed")
+    print("[ok] desktop-gui: installed MetriDeck demo, Help guide, diagnostics, and Excel export passed")
 
     _exercise_isolated_service(scripts, workdir=workdir, env=env, label="desktop-gui")
 
@@ -421,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     _inspect_wheel(wheel)
     _inspect_sdist(sdist)
 
-    with tempfile.TemporaryDirectory(prefix="hantek-release-verify-") as td:
+    with tempfile.TemporaryDirectory(prefix="metrideck-release-verify-") as td:
         temp_root = Path(td)
         rebuilt_dir = temp_root / "from_sdist"
         rebuilt_dir.mkdir()

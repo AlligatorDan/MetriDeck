@@ -5,9 +5,9 @@ import queue
 
 import pytest
 
-from freescope.errors import DsoError, Preempted
-from freescope.scope import Scope
-from freescope.service.client import RemoteTransport
+from metrideck.errors import DsoError, Preempted
+from metrideck.scope import Scope
+from metrideck.service.client import RemoteTransport
 
 from .conftest import call, connect, raw_client
 from .test_server import _packet, _query
@@ -72,7 +72,7 @@ def test_subscriber_is_not_a_client(fake_service):
 
 
 def test_subscribe_bad_token_and_unknown_client(fake_service):
-    from freescope.service.endpoint import Endpoint
+    from metrideck.service.endpoint import Endpoint
     _, _, ep = fake_service
     s = connect(ep)
     reply, _ = call(s, {"op": "subscribe", "token": "nope", "client_id": None})
@@ -110,7 +110,7 @@ def _slow_registration(monkeypatch, delay=0.3):
     """The hub takes `delay` seconds to register a subscriber (a loaded machine), so a subscribe that is
     acknowledged before it registers is caught every time."""
     import time
-    from freescope.service.events import EventHub
+    from metrideck.service.events import EventHub
     real = EventHub.add
 
     def slow(self, sub):
@@ -141,7 +141,7 @@ def test_subscribe_ok_is_the_first_message_on_the_wire(fake_service, monkeypatch
     s = connect(ep)
     try:
         s.settimeout(3)
-        from freescope.service.protocol import recv_msg, send_msg
+        from metrideck.service.protocol import recv_msg, send_msg
         send_msg(s, {"op": "subscribe", "token": ep.token, "client_id": None})
         first, _ = recv_msg(s)
         second, _ = recv_msg(s)
@@ -154,7 +154,7 @@ def test_subscribe_ok_is_the_first_message_on_the_wire(fake_service, monkeypatch
 def test_subscriber_is_unregistered_when_its_ok_cannot_be_sent(fake_service, monkeypatch):
     import socket
     import threading
-    from freescope.service.server import _Conn
+    from metrideck.service.server import _Conn
     service, _, ep = fake_service
 
     def broken(self, header, payload=b""):
@@ -177,8 +177,8 @@ def test_subscriber_is_unregistered_when_its_thread_cannot_start(fake_service, m
     """M1: a sender thread that fails to start must not leave the subscriber registered in the hub."""
     import socket
     import threading
-    from freescope.service.events import Subscriber
-    from freescope.service.server import _Conn
+    from metrideck.service.events import Subscriber
+    from metrideck.service.server import _Conn
     service, _, ep = fake_service
 
     def broken_start(self):
@@ -279,7 +279,7 @@ def test_only_gui_may_override(clients):
     make, _, _ = clients
     a = make(name="A")
     b = make(name="B", share=True)
-    with pytest.raises(DsoError, match="only FreeScope can override"):
+    with pytest.raises(DsoError, match="only MetriDeck can override"):
         b.override()
     assert a.query("*IDN?")                          # A is untouched
 
@@ -319,8 +319,8 @@ def test_override_hands_the_scope_to_the_overrider(fake_service):
 def test_late_subscriber_after_stop_is_closed(fake_service):
     import socket
     import threading
-    from freescope.service.protocol import recv_msg
-    from freescope.service.server import _Conn
+    from metrideck.service.protocol import recv_msg
+    from metrideck.service.server import _Conn
     service, _, ep = fake_service
     service.stop()
     a, b = socket.socketpair()

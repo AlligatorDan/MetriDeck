@@ -1,19 +1,19 @@
-"""Two instruments at once through the real FreeScope service: the DSO2D15 and a Fluke 123. The whole file is
-skipped unless FREESCOPE_FLUKE_PORT names the meter's port, and like every hardware test it is deselected by
+"""Two instruments at once through the real MetriDeck service: the DSO2D15 and a Fluke 123. The whole file is
+skipped unless METRIDECK_FLUKE_PORT names the meter's port, and like every hardware test it is deselected by
 default.
 
 Bench wiring (assumed): the standard bench of the other Hantek hardware tests, with CH1 on the scope's
 1 kHz reference and CH2 on its built-in generator output, plus the generator output also to the Fluke 123's
 input A (input B may stay on the 1 kHz reference; it is not read). The meter's optical cable is on
-FREESCOPE_FLUKE_PORT, as in docs/hardware-notes.md (Fluke 123 section). CH2's probe setting is left as it is:
+METRIDECK_FLUKE_PORT, as in docs/hardware-notes.md (Fluke 123 section). CH2's probe setting is left as it is:
 a probe setting that does not match the cable only scales the trace, and only its frequency is checked.
 On the meter:
 scope mode, A on, manual ranging, A about 200-500 mV/div, timebase 0.5 ms/div (any setting from 0.1 to
-5 ms/div works), not on HOLD. Close FreeScope and any other program using either instrument.
+5 ms/div works), not on HOLD. Close MetriDeck and any other program using either instrument.
 
 Run:
-    freescope-cli instruments add fluke123 COM6          (once)
-    $env:FREESCOPE_FLUKE_PORT="COM6"; python -m pytest -m hardware tests/hardware/test_service_fluke_hw.py -v
+    metrideck instruments add fluke123 COM6          (once)
+    $env:METRIDECK_FLUKE_PORT="COM6"; python -m pytest -m hardware tests/hardware/test_service_fluke_hw.py -v
 """
 import math
 import os
@@ -22,13 +22,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError
-from freescope.instruments.registry import load_instruments, normalize_port
-from freescope.service import launch
+from metrideck.errors import FlukeRejected, ProtocolError
+from metrideck.instruments.registry import load_instruments, normalize_port
+from metrideck.service import launch
 
-PORT = os.environ.get("FREESCOPE_FLUKE_PORT")
+PORT = os.environ.get("METRIDECK_FLUKE_PORT")
 if not PORT:
-    pytest.skip("set FREESCOPE_FLUKE_PORT (for example COM6) to run the two-instrument bench test",
+    pytest.skip("set METRIDECK_FLUKE_PORT (for example COM6) to run the two-instrument bench test",
                 allow_module_level=True)
 
 pytestmark = pytest.mark.hardware
@@ -107,12 +107,12 @@ def test_hw_two_instruments_at_once(request, instrument):
     changed, and `preserved()` restores them, generator included. The meter is only read. Closing its connection at the end of the run lets the service close the port (30 s later), which
     leaves the meter at 1200 baud.
     """
-    if request.config.getoption("--freescope-fake") or request.config.getoption("--freescope-direct"):
-        pytest.skip("this test is about the real service: run it without --freescope-fake and --freescope-direct")
+    if request.config.getoption("--metrideck-fake") or request.config.getoption("--metrideck-direct"):
+        pytest.skip("this test is about the real service: run it without --metrideck-fake and --metrideck-direct")
     port = normalize_port(PORT)
     ident = next((c.id for c in load_instruments() if c.port == port), None)
     if ident is None:
-        pytest.skip(f"no configured meter on {port}: run `freescope-cli instruments add fluke123 {port}` first")
+        pytest.skip(f"no configured meter on {port}: run `metrideck instruments add fluke123 {port}` first")
 
     scope = instrument("hantek")
     with scope.preserved():

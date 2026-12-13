@@ -8,15 +8,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from freescope.desk import worker as worker_mod  # noqa: E402
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
-from freescope.desk.worker import ScopeWorker  # noqa: E402
-from freescope.errors import DsoError, ScopeNotFound  # noqa: E402
-from freescope.scope import Scope  # noqa: E402
-from freescope.service import launch  # noqa: E402
-from freescope.service.client import RemoteTransport  # noqa: E402
-from freescope.transport import VisaTransport  # noqa: E402
+from metrideck.desk import worker as worker_mod  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.desk.worker import ScopeWorker  # noqa: E402
+from metrideck.errors import DsoError, ScopeNotFound  # noqa: E402
+from metrideck.scope import Scope  # noqa: E402
+from metrideck.service import launch  # noqa: E402
+from metrideck.service.client import RemoteTransport  # noqa: E402
+from metrideck.transport import VisaTransport  # noqa: E402
 
 
 def _no_usb(*a, **k):
@@ -119,7 +119,7 @@ def test_capture_ends_even_when_the_outage_is_not_reported_again(qtbot, win, mon
 
 
 def test_replugged_scope_recovers_on_the_next_capture(qtbot, win, monkeypatch):
-    """Another program saw the scope unplugged (the service marks USB as failed); after a replug FreeScope's
+    """Another program saw the scope unplugged (the service marks USB as failed); after a replug MetriDeck's
     Capture stays usable and its next capture reconnects and succeeds."""
     w, reads, fake, ep, service = win
     unplugged = {"on": True}
@@ -130,7 +130,7 @@ def test_replugged_scope_recovers_on_the_next_capture(qtbot, win, monkeypatch):
             raise ScopeNotFound("scope unplugged")
         return real_query(self, cmd, *a, **k)
     monkeypatch.setattr(type(fake), "query", query)
-    other = RemoteTransport.connect(ep, name="freescope-cli find", pid=555)
+    other = RemoteTransport.connect(ep, name="metrideck find", pid=555)
     with pytest.raises(ScopeNotFound):
         other.query("*IDN?")
     other.close()

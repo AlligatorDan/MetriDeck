@@ -10,10 +10,10 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
-from freescope.desk import report_tab as rt  # noqa: E402
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.report import SECTIONS  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
+from metrideck.desk import report_tab as rt  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.report import SECTIONS  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402
@@ -268,7 +268,7 @@ def test_whole_group_excludes_a_row_whose_group_is_only_a_hint(rig):
     still takes only the group's real members, and a same-name replacement a fingerprint rejects is no hint."""
     from dataclasses import replace as _replace
 
-    from freescope.desk.library import capture_fingerprint
+    from metrideck.desk.library import capture_fingerprint
 
     library = rig.win.library
     member = library.save_capture(make_capture(), name="scope member", settings={}, group=GROUP)

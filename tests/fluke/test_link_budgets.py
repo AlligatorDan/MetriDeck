@@ -8,11 +8,11 @@ import time
 
 import pytest
 
-from freescope.errors import ScopeTimeout
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke import remote
-from freescope.instruments.fluke.link import Reply, SerialLink, worst_case_s
-from freescope.instruments.fluke.sim123 import FakeFluke123Port
+from metrideck.errors import ScopeTimeout
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke import remote
+from metrideck.instruments.fluke.link import Reply, SerialLink, worst_case_s
+from metrideck.instruments.fluke.sim123 import FakeFluke123Port
 
 from . import test_link
 

@@ -1,10 +1,12 @@
 # Lessons from automating the DSO2D15
 
+> **MetriDeck** electronics test instrumentation notes — lessons from automating oscilloscopes and bench hardware.
+
 These observations come from one Hantek DSO2D15 running firmware `3.0.0(230831.00)`. For command behavior, measured transfer times, and results that remain uncertain, see the [hardware quirks reference](hardware-notes.md).
 
 ## Verify settings by reading them back
 
-A successful USB write can leave the previous value in place. An unsupported timebase step, for example, can be silently ignored. FreeScope validates known ranges, reads settings back, and retries when appropriate. In automated tests, check the applied configuration before interpreting an out-of-range measurement as a board failure.
+A successful USB write can leave the previous value in place. An unsupported timebase step, for example, can be silently ignored. MetriDeck validates known ranges, reads settings back, and retries when appropriate. In automated tests, check the applied configuration before interpreting an out-of-range measurement as a board failure.
 
 ## Tell a fresh acquisition from a frozen frame
 
@@ -16,7 +18,7 @@ The scope's reported sample rate can lag a timebase or depth change. Use the sam
 
 ## Budget time for cancellation as well as transfer
 
-On the tested unit, deep transfers averaged roughly 26 kB/s. A 400,000-point capture on two channels took about 30 seconds. Cancelling an active transfer can leave a cursor on the instrument, so FreeScope may continue reading to finish recovery before the next acquisition. Wait for recovery to finish. Reopening USB did not reliably clear an abandoned transfer in bench testing.
+On the tested unit, deep transfers averaged roughly 26 kB/s. A 400,000-point capture on two channels took about 30 seconds. Cancelling an active transfer can leave a cursor on the instrument, so MetriDeck may continue reading to finish recovery before the next acquisition. Wait for recovery to finish. Reopening USB did not reliably clear an abandoned transfer in bench testing.
 
 ## Share the instrument through the scope service
 

@@ -3,7 +3,7 @@
 Hand-encoded `QW` replies for a Fluke 190 Series II, built byte by byte from Appendix F ("Waveform
 Data", pages 66-68) and the field widths of the syntax conventions (page 12) of the *Remote control
 and programming reference for the FLUKE 190 family of ScopeMeter test tools* (2012). They were not
-produced by `freescope.instruments.fluke.codec`, so the codec is tested against the manual rather
+produced by `metrideck.instruments.fluke.codec`, so the codec is tested against the manual rather
 than against itself.
 
 Both files are one whole reply: what follows the `0<cr>` acknowledge.
@@ -78,7 +78,7 @@ maximum, average (pp. 68, 76).
 
 Step 3 is the invalid marker: a step the meter has not filled.
 
-The order of the three values inside a step is not something FreeScope has to guess right: `trend()`
+The order of the three values inside a step is not something MetriDeck has to guess right: `trend()`
 takes a step's minimum and maximum as its smallest and largest value, and an average always lies
 between them, so the same numbers come out either way. The reference is not consistent about the
 order - Appendix F names the combination "Min/Max/Average trace samples" and Appendix G's own

@@ -3,12 +3,12 @@ import contextlib
 
 import pytest
 
-from freescope.datalog.sources import FlukeSource, HantekSource, capture_available
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import parse_setup
-from freescope.instruments.fluke.setup_map_123 import active_channels
-from freescope.scope import Scope
-from freescope.waveform import Capture
+from metrideck.datalog.sources import FlukeSource, HantekSource, capture_available
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.fluke.codec import parse_setup
+from metrideck.instruments.fluke.setup_map_123 import active_channels
+from metrideck.scope import Scope
+from metrideck.waveform import Capture
 
 NO_READING = "no reading (meter shows none or the field is not displayed)"
 
@@ -45,7 +45,7 @@ def scope():
 # ---- the one active-channels rule --------------------------------------------------------------------------
 
 def test_active_channels_is_one_rule():
-    from freescope.desk import fluke_worker
+    from metrideck.desk import fluke_worker
     assert fluke_worker.active_channels is active_channels
     assert active_channels({"A": "on", "B": "on"}) == "AB"
     assert active_channels({"A": "on", "B": "off"}) == "A"

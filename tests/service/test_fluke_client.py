@@ -17,18 +17,18 @@ from types import SimpleNamespace
 import pytest
 from numpy.testing import assert_array_equal, assert_equal  # loading it starts a subprocess
 
-from freescope.errors import DsoError, FlukeRejected, ScopeBusy, ScopeTimeout
-from freescope.instruments.fluke import Fluke123, remote
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke.link import Reply, SerialLink, worst_case_s
-from freescope.instruments.fluke.remote import ServiceFlukeLink
-from freescope.instruments.fluke.sim123 import fake_link
-from freescope.service import client as client_module
-from freescope.service import launch
-from freescope.service import protocol as protocol_module
-from freescope.service.client import RemoteTransport
-from freescope.service.endpoint import Endpoint, remove_endpoint, write_endpoint
-from freescope.service.protocol import recv_msg, send_msg
+from metrideck.errors import DsoError, FlukeRejected, ScopeBusy, ScopeTimeout
+from metrideck.instruments.fluke import Fluke123, remote
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke.link import Reply, SerialLink, worst_case_s
+from metrideck.instruments.fluke.remote import ServiceFlukeLink
+from metrideck.instruments.fluke.sim123 import fake_link
+from metrideck.service import client as client_module
+from metrideck.service import launch
+from metrideck.service import protocol as protocol_module
+from metrideck.service.client import RemoteTransport
+from metrideck.service.endpoint import Endpoint, remove_endpoint, write_endpoint
+from metrideck.service.protocol import recv_msg, send_msg
 
 from . import test_slots
 from .conftest import connect, wait_until
@@ -36,15 +36,15 @@ from .test_slots import Bg, expected_setup_after_123_ps, holder_name, names
 
 rig, no_link_pauses = test_slots.rig, test_slots.no_link_pauses      # its fixtures, the second autouse
 
-OLD_SERVICE = ("the running FreeScope service is older than this FreeScope; restart it "
-               "(freescope-service --stop)")
+OLD_SERVICE = ("the running MetriDeck service is older than this MetriDeck; restart it "
+               "(metrideck service --stop)")
 H_PUBLIC = {"id": 1, "name": "H", "pid": 99, "kind": "client", "share": False}
 
 
 @pytest.fixture(autouse=True)
 def never_the_real_service(tmp_path, monkeypatch):
     """No test here may find the user's own service, or start one."""
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
 
     def popen(*args, **kwargs):
         raise AssertionError("a test tried to start a real service")

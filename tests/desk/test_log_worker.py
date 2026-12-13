@@ -26,10 +26,10 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import Qt  # noqa: E402
-from freescope.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
-from freescope.desk.log_worker import LogWorker  # noqa: E402
-from freescope.errors import DsoError  # noqa: E402
-from freescope.fake import FakeTransport  # noqa: E402
+from metrideck.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
+from metrideck.desk.log_worker import LogWorker  # noqa: E402
+from metrideck.errors import DsoError  # noqa: E402
+from metrideck.fake import FakeTransport  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 
@@ -160,7 +160,7 @@ def definition(**kw) -> LogDefinition:
 def many_readings(count: int = 20) -> tuple[ReadingRef, ...]:
     """Both channels, several items each: one failed row publishes one warning per reading, which is how
     these tests fill a queue faster than a GUI can empty it."""
-    from freescope.instruments.models import MODELS
+    from metrideck.instruments.models import MODELS
 
     return tuple(ReadingRef("hantek", name) for name in MODELS["dso2d15"].readings[:count])
 
@@ -238,7 +238,7 @@ def test_start_stop_writes_csv(qtbot, worker, bench, tmp_path):
 
     # the connect was a shared GUI client, cancellable, on the same event the runner stops on
     kw = bench.calls["hantek"]
-    assert kw["kind"] == "gui" and kw["share"] is True and kw["name"] == "FreeScope log"
+    assert kw["kind"] == "gui" and kw["share"] is True and kw["name"] == "MetriDeck log"
     assert kw["cancel"] is w.stop_event
     tracker = bench.calls["hantek"]["on_socket"]
     assert tracker.window is not None                    # its sockets are the worker's to close while that
@@ -249,7 +249,7 @@ def test_start_stop_writes_csv(qtbot, worker, bench, tmp_path):
 def test_waveforms_land_in_the_log_group(qtbot, worker, tmp_path):
     """`waveform_every` rows: each capture is saved through the window's Library as part of the log's own
     group, which is how the Library can say which waveform came from which log."""
-    from freescope.desk.library import Library
+    from metrideck.desk.library import Library
 
     library = Library(tmp_path / "captures")
     w = worker(library=library)
@@ -361,14 +361,14 @@ def stalled(monkeypatch, where: str) -> StalledConnect:
     instrument, which needs a service to have been found - so that one is answered with an endpoint of
     this test's, never by starting a service process."""
     stall = StalledConnect()
-    from freescope.service import launch
+    from metrideck.service import launch
 
     if where == "discovery":
         monkeypatch.setattr(launch, "ensure_service", stall)
     elif where == "hello":
-        from freescope.instruments.fluke import remote
-        from freescope.service.client import RemoteTransport
-        from freescope.service.endpoint import Endpoint
+        from metrideck.instruments.fluke import remote
+        from metrideck.service.client import RemoteTransport
+        from metrideck.service.endpoint import Endpoint
 
         monkeypatch.setattr(launch, "ensure_service",
                             lambda *a, **k: Endpoint(port=1, token="x", pid=os.getpid()))
@@ -382,9 +382,9 @@ def stalled(monkeypatch, where: str) -> StalledConnect:
 @pytest.fixture
 def meter_registry(tmp_path, monkeypatch):
     """An instrument list with the bench's meter in it: a real Fluke connect needs its port."""
-    from freescope.instruments.registry import instruments_path
+    from metrideck.instruments.registry import instruments_path
 
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
 
@@ -396,7 +396,7 @@ def test_stop_during_startup(qtbot, monkeypatch, tmp_path, meter_registry, instr
     nothing written and every socket of that connect closed, no service started and no port opened."""
     stall = stalled(monkeypatch, where)
     opened = []
-    from freescope.transport import VisaTransport
+    from metrideck.transport import VisaTransport
 
     monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, *a, **k: opened.append(a)))
 
@@ -785,7 +785,7 @@ def test_stop_while_a_row_is_in_flight_lets_the_log_say_goodbye(qtbot, monkeypat
     """Stop with a row in flight over a live connection: the socket is the log's client's to close, so the
     read finishes and the client tells the service it is leaving. A worker that shuts the socket down under
     the RPC loses that goodbye, and the service is left finishing the transaction on its own."""
-    from freescope.service import client as client_module
+    from metrideck.service import client as client_module
 
     stuck = BlockedService()
 
@@ -832,9 +832,9 @@ def test_stop_while_a_row_is_in_flight_lets_the_log_say_goodbye(qtbot, monkeypat
 @pytest.fixture
 def empty_registry(tmp_path, monkeypatch):
     """An instrument list of the test's own, written by the test: no meter is in it unless it says so."""
-    from freescope.instruments.registry import instruments_path
+    from metrideck.instruments.registry import instruments_path
 
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
     return instruments_path()
 
 
@@ -883,14 +883,14 @@ def test_a_registered_meter_is_connected_on_the_port_the_list_gives_it(qtbot, wo
 
 def test_a_desk_test_asks_only_its_own_service_folder_what_a_service_has(tmp_path, monkeypatch):
     """Isolation, pinned. The Log tab's `find_instrument` fallback asks a running service what it has, and
-    "running" means an endpoint file in `FREESCOPE_SERVICE_DIR`. For every desk test that folder is the
+    "running" means an endpoint file in `METRIDECK_SERVICE_DIR`. For every desk test that folder is the
     private one of `tests/desk/conftest.py`: the endpoint found here is the one this test wrote, so the
     owner's own service is never asked and never answers."""
-    from freescope.instruments import registry
-    from freescope.service import endpoint as endpoints, launch
+    from metrideck.instruments import registry
+    from metrideck.service import endpoint as endpoints, launch
 
     private = tmp_path / "service"
-    assert Path(os.environ["FREESCOPE_SERVICE_DIR"]) == private
+    assert Path(os.environ["METRIDECK_SERVICE_DIR"]) == private
 
     asked: list = []
 
@@ -913,8 +913,8 @@ def test_a_gui_log_never_opens_usb_when_the_service_cannot_be_reached(qtbot, mon
     """The Log tab asks the service for the scope and holds it for one row at a time, so everyone else keeps
     their turns. A service it cannot reach is the log's ending, in words - never a scope taken directly on
     USB, where that sharing stops working."""
-    from freescope.service import launch
-    from freescope.transport import VisaTransport
+    from metrideck.service import launch
+    from metrideck.transport import VisaTransport
 
     def ensure(*a, **k):
         raise DsoError("the scope service would not start")
@@ -975,7 +975,7 @@ def test_a_write_that_is_interrupted_still_ends_the_log_once(qtbot, worker, benc
     """A write interrupted by something no `except Exception` catches - a Ctrl-C landing in the middle of
     one - closes the log's files and tells the view, once: the completion does not depend on the kind of
     exception that happened to be on its way out."""
-    from freescope.datalog.writer import CsvLogWriter
+    from metrideck.datalog.writer import CsvLogWriter
 
     def interrupted(self, *args, **kwargs):
         raise KeyboardInterrupt("ctrl-c while writing a row")
@@ -1003,7 +1003,7 @@ def test_a_log_that_never_published_its_ending_does_not_report_one(qtbot, worker
     last good sidecar are all on disk, and that sidecar says nothing about how the run ended. The window read
     `writer.stop_reason`, which `close` had set before that write, and told the person the log reached its
     limit - an ending its own files never recorded, and one they could never be checked against."""
-    from freescope.datalog import writer as writer_module
+    from metrideck.datalog import writer as writer_module
 
     real_atomic = writer_module.write_json_atomic
 
@@ -1016,7 +1016,7 @@ def test_a_log_that_never_published_its_ending_does_not_report_one(qtbot, worker
     monkeypatch.setattr(writer_module, "write_json_atomic", interrupted_final_write)
     w = worker()
     rec = Recorder(w)
-    with caplog.at_level(logging.WARNING, logger="freescope.desk"):
+    with caplog.at_level(logging.WARNING, logger="metrideck.desk"):
         w.start_log(definition(max_rows=3), tmp_path / "logs")
         qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
     assert len(rec.finished) == 1, f"the view heard about this log {len(rec.finished)} times"
@@ -1037,7 +1037,7 @@ def test_a_log_whose_ending_reached_the_disk_reports_that_ending(qtbot, worker, 
     and all - is the file on disk. The writer's own `stop_reason` was still nothing, so the window reported a
     publication failure and the log line claimed the sidecar never got an ending it had just got. What the
     files say is what the window says; the interruption is still said out loud."""
-    from freescope.datalog import writer as writer_module
+    from metrideck.datalog import writer as writer_module
 
     real_atomic = writer_module.write_json_atomic
 
@@ -1049,7 +1049,7 @@ def test_a_log_whose_ending_reached_the_disk_reports_that_ending(qtbot, worker, 
     monkeypatch.setattr(writer_module, "write_json_atomic", interrupted_after_the_write)
     w = worker()
     rec = Recorder(w)
-    with caplog.at_level(logging.WARNING, logger="freescope.desk"):
+    with caplog.at_level(logging.WARNING, logger="metrideck.desk"):
         w.start_log(definition(max_rows=3), tmp_path / "logs")
         qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
     assert len(rec.finished) == 1, f"the view heard about this log {len(rec.finished)} times"
@@ -1071,8 +1071,8 @@ def test_a_published_failure_is_reported_as_published_when_an_interrupt_follows_
     used to take the published reason, see that it starts with `failed:`, and swap in the interruption's own
     words, so the window said one failure and the sidecar and journal another. The published ending is what
     the window says; the interruption is said in the notice and the warning."""
-    from freescope.datalog import writer as writer_module
-    from freescope.errors import ServiceGone
+    from metrideck.datalog import writer as writer_module
+    from metrideck.errors import ServiceGone
 
     class GoneSource(FakeSource):
         def read(self, readings):
@@ -1092,7 +1092,7 @@ def test_a_published_failure_is_reported_as_published_when_an_interrupt_follows_
     w = LogWorker(connect_hantek=connector(GoneSource("hantek", "dso2d15"))).start()
     try:
         rec = Recorder(w)
-        with caplog.at_level(logging.WARNING, logger="freescope.desk"):
+        with caplog.at_level(logging.WARNING, logger="metrideck.desk"):
             w.start_log(definition(max_rows=5), tmp_path / "logs")
             qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
     finally:
@@ -1144,7 +1144,7 @@ def test_a_failure_that_interrupts_its_own_description_is_still_a_failure(qtbot,
 
     w = worker(connect_hantek=refuse)
     rec = Recorder(w)
-    with caplog.at_level(logging.WARNING, logger="freescope.desk"):
+    with caplog.at_level(logging.WARNING, logger="metrideck.desk"):
         w.start_log(definition(), tmp_path / "logs")
         qtbot.waitUntil(lambda: bool(rec.finished), timeout=10_000)
 
@@ -1327,7 +1327,7 @@ def test_data_that_arrives_after_a_take_wakes_the_view_again(qtbot, worker, tmp_
 
 
 def test_logged_waveform_carries_device_math(qtbot, worker, tmp_path):
-    from freescope.desk.library import Library
+    from metrideck.desk.library import Library
 
     mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
     library = Library(tmp_path / "captures")

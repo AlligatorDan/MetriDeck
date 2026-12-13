@@ -1,20 +1,20 @@
-"""Re-shoots FreeScope's multi-instrument screens into docs/images, offscreen and from demo mode.
+"""Re-shoots MetriDeck's multi-instrument screens into docs/images, offscreen and from demo mode.
 
     set QT_QPA_PLATFORM=offscreen
     python tools/desk_screenshots.py
 
-The window is the real `MainWindow`; what it talks to is `freescope.desk.demo.session()` - the same in-process
-fake service `freescope --demo` uses, with its own simulated scope, its own simulated Fluke 123, its own
+The window is the real `MainWindow`; what it talks to is `metrideck.desk.demo.session()` - the same in-process
+fake service `metrideck --demo` uses, with its own simulated scope, its own simulated Fluke 123, its own
 instrument list and its own folders. `demo_root` is pointed at a temporary folder (as tests/desk/test_demo.py
-does), so no real instrument is opened and the owner's %LOCALAPPDATA%\\FreeScope Demo, Documents\\FreeScope
-and %APPDATA%\\freescope are left alone.
+does), so no real instrument is opened and the owner's %LOCALAPPDATA%\\MetriDeck Demo, Documents\\MetriDeck
+and %APPDATA%\\MetriDeck are left alone.
 
 Each picture is the widget drawn to a PNG with `QWidget.grab()` - the pixels a person would see, without a
 screen grab - so run it after changing the desk UI and look at the files: they are the screenshots README.md
 shows. Nothing is staged or committed here; the three names are the ones README.md links.
 
 Qt's offscreen platform has no system font database, so offscreen it would draw every glyph as an empty box:
-`_use_windows_fonts` registers the faces FreeScope uses from `C:\\Windows\\Fonts` and makes Segoe UI the
+`_use_windows_fonts` registers the faces MetriDeck uses from `C:\\Windows\\Fonts` and makes Segoe UI the
 application font, which is what the desktop app is handed by Windows anyway.
 """
 from __future__ import annotations
@@ -31,9 +31,9 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 OUT = ROOT / "docs" / "images"
-LIST_SHOT = "freescope-demo-instruments.png"      # the instrument list and the Fluke 123 panel
-BENCH_SHOT = "freescope-demo-capture-all.png"     # All instruments after a Capture all
-ADD_SHOT = "freescope-demo-add-instrument.png"    # the Add instrument dialog
+LIST_SHOT = "metrideck-demo-instruments.png"      # the instrument list and the Fluke 123 panel
+BENCH_SHOT = "metrideck-demo-capture-all.png"     # All instruments after a Capture all
+ADD_SHOT = "metrideck-demo-add-instrument.png"    # the Add instrument dialog
 NOT_READ = "settings not read"
 
 
@@ -44,7 +44,7 @@ def _use_windows_fonts(app) -> None:
     if QFontDatabase.families():
         return
     fonts = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
-    faces = ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf",         # FreeScope's UI font
+    faces = ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf",         # MetriDeck's UI font
              "consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf")         # and its fixed font
     added = [face for face in faces
              if (fonts / face).is_file() and QFontDatabase.addApplicationFont(str(fonts / face)) >= 0]
@@ -89,11 +89,11 @@ def _shoot(widget, name: str) -> Path:
 def main() -> int:
     from PySide6.QtWidgets import QApplication, QSplitter
 
-    from freescope.desk import demo
-    from freescope.desk.instruments_page import BENCH
-    from freescope.desk.window import MainWindow
+    from metrideck.desk import demo
+    from metrideck.desk.instruments_page import BENCH
+    from metrideck.desk.window import MainWindow
 
-    with tempfile.TemporaryDirectory(prefix="freescope-shots-") as temp:
+    with tempfile.TemporaryDirectory(prefix="metrideck-shots-") as temp:
         root = Path(temp) / "demo"
         real_demo_root = demo.demo_root
         demo.demo_root = lambda: root           # the demo's private folder, in the temp dir

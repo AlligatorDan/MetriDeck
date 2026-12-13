@@ -1,9 +1,9 @@
 """Record real Fluke 123 replies as simulator and test data.
 
-Standalone: needs pyserial only (no FreeScope imports). The meter only ever receives the read-only
+Standalone: needs pyserial only (no MetriDeck imports). The meter only ever receives the read-only
 commands ID IS ST QM QS QW QP RD RT, PC for the baud switch (always back to 1200), and ESC to end an
 unfinished transfer. It never changes the meter's mode, range, TrendPlot, setup, clock or keypad; the
-owner does that by hand. The Hantek generator is driven through `freescope-cli` subprocesses, and its
+owner does that by hand. The Hantek generator is driven through `metrideck` subprocesses, and its
 settings are saved before the first change and restored afterwards (also on errors and Ctrl-C).
 
     python tools/record_fluke123.py --mode probe                     # which mode is the meter in?
@@ -38,7 +38,7 @@ DEFAULT_BAUD = 1200
 TRANSFER_BAUD = 19200
 ESC = b"\x1b"
 # The meter honours an XOFF from the host (one stray 0x13 silences it until XON), so every command and ESC goes
-# after an XON, and a command goes out one byte at a time with a gap, as freescope.instruments.fluke.link does:
+# after an XON, and a command goes out one byte at a time with a gap, as metrideck.instruments.fluke.link does:
 # sent whole at 19200 baud 7 to 10 % of commands were misheard, paced there were none in 600 (bench, 2026-11-30).
 XON = b"\x11"
 CHAR_GAP_S = 0.01        # asked for 10 ms; on Windows with Python 3.10 that lasts about 15 ms, the measured gap
@@ -454,15 +454,15 @@ def require_mode(meter: Meter, mode: str) -> dict:
     return found
 
 
-# ---- the Hantek generator, through freescope-cli --------------------------------------------------
+# ---- the Hantek generator, through metrideck ------------------------------------------------------
 
 GEN_FLOATS = ("freq", "amplitude", "offset", "duty")
 
 
 class Generator:
     def __init__(self):
-        exe = shutil.which("freescope-cli")
-        self.cli = [exe] if exe else [sys.executable, "-m", "freescope.cli"]
+        exe = shutil.which("metrideck")
+        self.cli = [exe] if exe else [sys.executable, "-m", "metrideck"]
 
     def run(self, *args: str) -> dict:
         command = [*self.cli, "--json", "--wait-scope", "60", *args]
@@ -470,9 +470,9 @@ class Generator:
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
         done = subprocess.run(command, capture_output=True, text=True, timeout=120, creationflags=flags)
         if done.returncode:
-            raise RecorderError(f"freescope-cli {' '.join(args)} failed ({done.returncode}): {done.stderr.strip()}")
+            raise RecorderError(f"metrideck {' '.join(args)} failed ({done.returncode}): {done.stderr.strip()}")
         if done.stderr.strip():
-            say(f"  freescope-cli: {done.stderr.strip()}")
+            say(f"  metrideck: {done.stderr.strip()}")
         return json.loads(done.stdout.strip().splitlines()[-1])
 
     def state(self) -> dict:
@@ -510,7 +510,7 @@ class Generator:
         if saved["modulation"]["on"] or saved["burst"]["on"]:
             raise RecorderError("the generator has modulation or burst on; this script would not restore that "
                                 "faithfully, so it changes nothing. Switch it off first.")
-        say("  (to restore by hand: freescope-cli " + " ".join(self.restore_args(saved)) + ")")
+        say("  (to restore by hand: metrideck " + " ".join(self.restore_args(saved)) + ")")
         try:
             yield saved
         finally:
@@ -518,7 +518,7 @@ class Generator:
                 self.restore(saved)
 
     def restore(self, saved: dict) -> None:
-        manual = "freescope-cli " + " ".join(self.restore_args(saved))
+        manual = "metrideck " + " ".join(self.restore_args(saved))
         try:
             try:
                 self.run(*self.restore_args(saved))

@@ -5,13 +5,13 @@ import time
 import numpy as np
 import pytest
 
-from freescope import hardware as hw
-from freescope.arb import arb_block
-from freescope.errors import DsoError, ScopeTimeout
-from freescope.fake import FakeTransport
-from freescope.service.endpoint import read_endpoint
-from freescope.service.protocol import recv_msg
-from freescope.waveform import parse_header
+from metrideck import hardware as hw
+from metrideck.arb import arb_block
+from metrideck.errors import DsoError, ScopeTimeout
+from metrideck.fake import FakeTransport
+from metrideck.service.endpoint import read_endpoint
+from metrideck.service.protocol import recv_msg
+from metrideck.waveform import parse_header
 
 from .conftest import call, connect, hello_header, raw_client, wait_until
 
@@ -94,7 +94,7 @@ def test_lifetime_client_blocks_second_client(fake_service):
     queued = threading.Event()
 
     def b_hello():
-        from freescope.service.protocol import send_msg
+        from metrideck.service.protocol import send_msg
         send_msg(b, hello_header(ep, name="B", pid=22))
         first, _ = recv_msg(b)
         waits.append(first)
@@ -239,7 +239,7 @@ def test_usb_io_error_then_reconnect(make_service):
 
 
 def test_open_failure_reported(make_service):
-    from freescope.errors import ScopeNotFound
+    from metrideck.errors import ScopeNotFound
 
     def factory(resource, ms):
         raise ScopeNotFound("no scope")
@@ -413,7 +413,7 @@ def test_waiting_during_handover_and_close_leaves_queue(make_service):
 
 
 def test_queued_client_sending_data_then_closing_leaves_queue(fake_service):
-    from freescope.service.protocol import send_msg
+    from metrideck.service.protocol import send_msg
     service, fake, ep = fake_service
     a = raw_client(ep, name="A")
     b = connect(ep)
@@ -502,7 +502,7 @@ def test_stop_survives_a_locked_endpoint_file(fake_service, tmp_path, caplog):
 
     service, fake, ep = fake_service
     done = threading.Thread(target=service.stop, daemon=True)
-    with open(tmp_path / "service.json", "rb"), caplog.at_level(logging.WARNING, logger="freescope.service"):
+    with open(tmp_path / "service.json", "rb"), caplog.at_level(logging.WARNING, logger="metrideck.service"):
         done.start()
         done.join(10)
         assert not done.is_alive()
@@ -527,7 +527,7 @@ def test_change_listeners_are_independent(fake_service):
 
 def test_failed_waiting_notice_drops_the_client(monkeypatch, fake_service):
     """A failing "waiting" notice must not leave a ghost waiter: it would be handed the scope for ever."""
-    from freescope.service import server as server_mod
+    from metrideck.service import server as server_mod
 
     service, fake, ep = fake_service
     a = raw_client(ep, name="A")                    # holds the scope
@@ -636,7 +636,7 @@ def test_bad_token_is_rejected_before_the_payload_is_kept(fake_service):
 
 
 def test_oversize_payload_is_rejected_before_it_is_allocated(fake_service):
-    from freescope.service import protocol
+    from metrideck.service import protocol
 
     service, fake, ep = fake_service
     s = connect(ep)

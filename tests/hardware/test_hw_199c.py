@@ -1,11 +1,11 @@
-"""Tests against the real Fluke 199C. The whole file is skipped unless FREESCOPE_HW_199C_PORT names its port,
+"""Tests against the real Fluke 199C. The whole file is skipped unless METRIDECK_HW_199C_PORT names its port,
 and like every hardware test it is deselected by default (run with `-m hardware`).
 
 Bench: the meter's optical cable on that port, in scope mode with inputs A and B on (not TrendPlot: `QW 10` and
 `QW 20` are refused while TrendPlot runs). The scope-mode precondition is documented here, not probed: a probe
 would send `QW 11,S`, which the test does not need. The test is read-only except for the link speed.
 
-    $env:FREESCOPE_HW_199C_PORT="COM6"; python -m pytest -m hardware tests/hardware/test_hw_199c.py -v
+    $env:METRIDECK_HW_199C_PORT="COM6"; python -m pytest -m hardware tests/hardware/test_hw_199c.py -v
 
 The session asks, in this order:
 - on open: the identity (`ID`, read once for the `identity` property), then `PC 19200` if the link switches
@@ -33,12 +33,12 @@ import time
 
 import pytest
 
-from freescope.instruments.fluke.profiles import PROFILE_199C
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.fluke.profiles import PROFILE_199C
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 
-PORT = os.environ.get("FREESCOPE_HW_199C_PORT")
+PORT = os.environ.get("METRIDECK_HW_199C_PORT")
 if not PORT:
-    pytest.skip("set FREESCOPE_HW_199C_PORT (for example COM6) to run the Fluke 199C hardware test",
+    pytest.skip("set METRIDECK_HW_199C_PORT (for example COM6) to run the Fluke 199C hardware test",
                 allow_module_level=True)
 
 pytestmark = pytest.mark.hardware
@@ -54,7 +54,7 @@ class _Fluke199C(FlukeScopeMeter):
 
 
 def _assert_plain_id_at_1200() -> None:
-    """A plain 1200-baud ID gets an answer, with no FreeScope code on the port."""
+    """A plain 1200-baud ID gets an answer, with no MetriDeck code on the port."""
     serial = pytest.importorskip("serial")
     with serial.Serial(PORT, 1200, timeout=3, write_timeout=1) as port:
         time.sleep(0.2)

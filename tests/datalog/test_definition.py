@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from freescope.datalog import LogDefinition, ReadingRef
+from metrideck.datalog import LogDefinition, ReadingRef
 
 
 def definition(**changes) -> LogDefinition:
@@ -107,7 +107,7 @@ def test_readings_of_a_configured_instrument_are_checked_against_its_model(monke
     registry = tmp_path / "instruments.json"
     registry.write_text('{"format": 1, "instruments": [{"id": "meter1", "model": "fluke123",'
                         ' "port": "COM9"}]}', encoding="utf-8")
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(registry))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(registry))
     assert definition(readings=(ReadingRef("meter1", "A.main"),)).readings          # fine
     with pytest.raises(ValueError, match="A.nope"):
         definition(readings=(ReadingRef("meter1", "A.nope"),))

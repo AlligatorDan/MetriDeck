@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from freescope.instruments.fluke import Fluke123
+from metrideck.instruments.fluke import Fluke123
 
-SIM = files("freescope.instruments.fluke") / "sim_data/123"
+SIM = files("metrideck.instruments.fluke") / "sim_data/123"
 OTHER = (SIM / "qs_trend.bin").read_bytes()
 HARDWARE_TESTS = Path(__file__).resolve().parents[1] / "hardware" / "test_fluke123_hw.py"
 
@@ -37,7 +37,7 @@ def clock(monkeypatch):
 
 @pytest.fixture
 def hardware(monkeypatch):
-    monkeypatch.setenv("FREESCOPE_FLUKE_PORT", "FAKE")      # only so that the module does not skip itself
+    monkeypatch.setenv("METRIDECK_FLUKE_PORT", "FAKE")      # only so that the module does not skip itself
     spec = importlib.util.spec_from_file_location("fluke123_hardware_tests", HARDWARE_TESTS)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

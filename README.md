@@ -1,37 +1,37 @@
-# FreeScope
+# MetriDeck
 
-Control a **Hantek DSO2D15** oscilloscope over USB on Windows — through the **FreeScope** desktop app, the `freescope-cli` CLI, a Python API, or a `pytest` plugin. Includes a built-in trigger-aligned simulator so you can try the full capture, analysis, and Excel report workflow without hardware.
+**Open-source Python bench automation suite for electronics test instrumentation** — control a **Hantek DSO2D15** oscilloscope over USB and **Fluke ScopeMeters** over optical serial through the **MetriDeck** desktop app, the `metrideck` CLI, a Python API, or a `pytest` plugin. Includes a built-in trigger-aligned simulator so you can try the full capture, analysis, and Excel report workflow without hardware.
 
 - **Tested hardware:** Hantek **DSO2D15**, firmware `3.0.0(230831.00)` (other DSO2000 models and firmware versions are untested)
 - **Tested ScopeMeters:** Fluke **123** (firmware `V02.04`) and Fluke **199C** (firmware `V08.04`), over the optical serial cable (see [Fluke 123 ScopeMeter](#fluke-123-scopemeter) and [Fluke 199C](docs/hardware-notes.md#fluke-199c-scopemeter))
 - **Tested platform:** Windows 11 (x64), Python 3.10. The package declares Python 3.10 or newer.
 - **Status:** Preparing a Windows public beta
 
-The FreeScope waveform icon was created by Patrick Murray and may be used and redistributed with attribution. [Icon notice](NOTICE)
+The MetriDeck waveform icon was created by Patrick Murray and may be used and redistributed with attribution. [Icon notice](NOTICE)
 
 ---
 
 ## Try without hardware
 
-You can explore FreeScope, the CLI, and the `pytest` plugin using the built-in simulator — no oscilloscope or USB driver required.
+You can explore MetriDeck, the CLI, and the `pytest` plugin using the built-in simulator — no oscilloscope or USB driver required.
 
-### FreeScope demo mode
+### MetriDeck demo mode
 
-1. Download the `.whl` file from the GitHub Releases page and install with the desktop extra:
-
-   ```powershell
-   python -m pip install "freescope-0.1.0-py3-none-any.whl[gui]"
-   ```
-
-2. Start FreeScope in isolated demo mode:
+1. Download the `.whl` file from the [GitHub Releases](https://github.com/AlligatorDan/MetriDeck/releases) page (or install from PyPI) and install with the desktop extra:
 
    ```powershell
-   freescope --demo
+   python -m pip install "metrideck-0.2.0a1-py3-none-any.whl[gui]"
    ```
 
-   If Windows cannot find `freescope`, run `python -m freescope.desk --demo`.
+2. Start MetriDeck in isolated demo mode:
 
-   The **Demo** window runs its own simulated scope service — with a simulated Fluke 123 in the instrument list too — and stores settings, captures, reports and logs in a separate folder (`%LOCALAPPDATA%\FreeScope Demo`), leaving your normal library and USB devices untouched.
+   ```powershell
+   metrideck --demo
+   ```
+
+   If Windows cannot find `metrideck`, run `python -m metrideck --demo` (or `python -m metrideck.desk --demo`).
+
+   The **Demo** window runs its own simulated scope service — with a simulated Fluke 123 in the instrument list too — and stores settings, captures, reports and logs in a separate folder (Windows `%LOCALAPPDATA%\MetriDeck Demo`, Linux `~/.local/share/MetriDeck Demo`; override with `METRIDECK_DEMO_DIR`), leaving your normal library and USB devices untouched.
 
 3. Complete the walkthrough:
    - In **Capture**, click **Capture** to save a simulated waveform.
@@ -41,31 +41,31 @@ You can explore FreeScope, the CLI, and the `pytest` plugin using the built-in s
    - In **Analyse → Find events**, choose **Pulses**, set **Narrower than** to `20u`, and click **Run**. Click the found 10 µs event row to jump straight to the pulse on the plot.
    - Open **Report**, select **Demo glitch**, and click **Export** to create an Excel workbook (`.xlsx`) with charts and linked CSV files.
 
-![FreeScope displaying a simulated waveform after capture](docs/images/freescope-demo-capture.png)
+![MetriDeck displaying a simulated waveform after capture](docs/images/metrideck-demo-capture.png)
 
-![FreeScope zoomed in on the 10 microsecond pulse found in the glitch sample](docs/images/freescope-demo-glitch.png)
+![MetriDeck zoomed in on the 10 microsecond pulse found in the glitch sample](docs/images/metrideck-demo-glitch.png)
 
 ### CLI and pytest without hardware
 
 For a lightweight install without Qt/PySide6:
 
 ```powershell
-python -m pip install freescope-0.1.0-py3-none-any.whl
-freescope-cli --fake info
-freescope-cli --fake capture --npz sim.npz --csv sim.csv
-freescope-cli find ch1 pulses width_lt=400u --from sim.npz
+python -m pip install metrideck-0.2.0a1-py3-none-any.whl
+metrideck --fake info
+metrideck --fake capture --npz sim.npz --csv sim.csv
+metrideck find ch1 pulses width_lt=400u --from sim.npz
 ```
 
 ---
 
-## Install FreeScope
+## Install MetriDeck
 
 ### 1. Install the package
 
-Download the release wheel (`freescope-0.1.0-py3-none-any.whl`) from the GitHub Releases page and install it with the `gui` extra (add `plot` if you also want matplotlib PNG plots from the CLI or pytest):
+Download the release wheel (`metrideck-0.2.0a1-py3-none-any.whl`) from the [GitHub Releases](https://github.com/AlligatorDan/MetriDeck/releases) page and install it with the `gui` extra (add `plot` if you also want matplotlib PNG plots from the CLI or pytest), or install via `pip install "metrideck[gui]"`:
 
 ```powershell
-python -m pip install "freescope-0.1.0-py3-none-any.whl[gui]"
+python -m pip install "metrideck-0.2.0a1-py3-none-any.whl[gui]"
 ```
 
 > Developing from a Git checkout? See [CONTRIBUTING.md](CONTRIBUTING.md) for editable installs and the test suite.
@@ -74,21 +74,21 @@ python -m pip install "freescope-0.1.0-py3-none-any.whl[gui]"
 
 1. **Cable:** plug the scope's rear USB port **directly into the PC**. Connecting through a USB 2.0 hub can fail enumeration (Windows Code 43).
 2. **Driver:** run [Zadig](https://zadig.akeo.ie). Under **Options**, tick **List All Devices**, pick **DSO2D15**, and install **WinUSB**.
-3. **Verify:** run `freescope-cli info` in PowerShell. It should print the model, firmware, and current settings.
+3. **Verify:** run `metrideck info` in PowerShell. It should print the model, firmware, and current settings.
 
-### 3. Launch FreeScope
+### 3. Launch MetriDeck
 
-Start FreeScope with:
+Start MetriDeck with:
 
 ```powershell
-freescope
+metrideck
 ```
 
-If Windows cannot find `freescope`, run `python -m freescope.desk` (add `--demo` for the simulator).
+If Windows cannot find `metrideck`, run `python -m metrideck` (add `--demo` for the simulator).
 
-`freescope` starts the background scope service automatically and opens the main window (you can also run `freescope-gui`, `python -m freescope.desk`, or **Open FreeScope** from the service tray icon).
+`metrideck` starts the background scope service automatically and opens the main window (you can also run `metrideck-gui` as the Windows consoleless launcher, `python -m metrideck.desk`, `launch_metrideck.pyw`, or **Open MetriDeck** from the service tray icon).
 
-Inside FreeScope:
+Inside MetriDeck:
 - **Help → User guide** opens the packaged offline guide (works directly from an installed wheel).
 - **Help → Copy diagnostics** copies the app version, connection/activity state, and last error category to the clipboard — with serial numbers, local paths, and service tokens omitted.
 
@@ -99,26 +99,26 @@ Inside FreeScope:
 If you only need command-line tools, Python scripting, or `pytest` board tests (no desktop UI):
 
 ```powershell
-python -m pip install freescope-0.1.0-py3-none-any.whl
+python -m pip install metrideck-0.2.0a1-py3-none-any.whl
 # optional matplotlib support for --plot and failed-test PNG artifacts:
-python -m pip install "freescope-0.1.0-py3-none-any.whl[plot]"
+python -m pip install "metrideck-0.2.0a1-py3-none-any.whl[plot]"
 ```
 
 Quick check:
 
 ```powershell
-freescope-cli --fake info                             # identity and settings on the simulator
-freescope-cli measure ch1 freq vpp duty               # scope measurements
-freescope-cli capture --npz run.npz --csv run.csv     # two-channel capture
-freescope-cli check ch1 freq 990..1010                # pass/fail exit code (0 pass, 1 fail, 2 error)
+metrideck --fake info                             # identity and settings on the simulator
+metrideck measure ch1 freq vpp duty               # scope measurements
+metrideck capture --npz run.npz --csv run.csv     # two-channel capture
+metrideck check ch1 freq 990..1010                # pass/fail exit code (0 pass, 1 fail, 2 error)
 ```
 
-If Windows cannot find `freescope-cli`, use `python -m freescope.cli` with the same arguments.
+If Windows cannot find `metrideck`, use `python -m metrideck` with the same arguments.
 
 Quick Python example:
 
 ```python
-from freescope import Scope
+from metrideck import Scope
 
 with Scope.open() as scope:                 # Scope.open(fake=True) = simulator
     with scope.preserved():                 # restores everything changed in this block
@@ -132,9 +132,9 @@ with Scope.open() as scope:                 # Scope.open(fake=True) = simulator
 
 ---
 
-## FreeScope overview
+## MetriDeck overview
 
-FreeScope has five tabs:
+MetriDeck has five tabs:
 
 - **Capture:** configure channels, timebase, trigger, and generator, then click **Capture** (up to 8M points on one channel, with progress and **Cancel**) or **Live**. Every capture is saved to the library automatically. **Space** captures the page shown, **Ctrl+Shift+R** reads the Hantek's settings (or refreshes the meter shown), and **L** (Live) is the Hantek's only; nothing fires on **All instruments**. In **Live**, use **Save current frame** to save the displayed waveform while Live continues. Scope setup is read once at start (about 5 s on the real scope) and again after another program uses the scope; **Read settings** reads on demand. An instrument list on the left switches the page between an **All instruments** bench view, the scope, one page per configured meter, and **+ Add instrument…** (see [Several instruments](#several-instruments)).
 - **Log:** tick the readings to record, set how often and when to stop, and press **Start**; the rows and everything the log has to complain about appear under it, and the files land in the log folder (see [Logging readings](#logging-readings)).
@@ -146,16 +146,16 @@ Beneath each waveform plot, the cursor readout tracks the draggable **A** and **
 
 The status bar shows the scope state: **green** = free, **amber** = in use by another program (**Ask to release** asks politely; **Override** asks first and takes the scope immediately), **red** = service stopped or scope disconnected (press **Capture** after reconnecting USB to resume). Scope settings are greyed out while a `share=True` script is connected.
 
-- **Data folders:** `Documents\FreeScope\captures`, `Documents\FreeScope\reports` and `Documents\FreeScope\logs` (follows OneDrive redirection).
-- **Settings:** `%APPDATA%\freescope\freescope.json`. Switch Dark/Light theme under **View → Theme**.
-- **Concurrent edits and cloud sync:** FreeScope coordinates edits and deletions for each capture across instances in the same Windows session. If an operation reports a locked capture, let the other instance finish and retry. OneDrive and similar services synchronize files independently of FreeScope — edit captures from one computer at a time and let both the `.npz` file and its `.json` sidecar finish syncing before editing on another machine.
+- **Data folders:** `Documents\MetriDeck\captures`, `Documents\MetriDeck\reports` and `Documents\MetriDeck\logs` (follows OneDrive redirection).
+- **Settings:** Windows `%APPDATA%\MetriDeck\metrideck.json`, Linux `~/.config/MetriDeck/metrideck.json` (override with `METRIDECK_DESK_CONFIG`). Switch Dark/Light theme under **View → Theme**.
+- **Concurrent edits and cloud sync:** MetriDeck coordinates edits and deletions for each capture across instances in the same Windows session. If an operation reports a locked capture, let the other instance finish and retry. OneDrive and similar services synchronize files independently of MetriDeck — edit captures from one computer at a time and let both the `.npz` file and its `.json` sidecar finish syncing before editing on another machine.
 
 ---
 
 ## Python API reference
 
 ```python
-from freescope import Scope, CheckFailed
+from metrideck import Scope, CheckFailed
 
 with Scope.open() as scope:                      # Scope.open(fake=True) = simulator
     print(scope.identity)
@@ -258,7 +258,7 @@ sp.peaks(5), sp.thd(harmonics=5)                  # THD in %, harmonics 2..6 of 
 scope.check_no_events(1, "pulses", width_lt=400e-6, points=400_000, captures=5)
 ```
 
-The same functions work on any numpy array: `freescope.analysis.pulses(volts, srate, ...)`, `cycles`, `describe`, `histogram`, `spectrum`. An edge needs the signal to span at least 3 ADC counts; otherwise (or with a level outside the signal) the finders raise `UnusableSignal`, a `ValueError`, never "no events". `Capture.to_csv` refuses more than 1 000 000 rows unless `force=True`; `save()` writes a compressed `.npz`. Plots of long records are drawn as min/max pairs. The CSV's time column is relative to the trigger (the middle sample), like the plot and the report.
+The same functions work on any numpy array: `metrideck.analysis.pulses(volts, srate, ...)`, `cycles`, `describe`, `histogram`, `spectrum`. An edge needs the signal to span at least 3 ADC counts; otherwise (or with a level outside the signal) the finders raise `UnusableSignal`, a `ValueError`, never "no events". `Capture.to_csv` refuses more than 1 000 000 rows unless `force=True`; `save()` writes a compressed `.npz`. Plots of long records are drawn as min/max pairs. The CSV's time column is relative to the trigger (the middle sample), like the plot and the report.
 
 **Measurement items (scope):**
 `vmax vmin vpp vtop vbase vamp vavg vmid overshoot preshoot period freq rise fall duty nduty pwidth nwidth`.
@@ -289,35 +289,35 @@ The same functions work on any numpy array: `freescope.analysis.pulses(volts, sr
 
 ## Command-line reference
 
-Every command accepts `--json` (before the subcommand, e.g. `freescope-cli --json info`). `--fake` uses the simulator. Exit codes: **0** ok/pass, **1** check failed (including no signal or a clipped signal), **2** error (scope not found, USB, timeout, bad arguments, scope stopped), **130** interrupted with Ctrl-C (except `watch`, which exits 0).
+Every command accepts `--json` (before the subcommand, e.g. `metrideck --json info`). `--fake` uses the simulator. Exit codes: **0** ok/pass, **1** check failed (including no signal or a clipped signal), **2** error (scope not found, USB, timeout, bad arguments, scope stopped), **130** interrupted with Ctrl-C (except `watch`, which exits 0).
 
 | command | what it does |
 | --- | --- |
-| `freescope-cli info` | identity + all settings |
-| `freescope-cli get ch1` (`ch2`, `timebase`, `trigger`, `gen`, `acquire`) | show one group |
-| `freescope-cli set ch1 scale=2 offset=0 coupling=dc` | change settings (values accept `500u`, `1k`, `2M`) |
-| `freescope-cli set ch1 bwlimit=on invert=off` | bandwidth limit and invert |
-| `freescope-cli set timebase scale=500u` | timebase scale |
-| `freescope-cli set trigger source=ch1 level=2.5 slope=rise sweep=auto` | edge trigger |
-| `freescope-cli set trigger holdoff=10u` | trigger holdoff |
-| `freescope-cli trigger pulse when=greater width=400u level=2.5` | trigger modes: `edge pulse slope timeout interval runt video pattern uart lin can i2c spi`; bus data as `data=0x12,0x34` |
-| `freescope-cli trigger force` | force one acquisition |
-| `freescope-cli acquire type=average count=16` | acquisition type (`normal`/`average`/`peak`) and averages |
-| `freescope-cli gen sine 1k 2 [--offset 0] [--duty 25] [--on/--off]` | generator; `freescope-cli gen off` switches it off |
-| `freescope-cli arb 1 wave.csv` | upload one period (-1..1, `.csv`/`.txt`/`.npy`) into ARB slot 1–4, then `freescope-cli gen arb1 1k 2` |
-| `freescope-cli mod am freq=200 depth=100` / `freescope-cli mod fm ...` / `freescope-cli mod off` | generator modulation |
-| `freescope-cli burst 3` / `freescope-cli burst infinite` / `freescope-cli burst fire` / `freescope-cli burst off` | generator burst |
-| `freescope-cli measure ch1 freq vpp duty [--computed] [--enable]` | measurements |
-| `freescope-cli capture --csv f.csv --npz f.npz --plot f.png` | capture enabled channels |
-| `freescope-cli capture --points 400k --npz rec.npz` | deep capture (`4k 40k 400k 4M 8M`; progress on stderr) |
-| `freescope-cli find ch1 pulses width_lt=400u polarity=either [--points 400k] [--captures 10]` | event search: exit 0 none, 1 found; kinds `pulses gaps runts outside period_outliers` |
-| `freescope-cli spectrum ch1 [--window flattop] [--unit dBV] [--peaks 5] [--csv spec.csv]` | strongest peaks and THD |
-| `freescope-cli stats ch1 [periods\|widths\|duty\|histogram]` | cycle statistics (jitter) or a histogram |
+| `metrideck info` | identity + all settings |
+| `metrideck get ch1` (`ch2`, `timebase`, `trigger`, `gen`, `acquire`) | show one group |
+| `metrideck set ch1 scale=2 offset=0 coupling=dc` | change settings (values accept `500u`, `1k`, `2M`) |
+| `metrideck set ch1 bwlimit=on invert=off` | bandwidth limit and invert |
+| `metrideck set timebase scale=500u` | timebase scale |
+| `metrideck set trigger source=ch1 level=2.5 slope=rise sweep=auto` | edge trigger |
+| `metrideck set trigger holdoff=10u` | trigger holdoff |
+| `metrideck trigger pulse when=greater width=400u level=2.5` | trigger modes: `edge pulse slope timeout interval runt video pattern uart lin can i2c spi`; bus data as `data=0x12,0x34` |
+| `metrideck trigger force` | force one acquisition |
+| `metrideck acquire type=average count=16` | acquisition type (`normal`/`average`/`peak`) and averages |
+| `metrideck gen sine 1k 2 [--offset 0] [--duty 25] [--on/--off]` | generator; `metrideck gen off` switches it off |
+| `metrideck arb 1 wave.csv` | upload one period (-1..1, `.csv`/`.txt`/`.npy`) into ARB slot 1–4, then `metrideck gen arb1 1k 2` |
+| `metrideck mod am freq=200 depth=100` / `metrideck mod fm ...` / `metrideck mod off` | generator modulation |
+| `metrideck burst 3` / `metrideck burst infinite` / `metrideck burst fire` / `metrideck burst off` | generator burst |
+| `metrideck measure ch1 freq vpp duty [--computed] [--enable]` | measurements |
+| `metrideck capture --csv f.csv --npz f.npz --plot f.png` | capture enabled channels |
+| `metrideck capture --points 400k --npz rec.npz` | deep capture (`4k 40k 400k 4M 8M`; progress on stderr) |
+| `metrideck find ch1 pulses width_lt=400u polarity=either [--points 400k] [--captures 10]` | event search: exit 0 none, 1 found; kinds `pulses gaps runts outside period_outliers` |
+| `metrideck spectrum ch1 [--window flattop] [--unit dBV] [--peaks 5] [--csv spec.csv]` | strongest peaks and THD |
+| `metrideck stats ch1 [periods\|widths\|duty\|histogram]` | cycle statistics (jitter) or a histogram |
 | `... --from rec.npz` | run `find`, `spectrum`, or `stats` on a saved capture without the scope |
-| `freescope-cli check ch1 freq 990..1010 [--computed] [--enable]` | pass/fail |
-| `freescope-cli watch ch1 freq vpp --every 0.5` | live readout (Ctrl-C to stop) |
-| `freescope-cli log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m` | log readings from one or more instruments into the log folder (see [Logging readings](#logging-readings)) |
-| `freescope-cli raw ":TIMebase:SCALe?"` | send any SCPI command (see firmware hazards below) |
+| `metrideck check ch1 freq 990..1010 [--computed] [--enable]` | pass/fail |
+| `metrideck watch ch1 freq vpp --every 0.5` | live readout (Ctrl-C to stop) |
+| `metrideck log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m` | log readings from one or more instruments into the log folder (see [Logging readings](#logging-readings)) |
+| `metrideck raw ":TIMebase:SCALe?"` | send any SCPI command (see firmware hazards below) |
 
 `--enable` turns a channel on for that one command and then restores it. `set` and `gen` leave their changes in place; `measure`, `capture` and `check` don't change the scope.
 
@@ -325,65 +325,65 @@ Every command accepts `--json` (before the subcommand, e.g. `freescope-cli --jso
 
 ## Fluke 123 ScopeMeter
 
-FreeScope can also drive a **Fluke 123** over its optical serial cable: status and readings, waveform captures, TrendPlot download, screenshots, setups, front-panel actions and the clock. Tested on one meter with firmware `V02.04`. On the real meter so far: readings, captures, TrendPlot download, screenshot, sending a setup back (`PS`), the default setup and reset, setting the clock, and a transfer cut off part-way (2026-11-30, see [F5a](docs/hardware-notes.md#f5a-verified-on-the-bench-on-2026-11-30)). Setup-register queries (`QS n`) have run on the real meter (all ten registers were empty); writing and recalling registers (`SS`, `RS`), the other front-panel actions and switching the meter off and on have only run against the simulator. See [what is not yet verified](docs/hardware-notes.md#f6-not-yet-verified-on-the-real-meter). FreeScope also supports the Fluke 199C over the same optical serial cable. Its model id, reading names (`R1`, `R2`) and TrendPlot channels differ from the 123 examples below (see [its section](docs/hardware-notes.md#fluke-199c-scopemeter)); the Fluke 190 Series II runs only as a simulator (see [A simulated Fluke 190](#a-simulated-fluke-190)). Other ScopeMeter models are not supported.
+MetriDeck can also drive a **Fluke 123** over its optical serial cable: status and readings, waveform captures, TrendPlot download, screenshots, setups, front-panel actions and the clock. Tested on one meter with firmware `V02.04`. On the real meter so far: readings, captures, TrendPlot download, screenshot, sending a setup back (`PS`), the default setup and reset, setting the clock, and a transfer cut off part-way (2026-11-30, see [F5a](docs/hardware-notes.md#f5a-verified-on-the-bench-on-2026-11-30)). Setup-register queries (`QS n`) have run on the real meter (all ten registers were empty); writing and recalling registers (`SS`, `RS`), the other front-panel actions and switching the meter off and on have only run against the simulator. See [what is not yet verified](docs/hardware-notes.md#f6-not-yet-verified-on-the-real-meter). MetriDeck also supports the Fluke 199C over the same optical serial cable. Its model id, reading names (`R1`, `R2`) and TrendPlot channels differ from the 123 examples below (see [its section](docs/hardware-notes.md#fluke-199c-scopemeter)); the Fluke 190 Series II runs only as a simulator (see [A simulated Fluke 190](#a-simulated-fluke-190)). Other ScopeMeter models are not supported.
 
 **Install** the `fluke` extra (pyserial):
 
 ```powershell
-python -m pip install "freescope-0.1.0-py3-none-any.whl[fluke]"     # [gui,fluke] with the desktop app
+python -m pip install "metrideck-0.2.0a1-py3-none-any.whl[fluke]"     # [gui,fluke] with the desktop app
 ```
 
-**Connect** the meter's optical serial cable to the PC and note its COM port (Device Manager → **Ports (COM & LPT)**). There is no baud rate to set: FreeScope finds the meter at 1200 or 19200 baud, transfers at 19200 and leaves it at 1200. Wire inputs A and B to your circuit as usual. The CLI, `Fluke123.connect()` and the `pytest` plugin share the meter through the scope service (see [Several instruments](#several-instruments)).
+**Connect** the meter's optical serial cable to the PC and note its COM port (Device Manager → **Ports (COM & LPT)**). There is no baud rate to set: MetriDeck finds the meter at 1200 or 19200 baud, transfers at 19200 and leaves it at 1200. Wire inputs A and B to your circuit as usual. The CLI, `Fluke123.connect()` and the `pytest` plugin share the meter through the scope service (see [Several instruments](#several-instruments)).
 
 **Command line:** add the meter once, then use the `fluke` commands. Replace `COM6` with your port.
 
 ```powershell
-freescope-cli instruments add fluke123 COM6   # once
+metrideck instruments add fluke123 COM6   # once
 
-freescope-cli fluke id                        # identity, firmware, interface version
-freescope-cli fluke status                    # status and error words
-freescope-cli fluke readings                  # main and sub readings (plus statistics in TrendPlot)
-freescope-cli fluke readings A.main B.main
-freescope-cli --json fluke readings           # --json goes before `fluke`
+metrideck fluke id                        # identity, firmware, interface version
+metrideck fluke status                    # status and error words
+metrideck fluke readings                  # main and sub readings (plus statistics in TrendPlot)
+metrideck fluke readings A.main B.main
+metrideck --json fluke readings           # --json goes before `fluke`
 
-freescope-cli fluke capture AB --csv ab.csv --npz ab.npz     # present traces
-freescope-cli fluke capture A --minmax --csv minmax.csv      # min/max record (TrendPlot off)
+metrideck fluke capture AB --csv ab.csv --npz ab.npz     # present traces
+metrideck fluke capture A --minmax --csv minmax.csv      # min/max record (TrendPlot off)
 
-freescope-cli fluke trend download A --csv trend-a.csv       # the meter's TrendPlot (TrendPlot on)
-freescope-cli fluke trend download --log AB                  # the same recording as a log (see Logging readings)
-freescope-cli fluke trend stats
+metrideck fluke trend download A --csv trend-a.csv       # the meter's TrendPlot (TrendPlot on)
+metrideck fluke trend download --log AB                  # the same recording as a log (see Logging readings)
+metrideck fluke trend stats
 
-freescope-cli fluke screen meter.png          # screenshot, about 20 s
+metrideck fluke screen meter.png          # screenshot, about 20 s
 
-freescope-cli fluke setup show                # also --raw, and --register 1..10
-freescope-cli fluke setup save bench          # writes bench.fluke-setup.json
-freescope-cli fluke setup load bench.fluke-setup.json
-freescope-cli fluke setup store 1             # the meter's own registers
-freescope-cli fluke setup recall 1
+metrideck fluke setup show                # also --raw, and --register 1..10
+metrideck fluke setup save bench          # writes bench.fluke-setup.json
+metrideck fluke setup load bench.fluke-setup.json
+metrideck fluke setup store 1             # the meter's own registers
+metrideck fluke setup recall 1
 
-freescope-cli fluke clock                     # --sync sets it from the PC
-freescope-cli fluke auto                      # also: arm, trigger, default, reset
-freescope-cli fluke keypad lock               # or unlock
-freescope-cli fluke power off                 # `power on`: only on the power adapter, needs --direct; both untested on a real meter
-freescope-cli fluke clear-memory --yes        # erases all of the meter's memories
+metrideck fluke clock                     # --sync sets it from the PC
+metrideck fluke auto                      # also: arm, trigger, default, reset
+metrideck fluke keypad lock               # or unlock
+metrideck fluke power off                 # `power on`: only on the power adapter, needs --direct; both untested on a real meter
+metrideck fluke clear-memory --yes        # erases all of the meter's memories
 ```
 
-**Changing settings:** a meter whose settings FreeScope can change grows a settings form on its panel, and the same writes are on the command line. Today that is the Fluke 123 and the Fluke 199C, each with a table of values verified on the real meter. Each meter gates its writes its own way: the 199C refuses every write while AUTO is on, so AUTO must be off on the meter to change settings; the 123's trigger level is set by the meter while AUTO is on, so changing it needs MANUAL on the meter. `fluke199c` below is the instrument ID the meter was added with (`freescope-cli instruments add fluke199c COM6`); `-i` picks it, because the `fluke` group drives a 123 by default.
+**Changing settings:** a meter whose settings MetriDeck can change grows a settings form on its panel, and the same writes are on the command line. Today that is the Fluke 123 and the Fluke 199C, each with a table of values verified on the real meter. Each meter gates its writes its own way: the 199C refuses every write while AUTO is on, so AUTO must be off on the meter to change settings; the 123's trigger level is set by the meter while AUTO is on, so changing it needs MANUAL on the meter. `fluke199c` below is the instrument ID the meter was added with (`metrideck instruments add fluke199c COM6`); `-i` picks it, because the `fluke` group drives a 123 by default.
 
 ```powershell
-freescope-cli -i fluke199c fluke settings                  # the settings this meter's table lets you change
-freescope-cli -i fluke199c fluke settings --choices        # their verified values
-freescope-cli -i fluke199c fluke set "A range" "2 V/div" "Trigger source" B
+metrideck -i fluke199c fluke settings                  # the settings this meter's table lets you change
+metrideck -i fluke199c fluke settings --choices        # their verified values
+metrideck -i fluke199c fluke set "A range" "2 V/div" "Trigger source" B
 ```
 
 Every change saves the meter's present setup to a backup under `captures\setup-backups\<instrument id>` (the newest 50 per meter are kept) before the write goes out, then reads the meter back and checks every edited node. Only values checked on the real meter are offered or accepted.
 
-Try it without a meter with `freescope-cli fluke --fake readings`. The simulated meter is in scope mode; set `FREESCOPE_FLUKE_FAKE_MODE=trend` for TrendPlot.
+Try it without a meter with `metrideck fluke --fake readings`. The simulated meter is in scope mode; set `METRIDECK_FLUKE_FAKE_MODE=trend` for TrendPlot.
 
 **Python:**
 
 ```python
-from freescope.instruments.fluke import Fluke123
+from metrideck.instruments.fluke import Fluke123
 
 with Fluke123.connect("fluke123") as meter:       # through the scope service; fake=True = simulator
     print(meter.identity, meter.readings())
@@ -396,9 +396,9 @@ with Fluke123.connect("fluke123") as meter:       # through the scope service; f
 Worth knowing:
 
 - A trace with any overloaded or invalid sample is refused: check the meter's range. Gaps in a TrendPlot (unfilled or off-scale steps) are NaN in Python and empty cells in the CSV.
-- TrendPlot times come from the meter's clock, which may never have been set; set it with `freescope-cli fluke clock --sync`.
+- TrendPlot times come from the meter's clock, which may never have been set; set it with `metrideck fluke clock --sync`.
 - `setup load` sends a saved setup back byte for byte, and only if the file is unchanged and comes from the same model and firmware. Fluke's manual warns that a wrong or altered setup block can crash the meter.
-- In the desktop app each configured meter has its own page under the **Capture** tab (see [Several instruments](#several-instruments)): status, readings, settings and clock, **Capture A / B / A+B** on the capture bar above the plot, into the Library, with a **Min/Max (deep)** checkbox, **Auto set**, **Arm**, **Force trigger**, **Screenshot…**, **Sync clock**, **Lock/Unlock keypad**, **Save setup…** and **Load setup…** buttons, and a **Meter** menu (default setup, stored setups, Power off, Reset, Clear memories). Everything goes through the scope service, so the window shares the meter instead of fighting over the COM port. **Power on** is greyed out on purpose: a meter that is off cannot be reached through the service — wake it with its own power button, or `freescope-cli fluke --direct power on`.
+- In the desktop app each configured meter has its own page under the **Capture** tab (see [Several instruments](#several-instruments)): status, readings, settings and clock, **Capture A / B / A+B** on the capture bar above the plot, into the Library, with a **Min/Max (deep)** checkbox, **Auto set**, **Arm**, **Force trigger**, **Screenshot…**, **Sync clock**, **Lock/Unlock keypad**, **Save setup…** and **Load setup…** buttons, and a **Meter** menu (default setup, stored setups, Power off, Reset, Clear memories). Everything goes through the scope service, so the window shares the meter instead of fighting over the COM port. **Power on** is greyed out on purpose: a meter that is off cannot be reached through the service — wake it with its own power button, or `metrideck fluke --direct power on`.
 
 The meter's observed behaviour is written up in [docs/hardware-notes.md](docs/hardware-notes.md#fluke-123-scopemeter).
 
@@ -406,7 +406,7 @@ The meter's observed behaviour is written up in [docs/hardware-notes.md](docs/ha
 
 ## Board tests with pytest
 
-Installing `freescope` registers a `pytest` plugin providing the `scope` fixture. The fixture restores every setting a test changes. When a test fails, its last capture (or a fresh one) is saved to `freescope-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed). See [examples/test_example_board.py](examples/test_example_board.py).
+Installing `metrideck` registers a `pytest` plugin providing the `scope` fixture. The fixture restores every setting a test changes. When a test fails, its last capture (or a fresh one) is saved to `metrideck-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed). See [examples/test_example_board.py](examples/test_example_board.py).
 
 ```python
 def test_clock(scope):
@@ -418,10 +418,10 @@ def test_clock(scope):
 
 ```powershell
 python -m pytest path/to/test_board.py -v              # real scope
-python -m pytest path/to/test_board.py -v --freescope-fake   # simulator
+python -m pytest path/to/test_board.py -v --metrideck-fake   # simulator
 ```
 
-Options: `--freescope-fake`, `--freescope-resource <visa string>`, `--freescope-artifacts DIR`, `--freescope-direct`, `--freescope-wait-scope S`.
+Options: `--metrideck-fake`, `--metrideck-resource <visa string>`, `--metrideck-artifacts DIR`, `--metrideck-direct`, `--metrideck-wait-scope S`.
 
 For tests that use a Fluke 123, the plugin also provides [`instrument()`](#meters-in-pytest).
 
@@ -431,7 +431,7 @@ For tests that use a Fluke 123, the plugin also provides [`instrument()`](#meter
 
 ## Sharing the scope
 
-The scope has one USB connection, so by default `Scope.open()`, `freescope-cli`, FreeScope, and the `pytest` plugin go through the **scope service** (`freescope-service`), a background process that owns USB and lets programs take turns. The first program starts it automatically, and it exits 10 minutes after the last client disconnects. While running with `[gui]` installed it shows a dark-themed tray icon (green = free, amber = in use, red = last USB attempt failed). Without PySide6, or with `--no-tray`, it runs headless.
+The scope has one USB connection, so by default `Scope.open()`, `metrideck`, the MetriDeck desktop app, and the `pytest` plugin go through the **scope service** (`metrideck service`), a background process that owns USB and lets programs take turns. The first program starts it automatically, and it exits 10 minutes after the last client disconnects. While running with `[gui]` installed it shows a dark-themed tray icon (green = free, amber = in use, red = last USB attempt failed). Without PySide6, or with `--no-tray`, it runs headless.
 
 ```python
 s = Scope.open()                             # waits for the scope if another program has it
@@ -440,11 +440,11 @@ Scope.open(direct=True)                      # bypass the service; refused while
 Scope.open(share=True)                       # take the scope per operation, not for the whole session
 ```
 
-- **Lock rules:** a normal client holds the scope from `Scope.open()` until it closes; other programs queue FIFO. A `share=True` client holds it only during one call or a `with scope.transport.hold():` block. FreeScope is served after waiting programs, and can pre-empt a holder (`Preempted` on the holder's next call).
+- **Lock rules:** a normal client holds the scope from `Scope.open()` until it closes; other programs queue FIFO. A `share=True` client holds it only during one call or a `with scope.transport.hold():` block. MetriDeck is served after waiting programs, and can pre-empt a holder (`Preempted` on the holder's next call).
 - **Be polite:** `scope.on_release_request(fn)` calls `fn(requester)` on a background thread when another program asks you to let go.
-- **Command line:** `freescope-cli --direct ...`, `freescope-cli --wait-scope S ...`.
-- **Service commands:** `freescope-service --status` (JSON state), `freescope-service --stop [--force]`, `freescope-service --fake --no-tray` (a simulated scope and one simulated meter, `fluke123`, whatever the instrument list says — and a simulated Fluke 190 too, if `FREESCOPE_FAKE_FLUKE190` is set: see [A simulated Fluke 190](#a-simulated-fluke-190)).
-- **Service log:** `%LOCALAPPDATA%\freescope\service\service.log`.
+- **Command line:** `metrideck --direct ...`, `metrideck --wait-scope S ...`.
+- **Service commands:** `metrideck service --status` (JSON state), `metrideck service --stop [--force]`, `metrideck service --fake --no-tray` (a simulated scope and one simulated meter, `fluke123`, whatever the instrument list says — and a simulated Fluke 190 too, if `METRIDECK_FAKE_FLUKE190` is set: see [A simulated Fluke 190](#a-simulated-fluke-190)).
+- **Service log:** Windows `%LOCALAPPDATA%\MetriDeck\service\service.log`, Linux `~/.local/share/MetriDeck/service/service.log` (override directory with `METRIDECK_SERVICE_DIR`).
 
 ---
 
@@ -453,67 +453,67 @@ Scope.open(share=True)                       # take the scope per operation, not
 The scope service also shares Fluke 123 meters (they need the `fluke` extra, see [Fluke 123 ScopeMeter](#fluke-123-scopemeter)). Each instrument has its own lock, so one program can use the scope while another uses a meter. The scope is always there as `hantek`; add each meter once, with the COM port of its cable.
 
 ```powershell
-freescope-cli instruments add fluke123 COM6   # named fluke123, then fluke123-2, ...; or --id NAME
-freescope-cli instruments scan                # look for meters on other COM ports; --add adds them
-freescope-cli instruments list                # also: freescope-cli instruments remove ID
-freescope-cli status                          # who is using each instrument (starts no service)
+metrideck instruments add fluke123 COM6   # named fluke123, then fluke123-2, ...; or --id NAME
+metrideck instruments scan                # look for meters on other COM ports; --add adds them
+metrideck instruments list                # also: metrideck instruments remove ID
+metrideck status                          # who is using each instrument (starts no service)
 
-freescope-cli -i fluke123 capture --npz a.npz --csv a.csv    # inputs A and B (A alone if B is off)
-freescope-cli -i fluke123 measure a main sub                 # main sub max avg min max_time avg_time min_time
-freescope-cli -i fluke123 watch a main --every 1
+metrideck -i fluke123 capture --npz a.npz --csv a.csv    # inputs A and B (A alone if B is off)
+metrideck -i fluke123 measure a main sub                 # main sub max avg min max_time avg_time min_time
+metrideck -i fluke123 watch a main --every 1
 ```
 
 - **`-i NAME`** (before the command) picks the instrument; the default is `hantek`. A Fluke takes `capture`, `measure`, `watch` and `fluke`. Other commands, and the options `--points`, `--wait`, `--computed` and `--enable`, are refused on it.
 - **`scan`** sends the Fluke identity query (`ID`) to each COM port that is neither configured nor in use by the service, so other devices on those ports receive it too. It adds nothing without `--add`.
-- **The instrument list** is `%APPDATA%\freescope\instruments.json` (`FREESCOPE_INSTRUMENTS` names another file). `add` and `remove` tell a running service to read it again.
+- **The instrument list** is Windows `%APPDATA%\MetriDeck\instruments.json`, Linux `~/.config/MetriDeck/instruments.json` (`METRIDECK_INSTRUMENTS` names another file). `add` and `remove` tell a running service to read it again.
 - **Lock rules** are the scope's: a program holds a meter from connecting until it closes, others queue, and `--wait-scope S` gives up. The service closes a meter's port, leaving the meter at 1200 baud, once nobody has held or waited for it for 30 s.
 
 ### A simulated Fluke 190
 
-The Fluke 190 Series II is in no instrument list: the registry refuses to hold it (its model is not `addable`), because its numbers are still to be confirmed on the bench. Before the bench there is one simulated slot on a simulated service, and `FREESCOPE_FAKE_FLUKE190` says which shape that slot is. Set it for the **service**, not for the client: the client finds the meter in what that service reports.
+The Fluke 190 Series II is in no instrument list: the registry refuses to hold it (its model is not `addable`), because its numbers are still to be confirmed on the bench. Before the bench there is one simulated slot on a simulated service, and `METRIDECK_FAKE_FLUKE190` says which shape that slot is. Set it for the **service**, not for the client: the client finds the meter in what that service reports.
 
 ```powershell
-$env:FREESCOPE_FAKE_FLUKE190 = 4               # 1 or 4: the four-input Series II; 2: the two-channel one
-freescope-service --fake --no-tray            # adds `fluke190` on port FAKE190 beside `fluke123` on FAKE
-freescope-cli status                          # hantek, fluke123, fluke190 - who is using each
-freescope-cli -i fluke190 fluke readings      # its four display slots: R1..R4
-freescope-cli -i fluke190 fluke capture AB --csv ab.csv
+$env:METRIDECK_FAKE_FLUKE190 = 4               # 1 or 4: the four-input Series II; 2: the two-channel one
+metrideck service --fake --no-tray             # adds `fluke190` on port FAKE190 beside `fluke123` on FAKE
+metrideck status                               # hantek, fluke123, fluke190 - who is using each
+metrideck -i fluke190 fluke readings           # its four display slots: R1..R4
+metrideck -i fluke190 fluke capture AB --csv ab.csv
 ```
 
 - **`1` or `4`** is the four-input Series II (slot and model `fluke190`), **`2`** the two-channel one (`fluke190-2ch`, whose inputs are A and B), and **unset or empty** no Fluke 190 at all. Any other value is an error the service refuses to start with.
-- The slot's id and model are those names and its port is `FAKE190`, so `freescope-cli status` lists it beside the simulated scope and 123; `-i fluke190` finds it through the running service rather than in `%APPDATA%\freescope\instruments.json`, and `freescope-cli instruments add fluke190 COM6` is refused by design.
-- A Series II answers no `CV`; FreeScope does not offer `clear-memory` for it (the meter has `CM`, but its memories are not FreeScope's to erase); and it leaves its display held after `setup recall` (`fluke arm` runs it again); its setup registers are 1 to 15. `freescope-cli fluke --fake` is the simulated **123**: to try a 190, start the fake service as above and leave `--fake` out.
+- The slot's id and model are those names and its port is `FAKE190`, so `metrideck status` lists it beside the simulated scope and 123; `-i fluke190` finds it through the running service rather than in `%APPDATA%\MetriDeck\instruments.json`, and `metrideck instruments add fluke190 COM6` is refused by design.
+- A Series II answers no `CV`; MetriDeck does not offer `clear-memory` for it (the meter has `CM`, but its memories are not MetriDeck's to erase); and it leaves its display held after `setup recall` (`fluke arm` runs it again); its setup registers are 1 to 15. `metrideck fluke --fake` is the simulated **123**: to try a 190, start the fake service as above and leave `--fake` out.
 
 ### In the desktop app
 
-The **Capture** tab keeps every instrument FreeScope knows in a list on the left (drag its divider to resize it): **All instruments**, the Hantek, one row per configured meter, and **+ Add instrument…**. Selecting a row shows that instrument's own capture page.
+The **Capture** tab keeps every instrument MetriDeck knows in a list on the left (drag its divider to resize it): **All instruments**, the Hantek, one row per configured meter, and **+ Add instrument…**. Selecting a row shows that instrument's own capture page.
 
-![The Capture tab with the instrument list and a Fluke 123 panel (demo mode)](docs/images/freescope-demo-instruments.png)
+![The Capture tab with the instrument list and a Fluke 123 panel (demo mode)](docs/images/metrideck-demo-instruments.png)
 
 - **Meter pages** show the meter's identity, status, readings, settings and clock. The header shows **Read from the meter at** HH:MM:SS beside **Refresh**, and one **Sync clock** button sits beside the clock line, amber when the clock is more than 60 s off. The capture bar above the plot holds a blue **Capture A+B** button (**Capture A+B+C+D** on a four-input Fluke 190), the per-input buttons, **Min/Max (deep)** where the meter has it, **Download recording**, and the **Name** and **Notes** fields. The name counts up after each saved capture (`Fluke 123 1`, `Fluke 123 2`), and a status line under the bar says **Capturing…**, **Saving capture…**, **Working…** or the failure. Inputs switched off on the meter are disabled, and **Scope view** uses the meter's V/div and zero-marker positions when in volts mode. A Fluke 190's and 199C's display slots (R1, R2 and, on the 190, R3 and R4) name their source and unit (a row `R1 · A` reading `1.234 V`); the 123 shows bare numbers in its A and B columns. A missing value shows –. A meter whose settings are not decoded (the Fluke 190) says so instead of showing an empty table. **Auto set**, **Arm**, **Force trigger**, **Screenshot…**, **Lock/Unlock keypad**, **Save setup…** and **Load setup…** are buttons on the page; the **Meter** menu has default setup, its stored setups, Power off, Reset and, on the 123 only, Clear memories. **Power on** is greyed out: a meter that is off can't be reached through the service.
-- **All instruments** is a bench view: one lane per instrument, with its status dot, its key settings and its latest capture. **Capture all** captures them one after the other (for a meter, whichever of its inputs are switched on; a four-input Fluke 190, whose settings FreeScope cannot decode, has all four, A to D, captured); an instrument another program is using is waited for for 5 s and then skipped, with the reason shown on its lane. Each run writes a note beside the captures (`captures\groups\<id>.json`) naming every file it captured or skipped, and its captures share one group.
+- **All instruments** is a bench view: one lane per instrument, with its status dot, its key settings and its latest capture. **Capture all** captures them one after the other (for a meter, whichever of its inputs are switched on; a four-input Fluke 190, whose settings MetriDeck cannot decode, has all four, A to D, captured); an instrument another program is using is waited for for 5 s and then skipped, with the reason shown on its lane. Each run writes a note beside the captures (`captures\groups\<id>.json`) naming every file it captured or skipped, and its captures share one group.
 
-![The All instruments bench view after a Capture all (demo mode)](docs/images/freescope-demo-capture-all.png)
+![The All instruments bench view after a Capture all (demo mode)](docs/images/metrideck-demo-capture-all.png)
 
 - **+ Add instrument…** opens a dialog that **Scan**s the free COM ports for meters, **Add**s one to the instrument list and **Remove**s configured ones, telling a running service to read the list again.
 
-![The Add instrument dialog](docs/images/freescope-demo-add-instrument.png)
+![The Add instrument dialog](docs/images/metrideck-demo-add-instrument.png)
 
 - Meter captures keep their own identity and units in the Library: the **Group** column links captures from one Capture all run, Analyse and Report label the meter's channels A and B and carry their units, and Report's **Add whole group** ticks every capture of a group at once. The screenshots above come from demo mode; re-shoot them with `python tools/desk_screenshots.py`.
 
 ### The `fluke` commands
 
-`freescope-cli fluke ...` goes through the service too.
+`metrideck fluke ...` goes through the service too.
 
 - **Which meter:** the one named by `-i`, else the only configured one. With several, choose with `-i` or `--port`.
-- **`--port`** (or `FREESCOPE_FLUKE_PORT`): a configured meter's port selects that meter, still through the service. A port that no configured meter is on is opened directly, so commands that only give a port keep working without `instruments add`. `-i` overrides the variable; a `--port` on the command line that disagrees with `-i` is an error.
-- **`--direct`** opens the serial port in this program: `freescope-cli fluke --direct --port COM6 id` (with `-i`, `--port` can be left out). It is refused while the service has that port open.
-- **`fluke power on` needs `--direct`** (`freescope-cli fluke --direct --port COM6 power on`), because the service can't reach a meter that is off.
+- **`--port`** (or `METRIDECK_FLUKE_PORT`): a configured meter's port selects that meter, still through the service. A port that no configured meter is on is opened directly, so commands that only give a port keep working without `instruments add`. `-i` overrides the variable; a `--port` on the command line that disagrees with `-i` is an error.
+- **`--direct`** opens the serial port in this program: `metrideck fluke --direct --port COM6 id` (with `-i`, `--port` can be left out). It is refused while the service has that port open.
+- **`fluke power on` needs `--direct`** (`metrideck fluke --direct --port COM6 power on`), because the service can't reach a meter that is off.
 
 ### Meters in Python
 
 ```python
-from freescope.instruments.fluke import Fluke123
+from metrideck.instruments.fluke import Fluke123
 
 with Fluke123.connect("fluke123") as meter:             # through the service; held until closed
     print(meter.readings())
@@ -534,21 +534,21 @@ def test_both(instrument):
     instrument("hantek").check(1, "freq", 990, 1010)
 ```
 
-A meter is connected when first asked for and held until the run ends. Unlike the scope's, **a meter's settings are not restored** after a test. As with the scope, if another client takes a meter over, the run stops as interrupted. `--freescope-wait-scope S` applies to meters too, `--freescope-fake` gives a simulated meter without the service, and `--freescope-direct` affects only the scope.
+A meter is connected when first asked for and held until the run ends. Unlike the scope's, **a meter's settings are not restored** after a test. As with the scope, if another client takes a meter over, the run stops as interrupted. `--metrideck-wait-scope S` applies to meters too, `--metrideck-fake` gives a simulated meter without the service, and `--metrideck-direct` affects only the scope.
 
 ---
 
 ## Logging readings
 
-`freescope-cli log` records readings into a CSV, one row at a time, from one or more instruments at once, until it runs out of time or rows or you press Ctrl-C. Which instruments it opens is decided by the `--read` arguments, not by `-i`. Each instrument is held for the length of one row and given straight back, so FreeScope, another CLI or a script keeps its turns with it; an instrument that cannot be reached leaves its own cells empty and says why, and the row is written anyway. A log always goes through the scope service, so `--direct` is refused for it.
+`metrideck log` records readings into a CSV, one row at a time, from one or more instruments at once, until it runs out of time or rows or you press Ctrl-C. Which instruments it opens is decided by the `--read` arguments, not by `-i`. Each instrument is held for the length of one row and given straight back, so MetriDeck, another CLI or a script keeps its turns with it; an instrument that cannot be reached leaves its own cells empty and says why, and the row is written anyway. A log always goes through the scope service, so `--direct` is refused for it.
 
 ```powershell
-freescope-cli log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m
-freescope-cli log --read fluke123:A.main --every 0.5 --rows 500 --name "Bench warm-up"
-freescope-cli log --read hantek:ch1.freq --read hantek:ch2.vpp --every 2 --waveform-every 60
-freescope-cli log --read fluke123:A.main --every 5 --save-preset bench.json   # writes the definition, opens nothing
-freescope-cli log --preset bench.json --duration 2h        # start a saved definition again
-freescope-cli --json log --read fluke123:A.main --every 5 --rows 20    # one JSON line per row, on stdout
+metrideck log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m
+metrideck log --read fluke123:A.main --every 0.5 --rows 500 --name "Bench warm-up"
+metrideck log --read hantek:ch1.freq --read hantek:ch2.vpp --every 2 --waveform-every 60
+metrideck log --read fluke123:A.main --every 5 --save-preset bench.json   # writes the definition, opens nothing
+metrideck log --preset bench.json --duration 2h        # start a saved definition again
+metrideck --json log --read fluke123:A.main --every 5 --rows 20    # one JSON line per row, on stdout
 ```
 
 | option | what it does |
@@ -559,12 +559,12 @@ freescope-cli --json log --read fluke123:A.main --every 5 --rows 20    # one JSO
 | `--rows N` | stop after N rows (with `--duration`, whichever comes first) |
 | `--waveform-every N` | also capture a waveform every N rows, into the Library, filed under the log. One instrument supplies it: the **first instrument the log's readings name**, so a scope-plus-meter log captures the scope unless its meter reading is listed first. If that instrument cannot be had, that row's waveform is skipped and the journal says so |
 | `--name NAME` | the log's name, used in its file names (default `log`) |
-| `--out DIR` | where the log goes. Default: the log folder in the desk settings (`Documents\FreeScope\logs` unless you changed it) |
+| `--out DIR` | where the log goes. Default: the log folder in the desk settings (`Documents\MetriDeck\logs` unless you changed it) |
 | `--preset FILE` / `--save-preset FILE` | start from / write a saved definition; the options above override a preset |
 
 The definition — readings, cadence, stop conditions — is checked before any instrument is opened, so a reading an instrument does not have, or an interval under 0.2 s, is refused while nothing on the bench has been touched.
 
-**When an instrument goes missing.** An instrument that is busy, unplugged or not answering costs only its own cells: they stay empty, the reason goes in the journal, and the log keeps its cadence and its other instruments. The scope service is a different case. A log works through one connection to the service and does not pick that connection back up: if the service stops — an idle stop, a restart, or a crash — the log writes the row it was on, ends with `failed: lost connection to <instrument>` as its reason (the desktop says the same word, and `freescope-cli log` exits with 2), and closes its three files. Start a new log once the service is back; the files of the one that ended are complete as far as they go.
+**When an instrument goes missing.** An instrument that is busy, unplugged or not answering costs only its own cells: they stay empty, the reason goes in the journal, and the log keeps its cadence and its other instruments. The scope service is a different case. A log works through one connection to the service and does not pick that connection back up: if the service stops — an idle stop, a restart, or a crash — the log writes the row it was on, ends with `failed: lost connection to <instrument>` as its reason (the desktop says the same word, and `metrideck log` exits with 2), and closes its three files. Start a new log once the service is back; the files of the one that ended are complete as far as they go.
 
 **One log is three files** in the log folder, all named `<YYYY-mm-dd_HHMMSS>_<name>` (then `_2`, `_3`, … if that name is taken):
 
@@ -572,20 +572,20 @@ The definition — readings, cadence, stop conditions — is checked before any 
 - **`…json`** — the sidecar: the definition, each instrument's identity, model and settings at the start, when it started and stopped and why, how many rows it wrote, counts of the errors, settings changes, delays and waveforms, the last events of each kind, and the journal's name. Rewritten atomically about once a second and at the end.
 - **`…events.jsonl`** — the journal: every error, settings change, delay and waveform as one JSON line, the complete history on disk.
 
-The **Library** tab lists logs (time, name, rows, instruments, why it stopped) under its captures; double-click one to open its folder. It only lists what is in the log folder it was given (the desk setting's `logs_dir`, `Documents\FreeScope\logs` by default), which is what no `--out` at all gives you; a log written with `--out` somewhere else is on disk but not in that list.
+The **Library** tab lists logs (time, name, rows, instruments, why it stopped) under its captures; double-click one to open its folder. It only lists what is in the log folder it was given (the desk setting's `logs_dir`, `Documents\MetriDeck\logs` by default), which is what no `--out` at all gives you; a log written with `--out` somewhere else is on disk but not in that list.
 
-**In the desktop app**, the **Log** tab does the same: tick readings from the instruments the service knows, set **Every**, the **Stop** condition (manual, a duration, a number of rows, or either) and **Waveforms** every N rows, then **Start** / **Stop**. **Save preset…** and **Load preset…** are the same files the CLI's `--preset` uses. **Load preset…** refuses a preset it cannot show - a cadence, duration or row count outside what its fields hold, one more precise than its fields can enter, or a reading whose instrument is not connected - and names every one of them instead of quietly shortening the log; nothing is changed until a preset that fits is chosen. The CLI takes a wider range than the tab's fields do (any duration, any interval from 0.2 s), so a preset that the tab refuses still runs with `freescope-cli log --preset`. The tab shows the latest row and the notices, and keeps up however slow the rest of the window is — the log itself runs in its own worker, and the full history is in the files. Closing the window while a log runs asks first and waits for the row in flight.
+**In the desktop app**, the **Log** tab does the same: tick readings from the instruments the service knows, set **Every**, the **Stop** condition (manual, a duration, a number of rows, or either) and **Waveforms** every N rows, then **Start** / **Stop**. **Save preset…** and **Load preset…** are the same files the CLI's `--preset` uses. **Load preset…** refuses a preset it cannot show - a cadence, duration or row count outside what its fields hold, one more precise than its fields can enter, or a reading whose instrument is not connected - and names every one of them instead of quietly shortening the log; nothing is changed until a preset that fits is chosen. The CLI takes a wider range than the tab's fields do (any duration, any interval from 0.2 s), so a preset that the tab refuses still runs with `metrideck log --preset`. The tab shows the latest row and the notices, and keeps up however slow the rest of the window is — the log itself runs in its own worker, and the full history is in the files. Closing the window while a log runs asks first and waits for the row in flight.
 
 **A meter's TrendPlot** can be exported the same way, without logging anything live:
 
 ```powershell
-freescope-cli fluke trend download --log AB          # both inputs as one log, in the log folder
-freescope-cli fluke trend download --log AB --out D:\logs
+metrideck fluke trend download --log AB          # both inputs as one log, in the log folder
+metrideck fluke trend download --log AB --out D:\logs
 ```
 
-That writes the same three files: one row per sample time, each input's min and max with its unit, and a sidecar that says the step and first sample time of each grid. The times are put on this computer's clock when the meter's clock agrees with ours to within a minute; they stay the meter's own when it does not, and also when this computer's own reading falls in the hour its clock change repeats - a wall time that happened twice is not one instant, and an hour is not something to guess. The sidecar always says which it used (`time_source`), why (`time_reason`, blank when the two clocks agreed) and how far apart the clocks were (`meter_minus_pc_s`), so the arithmetic can be redone; the `elapsed_s` column is the spacing that holds whichever clock you believe. A statistic's date on a record that spans several days is inferred from the clock read - the sidecar keeps the raw seconds since midnight and says whether the record itself confirms that date (`date_verified`). Set the meter's clock first with `freescope-cli fluke clock --sync`.
+That writes the same three files: one row per sample time, each input's min and max with its unit, and a sidecar that says the step and first sample time of each grid. The times are put on this computer's clock when the meter's clock agrees with ours to within a minute; they stay the meter's own when it does not, and also when this computer's own reading falls in the hour its clock change repeats - a wall time that happened twice is not one instant, and an hour is not something to guess. The sidecar always says which it used (`time_source`), why (`time_reason`, blank when the two clocks agreed) and how far apart the clocks were (`meter_minus_pc_s`), so the arithmetic can be redone; the `elapsed_s` column is the spacing that holds whichever clock you believe. A statistic's date on a record that spans several days is inferred from the clock read - the sidecar keeps the raw seconds since midnight and says whether the record itself confirms that date (`date_verified`). Set the meter's clock first with `metrideck fluke clock --sync`.
 
-Like every other log, this one reaches the meter through the FreeScope service: `--direct` is refused for `--log`, as is a port no meter in the instrument list is on (`trend download A --csv` still opens `--port` itself, as it always did). The meter is held for the download alone and given back before the files are written, so another program keeps its turn while a day of TrendPlot is being written out. Its columns and its sidecar name the meter the recording came from - `fluke123-2` for the second one on the bench - so a log can still be traced back to its meter.
+Like every other log, this one reaches the meter through the MetriDeck service: `--direct` is refused for `--log`, as is a port no meter in the instrument list is on (`trend download A --csv` still opens `--port` itself, as it always did). The meter is held for the download alone and given back before the files are written, so another program keeps its turn while a day of TrendPlot is being written out. Its columns and its sidecar name the meter the recording came from - `fluke123-2` for the second one on the bench - so a log can still be traced back to its meter.
 
 **What one read costs, measured on the bench (2026-12-03, through the service, 10 reads each, each inside its own `hold()`, scope at 5 ms/div with both channels on, 4K frame).** These are single reads, not whole rows: a logged row also takes the instrument's settings snapshot — a `QS` block for the Fluke — so a row costs more than these numbers say.
 
@@ -605,31 +605,31 @@ So start from an interval of at least 1.5 × the row time you measured: roughly 
 ### Common failure recovery
 
 - **Scope not found / Windows Code 43:** plug the scope's rear USB port directly into the PC (not through a USB 2.0 hub) and verify **WinUSB** is installed for **DSO2D15** in Zadig.
-- **Scope service unavailable:** run `freescope-service --status`, check `%LOCALAPPDATA%\freescope\service\service.log`, or press **Capture** again in FreeScope to restart the service.
-- **Scope busy:** check who holds it with `freescope-service --status` or in the FreeScope status bar. Use **Ask to release** first, or **Override** / `freescope-service --stop --force` only if you want to interrupt the running script or test.
+- **Scope service unavailable:** run `metrideck service --status`, check Windows `%LOCALAPPDATA%\MetriDeck\service\service.log` (Linux `~/.local/share/MetriDeck/service/service.log`), or press **Capture** again in MetriDeck to restart the service.
+- **Scope busy:** check who holds it with `metrideck service --status` or in the MetriDeck status bar. Use **Ask to release** first, or **Override** / `metrideck service --stop --force` only if you want to interrupt the running script or test.
 - **Missed trigger (`NoTrigger`):** switch Trigger Sweep from `normal` to `auto`, or verify the trigger source and level match the input signal.
-- **Interrupted deep capture twice (double Ctrl-C):** Ctrl-C once during a deep read waits for the transfer to finish so the scope stays healthy. Interrupting twice leaves the deep depth set (`memory depth left at ...`); the service or next capture finishes draining the old transfer before restoring depth. Until then, do not change depth or Run/Stop by hand. If the scope ends up returning `NoTrigger` on every capture, run one capture at the interrupted memory depth (for example `freescope-cli capture --points 400k --npz recover.npz`) to resume and finish the old transfer. Reopening USB is not a reliable cure.
-- **Filing a bug report:** use **Help → Copy diagnostics** in FreeScope (it omits serial numbers, local paths, and service tokens) and attach it to the GitHub issue template.
+- **Interrupted deep capture twice (double Ctrl-C):** Ctrl-C once during a deep read waits for the transfer to finish so the scope stays healthy. Interrupting twice leaves the deep depth set (`memory depth left at ...`); the service or next capture finishes draining the old transfer before restoring depth. Until then, do not change depth or Run/Stop by hand. If the scope ends up returning `NoTrigger` on every capture, run one capture at the interrupted memory depth (for example `metrideck capture --points 400k --npz recover.npz`) to resume and finish the old transfer. Reopening USB is not a reliable cure.
+- **Filing a bug report:** use **Help → Copy diagnostics** in MetriDeck (it omits serial numbers, local paths, and service tokens) and attach it to the [GitHub issue template](https://github.com/AlligatorDan/MetriDeck/issues).
 
 ### Uninstall
 
 1. Stop any running scope service:
 
    ```powershell
-   freescope-service --stop --force
+   metrideck service --stop --force
    ```
 
 2. Uninstall the Python package:
 
    ```powershell
-   python -m pip uninstall freescope
+   python -m pip uninstall metrideck
    ```
 
 3. Optionally remove local settings, logs, demo data, and saved libraries:
-   - `%APPDATA%\freescope` (FreeScope settings)
-   - `%LOCALAPPDATA%\freescope` (scope service logs and endpoint state)
-   - `%LOCALAPPDATA%\FreeScope Demo` (demo mode data)
-   - `Documents\FreeScope` (your saved captures and exported reports — back up first if needed)
+   - `%APPDATA%\MetriDeck` / Linux `~/.config/MetriDeck` (MetriDeck settings and instrument registry)
+   - `%LOCALAPPDATA%\MetriDeck` / Linux `~/.local/share/MetriDeck` (scope service logs and endpoint state)
+   - `%LOCALAPPDATA%\MetriDeck Demo` / Linux `~/.local/share/MetriDeck Demo` (demo mode data)
+   - `Documents\MetriDeck` (your saved captures, logs, and exported reports — back up first if needed)
 
 ### Roll back the WinUSB driver (restore Hantek stock USB driver)
 
@@ -648,7 +648,7 @@ Zadig replaces the Windows driver for **DSO2D15** with **WinUSB**, which Hantek'
 - **Tested hardware only:** verified on a Hantek DSO2D15 running firmware `3.0.0(230831.00)`. Other DSO2000 models or firmware versions may differ.
 - **Unsupported firmware features:** `WINdow` trigger, `HRESolution` acquisition type, and LIN trigger level do not work on firmware `3.0.0` and are omitted. Horizontal position moves only the scope screen, not captured data. Whether averaging reaches captured data is not yet verified (`capture()` restarts acquisition, which may reset the average).
 - **Not covered:** math/FFT, cursors, mask, and display settings (results never leave the scope over USB), ROLL/XY timebase modes, and protocol decode.
-- **Commands that hang USB until the scope is power-cycled:** sending an arbitrary-waveform upload that is not exactly 4096 points, writing a `:SETUp:ALL?` reply back with `:SETUp:ALL`, `*RST`, or `:CALibrate:*`. Avoid these with `freescope-cli raw`; `upload_arb()` / `freescope-cli arb` always send exactly 4096 valid points.
+- **Commands that hang USB until the scope is power-cycled:** sending an arbitrary-waveform upload that is not exactly 4096 points, writing a `:SETUp:ALL?` reply back with `:SETUp:ALL`, `*RST`, or `:CALibrate:*`. Avoid these with `metrideck raw`; `upload_arb()` / `metrideck arb` always send exactly 4096 valid points.
 - **Firmware workarounds built into the library** (details and evidence in [docs/hardware-notes.md](docs/hardware-notes.md)):
   - Waveform readout uses the undocumented `PRIVate:WAVeform:DATA:ALL?` (documented `:WAVeform:DATA:ALL?` sends CH1 twice when both channels are enabled).
   - Run/stop uses the undocumented `:RUNning ON|OFF` (Single sweep stops the scope, and switching back to Auto does not restart it).
@@ -659,7 +659,7 @@ Zadig replaces the Windows driver for **DSO2D15** with **WinUSB**, which Hantek'
 
 ---
 
-## More about FreeScope
+## More about MetriDeck
 
 - [Hardware quirks](docs/hardware-notes.md) documents firmware behavior, waveform metadata, and deep-transfer recovery, and what the Fluke 123 was observed to do.
 - [Lessons learned](docs/lessons-learned.md) covers reliable captures and automated bench tests.

@@ -18,19 +18,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from freescope.errors import DsoError
-from freescope.fake import FakeTransport
-from freescope.instruments import registry
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke.link import SerialLink
-from freescope.instruments.fluke.sim123 import FakeFluke123Port
-from freescope.instruments.registry import Found, add_instrument, load_instruments, remove_instrument, scan
-from freescope.service import app, endpoint, launch, server
-from freescope.service.client import RemoteTransport
-from freescope.service.endpoint import Endpoint, write_endpoint
-from freescope.service.protocol import recv_msg, send_msg
-from freescope.service.server import ScopeService
-from freescope.transport import VisaTransport
+from metrideck.errors import DsoError
+from metrideck.fake import FakeTransport
+from metrideck.instruments import registry
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke.link import SerialLink
+from metrideck.instruments.fluke.sim123 import FakeFluke123Port
+from metrideck.instruments.registry import Found, add_instrument, load_instruments, remove_instrument, scan
+from metrideck.service import app, endpoint, launch, server
+from metrideck.service.client import RemoteTransport
+from metrideck.service.endpoint import Endpoint, write_endpoint
+from metrideck.service.protocol import recv_msg, send_msg
+from metrideck.service.server import ScopeService
+from metrideck.transport import VisaTransport
 
 from service import test_slots
 from service.conftest import call, raw_client, wait_until
@@ -44,15 +44,15 @@ def no_retry_pauses(monkeypatch):
     monkeypatch.setattr(link_module, "_RETRY_PAUSES_S", (0.0, 0.0, 0.0))
 
 IDENTITY = FakeFluke123Port().identity
-LOCKED = ("the instrument list is locked by another FreeScope program (a scan?); "
+LOCKED = ("the instrument list is locked by another MetriDeck program (a scan?); "
           "try again when it has finished")
 
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     """No test sees the user's registry, service or serial ports, or starts a service."""
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "svc"))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "svc"))
     (tmp_path / "svc").mkdir()
 
     def refuse(*args, **kwargs):
@@ -221,7 +221,7 @@ def test_scan_ignores_other_replies_and_logs_errors_and_silence(caplog):
     other.identity, ninety.identity = "ACME 9000;V1", "FLUKE 196C;V07.15"
     ports = Ports(COM1=silent_port(), COM2=other, COM3=silent_port(), COM4=ninety, COM5=FakeFluke123Port())
     ports.failures["COM3"] = PermissionError(13, "Access is denied")
-    with caplog.at_level(logging.INFO, logger="freescope"):
+    with caplog.at_level(logging.INFO, logger="metrideck"):
         found = ports.scan()
     assert [f.port for f in found] == ["COM5"]
     assert ports.opened == ["COM1", "COM2", "COM3", "COM4", "COM5"]
@@ -724,7 +724,7 @@ def test_reload_gives_up_while_the_service_folders_lock_is_taken(serve, monkeypa
 
 
 def another_registry_service(tmp_path):
-    """A service whose registry is not the one this program's scan reads (another FREESCOPE_INSTRUMENTS)."""
+    """A service whose registry is not the one this program's scan reads (another METRIDECK_INSTRUMENTS)."""
     other = tmp_path / "elsewhere" / "list.json"
     service = ScopeService(lambda resource, ms: FakeTransport(), idle_s=60, endpoint_dir=tmp_path / "svc",
                            load_registry=functools.partial(load_instruments, other, strict=True),
@@ -778,7 +778,7 @@ def test_a_scan_waits_for_a_reload_of_another_registry(tmp_path, monkeypatch):
 
 @pytest.fixture
 def start_real_service(tmp_path, monkeypatch):
-    """`freescope-service` (not --fake) in this process, on the test's folders. It uses no instrument."""
+    """`metrideck service` (not --fake) in this process, on the test's folders. It uses no instrument."""
     def no_usb(*args, **kwargs):
         raise AssertionError("this test must not open USB")
 

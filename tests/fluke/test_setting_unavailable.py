@@ -3,8 +3,8 @@ same message texts they have always raised. Because it subclasses `ValueError`, 
 and test keeps working; the hardware test wrapper skips on this type alone, never on message fragments."""
 import pytest
 
-from freescope.instruments.fluke.setup_map_199c import WRITABLE_199C
-from freescope.instruments.fluke.writable import SettingUnavailable, parse_value
+from metrideck.instruments.fluke.setup_map_199c import WRITABLE_199C
+from metrideck.instruments.fluke.writable import SettingUnavailable, parse_value
 
 
 def test_setting_unavailable_is_a_value_error():

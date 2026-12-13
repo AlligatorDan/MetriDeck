@@ -12,13 +12,13 @@ from datetime import datetime
 
 import pytest
 
-from freescope.datalog.trend import save_trend_log
-from freescope.errors import FlukeRejected, ProtocolError
-from freescope.instruments.fluke import sim199c
-from freescope.instruments.fluke.link import SerialLink
-from freescope.instruments.fluke.profiles import PROFILE_199C
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
-from freescope.instruments.fluke.sim123 import _Rejected
+from metrideck.datalog.trend import save_trend_log
+from metrideck.errors import FlukeRejected, ProtocolError
+from metrideck.instruments.fluke import sim199c
+from metrideck.instruments.fluke.link import SerialLink
+from metrideck.instruments.fluke.profiles import PROFILE_199C
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.fluke.sim123 import _Rejected
 
 
 class SingleSlotPort(sim199c.FakeFluke199CPort):
@@ -126,7 +126,7 @@ def test_a_log_whose_clock_disagrees_and_whose_records_are_unstamped_does_not_sa
     meter's."""
     import dataclasses
 
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
 
     real = Meter.trend
     monkeypatch.setattr(Meter, "trend", lambda self, channel, **kw: dataclasses.replace(

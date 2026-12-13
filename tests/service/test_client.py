@@ -6,12 +6,12 @@ import threading
 
 import pytest
 
-from freescope.errors import DsoError, Preempted, ScopeBusy
-from freescope.fake import FakeTransport
-from freescope.scope import Scope
-from freescope.service.broker import ClientInfo
-from freescope.service.client import RemoteTransport
-from freescope.service.protocol import recv_msg, send_msg
+from metrideck.errors import DsoError, Preempted, ScopeBusy
+from metrideck.fake import FakeTransport
+from metrideck.scope import Scope
+from metrideck.service.broker import ClientInfo
+from metrideck.service.client import RemoteTransport
+from metrideck.service.protocol import recv_msg, send_msg
 
 from .conftest import connect, hello_header, wait_until
 
@@ -123,7 +123,7 @@ def test_default_wait_notice_logged_once(fake_service, caplog):
     _, _, ep = fake_service
     a = RemoteTransport.connect(ep, name="A", pid=88)
     try:
-        with caplog.at_level("WARNING", logger="freescope"):
+        with caplog.at_level("WARNING", logger="metrideck"):
             with pytest.raises(ScopeBusy):
                 RemoteTransport.connect(ep, name="B", wait_s=0.2)
     finally:
@@ -199,7 +199,7 @@ def test_preempted_is_sticky(fake_service):
     service, _, ep = fake_service
     a = RemoteTransport.connect(ep, name="A")
     try:
-        service._broker.revoke(ClientInfo(id=99, name="FreeScope", pid=77, kind="gui"))   # revoke A
+        service._broker.revoke(ClientInfo(id=99, name="MetriDeck", pid=77, kind="gui"))   # revoke A
         with pytest.raises(Preempted) as first:
             a.query("*IDN?")
         service.stop()                                   # no contact needed any more
@@ -273,7 +273,7 @@ def test_preserved_releases_hold_after_exception(fake_service):
 def test_share_queued_op_outlasts_socket_timeout(fake_service, monkeypatch):
     import time
 
-    from freescope.service import client
+    from metrideck.service import client
 
     monkeypatch.setattr(client, "_MIN_SOCKET_TIMEOUT_S", 0.3)
     service, _, ep = fake_service
@@ -302,7 +302,7 @@ def test_share_queued_op_outlasts_socket_timeout(fake_service, monkeypatch):
 
 
 def test_socket_timeout_drops_connection_never_stale_reply(fake_service, monkeypatch):
-    from freescope.service import client
+    from metrideck.service import client
 
     monkeypatch.setattr(client, "_MIN_SOCKET_TIMEOUT_S", 0.3)
     service, _, ep = fake_service
@@ -363,13 +363,13 @@ def test_release_inside_hold_keeps_later_holds_atomic(fake_service):
 
 def test_override_inside_hold(fake_service):
     service, _, ep = fake_service
-    g = RemoteTransport.connect(ep, name="FreeScope", kind="gui")
+    g = RemoteTransport.connect(ep, name="MetriDeck", kind="gui")
     contenders: list = []
     try:
         with g.hold():
             assert g.override() is None                  # already holding: nothing revoked, nothing extra
             g.release()                                  # so this is a no-op
-            assert (service.status()["holder"] or {}).get("name") == "FreeScope"
+            assert (service.status()["holder"] or {}).get("name") == "MetriDeck"
         assert service.status()["holder"] is None
         with g.hold():
             contenders.append(_start_contender(service, ep))
@@ -383,12 +383,12 @@ def test_override_inside_hold(fake_service):
 def test_override_and_release_balance(fake_service):
     service, _, ep = fake_service
     a = RemoteTransport.connect(ep, name="A", share=True)
-    g = RemoteTransport.connect(ep, name="FreeScope", kind="gui")
+    g = RemoteTransport.connect(ep, name="MetriDeck", kind="gui")
     contenders: list = []
     try:
         with Scope(a).preserved():
             assert g.override()["name"] == "A"
-        assert service.status()["holder"]["name"] == "FreeScope"
+        assert service.status()["holder"]["name"] == "MetriDeck"
         g.release()
         assert service.status()["holder"] is None
         g.release()                                      # second release: no-op, no error
@@ -409,7 +409,7 @@ def test_override_and_release_balance(fake_service):
 
 def test_abandoned_transfer_warning_through_service(fake_service, monkeypatch, caplog):
     """Through the service a failed drain is not the user's problem: the service finishes the transfer itself."""
-    from freescope import scope as scope_mod
+    from metrideck import scope as scope_mod
 
     _, _, ep = fake_service
     rt = RemoteTransport.connect(ep, name="t")
@@ -417,7 +417,7 @@ def test_abandoned_transfer_warning_through_service(fake_service, monkeypatch, c
     def no_drain(*a, **k):
         raise DsoError("link died")
     monkeypatch.setattr(scope_mod, "drain_transfer", no_drain)
-    from freescope.service import guard as guard_mod
+    from metrideck.service import guard as guard_mod
     monkeypatch.setattr(guard_mod, "drain_transfer", lambda *a, **k: 0)   # the service's own drain: not tested here
 
     def stop(done, total):
@@ -428,7 +428,7 @@ def test_abandoned_transfer_warning_through_service(fake_service, monkeypatch, c
         s = Scope(rt)
         s.ch1.set(enabled=True)
         s.ch2.set(enabled=False)
-        with caplog.at_level("WARNING", logger="freescope"):
+        with caplog.at_level("WARNING", logger="metrideck"):
             with pytest.raises(KeyboardInterrupt):
                 s.capture(points=40_000, progress=stop)
         msgs = [r.getMessage() for r in caplog.records]
@@ -488,8 +488,8 @@ def test_close_does_not_wait_for_the_service_drain(make_service, monkeypatch):
     the drain of an abandoned transfer takes minutes."""
     import time
 
-    from freescope import hardware as hw
-    from freescope.service import client as client_mod
+    from metrideck import hardware as hw
+    from metrideck.service import client as client_mod
 
     monkeypatch.setattr(client_mod, "_MIN_SOCKET_TIMEOUT_S", 1.0)
     fake = Gated()

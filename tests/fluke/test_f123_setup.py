@@ -12,14 +12,14 @@ from pathlib import Path
 
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import edit_setup, parse_setup
-from freescope.instruments.fluke.setup_map_123 import decode_settings
+from metrideck.errors import FlukeRejected, ProtocolError, ScopeTimeout
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.fluke.codec import edit_setup, parse_setup
+from metrideck.instruments.fluke.setup_map_123 import decode_settings
 
 from .wire import sent
 
-SIM = files("freescope.instruments.fluke") / "sim_data/123"
+SIM = files("metrideck.instruments.fluke") / "sim_data/123"
 SCOPE = (SIM / "qs_scope.bin").read_bytes()
 TREND = (SIM / "qs_trend.bin").read_bytes()
 

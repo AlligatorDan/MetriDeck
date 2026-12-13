@@ -1,4 +1,4 @@
-"""Tests against the real Fluke 123. The whole file is skipped unless FREESCOPE_FLUKE_PORT names its port,
+"""Tests against the real Fluke 123. The whole file is skipped unless METRIDECK_FLUKE_PORT names its port,
 and like every hardware test it is deselected by default.
 
 Bench: the meter's optical cable on that port; meter input A on the DSO2D15's generator output, input B on
@@ -7,14 +7,14 @@ about 200-500 mV/div, timebase 0.5 ms/div (up to 5 ms/div), A and B on. Run with
 because the meter's mode can only be changed on the meter:
 
 1. scope mode (TrendPlot off):
-   $env:FREESCOPE_FLUKE_PORT="COM6"; python -m pytest -m "hardware and not trend" tests/hardware/test_fluke123_hw.py -v
+   $env:METRIDECK_FLUKE_PORT="COM6"; python -m pytest -m "hardware and not trend" tests/hardware/test_fluke123_hw.py -v
 2. TrendPlot on with A and B for at least 60 s:
-   $env:FREESCOPE_FLUKE_PORT="COM6"; python -m pytest -m "hardware and trend" tests/hardware/test_fluke123_hw.py -v
+   $env:METRIDECK_FLUKE_PORT="COM6"; python -m pytest -m "hardware and trend" tests/hardware/test_fluke123_hw.py -v
 
 A test that finds the meter in the other mode skips and says what to do. The tests that change the meter's
 settings or clock (setup round trip, reset, clock) say so in their docstrings and run last, in this order, so
 that the synced clock is what the run leaves behind. Only the Hantek's generator is changed, and it is restored.
-Screenshots and the owner's setup are saved in the --freescope-artifacts folder (freescope-artifacts).
+Screenshots and the owner's setup are saved in the --metrideck-artifacts folder (metrideck-artifacts).
 """
 import json
 import math
@@ -28,15 +28,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError, ScopeTimeout
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import (decode_admin, decode_samples, parse_setup, sample_mask,
+from metrideck.errors import FlukeRejected, ProtocolError, ScopeTimeout
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.fluke.codec import (decode_admin, decode_samples, parse_setup, sample_mask,
                                                split_waveform)
-from freescope.instruments.fluke.link import Reply
+from metrideck.instruments.fluke.link import Reply
 
-PORT = os.environ.get("FREESCOPE_FLUKE_PORT")
+PORT = os.environ.get("METRIDECK_FLUKE_PORT")
 if not PORT:
-    pytest.skip("set FREESCOPE_FLUKE_PORT (for example COM6) to run the Fluke 123 hardware tests",
+    pytest.skip("set METRIDECK_FLUKE_PORT (for example COM6) to run the Fluke 123 hardware tests",
                 allow_module_level=True)
 
 pytestmark = pytest.mark.hardware
@@ -71,7 +71,7 @@ def tell(request):
 
 @pytest.fixture
 def artifacts(request) -> Path:
-    folder = Path(request.config.getoption("--freescope-artifacts"))
+    folder = Path(request.config.getoption("--metrideck-artifacts"))
     if not folder.is_absolute():
         folder = Path(request.config.invocation_params.dir) / folder
     folder.mkdir(parents=True, exist_ok=True)
@@ -218,7 +218,7 @@ def test_hw_link_left_at_1200():
             meter._link.exchange("QW 11", Reply.BLOCKS, timeout_s=0.3, retry_rejected=True)
     finally:
         meter.close()
-    with serial.Serial(PORT, 1200, timeout=3, write_timeout=1) as port:       # no FreeScope code from here
+    with serial.Serial(PORT, 1200, timeout=3, write_timeout=1) as port:       # no MetriDeck code from here
         time.sleep(0.2)
         port.reset_input_buffer()
         for _ in range(3):                      # a real 123 now and then refuses a good query once
@@ -301,7 +301,7 @@ def _put_owner_setup_back(meter: Fluke123, saved: Path, owner_text: str, tell) -
 
 def _say_how_to_restore(saved: Path, tell) -> None:
     tell("THE METER'S SETUP MAY NOT BE RESTORED. Once it answers again run: "
-         f'freescope-cli fluke --port {PORT} setup load "{saved}"')
+         f'metrideck fluke --port {PORT} setup load "{saved}"')
 
 
 def test_hw_setup_save_restore_roundtrip(meter, artifacts, tell):

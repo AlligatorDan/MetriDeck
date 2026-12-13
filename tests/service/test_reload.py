@@ -14,12 +14,12 @@ import threading
 
 import pytest
 
-from freescope.errors import DsoError
-from freescope.fake import FakeTransport
-from freescope.instruments.registry import add_instrument, load_instruments, remove_instrument
-from freescope.service import server
-from freescope.service.broker import Broker, ClientInfo
-from freescope.service.protocol import send_msg
+from metrideck.errors import DsoError
+from metrideck.fake import FakeTransport
+from metrideck.instruments.registry import add_instrument, load_instruments, remove_instrument
+from metrideck.service import server
+from metrideck.service.broker import Broker, ClientInfo
+from metrideck.service.protocol import send_msg
 
 from . import test_slots
 from .conftest import call, connect, hello_header, raw_client, wait_until
@@ -29,7 +29,7 @@ no_link_pauses = test_slots.no_link_pauses          # autouse here too
 
 REMOVED = "instrument 'fluke123' was removed"
 NOTHING = {"ok": True, "added": [], "removed": [], "replaced": []}
-STOPPING = "the FreeScope service is stopping"
+STOPPING = "the MetriDeck service is stopping"
 
 
 class PortBench(Bench):
@@ -183,7 +183,7 @@ def test_reload_from_a_meter_connection(make_rig):
 def test_reload_without_a_registry_changes_nothing(make_service):
     """The simulated (`--fake`) service's instruments never change."""
     bench = PortBench("COM6")
-    from freescope.instruments.registry import InstrumentConfig
+    from metrideck.instruments.registry import InstrumentConfig
     meter = InstrumentConfig("fluke123", "fluke123", "COM6")
     service, ep = make_service(lambda r, ms: FakeTransport(), instruments=[meter], open_fluke_link=bench.open)
     s = raw_client(ep, share=True, protocol=2)
@@ -296,7 +296,7 @@ def test_reload_answers_although_a_close_is_stuck(make_rig, monkeypatch, caplog)
     monkeypatch.setattr(server, "_CLOSE_WAIT_S", 0.2)
     rig.repoint("COM7")
     rig.com6.arm("PC 1200")                                  # never gets further while the reload waits
-    with caplog.at_level(logging.WARNING, logger="freescope.service"):
+    with caplog.at_level(logging.WARNING, logger="metrideck.service"):
         assert rig.reload() == {**NOTHING, "replaced": ["fluke123"]}
     assert "fluke123 on COM6 has not closed" in caplog.text
     assert rig.meter()["port"] == "COM6" and rig.meter()["retiring"] is True
@@ -527,7 +527,7 @@ def test_reload_publishes_status_events(make_rig):
     assert call(sub, {"op": "subscribe", "token": rig.ep.token, "client_id": None, "protocol": 2})[0]["ok"]
     rig.repoint("COM7")
     rig.reload()
-    from freescope.service.protocol import recv_msg
+    from metrideck.service.protocol import recv_msg
     while True:                                              # times out if the replacement is never announced
         event, _ = recv_msg(sub)
         if event["event"] != "status":
@@ -616,7 +616,7 @@ def test_a_service_keeps_the_folder_it_started_in(make_rig, monkeypatch, tmp_pat
     started_in = server.service_dir()
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(elsewhere))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(elsewhere))
     rig.service.stop()
     assert (started_in / server.STOPPING_FILE).exists()
     assert list(elsewhere.iterdir()) == []

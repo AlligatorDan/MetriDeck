@@ -19,14 +19,14 @@ from typing import Callable
 
 import pytest
 
-from freescope.datalog import CsvLogWriter, LogDefinition, LogWriteError, ReadingRef
-from freescope.datalog import runner as runner_module
-from freescope.datalog import writer as writer_module
-from freescope.datalog.runner import LogRunner, header_units
-from freescope.errors import Preempted, ProtocolError, ScopeBusy, ScopeTimeout
-from freescope.instruments.fluke import Fluke123
-from freescope.service import launch
-from freescope.service.client import RemoteTransport
+from metrideck.datalog import CsvLogWriter, LogDefinition, LogWriteError, ReadingRef
+from metrideck.datalog import runner as runner_module
+from metrideck.datalog import writer as writer_module
+from metrideck.datalog.runner import LogRunner, header_units
+from metrideck.errors import Preempted, ProtocolError, ScopeBusy, ScopeTimeout
+from metrideck.instruments.fluke import Fluke123
+from metrideck.service import launch
+from metrideck.service.client import RemoteTransport
 
 from service import test_slots                            # the in-process fake service bench
 from service.conftest import make_service, wait_until     # noqa: F401 - fixtures `rig` needs
@@ -531,7 +531,7 @@ def test_the_row_wait_is_bounded(tmp_path):
 @pytest.fixture
 def never_the_real_service(tmp_path, monkeypatch):
     """No test here may find the owner's own service, or start one."""
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
 
     def popen(*args, **kwargs):
         raise AssertionError("a test tried to start a real scope service")
@@ -543,8 +543,8 @@ def never_the_real_service(tmp_path, monkeypatch):
 def test_held_instrument_does_not_stall_others(tmp_path, rig, held, never_the_real_service):
     """Through a real broker: a second client holds one slot, and the log keeps the other instrument's
     cadence, leaves the held one's cells empty with "held by â€¦", and never blocks at startup."""
-    from freescope.datalog.sources import FlukeSource, HantekSource
-    from freescope.scope import Scope
+    from metrideck.datalog.sources import FlukeSource, HantekSource
+    from metrideck.scope import Scope
 
     def close_quietly(client) -> None:
         with contextlib.suppress(Exception):
@@ -630,8 +630,8 @@ def test_a_lost_service_ends_the_log_instead_of_blanking_it(tmp_path, rig, never
     """Ruling L11: a log never picks the service back up by itself. When the connection it works through
     dies, the log ends then and there and says which instrument it lost. Running on with that instrument's
     cells empty, to its row limit, and calling the result a finished log, is the failure this rules out."""
-    from freescope.datalog.sources import HantekSource
-    from freescope.scope import Scope
+    from metrideck.datalog.sources import HantekSource
+    from metrideck.scope import Scope
 
     transport = RemoteTransport.connect(rig.ep, name="log", share=True)
     try:
@@ -667,7 +667,7 @@ def test_a_meter_that_goes_quiet_mid_log_only_blanks_its_cells(tmp_path, rig, ne
     """The other half of the same rule: the service is up and the meter is not. That is one instrument's
     fault, so the log keeps going - the meter's cells go empty with what the service said, and the log
     ends at its row limit, not as a lost connection."""
-    from freescope.datalog.sources import FlukeSource
+    from metrideck.datalog.sources import FlukeSource
 
     meter = Fluke123.connect("fluke123", name="log", share=True)
     seen: list[int] = []
@@ -704,8 +704,8 @@ def test_a_service_that_is_gone_before_the_first_row_ends_the_log(tmp_path, rig,
     """The connection can go before this run has read anything. Saying "that instrument was not there at
     startup" and blanking every row to the row limit is the failure here: the service this log works
     through is not coming back (ruling L11), so the log ends and says which instrument it lost."""
-    from freescope.datalog.sources import HantekSource
-    from freescope.scope import Scope
+    from metrideck.datalog.sources import HantekSource
+    from metrideck.scope import Scope
 
     transport = RemoteTransport.connect(rig.ep, name="log", share=True)
     try:
@@ -734,8 +734,8 @@ def test_a_lost_service_at_a_scheduled_capture_ends_the_log(tmp_path, rig, never
     """A periodic waveform is a request like any other, and the connection can go on the last row of the
     log: reducing that to one missed-waveform note and then reporting the row limit as a finished log is
     the failure here. The rows are the log's; the connection is not coming back."""
-    from freescope.datalog.sources import HantekSource
-    from freescope.scope import Scope
+    from metrideck.datalog.sources import HantekSource
+    from metrideck.scope import Scope
 
     transport = RemoteTransport.connect(rig.ep, name="log", share=True)
     try:
@@ -770,8 +770,8 @@ def test_a_lost_reply_to_the_hold_release_ends_the_log(tmp_path, rig, never_the_
     """The row came back complete and the hold was given back - only the reply to giving it back never
     arrived, because the connection went in that moment. Nothing else in this run asks the service
     anything, so a log that ends at its row limit here never learns the connection is gone."""
-    from freescope.datalog.sources import HantekSource
-    from freescope.scope import Scope
+    from metrideck.datalog.sources import HantekSource
+    from metrideck.scope import Scope
 
     class GoneAfterTheRead(HantekSource):
         """The connection goes between the row's last read and the release that follows it."""
@@ -809,9 +809,9 @@ def test_a_takeover_latched_behind_a_complete_row_ends_the_log(tmp_path, rig, ne
     the release swallows the `Preempted` its reply carried, so nothing this row raised says so. The client
     latched it, and a log that ends at its row limit here reports a finished log over a connection it can
     never use again. The run asks the transport what it latched and ends with the take-over."""
-    from freescope.datalog.sources import HantekSource
-    from freescope.errors import Preempted
-    from freescope.scope import Scope
+    from metrideck.datalog.sources import HantekSource
+    from metrideck.errors import Preempted
+    from metrideck.scope import Scope
 
     why = "pre-empted by other (PID 9999)"
 
@@ -842,8 +842,8 @@ def test_a_hantek_read_that_is_taken_over_is_not_one_channels_blank():
     """A take-over is not one channel's failed measurement: it reaches the run, which ends the log."""
     from types import SimpleNamespace
 
-    from freescope.datalog.sources import HantekSource
-    from freescope.errors import Preempted
+    from metrideck.datalog.sources import HantekSource
+    from metrideck.errors import Preempted
 
     def measure(channel, *items, invalid):
         raise Preempted("pre-empted by other (PID 9999)")
@@ -862,8 +862,8 @@ def test_a_lost_reply_to_the_first_hold_ends_the_log_before_any_row(tmp_path, ri
     again - and with Stop pressed at that same moment, ending as `stopped` with nothing in the journal at
     all - is the failure here. Startup asks the transport what it recorded, on every way out of the hold,
     and stops asking the service anything."""
-    from freescope.datalog.sources import HantekSource
-    from freescope.scope import Scope
+    from metrideck.datalog.sources import HantekSource
+    from metrideck.scope import Scope
 
     class GoneOnTheRelease(HantekSource):
         """The connection goes between the startup snapshot and the release that follows it. What this source
@@ -914,13 +914,13 @@ def test_a_startup_deadline_that_dropped_the_connection_ends_the_log(tmp_path, s
     an instrument that did not answer, which is that instrument's blank cells, and goes on to the next row -
     an hour of them, for a meter that is not coming back. The transport knows the session ended, and startup
     has to ask it before it asks the service anything else."""
-    from freescope.errors import ScopeTimeout
+    from metrideck.errors import ScopeTimeout
 
     clock = RunClock()
     definition = make_definition((REF_MAIN,), max_rows=3)
     sources = make_sources(clock)
     meter = sources["fluke123"]
-    why = "the FreeScope service did not finish fluke_exchange within 8 s of starting it"
+    why = "the MetriDeck service did not finish fluke_exchange within 8 s of starting it"
 
     def drop_the_socket() -> None:
         """The client's own order of events: the socket goes, then the caller is handed its budget's error."""
@@ -953,7 +953,7 @@ def test_a_row_that_ends_with_its_connection_gone_ends_the_log(tmp_path):
     clock.row_work_s = INTERVAL / 5
     definition = make_definition(max_rows=3)
     sources = make_sources(clock)
-    why = "the FreeScope service did not finish fluke_exchange within 8 s of starting it"
+    why = "the MetriDeck service did not finish fluke_exchange within 8 s of starting it"
     meter = sources["fluke123"]
     def gone_at_the_end_of_the_row() -> None:
         """The startup snapshot is call 1: this is the one of the row being read, after its readings came
@@ -979,12 +979,12 @@ def test_a_row_that_ends_with_its_connection_gone_ends_the_log(tmp_path):
 
 def test_a_local_meter_that_misremembers_its_baud_is_not_a_lost_connection(tmp_path):
     """`SerialLink.lost` is that link's baud state: a failed recovery means host and meter may no longer agree,
-    and only a new session can be trusted. It is not a connection to the FreeScope service, and a meter on a
+    and only a new session can be trusted. It is not a connection to the MetriDeck service, and a meter on a
     serial cable this program opened itself has no such connection to lose. Reading the one as the other ended
     a healthy log with `failed: lost connection to fluke123` - and the reason the journal carried was the
     literal `True`, which names nothing."""
-    from freescope.datalog.sources import FlukeSource
-    from freescope.instruments.fluke.sim123 import fake_link
+    from metrideck.datalog.sources import FlukeSource
+    from metrideck.instruments.fluke.sim123 import fake_link
 
     meter = Fluke123(fake_link())
     try:
@@ -1179,7 +1179,7 @@ def test_a_meter_plugged_back_in_mid_log_is_read_again(tmp_path, rig, never_the_
     """The other half of the same rule, with the meter back on the cable before the log ends: one
     instrument going quiet and coming back is its own fault, not the log's connection. Its cells go empty
     for the rows it was not there and fill in again, and nothing in the journal says the log lost it."""
-    from freescope.datalog.sources import FlukeSource
+    from metrideck.datalog.sources import FlukeSource
 
     meter = Fluke123.connect("fluke123", name="log", share=True)
     seen: list[int] = []
@@ -1222,9 +1222,9 @@ def test_ctrl_c_in_a_hantek_read_ends_the_log_and_gives_the_panel_back(tmp_path,
     read as the next request), so `measure` cannot write the restore over the connection that borrowed the
     panel. It keeps the interrupt as its own failure and the service puts the panel back when that client's
     session ends. A panel that was already on when the row started is left on."""
-    from freescope.datalog.sources import HantekSource
-    from freescope.scope import Scope
-    from freescope.service import client as client_module
+    from metrideck.datalog.sources import HantekSource
+    from metrideck.scope import Scope
+    from metrideck.service import client as client_module
 
     rig.hantek.state["MEAS:ENAB"] = panel_first
     transport = RemoteTransport.connect(rig.ep, name="log", share=True)

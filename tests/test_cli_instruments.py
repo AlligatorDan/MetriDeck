@@ -1,4 +1,4 @@
-"""`freescope-cli -i`, `status`, `instruments`, and the `fluke` group through the service.
+"""`metrideck -i`, `status`, `instruments`, and the `fluke` group through the service.
 
 The service, where one is needed, runs in this process: the Hantek is a FakeTransport and each meter is a
 simulated Fluke 123 behind a real `SerialLink` (the bench of service/test_slots.py). Every test has its own
@@ -12,26 +12,26 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from freescope import cli
-from freescope.cli import main
-from freescope.errors import DsoError
-from freescope.fake import FakeTransport
-from freescope.instruments import registry
-from freescope.instruments.fluke import Fluke123, sim123
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.registry import add_instrument, load_instruments, remove_instrument
-from freescope.service import launch, server
-from freescope.service.server import ScopeService
-from freescope.waveform import Capture
+from metrideck import cli
+from metrideck.cli import main
+from metrideck.errors import DsoError
+from metrideck.fake import FakeTransport
+from metrideck.instruments import registry
+from metrideck.instruments.fluke import Fluke123, sim123
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.registry import add_instrument, load_instruments, remove_instrument
+from metrideck.service import launch, server
+from metrideck.service.server import ScopeService
+from metrideck.waveform import Capture
 
 from service.conftest import raw_client, wait_until
 from service.test_fluke_client import StubService
 from service.test_slots import Bench, Bg, MeterPort
 
-NOT_RUNNING = "FreeScope service not running"
+NOT_RUNNING = "MetriDeck service not running"
 OLD_NOTICE = "The running service is older: restart it to see other instruments."
 SAVED_NOTICE = "Saved; the running service will use it after a restart."
-NO_FLUKE = "no Fluke configured: freescope-cli instruments add fluke123 COMx"
+NO_FLUKE = "no Fluke configured: metrideck instruments add fluke123 COMx"
 POWER_ON = "switching on needs --direct --port COMx (the service cannot reach a meter that is off)"
 B_OFF = "B not captured: channel B is off"
 
@@ -39,9 +39,9 @@ B_OFF = "B not captured: channel B is off"
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     """No test sees the user's registry or service, or starts one."""
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path / "svc"))
-    for name in ("FREESCOPE_SERVICE_EXTRA_ARGS", "FREESCOPE_FLUKE_PORT", "FREESCOPE_FLUKE_FAKE_MODE"):
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "svc"))
+    for name in ("METRIDECK_SERVICE_EXTRA_ARGS", "METRIDECK_FLUKE_PORT", "METRIDECK_FLUKE_FAKE_MODE"):
         monkeypatch.delenv(name, raising=False)
 
     def start_service(*args, **kwargs):
@@ -583,7 +583,7 @@ def test_the_lock_message_is_the_services(service, monkeypatch):
 
     monkeypatch.setattr(service.service, "reload_instruments", while_locked)
     result = run("instruments", "add", "fluke123", "COM7")
-    assert "reload failed" in result.stderr and "locked by another FreeScope program" in result.stderr
+    assert "reload failed" in result.stderr and "locked by another MetriDeck program" in result.stderr
     assert SAVED_NOTICE not in result.output
 
 
@@ -596,7 +596,7 @@ def test_fluke_group_uses_service_by_default(service, tmp_path):
     running = Bg(lambda: run("fluke", "screen", str(shot)))
     assert port.entered.wait(10), "the CLI never asked the service's meter for its screen"
     holder = service.service.status_v2()["instruments"]["fluke123"]["holder"]
-    assert holder["name"] == "freescope-cli fluke screen" and holder["kind"] == "client"
+    assert holder["name"] == "metrideck fluke screen" and holder["kind"] == "client"
     port.gate.set()
     result = running.get(20)
     assert result.exit_code == 0, result.output
@@ -611,7 +611,7 @@ def test_fluke_group_uses_service_by_default(service, tmp_path):
 ])
 def test_fluke_group_configured_port_goes_through_the_service(service, monkeypatch, direct_opens, args, env):
     if env:
-        monkeypatch.setenv("FREESCOPE_FLUKE_PORT", env)
+        monkeypatch.setenv("METRIDECK_FLUKE_PORT", env)
     assert ok("fluke", *args, "id").stdout.startswith("FLUKE 123")
     assert service.bench.asked == ["fluke123"] and direct_opens == []
 
@@ -620,7 +620,7 @@ def test_fluke_group_configured_port_goes_through_the_service(service, monkeypat
 def test_fluke_group_i_beats_the_port_variable(configured, make_service, monkeypatch, direct_opens, env):
     add_instrument("fluke123", "COM7")
     service = make_service()
-    monkeypatch.setenv("FREESCOPE_FLUKE_PORT", env)
+    monkeypatch.setenv("METRIDECK_FLUKE_PORT", env)
     ok("-i", "fluke123-2", "fluke", "id")
     assert service.bench.asked == ["fluke123-2"] and direct_opens == []
 
@@ -629,7 +629,7 @@ def test_fluke_group_i_beats_the_port_variable(configured, make_service, monkeyp
                                   ["--direct", "-i", "fluke123-2", "fluke"]])
 def test_fluke_group_i_beats_the_port_variable_when_direct(configured, monkeypatch, direct_opens, args):
     add_instrument("fluke123", "COM7")
-    monkeypatch.setenv("FREESCOPE_FLUKE_PORT", "COM9")
+    monkeypatch.setenv("METRIDECK_FLUKE_PORT", "COM9")
     result = run(*args, "id")
     assert result.exit_code == 2 and direct_opens == ["COM7"]       # the named meter's port
     result = run(*args, "--port", "COM8", "id")
@@ -659,7 +659,7 @@ def test_a_meter_the_service_has_on_another_port_is_not_touched(make_service, di
     result = run(*args)
     assert result.exit_code == 2, result.output
     assert ("instrument 'fluke123' is on COM7 in the running service, not COM6 (the registry changed; run "
-            "freescope-cli instruments list)") in result.stderr
+            "metrideck instruments list)") in result.stderr
     assert result.stdout == ""
     assert service.bench.asked == [] and direct_opens == []             # not a byte to the meter on COM7
     assert service.service.status_v2()["clients"] == []
@@ -685,7 +685,7 @@ def test_fluke_group_direct_is_refused_while_the_service_holds_the_port(service,
     for command in (["id"], ["power", "on"]):
         result = run("fluke", "--direct", "--port", "COM6", *command)
         assert result.exit_code == 2
-        assert "COM6 is open in the FreeScope service" in result.stderr
+        assert "COM6 is open in the MetriDeck service" in result.stderr
 
 
 def test_fluke_group_direct_needs_a_port(configured, direct_opens):

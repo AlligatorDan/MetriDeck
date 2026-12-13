@@ -2,7 +2,7 @@
 import calendar
 import time
 
-from freescope.desk.status import StatusView, instrument_view, view
+from metrideck.desk.status import StatusView, instrument_view, view
 
 ME = 999
 SINCE = calendar.timegm((2026, 11, 18, 14, 32, 5, 0, 0, 0))     # 14:32 UTC
@@ -50,7 +50,7 @@ def test_status_texts(monkeypatch):
     assert (down.color, down.text) == ("red", "Scope service not running")
     assert down.can_use_scope is False and down.reason == "scope service not running"
 
-    shared = view(_status(clients=[_client("FreeScope", ME, "gui", cid=1),
+    shared = view(_status(clients=[_client("MetriDeck", ME, "gui", cid=1),
                                    _client("notebook", 77, share=True, cid=2)]), ME)
     assert shared.settings_locked_by == "notebook (PID 77)"
     assert shared.can_use_scope is True and shared.color == "green"
@@ -58,10 +58,10 @@ def test_status_texts(monkeypatch):
 
 def test_gui_holders_do_not_block_scope_use(monkeypatch):
     monkeypatch.setattr(time, "localtime", time.gmtime)
-    me = {**_client("FreeScope", ME, "gui"), "since": SINCE, "activity": None}
+    me = {**_client("MetriDeck", ME, "gui"), "since": SINCE, "activity": None}
     mine = view(_status(me), ME)
     assert mine.color == "amber" and mine.can_use_scope is True and mine.reason is None
-    other_gui = {**_client("FreeScope", 5, "gui"), "since": SINCE, "activity": None}
+    other_gui = {**_client("MetriDeck", 5, "gui"), "since": SINCE, "activity": None}
     assert view(_status(other_gui), ME).can_use_scope is True
     # same PID but not a gui (e.g. a script in the same process) is not "me"
     script = {**_client("helper", ME, "client"), "since": SINCE, "activity": None}
@@ -69,7 +69,7 @@ def test_gui_holders_do_not_block_scope_use(monkeypatch):
 
 
 def test_own_share_client_does_not_lock_settings():
-    st = _status(clients=[_client("FreeScope", ME, "gui", share=True)])
+    st = _status(clients=[_client("MetriDeck", ME, "gui", share=True)])
     assert view(st, ME).settings_locked_by is None
 
 
@@ -78,7 +78,7 @@ def test_own_share_client_does_not_lock_settings():
 def test_view_ignores_fluke_share_clients():
     """A meter's share client does not lock the scope's settings; a client of the Hantek (or of no named
     instrument, as a protocol-1 connection has) still does."""
-    fluke_only = _status(clients=[_client("FreeScope", ME, "gui", share=True, cid=1, instrument="hantek"),
+    fluke_only = _status(clients=[_client("MetriDeck", ME, "gui", share=True, cid=1, instrument="hantek"),
                                   _client("fluke-tool", 77, share=True, cid=2, instrument="fluke123")])
     shown = view(fluke_only, ME)
     assert shown.settings_locked_by is None
@@ -115,7 +115,7 @@ def test_instrument_view_states(monkeypatch):
     assert taken.holder == held["holder"]
     assert taken.can_use_scope is False and taken.reason == "waiting for pytest"
 
-    other_gui = instrument_view(_slot_public(holder=_client("FreeScope", 5, "gui"), since=SINCE), ME)
+    other_gui = instrument_view(_slot_public(holder=_client("MetriDeck", 5, "gui"), since=SINCE), ME)
     assert other_gui.color == "amber" and other_gui.can_use_scope is True and other_gui.reason is None
 
     for state in ("closed", "open"):                              # idle-closed, and open with nobody holding

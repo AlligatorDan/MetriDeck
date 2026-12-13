@@ -11,10 +11,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from freescope.errors import DisplayChanged, FlukeRejected, ProtocolError, RecordingWouldStop
-from freescope.instruments.fluke import sim123, sim190, sim199c
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
-from freescope.instruments.fluke.setup_map_199c import decode_settings
+from metrideck.errors import DisplayChanged, FlukeRejected, ProtocolError, RecordingWouldStop
+from metrideck.instruments.fluke import sim123, sim190, sim199c
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.fluke.setup_map_199c import decode_settings
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "199c"
 

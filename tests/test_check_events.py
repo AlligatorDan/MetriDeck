@@ -1,8 +1,8 @@
 import pytest
 
-from freescope.errors import CheckFailed, DsoError
-from freescope.fake import FakeTransport
-from freescope.scope import CheckResult, Scope
+from metrideck.errors import CheckFailed, DsoError
+from metrideck.fake import FakeTransport
+from metrideck.scope import CheckResult, Scope
 
 
 def _scope():

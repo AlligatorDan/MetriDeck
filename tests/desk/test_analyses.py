@@ -3,9 +3,9 @@ import json
 import numpy as np
 import pytest
 
-from freescope.desk import analyses, report
-from freescope.desk.math_channels import evaluate, parse_defs
-from freescope.waveform import Trace
+from metrideck.desk import analyses, report
+from metrideck.desk.math_channels import evaluate, parse_defs
+from metrideck.waveform import Trace
 from .conftest import make_capture
 
 
@@ -297,7 +297,7 @@ def test_refresh_math_entries_stores_unit_error_instead_of_raising():
 
 
 def test_math_rerun_uses_capture_native_channel_names():
-    from freescope.waveform import Capture
+    from metrideck.waveform import Capture
     cap = Capture({1: make_capture().traces[1]}, triggered=True)
     m1 = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
     e = {"tool": "measurements", "channel": "M1", "params": {}}

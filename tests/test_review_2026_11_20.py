@@ -2,11 +2,11 @@
 import numpy as np
 import pytest
 
-from freescope import hardware as hw
-from freescope.analysis import gaps, spectrum
-from freescope.errors import DsoError, ProtocolError
-from freescope.scope import Scope
-from freescope.waveform import Capture
+from metrideck import hardware as hw
+from metrideck.analysis import gaps, spectrum
+from metrideck.errors import DsoError, ProtocolError
+from metrideck.scope import Scope
+from metrideck.waveform import Capture
 
 
 def _scope():
@@ -182,7 +182,7 @@ def test_stale_frame_from_an_older_timebase_is_retried(scope, monkeypatch):
 def test_persistently_old_sample_rate_is_rejected(scope, monkeypatch):
     import dataclasses
 
-    import freescope.scope as scope_mod
+    import metrideck.scope as scope_mod
     real = scope_mod.read_transfer
 
     def old_rate(t, **kw):
@@ -230,7 +230,7 @@ def test_failed_depth_restore_keeps_the_capture(monkeypatch, caplog):
         return real(n)
 
     monkeypatch.setattr(s, "_set_depth", set_depth)
-    with caplog.at_level("WARNING", logger="freescope"):
+    with caplog.at_level("WARNING", logger="metrideck"):
         cap = s.capture(points=40_000)
     assert cap.points == 40_000
     assert any("could not restore memory depth" in r.getMessage() for r in caplog.records)
@@ -264,7 +264,7 @@ def test_close_warns_when_the_depth_cannot_be_restored(caplog):
         raise DsoError("no depth")
 
     s._set_depth = boom
-    with caplog.at_level("WARNING", logger="freescope"):
+    with caplog.at_level("WARNING", logger="metrideck"):
         s.close()                                  # close() must never raise
     assert any("could not restore the scope's memory depth" in r.getMessage() for r in caplog.records)
 
@@ -295,7 +295,7 @@ def test_failed_restart_puts_the_scope_back_running(scope, monkeypatch):
 def test_fall_time_is_measured_from_the_falling_edges():
     """A fast rise and a slow fall: the two times must differ (the simulator used to report the rise
     time for both)."""
-    from freescope.waveform import Trace
+    from metrideck.waveform import Trace
 
     n, srate, period = 4000, 1000.0, 200
     v = np.zeros(n)
@@ -309,7 +309,7 @@ def test_fall_time_is_measured_from_the_falling_edges():
 
 def test_the_simulator_measures_its_own_fall_time(scope, monkeypatch):
     """The scope's own FTIMe must not be the rise time again."""
-    import freescope.waveform as wf
+    import metrideck.waveform as wf
 
     monkeypatch.setattr(wf.Trace, "rise_time", lambda self: 1.234)
     assert scope.measure(1, "rise")["rise"] == pytest.approx(1.234)

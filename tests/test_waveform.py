@@ -3,9 +3,9 @@ import struct
 import numpy as np
 import pytest
 
-from freescope.errors import NoTrigger, ProtocolError
-from freescope.fake import FakeTransport
-from freescope.waveform import (Capture, Trace, build_capture, counts_to_volts, deinterleave,
+from metrideck.errors import NoTrigger, ProtocolError
+from metrideck.fake import FakeTransport
+from metrideck.waveform import (Capture, Trace, build_capture, counts_to_volts, deinterleave,
                                      parse_header, read_transfer)
 
 
@@ -162,14 +162,14 @@ def test_trigger_point_is_the_middle_sample():
 
 
 def test_trigger_point_ignores_horizontal_position():
-    from freescope import Scope
+    from metrideck import Scope
     s = Scope.open(fake=True)
     s.timebase.set(scale=500e-6, position=1e-3)       # moves only the screen view (hardware notes 11)
     assert s.capture().ch1.trigger_index == 2000
 
 
 def test_freshness_survives_save_for_running_and_stopped_scope(tmp_path):
-    from freescope import Scope
+    from metrideck import Scope
 
     with Scope.open(fake=True) as scope:
         fresh = scope.capture()
@@ -231,7 +231,7 @@ def test_a_file_with_half_an_envelope_is_refused(tmp_path, missing):
 
 
 def test_old_capture_files_load_with_defaults(tmp_path):
-    # exactly the keys FreeScope wrote before units and envelopes, for a Hantek and a Fluke trace
+    # exactly the keys MetriDeck wrote before units and envelopes, for a Hantek and a Fluke trace
     path = tmp_path / "old.npz"
     np.savez_compressed(path, triggered=True, timestamp="2026-11-18T14:32:00+00:00", channels=np.array([1, 2]),
                         fresh=True, ch1_volts=np.array([0.0, 1.0, 2.0]), ch1_meta=np.array([1000.0, 2.0, 0.0, 1]),

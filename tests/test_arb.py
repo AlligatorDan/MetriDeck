@@ -2,15 +2,15 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from freescope import Scope
-from freescope.arb import ARB_POINTS, arb_block, arb_codes
-from freescope.cli import main
-from freescope.fake import FakeTransport
+from metrideck import Scope
+from metrideck.arb import ARB_POINTS, arb_block, arb_codes
+from metrideck.cli import main
+from metrideck.fake import FakeTransport
 
 
 @pytest.fixture(autouse=True)
 def _no_settle(monkeypatch):
-    monkeypatch.setattr("freescope.scope.ARB_SETTLE_S", 0)
+    monkeypatch.setattr("metrideck.scope.ARB_SETTLE_S", 0)
 
 
 def test_codes_map_minus_one_to_zero_and_plus_one_to_4095():

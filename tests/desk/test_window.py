@@ -1,4 +1,4 @@
-"""FreeScope main window (Qt offscreen, stub worker: no real service)."""
+"""MetriDeck main window (Qt offscreen, stub worker: no real service)."""
 import json
 import os
 
@@ -12,14 +12,14 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPlainTextEdit, QPushButton  # noqa: E402
 
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.instruments_page import BENCH, WORKER_TRIES  # noqa: E402
-from freescope.desk.status import StatusView  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
-from freescope.desk.worker import ScopeWorker  # noqa: E402
-from freescope.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
-from freescope.service.theme import apply_dark  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
+from metrideck.desk.instruments_page import BENCH, WORKER_TRIES  # noqa: E402
+from metrideck.desk.status import StatusView  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.desk.worker import ScopeWorker  # noqa: E402
+from metrideck.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
+from metrideck.service.theme import apply_dark  # noqa: E402
 
 from service import test_slots  # noqa: E402
 from .conftest import make_capture  # noqa: E402
@@ -187,7 +187,7 @@ def test_a_failed_reread_on_a_new_save_is_retried_on_the_next_listing(made, qtbo
 
 
 def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):
-    from freescope.desk.library import Library
+    from metrideck.desk.library import Library
 
     win, w, _cfg = made
     outside = Library(tmp_path / "elsewhere").save_capture(make_capture(), name="outside", settings={})
@@ -209,7 +209,7 @@ def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_pat
 def test_an_outside_npz_without_a_sidecar_opens_and_stays_selected(made, qtbot, tmp_path):
     """Final review I1: an external .npz with no sidecar (Open of a bare capture) is usable in
     Analyse: its Opened row is enabled and stays selected, not disabled and not displaced."""
-    from freescope.desk.library import Library
+    from metrideck.desk.library import Library
 
     win, w, _cfg = made
     outside = Library(tmp_path / "elsewhere").save_capture(make_capture(), name="outside", settings={})
@@ -233,8 +233,8 @@ def test_the_page_and_analyse_do_not_share_a_warning_save_record(made, qtbot, mo
     not be that same object: Analyse adding M2 and storing an analysis on it must not advance the
     keeper's baseline in place, so the page's next edit is refused by the compare-and-swap and the
     sidecar keeps M2 and its analysis."""
-    from freescope.desk import library as library_mod
-    from freescope.desk.library import reload
+    from metrideck.desk import library as library_mod
+    from metrideck.desk.library import reload
 
     win, w, cfg = made
     win.worker.status_changed.emit(GREEN)
@@ -290,8 +290,8 @@ def test_the_warned_save_is_not_shared_when_the_window_read_of_it_fails(made, qt
     the same result as when the read succeeds."""
     from datetime import datetime
 
-    from freescope.desk import library as library_mod
-    from freescope.desk.library import reload
+    from metrideck.desk import library as library_mod
+    from metrideck.desk.library import reload
 
     win, w, cfg = made
     win.worker.status_changed.emit(GREEN)
@@ -358,7 +358,7 @@ def test_the_warned_save_first_analyse_row_keeps_the_save_name(made, qtbot, monk
     """Re-review round 3 (Minor + R-A11): the warned save's first Analyse row shows the save-time
     name and client, not the timestamped file stem: Analyse's row is an independent copy of the
     save's record - the same description, no math, no analyses - with no disk read to fail."""
-    from freescope.desk import library as library_mod
+    from metrideck.desk import library as library_mod
 
     win, w, cfg = made
     win.worker.status_changed.emit(GREEN)
@@ -385,7 +385,7 @@ def test_the_warned_save_first_analyse_row_keeps_the_save_name(made, qtbot, monk
     win.capture_tab.capture_saved.emit(warned)
     qtbot.waitUntil(lambda: win.analyse_tab.run_button.isEnabled())
     combo = win.analyse_tab.capture_combo
-    assert combo.itemText(0).startswith("Latest saved capture – bench run (FreeScope, ")
+    assert combo.itemText(0).startswith("Latest saved capture – bench run (MetriDeck, ")
     assert combo.itemData(0).name == "bench run"              # RED: the timestamped file stem
     assert combo.model().item(0).isEnabled()
 
@@ -393,7 +393,7 @@ def test_the_warned_save_first_analyse_row_keeps_the_save_name(made, qtbot, monk
 def test_dark_by_default(made):
     win, w, cfg = made
     assert QApplication.instance().palette().color(QPalette.Window).lightness() < 80
-    assert win.windowTitle().startswith("FreeScope")
+    assert win.windowTitle().startswith("MetriDeck")
 
 
 def test_theme_switch_saved(made):
@@ -529,7 +529,7 @@ def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
 
 
 def test_registry_change_from_elsewhere_rebuilds_the_open_panel(made, qtbot):
-    """N2: another FreeScope (or the CLI) re-points an instrument's id to a new port while its panel is
+    """N2: another MetriDeck (or the CLI) re-points an instrument's id to a new port while its panel is
     open. The service's next status says COM8; the COM6 panel must be rebuilt without a manual reload."""
     win, worker, _ = made
     add_meters(win, FLUKE)
@@ -557,7 +557,7 @@ def test_queued_retiring_and_replacement_statuses_keep_selected_panel(made, qtbo
     import sys
     import threading
     from PySide6.QtCore import QCoreApplication, QtMsgType, qInstallMessageHandler
-    from freescope.desk import instruments_page as page_module
+    from metrideck.desk import instruments_page as page_module
 
     win, worker, _ = made
     add_meters(win, FLUKE)
@@ -632,7 +632,7 @@ def test_activity_and_holder_statuses_cause_no_registry_rereads(made, qtbot, mon
     """P2: ten statuses that differ only in activity or holder after the COM8 panel is in place (including
     while the old slot reports retiring) must cause zero further registry reads."""
     from PySide6.QtCore import QCoreApplication
-    from freescope.desk import instruments_page as page_module
+    from metrideck.desk import instruments_page as page_module
 
     win, worker, _ = made
     add_meters(win, FLUKE)
@@ -986,8 +986,8 @@ def test_status_bar_states(made):
 def test_own_hold_hides_buttons(made):
     win, w, cfg = made
     win.show()
-    me = {"name": "FreeScope", "pid": w.me_pid, "kind": "gui"}
-    w.status_changed.emit(StatusView("amber", "In use by FreeScope", me, True, None, None))
+    me = {"name": "MetriDeck", "pid": w.me_pid, "kind": "gui"}
+    w.status_changed.emit(StatusView("amber", "In use by MetriDeck", me, True, None, None))
     assert not win.desk_status.ask_button.isVisible()
 
 
@@ -1045,7 +1045,7 @@ def test_close_saves_geometry_and_shuts_down(made):
 def test_tray_open_desk_enabled(qtbot, fake_service, monkeypatch):
     import subprocess
     import sys
-    from freescope.service.tray import ServiceTray
+    from metrideck.service.tray import ServiceTray
     service, fake, ep = fake_service
     seen = {}
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: seen.update(cmd=cmd, kw=kw))
@@ -1055,7 +1055,7 @@ def test_tray_open_desk_enabled(qtbot, fake_service, monkeypatch):
         tray._desk.trigger()
     finally:
         tray.close()
-    assert seen["cmd"][1:] == ["-m", "freescope.desk"]
+    assert seen["cmd"][1:] == ["-m", "metrideck.desk"]
     assert os.path.basename(seen["cmd"][0]).lower() in ("pythonw.exe", os.path.basename(sys.executable).lower())
     assert seen["kw"]["stdin"] is subprocess.DEVNULL
 
@@ -1126,7 +1126,7 @@ def test_close_asks_about_the_log_and_the_capture_before_it_stops_anything(made,
     """A log and a capture are both running, and the person agrees to stop the log but will not close over
     the capture: nothing has been stopped and nothing hidden, and the log is still logging. And the retry
     that follows an accepted close asks nothing a second time."""
-    from freescope.desk.window import CLOSE_DURING_CAPTURE, CLOSE_DURING_LOG
+    from metrideck.desk.window import CLOSE_DURING_CAPTURE, CLOSE_DURING_LOG
 
     from .test_log_tab import StubLogWorker
 
@@ -1200,7 +1200,7 @@ def test_no_question_on_close_after_the_capture_finished(made, monkeypatch):
 
 
 def test_light_theme_trace_colours(made):
-    from freescope.desk import plot
+    from metrideck.desk import plot
     win, w, cfg = made
     win.capture_tab.view.show_capture(make_capture())
     dark = {ch: c.opts["pen"].color().name() for ch, c in win.capture_tab.view.curves.items()}
@@ -1290,7 +1290,7 @@ def test_close_reports_a_failed_export(made, monkeypatch):
     """The export's result is delivered while the window closes: a failed export is not swallowed."""
     import time
     from PySide6.QtCore import Qt
-    from freescope.desk import report_tab as report_tab_mod
+    from metrideck.desk import report_tab as report_tab_mod
 
     win, w, cfg = made
     win.library.save_capture(make_capture(), name="x", settings={})
@@ -1314,7 +1314,7 @@ def test_close_reports_a_failed_export(made, monkeypatch):
 # ---- colour ------------------------------------------------------------------------------------
 
 def _tint(state, dark):
-    from freescope.desk import colours as c
+    from metrideck.desk import colours as c
     return f"DeskStatusBar {{ background-color: {c.blend(c.trace(state, dark), c.WINDOW[dark], c.APP_TINT)}; }}"
 
 
@@ -1325,7 +1325,7 @@ def _ch1_title(win):
 
 def test_status_bar_colours_follow_state(made):
     from PySide6.QtCore import Qt
-    from freescope.desk import colours
+    from metrideck.desk import colours
     win, w, cfg = made
     sb = win.desk_status
     assert sb.testAttribute(Qt.WA_StyledBackground)
@@ -1337,7 +1337,7 @@ def test_status_bar_colours_follow_state(made):
 
 
 def test_status_after_switch_to_light(made):
-    from freescope.desk import colours
+    from metrideck.desk import colours
     win, w, cfg = made
     win.set_theme("light")
     w.status_changed.emit(AMBER)
@@ -1347,7 +1347,7 @@ def test_status_after_switch_to_light(made):
 
 
 def test_starts_in_light(qtbot, tmp_path):
-    from freescope.desk import capture_tab as ct
+    from metrideck.desk import capture_tab as ct
     cfg = DeskConfig(path=tmp_path / "cfg.json", theme="light")
     win = MainWindow(cfg, StubWorker())
     qtbot.addWidget(win)
@@ -1398,7 +1398,7 @@ def test_primary_controls_visible_on_compact_desktops(qtbot, made, width, height
 def test_help_user_guide_uses_packaged_resource(made, monkeypatch):
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWidgets import QTextBrowser
-    from freescope.desk import window as win_mod
+    from metrideck.desk import window as win_mod
 
     win, _, _ = made
     help_action = next(a for a in win.menuBar().actions() if a.text().replace("&", "") == "Help")
@@ -1410,7 +1410,7 @@ def test_help_user_guide_uses_packaged_resource(made, monkeypatch):
         browser = dlg.findChild(QTextBrowser)
         assert browser is not None
         text = browser.toPlainText()
-        assert "freescope --demo" in text
+        assert "metrideck --demo" in text
         assert "WinUSB" in text
         assert "Copy diagnostics" in text
         assert "Rollback WinUSB driver" in text
@@ -1426,16 +1426,16 @@ def test_help_user_guide_uses_packaged_resource(made, monkeypatch):
     assert win_mod._help_file_path().is_file()
 
 
-def test_help_copy_in_the_temp_folder_is_named_for_freescope(monkeypatch, tmp_path):
+def test_help_copy_in_the_temp_folder_is_named_for_metrideck(monkeypatch, tmp_path):
     # used when the package has no help.html beside it (a zipped install): the copy is written to the temp folder
-    from freescope.desk import window as win_mod
-    from freescope.desk.report import app_version
+    from metrideck.desk import window as win_mod
+    from metrideck.desk.report import app_version
     folder = tmp_path / "temp"
     folder.mkdir()
     monkeypatch.setattr(win_mod, "__file__", str(tmp_path / "nowhere" / "window.py"))
     monkeypatch.setattr(win_mod.tempfile, "gettempdir", lambda: str(folder))
     path = win_mod._help_file_path()
-    assert path == folder / f"freescope_help_{app_version()}.html"
+    assert path == folder / f"metrideck_help_{app_version()}.html"
     assert "WinUSB" in path.read_text(encoding="utf-8")
 
 
@@ -1509,7 +1509,7 @@ def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
 
 
 def test_page_math_edit_syncs_analyse_report_and_bench_and_survives_analyse_edit(made, qtbot):
-    from freescope.desk.library import reload
+    from metrideck.desk.library import reload
     win, w, cfg = made
     mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
     neg = {"id": "M2", "expr": {"op": "neg", "args": [{"ch": 1}]}}

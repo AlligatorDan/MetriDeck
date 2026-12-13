@@ -1,9 +1,9 @@
 import pytest
 
-from freescope import Scope
-from freescope.fake import FakeTransport
-from freescope.features import FEATURES, Setting
-from freescope.scope import SNAPSHOT_KEYS, _same_reply
+from metrideck import Scope
+from metrideck.fake import FakeTransport
+from metrideck.features import FEATURES, Setting
+from metrideck.scope import SNAPSHOT_KEYS, _same_reply
 
 
 def _legal_values(row: Setting) -> list[str]:
@@ -61,7 +61,7 @@ def test_fake_indexed_data_needs_the_comma_form_and_times_out_past_the_last_inde
     t.write(":TRIGger:CAN:DATA 2,18")
     assert t.query(":TRIGger:CAN:DATA? 2") == "18"
     assert t.query(":TRIGger:CAN:DATA? 1") == "255"
-    from freescope.errors import ScopeTimeout
+    from metrideck.errors import ScopeTimeout
     with pytest.raises(ScopeTimeout):
         t.query(":TRIGger:IIC:DATA? 8")
 

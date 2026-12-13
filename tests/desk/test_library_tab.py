@@ -14,11 +14,11 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
 
-from freescope.desk import library as lib_mod  # noqa: E402
-from freescope.desk import library_tab as lt  # noqa: E402
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
-from freescope.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
+from metrideck.desk import library as lib_mod  # noqa: E402
+from metrideck.desk import library_tab as lt  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
 
 from .conftest import make_capture  # noqa: E402
 from .test_window import GREEN, StubWorker  # noqa: E402
@@ -404,7 +404,7 @@ def test_channels_column_has_swatches(rig):
 
 def test_pickers_show_a_b(rig):
     """The Library's channels column and the Report tab name the inputs the capture names them: A and B."""
-    from freescope.waveform import Trace
+    from metrideck.waveform import Trace
     cap = make_capture()
     for ch in (1, 2):
         cap.traces[ch] = Trace(ch, cap.traces[ch].volts, 1e6, 0.0, 0.0, sample_resolution=0.001, unit="A")
@@ -430,8 +430,8 @@ def write_log(folder, name: str, rows: int, *, started=None, kind: str | None = 
     """One log on disk, exactly as `CsvLogWriter` leaves it: the CSV, its sidecar and its journal."""
     from datetime import datetime
 
-    from freescope.datalog.definition import LogDefinition, ReadingRef
-    from freescope.datalog.writer import CsvLogWriter
+    from metrideck.datalog.definition import LogDefinition, ReadingRef
+    from metrideck.datalog.writer import CsvLogWriter
 
     started = started or datetime(2026, 11, 18, 9, 30, 15)
     definition = LogDefinition(name=name, readings=(ReadingRef("hantek", "ch1.freq"),), interval_s=1.0)
@@ -520,7 +520,7 @@ def test_one_impossible_date_does_not_take_the_log_listing_down(rig):
 
 
 def test_a_logged_waveform_names_the_folder_its_log_is_really_in(rig):
-    """`freescope-cli log --out D:\logs` writes the log where it was told, while the waveforms it saved still
+    """`metrideck log --out D:\logs` writes the log where it was told, while the waveforms it saved still
     land in the captures folder: the row's tooltip has to name the folder that log is actually in, not the
     folder this desk happens to be configured with. The log's own path is saved with the capture, so the row
     still says where its log is on a machine that has no idea where the CLI put it."""

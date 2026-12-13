@@ -3,9 +3,9 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from freescope import Scope
-from freescope.cli import main
-from freescope.fake import FakeTransport
+from metrideck import Scope
+from metrideck.cli import main
+from metrideck.fake import FakeTransport
 
 
 def run(*args):
@@ -111,7 +111,7 @@ def test_timeout_exit2_no_traceback(monkeypatch):
 
 
 def test_scope_not_found_exit2(monkeypatch):
-    from freescope.errors import ScopeNotFound
+    from metrideck.errors import ScopeNotFound
 
     def nothing(cls, *a, **k):
         raise ScopeNotFound("no Hantek DSO2000 scope found on USB")
@@ -184,12 +184,15 @@ def test_help_summaries_not_truncated():
 
 ROOT_HELP = """Usage: main [OPTIONS] COMMAND [ARGS]...
 
-  Control a Hantek DSO2000-series oscilloscope (DSO2D15) over USB.
+  MetriDeck bench automation CLI and desktop app (launch GUI when run with no
+  command).
 
 Options:
+  --demo                 Launch the desktop app in isolated demo mode (no
+                         hardware).
   -i, --instrument NAME  The instrument to use: hantek (the default) or a
-                         configured one (freescope-cli instruments list). On a
-                         Fluke 123: capture, measure, watch and fluke.
+                         configured one (metrideck instruments list). On a Fluke
+                         123: capture, measure, watch and fluke.
   --fake                 Use the built-in simulated instrument (no hardware).
   --resource TEXT        VISA resource string (default: first DSO2000 found).
   --timeout FLOAT        I/O timeout in seconds.  [default: 3.0]
@@ -204,38 +207,110 @@ Options:
   --help                 Show this message and exit.
 
 Commands:
-  acquire      Acquisition: freescope-cli acquire type=average count=16...
+  acquire      Acquisition: metrideck acquire type=average count=16 (type...
   arb          Upload one period from FILE (.csv/.txt/.npy, values -1..1)...
-  burst        Generator burst: freescope-cli burst 3 (cycles) |...
+  burst        Generator burst: metrideck burst 3 (cycles) | metrideck...
   capture      Capture all enabled channels, or read the frozen frame if...
-  check        Pass/fail: freescope-cli check ch1 freq 990..1010.
-  find         Find events: freescope-cli find ch1 pulses width_lt=400u...
+  check        Pass/fail: metrideck check ch1 freq 990..1010.
+  find         Find events: metrideck find ch1 pulses width_lt=400u...
   fluke        Control a Fluke 123 ScopeMeter over its serial cable:...
-  gen          Built-in generator: freescope-cli gen sine 1k 2 |...
+  gen          Built-in generator: metrideck gen sine 1k 2 | metrideck gen...
   get          Show settings of ch1, ch2, timebase, trigger or gen.
   info         Identity and a summary of the current settings.
-  instruments  The instruments FreeScope knows: the Hantek, and the meters...
+  instruments  The instruments MetriDeck knows: the Hantek, and the meters...
   log          Log readings from one or more instruments until --duration...
-  measure      Measure items on a channel (freescope-cli measure ch1 freq...
-  mod          Generator modulation: freescope-cli mod am freq=200...
-  raw          Send any SCPI command (freescope-cli raw ":TIMebase:SCALe?").
-  set          Change settings: freescope-cli set ch1 scale=2 offset=0 |...
+  measure      Measure items on a channel (metrideck measure ch1 freq vpp...
+  mod          Generator modulation: metrideck mod am freq=200 depth=100 |...
+  raw          Send any SCPI command (metrideck raw ":TIMebase:SCALe?").
+  service      Run, query, or stop the background MetriDeck instrument...
+  set          Change settings: metrideck set ch1 scale=2 offset=0 |...
   spectrum     Amplitude spectrum: strongest peaks and THD.
   stats        Cycle statistics (period jitter, widths, duty) or a...
-  status       Who is using each instrument, as the running FreeScope...
-  trigger      Trigger mode and its settings: freescope-cli trigger pulse...
+  status       Who is using each instrument, as the running MetriDeck...
+  trigger      Trigger mode and its settings: metrideck trigger pulse...
   watch        Live readout for troubleshooting (Ctrl-C to stop).
 """
 
 
-def test_root_help_is_the_help_it_always_was(monkeypatch):
-    """Review C1: `freescope-cli --help` is byte-identical to main (68450d7). The root `-i` option's help
-    says what it said there - a simulator a service happens to report is documented in the README, not
-    woven into the 123's help - and this is the whole help, wrapped as it was at 80 columns."""
-    monkeypatch.setenv("COLUMNS", "80")                   # the width main's help was captured wrapped at
+def test_root_help_is_the_unified_cli_help(monkeypatch):
+    """Unified `metrideck --help` output wrapped at 80 columns."""
+    monkeypatch.setenv("COLUMNS", "80")
     r = CliRunner().invoke(main, ["--help"])
     assert r.exit_code == 0
     assert r.output == ROOT_HELP
+
+
+@pytest.mark.parametrize("cli_args, expected_argv", [
+    ([], ["metrideck"]),
+    (["--demo"], ["metrideck", "--demo"]),
+])
+def test_no_command_launches_gui(monkeypatch, cli_args, expected_argv):
+    import importlib.util
+    from metrideck.desk import launch as desk_launch
+
+    seen = []
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: object() if name in ("PySide6", "pyqtgraph") else real_find_spec(name, *a, **k))
+    monkeypatch.setattr(desk_launch, "main", lambda argv=None: seen.append(argv) or 0)
+    r = CliRunner().invoke(main, cli_args)
+    assert r.exit_code == 0, r.output
+    assert seen == [expected_argv]
+
+
+@pytest.mark.parametrize("cli_args", [[], ["--demo"]])
+def test_no_command_without_gui_deps_exits_2(monkeypatch, cli_args):
+    import importlib.util
+    from metrideck.desk import launch as desk_launch
+
+    called = []
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: None if name == "PySide6" else real_find_spec(name, *a, **k))
+    monkeypatch.setattr(desk_launch, "main", lambda argv=None: called.append(argv) or 0)
+    r = CliRunner().invoke(main, cli_args)
+    assert r.exit_code == 2
+    assert "metrideck[gui]" in r.stderr
+    assert called == []
+
+
+def test_demo_with_subcommand_exits_2():
+    r = CliRunner().invoke(main, ["--demo", "info"])
+    assert r.exit_code == 2
+    assert "--demo" in r.stderr
+
+
+def test_fake_without_subcommand_exits_2():
+    r = CliRunner().invoke(main, ["--fake"])
+    assert r.exit_code == 2
+    assert "--demo" in r.stderr
+
+
+@pytest.mark.parametrize("cli_args, expected_argv", [
+    (["service", "--status"], ["--idle-minutes", "10.0", "--status"]),
+    (["service", "--stop", "--force"], ["--idle-minutes", "10.0", "--stop", "--force"]),
+    (["--fake", "service", "--no-tray", "--idle-minutes", "2"],
+     ["--idle-minutes", "2.0", "--fake", "--no-tray"]),
+])
+def test_service_subcommand_delegates(monkeypatch, cli_args, expected_argv):
+    from metrideck.service import app as service_app
+
+    seen = []
+    monkeypatch.setattr(service_app, "main", lambda argv=None: seen.append(argv) or 0)
+    r = CliRunner().invoke(main, cli_args)
+    assert r.exit_code == 0, r.output
+    assert seen == [expected_argv]
+
+
+def test_module_entrypoint_fake_json_info():
+    import subprocess
+    import sys
+
+    r = subprocess.run([sys.executable, "-m", "metrideck", "--fake", "--json", "info"],
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert data["identity"]["model"] == "DSO2D15"
 
 
 def test_ctrl_c_during_check_is_not_a_pass(monkeypatch):

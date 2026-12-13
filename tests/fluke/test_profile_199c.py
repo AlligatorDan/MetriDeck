@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from freescope.instruments.fluke import profiles
-from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH, PROFILE_199C
+from metrideck.instruments.fluke import profiles
+from metrideck.instruments.fluke.profiles import PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH, PROFILE_199C
 
 FIXTURES = Path(__file__).parent / "fixtures" / "199c"
 ID_REPLY = (FIXTURES / "id.bin").read_bytes().decode("ascii")   # as sent: the CR is kept

@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from freescope.desk import config, library, trash
-from freescope.desk.config import DeskConfig
-from freescope.desk.library import Library, safe_name
+from metrideck.desk import config, library, trash
+from metrideck.desk.config import DeskConfig
+from metrideck.desk.library import Library, safe_name
 
 from .conftest import make_capture
 
@@ -17,9 +17,9 @@ def test_config_defaults_and_roundtrip(tmp_config, monkeypatch):
     monkeypatch.setattr(config, "documents_dir", lambda: Path("X:/Redirected/Documents"))
     cfg = DeskConfig.load()
     assert cfg.theme == "dark"
-    assert cfg.captures_dir == Path("X:/Redirected/Documents") / "FreeScope" / "captures"
-    assert cfg.reports_dir == Path("X:/Redirected/Documents") / "FreeScope" / "reports"
-    assert cfg.logs_dir == Path("X:/Redirected/Documents") / "FreeScope" / "logs"
+    assert cfg.captures_dir == Path("X:/Redirected/Documents") / "MetriDeck" / "captures"
+    assert cfg.reports_dir == Path("X:/Redirected/Documents") / "MetriDeck" / "reports"
+    assert cfg.logs_dir == Path("X:/Redirected/Documents") / "MetriDeck" / "logs"
     assert cfg.report_sections == {} and cfg.window == {}
     cfg.theme = "light"
     cfg.captures_dir = Path("D:/caps")
@@ -83,7 +83,7 @@ def test_save_roundtrip_and_name_clash(tmp_path):
     assert a.npz != b.npz and a.sidecar.exists() and b.sidecar.exists()
     got = {r.npz: r for r in lib.list_captures()}[a.npz]
     assert (got.name, got.notes, got.channels, got.points) == ("my: test", "hello", [1, 2], 2000)
-    assert got.settings == {"CH1 V/div": "1 V"} and got.client == "FreeScope"
+    assert got.settings == {"CH1 V/div": "1 V"} and got.client == "MetriDeck"
     assert got.created == cap.timestamp and got.analyses == []
     assert set(json.loads(a.sidecar.read_text(encoding="utf-8"))) == {
         "name", "notes", "created", "points", "channels", "settings", "client", "analyses"}
@@ -308,7 +308,7 @@ def test_deleted_npz_with_sidecar_left_is_not_rewritten(tmp_path):
 
 
 def test_failed_npz_save_removes_the_reserved_file(tmp_path, monkeypatch):
-    from freescope.waveform import Capture
+    from metrideck.waveform import Capture
 
     def boom(self, path):
         raise OSError("disk full")
@@ -320,7 +320,7 @@ def test_failed_npz_save_removes_the_reserved_file(tmp_path, monkeypatch):
 
 
 def test_capture_being_saved_is_not_listed(tmp_path, monkeypatch):
-    from freescope.waveform import Capture
+    from metrideck.waveform import Capture
     lib = Library(tmp_path)
     seen = []
     real = Capture.save
@@ -336,14 +336,14 @@ def test_capture_being_saved_is_not_listed(tmp_path, monkeypatch):
 
 
 def test_reserved_empty_npz_without_sidecar_is_not_listed(tmp_path):
-    (tmp_path / "2026-11-18_093015_other.npz").write_bytes(b"")   # another FreeScope reserved it
+    (tmp_path / "2026-11-18_093015_other.npz").write_bytes(b"")   # another MetriDeck reserved it
     assert Library(tmp_path).list_captures() == []
     (tmp_path / "2026-11-18_093015_junk.npz").write_bytes(b"junk")
     assert [r.error is not None for r in Library(tmp_path).list_captures()] == [True]
 
 
 def test_bare_npz_is_loaded_once_until_it_changes(tmp_path, monkeypatch):
-    from freescope.waveform import Capture
+    from metrideck.waveform import Capture
     lib = Library(tmp_path)
     rec = lib.save_capture(make_capture(), name="x", settings={})
     rec.sidecar.unlink()
@@ -400,7 +400,7 @@ def test_add_analysis_after_a_delete_raises_and_writes_nothing(tmp_path, monkeyp
 
     def fresh_then_deleted(self, r):
         out = real_fresh(self, r)
-        # A file manager or sync client can delete files without taking FreeScope's lock.
+        # A file manager or sync client can delete files without taking MetriDeck's lock.
         r.npz.unlink()
         r.sidecar.unlink()
         return out
@@ -413,7 +413,7 @@ def test_add_analysis_after_a_delete_raises_and_writes_nothing(tmp_path, monkeyp
 # ---- atomic capture files -------------------------------------------------------------------
 
 def test_the_capture_data_is_written_to_a_temporary_file_and_moved_into_place(tmp_path, monkeypatch):
-    from freescope.waveform import Capture
+    from metrideck.waveform import Capture
 
     lib = Library(tmp_path)
     seen = []
@@ -433,7 +433,7 @@ def test_the_capture_data_is_written_to_a_temporary_file_and_moved_into_place(tm
 
 def test_a_half_written_capture_leaves_nothing_behind(tmp_path, monkeypatch):
     """The data is written to a temporary file: a crash (or a full disk) never leaves a broken capture."""
-    from freescope.waveform import Capture
+    from metrideck.waveform import Capture
 
     def boom(self, path):
         Path(path).write_bytes(b"PK\x03\x04 half written")
@@ -540,7 +540,7 @@ def test_only_the_stem_a_log_names_its_files_by_is_labelled_a_log(tmp_path):
     """A group is a log's when its id has the shape the log writer gives its files - the instant the log
     started, then its name - so a stray word in a capture's group is not shown as a log, and a bench run's
     hex id stays a bench run's whatever it looks like."""
-    from freescope.datalog.writer import reserve_stem
+    from metrideck.datalog.writer import reserve_stem
 
     for stray in ("oops", "log", "capture", "???", "2026-11-18", "2026-11-18_0930", "2026-11-18_093015",
                   "093015_Bench log", "2026-11-18_093015_", "2026-1-18_093015_Bench log",

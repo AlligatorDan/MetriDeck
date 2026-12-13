@@ -12,11 +12,11 @@ import time
 
 import pytest
 
-from freescope import hardware as hw
-from freescope import scope as scope_mod
-from freescope.fake import FakeTransport
-from freescope.scope import Scope
-from freescope.service.client import RemoteTransport
+from metrideck import hardware as hw
+from metrideck import scope as scope_mod
+from metrideck.fake import FakeTransport
+from metrideck.scope import Scope
+from metrideck.service.client import RemoteTransport
 
 from .conftest import wait_until
 
@@ -26,7 +26,7 @@ FINISHED = "finished an abandoned transfer before"
 @pytest.fixture
 def svc(make_service, caplog):
     """(service, fake, endpoint, opens): the factory hands out one FakeTransport and counts the opens."""
-    caplog.set_level(logging.INFO, logger="freescope.service")
+    caplog.set_level(logging.INFO, logger="metrideck.service")
     fake = FakeTransport()
     opens = []
 
@@ -40,7 +40,7 @@ def svc(make_service, caplog):
 
 
 def _messages(caplog) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.name == "freescope.service"]
+    return [r.getMessage() for r in caplog.records if r.name == "metrideck.service"]
 
 
 def _part_read(rt: RemoteTransport, n: int = 3) -> None:

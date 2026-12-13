@@ -1,17 +1,17 @@
-"""The FreeScope window with both real instruments: the Fluke 123 panel's Capture A+B, and the All
-instruments bench view's Capture all. The whole file is skipped unless FREESCOPE_FLUKE_PORT names the
+"""The MetriDeck window with both real instruments: the Fluke 123 panel's Capture A+B, and the All
+instruments bench view's Capture all. The whole file is skipped unless METRIDECK_FLUKE_PORT names the
 meter's port, and like every hardware test it is deselected by default.
 
 Bench wiring (assumed, as in the other Hantek hardware tests): the scope's 5 V / 1 kHz probe-compensation
 reference on Hantek CH1 and on the meter's input B, and the scope's built-in generator output on Hantek CH2
-and on the meter's input A. The meter's optical cable is on FREESCOPE_FLUKE_PORT, as in docs/hardware-notes.md
+and on the meter's input A. The meter's optical cable is on METRIDECK_FLUKE_PORT, as in docs/hardware-notes.md
 (Fluke 123 section), and that port is in the instrument list. The window reaches both instruments through the
-running scope service, so close any other FreeScope window, CLI or pytest run that is using either one.
+running scope service, so close any other MetriDeck window, CLI or pytest run that is using either one.
 
 Before the run, on the meter: scope mode (TrendPlot off), A and B on, manual ranging, A about 200-500 mV/div,
 timebase 0.5 ms/div (up to 5 ms/div), not on HOLD. Leave the scope as this bench usually has it: running and
 triggering on CH1's reference, because Capture all captures it with the settings the window reads from it.
-The instrument list should hold only the two instruments of this bench (`freescope-cli instruments list`):
+The instrument list should hold only the two instruments of this bench (`metrideck instruments list`):
 Capture all is checked against every row the list gives the window.
 
 Nothing here changes the meter - the window only ever asks it for a capture - and nothing here changes the
@@ -21,14 +21,14 @@ which `preserved()` puts back. Every capture leaves the meter as the driver alwa
 meter connection and the service closes the port 30 s later, at 1200 baud.
 
 The captures and the window's settings go to a temporary folder, never to the owner's
-Documents\\FreeScope\\captures or %APPDATA%\\freescope\\freescope.json.
+Documents\\MetriDeck\\captures or %APPDATA%\\MetriDeck\\metrideck.json.
 
 Run this file on its own, as below: in one pytest run after another hardware file has used the `scope`
 fixture, that run holds the Hantek and Capture all skips it.
 
 Run:
-    freescope-cli instruments add fluke123 COM6          (once)
-    $env:FREESCOPE_FLUKE_PORT="COM6"; $env:QT_QPA_PLATFORM="offscreen"
+    metrideck instruments add fluke123 COM6          (once)
+    $env:METRIDECK_FLUKE_PORT="COM6"; $env:QT_QPA_PLATFORM="offscreen"
     python -m pytest -m hardware tests/hardware/test_desk_fluke_hw.py -v
 """
 import os
@@ -36,17 +36,17 @@ import time
 
 import pytest
 
-from freescope.instruments.registry import HANTEK, load_instruments, normalize_port
+from metrideck.instruments.registry import HANTEK, load_instruments, normalize_port
 
-PORT = os.environ.get("FREESCOPE_FLUKE_PORT")
+PORT = os.environ.get("METRIDECK_FLUKE_PORT")
 if not PORT:
-    pytest.skip("set FREESCOPE_FLUKE_PORT (for example COM6) to run the multi-instrument desk bench test",
+    pytest.skip("set METRIDECK_FLUKE_PORT (for example COM6) to run the multi-instrument desk bench test",
                 allow_module_level=True)
 
 pytestmark = pytest.mark.hardware
 
 # after the skip: the window is Qt, and these helpers are the two-instrument bench test's own
-from freescope.desk.instruments_page import BENCH                                    # noqa: E402
+from metrideck.desk.instruments_page import BENCH                                    # noqa: E402
 from test_fluke123_hw import _need_timebase                                          # noqa: E402
 from test_service_fluke_hw import _AMPLITUDE, _peak, _TOLERANCE                      # noqa: E402
 
@@ -60,12 +60,12 @@ _BENCH_WAIT_MS = 240_000          # a Capture all: one capture per instrument, i
 
 @pytest.fixture(scope="module")
 def meter_id():
-    """The configured meter FREESCOPE_FLUKE_PORT names ("fluke123" on the owner's bench). The instrument list
-    is only read here: adding an entry is the owner's `freescope-cli instruments add`, never this test."""
+    """The configured meter METRIDECK_FLUKE_PORT names ("fluke123" on the owner's bench). The instrument list
+    is only read here: adding an entry is the owner's `metrideck instruments add`, never this test."""
     port = normalize_port(PORT)
     entry = next((c for c in load_instruments() if c.port == port), None)
     if entry is None:
-        pytest.skip(f"no configured meter on {port}: run `freescope-cli instruments add fluke123 {port}` first")
+        pytest.skip(f"no configured meter on {port}: run `metrideck instruments add fluke123 {port}` first")
     return entry.id
 
 
@@ -90,10 +90,10 @@ def desk(qtbot, tmp_path, monkeypatch):
 
     It is only closed once every capture has landed: a capture still running at close time asks "close
     anyway?" in a modal box that nobody is there to answer in an offscreen run."""
-    from freescope.desk.config import DeskConfig
-    from freescope.desk.window import MainWindow
+    from metrideck.desk.config import DeskConfig
+    from metrideck.desk.window import MainWindow
 
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(tmp_path / "desk.json"))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(tmp_path / "desk.json"))
     config = DeskConfig(captures_dir=tmp_path / "captures", reports_dir=tmp_path / "reports",
                         path=tmp_path / "desk.json")
     win = MainWindow(config)

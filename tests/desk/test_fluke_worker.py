@@ -21,17 +21,17 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Signal, Slot  # noqa: E402
 
-from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.worker import Cancelled, ScopeWorker  # noqa: E402
-from freescope.errors import DsoError, FlukeRejected, Preempted, ServiceGone  # noqa: E402
-from freescope.fake import FakeTransport  # noqa: E402
-from freescope.instruments.fluke import Fluke123, sim190, sim199c  # noqa: E402
-from freescope.instruments.fluke.codec import build_setup, edit_setup, parse_setup  # noqa: E402
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
-from freescope.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE  # noqa: E402
-from freescope.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
-from freescope.service.endpoint import read_endpoint, service_dir  # noqa: E402
-from freescope.waveform import Capture  # noqa: E402
+from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
+from metrideck.desk.worker import Cancelled, ScopeWorker  # noqa: E402
+from metrideck.errors import DsoError, FlukeRejected, Preempted, ServiceGone  # noqa: E402
+from metrideck.fake import FakeTransport  # noqa: E402
+from metrideck.instruments.fluke import Fluke123, sim190, sim199c  # noqa: E402
+from metrideck.instruments.fluke.codec import build_setup, edit_setup, parse_setup  # noqa: E402
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
+from metrideck.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE  # noqa: E402
+from metrideck.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
+from metrideck.service.endpoint import read_endpoint, service_dir  # noqa: E402
+from metrideck.waveform import Capture  # noqa: E402
 
 from service import test_slots  # noqa: E402
 from service.conftest import wait_until  # noqa: E402
@@ -67,13 +67,13 @@ def meter_199c(raw_setup: bytes | None = None) -> FlukeScopeMeter:
 @pytest.fixture(autouse=True)
 def _own_service_dir(tmp_path, monkeypatch):
     """Never the owner's running service: the endpoint file of these tests lives in this test's folder."""
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
 
 
 @pytest.fixture(autouse=True)
 def _registry_is_the_bench(_own_service_dir, tmp_path, monkeypatch):
     """The instrument list a worker reads for the port of its meter: the same meters as the test service's."""
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
     instruments_path().write_text(json.dumps(
         {"format": 1, "instruments": [{"id": ident, "model": "fluke123", "port": port}
                                       for ident, port in METERS.items()]}), encoding="utf-8")
@@ -360,7 +360,7 @@ def test_an_id_neither_the_list_nor_a_service_has_still_builds(qtbot):
 # ---- what it connects to ----------------------------------------------------------------------
 
 def test_worker_connects_for_its_own_meter(qtbot, workers):
-    """`kind="gui"`, `share=True`, `name="FreeScope"`, and the port the registry has for that instrument
+    """`kind="gui"`, `share=True`, `name="MetriDeck"`, and the port the registry has for that instrument
     (G1), so a GUI command can never reach another meter. A cancelled connect is one the worker is closing."""
     seen = {}
 
@@ -373,7 +373,7 @@ def test_worker_connects_for_its_own_meter(qtbot, workers):
     drv.refresh.emit()
     until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=10000)
     assert seen["instrument"] == "fluke123" and seen["expect_port"] == "COM6"
-    assert (seen["kind"], seen["share"], seen["name"]) == ("gui", True, "FreeScope")
+    assert (seen["kind"], seen["share"], seen["name"]) == ("gui", True, "MetriDeck")
     assert seen["cancel"].is_set() is False
     assert callable(seen["on_socket"]) and callable(seen["on_wait"])
     assert rec.args("identity")[0][0].startswith("FLUKE 123")
@@ -418,7 +418,7 @@ def test_a_190s_refresh_probes_trendplot_on_the_meters_own_terms(qtbot, workers)
 def test_a_190_trendplot_probe_the_meter_refuses_does_not_end_its_refresh(qtbot, workers):
     """A probe the meter refuses or garbles says nothing about TrendPlot: the offer to download goes (an
     earlier yes can no longer be trusted), and the readings and clock still come, as they would have."""
-    from freescope.errors import ProtocolError
+    from metrideck.errors import ProtocolError
 
     class RefusingProbe(StubMeter):
         def trend_active(self) -> bool:
@@ -629,7 +629,7 @@ def test_worker_saves_a_trendplot_recording_as_a_log(qtbot, workers, tmp_path, m
     """"Download recording": the worker downloads the meter's TrendPlot and saves it as a log in the folder
     it is given, then says where it went - so the Library can list it - and passes on what the meter's clock
     has to say about the times."""
-    from freescope.desk import fluke_worker as fw
+    from metrideck.desk import fluke_worker as fw
 
     meter = StubMeter()
     worker = workers(connect=lambda *a, **kw: meter)
@@ -656,7 +656,7 @@ def test_worker_saves_a_trendplot_recording_as_a_log(qtbot, workers, tmp_path, m
 def test_worker_records_a_trendplot_log_under_its_own_meter(qtbot, workers, tmp_path, monkeypatch):
     """The panel's "Download recording" writes a log, and a log names the meter it came from: a worker bound
     to `fluke123-2` may not write a log that says `fluke123`, because that is a meter on another port."""
-    from freescope.desk import fluke_worker as fw
+    from metrideck.desk import fluke_worker as fw
 
     meter = StubMeter()
     worker = workers("fluke123-2", connect=lambda *a, **kw: meter)
@@ -679,7 +679,7 @@ def test_worker_records_a_trendplot_log_under_its_own_meter(qtbot, workers, tmp_
 
 def test_worker_says_when_the_meter_has_no_recording(qtbot, workers, tmp_path, monkeypatch):
     """A meter that has nothing to give (TrendPlot off) is a failure the panel hears, and no log is claimed."""
-    from freescope.desk import fluke_worker as fw
+    from metrideck.desk import fluke_worker as fw
 
     meter = StubMeter()
     worker = workers(connect=lambda *a, **kw: meter)
@@ -771,7 +771,7 @@ def test_refresh_reports_display_change(qtbot, workers):
 def test_malformed_123_reading_still_errors(qtbot, workers):
     """A 123's malformed reading is a `ProtocolError` that is not a display change: it fails the Refresh, and no
     reading is emitted that would show old values under a fresh read time."""
-    from freescope.errors import ProtocolError
+    from metrideck.errors import ProtocolError
 
     class Malformed(StubMeter):
         def readings(self):
@@ -1426,7 +1426,7 @@ def test_shutdown_aborts_blocked_call(qtbot, rig, workers, tmp_path):
     rig.port.arm("QP 0,0")
     drv.save_screenshot.emit(str(tmp_path / "screen"))
     assert rig.port.entered.wait(10), "the transfer never reached the meter"
-    assert test_slots.holder_name(rig.meter_status()) == "FreeScope"
+    assert test_slots.holder_name(rig.meter_status()) == "MetriDeck"
     started = time.monotonic()
     assert worker.shutdown() is True
     assert time.monotonic() - started < 5.0
@@ -1505,7 +1505,7 @@ def test_cold_worker_override_and_release(qtbot, rig, workers, monkeypatch):
     rec, drv = Recorder(worker), Driver(worker)
     started = time.monotonic()
     drv.override.emit()
-    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=5000)
     assert time.monotonic() - started < 2.0            # it never queued behind A
     assert rig.port.opens == 0                         # and it asked the meter nothing
     until(qtbot, lambda: rec.args("released"), timeout=5000)
@@ -1520,7 +1520,7 @@ def test_override_released_after_the_next_action(qtbot, rig, workers, monkeypatc
     worker = workers()
     rec, drv = Recorder(worker), Driver(worker)
     drv.override.emit()
-    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=5000)
     qtbot.wait(300)
     assert rec.args("released") == []                  # still held: its keep time has not passed
     drv.refresh.emit()
@@ -1541,7 +1541,7 @@ def test_ask_release_reaches_the_holder(qtbot, rig, workers, monkeypatch):
             drv.ask_release.emit()
             wait_until(lambda: bool(asked), timeout=5)
             until(qtbot, lambda: rec.args("done"), timeout=5000)
-        assert asked == ["FreeScope"]
+        assert asked == ["MetriDeck"]
         assert rec.args("failed") == []
         assert rec.args("done")[0][0]
     finally:
@@ -1645,7 +1645,7 @@ def _write_registry(entries: list[tuple[str, str]]) -> None:
 def test_worker_cold_refuses_external_same_id_port_replacement(qtbot, make_service, workers):
     """External COM6->COM8 replacement before a cold worker connects: Clear memories and Power off must be
     refused and never reach COM8."""
-    from freescope.instruments.registry import InstrumentConfig
+    from metrideck.instruments.registry import InstrumentConfig
 
     com8 = InstrumentConfig("fluke123", "fluke123", "COM8")
     ports = {("fluke123", "COM6"): test_slots.MeterPort(), ("fluke123", "COM8"): test_slots.MeterPort()}
@@ -1682,7 +1682,7 @@ def test_worker_cold_refuses_external_same_id_port_replacement(qtbot, make_servi
 def test_worker_reconnect_refuses_external_same_id_port_replacement(qtbot, make_service, workers):
     """External COM6->COM8 replacement after a worker connected and lost its service: reconnect must still
     require COM6 and never reach COM8."""
-    from freescope.instruments.registry import InstrumentConfig
+    from metrideck.instruments.registry import InstrumentConfig
 
     com6 = InstrumentConfig("fluke123", "fluke123", "COM6")
     com8 = InstrumentConfig("fluke123", "fluke123", "COM8")
@@ -1761,16 +1761,16 @@ def test_ask_and_override_complete_promptly_right_after_refresh_while_held(qtbot
             worker = workers()
             rec, drv = Recorder(worker), Driver(worker)
             drv.refresh.emit()
-            wait_until(lambda: any(w["name"] == "FreeScope" for w in rig.meter_status()["waiting"]), timeout=5)
+            wait_until(lambda: any(w["name"] == "MetriDeck" for w in rig.meter_status()["waiting"]), timeout=5)
 
             t0 = time.monotonic()
             drv.ask_release.emit()
-            wait_until(lambda: asked == ["FreeScope"], timeout=2.0)
+            wait_until(lambda: asked == ["MetriDeck"], timeout=2.0)
             assert time.monotonic() - t0 < 1.5
 
             t1 = time.monotonic()
             drv.override.emit()
-            until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=2000)
+            until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=2000)
             assert time.monotonic() - t1 < 1.5
     finally:
         holder.close()
@@ -1783,7 +1783,7 @@ def test_override_releases_the_granted_connection_after_ask_during_an_action(qtb
     action makes a fresh control connection, and the release at the action's end must still land on the
     connection that was granted - not the new one. Afterwards the slot is free and the idle close brings
     the simulated meter back to 1200 baud."""
-    from freescope.service import slots
+    from metrideck.service import slots
 
     monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)   # only the finished action can release
     monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
@@ -1792,7 +1792,7 @@ def test_override_releases_the_granted_connection_after_ask_during_an_action(qtb
     rec, drv = Recorder(worker), Driver(worker)
 
     drv.override.emit()                                         # the hold is granted to the ctrl connection
-    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=5000)
     until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
 
     rig.port.arm("ID")                                          # the action adopts that connection...
@@ -1813,7 +1813,7 @@ def test_ask_and_second_override_during_an_action_do_not_lose_the_release(qtbot,
     """N1: Ask and a second Override arrive while an action runs on the adopted (granted) connection.
     The granted release must not be redirected or lost; afterwards the slot is free and the fake meter's
     idle close runs, restoring 1200 baud."""
-    from freescope.service import slots
+    from metrideck.service import slots
 
     monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 30.0)   # only the finished action can release
     monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
@@ -1822,7 +1822,7 @@ def test_ask_and_second_override_during_an_action_do_not_lose_the_release(qtbot,
     rec, drv = Recorder(worker), Driver(worker)
 
     drv.override.emit()
-    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=5000)
     until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
 
     rig.port.arm("ID")                                          # the action adopts the granted link...
@@ -1843,7 +1843,7 @@ def test_second_override_after_action_with_prior_ask_releases_and_restores_1200(
     """N1: Ask during an action on the adopted connection, then after the action frees the slot, another
     holder takes it and a second Override runs on the Ask-created control socket. Both holds are released
     and idle close restores 1200 baud."""
-    from freescope.service import slots
+    from metrideck.service import slots
 
     monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.5)
     monkeypatch.setattr(slots, "FLUKE_IDLE_CLOSE_S", 0.2)
@@ -1852,7 +1852,7 @@ def test_second_override_after_action_with_prior_ask_releases_and_restores_1200(
     rec, drv = Recorder(worker), Driver(worker)
 
     drv.override.emit()
-    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=5000)
     until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
 
     rig.port.arm("ID")
@@ -1868,7 +1868,7 @@ def test_second_override_after_action_with_prior_ask_releases_and_restores_1200(
     rig.fluke("B", share=False)
     wait_until(lambda: test_slots.holder_name(rig.meter_status()) == "B", timeout=5)
     drv.override.emit()
-    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=5000)
     until(qtbot, lambda: len(rec.args("released")) >= 2, timeout=5000)
     wait_until(lambda: rig.meter_status()["holder"] is None, timeout=5)
     wait_until(lambda: rig.port.meter_baud == 1200 and not rig.port.is_open, timeout=5)
@@ -1881,7 +1881,7 @@ def test_second_override_timer_not_stopped_by_stale_release_stop(qtbot, rig, wor
     Override). When control unblocks, it grants the second Override and starts its timer, then delivers the
     first grant's stale stop. With no following action, the second grant must still time out and release,
     freeing the slot and letting idle close return the simulated meter to 1200 baud."""
-    from freescope.service import slots
+    from metrideck.service import slots
 
     class CtrlGate(QObject):
         trigger = Signal()
@@ -1904,7 +1904,7 @@ def test_second_override_timer_not_stopped_by_stale_release_stop(qtbot, rig, wor
 
     # 1. First Override granted on initial control connection; action adopts it and blocks on meter.
     drv.override.emit()
-    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+    until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=5000)
     until(qtbot, lambda: ("override",) in rec.args("done"), timeout=5000)
 
     rig.port.arm("ID")
@@ -1932,7 +1932,7 @@ def test_second_override_timer_not_stopped_by_stale_release_stop(qtbot, rig, wor
         wait_until(lambda: test_slots.holder_name(rig.meter_status()) == "B", timeout=5)
 
         ctrl_gate.gate.set()                                    # control runs Override 2, then stale stop 1
-        until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "FreeScope", timeout=5000)
+        until(qtbot, lambda: test_slots.holder_name(rig.meter_status()) == "MetriDeck", timeout=5000)
 
         # No following action: Override 2's timer must still fire after OVERRIDE_KEEP_S.
         until(qtbot, lambda: len(rec.args("released")) >= 2, timeout=5000)
@@ -1947,7 +1947,7 @@ def test_second_override_timer_not_stopped_by_stale_release_stop(qtbot, rig, wor
 @pytest.mark.parametrize("factory", [
     lambda: Preempted("lost hold", by={"name": "other"}),
     lambda: ServiceGone("lost connection to the scope service: connection closed"),
-    lambda: DsoError("the FreeScope service is stopping"),
+    lambda: DsoError("the MetriDeck service is stopping"),
 ], ids=["Preempted", "ServiceGone", "SlotStopping"])
 def test_worker_classifies_propagated_set_settings_service_errors_as_takeover_or_outage(qtbot, workers, tmp_path, factory):
     """Service/connection errors propagated unchanged from `set_settings` (with `.backup` attached) still
@@ -1968,8 +1968,8 @@ def test_worker_classifies_propagated_set_settings_service_errors_as_takeover_or
 def test_a_readback_mismatch_without_a_decoded_value_still_names_its_setting(qtbot, workers, tmp_path):
     """Review I2: when the post-write setup carries no value for the edited node, the failure still names the
     setting, with an empty read-back, so the panel can settle that field; other failures carry None."""
-    from freescope.errors import DsoError
-    from freescope.instruments.fluke.writable import SetReadbackError
+    from metrideck.errors import DsoError
+    from metrideck.instruments.fluke.writable import SetReadbackError
     meter = StubMeter()
     worker = workers(connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec = Recorder(worker)

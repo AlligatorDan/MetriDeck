@@ -30,18 +30,18 @@ from pathlib import Path
 
 import pytest
 
-from freescope.errors import FlukeRejected
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import parse_setup
-from freescope.instruments.fluke.profiles import PROFILE_199C
-from freescope.instruments.fluke.scopemeter import (
+from metrideck.errors import FlukeRejected
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.fluke.codec import parse_setup
+from metrideck.instruments.fluke.profiles import PROFILE_199C
+from metrideck.instruments.fluke.scopemeter import (
     FlukeScopeMeter, writable_choices, writable_names,
 )
-from freescope.instruments.fluke.setup_map_123 import WRITABLE_123
-from freescope.instruments.fluke.setup_map_199c import (
+from metrideck.instruments.fluke.setup_map_123 import WRITABLE_123
+from metrideck.instruments.fluke.setup_map_199c import (
     DEPENDENT_NODES_199C, WRITABLE_199C, decode_settings,
 )
-from freescope.instruments.fluke.writable import (
+from metrideck.instruments.fluke.writable import (
     SettingUnavailable, format_divs, parse_unit_value, parse_value,
 )
 
@@ -55,8 +55,8 @@ class _Fluke199C(FlukeScopeMeter):
 
 # model id: (meter class, the env var naming its bench port, its writable table, its dependent nodes)
 MODELS = {
-    "fluke199c": (_Fluke199C, "FREESCOPE_HW_199C_PORT", WRITABLE_199C, DEPENDENT_NODES_199C),
-    "fluke123": (Fluke123, "FREESCOPE_FLUKE_PORT", WRITABLE_123, frozenset({17, 27})),
+    "fluke199c": (_Fluke199C, "METRIDECK_HW_199C_PORT", WRITABLE_199C, DEPENDENT_NODES_199C),
+    "fluke123": (Fluke123, "METRIDECK_FLUKE_PORT", WRITABLE_123, frozenset({17, 27})),
 }
 
 _NODE_107 = 107                    # the node the meter adjusts at 5 ms/div and slower (common.md)
@@ -129,7 +129,7 @@ def _recording_or_fail(session: Session) -> None:
         raise pytest.fail.Exception(
             f"a TrendPlot started recording during the run: the as-found setup was NOT restored; "
             f"it is saved at {session.as_found} - restore it by hand, or with "
-            f"`freescope-cli fluke setup load` once the meter is not recording")
+            f"`metrideck fluke setup load` once the meter is not recording")
 
 
 def _restore(session: Session, saved_nodes: dict[int, bytes], ignore: set[int]) -> None:

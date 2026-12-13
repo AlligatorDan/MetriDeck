@@ -17,8 +17,8 @@ from PySide6.QtGui import QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import (QApplication, QComboBox, QFormLayout, QGroupBox, QLabel, QLineEdit,  # noqa: E402
                                QWidget)
 
-from freescope.desk import capture_tab as ct  # noqa: E402
-from freescope.desk import setup_form as sf  # noqa: E402
+from metrideck.desk import capture_tab as ct  # noqa: E402
+from metrideck.desk import setup_form as sf  # noqa: E402
 
 
 def test_capture_tab_reexports_the_shared_helpers():

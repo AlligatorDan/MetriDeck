@@ -1,6 +1,6 @@
 import pytest
 
-from freescope import Scope
+from metrideck import Scope
 
 
 @pytest.fixture
@@ -91,7 +91,7 @@ def test_changing_both_am_and_fm_in_one_block_restores_both(s, first, second):
 
 
 def test_carrier_restored_before_modulation():
-    from freescope.scope import SNAPSHOT_KEYS
+    from metrideck.scope import SNAPSHOT_KEYS
     keys = list(SNAPSHOT_KEYS)
     assert keys.index(":DDS:FREQ") < keys.index(":DDS:MODE:DEPThordeviation")
     assert keys.index(":DDS:BURSt:SWITch") < keys.index(":DDS:SWITch")

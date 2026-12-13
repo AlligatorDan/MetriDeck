@@ -8,12 +8,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError
-from freescope.instruments.fluke import Fluke123, TrendRecord
-from freescope.instruments.fluke.codec import decode_admin, decode_samples, sample_mask, split_waveform
-from freescope.waveform import Capture
+from metrideck.errors import FlukeRejected, ProtocolError
+from metrideck.instruments.fluke import Fluke123, TrendRecord
+from metrideck.instruments.fluke.codec import decode_admin, decode_samples, sample_mask, split_waveform
+from metrideck.waveform import Capture
 
-SIM = files("freescope.instruments.fluke") / "sim_data/123"
+SIM = files("metrideck.instruments.fluke") / "sim_data/123"
 
 
 @pytest.fixture(autouse=True)

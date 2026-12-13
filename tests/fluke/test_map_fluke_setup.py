@@ -9,18 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from freescope.errors import DsoError
-from freescope.fake import FakeTransport
-from freescope.instruments.fluke.codec import edit_setup, parse_setup
-from freescope.instruments.fluke.f123 import Fluke123
-from freescope.instruments.fluke.link import SerialLink
-from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_199C
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter, RecordingWouldStop
-from freescope.instruments.fluke.sim123 import FakeFluke123Port, _Rejected
-from freescope.instruments.fluke.sim199c import FakeFluke199CPort
-from freescope.instruments.registry import add_instrument, load_instruments
-from freescope.service import launch
-from freescope.service.server import ScopeService, service_dir
+from metrideck.errors import DsoError
+from metrideck.fake import FakeTransport
+from metrideck.instruments.fluke.codec import edit_setup, parse_setup
+from metrideck.instruments.fluke.f123 import Fluke123
+from metrideck.instruments.fluke.link import SerialLink
+from metrideck.instruments.fluke.profiles import PROFILE_123, PROFILE_199C
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter, RecordingWouldStop
+from metrideck.instruments.fluke.sim123 import FakeFluke123Port, _Rejected
+from metrideck.instruments.fluke.sim199c import FakeFluke199CPort
+from metrideck.instruments.registry import add_instrument, load_instruments
+from metrideck.service import launch
+from metrideck.service.server import ScopeService, service_dir
 
 from service.test_slots import no_link_pauses  # noqa: F401 - autouse fixture
 

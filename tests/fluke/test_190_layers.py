@@ -5,11 +5,11 @@ What differs between a 190 and a 123 is decided by its profile, so what is teste
 records which meter of the family it came from, and a capture whose refusal stands instead of becoming the
 123's "input B is off" fallback.
 
-Nothing here touches a serial port, a real meter, the user's instrument registry or a real FreeScope service:
+Nothing here touches a serial port, a real meter, the user's instrument registry or a real MetriDeck service:
 the meters are `sim190.fake_link`, the registry is the empty one `tests/fluke/conftest.py` points every test
 here at, and every service test runs a `ScopeService` of its own, in this process, on a simulated 190, and
-stops it again. The slice that reaches the simulated slot from the command line (`FREESCOPE_FAKE_FLUKE190`)
-runs `freescope-cli` in this process against one of those services, with its desk config redirected too."""
+stops it again. The slice that reaches the simulated slot from the command line (`METRIDECK_FAKE_FLUKE190`)
+runs `metrideck` in this process against one of those services, with its desk config redirected too."""
 from __future__ import annotations
 
 import csv
@@ -23,22 +23,22 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from freescope.cli import main as cli_main
-from freescope.datalog.sources import FlukeSource, capture_available
-from freescope.datalog.trend import save_trend_log
-from freescope.errors import FlukeRejected, Preempted, ProtocolError, ScopeTimeout, ServiceGone
-from freescope.instruments import registry
-from freescope.instruments.fluke import Fluke123, sim123
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke import sim190
-from freescope.instruments.fluke.codec import parse_setup
-from freescope.instruments.fluke.link import SerialLink
-from freescope.instruments.fluke.profiles import PROFILE_190_II, PROFILE_190_II_2CH
-from freescope.instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
-from freescope.instruments.fluke.sim190 import FakeFluke190Port, fake_link
-from freescope.instruments.models import MODELS
-from freescope.instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, scan
-from freescope.waveform import Capture
+from metrideck.cli import main as cli_main
+from metrideck.datalog.sources import FlukeSource, capture_available
+from metrideck.datalog.trend import save_trend_log
+from metrideck.errors import FlukeRejected, Preempted, ProtocolError, ScopeTimeout, ServiceGone
+from metrideck.instruments import registry
+from metrideck.instruments.fluke import Fluke123, sim123
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke import sim190
+from metrideck.instruments.fluke.codec import parse_setup
+from metrideck.instruments.fluke.link import SerialLink
+from metrideck.instruments.fluke.profiles import PROFILE_190_II, PROFILE_190_II_2CH
+from metrideck.instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter
+from metrideck.instruments.fluke.sim190 import FakeFluke190Port, fake_link
+from metrideck.instruments.models import MODELS
+from metrideck.instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, scan
+from metrideck.waveform import Capture
 
 FLUKE123 = MODELS["fluke123"]
 # A method that falls over on a 123 rule instead of answering or refusing is what this file is for: a missing
@@ -416,16 +416,16 @@ FLUKE190 = InstrumentConfig("fluke190", "fluke190", "COM6")
 
 @pytest.fixture
 def service_with_held_190(monkeypatch):
-    """A FreeScope service of this test's own, in this process, with one simulated 190 slot left in HOLD. It
+    """A MetriDeck service of this test's own, in this process, with one simulated 190 slot left in HOLD. It
     publishes in the service folder `conftest.py` gives every test here, and is stopped again at teardown; a
     test that ever looked for a service of its own instead is refused, so none can start the user's. Its
     `opens` list says when the slot opened the serial port, which is only ever for a command."""
-    from freescope.fake import FakeTransport
-    from freescope.service import launch
-    from freescope.service.server import ScopeService
+    from metrideck.fake import FakeTransport
+    from metrideck.service import launch
+    from metrideck.service.server import ScopeService
 
     def refuse_start(*args, **kwargs):
-        raise AssertionError("a test tried to start a FreeScope service of its own")
+        raise AssertionError("a test tried to start a MetriDeck service of its own")
 
     monkeypatch.setattr(launch, "start_service", refuse_start)
 
@@ -468,7 +468,7 @@ def test_connect_to_a_held_190_takes_no_lock_and_sends_nothing(service_with_held
 
 # ---- the simulated slot on a fake service, and who can find it (slice 3b-i) -----------------------------
 
-_FAKE190_ENV = "FREESCOPE_FAKE_FLUKE190"
+_FAKE190_ENV = "METRIDECK_FAKE_FLUKE190"
 _TODAYS_INSTRUMENTS = {"hantek", "fluke123"}          # what a fake service served before the 190 slot
 
 
@@ -481,27 +481,27 @@ def no_meter_pauses(monkeypatch):
 
 @pytest.fixture
 def fake_fluke_service(monkeypatch):
-    """A fake FreeScope service of this test's own, with the instrument arguments `freescope-service --fake`
+    """A fake MetriDeck service of this test's own, with the instrument arguments `metrideck service --fake`
     gives one (`service.app._instruments`), publishing its endpoint in the service folder `conftest.py` points
-    every test here at. `make("1")` puts `FREESCOPE_FAKE_FLUKE190` in the environment first and `make(None)`
+    every test here at. `make("1")` puts `METRIDECK_FAKE_FLUKE190` in the environment first and `make(None)`
     leaves it out; `extra=` adds slots the environment variable cannot describe, an id of its own beside the
     model it is served as. One runs at a time, because they all publish in that one folder. Each is stopped at
     teardown, and a test that looked for a service of its own instead is refused, so none can reach the user's.
-    The desk config is redirected as well: `freescope-cli log` names a folder for its files."""
-    from freescope.desk import config as desk_config
-    from freescope.fake import FakeTransport
-    from freescope.service import app as service_app
-    from freescope.service import launch
-    from freescope.service.endpoint import service_dir
-    from freescope.service.server import ScopeService
+    The desk config is redirected as well: `metrideck log` names a folder for its files."""
+    from metrideck.desk import config as desk_config
+    from metrideck.fake import FakeTransport
+    from metrideck.service import app as service_app
+    from metrideck.service import launch
+    from metrideck.service.endpoint import service_dir
+    from metrideck.service.server import ScopeService
 
     def refuse_start(*args, **kwargs):
-        raise AssertionError("a test tried to start a FreeScope service of its own")
+        raise AssertionError("a test tried to start a MetriDeck service of its own")
 
     monkeypatch.setattr(launch, "start_service", refuse_start)
     no_meter_pauses(monkeypatch)
-    home = Path(os.environ["FREESCOPE_INSTRUMENTS"]).parent
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
+    home = Path(os.environ["METRIDECK_INSTRUMENTS"]).parent
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(home / "metrideck.json"))
     monkeypatch.setattr(desk_config, "documents_dir", lambda: home / "Documents")
 
     started: list = []
@@ -536,7 +536,7 @@ def fake_fluke_service(monkeypatch):
 
 
 def run_cli(*args) -> object:
-    """`freescope-cli`, in this process, against the service the test started."""
+    """`metrideck`, in this process, against the service the test started."""
     return CliRunner().invoke(cli_main, list(args))
 
 
@@ -544,7 +544,7 @@ def run_cli(*args) -> object:
                                                    ("4", "fluke190", PROFILE_190_II),
                                                    ("2", "fluke190-2ch", PROFILE_190_II_2CH)])
 def test_a_fake_service_serves_the_190_shape_its_env_var_asks_for(fake_fluke_service, shape, ident, profile):
-    """`FREESCOPE_FAKE_FLUKE190` is the only way a 190 slot exists (the registry refuses the model): 1 or 4 is
+    """`METRIDECK_FAKE_FLUKE190` is the only way a 190 slot exists (the registry refuses the model): 1 or 4 is
     the four-channel Series II, 2 the two-channel one (ruling R5), and the slot's hello reply names it, so the
     meter layer is driven by that profile and nothing is asked of the meter to find out."""
     service = fake_fluke_service(shape)
@@ -588,7 +588,7 @@ def test_a_fake_service_without_the_env_var_serves_exactly_todays_instruments(fa
 def test_a_real_service_never_gets_a_simulated_190_slot(monkeypatch):
     """The switch belongs to `--fake` alone: a real service reads the registry, which keeps refusing the
     model, so no environment variable can put a simulated meter on the bench."""
-    from freescope.service import app as service_app
+    from metrideck.service import app as service_app
 
     monkeypatch.setenv(_FAKE190_ENV, "1")
     arguments = service_app._instruments(fake=False)
@@ -598,7 +598,7 @@ def test_a_real_service_never_gets_a_simulated_190_slot(monkeypatch):
 
 def test_an_unknown_fake_190_shape_is_refused_before_the_service_starts(monkeypatch):
     """A value that names no simulated meter is a mistake in the command line, not a service with no meters."""
-    from freescope.service import app as service_app
+    from metrideck.service import app as service_app
 
     monkeypatch.setenv(_FAKE190_ENV, "3")
     with pytest.raises(ValueError, match=_FAKE190_ENV):
@@ -606,7 +606,7 @@ def test_an_unknown_fake_190_shape_is_refused_before_the_service_starts(monkeypa
 
 
 def test_the_cli_finds_the_190_the_running_service_reports(fake_fluke_service):
-    """`freescope-cli fluke -i fluke190 readings` on a fake service: the instrument is in no registry, so it
+    """`metrideck fluke -i fluke190 readings` on a fake service: the instrument is in no registry, so it
     is found in what the running v2 service reports, and its four display slots come back."""
     fake_fluke_service("1")
     result = run_cli("-i", "fluke190", "fluke", "readings")
@@ -629,7 +629,7 @@ def test_the_cli_still_refuses_a_190_no_service_reports(fake_fluke_service):
 
 
 def test_the_log_reads_a_reading_of_the_simulated_190(fake_fluke_service, tmp_path):
-    """`freescope-cli log --read fluke190:R1 --rows 2`: the reading's instrument is resolved the same way, and
+    """`metrideck log --read fluke190:R1 --rows 2`: the reading's instrument is resolved the same way, and
     the log writes its two rows with the meter's value in them."""
     fake_fluke_service("1")
     out = tmp_path / "logs"
@@ -646,7 +646,7 @@ def test_the_log_reads_a_reading_of_the_simulated_190(fake_fluke_service, tmp_pa
 def test_the_simulated_190_never_reaches_the_instrument_registry(fake_fluke_service):
     """It is served, never saved: `addable` is False, and no entry point that finds it writes it either, so
     the instrument list a restart reads stays exactly what it was."""
-    registry_file = Path(os.environ["FREESCOPE_INSTRUMENTS"])
+    registry_file = Path(os.environ["METRIDECK_INSTRUMENTS"])
     add_instrument("fluke123", "COM6")
     before = registry_file.read_bytes()
     fake_fluke_service("1")
@@ -766,7 +766,7 @@ def test_the_two_channel_190_captures_ab_and_refuses_c_before_any_meter(fake_flu
                                                                        monkeypatch):
     """R5 at the CLI: on the `=2` slot, a capture of AB works and one of C is refused in the arguments -
     naming the inputs that meter has - before a meter is opened, so no capture command can reach one."""
-    from freescope.instruments.fluke import sim190
+    from metrideck.instruments.fluke import sim190
 
     opened: list = []
     real = sim190.fake_link
@@ -963,7 +963,7 @@ def test_fake_beside_a_named_190_is_refused_before_any_meter(fake_fluke_service,
 def broken_first_status(monkeypatch) -> list:
     """The first `status()` of any meter raises, as a refused, garbled or silent status word does at the
     link; every later one answers as usual. Returns the list that counts the calls."""
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 
     real = FlukeScopeMeter.status
     asked: list = []
@@ -1012,7 +1012,7 @@ def test_a_hold_check_that_loses_the_connection_ends_the_command(fake_fluke_serv
     """Only a refused or garbled status word is advisory. A lost or timed-out connection, or a hold taken
     over, is the command's own failure: it is reported as such, not swallowed and replaced by whatever the
     next request on a dead connection says, and no readings are printed."""
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 
     fake_fluke_service("1")
 
@@ -1140,7 +1140,7 @@ def test_a_fluke_source_takes_its_units_from_the_profile_not_the_model_name():
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from freescope.instruments.fluke.profiles import PROFILE_123
+    from metrideck.instruments.fluke.profiles import PROFILE_123
 
     stated = SimpleNamespace(profile=replace(PROFILE_190_II, reading_units={"R1": "V"}))
     assert FlukeSource(stated, "bench190").units(["R1", "R2"]) == {"R1": "V", "R2": None}
@@ -1301,7 +1301,7 @@ def test_190_trend_export_times_are_relative_to_each_input(tmp_path):
 def test_a_123_trend_log_export_is_unchanged(monkeypatch, tmp_path):
     """The 123's TrendPlot log is byte for byte what it was: the same columns, the same statistic names and
     values in its sidecar, and its meter still named `fluke123` there. Only a Series II's export differs."""
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     result = run_cli("--fake", "fluke", "trend", "download", "--log", "AB", "--out", str(tmp_path))
     assert result.exit_code == 0, result.output
 
@@ -1328,7 +1328,7 @@ def test_a_123_trend_log_export_is_unchanged(monkeypatch, tmp_path):
 
 
 def test_cli_trend_download_logs_the_simulated_190(fake_fluke_service, tmp_path):
-    """`freescope-cli -i fluke190 fluke trend download --log ABCD` reaches the service's simulated Series II
+    """`metrideck -i fluke190 fluke trend download --log ABCD` reaches the service's simulated Series II
     and exports it: the arguments follow its four inputs, and the log's columns name the slot it came from,
     instead of the command refusing through the 123's channel names."""
     fake_fluke_service("1", mode="trend")
@@ -1381,7 +1381,7 @@ def test_a_123_trend_stats_are_unchanged(fake_fluke_service, monkeypatch):
     assert refused.exit_code != 0                               # the slot's 123 is not trend-recording
     assert "TrendPlot is not on" in refused.stderr
 
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     ok = run_cli("--fake", "fluke", "trend", "stats")
     assert ok.exit_code == 0, ok.output
     assert [line.split()[0] for line in ok.stdout.splitlines() if line.strip()] == [

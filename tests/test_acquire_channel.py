@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from freescope import Scope
+from metrideck import Scope
 
 
 @pytest.fixture

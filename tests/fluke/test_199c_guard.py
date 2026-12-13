@@ -18,9 +18,9 @@ from pathlib import Path
 
 import pytest
 
-from freescope.errors import RecordingWouldStop
-from freescope.instruments.fluke import sim199c
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.errors import RecordingWouldStop
+from metrideck.instruments.fluke import sim199c
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 
 FIXTURES = Path(__file__).parent / "fixtures" / "199c"
 # The AUTO-off setup the writable tests write to: the sim's default scope setup has AUTO on and would be

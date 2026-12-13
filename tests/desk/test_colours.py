@@ -1,6 +1,6 @@
 import pytest
 
-from freescope.desk import colours as c
+from metrideck.desk import colours as c
 
 KEYS = ("ch1", "ch2", "gen", "green", "amber", "red")
 
@@ -78,7 +78,7 @@ def test_channel_3_and_4_text_readable_on_window(dark):
 
 @pytest.mark.parametrize("dark", [True, False])
 def test_math_colours_contrast(dark):
-    from freescope.desk.plot import CURSOR_COLOURS, _THEMES
+    from metrideck.desk.plot import CURSOR_COLOURS, _THEMES
 
     bg = _THEMES[dark][0]
     mine = [c.math_colour(m, dark) for m in ("M1", "M2", "M3", "M4")]

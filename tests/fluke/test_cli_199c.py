@@ -1,8 +1,8 @@
-"""`freescope-cli fluke trend ...` and the logs for the Fluke 199C (Task 5): its TrendPlot channels are R1 and R2,
+"""`metrideck fluke trend ...` and the logs for the Fluke 199C (Task 5): its TrendPlot channels are R1 and R2,
 `--stop-recording` is the only way a recording is downloaded, the download summary's first step is the stamp
 the 199C puts there, and a log that reads a recording 199C keeps recording.
 
-Nothing here touches a serial port, a real meter, the user's instrument registry or a real FreeScope service:
+Nothing here touches a serial port, a real meter, the user's instrument registry or a real MetriDeck service:
 the meters are `sim199c.fake_link`, the registry is the empty one `tests/fluke/conftest.py` points every test at,
 and the one service a test needs is a `ScopeService` of its own, in this process, on a simulated 199C, stopped
 again at teardown."""
@@ -17,16 +17,16 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from freescope.cli import main as cli_main
-from freescope.datalog.trend import split_channel_names
-from freescope.instruments.fluke import Fluke123, sim123
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke import sim199c
-from freescope.instruments.fluke.profiles import PROFILE_199C
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
-from freescope.instruments.fluke.sim199c import FakeFluke199CPort
+from metrideck.cli import main as cli_main
+from metrideck.datalog.trend import split_channel_names
+from metrideck.instruments.fluke import Fluke123, sim123
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke import sim199c
+from metrideck.instruments.fluke.profiles import PROFILE_199C
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.fluke.sim199c import FakeFluke199CPort
 
-_FAKE190_ENV = "FREESCOPE_FAKE_FLUKE190"
+_FAKE190_ENV = "METRIDECK_FAKE_FLUKE190"
 _RECORD_ROWS = 1825                 # the recorded TrendPlot of readings 1 and 2: 1825 steps (fixtures/199c/README.md)
 
 
@@ -39,25 +39,25 @@ def no_meter_pauses(monkeypatch):
 
 
 def _serve_fakes(monkeypatch, shape: str):
-    """A FreeScope service of this test's own, with the instrument arguments `freescope-service --fake` gives it
-    and `FREESCOPE_FAKE_FLUKE190` set to `shape` (`1` a Series II, `199c` the Fluke 199C). The desk config and
+    """A MetriDeck service of this test's own, with the instrument arguments `metrideck service --fake` gives it
+    and `METRIDECK_FAKE_FLUKE190` set to `shape` (`1` a Series II, `199c` the Fluke 199C). The desk config and
     the documents folder are redirected, and a test that looks for a service of its own is refused. Returns
     (`started`, `make`): `make(mode)` starts the service, with `sim199c` links in `mode`, and the list every link
     the service opens is put in; `started` is stopped at teardown by the fixture that calls this."""
-    from freescope.desk import config as desk_config
-    from freescope.fake import FakeTransport
-    from freescope.service import app as service_app
-    from freescope.service import launch
-    from freescope.service.endpoint import service_dir
-    from freescope.service.server import ScopeService
+    from metrideck.desk import config as desk_config
+    from metrideck.fake import FakeTransport
+    from metrideck.service import app as service_app
+    from metrideck.service import launch
+    from metrideck.service.endpoint import service_dir
+    from metrideck.service.server import ScopeService
 
     def refuse_start(*args, **kwargs):
-        raise AssertionError("a test tried to start a FreeScope service of its own")
+        raise AssertionError("a test tried to start a MetriDeck service of its own")
 
     monkeypatch.setattr(launch, "start_service", refuse_start)
     monkeypatch.setenv(_FAKE190_ENV, shape)
-    home = Path(os.environ["FREESCOPE_INSTRUMENTS"]).parent
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
+    home = Path(os.environ["METRIDECK_INSTRUMENTS"]).parent
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(home / "metrideck.json"))
     monkeypatch.setattr(desk_config, "documents_dir", lambda: home / "Documents")
     started: list = []
 
@@ -83,9 +83,9 @@ def _serve_fakes(monkeypatch, shape: str):
 
 @pytest.fixture
 def fake_199c(monkeypatch):
-    """A FreeScope service of this test's own, serving a simulated 199C in `mode` (`sim199c.fake_link`'s mode:
+    """A MetriDeck service of this test's own, serving a simulated 199C in `mode` (`sim199c.fake_link`'s mode:
     "trend" is recording, "trend_stopped" is not, "scope" has no record). It is the slot
-    `FREESCOPE_FAKE_FLUKE190=199c` gives `freescope-service --fake`, so `-i fluke199c` reaches it the way a
+    `METRIDECK_FAKE_FLUKE190=199c` gives `metrideck service --fake`, so `-i fluke199c` reaches it the way a
     configured meter is reached. `make(mode)` returns the list every simulated link the service opens is put in,
     so a test can read `link._port.stopped_by` after the command has run."""
     started, make = _serve_fakes(monkeypatch, "199c")
@@ -98,7 +98,7 @@ def fake_199c(monkeypatch):
 
 @pytest.fixture
 def fake_190(monkeypatch):
-    """A FreeScope service of this test's own, serving a simulated Fluke 190 Series II (`FREESCOPE_FAKE_FLUKE190=1`):
+    """A MetriDeck service of this test's own, serving a simulated Fluke 190 Series II (`METRIDECK_FAKE_FLUKE190=1`):
     a service-reported meter, which no instrument registry can hold."""
     started, make = _serve_fakes(monkeypatch, "1")
     try:
@@ -109,7 +109,7 @@ def fake_190(monkeypatch):
 
 
 def run_cli(*args):
-    """`freescope-cli`, in this process, against the service the test started."""
+    """`metrideck`, in this process, against the service the test started."""
     return CliRunner().invoke(cli_main, list(args))
 
 
@@ -315,12 +315,12 @@ def test_direct_dash_i_199c_opens_its_registered_port_with_its_own_profile(monke
     """`-i fluke199c fluke --direct trend download R1`: the meter is opened on the port the registry gives the
     199C (COM9 - not a `--port`, and not a 123's), with the 199C's profile, and the download reads its record.
     The serial link is the real `SerialLink`; only the port under it is the simulated 199C's, so no real port is
-    opened. `FREESCOPE_INSTRUMENTS` is the empty registry of conftest, so the 199C is added to it here."""
-    from freescope import cli_fluke
-    from freescope.instruments import registry
-    from freescope.instruments.fluke.profiles import PROFILE_199C
+    opened. `METRIDECK_INSTRUMENTS` is the empty registry of conftest, so the 199C is added to it here."""
+    from metrideck import cli_fluke
+    from metrideck.instruments import registry
+    from metrideck.instruments.fluke.profiles import PROFILE_199C
 
-    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["FREESCOPE_INSTRUMENTS"]))
+    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["METRIDECK_INSTRUMENTS"]))
     real = link_module.SerialLink
     port = FakeFluke199CPort(mode="trend")
     opened: list[tuple[str, object]] = []
@@ -344,7 +344,7 @@ def test_direct_dash_i_199c_opens_its_registered_port_with_its_own_profile(monke
 def test_a_series_ii_direct_without_a_port_is_still_the_missing_port_usage_error(fake_190, monkeypatch):
     """`-i fluke190 fluke --direct id` (no --port): a Series II is served, not registered, so `--direct` finds no
     port of its own - the usage error it gave before the registered-port route existed - and no port is opened."""
-    from freescope import cli_fluke
+    from metrideck import cli_fluke
 
     fake_190("1")
 
@@ -361,10 +361,10 @@ def test_a_series_ii_direct_without_a_port_is_still_the_missing_port_usage_error
 def test_power_on_is_refused_for_a_named_199c_without_opening_a_port(monkeypatch, args):
     """`-i fluke199c fluke power on` (with or without --direct): the switch-on is the 123's alone. The 199C's
     registered port is not used, and nothing reaches `Fluke123.switch_on` or a serial port."""
-    from freescope import cli_fluke
-    from freescope.instruments import registry
+    from metrideck import cli_fluke
+    from metrideck.instruments import registry
 
-    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["FREESCOPE_INSTRUMENTS"]))
+    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["METRIDECK_INSTRUMENTS"]))
 
     def refuse(*args, **kwargs):
         pytest.fail("power on reached the meter for a named 199C")
@@ -386,7 +386,7 @@ def test_a_199c_record_without_a_readable_stamp_is_relative_with_no_unknown_plac
     placement is unknown, and not for a 199C that simply had no stamp."""
     import dataclasses
 
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
 
     fake_199c("trend")
     real = Meter.trend
@@ -414,7 +414,7 @@ def test_a_service_only_199c_gives_the_missing_port_error_under_direct_and_opens
     meter is served, not registered. `--direct` without `--port` must not take the service's port (the shared
     direct opener would open it): it gives the missing-port usage error it gave before the registered route, and
     no serial link is made."""
-    from freescope import cli_fluke
+    from metrideck import cli_fluke
 
     fake_199c("trend")
 
@@ -434,8 +434,8 @@ def test_a_123_without_a_readable_stamp_keeps_its_time_source_pc(tmp_path):
     same instant, so they do) - and it carries no `time_note`, because a 123's stamp placement is known."""
     import dataclasses
 
-    from freescope.datalog.trend import save_trend_log
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
+    from metrideck.datalog.trend import save_trend_log
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter as Meter
 
     meter = Meter(sim123.fake_link(mode="trend"))
     now = meter.clock()
@@ -460,8 +460,8 @@ def test_direct_takes_the_registry_entrys_port_not_the_service_reported_one(fake
     `--direct` looks for its port (a concurrent `instruments add`). The port opened is the registry entry's, COM9,
     with the 199C's profile - never the FAKE199C `-i` was resolved to. The serial link is the real `SerialLink`
     over a simulated 199C, so no real port is opened."""
-    from freescope import cli_fluke
-    from freescope.instruments.registry import InstrumentConfig
+    from metrideck import cli_fluke
+    from metrideck.instruments.registry import InstrumentConfig
 
     fake_199c("trend")
     entry = InstrumentConfig("fluke199c", "fluke199c", "COM9")
@@ -499,13 +499,13 @@ def test_trend_stats_on_a_stopped_199c_says_it_has_no_statistics_and_asks_it_not
 
 
 def test_top_level_direct_dash_i_199c_opens_its_registered_port_with_its_own_profile(monkeypatch, tmp_path):
-    """`freescope-cli -i fluke199c --direct capture ...` (final review I3): the top-level `--direct` opens the 199C on
+    """`metrideck -i fluke199c --direct capture ...` (final review I3): the top-level `--direct` opens the 199C on
     the port the registry gives it, with the 199C's profile, as `fluke --direct` does - not with the 123's connect,
     which refuses a real 199C's identity. The serial link is the real `SerialLink` over a simulated 199C's port."""
-    from freescope import cli_fluke
-    from freescope.instruments import registry
+    from metrideck import cli_fluke
+    from metrideck.instruments import registry
 
-    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["FREESCOPE_INSTRUMENTS"]))
+    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["METRIDECK_INSTRUMENTS"]))
     real = link_module.SerialLink
     port = FakeFluke199CPort(mode="scope")
     opened: list[tuple[str, object]] = []
@@ -580,23 +580,23 @@ def _serve_manual_199c(monkeypatch, captures_dir: Path):
     does, and a test that looks for a service of its own is refused. The desk config is a real file written
     here, with `captures_dir` set explicitly to `captures_dir` (review I6: the config is never the defaults
     a missing file would give). Returns (`service`, `port`); the fixture that calls this stops the service."""
-    from freescope.desk import config as desk_config
-    from freescope.desk.config import DeskConfig
-    from freescope.fake import FakeTransport
-    from freescope.service import app as service_app
-    from freescope.service import launch
-    from freescope.service.endpoint import service_dir
-    from freescope.service.server import ScopeService
+    from metrideck.desk import config as desk_config
+    from metrideck.desk.config import DeskConfig
+    from metrideck.fake import FakeTransport
+    from metrideck.service import app as service_app
+    from metrideck.service import launch
+    from metrideck.service.endpoint import service_dir
+    from metrideck.service.server import ScopeService
 
     def refuse_start(*args, **kwargs):
-        raise AssertionError("a test tried to start a FreeScope service of its own")
+        raise AssertionError("a test tried to start a MetriDeck service of its own")
 
     monkeypatch.setattr(launch, "start_service", refuse_start)
     monkeypatch.setenv(_FAKE190_ENV, "199c")
-    home = Path(os.environ["FREESCOPE_INSTRUMENTS"]).parent
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(home / "freescope.json"))
+    home = Path(os.environ["METRIDECK_INSTRUMENTS"]).parent
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(home / "metrideck.json"))
     monkeypatch.setattr(desk_config, "documents_dir", lambda: home / "Documents")
-    DeskConfig(captures_dir=captures_dir, path=home / "freescope.json").save()
+    DeskConfig(captures_dir=captures_dir, path=home / "metrideck.json").save()
     port = FakeFluke199CPort(mode="scope")
     port.setup = _MANUAL_199C_RAW
 
@@ -775,15 +775,15 @@ def test_set_direct_backup_id_is_the_port_the_opener_used(monkeypatch, tmp_path)
     """I7: with --direct, the backup id is built from the target the opener resolved - the registry
     entry's port at the moment it opened the meter. A registry change after the open (a concurrent
     `instruments add` moving the meter to COM10) must not move the backup folder."""
-    from freescope import cli_fluke
-    from freescope.desk.config import DeskConfig
-    from freescope.instruments import registry
-    from freescope.instruments.registry import InstrumentConfig
+    from metrideck import cli_fluke
+    from metrideck.desk.config import DeskConfig
+    from metrideck.instruments import registry
+    from metrideck.instruments.registry import InstrumentConfig
 
-    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["FREESCOPE_INSTRUMENTS"]))
-    config_path = tmp_path / "freescope.json"
+    registry.add_instrument("fluke199c", "COM9", path=Path(os.environ["METRIDECK_INSTRUMENTS"]))
+    config_path = tmp_path / "metrideck.json"
     DeskConfig(captures_dir=tmp_path / "captures", path=config_path).save()
-    monkeypatch.setenv("FREESCOPE_DESK_CONFIG", str(config_path))
+    monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config_path))
 
     state = {"port": "COM9"}
     real_load = cli_fluke.load_instruments

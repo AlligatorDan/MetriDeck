@@ -1,5 +1,5 @@
-from freescope.features import ACQ_TYPES, FEATURES, TRIGGER_MODES
-from freescope.scpi import canon
+from metrideck.features import ACQ_TYPES, FEATURES, TRIGGER_MODES
+from metrideck.scpi import canon
 
 
 def test_canon_accepts_underscore_nodes():

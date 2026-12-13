@@ -23,19 +23,19 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import Qt, QTimer, Slot  # noqa: E402
 from PySide6.QtWidgets import QMainWindow, QMessageBox  # noqa: E402
 
-from freescope.desk import capture_tab as capture_tab_module  # noqa: E402
-from freescope.desk import fluke_panel as fluke_module  # noqa: E402
-from freescope.desk.bench_view import BENCH_WAIT_S  # noqa: E402
-from freescope.desk.capture_tab import CaptureTab  # noqa: E402
-from freescope.desk.config import DeskConfig  # noqa: E402
-from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.instruments_page import BENCH, InstrumentsPage  # noqa: E402
-from freescope.desk.library import Library, capture_fingerprint  # noqa: E402
-from freescope.desk.window import MainWindow  # noqa: E402
-from freescope.desk.worker import ScopeWorker  # noqa: E402
-from freescope.errors import DsoError  # noqa: E402
-from freescope.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
-from freescope.service.client import RemoteTransport  # noqa: E402
+from metrideck.desk import capture_tab as capture_tab_module  # noqa: E402
+from metrideck.desk import fluke_panel as fluke_module  # noqa: E402
+from metrideck.desk.bench_view import BENCH_WAIT_S  # noqa: E402
+from metrideck.desk.capture_tab import CaptureTab  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
+from metrideck.desk.instruments_page import BENCH, InstrumentsPage  # noqa: E402
+from metrideck.desk.library import Library, capture_fingerprint  # noqa: E402
+from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.desk.worker import ScopeWorker  # noqa: E402
+from metrideck.errors import DsoError  # noqa: E402
+from metrideck.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
+from metrideck.service.client import RemoteTransport  # noqa: E402
 
 from service import test_slots  # noqa: E402
 
@@ -246,7 +246,7 @@ def _gate_first_save(monkeypatch, library: Library, entered: threading.Event, ga
 
 def test_unreadable_fingerprint_is_written_as_null(qtbot, desk, monkeypatch):
     """The fingerprint read fails: the entry is still written, with an explicit null (identity unknown)."""
-    from freescope.desk import bench_view
+    from metrideck.desk import bench_view
     monkeypatch.setattr(bench_view, "capture_fingerprint", lambda npz, created: None)
     desk.bench.capture_button.click()
     manifest = desk.wait_for_manifest()
@@ -805,7 +805,7 @@ def test_removing_queued_meter_does_not_start_next_lane_while_hantek_outstanding
 def test_capture_all_keeps_starting_folder_when_library_folder_changes_mid_run(qtbot, make_desk, monkeypatch):
     """F4: Changing folders in the Library mid-run keeps all of the run's files and its manifest in the
     starting folder."""
-    from freescope.desk.library_tab import FoldersDialog
+    from metrideck.desk.library_tab import FoldersDialog
 
     desk = make_desk(FLUKE, window=True, answer="never")
     folder_a = desk.library.dir
@@ -833,7 +833,7 @@ def test_capture_all_keeps_starting_folder_when_library_folder_changes_mid_run(q
 # ---- F5: Capture all reads QS inside the bench hold and captures active inputs ----------------------
 
 def _qs_with_inputs(base: bytes, *, a_on: bool, b_on: bool) -> bytes:
-    from freescope.instruments.fluke.codec import parse_setup
+    from metrideck.instruments.fluke.codec import parse_setup
 
     out = bytearray(b"#0")
     for n in parse_setup(base):
@@ -850,8 +850,8 @@ def _qs_with_inputs(base: bytes, *, a_on: bool, b_on: bool) -> bytes:
 
 def _install_off_channel_refusal(port) -> None:
     """Real Fluke 123 rejects QW 11 when A is off and QW 21 when B is off."""
-    from freescope.instruments.fluke.setup_map_123 import decode_settings
-    from freescope.instruments.fluke.sim123 import _WRONG_STATE, _Rejected
+    from metrideck.instruments.fluke.setup_map_123 import decode_settings
+    from metrideck.instruments.fluke.sim123 import _WRONG_STATE, _Rejected
 
     real_execute = port._execute
 
@@ -959,7 +959,7 @@ def test_capture_all_skips_with_clear_message_when_both_inputs_off_in_qs(qtbot, 
 def test_capture_all_sidecar_failure_records_saved_with_warning_in_manifest(qtbot, make_desk, monkeypatch):
     """F7: When NPZ is published and sidecar write fails during Capture all, the NPZ stays recoverable
     and the manifest records it as captured with a warning."""
-    from freescope.desk import library as lib_mod
+    from metrideck.desk import library as lib_mod
 
     desk = make_desk(FLUKE)
     real_write = lib_mod._write_sidecar
@@ -986,7 +986,7 @@ def test_capture_all_sidecar_failure_records_saved_with_warning_in_manifest(qtbo
 def test_library_row_updates_when_meter_times_out_after_hantek_saves(qtbot, make_desk):
     """F11: Open Library while Hantek saved and meter is pending; when meter times out and manifest is
     written, the shared lister refreshes on group_finished and updates the Library row tooltip."""
-    from freescope.desk import library_tab as lt
+    from metrideck.desk import library_tab as lt
 
     desk = make_desk(FLUKE, window=True, answer="never")
     win = desk.win
@@ -1012,7 +1012,7 @@ def test_library_row_updates_when_meter_times_out_after_hantek_saves(qtbot, make
 
 def test_fluke_bench_lane_shows_ab_names_scale_and_zero_position(qtbot, make_desk):
     import numpy as np
-    from freescope.waveform import Capture, Trace
+    from metrideck.waveform import Capture, Trace
 
     desk = make_desk(FLUKE)
     worker = desk.worker(FLUKE.id)

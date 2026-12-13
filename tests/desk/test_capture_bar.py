@@ -9,9 +9,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from freescope.desk import capture_bar, capture_tab  # noqa: E402
-from freescope.desk.capture_bar import CaptureMeta  # noqa: E402
-from freescope.desk import colours  # noqa: E402
+from metrideck.desk import capture_bar, capture_tab  # noqa: E402
+from metrideck.desk.capture_bar import CaptureMeta  # noqa: E402
+from metrideck.desk import colours  # noqa: E402
 
 
 def test_next_name_moved():
@@ -69,7 +69,7 @@ def test_status_height_is_shared_with_the_hantek_tab(qtbot):
 
 
 def test_status_row_busy_and_clear(qtbot):
-    from freescope.desk.capture_bar import StatusRow
+    from metrideck.desk.capture_bar import StatusRow
     r = StatusRow()
     qtbot.addWidget(r)
     r.show()
@@ -82,7 +82,7 @@ def test_status_row_busy_and_clear(qtbot):
 
 
 def test_status_row_error_has_no_progress(qtbot):
-    from freescope.desk.capture_bar import StatusRow
+    from metrideck.desk.capture_bar import StatusRow
     r = StatusRow()
     qtbot.addWidget(r)
     r.show()

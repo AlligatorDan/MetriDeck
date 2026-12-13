@@ -18,16 +18,16 @@ from pathlib import Path
 
 import pytest
 
-from freescope.errors import FlukeError
-from freescope.instruments.fluke import link as link_module
-from freescope.instruments.fluke import sim199c
-from freescope.instruments.fluke.codec import edit_setup
-from freescope.instruments.fluke.link import SerialLink
-from freescope.instruments.fluke.profiles import PROFILE_199C
-from freescope.instruments.fluke.scopemeter import writable_names
-from freescope.instruments.fluke.sim123 import _Rejected, _WRONG_STATE
-from freescope.instruments.fluke.setup_map_199c import WRITABLE_199C
-from freescope.instruments.fluke.writable import WritableSetting
+from metrideck.errors import FlukeError
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke import sim199c
+from metrideck.instruments.fluke.codec import edit_setup
+from metrideck.instruments.fluke.link import SerialLink
+from metrideck.instruments.fluke.profiles import PROFILE_199C
+from metrideck.instruments.fluke.scopemeter import writable_names
+from metrideck.instruments.fluke.sim123 import _Rejected, _WRONG_STATE
+from metrideck.instruments.fluke.setup_map_199c import WRITABLE_199C
+from metrideck.instruments.fluke.writable import WritableSetting
 
 HARDWARE_DIR = Path(__file__).resolve().parents[1] / "hardware"
 _spec = importlib.util.spec_from_file_location("fluke_set_hw_logic_target", HARDWARE_DIR / "fluke_set_hw.py")

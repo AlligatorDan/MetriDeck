@@ -1,12 +1,12 @@
-"""Library coordination across independent FreeScope processes."""
+"""Library coordination across independent MetriDeck processes."""
 
 import multiprocessing
 from pathlib import Path
 
 import pytest
 
-from freescope.desk import _record_lock, trash
-from freescope.desk.library import Library
+from metrideck.desk import _record_lock, trash
+from metrideck.desk.library import Library
 
 from .conftest import make_capture
 

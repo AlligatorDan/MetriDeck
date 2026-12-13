@@ -3,13 +3,13 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from freescope import hardware as hw
-from freescope.analysis import UnusableSignal, outside, runts
-from freescope.cli import main
-from freescope.errors import CheckFailed, DsoError, NoTrigger
-from freescope.fake import FakeTransport
-from freescope.scope import Scope
-from freescope.waveform import read_transfer
+from metrideck import hardware as hw
+from metrideck.analysis import UnusableSignal, outside, runts
+from metrideck.cli import main
+from metrideck.errors import CheckFailed, DsoError, NoTrigger
+from metrideck.fake import FakeTransport
+from metrideck.scope import Scope
+from metrideck.waveform import read_transfer
 
 
 def _scope():
@@ -66,7 +66,7 @@ def test_cli_csv_with_4M_refused_before_capture(tmp_path):
 
 
 def test_capture_saves_npz_before_csv(tmp_path, monkeypatch):
-    from freescope.waveform import Capture
+    from metrideck.waveform import Capture
     monkeypatch.setattr(Capture, "to_csv", lambda self, *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     r = CliRunner().invoke(main, ["--fake", "capture", "--csv", str(tmp_path / "x.csv"),
                                   "--npz", str(tmp_path / "x.npz")])
@@ -161,7 +161,7 @@ def test_deep_capture_on_stopped_scope_refused():
 def test_cli_find_on_stopped_scope_is_error():
     # each CLI command opens a fresh fake, so stop it through the raw command first is not possible;
     # use the library path the CLI uses
-    from freescope import cli
+    from metrideck import cli
     s = _scope()
     s.running = False
     with pytest.raises(DsoError, match="stopped"):
@@ -182,9 +182,9 @@ def test_no_trigger_after_tail_is_notrigger():
         read_transfer(t, timeout_s=0.5, stall_s=0.2)
 
 
-# 8: freescope-cli find with no trigger is a failed check (1), not an error (2)
+# 8: metrideck find with no trigger is a failed check (1), not an error (2)
 def test_cli_find_no_trigger_exit_1():
-    from freescope import cli
+    from metrideck import cli
     s = _scope()
     s.trigger.sweep = "normal"
     s.trigger.edge(source=2, level=0.5)

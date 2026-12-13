@@ -2,7 +2,7 @@
 
 The meter is scripted for the rows, the two channels' own grids and the clock: what matters there is the
 arithmetic, not what the simulator happens to have recorded. The two CLI tests drive the real simulated
-meter in trend mode (`FREESCOPE_FLUKE_FAKE_MODE=trend`) through the real `Fluke123`, and
+meter in trend mode (`METRIDECK_FLUKE_FAKE_MODE=trend`) through the real `Fluke123`, and
 `test_single_hold_for_sequence` puts the sequence behind a real lock so a second client's command really
 does get kept out (a recorded call order would not prove anything)."""
 from __future__ import annotations
@@ -21,15 +21,15 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from freescope import cli_fluke
-from freescope.cli import main
-from freescope.cli_fluke import _write_trend_csv
-from freescope.datalog import trend as trend_module
-from freescope.datalog.trend import save_trend_log
-from freescope.datalog.writer import COUNT_KEYS
-from freescope.instruments.fluke import Fluke123, sim123
-from freescope.instruments.fluke.f123 import TrendRecord
-from freescope.instruments.registry import add_instrument
+from metrideck import cli_fluke
+from metrideck.cli import main
+from metrideck.cli_fluke import _write_trend_csv
+from metrideck.datalog import trend as trend_module
+from metrideck.datalog.trend import save_trend_log
+from metrideck.datalog.writer import COUNT_KEYS
+from metrideck.instruments.fluke import Fluke123, sim123
+from metrideck.instruments.fluke.f123 import TrendRecord
+from metrideck.instruments.registry import add_instrument
 
 from service import test_slots                            # the in-process fake service bench
 from service.conftest import make_service                 # noqa: F401 - the fixture `rig` needs
@@ -991,7 +991,7 @@ def test_the_identity_the_log_records_is_asked_while_the_meter_is_held(tmp_path,
     assert meter.commands == asked_before_the_files       # and nothing asked of the meter after the hold
 
 
-# ---- freescope-cli fluke trend download ------------------------------------------------------------------------
+# ---- metrideck fluke trend download ------------------------------------------------------------------------
 
 @pytest.fixture
 def ports(monkeypatch):
@@ -1008,7 +1008,7 @@ def ports(monkeypatch):
 
 
 def run_cli(*args, json_output: bool = True):
-    """`freescope-cli [--json] fluke --fake …` against the simulated meter."""
+    """`metrideck [--json] fluke --fake …` against the simulated meter."""
     prefix = ["--json"] if json_output else []
     return CliRunner().invoke(main, [*prefix, "fluke", "--fake", *args])
 
@@ -1031,7 +1031,7 @@ def assert_closed(ports) -> None:
 def test_cli_trend_download_log_ab(monkeypatch, tmp_path, ports):
     """`trend download --log AB --out DIR` makes one log: a wide CSV, its sidecar and its journal, in the
     log folder."""
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     logs = tmp_path / "logs"
 
     data = run_json("trend", "download", "--log", "AB", "--out", str(logs))
@@ -1071,7 +1071,7 @@ def test_cli_trend_download_log_ab(monkeypatch, tmp_path, ports):
 def test_cli_trend_log_refuses_before_the_meter(monkeypatch, tmp_path, ports):
     """The new options are checked before the meter is opened: a wrong combination sends nothing and
     writes nothing, and one command makes one export."""
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     logs = tmp_path / "logs"
 
     for args, why in [(["trend", "download"], "nothing to download"),
@@ -1092,7 +1092,7 @@ def test_cli_trend_log_names_the_meter_it_was_given(monkeypatch, tmp_path, ports
     """`-i` is not decoration for a log: the cells and the sidecar say which meter the recording came from.
     Two Fluke 123s on one bench are `fluke123` and `fluke123-2`, and a log that names the wrong one cannot be
     traced back to it."""
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     add_instrument("fluke123", "COM7", id="fluke123-2")
     logs = tmp_path / "logs"
 
@@ -1128,7 +1128,7 @@ def no_meter_opened(monkeypatch):
 
 
 def run_fluke(*args, json_output: bool = False):
-    """`freescope-cli [--json] fluke …` with no `--fake`: the meter it would open is a real one."""
+    """`metrideck [--json] fluke …` with no `--fake`: the meter it would open is a real one."""
     prefix = ["--json"] if json_output else []
     return CliRunner().invoke(main, [*prefix, "fluke", *args])
 
@@ -1229,7 +1229,7 @@ def test_a_trend_log_holds_the_meter_only_while_it_downloads(tmp_path, rig, monk
 
 def test_cli_trend_csv_single_channel_unchanged(monkeypatch, tmp_path, ports):
     """Plan 1's `trend download A --csv` is untouched: the plain per-channel CSV, byte for byte, and no log."""
-    monkeypatch.setenv("FREESCOPE_FLUKE_FAKE_MODE", "trend")
+    monkeypatch.setenv("METRIDECK_FLUKE_FAKE_MODE", "trend")
     out = tmp_path / "trend.csv"
 
     data = run_json("trend", "download", "A", "--csv", str(out))

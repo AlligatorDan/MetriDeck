@@ -6,9 +6,9 @@ import logging
 
 import pytest
 
-from freescope.errors import ScopeTimeout
-from freescope.instruments.fluke.link import Reply
-from freescope.instruments.fluke.sim123 import _Rejected, fake_link
+from metrideck.errors import ScopeTimeout
+from metrideck.instruments.fluke.link import Reply
+from metrideck.instruments.fluke.sim123 import _Rejected, fake_link
 
 from . import test_link
 
@@ -83,7 +83,7 @@ def test_close_says_when_1200_cannot_be_confirmed_after_one_more_try(caplog):
     link = fake_link()
     port = link._port
     refuse_pc_1200(port)
-    with caplog.at_level(logging.WARNING, logger="freescope.instruments.fluke.link"):
+    with caplog.at_level(logging.WARNING, logger="metrideck.instruments.fluke.link"):
         link.close()
     assert not port.is_open and port.meter_baud == 19200
     assert port.log.count("PC 1200") == 2                   # the restore, and one recovery: no more

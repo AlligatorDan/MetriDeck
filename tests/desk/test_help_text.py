@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from freescope.desk.window import help_html
+from metrideck.desk.window import help_html
 
 README = Path(__file__).resolve().parents[2] / "README.md"
 

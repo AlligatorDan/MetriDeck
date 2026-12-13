@@ -4,8 +4,8 @@ from datetime import datetime
 
 import pytest
 
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke import scopemeter
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.fluke import scopemeter
 
 
 class FakeTime:

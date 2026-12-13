@@ -2,7 +2,7 @@
 
 Run this from the commit you want to freeze (the golden in the tree was written at 8ac9316, the base of
 Task 5 "Desk: units, A/B labels and envelopes..."). tests/desk/test_plot.py::test_hantek_text_unchanged
-compares FreeScope's plot text, per-channel CSV file and report workbook text with it, so plan 3's A1
+compares MetriDeck's plot text, per-channel CSV file and report workbook text with it, so plan 3's A1
 rule - everything about a Hantek capture is unchanged - is checked against the old output, not against
 the new code. Regenerate only if the owner agrees the wording may change.
 
@@ -28,9 +28,9 @@ for p in (str(ROOT / "src"), str(ROOT / "tests")):
 import openpyxl  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from freescope.desk import report  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
-from freescope.desk.plot import WaveformView, capture_title  # noqa: E402
+from metrideck.desk import report  # noqa: E402
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk.plot import WaveformView, capture_title  # noqa: E402
 
 from desk.conftest import make_capture  # noqa: E402  (the capture the desk tests use)
 
@@ -41,7 +41,7 @@ SETTINGS = {":CHANnel1:SCALe": "2", ":CHANnel1:COUPling": "DC", ":CHANnel2:SCALe
             ":TRIGger:EDGe:SLOPe": "RISe", ":TRIGger:MODE": "EDGE", ":TRIGger:SWEep": "AUTO",
             ":DDS:FREQ": "1000", ":DDS:TYPE": "SQUare", ":DDS:SWITch": "1"}
 
-HEAD = ("# A Hantek capture's text exactly as FreeScope wrote it at 8ac9316, before Task 5 (units, A/B\n"
+HEAD = ("# A Hantek capture's text exactly as MetriDeck wrote it at 8ac9316, before Task 5 (units, A/B\n"
         "# labels and envelopes). test_hantek_text_unchanged compares today's output with this: regenerate\n"
         "# with tools/hantek_text_golden.py only if the owner agrees the wording may change.")
 

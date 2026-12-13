@@ -1,7 +1,7 @@
 """`FlukeProfile`, `FlukeScopeMeter` and the 123 profile.
 
 Every number and framing rule Plan 1 fixed for the 123 lives in `PROFILE_123`; `Fluke123` is a thin subclass
-of the model that reads them. Where a profile names a variant this FreeScope has no rule for yet, the shared
+of the model that reads them. Where a profile names a variant this MetriDeck has no rule for yet, the shared
 code refuses it by name rather than doing the 123's thing. Nothing here touches a serial port, a real meter or
 a real service: the service connect goes through an in-process fake transport, and every other meter is built
 on a link that refuses to be asked."""
@@ -13,15 +13,15 @@ import inspect
 
 import pytest
 
-from freescope.errors import FlukeRejected, ProtocolError
-from freescope.instruments.fluke import Fluke123, profiles
-from freescope.instruments.fluke.profiles import PROFILE_123, FlukeProfile
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
-from freescope.instruments.fluke.sim123 import fake_link
-from freescope.service import launch
-from freescope.service.client import RemoteTransport
-from freescope.service.endpoint import Endpoint
-from freescope.waveform import Capture
+from metrideck.errors import FlukeRejected, ProtocolError
+from metrideck.instruments.fluke import Fluke123, profiles
+from metrideck.instruments.fluke.profiles import PROFILE_123, FlukeProfile
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.fluke.sim123 import fake_link
+from metrideck.service import launch
+from metrideck.service.client import RemoteTransport
+from metrideck.service.endpoint import Endpoint
+from metrideck.waveform import Capture
 
 READING_SUFFIXES = ("main", "sub", "max", "avg", "min", "max_time", "avg_time", "min_time")
 
@@ -52,13 +52,13 @@ def call_surface(function) -> str:
 
 
 def variant(**changes) -> FlukeProfile:
-    """`PROFILE_123` with these fields changed: a stand-in for a ScopeMeter this FreeScope cannot drive yet."""
+    """`PROFILE_123` with these fields changed: a stand-in for a ScopeMeter this MetriDeck cannot drive yet."""
     return dataclasses.replace(PROFILE_123, model_id="fluke-test", display_name="Fluke Test", **changes)
 
 
 class StubLink:
     """A link that answers nothing: it records every command, so a test can see that a refusal sent none.
-    `profile` and `model` are what a link carries when the FreeScope service opened the meter."""
+    `profile` and `model` are what a link carries when the MetriDeck service opened the meter."""
 
     def __init__(self, *, profile: FlukeProfile = PROFILE_123, model: str = "fluke123",
                  identity: str = "FLUKE 123;V02.04;1995-01-12;English"):
@@ -236,7 +236,7 @@ def test_an_unknown_slot_model_falls_back_to_the_meter_being_asked_for(monkeypat
         Fluke123.connect(name="profiles", share=True)
 
 
-# ---- profile variants this FreeScope has no rule for yet -----------------------------------------------
+# ---- profile variants this MetriDeck has no rule for yet -----------------------------------------------
 
 
 def test_a_model_that_has_no_cv_is_not_asked_for_one():
@@ -246,7 +246,7 @@ def test_a_model_that_has_no_cv_is_not_asked_for_one():
 
 
 def test_a_trend_probe_this_free_scope_cannot_make_is_refused_by_name():
-    """The two probes this FreeScope can make are `qm13` (ask a TrendPlot statistic) and `qw_admin` (read the
+    """The two probes this MetriDeck can make are `qm13` (ask a TrendPlot statistic) and `qw_admin` (read the
     record's own administration block, which is what a Fluke 190 Series II has to use: see
     `test_profile_190`). A profile naming any other is refused by name rather than answered with the 123's."""
     link = StubLink(profile=variant(trend_probe="status_bit"), model="fluke-test")
@@ -277,7 +277,7 @@ def test_block_framing_this_codec_has_no_table_for_is_refused_by_name():
 
 def test_the_setup_words_and_the_setup_map_are_used_only_when_the_profile_says_so():
     """The 123's setup reads as it always did. A model whose setup carries no readable words gets none, and a
-    model family this FreeScope has no setup map for is told so rather than answered with the 123's words."""
+    model family this MetriDeck has no setup map for is told so rather than answered with the 123's words."""
     with Fluke123(fake_link(mode="scope")) as meter:
         assert meter.setup().text
         assert meter.settings()
@@ -317,7 +317,7 @@ class CaptureStub:
 
 
 def test_the_cli_drops_an_off_b_only_when_the_profile_allows_it(capsys):
-    from freescope import cli_fluke
+    from metrideck import cli_fluke
 
     captured = cli_fluke._capture_inputs(CaptureStub(PROFILE_123))
     assert captured.traces == {}                                 # A alone, as before

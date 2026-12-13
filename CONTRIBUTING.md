@@ -1,10 +1,10 @@
-# Contributing to FreeScope
+# Contributing to MetriDeck
 
-Thanks for your interest in contributing. User-facing installation from release artifacts lives in [README.md](README.md); this guide covers local development checkouts, tests and packaging.
+**MetriDeck** is an open-source Python bench automation suite for electronics test instrumentation (oscilloscopes, Fluke ScopeMeters, LCR meters, SCPI instruments, and bench fixtures). Thanks for your interest in contributing. User-facing installation from release artifacts lives in [README.md](README.md); this guide covers local development checkouts, tests and packaging.
 
 ## Development setup (editable install)
 
-Use Windows 11 (x64) and Python 3.10 to match the tested development setup. From a clone of the repository:
+Use Windows 11 (x64) and Python 3.10 to match the tested development setup. From a clone of the repository (`https://github.com/AlligatorDan/MetriDeck`):
 
 ```powershell
 python -m venv .venv
@@ -19,7 +19,7 @@ For CLI/library work without Qt, install without `gui`:
 python -m pip install -e ".[plot,dev]"
 ```
 
-You can launch FreeScope directly from a checkout with `freescope` (or `freescope --demo`), `python -m freescope.desk`, or double-clicking `launch_freescope.pyw`.
+You can launch MetriDeck directly from a checkout with `metrideck` (or `metrideck --demo`), `metrideck-gui`, `python -m metrideck`, `python -m metrideck.desk`, or double-clicking `launch_metrideck.pyw`.
 
 ## Running tests
 
@@ -35,7 +35,7 @@ python -m pytest
 ### Simulator board-test examples
 
 ```powershell
-python -m pytest examples -v --freescope-fake
+python -m pytest examples -v --metrideck-fake
 ```
 
 ### Real hardware suite (DSO2D15 bench)

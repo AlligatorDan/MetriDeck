@@ -5,15 +5,15 @@ Every test runs inside the `scope` fixture, which restores the scope's settings 
 """
 import pytest
 
-from freescope.errors import CheckFailed
-from freescope.hardware import WAVEFORM_QUERY
+from metrideck.errors import CheckFailed
+from metrideck.hardware import WAVEFORM_QUERY
 
 pytestmark = pytest.mark.hardware
 
 
 @pytest.fixture(scope="module")
-def initial_settings(freescope_session):
-    return freescope_session.settings()
+def initial_settings(metrideck_session):
+    return metrideck_session.settings()
 
 
 @pytest.fixture
@@ -93,7 +93,7 @@ def test_arb_upload_real(bench):
     assert ch2.duty() == pytest.approx(25, abs=3)
     assert bench.raw("*IDN?").startswith("undefined, DSO2D15")    # USB still alive after the upload
 
-def test_zz_settings_restored_real(freescope_session, initial_settings):
+def test_zz_settings_restored_real(metrideck_session, initial_settings):
     """Runs last in this module: everything the tests above changed has been put back."""
-    assert freescope_session.settings() == initial_settings
+    assert metrideck_session.settings() == initial_settings
 

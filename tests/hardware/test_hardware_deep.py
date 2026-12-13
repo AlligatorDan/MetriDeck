@@ -12,8 +12,8 @@ pytestmark = pytest.mark.hardware
 
 
 @pytest.fixture(scope="module")
-def initial_settings(freescope_session):
-    return freescope_session.settings()
+def initial_settings(metrideck_session):
+    return metrideck_session.settings()
 
 
 @pytest.fixture
@@ -109,7 +109,7 @@ def test_find_glitch_real(bench):
     assert np.allclose(np.diff([e.time for e in ev]), 1e-3, rtol=0.01)
 
 
-def test_zz_deep_settings_restored_real(freescope_session, initial_settings):
+def test_zz_deep_settings_restored_real(metrideck_session, initial_settings):
     """Runs last in this module: every setting the tests above changed has been put back."""
-    assert freescope_session.settings() == initial_settings
-    assert _depth(freescope_session) == 4000
+    assert metrideck_session.settings() == initial_settings
+    assert _depth(metrideck_session) == 4000

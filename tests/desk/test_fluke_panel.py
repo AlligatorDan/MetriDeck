@@ -21,13 +21,13 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
-from freescope.desk.fluke_panel import CONTROLS_MAX_W, FlukePanel  # noqa: E402
-from freescope.desk.fluke_worker import FlukeWorker  # noqa: E402
-from freescope.desk.library import Library  # noqa: E402
-from freescope.errors import DsoError, FlukeRejected  # noqa: E402
-from freescope.instruments.fluke import SetupBlock  # noqa: E402
-from freescope.instruments.fluke.f123 import SetupNode  # noqa: E402
-from freescope.instruments.registry import InstrumentConfig  # noqa: E402
+from metrideck.desk.fluke_panel import CONTROLS_MAX_W, FlukePanel  # noqa: E402
+from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.errors import DsoError, FlukeRejected  # noqa: E402
+from metrideck.instruments.fluke import SetupBlock  # noqa: E402
+from metrideck.instruments.fluke.f123 import SetupNode  # noqa: E402
+from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 
 from service import test_slots  # noqa: E402
 from .conftest import make_capture  # noqa: E402
@@ -292,7 +292,7 @@ def test_clock_is_shown_and_sync_marked_only_when_the_meter_is_off(qtbot, librar
 
 def test_clock_mark_boundary_is_strictly_more_than_clock_off_s(qtbot, library, monkeypatch):
     """Amber only when the meter is MORE than CLOCK_OFF_S (60 s) off: exactly 60 s is not marked, 61 s is."""
-    from freescope.desk import fluke_panel as fp
+    from metrideck.desk import fluke_panel as fp
 
     fixed = datetime(2026, 12, 6, 10, 0, 0)
 
@@ -301,7 +301,7 @@ def test_clock_mark_boundary_is_strictly_more_than_clock_off_s(qtbot, library, m
         def now():
             return fixed
 
-    monkeypatch.setattr("freescope.desk.fluke_panel.datetime", _FixedDatetime)
+    monkeypatch.setattr("metrideck.desk.fluke_panel.datetime", _FixedDatetime)
     assert fp._clock_off(fixed - timedelta(seconds=60)) == ""
     assert fp._clock_off(fixed - timedelta(seconds=61)) != ""
     panel, _ = build(qtbot, library)
@@ -328,7 +328,7 @@ def test_clock_button_marked_when_off(qtbot, library):
 
 
 def test_clock_off_words():
-    from freescope.desk.fluke_panel import _clock_off
+    from metrideck.desk.fluke_panel import _clock_off
 
     now = datetime.now()
     assert _clock_off(now - timedelta(hours=3)) == "3.0 hours"
@@ -337,7 +337,7 @@ def test_clock_off_words():
 
 
 def test_missing_reading_is_en_dash():
-    from freescope.desk.fluke_panel import _number, _reading
+    from metrideck.desk.fluke_panel import _number, _reading
 
     assert _reading(None, None) == "–" and _number(None) == "–"
 
@@ -640,7 +640,7 @@ def test_destructive_actions_ask_first(qtbot, library, monkeypatch):
     asked: list[str] = []
     Btn = QMessageBox.StandardButton
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or Btn.No)
-    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getOpenFileName",
+    monkeypatch.setattr("metrideck.desk.fluke_panel.QFileDialog.getOpenFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
     for words in (("default setup",), ("reset",), ("clear memories",), ("power off",)):
         menu_action(panel, *words).trigger()
@@ -678,9 +678,9 @@ def test_store_setup_asks_for_a_register_and_leaves_the_panel_as_it_is(qtbot, li
 def test_setup_and_screenshot_files_go_to_and_from_the_meter(qtbot, library, monkeypatch):
     panel, worker = build(qtbot, library)
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getSaveFileName",
+    monkeypatch.setattr("metrideck.desk.fluke_panel.QFileDialog.getSaveFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.png"), "")))
-    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getOpenFileName",
+    monkeypatch.setattr("metrideck.desk.fluke_panel.QFileDialog.getOpenFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
     panel.screenshot_button.click()
     panel.save_setup_button.click()
@@ -733,8 +733,8 @@ def test_ask_and_override_go_to_this_meter(qtbot, library):
 @pytest.fixture
 def bench_registry(_temp_registry, tmp_path, monkeypatch):
     """The instrument list a real `FlukeWorker` reads for its meter's port: the bench's two meters."""
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
-    from freescope.instruments.registry import instruments_path
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from metrideck.instruments.registry import instruments_path
 
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": "fluke123", "model": "fluke123", "port": "COM6"},
@@ -840,12 +840,12 @@ def test_identity_shows_short_form_and_keeps_full_text_in_tooltip(qtbot, library
 def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, library, tmp_path, monkeypatch):
     from PySide6.QtCore import QPoint
     from PySide6.QtWidgets import QApplication, QHeaderView, QScrollArea
-    from freescope.desk.config import DeskConfig
-    from freescope.desk.window import MainWindow
+    from metrideck.desk.config import DeskConfig
+    from metrideck.desk.window import MainWindow
     from .test_window import StubWorker
 
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
-    from freescope.instruments.registry import instruments_path
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from metrideck.instruments.registry import instruments_path
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
 
@@ -914,7 +914,7 @@ def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, li
 # ---- C2 & C4: dated filenames and button enable/disable rules -----------------------------------------
 
 def test_proposed_screenshot_and_setup_names_include_timestamp(qtbot, library, monkeypatch):
-    from freescope.desk.fluke_panel import proposed_screenshot_name, proposed_setup_name
+    from metrideck.desk.fluke_panel import proposed_screenshot_name, proposed_setup_name
 
     fixed = datetime(2026, 12, 1, 21, 30, 5)
     assert proposed_screenshot_name("fluke123", fixed) == "fluke123-screen-2026-12-01_21-30-05.png"
@@ -925,9 +925,9 @@ def test_proposed_screenshot_and_setup_names_include_timestamp(qtbot, library, m
         def now():
             return fixed
 
-    monkeypatch.setattr("freescope.desk.fluke_panel.datetime", _FixedDatetime)
+    monkeypatch.setattr("metrideck.desk.fluke_panel.datetime", _FixedDatetime)
     proposed: list[str] = []
-    monkeypatch.setattr("freescope.desk.fluke_panel.QFileDialog.getSaveFileName",
+    monkeypatch.setattr("metrideck.desk.fluke_panel.QFileDialog.getSaveFileName",
                         staticmethod(lambda _p, _t, path, *_a: (proposed.append(path) or "", "")))
     panel, _ = build(qtbot, library)
     panel.screenshot_button.click()
@@ -1013,12 +1013,12 @@ def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, libr
 
 def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtbot, library, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication
-    from freescope.desk.config import DeskConfig
-    from freescope.desk.window import MainWindow
+    from metrideck.desk.config import DeskConfig
+    from metrideck.desk.window import MainWindow
     from .test_window import StubWorker
 
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
-    from freescope.instruments.registry import instruments_path
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from metrideck.instruments.registry import instruments_path
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
 
@@ -1061,12 +1061,12 @@ def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtb
 
 def test_fluke_panel_status_line_does_not_jump_between_free_and_in_use(qtbot, library, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication
-    from freescope.desk.config import DeskConfig
-    from freescope.desk.window import MainWindow
+    from metrideck.desk.config import DeskConfig
+    from metrideck.desk.window import MainWindow
     from .test_window import StubWorker
 
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
-    from freescope.instruments.registry import instruments_path
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    from metrideck.instruments.registry import instruments_path
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": "fluke123", "model": "fluke123", "port": "COM6"}]}), encoding="utf-8")
 
@@ -1193,7 +1193,7 @@ SUB = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
 
 
 def build_math(qtbot, library, tmp_path, config=FLUKE, math=None):
-    from freescope.desk.config import DeskConfig, DeviceMath
+    from metrideck.desk.config import DeskConfig, DeviceMath
 
     desk = DeskConfig(path=tmp_path / "cfg.json", math=math or {})
     device_math = DeviceMath(desk)
@@ -1271,7 +1271,7 @@ def test_math_rewrite_failure_message(qtbot, library, tmp_path, monkeypatch):
 
 
 def test_math_setup_is_per_device(qtbot, library, tmp_path):
-    from freescope.desk.config import DeskConfig, DeviceMath
+    from metrideck.desk.config import DeskConfig, DeviceMath
 
     device_math = DeviceMath(DeskConfig(path=tmp_path / "cfg.json"))
     other = InstrumentConfig("fluke123b", "fluke123", "COM7")
@@ -1324,7 +1324,7 @@ def test_no_during_rollover_keeps_new_capture_math(qtbot, library, tmp_path):
 
 
 def test_yes_during_rollover_removes_only_from_the_original_capture(qtbot, library, tmp_path):
-    from freescope.desk.library import reload
+    from metrideck.desk.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     first, = capture_and_wait(qtbot, panel, library, 1)
@@ -1374,7 +1374,7 @@ def test_math_edit_while_a_second_capture_saves_rewrites_the_shown_one_and_the_n
 
 
 def test_math_rewrite_keeps_an_analysis_added_since_the_page_read_its_record(qtbot, library, tmp_path):
-    from freescope.desk.library import reload
+    from metrideck.desk.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     capture_and_wait(qtbot, panel, library, 1)
@@ -1402,7 +1402,7 @@ def test_page_edit_is_refused_when_analyse_added_math(qtbot, library, tmp_path):
     """Final review C1: with M1 on the page, Analyse adds M2 and stores an analysis on it. The
     page's edit of M1 is refused by the compare-and-swap - it never replaces the whole list with
     the page's setup and drops M2 and its stored analysis."""
-    from freescope.desk.library import reload
+    from metrideck.desk.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     record, = capture_and_wait(qtbot, panel, library, 1)
@@ -1423,7 +1423,7 @@ def test_a_delayed_save_callback_is_refused_when_analyse_changed_the_disk(qtbot,
     rewrite it carries is refused - it never replaces the whole list."""
     import time
 
-    from freescope.desk.library import reload
+    from metrideck.desk.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     release = threading.Event()
@@ -1470,7 +1470,7 @@ def test_after_a_refusal_the_page_stops_rewriting_until_it_shows_another_capture
     at all, not a refused retry (the disk math stays divergent, so a retry would look the same
     from the disk alone). `show()` of another capture clears the mark, and the new capture's math
     is written again."""
-    from freescope.desk.library import reload
+    from metrideck.desk.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     record, = capture_and_wait(qtbot, panel, library, 1)
@@ -1503,7 +1503,7 @@ def test_a_save_whose_metadata_write_failed_is_not_a_false_conflict(qtbot, libra
     """Re-review round 2 (R-A7): a Capture-all save whose metadata write warned keeps a record
     whose math was never written. The next page edit compares against what the disk holds ([] - no
     sidecar), not against that unwritten math: the edit lands, and the keeper is not marked."""
-    from freescope.desk import library as library_mod
+    from metrideck.desk import library as library_mod
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     cap = make_capture()
@@ -1536,8 +1536,8 @@ def test_the_page_keeps_its_own_baseline_when_the_shared_record_moves(qtbot, lib
     advance in place. A warned save's record, mutated by Analyse's write and the disk changed
     behind the page: the page's edit is still refused by the compare-and-swap, and the sidecar
     keeps the math and the analysis stored on it since."""
-    from freescope.desk import library as library_mod
-    from freescope.desk.library import reload
+    from metrideck.desk import library as library_mod
+    from metrideck.desk.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: []})
     cap = make_capture()
@@ -1576,8 +1576,8 @@ def test_a_later_write_recovers_the_save_settings_and_the_report_shows_them(qtbo
     """Re-review round 3 (New Breakage, Important): a Capture-all save whose metadata write warned
     keeps its name, settings and client; a later page edit writes them to the sidecar (R-A10), and
     the Report for the capture shows the save's channel labels - not CH1/CH2 - and its setup."""
-    from freescope.desk import library as library_mod, report
-    from freescope.desk.library import reload
+    from metrideck.desk import library as library_mod, report
+    from metrideck.desk.library import reload
 
     openpyxl = pytest.importorskip("openpyxl")
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
@@ -1605,7 +1605,7 @@ def test_a_later_write_recovers_the_save_settings_and_the_report_shows_them(qtbo
     raw = json.loads(warned.sidecar.read_text(encoding="utf-8"))
     assert raw["name"] == "warned run"                     # RED: the file stem; the settings never written
     assert raw["settings"] == settings
-    assert raw["client"] == "FreeScope"
+    assert raw["client"] == "MetriDeck"
     assert panel.math_keeper._conflicted is None
     assert "Math not saved" not in panel.status_row.label.text()
 
@@ -1638,8 +1638,8 @@ SETTINGS_199C = {
 
 def writable_choices(**overrides) -> dict:
     """The 199C's writable choices on `SETTINGS_199C` (with `overrides`), from the driver's own table."""
-    from freescope.instruments.fluke.setup_map_199c import WRITABLE_199C
-    from freescope.instruments.fluke.writable import choices
+    from metrideck.instruments.fluke.setup_map_199c import WRITABLE_199C
+    from metrideck.instruments.fluke.writable import choices
     current = dict(SETTINGS_199C)
     current.update(overrides)
     return {name: choices(setting, current) for name, setting in WRITABLE_199C.items()}
@@ -1674,8 +1674,8 @@ SETTINGS_123 = {
 
 def writable_choices_123(**overrides) -> dict:
     """The 123's writable choices on `SETTINGS_123` (with `overrides`), from the driver's own table."""
-    from freescope.instruments.fluke.setup_map_123 import WRITABLE_123
-    from freescope.instruments.fluke.writable import choices
+    from metrideck.instruments.fluke.setup_map_123 import WRITABLE_123
+    from metrideck.instruments.fluke.writable import choices
     current = dict(SETTINGS_123)
     current.update(overrides)
     return {name: choices(setting, current) for name, setting in WRITABLE_123.items()}
@@ -1742,7 +1742,7 @@ def test_form_shows_one_control_per_writable_setting(qtbot, library):
 
 def test_pick_sends_one_set_and_shows_readback(qtbot, library):
     """One pick is one `set_settings`; the read-back fills every control and flashes green on the taken value."""
-    from freescope.desk import setup_form as sf
+    from metrideck.desk import setup_form as sf
     panel, worker = build_199c(qtbot, library)
     pick(panel.form_controls["B coupling"], "AC")
     assert worker.calls == ["set_settings [('B coupling', 'AC')]"]
@@ -1791,7 +1791,7 @@ def test_failed_write_drops_pending_and_shows_meter_state(qtbot, library):
 
 def test_pick_while_recording_shows_paused(qtbot, library):
     """While a 199C records, the settings wait: the form is greyed with the existing SETTINGS_PAUSED wording."""
-    from freescope.desk.fluke_worker import SETTINGS_PAUSED
+    from metrideck.desk.fluke_worker import SETTINGS_PAUSED
     panel, worker = build_199c(qtbot, library)
     worker.settings_paused.emit(SETTINGS_PAUSED)
     assert panel.settings_paused_label.text() == SETTINGS_PAUSED
@@ -1863,7 +1863,7 @@ def test_a_listed_half_division_pick_goes_exactly(qtbot, library):
 def test_bench_lane_has_no_form(qtbot):
     """Bench lanes stay read-only: a lane shows the summary text and holds no settings form of its own."""
     from PySide6.QtWidgets import QCheckBox, QComboBox, QGroupBox, QLineEdit
-    from freescope.desk.bench_view import Lane
+    from metrideck.desk.bench_view import Lane
     lane = Lane("fluke199c", "Fluke 199C on COM9", True)
     qtbot.addWidget(lane)
     assert not hasattr(lane, "settings_form")
@@ -1878,8 +1878,8 @@ def test_form_matches_hantek_layout(qtbot, library, tmp_path):
     widget classes - minus the Hantek's own-only rows (Offset, Trigger mode, Other trigger modes, Generator)
     and plus the Fluke's own (Trigger position)."""
     from PySide6.QtWidgets import QFormLayout, QGroupBox, QLineEdit
-    from freescope.desk.capture_tab import CaptureTab
-    from freescope.desk.setup_form import NoWheelCombo, StepCombo
+    from metrideck.desk.capture_tab import CaptureTab
+    from metrideck.desk.setup_form import NoWheelCombo, StepCombo
     # the two rows where the pages differ on purpose: the Fluke's Position and Level are step fields
     # (R7-1: grid-snapped divisions, Level in volts over the driver's steps), the Hantek's are plain fields
     DIFFERS = {("Offset", "Position"): (QLineEdit, StepCombo), ("Level", "Level"): (QLineEdit, StepCombo)}
@@ -1984,7 +1984,7 @@ def test_choices_use_hantek_words(qtbot, library):
 
 def test_readback_flashes_like_hantek(qtbot, library):
     """Green on the value taken, amber on a value the meter chose - the Hantek's styles and timings."""
-    from freescope.desk import setup_form as sf
+    from metrideck.desk import setup_form as sf
     panel, worker = build_199c(qtbot, library)
     position = panel.form_controls["A position"]
     pick(position, "1 div")
@@ -2005,7 +2005,7 @@ def test_a_read_back_shows_its_unit_and_never_a_bare_number(qtbot, library):
     """I1: the read-back is shown in the form's own words - Level in volts with its unit ('500 mV'), the
     division fields with 'div' - and a value that is not on the step list gets the same words, never a bare
     `str(value)`."""
-    from freescope.desk import setup_form as sf
+    from metrideck.desk import setup_form as sf
     panel, worker = build_199c(qtbot, library)
     level = panel.form_controls["Trigger level"]
     position = panel.form_controls["A position"]
@@ -2028,8 +2028,8 @@ def test_the_two_forms_size_their_fields_alike(qtbot, library, tmp_path):
     columns and fields are the same width."""
     from PySide6.QtGui import QFont, QFontDatabase
     from PySide6.QtWidgets import QSplitter
-    from freescope.desk import setup_form as sf
-    from freescope.desk.capture_tab import CaptureTab
+    from metrideck.desk import setup_form as sf
+    from metrideck.desk.capture_tab import CaptureTab
     app = QApplication.instance()
     prev_font = app.font()
     changed_font = False
@@ -2084,8 +2084,8 @@ def test_a_write_keeps_the_form_usable_and_holds_the_other_actions(qtbot, librar
     """I2/R7-5 through the real worker and the sim with the first write held open: the form stays enabled so
     picks merge, every other action on this meter is held until the write ends, and exactly one follow-up
     write goes out."""
-    from freescope.instruments.fluke import sim199c
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.instruments.fluke import sim199c
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 
     raw = bytes.fromhex(json.loads(
         (Path(__file__).parent.parent / "fluke" / "fixtures" / "199c" /
@@ -2151,7 +2151,7 @@ def test_a_failed_write_keeps_its_words_through_the_recovery_read(qtbot, library
     assert panel.form_controls["A coupling"].currentText() == "DC"           # the pending pick is gone
     pick(panel.form_controls["A coupling"], "AC")                            # a new pick takes them away
     assert worker.calls[-1] == "set_settings [('A coupling', 'AC')]"
-    from freescope.desk.fluke_panel import SENDING_SETUP
+    from metrideck.desk.fluke_panel import SENDING_SETUP
     assert panel.status_row.label.text() == SENDING_SETUP
 
 
@@ -2159,7 +2159,7 @@ def test_a_failed_write_flashes_the_touched_field_amber_on_the_recovery_read(qtb
     """Finding 6: after a failed write the recovery read shows the meter's own value and flashes the
     field the write touched amber where it differs - the spec's success-path mismatch, on the failure
     path - while the failure's words and backup path stay pinned in the status row."""
-    from freescope.desk import setup_form
+    from metrideck.desk import setup_form
     panel, worker = build_199c(qtbot, library)
     pick(panel.form_controls["A coupling"], "AC")               # the write that is running
     worker.settings_values = dict(SETTINGS_199C)                # what the recovery read answers with
@@ -2194,7 +2194,7 @@ def test_edits_wait_for_a_fresh_snapshot_after_a_failed_write(qtbot, library):
 def test_a_missing_key_blanks_its_field_until_the_value_arrives(qtbot, library):
     """Finding 5: a read-back without a key leaves its field blank ('–', and disabled for a choice
     combo) - never a stale value the meter does not have - until a snapshot carries the value again."""
-    from freescope.desk.fluke_panel import MISSING
+    from metrideck.desk.fluke_panel import MISSING
     panel, worker = build_199c(qtbot, library)
     assert panel.form_controls["A coupling"].currentText() == "DC"
     worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "A coupling"})
@@ -2361,8 +2361,8 @@ def test_malformed_typed_text_is_refused_in_the_form(qtbot, library):
 
 def _real_199c_panel(qtbot, library, tmp_path):
     """A real FlukePanel on a real FlukeWorker over sim199c with the manual AUTO-off setup."""
-    from freescope.instruments.fluke import sim199c
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.instruments.fluke import sim199c
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
     raw = bytes.fromhex(json.loads(
         (Path(__file__).parent.parent / "fluke" / "fixtures" / "199c" /
          "01_Aprobe00_backup.fluke-setup.json").read_text(encoding="utf-8"))["raw_hex"])
@@ -2753,8 +2753,8 @@ def test_unknown_numeric_replaces_old_text(qtbot, library):
 def _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails: bool):
     """A real panel and worker on a simulated 199C that accepts the PS and keeps its own A coupling (DC);
     with `recovery_fails` the refresh after the failure cannot read the setup."""
-    from freescope.instruments.fluke import sim199c
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.instruments.fluke import sim199c
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 
     raw = bytes.fromhex(json.loads(
         (Path(__file__).parent.parent / "fluke" / "fixtures" / "199c" /
@@ -2796,7 +2796,7 @@ def _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails: boo
 def test_readback_mismatch_flashes_amber_without_refresh(qtbot, library, tmp_path, name, ask):
     """F6: the amber flash comes from the failed write's own read-back. The recovery refresh fails, yet the
     field still shows the meter's value and flashes amber, and the failure text and backup path stay."""
-    from freescope.desk import setup_form
+    from metrideck.desk import setup_form
     panel, worker = _write_that_fails_its_readback(qtbot, library, tmp_path, recovery_fails=True)
     try:
         widget = panel.form_controls[name]
@@ -2849,7 +2849,7 @@ def test_trigger_level_unknown_shows_even_without_a_usable_source(qtbot, library
 
 def test_a_missing_trigger_mode_shows_the_unavailable_marker(qtbot, library):
     """Review I4: a choice the read-back has no value for shows the en dash marker and stays disabled."""
-    from freescope.desk.fluke_panel import MISSING
+    from metrideck.desk.fluke_panel import MISSING
     panel, worker = build_199c(qtbot, library)
     worker.settings.emit({k: v for k, v in SETTINGS_199C.items() if k != "Trigger mode"})
     sweep = panel.form_controls["Trigger mode"]
@@ -2859,7 +2859,7 @@ def test_a_missing_trigger_mode_shows_the_unavailable_marker(qtbot, library):
 def test_later_matching_snapshot_does_not_flash_green(qtbot, library):
     """F6: after a mismatch the field is settled; a later snapshot that equals the value asked for flashes
     nothing (it would be a green 'the meter took it' for a verified mismatch)."""
-    from freescope.desk import setup_form
+    from metrideck.desk import setup_form
     panel, worker = build_199c(qtbot, library)
     combo = panel.form_controls["A coupling"]
     pick(combo, "AC")
@@ -2906,8 +2906,8 @@ def test_a_malformed_123_reading_leaves_no_old_numbers_under_a_fresh_time(qtbot,
     """I2, end to end: the 123 simulator answers a good Refresh, then a reading it cannot parse. Settings come
     first in a Refresh and stamp the header; the error is shown, the old numbers are marked stale, and the header
     says when they were really read."""
-    from freescope.instruments.fluke import sim123
-    from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.instruments.fluke import sim123
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 
     link = sim123.fake_link(mode="scope")
     port = link._port

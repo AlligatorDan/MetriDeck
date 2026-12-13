@@ -1,4 +1,4 @@
-"""Starting the service on demand, the freescope-service command, and Scope.open routing."""
+"""Starting the service on demand, the metrideck service command, and Scope.open routing."""
 from __future__ import annotations
 
 import json
@@ -10,14 +10,14 @@ import time
 
 import pytest
 
-from freescope import Scope
-from freescope.errors import DsoError, ScopeBusy
-from freescope.fake import FakeTransport
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.registry import add_instrument, remove_instrument
-from freescope.service import app, launch
-from freescope.service.endpoint import Endpoint, write_endpoint
-from freescope.transport import VisaTransport
+from metrideck import Scope
+from metrideck.errors import DsoError, ScopeBusy
+from metrideck.fake import FakeTransport
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.registry import add_instrument, remove_instrument
+from metrideck.service import app, launch
+from metrideck.service.endpoint import Endpoint, write_endpoint
+from metrideck.transport import VisaTransport
 
 from .conftest import call, raw_client, wait_until
 
@@ -47,7 +47,7 @@ def test_open_starts_service_and_connects(spawn_env):
 
 
 def test_concurrent_open_starts_one_service(spawn_env):
-    code = ("from freescope import Scope; s=Scope.open(share=True); "
+    code = ("from metrideck import Scope; s=Scope.open(share=True); "
             "print(s.transport.status()['clients'] and 'ok')")
     procs = [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
                               env=os.environ.copy()) for _ in range(2)]
@@ -74,14 +74,14 @@ def test_direct_refused_while_clients_connected(spawn_env):
 
 
 def test_falls_back_to_direct_when_service_cannot_start(tmp_path, monkeypatch, caplog):
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
 
     def boom(*a, **k):
         raise DsoError("nope")
     fake = FakeTransport()
     monkeypatch.setattr(launch, "start_service", boom)
     monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, r=None, t=3000: fake))
-    with caplog.at_level(logging.WARNING, logger="freescope"):
+    with caplog.at_level(logging.WARNING, logger="metrideck"):
         s = Scope.open()
     assert s.transport is fake and not s.through_service
     assert any("opening USB directly" in r.getMessage() for r in caplog.records)
@@ -123,8 +123,8 @@ def test_stop_force_with_client(spawn_env):
 
 def test_shutdown_reply_arrives_even_if_sending_is_slow(make_service, monkeypatch):
     """The stop must begin only after the ok reply went out (it closes every socket)."""
-    from freescope.service import server as srv
-    from freescope.service.client import RemoteTransport
+    from metrideck.service import server as srv
+    from metrideck.service.client import RemoteTransport
 
     svc, ep = make_service(lambda r, ms: FakeTransport())
     real = srv._Conn.send
@@ -163,7 +163,7 @@ def test_second_instance_waits_for_lock_of_dying_one(spawn_env):
 
 
 def test_start_failure_is_logged(spawn_env, monkeypatch):
-    from freescope.service.server import ScopeService
+    from metrideck.service.server import ScopeService
 
     def boom(self):
         raise OSError("port in use")
@@ -173,10 +173,10 @@ def test_start_failure_is_logged(spawn_env, monkeypatch):
 
 
 def test_service_dir_is_absolute_for_relative_env(tmp_path, monkeypatch):
-    from freescope.service.endpoint import service_dir
+    from metrideck.service.endpoint import service_dir
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", "rel-dir")
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", "rel-dir")
     d = service_dir()
     assert d.is_absolute() and d == (tmp_path / "rel-dir").resolve()
 
@@ -187,7 +187,7 @@ def test_falls_back_to_direct_when_service_dir_unusable(tmp_path, monkeypatch, c
     fake = FakeTransport()
     monkeypatch.setattr(launch, "ensure_service", denied)
     monkeypatch.setattr(VisaTransport, "open", classmethod(lambda cls, r=None, t=3000: fake))
-    with caplog.at_level(logging.WARNING, logger="freescope"):
+    with caplog.at_level(logging.WARNING, logger="metrideck"):
         s = Scope.open()
     assert s.transport is fake and not s.through_service
     assert any("scope service unavailable" in r.getMessage() and "opening USB directly" in r.getMessage()
@@ -216,11 +216,11 @@ def test_open_retries_when_service_stops_before_hello(make_service, monkeypatch)
 
 
 def test_headless_service_stops_on_ctrl_c(tmp_path, monkeypatch):
-    """`freescope-service --no-tray` in the foreground: Ctrl-C stops it promptly (an untimed wait would not)."""
+    """`metrideck service --no-tray` in the foreground: Ctrl-C stops it promptly (an untimed wait would not)."""
     import signal
     import threading
 
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
     fired: list[float] = []
     finished = threading.Event()
 
@@ -266,7 +266,7 @@ def _meters(ep) -> dict:
 
 def test_fake_service_serves_exactly_hantek_and_fluke123(spawn_env, monkeypatch):
     registry = spawn_env / "instruments.json"
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(registry))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(registry))
     add_instrument("fluke123", "COM250", id="bench")
     add_instrument("fluke123", "COM251")                       # the id the simulated meter has, elsewhere
     ep = launch.ensure_service()
@@ -300,7 +300,7 @@ def test_status_command_prints_every_instrument(spawn_env, capsys):
 def no_service_and_no_usb(tmp_path, monkeypatch):
     """Neither of the two things a failing `Scope.open` might fall back to: starting a service, or
     opening USB itself. Both are recorded, so a test can see which one it did."""
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
     started: list = []
     opened: list = []
     monkeypatch.setattr(launch, "start_service", lambda *a, **k: started.append(k))
@@ -313,7 +313,7 @@ def test_open_passes_cancel_and_sockets_to_the_service(tmp_path, monkeypatch, no
     a connect that is blocked - the discovery read or a `hello` queued for the scope."""
     import threading
 
-    from freescope.service.client import RemoteTransport
+    from metrideck.service.client import RemoteTransport
 
     cancel, seen_sockets = threading.Event(), []
     on_socket = seen_sockets.append
@@ -359,7 +359,7 @@ def test_open_cancelled_during_hello_never_opens_usb(tmp_path, monkeypatch, no_s
     """Cancelled while the `hello` was queued for the scope: no retry, and no falling back to USB."""
     import threading
 
-    from freescope.service.client import RemoteTransport
+    from metrideck.service.client import RemoteTransport
 
     cancel = threading.Event()
     cancel.set()
@@ -384,7 +384,7 @@ def test_open_cancelled_during_a_lost_connection_never_retries(tmp_path, monkeyp
     """The lost-connection retry is not taken once the caller has cancelled, and never ends at USB."""
     import threading
 
-    from freescope.service.client import RemoteTransport
+    from metrideck.service.client import RemoteTransport
 
     cancel = threading.Event()
     monkeypatch.setattr(launch, "ensure_service", lambda *a, **k: Endpoint(port=1, token="x",
@@ -425,7 +425,7 @@ def test_open_a_cancelled_hello_never_opens_usb_without_the_token(tmp_path, monk
     falling back to USB, whatever the caller's token says."""
     import threading
 
-    from freescope.service.client import RemoteTransport
+    from metrideck.service.client import RemoteTransport
 
     monkeypatch.setattr(launch, "ensure_service",
                         lambda *a, **k: Endpoint(port=1, token="x", pid=os.getpid()))
@@ -471,7 +471,7 @@ def test_a_stop_after_a_lost_hello_ends_the_open_before_the_retry_looks_again(tm
     - and the `hello` that would follow it - are never started behind a Stop."""
     import threading
 
-    from freescope.service.client import RemoteTransport
+    from metrideck.service.client import RemoteTransport
 
     class WatchedToken(threading.Event):
         """The Stop token with its asks counted. The test presses Stop at the second ask, which is the
@@ -532,12 +532,12 @@ def test_a_stop_during_the_fallback_warning_never_opens_usb(tmp_path, monkeypatc
 
     monkeypatch.setattr(launch, "ensure_service", ensure)
     handler = StopsTheWarning()
-    logging.getLogger("freescope").addHandler(handler)
+    logging.getLogger("metrideck").addHandler(handler)
     try:
         with pytest.raises(DsoError) as e:
             Scope.open(cancel=cancel)
     finally:
-        logging.getLogger("freescope").removeHandler(handler)
+        logging.getLogger("metrideck").removeHandler(handler)
     assert str(e.value) == "cancelled"
     assert no_service_and_no_usb.opened == [], "USB was opened after the Stop arrived"
 
@@ -561,7 +561,7 @@ def test_direct_open_ignores_cancel(tmp_path, monkeypatch, no_service_and_no_usb
 def test_open_without_cancel_is_unchanged(tmp_path, monkeypatch, no_service_and_no_usb):
     """An open that was not given a cancel token asks for no extra arguments: the service call is exactly
     what it was before a Log tab could stop it."""
-    from freescope.service.client import RemoteTransport
+    from metrideck.service.client import RemoteTransport
 
     seen: list[dict] = []
     monkeypatch.setattr(launch, "ensure_service", lambda *a, **k: Endpoint(port=1, token="x",
@@ -585,8 +585,8 @@ def test_real_service_takes_its_instruments_from_the_registry(tmp_path, monkeypa
         raise AssertionError("this test must not open USB")
 
     monkeypatch.setattr(VisaTransport, "open", no_usb)
-    monkeypatch.setenv("FREESCOPE_SERVICE_DIR", str(tmp_path))
-    monkeypatch.setenv("FREESCOPE_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
     add_instrument("fluke123", "COM250", id="bench")
     result = []
     thread = threading.Thread(

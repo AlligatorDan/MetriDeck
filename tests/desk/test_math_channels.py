@@ -2,11 +2,11 @@ import math
 
 import numpy as np
 
-from freescope.desk.math_channels import (
+from metrideck.desk.math_channels import (
     MATH_IDS, MathDef, default_def, display_name, evaluate, next_free_id, parse_defs, result_unit,
     to_json, users_of, OPS, MAX_MATH, UNIT_MAX,
 )
-from freescope.waveform import Trace
+from metrideck.waveform import Trace
 
 NAMES = {1: "CH1", 2: "CH2", 3: "C", 4: "D"}
 

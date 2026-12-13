@@ -21,13 +21,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from freescope import cli_fluke
-from freescope.errors import DsoError, FlukeRejected, RecordingWouldStop
-from freescope.instruments.fluke.codec import edit_setup, parse_setup
-from freescope.instruments.fluke.f123 import Fluke123
-from freescope.instruments.fluke.profiles import PROFILE_123, PROFILE_199C, PROFILES
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
-from freescope.instruments.registry import find_instrument
+from metrideck import cli_fluke
+from metrideck.errors import DsoError, FlukeRejected, RecordingWouldStop
+from metrideck.instruments.fluke.codec import edit_setup, parse_setup
+from metrideck.instruments.fluke.f123 import Fluke123
+from metrideck.instruments.fluke.profiles import PROFILE_123, PROFILE_199C, PROFILES
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.registry import find_instrument
 
 DEFAULT_FORBID: frozenset[int] = frozenset({130, 140})
 MANDATORY_IGNORE: dict[str, frozenset[int]] = {

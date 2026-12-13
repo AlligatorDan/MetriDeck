@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from freescope.errors import (
+from metrideck.errors import (
     DsoError,
     FlukeError,
     FlukeRejected,
@@ -20,25 +20,25 @@ from freescope.errors import (
     ScopeTimeout,
     ServiceGone,
 )
-from freescope.instruments.fluke import Fluke123
-from freescope.instruments.fluke.codec import build_setup, edit_setup, parse_setup
-from freescope.instruments.fluke.link import SerialLink
-from freescope.instruments.fluke.profiles import PROFILE_199C
-from freescope.instruments.fluke.scopemeter import FlukeScopeMeter
-from freescope.instruments.fluke.setup_map_123 import WRITABLE_123
-from freescope.instruments.fluke.setup_map_123 import decode_settings as decode_settings_123
-from freescope.instruments.fluke.setup_map_199c import (
+from metrideck.instruments.fluke import Fluke123
+from metrideck.instruments.fluke.codec import build_setup, edit_setup, parse_setup
+from metrideck.instruments.fluke.link import SerialLink
+from metrideck.instruments.fluke.profiles import PROFILE_199C
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.fluke.setup_map_123 import WRITABLE_123
+from metrideck.instruments.fluke.setup_map_123 import decode_settings as decode_settings_123
+from metrideck.instruments.fluke.setup_map_199c import (
     AUTO_BLOCKER_MESSAGE,
     WRITABLE_199C,
     decode_positions,
     decode_scales,
     decode_settings,
 )
-from freescope.instruments.fluke.sim199c import FakeFluke199CPort
-from freescope.instruments.fluke.writable import SetReadbackError, SettingUnavailable, WritableSetting, choices, parse_value
-from freescope.fake import FakeTransport
-from freescope.instruments.registry import add_instrument, load_instruments
-from freescope.service.server import ScopeService, service_dir
+from metrideck.instruments.fluke.sim199c import FakeFluke199CPort
+from metrideck.instruments.fluke.writable import SetReadbackError, SettingUnavailable, WritableSetting, choices, parse_value
+from metrideck.fake import FakeTransport
+from metrideck.instruments.registry import add_instrument, load_instruments
+from metrideck.service.server import ScopeService, service_dir
 
 FIXTURES = Path(__file__).parent / "fixtures" / "199c"
 MANUAL_199C_RAW = bytes.fromhex(
@@ -664,7 +664,7 @@ def test_writable_choices_from_decoded_settings_cost_no_traffic():
     """The desk's settings form rebuilds its dependent choices after a write from the settings the meter read
     back (I3), with the driver's own table and no meter traffic: a probe in the settings rescales the
     ranges, and a model with no table says nothing."""
-    from freescope.instruments.fluke.scopemeter import writable_choices
+    from metrideck.instruments.fluke.scopemeter import writable_choices
     current = {"A probe": "1:1", "A range": "500 mV/div"}
     assert writable_choices("fluke199c", current)["A range"][0] == "2 mV/div"
     assert writable_choices("fluke199c", {"A probe": "10:1"})["A range"][0] == "20 mV/div"
@@ -914,7 +914,7 @@ def test_set_distinguishes_meter_and_rpc_timeouts(tmp_path, monkeypatch, stage, 
             if client_deadline:
                 assert err is rpc_error
                 assert err.backup == backup
-                assert str(err) == meter.service_lost == f"the FreeScope service did not finish {target[0]} within 0.25 s of starting it"
+                assert str(err) == meter.service_lost == f"the MetriDeck service did not finish {target[0]} within 0.25 s of starting it"
                 assert isinstance(err.__cause__, socket.timeout)
             else:
                 assert context in str(err)
@@ -934,7 +934,7 @@ def test_set_distinguishes_meter_and_rpc_timeouts(tmp_path, monkeypatch, stage, 
 @pytest.mark.parametrize("factory", [
     lambda: Preempted("lost hold", by={"name": "other"}),
     lambda: ServiceGone("lost connection to the scope service: connection closed"),
-    lambda: DsoError("the FreeScope service is stopping"),
+    lambda: DsoError("the MetriDeck service is stopping"),
 ], ids=["Preempted", "ServiceGone", "SlotStopping"])
 def test_set_service_and_connection_errors_propagate_unchanged_with_backup(tmp_path, monkeypatch, stage, factory):
     svc, port = _start_service_for_199c("scope", MANUAL_199C_RAW)
@@ -1095,7 +1095,7 @@ def test_writable_grid_and_level_origin_come_from_the_models_data():
     trigger level's divisions are measured from, live in the model's data - exposed with no meter traffic:
     the 123's Position and Level grid is -3.96..3.96 div in 0.04 steps and its level is measured from
     screen centre; the 199C's is -4..4 div and its level from the source trace's zero."""
-    from freescope.instruments.fluke.scopemeter import level_origin, writable_grid
+    from metrideck.instruments.fluke.scopemeter import level_origin, writable_grid
     assert writable_grid("fluke123", "A position") == (Decimal("-3.96"), Decimal("3.96"), Decimal("0.04"))
     assert writable_grid("fluke123", "B position") == (Decimal("-3.96"), Decimal("3.96"), Decimal("0.04"))
     assert writable_grid("fluke123", "Trigger level") == (Decimal("-3.96"), Decimal("3.96"), Decimal("0.04"))
