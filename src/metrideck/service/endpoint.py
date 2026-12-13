@@ -42,29 +42,63 @@ def service_dir() -> Path:
     return path
 
 
+def try_lock_file(lock) -> bool:
+    """Try once to acquire a non-blocking exclusive OS lock on open file handle `lock`.
+
+    Windows uses `msvcrt.locking` on byte 0; POSIX uses `fcntl.flock` on the file descriptor (separate
+    open file descriptions contend across both threads and processes).
+    """
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import errno
+    import fcntl
+
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        raise
+
+
+def unlock_file(lock) -> None:
+    """Release an OS lock acquired by `try_lock_file`."""
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 @contextlib.contextmanager
 def file_lock(path: Path, wait_s: float, busy: Callable[[], Exception]) -> Iterator[None]:
     """Hold an exclusive lock on the file at `path`, between threads and processes. Not re-entrant. Raises
     `busy()` if it is not had within `wait_s`."""
-    import msvcrt
-
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as lock:
         deadline = time.monotonic() + wait_s
         while True:
-            lock.seek(0)
-            try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            if try_lock_file(lock):
                 break
-            except OSError as e:
-                if time.monotonic() >= deadline:
-                    raise busy() from e
-                time.sleep(0.05)
+            if time.monotonic() >= deadline:
+                raise busy()
+            time.sleep(0.05)
         try:
             yield
         finally:
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            unlock_file(lock)
 
 
 def instance_lock(directory: Path | None = None, *, wait_s: float) -> contextlib.AbstractContextManager[None]:
@@ -87,10 +121,24 @@ def process_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name != "nt":
+        if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
+            try:
+                waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+                if waited_pid == pid:
+                    return False
+            except (ChildProcessError, OSError):
+                pass
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
+        except OSError:
+            pass
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="ignore")
+            rparen = stat.rfind(")")
+            if rparen != -1 and stat[rparen + 2:rparen + 3] in {"Z", "X"}:
+                return False
         except OSError:
             pass
         return True

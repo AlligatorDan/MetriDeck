@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -164,21 +165,32 @@ def test_delete_uses_recycle_bin(tmp_path, monkeypatch):
 
 
 def test_documents_dir_resolves_a_real_folder():
-    assert _REAL_DOCUMENTS_DIR().is_dir()
+    path = _REAL_DOCUMENTS_DIR()
+    assert path.is_absolute()
+    if os.name == "nt":
+        assert path.is_dir()
 
 
-def test_recycle_flags_include_nuke_warning_and_abort_raises(monkeypatch, tmp_path):
-    seen = {}
+def test_recycle_bin_delegates_to_send2trash_and_normalizes_errors(monkeypatch, tmp_path):
+    seen: list[list[str]] = []
 
-    def fake(op):
-        seen["flags"] = op.fFlags
-        op.fAnyOperationsAborted = 1
-        return 0
+    def fake_send2trash(paths):
+        seen.append(list(paths))
 
-    monkeypatch.setattr(trash, "_shfileop", fake)
-    with pytest.raises(OSError):
-        trash.to_recycle_bin([tmp_path / "a.npz"])
-    assert seen["flags"] & 0x4000 and seen["flags"] & 0x0040     # WANTNUKEWARNING, ALLOWUNDO
+    monkeypatch.setattr(trash.send2trash, "send2trash", fake_send2trash)
+    trash.to_recycle_bin([])
+    assert seen == []
+
+    target = tmp_path / "a.npz"
+    trash.to_recycle_bin([target])
+    assert seen == [[os.path.abspath(target)]]
+
+    def boom(_paths):
+        raise RuntimeError("trash backend unavailable")
+
+    monkeypatch.setattr(trash.send2trash, "send2trash", boom)
+    with pytest.raises(OSError, match="could not move to Trash"):
+        trash.to_recycle_bin([target])
 
 
 def test_failed_sidecar_write_leaves_analyses_unchanged(tmp_path, monkeypatch):

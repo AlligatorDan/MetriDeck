@@ -16,7 +16,7 @@ from metrideck.fake import FakeTransport
 from metrideck.instruments.fluke import Fluke123
 from metrideck.instruments.registry import add_instrument, remove_instrument
 from metrideck.service import app, launch
-from metrideck.service.endpoint import Endpoint, write_endpoint
+from metrideck.service.endpoint import Endpoint, try_lock_file, unlock_file, write_endpoint
 from metrideck.transport import VisaTransport
 
 from .conftest import call, raw_client, wait_until
@@ -56,11 +56,8 @@ def test_concurrent_open_starts_one_service(spawn_env):
     log_text = (spawn_env / "service.log").read_text(encoding="utf-8")
     assert log_text.count("service started") == 1
     # only one process holds the lock
-    import msvcrt
     with open(spawn_env / "service.lock", "a+b") as f:
-        f.seek(0)
-        with pytest.raises(OSError):
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        assert not try_lock_file(f)
 
 
 def test_direct_refused_while_clients_connected(spawn_env):
@@ -140,18 +137,15 @@ def test_shutdown_reply_arrives_even_if_sending_is_slow(make_service, monkeypatc
 
 
 def test_second_instance_waits_for_lock_of_dying_one(spawn_env):
-    import msvcrt
     import threading
 
     lock = open(spawn_env / "service.lock", "a+b")
-    lock.seek(0)
-    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    assert try_lock_file(lock)
     result = []
     th = threading.Thread(target=lambda: result.append(app.main(["--fake", "--no-tray", "--idle-minutes", "1"])))
     th.start()
     time.sleep(0.7)
-    lock.seek(0)
-    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    unlock_file(lock)
     lock.close()
     deadline = time.monotonic() + 8
     while launch.find_service() is None:
@@ -605,3 +599,80 @@ def test_real_service_takes_its_instruments_from_the_registry(tmp_path, monkeypa
             app.main(["--stop", "--force"])
         thread.join(10)
     assert result == [0]
+
+
+def test_service_and_tray_commands_support_frozen_bundle(tmp_path, monkeypatch):
+    from metrideck.service import tray
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert launch._service_command(["--no-tray"], ["--fake"]) == [sys.executable, "service", "--no-tray", "--fake"]
+    assert tray.ServiceTray._desk_command() == [sys.executable]
+
+    cli_exe = tmp_path / "metrideck-cli.exe"
+    gui_exe = tmp_path / "MetriDeck.exe"
+    cli_exe.write_bytes(b"")
+    gui_exe.write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", str(cli_exe))
+    monkeypatch.setattr(tray.os, "name", "nt")
+    assert tray.ServiceTray._desk_command() == [str(gui_exe)]
+
+
+def test_posix_process_alive_reaps_exited_child(monkeypatch):
+    from metrideck.service import endpoint
+
+    reaped: list[tuple[int, int]] = []
+
+    def fake_waitpid(pid, options):
+        reaped.append((pid, options))
+        return (pid, 0)
+
+    monkeypatch.setattr(endpoint.os, "name", "posix")
+    monkeypatch.setattr(endpoint.os, "WNOHANG", 1, raising=False)
+    monkeypatch.setattr(endpoint.os, "waitpid", fake_waitpid, raising=False)
+
+    assert endpoint.process_alive(43210) is False
+    assert reaped == [(43210, 1)]
+
+
+def test_posix_file_locking_branch(tmp_path, monkeypatch):
+    import errno
+    import types
+
+    from metrideck.service import endpoint
+
+    calls: list[tuple[int, int]] = []
+    held = False
+
+    def fake_flock(fd, op):
+        nonlocal held
+        calls.append((fd, op))
+        if op == (2 | 4):
+            if held:
+                raise OSError(errno.EAGAIN, "busy")
+            held = True
+        elif op == 8:
+            held = False
+
+    fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=fake_flock)
+    monkeypatch.setitem(sys.modules, "fcntl", fake_fcntl)
+    monkeypatch.setattr(endpoint.os, "name", "posix")
+
+    lock_path = tmp_path / "posix.lock"
+    with open(lock_path, "a+b") as first, open(lock_path, "a+b") as second:
+        assert endpoint.try_lock_file(first) is True
+        assert endpoint.try_lock_file(second) is False
+        endpoint.unlock_file(first)
+        assert endpoint.try_lock_file(second) is True
+        endpoint.unlock_file(second)
+    assert len(calls) == 5
+
+
+def test_posix_process_waiter_polls_until_exit(monkeypatch):
+    states = iter([True, True, False])
+    monkeypatch.setattr(app.os, "name", "posix")
+    monkeypatch.setattr(app, "process_alive", lambda pid: next(states, False))
+
+    exited = app._process_waiter(os.getpid() + 12345)
+    assert exited is not None
+    assert exited(1.0) is True
+    assert app._process_waiter(os.getpid()) is None

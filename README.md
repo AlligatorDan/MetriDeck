@@ -1,45 +1,73 @@
 # MetriDeck
 
-**Open-source Python bench automation suite for electronics test instrumentation** — control a **Hantek DSO2D15** oscilloscope over USB and **Fluke ScopeMeters** over optical serial through the **MetriDeck** desktop app, the `metrideck` CLI, a Python API, or a `pytest` plugin. Includes a built-in trigger-aligned simulator so you can try the full capture, analysis, and Excel report workflow without hardware.
+**Open-source Python bench automation suite for electronics test instrumentation** — unify bench oscilloscopes, **Fluke ScopeMeters (123 & 199C)**, synchronized multi-instrument logging, waveform analysis, `pytest` board verification, and Excel reporting under one headless-first architecture (`GUI` + `CLI` + `Python API` + `pytest` + `--demo` / `--fake` simulator).
 
-- **Tested hardware:** Hantek **DSO2D15**, firmware `3.0.0(230831.00)` (other DSO2000 models and firmware versions are untested)
-- **Tested ScopeMeters:** Fluke **123** (firmware `V02.04`) and Fluke **199C** (firmware `V08.04`), over the optical serial cable (see [Fluke 123 ScopeMeter](#fluke-123-scopemeter) and [Fluke 199C](docs/hardware-notes.md#fluke-199c-scopemeter))
-- **Tested platform:** Windows 11 (x64), Python 3.10. The package declares Python 3.10 or newer.
-- **Status:** Preparing a Windows public beta
+- **Modern Windows 11 & Linux Fluke ScopeMeter control:** Drive **Fluke 123** and **Fluke 199C** ScopeMeters over optical serial without legacy Windows XP/7 FlukeView Forms — live readings, TrendPlot downloads, screenshots, verified settings with automatic setup backups, and multi-instrument logging.
+- **Budget-scope automation & reporting:** Automate captures, deep-memory glitch/spectrum/jitter analysis, `pytest` pass/fail checks, and formatted `.xlsx` + CSV engineering reports instead of one-off vendor panels.
+- **Headless-first & cross-platform:** Zero-`PySide6` core (`metrideck` CLI, Python API, `pytest` plugin, Excel reports) with `platformdirs`, `send2trash`, and POSIX/Windows service locking — tested on Windows 11 and Linux CI.
+
+![MetriDeck demo walkthrough: Capture -> Find 10 us Glitch -> Export Excel Report](docs/images/metrideck-demo-walkthrough.gif)
+
+### Hardware support status
+
+| Instrument | Status | Verified Firmware / Notes |
+| --- | --- | --- |
+| **Hantek DSO2D15** (USB) | **Tested Hardware** | Firmware `3.0.0(230831.00)` (other DSO2000 models and firmware versions are untested) |
+| **Fluke 123** (Optical Serial) | **Tested Hardware** | Firmware `V02.04` (see [Fluke 123 ScopeMeter](#fluke-123-scopemeter)) |
+| **Fluke 199C** (Optical Serial) | **Tested Hardware** | Firmware `V08.04` (see [Fluke 199C](docs/hardware-notes.md#fluke-199c-scopemeter)) |
+| **Fluke 190 Series II** | **Protocol-Compatible / Untested** | Protocol support / `--fake` simulator only — unverified on physical hardware; excluded from physical instrument list (see [A simulated Fluke 190](#a-simulated-fluke-190)) |
+
+- **Platforms:** Python 3.10+ on Windows 11 (x64) and Linux (automated `--fake` CI across Windows and Linux runners).
+- **Status:** `v0.2.0` beta release · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [ADR 001: Meter Workspace Boundary](docs/adr/001-meter-workspace.md)
 
 The MetriDeck waveform icon was created by Patrick Murray and may be used and redistributed with attribution. [Icon notice](NOTICE)
 
 ---
 
-## Try without hardware
+## Try without hardware (under 30 seconds)
 
-You can explore MetriDeck, the CLI, and the `pytest` plugin using the built-in simulator — no oscilloscope or USB driver required.
+Explore the full multi-instrument desktop app, CLI, and `pytest` plugin using MetriDeck's built-in trigger-aligned simulator — no oscilloscope, ScopeMeter, or USB driver required.
 
-### MetriDeck demo mode
+### 1. Zero-setup CLI / GUI via `uvx` or `pipx`
 
-1. Download the `.whl` file from the [GitHub Releases](https://github.com/AlligatorDan/MetriDeck/releases) page (or install from PyPI) and install with the desktop extra:
+```powershell
+# Desktop demo (simulated Hantek scope + Fluke 123)
+uvx --from "metrideck[gui]" metrideck --demo
+# Or with pipx:
+pipx run --spec "metrideck[gui]" metrideck --demo
 
-   ```powershell
-   python -m pip install "metrideck-0.2.0a1-py3-none-any.whl[gui]"
-   ```
+# Headless CLI on the built-in simulator (no PySide6)
+uvx metrideck --fake info
+```
 
-2. Start MetriDeck in isolated demo mode:
+### 2. Standalone Windows bundle (no Python required)
 
-   ```powershell
-   metrideck --demo
-   ```
+1. Download **`MetriDeck-0.2.0-win64.zip`** from the [GitHub Releases](https://github.com/AlligatorDan/MetriDeck/releases) page.
+2. Extract the archive and double-click **`Run-MetriDeck-Demo.bat`** (or run `MetriDeck.exe --demo`).
+3. **Unsigned Windows SmartScreen notice:** The `v0.2.0` beta bundle is unsigned, so Windows may display *"Windows protected your PC"*. Click **More info → Run anyway** to launch, and verify the archive checksum against `SHA256SUMS.txt` on the release page.
 
-   If Windows cannot find `metrideck`, run `python -m metrideck --demo` (or `python -m metrideck.desk --demo`).
+### 3. Standard `pip` install
 
-   The **Demo** window runs its own simulated scope service — with a simulated Fluke 123 in the instrument list too — and stores settings, captures, reports and logs in a separate folder (Windows `%LOCALAPPDATA%\MetriDeck Demo`, Linux `~/.local/share/MetriDeck Demo`; override with `METRIDECK_DEMO_DIR`), leaving your normal library and USB devices untouched.
+```powershell
+pip install "metrideck[gui]"   # Desktop GUI + CLI + Python API + pytest plugin
+pip install metrideck          # Headless CLI + Python API + pytest + Excel reports (zero PySide6)
+```
 
-3. Complete the walkthrough:
-   - In **Capture**, click **Capture** to save a simulated waveform.
-   - In the instrument list on the left of **Capture**, click the **Fluke 123** row and try **Capture A+B** on the simulated meter, then **All instruments** and **Capture all** to capture the scope and the meter together.
-   - Click **Open glitch sample** in the Demo toolbar.
-   - Open **Log**, tick a reading or two (for example the simulated meter's `A.main`), set **Every** to `1 s`, set **Stop** to **For a number of rows** with `20 rows`, and click **Start**: the rows arrive under the controls, and the finished log appears in the **Library** tab's Logs list.
-   - In **Analyse → Find events**, choose **Pulses**, set **Narrower than** to `20u`, and click **Run**. Click the found 10 µs event row to jump straight to the pulse on the plot.
-   - Open **Report**, select **Demo glitch**, and click **Export** to create an Excel workbook (`.xlsx`) with charts and linked CSV files.
+Or install from a release wheel: `python -m pip install "metrideck-0.2.0-py3-none-any.whl[gui]"`.
+
+### Demo walkthrough
+
+Launch `metrideck --demo` (if Windows cannot find `metrideck`, run `python -m metrideck --demo` or `python -m metrideck.desk --demo`).
+
+The **Demo** window runs its own isolated simulated bench service — a simulated Hantek scope and a simulated Fluke 123 in the instrument list — and stores settings, captures, reports, and logs in a separate folder (Windows `%LOCALAPPDATA%\MetriDeck Demo`, Linux `~/.local/share/MetriDeck Demo`; override with `METRIDECK_DEMO_DIR`), leaving your normal library and USB devices untouched.
+
+Follow the walkthrough shown in the demo GIF above:
+- In **Capture**, click **Capture** to save a simulated CH1 1 kHz square wave.
+- In the instrument list on the left of **Capture**, click **Fluke 123** and try **Capture A+B** on the simulated meter, then **All instruments** and **Capture all** to capture the scope and the meter together.
+- Click **Open glitch sample** in the Demo toolbar.
+- Open **Log**, tick a reading or two (for example the simulated meter's `A.main`), set **Every** to `1 s`, set **Stop** to **For a number of rows** with `20 rows`, and click **Start**: the rows arrive under the controls, and the finished log appears in the **Library** tab's Logs list.
+- In **Analyse → Find events**, choose **Pulses**, set **Narrower than** to `20u`, and click **Run**. Click the found 10 µs event row to jump straight to the pulse on the plot.
+- Open **Report**, select **Demo glitch**, and click **Export** to create an Excel workbook (`.xlsx`) with charts and linked CSV files.
 
 ![MetriDeck displaying a simulated waveform after capture](docs/images/metrideck-demo-capture.png)
 
@@ -50,7 +78,7 @@ You can explore MetriDeck, the CLI, and the `pytest` plugin using the built-in s
 For a lightweight install without Qt/PySide6:
 
 ```powershell
-python -m pip install metrideck-0.2.0a1-py3-none-any.whl
+pip install metrideck   # or: python -m pip install metrideck-0.2.0-py3-none-any.whl
 metrideck --fake info
 metrideck --fake capture --npz sim.npz --csv sim.csv
 metrideck find ch1 pulses width_lt=400u --from sim.npz
@@ -62,13 +90,15 @@ metrideck find ch1 pulses width_lt=400u --from sim.npz
 
 ### 1. Install the package
 
-Download the release wheel (`metrideck-0.2.0a1-py3-none-any.whl`) from the [GitHub Releases](https://github.com/AlligatorDan/MetriDeck/releases) page and install it with the `gui` extra (add `plot` if you also want matplotlib PNG plots from the CLI or pytest), or install via `pip install "metrideck[gui]"`:
+Install from PyPI or download the release wheel (`metrideck-0.2.0-py3-none-any.whl`) from the [GitHub Releases](https://github.com/AlligatorDan/MetriDeck/releases) page with the `gui` extra (add `plot` if you also want matplotlib PNG plots from the CLI or pytest, and `fluke` for optical-serial ScopeMeter support):
 
 ```powershell
-python -m pip install "metrideck-0.2.0a1-py3-none-any.whl[gui]"
+python -m pip install "metrideck[gui,fluke]"
+# or from the release wheel:
+python -m pip install "metrideck-0.2.0-py3-none-any.whl[gui,fluke]"
 ```
 
-> Developing from a Git checkout? See [CONTRIBUTING.md](CONTRIBUTING.md) for editable installs and the test suite.
+> Developing from a Git checkout? See [CONTRIBUTING.md](CONTRIBUTING.md) for editable installs, running Windows/Linux tests, and building release artifacts.
 
 ### 2. Connect the oscilloscope and install WinUSB (Windows)
 
@@ -99,9 +129,9 @@ Inside MetriDeck:
 If you only need command-line tools, Python scripting, or `pytest` board tests (no desktop UI):
 
 ```powershell
-python -m pip install metrideck-0.2.0a1-py3-none-any.whl
+python -m pip install metrideck                         # or metrideck-0.2.0-py3-none-any.whl
 # optional matplotlib support for --plot and failed-test PNG artifacts:
-python -m pip install "metrideck-0.2.0a1-py3-none-any.whl[plot]"
+python -m pip install "metrideck[plot]"                 # or metrideck-0.2.0-py3-none-any.whl[plot]
 ```
 
 Quick check:
@@ -140,7 +170,7 @@ MetriDeck has five tabs:
 - **Log:** tick the readings to record, set how often and when to stop, and press **Start**; the rows and everything the log has to complain about appear under it, and the files land in the log folder (see [Logging readings](#logging-readings)).
 - **Analyse:** pick a capture and channel (its first entry is **Latest saved capture**; a record sent to Analyse from the Library or **Open .npz** stays selected while new captures are saved), then run **Measurements**, **Statistics**, **Find events** (pulses, gaps, runts, outside limits, period outliers), or **Spectrum** (THD uses the strongest spectral peak as its fundamental). Click any event row to jump to that event on the waveform. Results are saved with the capture. Meter captures keep their own units and A/B channel labels, and min/max captures draw as a band around the midpoint.
 - **Report:** tick captures and sections and export an Excel report folder: `<name>.xlsx` with **Summary** and **Chart data** sheets, plus CSV files of the traces and events. Your section choices are remembered. **Add whole group** ticks every capture of a Capture all run at once; per-channel CSV headers name the trace's unit (`time_s,volts` for a scope trace, `time_s,value_A` for a meter measured in amps).
-- **Library:** browse captures, edit names and notes in place, delete to the Recycle Bin (after confirmation), open external `.npz` files into Analyse, open exported report folders, or change storage folders. The **Group** column marks captures taken together by **Capture all**, and the **Timebase** column fills for Fluke captures too.
+- **Library:** browse captures, edit names and notes in place, delete to the Recycle Bin / Trash via `send2trash` (after confirmation), open external `.npz` files into Analyse, open exported report folders, or change storage folders. The **Group** column marks captures taken together by **Capture all**, and the **Timebase** column fills for Fluke captures too.
 
 Beneath each waveform plot, the cursor readout tracks the draggable **A** and **B** cursors, the **Show** buttons toggle individual channels on or off, **+ Math** adds up to four math channels (**M1**–**M4**) per device, each computed from the inputs or an earlier math channel (add, subtract, multiply, divide, invert, absolute value, scale and offset, integrate, derivative, low-pass and high-pass filter), and **Scope view** / **Fit signals** switches between division and auto-fit vertical scaling. For a Fluke 123 capture, **Scope view** shows the meter's screen, including where the zero markers were. Math definitions persist per device and are saved with each capture; **Analyse** can edit them for one capture, and math channels can be used in Analyse, Excel reports and CSV exports.
 
@@ -148,7 +178,7 @@ The status bar shows the scope state: **green** = free, **amber** = in use by an
 
 - **Data folders:** `Documents\MetriDeck\captures`, `Documents\MetriDeck\reports` and `Documents\MetriDeck\logs` (follows OneDrive redirection).
 - **Settings:** Windows `%APPDATA%\MetriDeck\metrideck.json`, Linux `~/.config/MetriDeck/metrideck.json` (override with `METRIDECK_DESK_CONFIG`). Switch Dark/Light theme under **View → Theme**.
-- **Concurrent edits and cloud sync:** MetriDeck coordinates edits and deletions for each capture across instances in the same Windows session. If an operation reports a locked capture, let the other instance finish and retry. OneDrive and similar services synchronize files independently of MetriDeck — edit captures from one computer at a time and let both the `.npz` file and its `.json` sidecar finish syncing before editing on another machine.
+- **Concurrent edits and cloud sync:** MetriDeck coordinates edits and deletions for each capture across instances on the same machine (using cross-platform Windows/POSIX file locking). If an operation reports a locked capture, let the other instance finish and retry. OneDrive and similar services synchronize files independently of MetriDeck — edit captures from one computer at a time and let both the `.npz` file and its `.json` sidecar finish syncing before editing on another machine.
 
 ---
 
@@ -330,7 +360,9 @@ MetriDeck can also drive a **Fluke 123** over its optical serial cable: status a
 **Install** the `fluke` extra (pyserial):
 
 ```powershell
-python -m pip install "metrideck-0.2.0a1-py3-none-any.whl[fluke]"     # [gui,fluke] with the desktop app
+python -m pip install "metrideck[fluke]"                 # [gui,fluke] with the desktop app
+# or from the release wheel:
+python -m pip install "metrideck-0.2.0-py3-none-any.whl[fluke]"
 ```
 
 **Connect** the meter's optical serial cable to the PC and note its COM port (Device Manager → **Ports (COM & LPT)**). There is no baud rate to set: MetriDeck finds the meter at 1200 or 19200 baud, transfers at 19200 and leaves it at 1200. Wire inputs A and B to your circuit as usual. The CLI, `Fluke123.connect()` and the `pytest` plugin share the meter through the scope service (see [Several instruments](#several-instruments)).
@@ -661,7 +693,9 @@ Zadig replaces the Windows driver for **DSO2D15** with **WinUSB**, which Hantek'
 
 ## More about MetriDeck
 
-- [Hardware quirks](docs/hardware-notes.md) documents firmware behavior, waveform metadata, and deep-transfer recovery, and what the Fluke 123 was observed to do.
+- [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) defines MetriDeck's multi-instrument architecture, hardware archetypes, and phased roadmap.
+- [ADR 001: Meter Workspace Boundary](docs/adr/001-meter-workspace.md) documents the Waveforms + Meters UI architecture boundary.
+- [Hardware quirks](docs/hardware-notes.md) documents firmware behavior, waveform metadata, and deep-transfer recovery, and what the Fluke 123 and 199C were observed to do.
 - [Lessons learned](docs/lessons-learned.md) covers reliable captures and automated bench tests.
 - [Planned features](docs/planned-features.md) outlines ideas for future releases.
 

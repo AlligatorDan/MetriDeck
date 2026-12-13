@@ -70,6 +70,13 @@ def _executable() -> str:
     return str(pyw) if os.name == "nt" and pyw.exists() else str(exe)
 
 
+def _service_command(extra_args: list[str] | tuple[str, ...], env_args: list[str]) -> list[str]:
+    """Command line to spawn the background service in both Python and frozen standalone bundles."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "service", *extra_args, *env_args]
+    return [_executable(), "-m", "metrideck.service", *extra_args, *env_args]
+
+
 def start_service(directory: Path | None = None, *, timeout_s: float = 10.0,
                   extra_args: list[str] = (), cancel: threading.Event | None = None,
                   on_socket: Callable[[socket.socket], None] | None = None) -> Endpoint:
@@ -78,8 +85,9 @@ def start_service(directory: Path | None = None, *, timeout_s: float = 10.0,
     The environment variable METRIDECK_SERVICE_EXTRA_ARGS (e.g. "--fake --no-tray --idle-minutes 1") is split
     and appended to the command line: a test/diagnostic hook so tests never touch USB."""
     directory = directory if directory is not None else service_dir()
-    env_args = [a.strip('"') for a in shlex.split(os.environ.get("METRIDECK_SERVICE_EXTRA_ARGS", ""), posix=False)]
-    args = [_executable(), "-m", "metrideck.service", *extra_args, *env_args]
+    env_args = [a.strip('"') for a in shlex.split(os.environ.get("METRIDECK_SERVICE_EXTRA_ARGS", ""),
+                                                  posix=(os.name != "nt"))]
+    args = _service_command(extra_args, env_args)
     flags = 0
     if os.name == "nt":
         flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -90,9 +98,19 @@ def start_service(directory: Path | None = None, *, timeout_s: float = 10.0,
 
     def spawn(creationflags: int) -> None:
         # cwd = the service dir, so the detached child never pins the caller's folder
-        subprocess.Popen(args, creationflags=creationflags, env=env, cwd=str(directory),
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         close_fds=True)
+        kwargs: dict = {
+            "env": env,
+            "cwd": str(directory),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = creationflags
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen(args, **kwargs)
     check_cancel(cancel)
     try:
         try:

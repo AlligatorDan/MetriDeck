@@ -1,4 +1,4 @@
-"""Build and/or verify Windows release artifacts (sdist + wheel) in clean environments outside the checkout.
+"""Build and/or verify release artifacts (sdist + wheel) in clean environments outside the checkout.
 
 Checks performed:
 1. Inspects both .whl and .tar.gz for required packaged runtime resources (metrideck.ico, help.html)
@@ -67,6 +67,9 @@ def _isolated_env(sandbox: Path) -> dict[str, str]:
     env["LOCALAPPDATA"] = str(local_app)
     env["APPDATA"] = str(roaming_app)
     env["USERPROFILE"] = str(user_profile)
+    env["HOME"] = str(user_profile)
+    env["XDG_CONFIG_HOME"] = str(roaming_app)
+    env["XDG_DATA_HOME"] = str(local_app)
     env["METRIDECK_SERVICE_DIR"] = str(svc_dir)
     env["METRIDECK_DESK_CONFIG"] = str(roaming_app / "MetriDeck" / "metrideck.json")
     env["METRIDECK_INSTRUMENTS"] = str(roaming_app / "MetriDeck" / "instruments.json")
@@ -206,7 +209,7 @@ def _smoke_cli_only(wheel: Path, repo_root: Path, temp_root: Path, *, pip_args: 
     #    and headless report dependencies import without PySide6.
     check_import = f"""
 import importlib.util, pathlib, metrideck
-import xlsxwriter, platformdirs
+import xlsxwriter, platformdirs, send2trash
 import metrideck.desk.report
 pkg = pathlib.Path(metrideck.__file__).resolve()
 repo = pathlib.Path({str(repo_root)!r}).resolve()
@@ -292,10 +295,11 @@ def _smoke_desktop_extra(wheel: Path, repo_root: Path, temp_root: Path, *, pip_a
     _install_into_venv(py, [f"{wheel}[gui]"], cwd=workdir, env=env, pip_args=pip_args)
     scripts = _venv_scripts(venv_dir)
 
-    if os.name == "nt":
-        for exe in ("metrideck.exe", "metrideck-gui.exe"):
-            if not (scripts / exe).is_file():
-                raise AssertionError(f"Expected launcher script missing in desktop venv: {scripts / exe}")
+    suffix = ".exe" if os.name == "nt" else ""
+    for name in ("metrideck", "metrideck-gui"):
+        launcher = scripts / f"{name}{suffix}"
+        if not launcher.is_file():
+            raise AssertionError(f"Expected launcher script missing in desktop venv: {launcher}")
 
     # Launcher CLI help checks
     _run([str(py), "-m", "metrideck.desk", "--help"], cwd=workdir, env=env)

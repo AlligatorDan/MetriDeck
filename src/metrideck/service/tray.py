@@ -128,17 +128,32 @@ class ServiceTray(QObject):
         return len(self._status.get("clients", []))
 
     # ---- actions -------------------------------------------------------------------------
+    @staticmethod
+    def _desk_command() -> list[str]:
+        if getattr(sys, "frozen", False):
+            gui_exe = os.path.join(os.path.dirname(sys.executable), "MetriDeck.exe")
+            if os.name == "nt" and os.path.exists(gui_exe):
+                return [gui_exe]
+            return [sys.executable]
+        exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if os.name != "nt" or not os.path.exists(exe):
+            exe = sys.executable
+        return [exe, "-m", "metrideck.desk"]
+
     def open_desk(self) -> None:
         """Start MetriDeck as its own detached process (it outlives the tray)."""
-        exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        if not os.path.exists(exe):
-            exe = sys.executable
-        flags = 0
+        kwargs: dict = {
+            "close_fds": True,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
         if os.name == "nt":
-            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
         try:
-            subprocess.Popen([exe, "-m", "metrideck.desk"], creationflags=flags, close_fds=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(self._desk_command(), **kwargs)
         except OSError as e:
             QMessageBox.warning(None, "MetriDeck", f"Could not start MetriDeck: {e}")
 

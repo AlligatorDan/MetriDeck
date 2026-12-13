@@ -14,7 +14,7 @@ body:
     attributes:
       label: App / package version
       description: Version shown in MetriDeck title bar, Copy diagnostics, or `python -m pip show metrideck`.
-      placeholder: "0.2.0a1"
+      placeholder: "0.2.0"
     validations:
       required: true
 

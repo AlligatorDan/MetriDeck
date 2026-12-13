@@ -16,7 +16,7 @@ from pathlib import Path
 from ..errors import DsoError
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
 from .client import RemoteTransport
-from .endpoint import instance_lock, service_dir
+from .endpoint import instance_lock, process_alive, service_dir, try_lock_file, unlock_file
 from .launch import fetch_status, find_service
 
 
@@ -49,10 +49,26 @@ _STARTUP_LOCK_WAIT_S = 60.0        # a starting service waits this long for a sc
 def _process_waiter(pid: int) -> Callable[[float], bool] | None:
     """`exited(timeout_s)`: wait that long for process `pid` to end; True once it has.
 
-    None if there is nothing to wait for: no such process, or it is this one (an in-process service). It is
-    asked for before the process is told to stop, so a later process with the same id is never waited for."""
-    if os.name != "nt" or pid == os.getpid():
+    None if there is nothing to wait for: no such process, or it is this one (an in-process service). On
+    Windows a kernel handle is opened before the process is told to stop so PID reuse cannot confuse it;
+    on POSIX we poll `process_alive(pid)`."""
+    if pid <= 0 or pid == os.getpid():
         return None
+    if os.name != "nt":
+        if not process_alive(pid):
+            return None
+
+        def posix_exited(timeout_s: float) -> bool:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while True:
+                if not process_alive(pid):
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(remaining, 0.05))
+
+        return posix_exited
     import ctypes
     from ctypes import wintypes
 
@@ -198,8 +214,6 @@ def _instruments(fake: bool) -> dict:
 
 
 def _run(args: argparse.Namespace) -> int:
-    import msvcrt
-
     from .server import ScopeService
 
     directory = service_dir()
@@ -211,19 +225,18 @@ def _run(args: argparse.Namespace) -> int:
     root.setLevel(logging.INFO)
     log = logging.getLogger("metrideck.service")
     lock = open(directory / "service.lock", "a+b")
+    acquired = False
     try:
         # the old instance may still be shutting down: retry for a while unless it is demonstrably serving
         deadline = time.monotonic() + 5.0
         while True:
-            lock.seek(0)
-            try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            if try_lock_file(lock):
+                acquired = True
                 break
-            except OSError:
-                if find_service(directory) is not None or time.monotonic() >= deadline:
-                    log.info("already running")
-                    return 0
-                time.sleep(0.1)
+            if find_service(directory) is not None or time.monotonic() >= deadline:
+                log.info("already running")
+                return 0
+            time.sleep(0.1)
         if args.fake:
             from ..fake import FakeTransport
             shared = FakeTransport()
@@ -251,6 +264,9 @@ def _run(args: argparse.Namespace) -> int:
             service.stop()
         return 0
     finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                unlock_file(lock)
         lock.close()
         root.removeHandler(handler)
         handler.close()

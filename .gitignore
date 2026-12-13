@@ -7,6 +7,7 @@ htmlcov/
 *.png
 !tools/desk_shots/*.png
 !docs/images/metrideck-*.png
+!docs/images/metrideck-*.gif
 !tests/fluke/setup_map/*/shots/*.png
 *.csv
 .remember/
@@ -14,5 +15,6 @@ htmlcov/
 metrideck-artifacts/
 build/
 dist/
+dist-bundle/
 .tmp_svc/
 tools/desk_showcase/

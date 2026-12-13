@@ -4,13 +4,13 @@
 
 ## Development setup (editable install)
 
-Use Windows 11 (x64) and Python 3.10 to match the tested development setup. From a clone of the repository (`https://github.com/AlligatorDan/MetriDeck`):
+MetriDeck targets Python 3.10+ on Windows 11 (x64) and Linux (automated `--fake` CI runs across both Windows and Linux runners). From a clone of the repository (`https://github.com/AlligatorDan/MetriDeck`):
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -e ".[plot,gui,dev]"
+python -m pip install -e ".[plot,gui,fluke,dev]"
 ```
 
 For CLI/library work without Qt, install without `gui`:
@@ -63,4 +63,18 @@ Verify the built artifacts in isolated clean virtual environments outside the ch
 python tools/verify_release_artifacts.py --dist dist
 ```
 
-This is the same verification run by `.github/workflows/windows-release.yml` on GitHub Actions.
+Build and verify the standalone Windows bundle (output in `dist-bundle/`, ignored by git):
+
+```powershell
+python tools/build_windows_bundle.py --verify
+```
+
+Regenerate the README screenshots and demo walkthrough GIF offscreen from `--demo` mode:
+
+```powershell
+$env:QT_QPA_PLATFORM = "offscreen"
+python tools/desk_screenshots.py
+python tools/make_demo_gif.py
+```
+
+These checks match the automated Windows and Linux CI verification in `.github/workflows/ci.yml` and the release publishing pipeline in `.github/workflows/release.yml`.
