@@ -1096,7 +1096,7 @@ def test_hantek_against_v1_service_unchanged(qtbot, v1_service, desk):
     drv.capture.emit(None)
     until(qtbot, lambda: rec.captured, timeout=10000)
     assert rec.failed == []
-    assert (rec.views[-1].color, rec.views[-1].text) == ("green", "Free")
+    until(qtbot, lambda: (rec.views[-1].color, rec.views[-1].text) == ("green", "Free"), timeout=2000)
     assert rec.service_statuses
     assert all("instruments" not in s and "protocol" not in s for s in rec.service_statuses)
     assert set(rec.service_statuses[-1]) == {"usb", "resource", "holder", "waiting", "clients"}

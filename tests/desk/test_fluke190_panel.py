@@ -600,7 +600,10 @@ def test_190_refresh_through_the_real_worker_shows_source_and_unit(qtbot, librar
     try:
         with qtbot.waitSignal(worker.done, timeout=20000):
             panel.refresh_button.click()
-        qtbot.waitUntil(lambda: panel.readings_table.item(3, 1).text() != "", timeout=10000)
+        qtbot.waitUntil(
+            lambda: (item := panel.readings_table.item(3, 1)) is not None and item.text() != "",
+            timeout=10000,
+        )
         assert reading_rows(panel) == ["R1 · A", "R2 · B", "R3 · C", "R4 · D"]
         assert [panel.readings_table.item(row, 1).text() for row in range(4)] == ["1 V", "2 V", "3 V", "4 V"]
     finally:

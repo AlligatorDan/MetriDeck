@@ -77,10 +77,12 @@ def rig(qtbot, library, tmp_path):
 
 
 def refresh(qtbot, panel: FlukePanel, worker: FlukeWorker) -> None:
-    """One Refresh, waited for to the end (the worker's `done`)."""
-    with qtbot.waitSignal(worker.done, timeout=20000):
+    """One Refresh, waited for through the worker's trailing `busy(False)` signal so all panel slots have run."""
+    from PySide6.QtWidgets import QApplication
+
+    with qtbot.waitSignal(worker.busy, check_params_cb=lambda on: not on, timeout=20000):
         panel.refresh_button.click()
-    # `done` comes before the panel is told the job is over: the controls are free again only after that
+    QApplication.processEvents()
     qtbot.waitUntil(lambda: panel.trend_log_button.isEnabled(), timeout=10000)
 
 
