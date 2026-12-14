@@ -49,10 +49,12 @@ class InstrumentList(QListWidget):
 
     add_requested = Signal()
     selected = Signal(str)
+    meter_selected = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._views: dict[str, StatusView] = {}
+        self._meter_ids: set[str] = set()
         self._dark = True
         self._ident = HANTEK.id           # what is showing, so "Add instrument" can put it back
         self.currentRowChanged.connect(self._on_current_row)
@@ -69,16 +71,22 @@ class InstrumentList(QListWidget):
         return None if row < 0 else self.ids()[row]
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
-        """Rebuild the Waveforms sidebar rows: "All instruments", oscilloscopes, and "+ Add instrument…".
+        """Rebuild the Waveforms sidebar rows: "All instruments", every configured instrument, and
+        "+ Add instrument…".
 
-        Meters (Fluke ScopeMeters, OpenLCR) belong in the Meters tab and are never listed here (ADR-001).
+        Meter rows (Fluke ScopeMeters, OpenLCR) act purely as status-bearing navigation links into the
+        Meters tab: no meter panel is ever instantiated inside Waveforms (ADR-001 Invariant #2).
         """
         wanted = {BENCH: BENCH_LABEL, HANTEK.id: MODELS[HANTEK.model].display_name}
+        meter_ids: set[str] = set()
         for config in items:
-            if config.id != HANTEK.id and not InstrumentsPage._is_meter(config.model):
+            if config.id != HANTEK.id:
                 desc = MODELS.get(config.model)
                 label = desc.display_name if desc is not None else config.model
                 wanted[config.id] = f"{label} · {config.port}" if config.port else label
+                if InstrumentsPage._is_meter(config.model):
+                    meter_ids.add(config.id)
+        self._meter_ids = meter_ids
         was = self._ident
         self.blockSignals(True)
         self.clear()
@@ -89,7 +97,8 @@ class InstrumentList(QListWidget):
         add = QListWidgetItem(ADD_LABEL)
         self.addItem(add)
         self.blockSignals(False)
-        self._select_row(was if was in wanted else HANTEK.id)
+        target = was if (was in wanted and was not in meter_ids) else HANTEK.id
+        self._select_row(target)
         self._repaint_rows()
 
     def select(self, ident: str) -> None:
@@ -134,12 +143,13 @@ class InstrumentList(QListWidget):
                 item.setToolTip("Every instrument at once")
                 continue
             shown = self._views.get(ident)
+            suffix = " (Meters tab)" if ident in self._meter_ids else ""
             if shown is None:
                 item.setIcon(QIcon(_dot_pixmap("green", self._dark)))
-                item.setToolTip(item.text())         # the full name, even before a status says more
+                item.setToolTip(f"{item.text()}{suffix}")         # the full name, even before a status says more
                 continue
             item.setIcon(QIcon(_dot_pixmap(shown.color, self._dark)))
-            item.setToolTip(f"{item.text()}: {shown.text}")
+            item.setToolTip(f"{item.text()}{suffix}: {shown.text}")
 
     def _select_row(self, ident: str) -> None:
         for row, row_ident in enumerate(self.ids()):
@@ -150,8 +160,16 @@ class InstrumentList(QListWidget):
     def _on_current_row(self, row: int) -> None:
         ident = self.current_id()
         if ident is None:                           # "Add instrument…": ask, and put the page back
+            self.blockSignals(True)
             self._select_row(self._ident)
+            self.blockSignals(False)
             self.add_requested.emit()
+            return
+        if ident in self._meter_ids:                # meter shortcut: keep Waveforms where it is, jump to Meters
+            self.blockSignals(True)
+            self._select_row(self._ident)
+            self.blockSignals(False)
+            self.meter_selected.emit(ident)
             return
         self._ident = ident
         self.selected.emit(ident)
@@ -217,6 +235,7 @@ class InstrumentsPage(QWidget):
         layout.addWidget(split)
 
         self.instrument_list.selected.connect(self.select)
+        self.instrument_list.meter_selected.connect(self.meter_selected)
         self.instrument_list.add_requested.connect(self.add_requested)
         self.bench_page.selected.connect(self._on_bench_selected)
         self.bench_page.message.connect(self.message)
@@ -250,11 +269,15 @@ class InstrumentsPage(QWidget):
         self.sync_bench()
 
     def sync_bench(self) -> None:
-        """Synchronize BenchView lanes with the latest instrument list and meter panels."""
+        """Synchronize the sidebar, BenchView lanes, and status dots with the latest instrument list."""
         items = self._wanted_instruments()
         self._configs = {config.id: config for config in items}
         self._bench_order = [HANTEK.id] + [c.id for c in items if c.id != HANTEK.id]
+        self.instrument_list.set_instruments(items)
+        self.instrument_list.select(self._selected)
         self.bench_page.set_instruments(items)
+        self.instrument_list.set_status(self._service, self._me_pid)
+        self.bench_page.set_status(self._service, self._me_pid)
         self.bench_page.refresh()
 
     def select(self, ident: str) -> None:
@@ -379,6 +402,8 @@ class InstrumentsPage(QWidget):
         self.instrument_list.set_instruments(items)
         self.instrument_list.select(self._selected)
         self.bench_page.set_instruments(items)
+        self.instrument_list.set_status(self._service, self._me_pid)
+        self.bench_page.set_status(self._service, self._me_pid)
         if self._selected in self.panels:
             self.stack.setCurrentWidget(self.panels[self._selected])
         elif self._selected != BENCH:

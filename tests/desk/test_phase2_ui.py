@@ -317,3 +317,69 @@ def test_openlcr_panel_refuses_bias_with_0_6v_before_sweep(qtbot, tmp_path):
     finally:
         worker.shutdown(5.0)
         panel.shutdown()
+
+
+def test_meters_tab_hides_waveform_view_by_default_and_has_resizable_unclipped_deck(qtbot, tmp_path):
+    from metrideck.desk.meters_page import MetersPage
+    from .test_fluke_panel import StubFlukeWorker
+
+    cfg_path = tmp_path / "metrideck.json"
+    cfg = DeskConfig(path=cfg_path, captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    lib = Library(cfg.captures_dir)
+    fluke_cfg = InstrumentConfig("fluke123", "fluke123", "COM8")
+    f199_cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")
+    lcr_cfg = InstrumentConfig("openlcr", "openlcr", "COM7")
+
+    workers: list[StubFlukeWorker] = []
+
+    def make_fluke(c: InstrumentConfig):
+        w = StubFlukeWorker(c.id)
+        workers.append(w)
+        return w
+
+    page = MetersPage(
+        lib,
+        cfg,
+        make_fluke,
+        lambda c: OpenLcrWorker(c, connect_fn=lambda: OpenLCR(FakeLCRLink())).start(),
+        logs_dir=cfg.logs_dir,
+    )
+    qtbot.addWidget(page)
+    try:
+        page.set_instruments([fluke_cfg, f199_cfg, lcr_cfg])
+        page.resize(1280, 820)
+        page.show()
+        qtbot.waitUntil(lambda: page.deck.height() >= 160, timeout=3000)
+
+        # Tiles fit cleanly with no vertical cut-off and splitter can be resized vertically.
+        tile = page.deck.tile_widgets()[0]
+        assert page.deck.height() >= tile.minimumHeight() + page.deck.toolbar_height()
+        page.splitter.setSizes([280, 520])
+        page._on_splitter_moved(280, 1)
+        assert page.deck.saved_height() == 280
+        assert DeskConfig.load(cfg_path).meter_deck["height"] == 280
+
+        # Collapse still shrinks tightly to toolbar height, and expand restores saved height.
+        page.deck.set_collapsed(True)
+        qtbot.waitUntil(lambda: page.deck.height() <= page.deck.toolbar_height() + 8, timeout=3000)
+        page.deck.set_collapsed(False)
+        qtbot.waitUntil(lambda: page.deck.height() >= 250, timeout=3000)
+
+        # FlukePanel starts in Meter mode (WaveformView hidden by default) and toggles cleanly.
+        fluke_panel = page.panels["fluke123"]
+        assert not fluke_panel.is_waveform_visible()
+        assert fluke_panel.view.isHidden()
+        assert not fluke_panel.meter_view.isHidden()
+
+        fluke_panel.waveform_view_button.click()
+        assert fluke_panel.is_waveform_visible()
+        assert not fluke_panel.view.isHidden()
+        assert fluke_panel.meter_view.isHidden()
+
+        fluke_panel.waveform_view_button.click()
+        assert not fluke_panel.is_waveform_visible()
+        assert fluke_panel.view.isHidden()
+        assert not fluke_panel.meter_view.isHidden()
+    finally:
+        page.shutdown()

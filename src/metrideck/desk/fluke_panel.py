@@ -13,10 +13,10 @@ from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QBrush
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
-                               QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-                               QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
+from PySide6.QtGui import QAction, QBrush, QFont, QFontDatabase
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
+                               QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPlainTextEdit,
+                               QPushButton, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from ..instruments.fluke.scopemeter import HELD_MESSAGE, level_origin, writable_choices, writable_grid
@@ -149,7 +149,8 @@ class FlukePanel(QWidget):
     _to_override = Signal()
 
     def __init__(self, config: InstrumentConfig, library: Library, worker,
-                 logs_dir: Path | str | None = None, parent: QWidget | None = None, device_math=None):
+                 logs_dir: Path | str | None = None, parent: QWidget | None = None, device_math=None,
+                 *, show_waveform: bool = False):
         super().__init__(parent)
         self.config = config
         self.library = library
@@ -409,8 +410,19 @@ class FlukePanel(QWidget):
                                       self._math_failed, on_rewritten=self._on_math_rewritten)
         self.view.set_empty_text(f"{self.display} on {config.port}: capture {', '.join(self._inputs)} "
                                  f"or {self._combo_label}.")
-        # the right-hand column: the capture bar above the plot, as on the Hantek's Capture tab. The bar's rows
-        # belong to this column itself, so the buttons are its children, not a widget of their own.
+        self._waveform_visible = bool(show_waveform)
+        self.waveform_view_button = QPushButton("Waveform view")
+        self.waveform_view_button.setCheckable(True)
+        self.waveform_view_button.setChecked(self._waveform_visible)
+        self.waveform_view_button.setToolTip(
+            "Show or hide the ScopeMeter waveform plot (hidden by default in the Meters tab)"
+        )
+        self.waveform_view_button.toggled.connect(self.set_waveform_visible)
+
+        self.meter_view = self._build_meter_view()
+
+        # the right-hand column: the capture bar above the meter readout / optional waveform view. The bar's
+        # rows belong to this column itself, so the buttons are its children, not a widget of their own.
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
@@ -424,6 +436,7 @@ class FlukePanel(QWidget):
             if button is not self.primary_capture_button:
                 captures.addWidget(button)
         captures.addStretch(1)
+        captures.addWidget(self.waveform_view_button)
         rl.addLayout(captures)
         options = QHBoxLayout()
         options.addWidget(self.minmax_check)
@@ -432,7 +445,11 @@ class FlukePanel(QWidget):
         rl.addLayout(options)
         rl.addWidget(self.meta)
         rl.addWidget(self.status_row)
+        rl.addWidget(self.meter_view, 1)
         rl.addWidget(self.view, 1)
+        self.view.setVisible(self._waveform_visible)
+        self.meter_view.setVisible(not self._waveform_visible)
+        self._paint_meter_view()
         split = setup_form.split(scroll, right)
         self.splitter = split
         layout = QHBoxLayout(self)
@@ -532,6 +549,150 @@ class FlukePanel(QWidget):
             hdr.setSectionResizeMode(col, QHeaderView.Stretch)
         hdr.setStretchLastSection(True)
         return table
+
+    def is_waveform_visible(self) -> bool:
+        """Whether the ScopeMeter waveform plot pane is currently shown."""
+        return self._waveform_visible
+
+    def set_waveform_visible(self, visible: bool) -> None:
+        """Toggle between the default Meter readout view and the ScopeMeter waveform plot."""
+        want = bool(visible)
+        self._waveform_visible = want
+        with QSignalBlocker(self.waveform_view_button):
+            self.waveform_view_button.setChecked(want)
+        self.view.setVisible(want)
+        self.meter_view.setVisible(not want)
+
+    def _build_meter_view(self) -> QWidget:
+        """High-visibility live digital readout pane shown by default in the Meters tab."""
+        container = QWidget()
+        container.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(0, 6, 0, 0)
+        outer.setSpacing(10)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(10)
+        self._meter_cards: dict[str, dict[str, object]] = {}
+
+        mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        mono.setBold(True)
+        mono.setPointSize(24)
+
+        sub_mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        sub_mono.setPointSize(12)
+
+        keys = [key for _lbl, key in self._reading_rows] if self._slot_readings else ["A", "B"]
+        for idx, key in enumerate(keys):
+            card = QFrame()
+            card.setFrameShape(QFrame.StyledPanel)
+            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 12, 14, 12)
+            cl.setSpacing(6)
+
+            hdr = QLabel(key if self._slot_readings else f"Channel {key}")
+            hdr.setTextFormat(Qt.PlainText)
+            hdr_font = QFont(hdr.font())
+            hdr_font.setBold(True)
+            hdr_font.setPointSize(11)
+            hdr.setFont(hdr_font)
+
+            val = QLabel(MISSING)
+            val.setTextFormat(Qt.PlainText)
+            val.setFont(mono)
+
+            sub = QLabel("")
+            sub.setTextFormat(Qt.PlainText)
+            sub.setFont(sub_mono)
+
+            stats = QLabel("")
+            stats.setTextFormat(Qt.PlainText)
+            stats.setWordWrap(True)
+            stats.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+            cl.addWidget(hdr)
+            cl.addWidget(val)
+            cl.addWidget(sub)
+            cl.addWidget(stats)
+            cl.addStretch(1)
+
+            accent = "ch1" if idx % 2 == 0 else "ch2"
+            self._meter_cards[key] = {"frame": card, "header": hdr, "value": val, "sub": sub,
+                                      "stats": stats, "accent": accent}
+            grid.addWidget(card, idx // 2, idx % 2)
+
+        outer.addLayout(grid)
+
+        self._meter_summary_label = QLabel()
+        self._meter_summary_label.setTextFormat(Qt.PlainText)
+        self._meter_summary_label.setWordWrap(True)
+        self._meter_summary_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        outer.addWidget(self._meter_summary_label)
+
+        self._meter_hint_label = QLabel(
+            "Meter mode active — press Refresh or Live All in the watch deck to stream readings. "
+            "Toggle Waveform view above (or Capture) whenever you want to inspect a trace."
+        )
+        self._meter_hint_label.setTextFormat(Qt.PlainText)
+        self._meter_hint_label.setWordWrap(True)
+        self._meter_hint_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        outer.addWidget(self._meter_hint_label)
+        outer.addStretch(1)
+        return container
+
+    def _paint_meter_view(self) -> None:
+        if not hasattr(self, "_meter_cards"):
+            return
+        bg = "#252529" if self._dark else "#ffffff"
+        border = "#3d3d45" if self._dark else "#d2d4dc"
+        fg = "#f2f2f4" if self._dark else "#18181b"
+        muted = colours.muted(self._dark)
+
+        for key, parts in self._meter_cards.items():
+            frame: QFrame = parts["frame"]
+            hdr: QLabel = parts["header"]
+            val: QLabel = parts["value"]
+            sub: QLabel = parts["sub"]
+            stats: QLabel = parts["stats"]
+            accent_hex = colours.trace(str(parts["accent"]), self._dark)
+
+            frame.setStyleSheet(
+                f"QFrame {{ background: {bg}; border: 1px solid {border}; border-radius: 8px; }}"
+            )
+            hdr.setStyleSheet(f"color: {accent_hex}; background: transparent; border: none;")
+            val.setStyleSheet(f"color: {fg}; background: transparent; border: none;")
+            sub.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+            stats.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+
+            if self._slot_readings:
+                source, unit = self._reading_info.get(key, (None, None))
+                hdr.setText(self._slot_label(key))
+                val.setText(reading_text(self._readings.get(key), unit))
+                sub.setText(f"Source: {source}" if source else "")
+                sub.setVisible(bool(source))
+                stats.setText("")
+                stats.hide()
+            else:
+                hdr.setText(f"Channel {key}")
+                val.setText(_reading(self._readings.get(f"{key}.main"), None))
+                sub_txt = _reading(self._readings.get(f"{key}.sub"), None)
+                sub.setText(f"Sub: {sub_txt}" if sub_txt != MISSING else "")
+                sub.setVisible(sub_txt != MISSING)
+                mn = _reading(self._readings.get(f"{key}.min"), self._readings.get(f"{key}.min_time"))
+                av = _reading(self._readings.get(f"{key}.avg"), self._readings.get(f"{key}.avg_time"))
+                mx = _reading(self._readings.get(f"{key}.max"), self._readings.get(f"{key}.max_time"))
+                stats.setText(f"Min {mn}   ·   Avg {av}   ·   Max {mx}")
+                stats.show()
+
+        summary_bits = [self.identity_label.text()]
+        bench = self.bench_summary()
+        if bench:
+            summary_bits.append(bench)
+        self._meter_summary_label.setText("  ·  ".join(bit for bit in summary_bits if bit))
+        self._meter_summary_label.setStyleSheet(f"color: {fg};")
+        self._meter_hint_label.setStyleSheet(f"color: {muted};")
 
     def _fit_readings_height(self) -> None:
         """Show the header and every reading row without a vertical scrollbar."""
@@ -1031,6 +1192,7 @@ class FlukePanel(QWidget):
         self._mark_read()
         self._settings = {str(key): str(value) for key, value in settings.items()}
         self._fill_settings_table()
+        self._paint_meter_view()
         self._paint_controls()
         self.settings_changed.emit()          # whatever shows these settings, the bench lane among them
 
@@ -1055,6 +1217,7 @@ class FlukePanel(QWidget):
         if self._slot_readings:
             for row, (slot, _key) in enumerate(self._reading_rows):
                 self.readings_table.item(row, 0).setText(self._slot_label(slot))   # made with the table
+        self._paint_meter_view()
 
     def _slot_label(self, slot: str) -> str:
         """A display slot's row name: 'R1 · A' once the meter has said what the slot holds, else 'R1'."""
@@ -1085,6 +1248,7 @@ class FlukePanel(QWidget):
                     item.setText(text)
                     self.readings_table.setItem(row, column, item)
         self._fit_readings_height()
+        self._paint_meter_view()
 
     @Slot(bool)
     def _on_held(self, held: bool) -> None:
@@ -1115,6 +1279,7 @@ class FlukePanel(QWidget):
                 item = self.readings_table.item(row, column)
                 if item is not None:
                     item.setText("")
+        self._paint_meter_view()
 
     @Slot(str)
     def _on_readings_stale(self, why: str) -> None:
@@ -2020,6 +2185,8 @@ class FlukePanel(QWidget):
             self._last_capture_settings = record.settings
             self.view.set_capture_info(record.name, capture, record.settings)
             self.view.show_capture(capture)
+            if counts_up:
+                self.set_waveform_visible(True)
             self.math_keeper.saved(task, record, capture, True)
             self.capture_saved.emit(record)
         self._paint_status()
@@ -2194,6 +2361,7 @@ class FlukePanel(QWidget):
             setup_form.titled(box, box.title(), key, dark)
         self._paint_status()
         self._paint_clock()                 # the clock button's mark follows the theme too
+        self._paint_meter_view()
 
     def shutdown(self) -> bool:
         """Let the saves this panel started finish (the window calls this when it closes, after it has

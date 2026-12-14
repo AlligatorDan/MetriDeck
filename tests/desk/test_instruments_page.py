@@ -175,12 +175,18 @@ def test_it_starts_on_the_hantek_page_with_its_plot(make_page):
 
 
 def test_the_rows_are_the_bench_the_instruments_and_add(make_page):
-    """Waveforms sidebar lists All instruments, oscilloscopes, and Add; meters live in MetersPage (ADR-001)."""
+    """Waveforms sidebar lists All instruments, every configured instrument (with meter rows acting as
+    navigation links into MetersPage), and Add — while keeping zero meter panels in InstrumentsPage."""
     page = make_page(FLUKE, OTHER)
-    assert page.rows() == [BENCH_LABEL, "Hantek DSO2D15", ADD_LABEL]
-    assert page.ids() == [BENCH, HANTEK.id, None]
+    assert page.rows() == [BENCH_LABEL, "Hantek DSO2D15", "Fluke 123 · COM6", "Fluke 123 · COM7", ADD_LABEL]
+    assert page.ids() == [BENCH, HANTEK.id, FLUKE.id, OTHER.id, None]
     assert set(page.widget.panels) == {HANTEK.id}
     assert page.meters.ordered_ids() == [FLUKE.id, OTHER.id]
+    jumped: list[str] = []
+    page.widget.meter_selected.connect(jumped.append)
+    page.widget.instrument_list.setCurrentRow(page.ids().index(FLUKE.id))
+    assert jumped == [FLUKE.id]
+    assert page.widget.current() == HANTEK.id
 
 
 def test_selecting_a_row_switches_the_page(make_page):

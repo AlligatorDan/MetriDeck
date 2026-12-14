@@ -454,12 +454,16 @@ def test_the_list_shows_what_the_instrument_list_holds(made):
     win, *_ = made
     assert win.instruments_page.instrument_list.ids() == [BENCH, "hantek", None]
     add_meters(win, FLUKE)
-    # Waveforms sidebar lists oscilloscopes + All instruments; meters live exclusively in Meters (ADR-001)
+    # Waveforms sidebar reflects all configured instruments under All instruments, while meters remain
+    # exclusively owned by MetersPage (clicking a meter row jumps to Meters with zero duplication).
     assert win.instruments_page.instrument_list.labels() == [
-        "All instruments", "Hantek DSO2D15", "+ Add instrument…"]
+        "All instruments", "Hantek DSO2D15", "Fluke 123 · COM6", "+ Add instrument…"]
     assert FLUKE.id not in win.instruments_page.panels
     assert win.meters_page.ordered_ids() == [FLUKE.id]
     assert isinstance(win.meters_page.panels[FLUKE.id].worker, StubFlukeWorker)
+    win.instruments_page.instrument_list.setCurrentRow(2)
+    assert win.tabs.currentWidget() is win.meters_page
+    assert win.meters_page.current() == FLUKE.id
 
 
 def test_fluke_capture_enters_the_library(made, qtbot):

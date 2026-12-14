@@ -211,11 +211,11 @@ class SparklineWidget(QWidget):
         self.min_val: float | None = None
         self.avg_val: float | None = None
         self.max_val: float | None = None
-        self.setMinimumHeight(28)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumHeight(34)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     def sizeHint(self) -> QSize:
-        return QSize(140, 32)
+        return QSize(140, 38)
 
     def samples(self) -> list[float | None]:
         return list(self._samples)
@@ -354,7 +354,7 @@ class MeterReadoutTile(QFrame):
 
         self.setFrameShape(QFrame.StyledPanel)
         self.setCursor(Qt.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         self.status_dot = QLabel()
         self.status_dot.setFixedSize(10, 10)
@@ -403,7 +403,7 @@ class MeterReadoutTile(QFrame):
         body.addWidget(self.value_label)
         body.addWidget(self.secondary_label)
         body.addWidget(self.stats_label)
-        body.addWidget(self.sparkline)
+        body.addWidget(self.sparkline, 1)
 
         self._apply_compact_layout()
         self.apply_theme(self._dark)
@@ -478,6 +478,7 @@ class MeterReadoutTile(QFrame):
 
     def _apply_compact_layout(self) -> None:
         self.sparkline.setVisible(not self._compact)
+        self.setMinimumHeight(78 if self._compact else 138)
         margins = (6, 4, 6, 4) if self._compact else (8, 6, 8, 6)
         self._body_layout.setContentsMargins(*margins)
         mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
@@ -531,6 +532,7 @@ class MeterWatchDeck(QWidget):
     live_all_toggled = Signal(bool)
     add_meter_requested = Signal()
     capture_all_requested = Signal()
+    collapsed_changed = Signal(bool)
     layout_changed = Signal(dict)
 
     def __init__(
@@ -546,6 +548,7 @@ class MeterWatchDeck(QWidget):
         self._preset = "overview"
         self._columns: str | int = "auto"
         self._collapsed = False
+        self._saved_height: int | None = None
         self._dark = True
         self._active_instrument: str | None = None
         self._status: dict | None = None
@@ -582,6 +585,7 @@ class MeterWatchDeck(QWidget):
 
         toolbar_widget = QWidget()
         toolbar_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._toolbar_widget = toolbar_widget
         toolbar = QHBoxLayout(toolbar_widget)
         toolbar.setContentsMargins(0, 0, 0, 0)
         toolbar.setSpacing(6)
@@ -603,7 +607,6 @@ class MeterWatchDeck(QWidget):
         self._grid_scroll = QScrollArea()
         self._grid_scroll.setWidgetResizable(True)
         self._grid_scroll.setFrameShape(QFrame.NoFrame)
-        self._grid_scroll.setMaximumHeight(DECK_MAX_HEIGHT)
         self._grid_scroll.setWidget(self._grid_container)
 
         self._empty_label = QLabel("No watch tiles configured.")
@@ -613,9 +616,9 @@ class MeterWatchDeck(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
         root.addWidget(toolbar_widget)
-        root.addWidget(self._grid_scroll)
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-        self._grid_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        root.addWidget(self._grid_scroll, 1)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self._grid_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         self.preset_combo.currentIndexChanged.connect(self._on_preset_combo)
         self.columns_combo.currentIndexChanged.connect(self._on_columns_combo)
@@ -646,6 +649,50 @@ class MeterWatchDeck(QWidget):
 
     def is_collapsed(self) -> bool:
         return self._collapsed
+
+    def toolbar_height(self) -> int:
+        return max(self._toolbar_widget.sizeHint().height(), 28)
+
+    def saved_height(self) -> int | None:
+        return self._saved_height
+
+    def set_saved_height(self, height: int | None, *, emit: bool = False) -> None:
+        val = int(height) if height is not None and int(height) >= 60 else None
+        if val == self._saved_height:
+            return
+        self._saved_height = val
+        if emit:
+            self.layout_changed.emit(self.export_state())
+
+    def preferred_height(self) -> int:
+        """Ideal vertical height for the deck: fits full tiles with no clipping by default."""
+        bar_h = self.toolbar_height()
+        if self._collapsed:
+            return bar_h
+        if not self._tile_widgets:
+            return bar_h + 44
+        cols = max(1, self.effective_columns())
+        rows = math.ceil(len(self._tile_widgets) / cols)
+        row_h = max(max(w.minimumHeight(), w.sizeHint().height()) for w in self._tile_widgets)
+        # Allow a little room for an optional secondary line (e.g. OpenLCR "C · D 0.28") so tiles never clip.
+        if self._preset != "compact":
+            row_h = max(row_h, 162)
+        grid_h = rows * row_h + max(0, rows - 1) * self._grid.verticalSpacing()
+        return bar_h + 6 + min(grid_h, 360) + 8
+
+    def sizeHint(self) -> QSize:
+        return QSize(super().sizeHint().width(), self.preferred_height())
+
+    def _apply_collapse_constraints(self) -> None:
+        if self._collapsed:
+            bar_h = self.toolbar_height()
+            self.setMinimumHeight(bar_h)
+            self.setMaximumHeight(bar_h)
+            self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        else:
+            self.setMinimumHeight(self.toolbar_height() + 44)
+            self.setMaximumHeight(16_777_215)
+            self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
     def effective_columns(self) -> int:
         if self._columns != "auto":
@@ -729,6 +776,7 @@ class MeterWatchDeck(QWidget):
         want = bool(collapsed)
         self._collapsed = want
         self._grid_scroll.setVisible(not want)
+        self._apply_collapse_constraints()
         self._sync_toolbar_controls()
         self.updateGeometry()
         if self.layout() is not None:
@@ -736,16 +784,20 @@ class MeterWatchDeck(QWidget):
         parent = self.parentWidget()
         if parent is not None and parent.layout() is not None:
             parent.layout().activate()
+        self.collapsed_changed.emit(want)
         self.layout_changed.emit(self.export_state())
 
     # ---- persistence -----------------------------------------------------------------------------
     def export_state(self) -> dict[str, Any]:
-        return {
+        state: dict[str, Any] = {
             "preset": self._preset,
             "columns": self._columns,
             "collapsed": self._collapsed,
             "tiles": [tile.to_dict() for tile in self._tiles],
         }
+        if self._saved_height is not None:
+            state["height"] = self._saved_height
+        return state
 
     def load_state(self, state: Mapping[str, Any] | None) -> None:
         data = state if isinstance(state, Mapping) else {}
@@ -763,6 +815,12 @@ class MeterWatchDeck(QWidget):
                 self._columns = "auto"
 
         self._collapsed = bool(data.get("collapsed", False))
+        raw_height = data.get("height")
+        try:
+            parsed_h = int(raw_height) if raw_height is not None else None
+        except (TypeError, ValueError):
+            parsed_h = None
+        self._saved_height = parsed_h if parsed_h is not None and parsed_h >= 60 else None
 
         raw_tiles = data.get("tiles")
         if self._preset == "custom" and isinstance(raw_tiles, list):
@@ -778,6 +836,7 @@ class MeterWatchDeck(QWidget):
             self._tiles = default_tiles_for(self._configs_list, self._preset)
 
         self._grid_scroll.setVisible(not self._collapsed)
+        self._apply_collapse_constraints()
         self._sync_toolbar_controls()
         self._rebuild_tiles()
 

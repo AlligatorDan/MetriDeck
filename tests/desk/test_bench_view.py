@@ -1220,11 +1220,14 @@ def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_de
                 f"{ident}: {widget} ({top_left.y()}..{bottom_right.y()}) outside viewport 0..{viewport.height()}"
             )
 
-    # Full readout remains one click away in each instrument's own panel (meters jump to Meters tab)
+    # Meters tab starts in Meter readout mode; full waveform readout is one click away via Waveform view
     desk.bench.lanes[FLUKE.id].name.click()
     QApplication.processEvents()
     assert desk.win.tabs.currentWidget() is desk.win.meters_page
     assert desk.meters.current() == FLUKE.id
+    assert not desk.panel(FLUKE.id).is_waveform_visible()
+    desk.panel(FLUKE.id).waveform_view_button.click()
+    QApplication.processEvents()
     assert desk.panel(FLUKE.id).view._readout_scroll.isVisible()
 
 

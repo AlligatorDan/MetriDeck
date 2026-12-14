@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSplitter,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -144,6 +145,7 @@ class MetersPage(QWidget):
         self._meter_buttons: dict[str, QPushButton] = {}
 
         self.stack = QStackedWidget(self)
+        self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.empty_widget = QLabel(
             'No meters configured yet. Click "+ Add meter" to add a Fluke ScopeMeter or OpenLCR.'
         )
@@ -152,20 +154,40 @@ class MetersPage(QWidget):
         self.empty_widget.setStyleSheet(colours.style("muted", self._dark))
         self.stack.addWidget(self.empty_widget)
 
+        self._workbench_pane = QWidget(self)
+        self._workbench_pane.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
+        self._workbench_pane.setMinimumHeight(140)
+        wb_layout = QVBoxLayout(self._workbench_pane)
+        wb_layout.setContentsMargins(0, 0, 0, 0)
+        wb_layout.setSpacing(6)
+        wb_layout.addWidget(self._meter_bar)
+        wb_layout.addWidget(self.stack, 1)
+
+        self.splitter = QSplitter(Qt.Vertical, self)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(6)
+        self.splitter.addWidget(self.deck)
+        self.splitter.addWidget(self._workbench_pane)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self._applying_splitter = False
+        self._initial_splitter_applied = False
+
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
-        root.addWidget(self.deck)
-        root.addWidget(self._meter_bar)
-        root.addWidget(self.stack, 1)
+        root.setSpacing(0)
+        root.addWidget(self.splitter, 1)
 
         self.deck.instrument_selected.connect(self.select)
         self.deck.live_all_toggled.connect(self._on_live_all_toggled)
         self.deck.add_meter_requested.connect(self.add_requested)
         self.deck.capture_all_requested.connect(self.capture_all_requested)
+        self.deck.collapsed_changed.connect(self._on_deck_collapsed_changed)
         self.deck.layout_changed.connect(self._on_deck_layout_changed)
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
 
         self.reload()
+        self._apply_deck_splitter_height()
 
     # ---- queries & selection ---------------------------------------------------------------------
     @staticmethod
@@ -281,6 +303,8 @@ class MetersPage(QWidget):
         self._ordered = [config.id for config in meters]
         self.deck.set_instruments(meters)
         self._rebuild_meter_bar()
+        self._apply_current_status()
+        self._apply_deck_splitter_height()
 
         if self._selected in self.panels:
             self.stack.setCurrentWidget(self.panels[self._selected])
@@ -314,6 +338,7 @@ class MetersPage(QWidget):
                 worker,
                 logs_dir=self._logs_dir,
                 device_math=self._device_math,
+                show_waveform=False,
             )
             self._wire_fluke_panel(ident, panel, worker)
 
@@ -649,6 +674,48 @@ class MetersPage(QWidget):
             self.message.emit(note)
         self.reload()
 
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        if not self._initial_splitter_applied:
+            self._initial_splitter_applied = True
+            self._apply_deck_splitter_height()
+
+    def _apply_deck_splitter_height(self) -> None:
+        if self._applying_splitter:
+            return
+        self._applying_splitter = True
+        try:
+            total = self.splitter.height()
+            if total <= 0:
+                total = max(self.height() - 12, 600)
+            if self.deck.is_collapsed():
+                top_h = self.deck.toolbar_height()
+            else:
+                saved = self.deck.saved_height()
+                if saved is not None:
+                    top_h = max(self.deck.minimumHeight(), min(saved, max(self.deck.minimumHeight(), total - 140)))
+                else:
+                    pref = self.deck.preferred_height()
+                    # Leave at least 52% of compact windows for the active meter workbench below.
+                    max_auto = max(self.deck.minimumHeight(), int(total * 0.48))
+                    top_h = min(pref, max_auto)
+            bottom_h = max(120, total - top_h)
+            self.splitter.setSizes([top_h, bottom_h])
+        finally:
+            self._applying_splitter = False
+
+    @Slot(bool)
+    def _on_deck_collapsed_changed(self, _collapsed: bool) -> None:
+        self._apply_deck_splitter_height()
+
+    @Slot(int, int)
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        if self._applying_splitter or self.deck.is_collapsed():
+            return
+        sizes = self.splitter.sizes()
+        if sizes and sizes[0] >= 60:
+            self.deck.set_saved_height(sizes[0], emit=True)
+
     @Slot(dict)
     def _on_deck_layout_changed(self, state: dict) -> None:
         self.config.meter_deck = dict(state)
@@ -656,9 +723,10 @@ class MetersPage(QWidget):
             self.config.save()
         except OSError as exc:
             log.warning("could not save meter deck layout: %s", exc)
+        if not self._applying_splitter and self.deck.saved_height() is None:
+            self._apply_deck_splitter_height()
         if self._live_all:
             self._apply_live_all_polling()
-        self.instruments_changed.emit()
 
     # ---- service status, theme, and shutdown -----------------------------------------------------
     def _assignment_snapshot(
@@ -748,10 +816,8 @@ class MetersPage(QWidget):
         self._last_assignment_snapshot = self._assignment_snapshot(status)
         self.reload()
 
-    def set_status(self, status: dict | None, me_pid: int) -> None:
-        self._service, self._me_pid = status, me_pid
-        if self._needs_service_refresh(status):
-            self._schedule_service_refresh()
+    def _apply_current_status(self) -> None:
+        status, me_pid = self._service, self._me_pid
         instruments = (status or {}).get("instruments") or {}
         self._views = {
             ident: instrument_view(instruments.get(ident), me_pid)
@@ -762,6 +828,12 @@ class MetersPage(QWidget):
         for ident, panel in self.panels.items():
             if hasattr(panel, "set_status"):
                 panel.set_status(instruments.get(ident), me_pid)
+
+    def set_status(self, status: dict | None, me_pid: int) -> None:
+        self._service, self._me_pid = status, me_pid
+        if self._needs_service_refresh(status):
+            self._schedule_service_refresh()
+        self._apply_current_status()
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = bool(dark)

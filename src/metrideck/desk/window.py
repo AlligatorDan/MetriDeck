@@ -295,6 +295,9 @@ class MainWindow(QMainWindow):
         self.instruments_page.selected.connect(lambda _ident: self._on_instrument_changed())
         self.instruments_page.meter_selected.connect(self._show_meter)
         self.instruments_page.instruments_changed.connect(self.meters_page.reload)
+        self.instruments_page.instruments_changed.connect(
+            lambda: self.log_tab.set_instruments(self._log_instruments())
+        )
         # The "+ Add instrument…" row: the dialog writes the instrument list and tells a running service
         # about it, and both Waveforms (BenchView) and Meters follow what it changed.
         self.instruments_page.add_requested.connect(self.instruments_page.open_add_dialog)
@@ -317,6 +320,10 @@ class MainWindow(QMainWindow):
         self.meters_page.panel_leaving.connect(self.instruments_page.bench_page.instrument_leaving)
         self.meters_page.panel_closing.connect(self.instruments_page.bench_page.instrument_closing)
         self.meters_page.instruments_changed.connect(self.instruments_page.sync_bench)
+        self.meters_page.instruments_changed.connect(
+            lambda: self.log_tab.set_instruments(self._log_instruments())
+        )
+        self.meters_page.instruments_changed.connect(self._paint_status_bar)
         self.meters_page.add_requested.connect(self.instruments_page.open_add_dialog)
         self.meters_page.capture_all_requested.connect(self._capture_all_bench)
         self.capture_tab.message.connect(self.show_message)
