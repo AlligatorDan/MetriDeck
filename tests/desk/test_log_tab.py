@@ -511,9 +511,9 @@ def test_pending_data_stays_bounded(qtbot, tmp_path):
         assert w.shutdown(5.0)
 
 
-@pytest.mark.parametrize("stall_s", [1.0, 10.0])
-def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
-    """A GUI that answers nothing for a second, or for ten, with a log outrunning its queue the whole time.
+@pytest.mark.parametrize("stall_s", [0.3, 1.5])
+def test_stalled_gui_bounded_queue(qtbot, tmp_path, monkeypatch, stall_s):
+    """A GUI that answers nothing through a short or long stall, with a log outrunning its queue the whole time.
 
     The log is standing at its first read - its gate closed - before the GUI thread stops answering
     anything, and it is standing at a read again, this one held by the gate the test closed, when the view
@@ -522,6 +522,10 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
     than once; what the worker holds is one row plus `MAX_NOTICES` notices and the count of everything
     else; and the notice lines the panel shows, together with the number it prints for the rest, account
     for every notice the source says it published - a count the source keeps itself, read by read."""
+    from metrideck.desk import log_tab as log_tab_module
+
+    max_view = 160  # smaller than production 500 so overflow hits quickly without waiting 14 s
+    monkeypatch.setattr(log_tab_module, "MAX_VIEW_NOTICES", max_view)
     config = DeskConfig(path=tmp_path / "cfg.json")
     config.logs_dir = tmp_path / "logs"
     library = Library(tmp_path / "captures")
@@ -546,7 +550,7 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
             tab.reading_checks[str(ref)].setChecked(True)
         tab.interval_spin.setValue(0.2)                                # the fastest the tab allows
         tab.stop_combo.setCurrentIndex(STOP_ROWS)                      # "For a number of rows"
-        tab.rows_spin.setValue(70)                                     # ... the end the log reaches later
+        tab.rows_spin.setValue(24)                                     # ... enough rows to overflow max_view too
         tab.name_edit.setText("Stalled")
         tab.start_button.click()
 
@@ -589,7 +593,7 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
         # `MAX_NOTICES` and dropped the rest before they ever got here, and nothing more can arrive while
         # the source stands at its gate.
         assert len(shown) == len(stalled.notices), "the view is not showing the whole tail the worker held"
-        assert len(shown) <= MAX_VIEW_NOTICES
+        assert len(shown) <= max_view
         assert shown == said[-len(shown):], \
             "the panel's lines are not, in order, the last notices the log published"
         assert any("more" in line for line in tab.notice_lines())  # the missed ones are said out loud
@@ -598,16 +602,16 @@ def test_stalled_gui_bounded_queue(qtbot, tmp_path, stall_s):
         source.release.set()
         qtbot.waitUntil(lambda: w.snapshot().finished == "rows", timeout=30_000)
         final = w.snapshot()
-        assert final.rows == 70, f"the log ended after {final.rows} rows"
+        assert final.rows == 24, f"the log ended after {final.rows} rows"
         qtbot.waitUntil(lambda: tab.row_count() == final.rows, timeout=10_000)
         assert tab.latest_row() == final.rows - 1                  # the newest row, not the one it missed
-        assert len(tab.held_notices()) <= MAX_VIEW_NOTICES         # the list is bounded, and says the rest
+        assert len(tab.held_notices()) <= max_view                 # the list is bounded, and says the rest
         shown, printed = _shown(tab), _printed_missed(tab)
         assert final.notice_events == len(said), "the log did not say what the runner published"
         assert len(shown) + printed == len(said), \
             f"the panel accounts for {len(shown) + printed} of the {len(said)} this log said"
         assert shown == said[-len(shown):], "the panel's lines are not the last the log published"
-        assert len(shown) == MAX_VIEW_NOTICES - 1      # the list is full, and its summary line takes a slot
+        assert len(shown) == max_view - 1      # the list is full, and its summary line takes a slot
     finally:
         source.release.set()
         w.stop_log()

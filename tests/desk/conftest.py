@@ -1,5 +1,6 @@
 import gc
 import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -38,26 +39,29 @@ def tmp_config(tmp_path, monkeypatch):
 # ---- isolation and leak guards (every desk test) ---------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def _gc_on_gui_thread():
-    """Automatic GC off during a test, a full collection on the GUI thread after it (widgets closed by then).
+def _gc_on_gui_thread(request):
+    """Automatic GC off during a Qt test, a full collection on the GUI thread after it (widgets closed by then).
 
     The root cause of the desk suite hanging: closed windows and stub workers are reference cycles, and the
     cyclic GC ran on a service / subscription / worker thread, destroying a QObject there while the GUI
     thread held the GIL - a deadlock between the GIL and Qt's signal-slot lock (see test_gc.py)."""
+    qt_widgets = sys.modules.get("PySide6.QtWidgets")
+    uses_qt = "qtbot" in request.fixturenames or request.path.name == "test_gc.py"
+    if not uses_qt and (qt_widgets is None or qt_widgets.QApplication.instance() is None):
+        yield
+        return
     was = gc.isenabled()
     gc.disable()
     yield
-    try:
+    qt_widgets = sys.modules.get("PySide6.QtWidgets")
+    app = qt_widgets.QApplication.instance() if qt_widgets is not None else None
+    if app is not None:
         from PySide6.QtCore import QEvent
-        from PySide6.QtWidgets import QApplication
 
-        app = QApplication.instance()
-        if app is not None:
-            app.processEvents()
-            QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    except ImportError:
-        pass
-    gc.collect()
+        app.processEvents()
+        qt_widgets.QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        if uses_qt or _WORKERS:
+            gc.collect()
     if was:
         gc.enable()
 

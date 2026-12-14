@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
     name: Test & verify (${{ matrix.os }})
@@ -48,7 +52,7 @@ jobs:
           python -m pip install -e ".[plot,gui,fluke,dev]"
 
       - name: Run non-hardware test suite
-        run: python -m pytest
+        run: python -m pytest -n auto --dist loadscope
 
       - name: Run simulator board-test examples
         run: python -m pytest examples -v --metrideck-fake

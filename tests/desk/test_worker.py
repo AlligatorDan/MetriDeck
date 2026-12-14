@@ -117,6 +117,8 @@ def desk(qtbot, fake_service, monkeypatch):
     def no_usb(cls, *a, **k):
         raise AssertionError("the worker opened USB directly")
     monkeypatch.setattr(VisaTransport, "open", classmethod(no_usb))
+    monkeypatch.setattr(ScopeWorker, "LIVE_INTERVAL_MS", 80)
+    monkeypatch.setattr(ScopeWorker, "POLL_INTERVAL_MS", 250)
     service, fake, ep = fake_service
     w = ScopeWorker().start()
     rec = Recorder(w)
@@ -411,13 +413,16 @@ def test_override_kept_after_a_failed_action(qtbot, desk):
             nb.close()
 
 
-def _slow_queries(monkeypatch, fake, delay=0.01, entered=None):
+def _slow_queries(monkeypatch, fake, delay=0.01, entered=None, release=None):
     real = fake.query
 
     def slow(cmd):
         if entered is not None:
             entered.set()                   # the caller is waiting for this answer
-        time.sleep(delay)
+        if release is not None:
+            release.wait(delay)
+        else:
+            time.sleep(delay)
         return real(cmd)
     monkeypatch.setattr(fake, "query", slow)
 
@@ -576,13 +581,17 @@ def test_shutdown_during_a_slow_settings_read_returns_at_once(qtbot, desk, monke
     transfer itself, and the window closes at once."""
     w, drv, rec, fake, ep, service = desk
     entered = threading.Event()
-    _slow_queries(monkeypatch, fake, delay=5.0, entered=entered)
-    drv.read_settings.emit()
-    assert entered.wait(10)                        # the read is in flight: the scope is not answering
-    t0 = time.monotonic()
-    w.shutdown()                                   # the window must not freeze for the read
-    assert time.monotonic() - t0 < 2
-    assert w.qthread.isFinished()
+    release = threading.Event()
+    _slow_queries(monkeypatch, fake, delay=5.0, entered=entered, release=release)
+    try:
+        drv.read_settings.emit()
+        assert entered.wait(10)                        # the read is in flight: the scope is not answering
+        t0 = time.monotonic()
+        w.shutdown()                                   # the window must not freeze for the read
+        assert time.monotonic() - t0 < 2
+        assert w.qthread.isFinished()
+    finally:
+        release.set()
 
 
 def test_late_cancel_never_hits_the_next_capture(qtbot, desk):
@@ -821,7 +830,7 @@ def test_reconnect_then_capture_reports_the_fresh_settings_once(qtbot, desk, mak
 @pytest.mark.parametrize("own_failure", [False, True], ids=["other-client-hits-it", "live-hits-it"])
 def test_live_resumes_after_a_replug_by_itself(qtbot, desk, monkeypatch, own_failure):
     from metrideck.errors import ScopeNotFound
-    monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 1.0)
+    monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.15)
     w, drv, rec, fake, ep, service = desk
     drv.capture.emit(None)
     until(qtbot, lambda: rec.finished, timeout=10000)
@@ -846,7 +855,7 @@ def test_live_resumes_after_a_replug_by_itself(qtbot, desk, monkeypatch, own_fai
     until(qtbot, lambda: rec.live_states and rec.live_states[-1] == (False, "scope not connected"))
     assert rec.views[-1].color == "red"
     nfail = len(rec.failed)
-    qtbot.wait(2500)                                  # a few probes fail: quietly
+    qtbot.wait(450)                                   # a few probes fail: quietly
     assert len(rec.failed) == nfail
     assert rec.live_states[-1] == (False, "scope not connected")
     unplugged["on"] = False                           # replugged
@@ -861,7 +870,7 @@ def test_reconnect_probe_never_restarts_a_stopped_service(qtbot, desk, monkeypat
     """The user stops the service during a USB outage: the Live probe must not start it again."""
     from metrideck.errors import ScopeNotFound
     from metrideck.service import launch
-    monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.5)
+    monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.12)
     w, drv, rec, fake, ep, service = desk
     drv.capture.emit(None)
     until(qtbot, lambda: rec.finished, timeout=10000)
@@ -878,7 +887,7 @@ def test_reconnect_probe_never_restarts_a_stopped_service(qtbot, desk, monkeypat
         raise DsoError("could not start the scope service (test)")
     monkeypatch.setattr(launch, "start_service", start_service)
     service.stop()
-    qtbot.wait(2500)                                  # several probe intervals
+    qtbot.wait(450)                                   # several probe intervals
     drv.set_live.emit(False)
     assert starts == []
     assert w._outage == "service"
@@ -888,7 +897,7 @@ def test_reconnect_probe_never_restarts_a_stopped_service(qtbot, desk, monkeypat
 
 def test_reconnect_probe_keeps_an_override_hold(qtbot, desk, monkeypatch):
     """A probe drops the connection; while an override hold is active that would let the scope go."""
-    monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.3)
+    monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.1)
     w, drv, rec, fake, ep, service = desk
     client = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))
     try:
@@ -896,12 +905,12 @@ def test_reconnect_probe_keeps_an_override_hold(qtbot, desk, monkeypatch):
         until(qtbot, lambda: (service.status()["holder"] or {}).get("kind") == "gui")
         until(qtbot, lambda: w._override_held)
         until(qtbot, lambda: rec.settings)            # the hand-over re-read is done: no op reopens USB
-        qtbot.wait(200)
+        qtbot.wait(100)
         service._close_usb("error")                   # USB fails while MetriDeck holds the scope
         until(qtbot, lambda: rec.views[-1].text == "Scope not connected")
         gen = w._gen
         drv.set_live.emit(True)
-        qtbot.wait(1500)                              # several probe intervals
+        qtbot.wait(350)                               # several probe intervals
         drv.set_live.emit(False)
         assert rec.released == []
         assert w._override_held and w._gen == gen
@@ -915,7 +924,7 @@ def test_reconnect_probe_connects_to_the_service_it_checked(qtbot, desk, monkeyp
     from metrideck.desk import worker as worker_mod
     from metrideck.errors import ScopeNotFound
     from metrideck.service import launch
-    monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.3)
+    monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.1)
     w, drv, rec, fake, ep, service = desk
     drv.capture.emit(None)
     until(qtbot, lambda: rec.finished, timeout=10000)
@@ -946,7 +955,7 @@ def test_reconnect_probe_connects_to_the_service_it_checked(qtbot, desk, monkeyp
     monkeypatch.setattr(worker_mod, "fetch_status", fetch_then_stop)
     drv.set_live.emit(True)
     until(qtbot, lambda: stopped, timeout=5000)
-    qtbot.wait(1000)
+    qtbot.wait(400)
     drv.set_live.emit(False)
     assert starts == []
 

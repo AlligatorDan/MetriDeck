@@ -81,9 +81,10 @@ def test_flash_gives_green_then_amber_then_plain(qtbot):
     assert combo.lineEdit().styleSheet() == sf._OK_STYLE
 
 
-def test_flash_clears_itself_after_its_timer(qtbot):
+def test_flash_clears_itself_after_its_timer(qtbot, monkeypatch):
     """The colour is brief: green clears after FLASH_MS, amber (the meter chose) after four times as long."""
     assert sf.FLASH_MS == 1500
+    monkeypatch.setattr(sf, "FLASH_MS", 50)
     label = QLabel("x")
     sf.flash(label, True)
     assert label.styleSheet() == sf._OK_STYLE

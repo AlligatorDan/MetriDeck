@@ -264,6 +264,9 @@ def test_cli_log_ctrl_c_exit_0(service, tmp_path, monkeypatch):
     assert sidecar["stop_reason"] == "interrupted" and sidecar["rows"] == 1
     assert len(csv_path.read_text(encoding="utf-8").splitlines()) == 2   # the interrupted row left nothing
     assert "interrupted" in r.stderr
+    deadline = time.monotonic() + 2.0
+    while service.clients() and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert service.clients() == []                            # the meter and the scope were both closed
 
 

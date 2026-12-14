@@ -425,6 +425,8 @@ class FakeFluke123Port:
 
     def _receive_block(self, data: bytes) -> None:
         self._block += data
+        if not self._block.endswith(b"\r"):
+            return                                  # setup blocks always terminate with CR
         raw = bytes(self._block)
         try:
             nodes = parse_setup(raw)

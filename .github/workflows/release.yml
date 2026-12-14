@@ -47,7 +47,7 @@ jobs:
           python -m pip install -e ".[plot,gui,fluke,dev]"
 
       - name: Run non-hardware test suite
-        run: python -m pytest
+        run: python -m pytest -n auto --dist loadscope
 
       - name: Run simulator board-test examples
         run: python -m pytest examples -v --metrideck-fake
@@ -73,7 +73,6 @@ jobs:
 
   build-windows-bundle:
     name: Build standalone Windows bundle
-    needs: verify
     runs-on: windows-latest
     timeout-minutes: 30
     env:

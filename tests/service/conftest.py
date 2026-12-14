@@ -101,10 +101,10 @@ def spawn_env(tmp_path, monkeypatch):
     monkeypatch.setenv("METRIDECK_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
     yield tmp_path
     # a racing spawn may still be starting up (a late instance finds the service gone and starts its own):
-    # stop, give stragglers time to appear, and stop again until a quiet second passes
-    for _ in range(5):
+    # stop, wait briefly for stragglers, and repeat with a longer grace period only if one reappears
+    for attempt in range(5):
         app.main(["--stop", "--force"])
-        time.sleep(1.0)
+        time.sleep(0.15 if attempt == 0 else 0.5)
         if app.main(["--status"]) != 0:
             break
 
@@ -116,11 +116,15 @@ def _stop_stray_services(tmp_path_factory):
     import os
 
     from metrideck.service import app
+    from metrideck.service.endpoint import process_alive, read_endpoint
 
     base = tmp_path_factory.getbasetemp()
     old = os.environ.get("METRIDECK_SERVICE_DIR")
     try:
         for f in base.rglob("service.json"):
+            ep = read_endpoint(f.parent)
+            if ep is None or ep.pid == os.getpid() or not process_alive(ep.pid):
+                continue
             os.environ["METRIDECK_SERVICE_DIR"] = str(f.parent)
             try:
                 app.main(["--stop", "--force"])

@@ -1389,7 +1389,11 @@ def test_an_unreachable_instrument_leaves_the_sidecar_blank(tmp_path):
     assert [(e["instrument"], e["reason"]) for e in events if e["row"] is None] == [
         ("fluke123", "held by pytest (PID 7)"),
     ]
-    assert [(e["row"], e["reading"], e["reason"]) for e in events if e["row"] is not None] == [
+    assert [
+        (e["row"], e["reading"], e["reason"])
+        for e in events
+        if e["row"] is not None and e.get("kind") != "delay"
+    ] == [
         (0, "fluke123.A.main", "held by pytest (PID 7)"),
         (1, "fluke123.A.main", "held by pytest (PID 7)"),
     ]

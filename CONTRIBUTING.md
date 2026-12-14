@@ -29,7 +29,7 @@ You can launch MetriDeck directly from a checkout with `metrideck` (or `metridec
 
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"
-python -m pytest
+python -m pytest -n auto --dist loadscope
 ```
 
 ### Simulator board-test examples
