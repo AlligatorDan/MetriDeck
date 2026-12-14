@@ -45,7 +45,7 @@ METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig
 SIGNALS = ("busy", "writing", "failed", "identity", "settings", "setup_block", "readings", "reading_info",
            "readings_paused", "readings_stale", "readings_failed", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
            "screenshot_saved", "setup_saved", "done", "released", "trend_log_saved", "trend_log_notice",
-           "writable", "settings_written", "settings_write_failed", "write_blocked")
+           "writable", "settings_written", "settings_write_failed", "write_blocked", "auto_left")
 FLUKE190_CONFIG = InstrumentConfig("fluke190", "fluke190", "FAKE190")
 FLUKE199C_CONFIG = InstrumentConfig("fluke199c", "fluke199c", "COM9")
 
@@ -177,6 +177,8 @@ class Recorder(QObject):
             self.events.append(("write_mismatch", (mismatch, wid)))
     @Slot(str)
     def _on_write_blocked(self, v): self.events.append(("write_blocked", (v,)))
+    @Slot(int)
+    def _on_auto_left(self, v): self.events.append(("auto_left", (v,)))
 
 
 class StubMeter:
@@ -861,22 +863,23 @@ def test_refresh_of_a_199c_reads_one_setup_snapshot(qtbot, workers, tmp_path):
     assert rec.args("settings") and rec.args("settings")[0][0]
 
 
-def test_auto_on_to_auto_off_transition_through_the_worker(qtbot, workers, tmp_path):
-    """I6 through the real worker and the sim: the sim's default scope setup has AUTO on, so the first
-    Refresh says the AUTO blocker; with AUTO off on the meter, the next Refresh says `""` - the gating
-    state is applied and cleared together with the settings and choices of the same snapshot."""
+def test_auto_on_does_not_grey_the_form_through_the_worker(qtbot, workers, tmp_path):
+    """I6 through the real worker and the sim: the sim's default scope setup has AUTO on, and the desk leaves
+    AUTO by itself for a write (register 15, `AUTO_OFF_REGISTER_199C`), so AUTO is no refusal: every Refresh says
+    `""`, AUTO on or off, together with the settings and choices of the same snapshot."""
     link = sim199c.fake_link(mode="scope")          # AUTO on
     meter = FlukeScopeMeter(link)
+    assert meter.write_blocker() == AUTO_BLOCKER_MESSAGE    # the driver alone still says it
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter)
     rec, drv = Recorder(worker), Driver(worker)
     drv.refresh.emit()
     until(qtbot, lambda: rec.args("done") or rec.args("failed"), timeout=20000)
     assert rec.args("failed") == []
-    assert rec.args("write_blocked") == [(AUTO_BLOCKER_MESSAGE,)]
+    assert rec.args("write_blocked") == [("",)]
     link._port.setup = MANUAL_199C_RAW              # AUTO off on the meter
     drv.refresh.emit()
     until(qtbot, lambda: len(rec.args("write_blocked")) == 2, timeout=20000)
-    assert rec.args("write_blocked") == [(AUTO_BLOCKER_MESSAGE,), ("",)]
+    assert rec.args("write_blocked") == [("",), ("",)]
     assert rec.args("failed") == []
     assert len(rec.args("settings")) == 2 and len(rec.args("writable")) == 2
 
@@ -949,19 +952,45 @@ def test_set_settings_refuses_an_unverified_value(qtbot, workers, tmp_path):
     assert list((tmp_path / "setup-backups").rglob("*")) == [] if (tmp_path / "setup-backups").exists() else True
 
 
-def test_set_settings_on_an_auto_meter_is_blocked_and_says_why(qtbot, workers, tmp_path):
-    """AUTO on: the write is refused with the AUTO message before anything is sent - no backup is written,
-    and the write's own outcome says the write was not sent, with the refusal as its reason (R7-15)."""
-    meter = meter_199c()                     # the sim's default scope setup has AUTO on
+def test_set_settings_on_an_auto_meter_with_no_way_out_says_how_to_give_it_one(qtbot, workers, tmp_path):
+    """AUTO on and register 15 empty: the write is refused before anything is sent - no backup is written,
+    and the write's own outcome says it was not sent, why, and how to store the setup MetriDeck recalls."""
+    meter = meter_199c()                     # the sim's default scope setup has AUTO on; no register is stored
     worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
     rec, drv = Recorder(worker), Driver(worker)
     drv.set_settings.emit({"Timebase": "200us"}, 4)
     until(qtbot, lambda: rec.args("settings_write_failed") or rec.args("done"), timeout=20000)
-    assert rec.args("settings_write_failed") == [(f"the write was not sent: {AUTO_BLOCKER_MESSAGE}", 4)]
+    ((text, wid),) = rec.args("settings_write_failed")
+    assert wid == 4
+    assert text.startswith("the write was not sent: the meter is in AUTO, and setup register 15 is empty")
+    assert "store that setup in register 15" in text
     assert rec.args("failed") == []
-    assert rec.args("settings_written") == []
+    assert rec.args("settings_written") == [] and rec.args("auto_left") == []
     backups = tmp_path / "setup-backups"
     assert not backups.exists() or not list(backups.rglob("*.fluke-setup.json"))
+
+
+def test_set_settings_on_an_auto_meter_leaves_auto_by_the_manual_register(qtbot, workers, tmp_path):
+    """AUTO on, register 15 holding a setup stored with AUTO off: the write recalls it, then writes the setup
+    AUTO had with AUTO off and the change. The meter's AUTO rule is on in the sim, so a write that skipped the
+    recall would be refused; `auto_left` says which register took the meter out of AUTO."""
+    link = sim199c.fake_link(mode="scope", auto_refuses_writes=True, manual_register=15)
+    meter = FlukeScopeMeter(link)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    mark = len(link._port.log)
+    drv.set_settings.emit({"Timebase": "1 ms/div"}, 5)
+    until(qtbot, lambda: ("set_settings",) in rec.args("done") or rec.args("settings_write_failed")
+          or rec.args("failed"), timeout=30000)
+    assert rec.args("settings_write_failed") == [] and rec.args("failed") == []
+    (settings, backup, wid), = rec.args("settings_written")
+    assert wid == 5 and settings["Timebase"] == "1 ms/div"
+    assert rec.args("auto_left") == [(15,)]
+    commands = [line.split(" ")[0] for line in link._port.log[mark:]]
+    assert commands.index("RS") < commands.index("PS")
+    assert {n.id: n.data for n in parse_setup(link._port.setup)}[115] == b"\x00"
+    saved = json.loads(Path(backup).read_text(encoding="utf-8"))
+    assert saved["settings"]["Timebase"] != "1 ms/div"      # the backup is the setup AUTO had
 
 
 def test_set_settings_failure_after_a_backup_names_it(qtbot, workers, tmp_path):

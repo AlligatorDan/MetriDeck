@@ -91,6 +91,25 @@ AUTO_BLOCKER_MESSAGE = (
 )
 DEPENDENT_NODES_199C = frozenset({81, 130, 140})
 
+# The way out of AUTO without touching the meter (`docs/hardware-notes.md` 199C-6, "Turning AUTO off remotely"):
+# `RS n` of a register that holds a setup stored with AUTO off turns AUTO off, and the meter then takes edited
+# setups again. Register 15 is the one the bench meter keeps its manual setup in; the desk recalls it, then
+# writes the setup AUTO had chosen with AUTO off (as the meter's MANUAL key leaves it) and the change asked for.
+AUTO_OFF_REGISTER_199C = 15
+AUTO_NODE_199C = _AUTO_NODE
+AUTO_OFF_199C = b"\x00"
+
+
+def auto_on_199c(nodes: dict[int, bytes]) -> bool:
+    """True unless node 115 (AUTO) is present and 0x00 (off)."""
+    return nodes.get(_AUTO_NODE) != AUTO_OFF_199C
+
+
+def auto_register_help_199c(register: int) -> str:
+    """How to give MetriDeck its way out of AUTO, in one sentence, for the end of a refusal."""
+    return (f"to let MetriDeck leave AUTO by itself, turn AUTO off on the meter once (MANUAL) and store that setup "
+            f"in register {register} (the Fluke panel's Meter menu: Store setup, {register})")
+
 
 def _nodes(raw: bytes) -> dict[int, bytes]:
     return {node.id: node.data for node in parse_setup(raw)}
@@ -314,7 +333,7 @@ def _encode_trigger_mode(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]
 
 def write_blocker_199c(nodes: dict[int, bytes]) -> str | None:
     """Refuse writes unless AUTO is known to be off (node 115 present and equal to 0x00)."""
-    if nodes.get(_AUTO_NODE) != b"\x00":
+    if auto_on_199c(nodes):
         return AUTO_BLOCKER_MESSAGE
     return None
 

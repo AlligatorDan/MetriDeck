@@ -12,8 +12,11 @@ from __future__ import annotations
 from importlib.resources import files
 from typing import Any
 
+from ...errors import ProtocolError
+from .codec import edit_setup, parse_setup
 from .link import SerialLink
 from .profiles import PROFILE_199C
+from .setup_map_199c import AUTO_NODE_199C, auto_on_199c
 from .sim123 import FakeFluke123Port, _BAD_FORMAT, _OUT_OF_RANGE, _Rejected
 
 _DATA = files("metrideck.instruments.fluke") / "sim_data/199c"
@@ -45,11 +48,16 @@ class FakeFluke199CPort(FakeFluke123Port):
 
     `mode` is the meter's state: `"scope"` (normal scope), `"meter"` (the ohms meter), `"trend"` (a TrendPlot that
     is recording, from the start) or `"trend_stopped"` (a TrendPlot record that is not recording). `stopped_by`
-    names the `QM` or `QW` request that ended a recording, in the text the host sent."""
+    names the `QM` or `QW` request that ended a recording, in the text the host sent.
+
+    `auto_refuses_writes` keeps the real meter's AUTO rule (`_receive_block`); off by default, so a test that edits
+    the recorded setup, which has AUTO on, is not refused. `manual_register` stores, as the bench meter keeps in
+    register 15, the starting setup with AUTO off (MANUAL) in that register, for the desk's way out of AUTO."""
 
     _PS_BUMP_NODES: tuple[int, ...] = ()           # 199C stores a received PS block unchanged
 
-    def __init__(self, *, mode: str = "scope", table_changes: int = 0, **port_kwargs: Any):
+    def __init__(self, *, mode: str = "scope", table_changes: int = 0, auto_refuses_writes: bool = False,
+                 manual_register: int | None = None, **port_kwargs: Any):
         if mode not in ("scope", "meter", "trend", "trend_stopped"):
             raise ValueError(f"a simulated 199C is in 'scope', 'meter', 'trend' or 'trend_stopped', not {mode!r}")
         # the 123's constructor reads its own setup for `mode`: start it as a scope and set the 199C's own state
@@ -63,6 +71,9 @@ class FakeFluke199CPort(FakeFluke123Port):
         self.stored: dict[int, bytes] = {}      # SS n: the setups held in registers 1 to 15
         self.table_changes = table_changes      # how many times its display slots move while it is read
         self._table_queries = 0
+        self.auto_refuses_writes = auto_refuses_writes
+        if manual_register is not None:
+            self.stored[_number_or_refused(str(manual_register))] = edit_setup(self.setup, {AUTO_NODE_199C: b"\x00"})
 
     # ---- inside the meter --------------------------------------------------------------------------
 
@@ -164,12 +175,37 @@ class FakeFluke199CPort(FakeFluke123Port):
             return _admin_block(_recorded("qw21_trend.bin"))
         return _recorded(f"qw{trace}_trend.bin")
 
+    def _receive_block(self, data: bytes) -> None:
+        """The AUTO rule of the real meter (`docs/hardware-notes.md` 199C-6): while AUTO is on (node 115 not 0x00),
+        a whole `PS` block that differs from the present setup is refused with acknowledge 2 and changes nothing;
+        an identical one is taken. With `auto_refuses_writes` off every block is taken, as this fake always did."""
+        if self.auto_refuses_writes and self._block is not None:
+            whole = bytes(self._block) + data
+            if whole.endswith(b"\r") and whole != self.setup and _auto_on(self.setup):
+                try:
+                    parse_setup(whole)
+                except ProtocolError:
+                    pass                                # not a sound block yet: the 123's fake keeps collecting
+                else:
+                    self._block = None
+                    self._error_word = 0
+                    self._acknowledge(2)
+                    return
+        super()._receive_block(data)
+
     def _register(self, argument: str) -> bytes:
         """RS and QS <n>: a stored setup. An empty register or a number outside 1 to 15 is refused."""
         number = _number_or_refused(argument)
         if number not in self.stored:
             raise _Rejected(2, 0)
         return self.stored[number]
+
+
+def _auto_on(setup: bytes) -> bool:
+    try:
+        return auto_on_199c({node.id: node.data for node in parse_setup(setup)})
+    except ProtocolError:
+        return False
 
 
 def _number_or_refused(argument: str) -> int:

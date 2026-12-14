@@ -88,7 +88,8 @@ def session():
             if config.model == "openlcr":
                 return FakeLCRLink()
             if config.model in ("fluke199c", "fluke192c", "fluke196c", "fluke215c", "fluke225c"):
-                return fake_199c_link()
+                # as the bench meter: AUTO refuses edits, and register 15 holds a MANUAL setup to leave it by
+                return fake_199c_link(auto_refuses_writes=True, manual_register=15)
             return fake_123_link()
 
         # `load_registry` is what a reload reads: without it the demo's service keeps the meters it started

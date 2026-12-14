@@ -731,13 +731,14 @@ def test_sparkline_relative_vs_absolute_trend_mode_and_persistence(qtbot, tmp_pa
 
 
 def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communication(qtbot, tmp_path):
-    """Per-tile measurement selector works across Hantek/OpenLCR/Fluke, auto-configures Fluke 123 & 199C,
-    surfaces 199C AUTO refusals, and clearly communicates impossible simultaneous reading combinations."""
+    """Per-tile measurement selector works across Hantek/OpenLCR/Fluke, auto-configures Fluke 123 & 199C (taking
+    the 199C out of AUTO by its manual setup register), says how to give it one when there is none, and clearly
+    communicates impossible simultaneous reading combinations."""
     from metrideck.desk.meter_deck import MeterTileConfig, validate_deck_tiles
     from metrideck.desk.meters_page import MetersPage
     from metrideck.instruments.fluke.codec import edit_setup
     from metrideck.instruments.fluke.setup_map_123 import decode_settings as decode_123
-    from metrideck.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, decode_reading_slots_199c
+    from metrideck.instruments.fluke.setup_map_199c import decode_reading_slots_199c
     from metrideck.instruments.fluke.setup_map_199c import decode_settings as decode_199c
     from metrideck.instruments.fluke.sim123 import fake_link as fake_link_123
 
@@ -750,7 +751,7 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
 
     link123 = fake_link_123()
     meter123 = FlukeScopeMeter(link123)
-    link199 = sim199c.fake_link(mode="scope")
+    link199 = sim199c.fake_link(mode="scope", auto_refuses_writes=True)   # AUTO on, refusing edits, as the meter
     meter199 = FlukeScopeMeter(link199)
 
     def make_fluke(inst_cfg: InstrumentConfig) -> FlukeWorker:
@@ -807,18 +808,26 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
         until(qtbot, lambda: decode_123(link123._port.setup).get("B reading") == "V DC"
               and decode_123(link123._port.setup).get("B") == "on", timeout=10000)
 
-        # 4. Fluke 199C with AUTO on refuses cleanly and surfaces AUTO_BLOCKER_MESSAGE in deck notice banner
+        # 4. Fluke 199C in AUTO with no setup stored to leave it by: the deck banner says how to store one
+        link199._port.setup = edit_setup(link199._port.setup, {20: b"\x00\x00"})     # input B off, AUTO still on
+        before = link199._port.setup
         f199_tile = next(w for w in page.deck.tile_widgets() if w.config.instrument == "fluke199c")
         page.deck.update_tile(f199_tile.config, reading="R2", measurement="B · Hz")
-        until(qtbot, lambda: AUTO_BLOCKER_MESSAGE in page.deck.notice_label.text(), timeout=10000)
+        until(qtbot, lambda: "setup register 15 is empty" in page.deck.notice_label.text(), timeout=10000)
+        assert "store that setup in register 15" in page.deck.notice_label.text()
         assert not page.deck.notice_frame.isHidden()
+        assert link199._port.setup == before
 
-        # 5. Turning AUTO off on 199C allows automatic configuration of node 52 + input B
-        link199._port.setup = edit_setup(link199._port.setup, {115: b"\x00", 20: b"\x00\x00"})
+        # 5. With a MANUAL setup in register 15, the desk leaves AUTO by itself: it recalls the register, then
+        # sets node 52 and turns input B on in the setup AUTO had, with AUTO off
+        link199._port.stored[15] = edit_setup(before, {115: b"\x00"})
+        mark = len(link199._port.log)
         f199_cur = next(t for t in page.deck.tiles() if t.instrument == "fluke199c")
         page.deck.update_tile(f199_cur, reading="R2", measurement="B · V AC")
         until(qtbot, lambda: decode_reading_slots_199c(link199._port.setup)["R2"] == ("B", "V AC"), timeout=10000)
         assert decode_199c(link199._port.setup).get("B") == "on"
+        assert "RS 15" in link199._port.log[mark:]
+        until(qtbot, lambda: page.deck.notice_frame.isHidden(), timeout=5000)
 
         # 6. Fluke 199C >2 simultaneous measurements conflict is validated clearly, as that alone: moving a
         # tile between R1 and R2 cannot fix it, so the slot clash it also causes is not reported
@@ -1135,9 +1144,9 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
 
     from metrideck.desk.meter_deck import MeterTileConfig
     from metrideck.instruments.fluke.codec import edit_setup
-    from metrideck.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, decode_reading_slots_199c
+    from metrideck.instruments.fluke.setup_map_199c import decode_reading_slots_199c
 
-    link199 = sim199c.fake_link(mode="scope")           # AUTO on: the meter refuses every write at first
+    link199 = sim199c.fake_link(mode="scope", auto_refuses_writes=True)   # AUTO on, and no register to leave it by
     meter199 = FlukeScopeMeter(link199)
     f199_cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")
 
@@ -1176,13 +1185,17 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
         kinds_b = [a.text() for a in submenu(menu, "Input B").actions()]
         assert kinds_b == ["V rms", "V AC", "V AC PWM", "V peak-to-peak", "Hz"]
 
-        # Picking B · Hz, which neither display shows, is refused while AUTO is on, and says why
+        # Picking B · Hz, which neither display shows, cannot leave AUTO while register 15 is empty, and says so
         next(a for a in submenu(menu, "Input B").actions() if a.text() == "Hz").trigger()
-        until(qtbot, lambda: AUTO_BLOCKER_MESSAGE in deck.notice_label.text(), timeout=10000)
+        until(qtbot, lambda: "setup register 15 is empty" in deck.notice_label.text(), timeout=10000)
         assert slots() == {"R1": ("A", "V rms"), "R2": ("A", "Hz")}
 
-        # With AUTO off on the meter, picking the same reading again sets the meter up to show it
-        link199._port.setup = edit_setup(link199._port.setup, {115: b"\x00", 20: b"\x00\x00"})
+        # With a MANUAL setup stored in register 15 (AUTO stays on), picking the same reading again leaves AUTO
+        # by that register and sets the meter up to show it; the status bar says AUTO was left
+        link199._port.setup = edit_setup(link199._port.setup, {20: b"\x00\x00"})
+        link199._port.stored[15] = edit_setup(link199._port.setup, {115: b"\x00"})
+        said: list[str] = []
+        page.message.connect(said.append)
         tile = next(t for t in deck.tiles() if t.instrument == "fluke199c")
         menu = QMenu()
         deck._build_tile_reading_menu(tile, menu)
@@ -1190,8 +1203,10 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
         assert again.isChecked()
         again.trigger()
         until(qtbot, lambda: ("B", "Hz") in slots().values(), timeout=10000)
-        until(qtbot, lambda: AUTO_BLOCKER_MESSAGE not in deck.notice_label.text(), timeout=5000)
+        until(qtbot, lambda: "register 15" not in deck.notice_label.text(), timeout=5000)
         assert deck.notice_frame.isHidden()
+        assert link199._port.log.count("RS 15") == 1
+        until(qtbot, lambda: any("recalled setup register 15 to turn AUTO off" in m for m in said), timeout=5000)
         tile = next(t for t in deck.tiles() if t.instrument == "fluke199c")
         assert tile.measurement == "B · Hz"
         assert slots()[tile.reading] == ("B", "Hz")

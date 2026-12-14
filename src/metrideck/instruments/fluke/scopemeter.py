@@ -38,7 +38,8 @@ from .setup_map_123 import WRITABLE_123, decode_positions, decode_scales, decode
 from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
                              decode_reading_slots_199c, decode_scales as decode_scales_199c,
                              decode_settings as decode_settings_199c, encode_reading_slot_199c,
-                             parse_reading_spec_199c, write_blocker_199c)
+                             parse_reading_spec_199c, write_blocker_199c, AUTO_NODE_199C, AUTO_OFF_199C,
+                             auto_on_199c, auto_register_help_199c)
 from .writable import SetReadbackError, WritableSetting, choices, parse_value
 
 log = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does no
 # a PS was acknowledged and its read-back has not verified it yet. A caller can tell an unsent write from
 # a sent setup that awaits verification - and from one whose fate is unknown - by this alone.
 PHASE_BEFORE_PS = "before PS"
+PHASE_RECALLED = "setup register recalled to leave AUTO, PS not sent"   # the meter changed; the backup has its setup
 PHASE_PS_UNCERTAIN = "PS sent or sending, outcome uncertain"
 PHASE_PS_SENT = "PS sent, not verified"
 
@@ -155,6 +157,7 @@ class SetResult:
 
     settings: dict[str, str]
     backup: Path
+    left_auto: int | None = None      # the register recalled to turn a 199C's AUTO off first, when one was
 
 
 def writable_names(model_id: str) -> tuple[str, ...]:
@@ -1076,6 +1079,68 @@ class FlukeScopeMeter:
             nodes = {node.id: node.data for node in block.nodes}
         return setup_map.write_blocker(nodes)
 
+    def _auto_way_out(self, setup_map: SetupMap, pre_nodes: dict[int, bytes],
+                      auto_off_register: int | None) -> int | None:
+        """How a write meets the model's write blocker, decided before anything is written or sent. None: the
+        meter takes writes as it is. A register: a 199C in AUTO that `_leave_auto` takes out of AUTO by recalling
+        that register, because the caller named one. Otherwise a `FlukeError`: the blocker's own refusal, or why
+        the register cannot be the way out.
+
+        The register is read first (`QS n`, which changes nothing). An empty one, or one stored with AUTO on
+        (recalling it could not turn AUTO off), is refused here. One the meter will not show (`QS n` was refused
+        on 2026-12-08 though `RS` worked) is still the way out: `_leave_auto` judges it by what the meter has
+        after the recall."""
+        if setup_map.write_blocker is None:
+            return None
+        blocker = setup_map.write_blocker(pre_nodes)
+        if blocker is None:
+            return None
+        if auto_off_register is None or self.profile.setup_map != "199c" or AUTO_NODE_199C not in pre_nodes:
+            raise FlukeError(blocker)
+        register = self._register(auto_off_register, self.profile.store_registers)
+        help_text = auto_register_help_199c(register)
+        stored: SetupBlock | None = None
+        try:
+            if self.profile.qs_registers is not None and register in self.profile.qs_registers:
+                stored = self.setup(register)
+        except FlukeRejected as err:
+            if self._is_empty_register_error(err):
+                raise FlukeError(f"the meter is in AUTO, and setup register {register} is empty: {help_text}") from err
+            stored = None
+        if stored is not None and auto_on_199c({node.id: node.data for node in stored.nodes}):
+            raise FlukeError(f"the meter is in AUTO, and setup register {register} was stored with AUTO on, so "
+                             f"recalling it would not turn AUTO off: {help_text}")
+        return register
+
+    def _leave_auto(self, register: int, backup_path: Path,
+                    on_recalled: Callable[[], None] | None = None) -> dict[int, bytes]:
+        """Turn a 199C's AUTO off the bench-verified way (`docs/hardware-notes.md` 199C-6, "Turning AUTO off
+        remotely"): recall a register stored with AUTO off (`RS n`, then `AT`), and read the setup back to see
+        that AUTO went off. Returns the nodes the meter then has. `_auto_way_out` chose the register.
+
+        A recall the meter refuses changed nothing, and is a `FlukeRejected` in the meter's words. Once it has
+        recalled (`on_recalled` is called then), the meter has the register's setup, so a recall that left AUTO
+        on is a `SetReadbackError` of AUTO naming the backup of the setup the meter had."""
+        help_text = auto_register_help_199c(register)
+        try:
+            self.recall_setup(register)
+        except FlukeRejected as err:
+            raise FlukeRejected(err.command, err.ack, err.error_word,
+                                f"{err.explanation}: the meter would not recall setup register {register} to "
+                                f"leave AUTO, and was not changed; {help_text}") from err
+        if on_recalled is not None:
+            on_recalled()
+        self.arm()
+        now = {node.id: node.data for node in self.setup().nodes}
+        if auto_on_199c(now):
+            raise SetReadbackError(
+                "AUTO", AUTO_NODE_199C, backup_path,
+                message=(f"recalling setup register {register} did not turn AUTO off, so the change was not sent; "
+                         f"the meter now has that register's setup, and the one it had is in {backup_path}: "
+                         f"{help_text}"),
+                wanted="off", readback="on")
+        return now
+
     def _program_setup_guarded(self, raw: bytes, mark_sent: Callable[[], None] | None = None) -> None:
         """Send one user-initiated `PS` block (final review finding 1): on a model whose queries stop a
         TrendPlot recording, `IS` is read immediately before the block, so a recording that is active when
@@ -1097,8 +1162,14 @@ class FlukeScopeMeter:
             mark_sent()
         self._link.program_setup(raw)
 
-    def set_settings(self, changes: dict[str, str], backup_dir: Path) -> SetResult:
-        """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""
+    def set_settings(self, changes: dict[str, str], backup_dir: Path, *,
+                     auto_off_register: int | None = None) -> SetResult:
+        """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes.
+
+        A 199C in AUTO refuses an edited setup. With `auto_off_register` the write leaves AUTO first
+        (`_leave_auto`: recall that register, stored with AUTO off) and then sends the setup AUTO had chosen,
+        with AUTO off - as the meter's MANUAL key leaves it - and the changes; `SetResult.left_auto` says so.
+        Without it the write is refused, nothing sent, as it always was."""
         if backup_dir is None:
             raise FlukeError("a backup directory is required before writing settings")
         if not changes:
@@ -1116,11 +1187,7 @@ class FlukeScopeMeter:
                 self._check_not_recording("PS")
             pre_block = self.setup()
             pre_nodes = {node.id: node.data for node in pre_block.nodes}
-
-            if setup_map.write_blocker is not None:
-                blocker = setup_map.write_blocker(pre_nodes)
-                if blocker is not None:
-                    raise FlukeError(blocker)
+            way_out = self._auto_way_out(setup_map, pre_nodes, auto_off_register)
 
             # Order: probes first, then Timebase (with node 113 clamp), then the rest in table order.
             ordered_names = [
@@ -1143,6 +1210,9 @@ class FlukeScopeMeter:
                 edited_nodes.update(edits)
                 for node_id in edits:
                     node_to_setting[node_id] = name
+            if way_out is not None:
+                edited_nodes[AUTO_NODE_199C] = AUTO_OFF_199C
+                node_to_setting[AUTO_NODE_199C] = "AUTO"
 
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
             backup_path = self._write_backup(pre_block, backup_dir)
@@ -1150,6 +1220,7 @@ class FlukeScopeMeter:
             # from here on - including a KeyboardInterrupt or a Preempted - so a caller can tell an
             # unsent write from a sent setup that awaits verification.
             phase = PHASE_BEFORE_PS
+            present_nodes = pre_nodes              # what the meter has before the PS (a recalled setup, after AUTO)
 
             def _mark_sent() -> None:
                 # The phase fix: called between the guard's check and the block going out - from there the
@@ -1157,6 +1228,10 @@ class FlukeScopeMeter:
                 # link's post-ack settle), so the recorded phase turns uncertain before the send, not after.
                 nonlocal phase
                 phase = PHASE_PS_UNCERTAIN
+
+            def _mark_recalled() -> None:
+                nonlocal phase
+                phase = PHASE_RECALLED
 
             def _raise_ps_refusal(err: FlukeRejected) -> None:
                 explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
@@ -1182,6 +1257,13 @@ class FlukeScopeMeter:
                 raise err
 
             try:
+                if way_out is not None:
+                    try:
+                        present_nodes = self._leave_auto(way_out, backup_path, on_recalled=_mark_recalled)
+                    except (FlukeRejected, FlukeError):
+                        raise                       # the meter's answer, or the recall's read-back: definite
+                    except Exception as auto_err:
+                        _rethrow_or_wrap(auto_err, "leaving AUTO did not finish")
                 try:
                     self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
                     phase = PHASE_PS_SENT          # the meter acknowledged the block; verification is next
@@ -1192,7 +1274,7 @@ class FlukeScopeMeter:
                         except Exception as read_err:
                             _rethrow_or_wrap(read_err, "write outcome uncertain")
                         ignored = setup_map.dependent_nodes
-                        before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
+                        before_cmp = {k: v for k, v in present_nodes.items() if k not in ignored}
                         after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
                         if before_cmp == after_cmp:
                             try:
@@ -1249,7 +1331,7 @@ class FlukeScopeMeter:
                     wrapped.backup = backup_path  # type: ignore[attr-defined]   # R7-15: every exit after the backup carries it
                     raise wrapped from decode_err
 
-                return SetResult(settings=decoded_settings, backup=backup_path)
+                return SetResult(settings=decoded_settings, backup=backup_path, left_auto=way_out)
             except BaseException as err:
                 # F7: every exception that leaves the transaction from here - whatever its class, a
                 # KeyboardInterrupt or a Preempted included - carries the phase reached and the backup's
@@ -1272,6 +1354,7 @@ class FlukeScopeMeter:
         backup_dir: Path,
         *,
         source: str | None = None,
+        auto_off_register: int | None = None,
     ) -> SetResult:
         """Configure a ScopeMeter's primary reading slot using bench-verified setup nodes.
 
@@ -1280,6 +1363,7 @@ class FlukeScopeMeter:
         - Fluke 190C family (`199c`/`192c`/`196c`/`215c`/`225c`): `slot` is `"R1"` (node 51) or `"R2"` (node 52),
           with `source` (`"A"`/`"B"`) and `measurement` in `READING_KINDS_199C` (or combined `"A · V rms"`). Uses the
           same recording guard, `AUTO` write blocker, pre-PS backup, 4-byte `PS`, and post-PS readback verification.
+          With `auto_off_register`, a 199C in AUTO is taken out of it first, as `set_settings` does.
         - Unmapped models (e.g. Fluke 190 Series II) raise `FlukeError` clearly without sending anything.
         """
         if backup_dir is None:
@@ -1312,20 +1396,23 @@ class FlukeScopeMeter:
                 self._check_not_recording("PS")
             pre_block = self.setup()
             pre_nodes = {node.id: node.data for node in pre_block.nodes}
-
-            if setup_map.write_blocker is not None:
-                blocker = setup_map.write_blocker(pre_nodes)
-                if blocker is not None:
-                    raise FlukeError(blocker)
+            way_out = self._auto_way_out(setup_map, pre_nodes, auto_off_register)
 
             edited_nodes = encode_reading_slot_199c(slot_norm, src, kind, pre_nodes)
+            if way_out is not None:
+                edited_nodes[AUTO_NODE_199C] = AUTO_OFF_199C
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
             backup_path = self._write_backup(pre_block, backup_dir)
             phase = PHASE_BEFORE_PS
+            present_nodes = pre_nodes              # what the meter has before the PS (a recalled setup, after AUTO)
 
             def _mark_sent() -> None:
                 nonlocal phase
                 phase = PHASE_PS_UNCERTAIN
+
+            def _mark_recalled() -> None:
+                nonlocal phase
+                phase = PHASE_RECALLED
 
             def _raise_ps_refusal(err: FlukeRejected) -> None:
                 explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
@@ -1348,6 +1435,13 @@ class FlukeScopeMeter:
                 raise err
 
             try:
+                if way_out is not None:
+                    try:
+                        present_nodes = self._leave_auto(way_out, backup_path, on_recalled=_mark_recalled)
+                    except (FlukeRejected, FlukeError):
+                        raise                       # the meter's answer, or the recall's read-back: definite
+                    except Exception as auto_err:
+                        _rethrow_or_wrap(auto_err, "leaving AUTO did not finish")
                 try:
                     self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
                     phase = PHASE_PS_SENT
@@ -1358,7 +1452,7 @@ class FlukeScopeMeter:
                         except Exception as read_err:
                             _rethrow_or_wrap(read_err, "write outcome uncertain")
                         ignored = setup_map.dependent_nodes
-                        before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
+                        before_cmp = {k: v for k, v in present_nodes.items() if k not in ignored}
                         after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
                         if before_cmp == after_cmp:
                             try:
@@ -1383,10 +1477,11 @@ class FlukeScopeMeter:
                 post_nodes = {node.id: node.data for node in post_block.nodes}
                 for node_id, expected in edited_nodes.items():
                     if post_nodes.get(node_id) != expected:
-                        label = f"{slot_norm} ({src} · {kind})" if node_id in (51, 52) else "B"
+                        label = (f"{slot_norm} ({src} · {kind})" if node_id in (51, 52)
+                                 else "AUTO" if node_id == AUTO_NODE_199C else "B")
                         raise SetReadbackError(label, node_id, backup_path, wanted=f"{src} · {kind}", readback=None)
 
-                return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
+                return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path, left_auto=way_out)
             except BaseException as err:
                 with contextlib.suppress(AttributeError):
                     err.backup = backup_path  # type: ignore[attr-defined]

@@ -489,6 +489,8 @@ class FlukePanel(QWidget):
             self.worker.write_blocked.connect(self._on_write_blocked)
         if hasattr(self.worker, "settings_written"):    # the read-back after a set, and the backup's path
             self.worker.settings_written.connect(self._on_settings_written)
+        if hasattr(self.worker, "auto_left"):           # a write took a 199C out of AUTO first: say how
+            self.worker.auto_left.connect(self._on_auto_left)
         if hasattr(self.worker, "writing"):             # a settings write is running (ruling R7-5): the form
             self.worker.writing.connect(self._on_writing)   # stays usable, the meter's other actions do not
         if hasattr(self.worker, "settings_write_failed"):   # a failed write's own terminal outcome (R7-7)
@@ -1424,6 +1426,12 @@ class FlukePanel(QWidget):
         self.messages.append(text)
         del self.messages[:-50]
         self.message.emit(text)
+
+    @Slot(int)
+    def _on_auto_left(self, register: int) -> None:
+        self._tell(f"{self.display}: it was in AUTO, so MetriDeck recalled setup register {register} to turn AUTO "
+                   "off, then wrote the change with the ranges AUTO had chosen. Press AUTO on the meter to "
+                   "autorange again")
 
     @Slot()
     def _on_released(self) -> None:

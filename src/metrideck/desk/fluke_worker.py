@@ -23,6 +23,7 @@ from ..instruments.fluke import Fluke123
 from ..instruments.fluke.backups import setup_backup_dir
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import active_channels
+from ..instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, AUTO_OFF_REGISTER_199C
 from ..instruments.fluke.writable import SetReadbackError
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig, find_instrument, normalize_port
@@ -71,6 +72,16 @@ def _record_only_key(key: object) -> bool:
     name = str(key)
     return (name in _RECORD_ONLY_KEYS or name.startswith(":")
             or (name.startswith("Channel ") and name.endswith(" label")))
+
+
+def _leaves_auto(meter) -> bool:
+    """A 199C: the desk takes it out of AUTO itself for a write, by recalling `AUTO_OFF_REGISTER_199C`."""
+    return getattr(getattr(meter, "profile", None), "setup_map", None) == "199c"
+
+
+def _way_out(meter) -> dict:
+    """The keyword a write on this meter is given so that AUTO does not refuse it (none for other models)."""
+    return {"auto_off_register": AUTO_OFF_REGISTER_199C} if _leaves_auto(meter) else {}
 
 
 def display_held(meter) -> bool | None:
@@ -263,6 +274,7 @@ class FlukeWorker(QObject):
     reading_slots = Signal(dict)             # decoded display slots {R1: (source, kind) | None, ...} for 199C
     reading_configured = Signal(str, str, dict, str)    # slot, measurement label, read-back settings, backup path
     reading_config_failed = Signal(str, str)            # slot, human explanation when configuring a reading fails
+    auto_left = Signal(int)                  # a write found a 199C in AUTO and left it by recalling this register first
 
     _release_timer_stop = Signal(int)
 
@@ -805,6 +817,8 @@ class FlukeWorker(QObject):
             choices = table(block)
             blocker = getattr(meter, "write_blocker", None)
             blocked = blocker(block) if blocker is not None else None
+            if blocked == AUTO_BLOCKER_MESSAGE and _leaves_auto(meter):
+                blocked = None              # AUTO is no refusal here: a write leaves it first (`_way_out`)
         except RecordingWouldStop:
             self._emit(self.settings_paused, SETTINGS_PAUSED)
             return
@@ -1009,9 +1023,11 @@ class FlukeWorker(QObject):
                 raise DsoError("no captures folder is configured, and a setup backup is required "
                                "before writing settings")
             backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
-            result = self._ensure().set_settings(dict(changes), backup_dir)
+            meter = self._ensure()
+            result = meter.set_settings(dict(changes), backup_dir, **_way_out(meter))
             self.settings_written.emit(result.settings, str(result.backup), write_id)
             self._emit(self.settings, result.settings)
+            self._say_left_auto(result)
         self._run(act, name="set_settings", write=True, write_id=write_id)
 
     @Slot(str, str, str)
@@ -1032,7 +1048,8 @@ class FlukeWorker(QObject):
                                    "before configuring meter readings")
                 backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
                 meter = self._ensure()
-                result = meter.configure_reading(slot_s, meas_s, backup_dir, source=src_s or None)
+                result = meter.configure_reading(slot_s, meas_s, backup_dir, source=src_s or None,
+                                                 **_way_out(meter))
             except Exception as exc:  # noqa: BLE001 - report clearly to the watch deck without killing thread
                 if isinstance(exc, Cancelled) or self._stopping.is_set():
                     raise
@@ -1045,12 +1062,18 @@ class FlukeWorker(QObject):
             self._emit(self.reading_configured, slot_s, label, result.settings, str(result.backup))
             if src_s and slot_s in ("R1", "R2"):
                 self._emit(self.reading_slots, {slot_s: (src_s, meas_s)})
+            self._say_left_auto(result)
             try:
                 self._read_numbers(meter)
             except Exception:  # noqa: BLE001 - config succeeded; next poll will refresh readings
                 pass
 
         self._run(act, name="configure_reading", busy=False)
+
+    def _say_left_auto(self, result) -> None:
+        register = getattr(result, "left_auto", None)
+        if register is not None:
+            self._emit(self.auto_left, int(register))
 
     @Slot(str)
     def save_screenshot(self, path: str) -> None:
