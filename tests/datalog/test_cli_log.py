@@ -84,6 +84,13 @@ class FakeService:
         """Who the service is talking to now: an instrument left open by the CLI still shows here."""
         return self.status()["clients"]
 
+    def wait_no_clients(self, timeout: float = 2.0) -> None:
+        """Wait briefly for the service thread to process closed client sockets, then assert none remain."""
+        deadline = time.monotonic() + timeout
+        while self.clients() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert self.clients() == []
+
     def stop(self) -> None:
         self.service.stop()
 
@@ -150,7 +157,7 @@ def test_cli_log_rows_and_files(service, tmp_path):
     assert "hantek.ch1.freq=" in rows[0] and "kHz" in rows[0] and "fluke123.A.main=" in rows[0]
     assert str(csv_path) in r.stderr and "rows" in r.stderr
     assert service.bench.asked == ["fluke123"]
-    assert service.clients() == []                            # every connection closed by the end
+    service.wait_no_clients()                                 # every connection closed by the end
 
 
 def test_cli_log_fluke_only(service, tmp_path):
@@ -208,7 +215,8 @@ def test_cli_log_invalid_definition_before_hardware(service, tmp_path, ref, why)
     assert r.exit_code == 2
     assert why in r.stderr
     assert not out.exists()
-    assert service.bench.asked == [] and service.hantek.log == [] and service.clients() == []
+    assert service.bench.asked == [] and service.hantek.log == []
+    service.wait_no_clients()
 
 
 def test_cli_log_save_preset_without_device(service, tmp_path):
@@ -221,7 +229,8 @@ def test_cli_log_save_preset_without_device(service, tmp_path):
     data = json.loads(preset.read_text(encoding="utf-8"))
     assert data == {"format": 1, "name": "Night", "readings": ["hantek:ch1.vpp", "fluke123:A.main"],
                     "interval_s": 5.0, "duration_s": 5400.0, "max_rows": 100, "waveform_every": 10}
-    assert service.bench.asked == [] and service.hantek.log == [] and service.clients() == []
+    assert service.bench.asked == [] and service.hantek.log == []
+    service.wait_no_clients()
     assert not list(tmp_path.rglob("*.csv"))
 
 
@@ -264,10 +273,7 @@ def test_cli_log_ctrl_c_exit_0(service, tmp_path, monkeypatch):
     assert sidecar["stop_reason"] == "interrupted" and sidecar["rows"] == 1
     assert len(csv_path.read_text(encoding="utf-8").splitlines()) == 2   # the interrupted row left nothing
     assert "interrupted" in r.stderr
-    deadline = time.monotonic() + 2.0
-    while service.clients() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert service.clients() == []                            # the meter and the scope were both closed
+    service.wait_no_clients()                                 # the meter and the scope were both closed
 
 
 def test_cli_log_does_not_block_other_clients(service, tmp_path, monkeypatch):
@@ -350,7 +356,7 @@ def test_cli_log_a_failure_before_the_run_still_closes_the_log(service, tmp_path
     csv_path, sidecar, _ = log_files(out)
     assert sidecar["stop_reason"] == "failed to start" and sidecar["rows"] == 0
     assert len(csv_path.read_text(encoding="utf-8").splitlines()) == 1      # the header, and no row
-    assert service.clients() == []
+    service.wait_no_clients()
 
 
 def test_cli_log_a_service_that_goes_away_mid_run_is_a_failed_log(service, tmp_path):
@@ -423,7 +429,8 @@ def test_cli_log_runs_with_an_unrelated_instrument_option(service, tmp_path):
     assert r.exit_code == 0, r.stderr
     _, sidecar, _ = log_files(out)
     assert sidecar["rows"] == 2
-    assert service.bench.asked == [] and service.clients() == []
+    assert service.bench.asked == []
+    service.wait_no_clients()
 
 
 @pytest.fixture
@@ -455,7 +462,8 @@ def test_cli_log_direct_is_refused(service, tmp_path, refused_opens, ref):
     assert refused_opens == [], f"the log asked for {refused_opens}"      # the sharpest witness: no open
     assert "direct" in r.stderr
     assert not out.exists()
-    assert service.clients() == [] and service.bench.asked == [] and service.hantek.log == []
+    assert service.bench.asked == [] and service.hantek.log == []
+    service.wait_no_clients()
 
 
 def test_a_cli_log_that_cannot_reach_the_service_never_opens_usb(configured, tmp_path, monkeypatch):
