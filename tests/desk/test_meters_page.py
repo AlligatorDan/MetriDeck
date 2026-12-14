@@ -220,7 +220,8 @@ def make_meters_page(qtbot, registry, tmp_path):
 
 def test_available_readings_and_default_presets():
     assert [k for k, _ in PRESETS] == ["overview", "all_channels", "compact", "custom"]
-    assert available_readings_for(HANTEK) == []
+    hantek_keys = [k for k, _ in available_readings_for(HANTEK)]
+    assert {"ch1.vrms", "ch1.vpp", "ch1.vavg", "ch1.duty", "ch1.freq", "ch2.vrms", "ch2.vpp"} <= set(hantek_keys)
     assert available_readings_for(FLUKE_123) == [
         ("A.main", "CH A (main)"),
         ("A.sub", "CH A (sub)"),
@@ -324,11 +325,11 @@ def test_custom_deck_add_remove_reorder_and_desk_config_persistence(qtbot, tmp_p
         deck.remove_tile(tile)
     assert deck.tiles() == []
 
-    # Add via the + Add tile menu and direct add_tile API
+    # Add via the + Add tile menu and direct add_tile API (3 meters + built-in Hantek oscilloscope)
     menu = deck.add_tile_button.menu()
     menu.aboutToShow.emit()
     submenus = [act.menu() for act in menu.actions() if act.menu() is not None]
-    assert len(submenus) == 3
+    assert len(submenus) == 4
 
     t1 = MeterTileConfig("fluke123", "A.main")
     t2 = MeterTileConfig("fluke123", "B.main")

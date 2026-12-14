@@ -315,6 +315,8 @@ class FlukeWorker(QObject):
         self._overridden_wait = False
         self._override_timer: QTimer | None = None
         self._poll_timer: QTimer | None = None
+        self._polling = False
+        self._poll_interval_ms = POLL_MIN_MS
 
     # ---- thread ----------------------------------------------------------------------
     def start(self) -> "FlukeWorker":
@@ -335,6 +337,7 @@ class FlukeWorker(QObject):
     @Slot()
     def _on_started(self) -> None:
         self._poll_timer = QTimer(self)
+        self._poll_timer.setSingleShot(True)
         self._poll_timer.timeout.connect(self._poll_tick)
 
     def _init_ctrl_timers(self, parent: QObject) -> None:
@@ -1072,21 +1075,35 @@ class FlukeWorker(QObject):
 
     @Slot(float)
     def poll_readings(self, interval_s: float) -> None:
-        """Emit the numbers every `interval_s` until `stop_polling()`. Each read takes its own turn at the
-        meter, so another program's command always fits in, and a poll never says "busy"."""
+        """Emit the numbers immediately and then every `interval_s` until `stop_polling()`. Each read takes
+        its own turn at the meter, so another program's command always fits in, and a poll never says "busy"."""
+        was_polling = self._polling
+        self._poll_interval_ms = max(POLL_MIN_MS, int(float(interval_s) * 1000))
+        self._polling = True
         if self._poll_timer is not None:
-            self._poll_timer.start(max(POLL_MIN_MS, int(float(interval_s) * 1000)))
+            if not was_polling:
+                self._poll_timer.stop()
+                QTimer.singleShot(0, self._poll_tick)
+            elif not self._poll_timer.isActive():
+                self._poll_timer.start(self._poll_interval_ms)
 
     @Slot()
     def stop_polling(self) -> None:
+        self._polling = False
         if self._poll_timer is not None:
             self._poll_timer.stop()
 
     @Slot()
     def _poll_tick(self) -> None:
-        def act() -> None:
-            self._read_numbers(self._ensure())
-        self._run(act, busy=False)
+        if not self._polling or self._stopping.is_set() or self._cleaned:
+            return
+        try:
+            def act() -> None:
+                self._read_numbers(self._ensure())
+            self._run(act, busy=False)
+        finally:
+            if self._polling and not self._stopping.is_set() and not self._cleaned and self._poll_timer is not None:
+                self._poll_timer.start(self._poll_interval_ms)
 
     # ---- the meter another program is holding -------------------------------------------
     def _do_ask_release(self) -> None:

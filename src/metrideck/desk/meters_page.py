@@ -77,6 +77,8 @@ class MetersPage(QWidget):
     sweep_saved = Signal(object)
     batch_saved = Signal(object)
     selected = Signal(str)
+    scope_selected = Signal()
+    scope_live_requested = Signal(bool)
     add_requested = Signal()
     capture_all_requested = Signal()
     instruments_changed = Signal()
@@ -120,6 +122,7 @@ class MetersPage(QWidget):
         self._live_all = False
         self._polling_fluke: set[str] = set()
         self._polling_openlcr: set[str] = set()
+        self._polling_scope = False
 
         self._refresh_pending = False
         self._refresh_guard = 0
@@ -178,11 +181,12 @@ class MetersPage(QWidget):
         root.setSpacing(0)
         root.addWidget(self.splitter, 1)
 
-        self.deck.instrument_selected.connect(self.select)
+        self.deck.instrument_selected.connect(self._on_deck_instrument_selected)
         self.deck.live_all_toggled.connect(self._on_live_all_toggled)
         self.deck.add_meter_requested.connect(self.add_requested)
         self.deck.capture_all_requested.connect(self.capture_all_requested)
         self.deck.collapsed_changed.connect(self._on_deck_collapsed_changed)
+        self.deck.layout_recalled.connect(self._apply_deck_splitter_height)
         self.deck.layout_changed.connect(self._on_deck_layout_changed)
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
 
@@ -226,6 +230,16 @@ class MetersPage(QWidget):
             bool(getattr(panel, "capture_in_progress", lambda: False)())
             for panel in self.panels.values()
         )
+
+    def _on_deck_instrument_selected(self, ident: str) -> None:
+        if ident == HANTEK.id:
+            self.scope_selected.emit()
+            return
+        self.select(ident)
+
+    def update_hantek_capture(self, capture: object, settings: dict | None = None) -> None:
+        """Feed a Hantek oscilloscope capture into any Hantek scalar watch-deck tiles."""
+        self.deck.update_hantek_capture(capture, settings)
 
     def select(self, ident: str) -> None:
         panel = self.panels.get(ident)
@@ -520,6 +534,9 @@ class MetersPage(QWidget):
             self._stop_panel_polling(panel, ident)
         self._polling_fluke.clear()
         self._polling_openlcr.clear()
+        if self._polling_scope:
+            self._polling_scope = False
+            self.scope_live_requested.emit(False)
 
     def _on_live_all_toggled(self, checked: bool) -> None:
         if checked:
@@ -535,6 +552,13 @@ class MetersPage(QWidget):
             if deck_tiles
             else set(self.panels)
         )
+        want_scope = HANTEK.id in tile_ids
+        if want_scope and not self._polling_scope:
+            self._polling_scope = True
+            self.scope_live_requested.emit(True)
+        elif not want_scope and self._polling_scope:
+            self._polling_scope = False
+            self.scope_live_requested.emit(False)
         for ident, panel in self.panels.items():
             cfg = self._configs.get(ident)
             if cfg is not None and cfg.model == "openlcr":

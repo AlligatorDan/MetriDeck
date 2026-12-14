@@ -85,6 +85,8 @@ class OpenLcrWorker(QObject):
         self._connect_fn = connect_fn
         self.qthread: QThread | None = None
         self._poll_timer: QTimer | None = None
+        self._polling = False
+        self._poll_interval_ms = POLL_MIN_MS
         self._lcr: OpenLCR | None = None
         self._batch_session: BatchSession | None = None
         self._state_lock = threading.Lock()
@@ -112,6 +114,7 @@ class OpenLcrWorker(QObject):
     def _on_started(self) -> None:
         if self._poll_timer is None:
             self._poll_timer = QTimer(self)
+            self._poll_timer.setSingleShot(True)
             self._poll_timer.timeout.connect(self._poll_tick)
 
     def shutdown(self, timeout_s: float = 2.0) -> bool:
@@ -535,30 +538,41 @@ class OpenLcrWorker(QObject):
         if self._poll_timer is None:
             self._on_started()
         assert self._poll_timer is not None
-        interval_ms = max(POLL_MIN_MS, int(float(interval_s) * 1000))
-        self._poll_timer.start(interval_ms)
+        was_polling = self._polling
+        self._poll_interval_ms = max(POLL_MIN_MS, int(float(interval_s) * 1000))
+        self._polling = True
+        if not was_polling:
+            self._poll_timer.stop()
+            QTimer.singleShot(0, self._poll_tick)
+        elif not self._poll_timer.isActive():
+            self._poll_timer.start(self._poll_interval_ms)
 
     @Slot()
     def stop_polling(self) -> None:
         if QThread.currentThread() is not self.thread():
             QMetaObject.invokeMethod(self, "stop_polling", Qt.QueuedConnection)
             return
+        self._polling = False
         if self._poll_timer is not None:
             self._poll_timer.stop()
 
     @Slot()
     def _poll_tick(self) -> None:
-        if self._stopping.is_set() or self._cleaned:
+        if not self._polling or self._stopping.is_set() or self._cleaned:
             return
-        with self._state_lock:
-            if self._busy or self._batch_running:
-                return
+        try:
+            with self._state_lock:
+                if self._busy or self._batch_running:
+                    return
 
-        def act() -> None:
-            lcr = self._ensure()
-            self._emit(self.reading_ready, lcr.measure())
+            def act() -> None:
+                lcr = self._ensure()
+                self._emit(self.reading_ready, lcr.measure())
 
-        self._run(act, busy=False)
+            self._run(act, busy=False)
+        finally:
+            if self._polling and not self._stopping.is_set() and not self._cleaned and self._poll_timer is not None:
+                self._poll_timer.start(self._poll_interval_ms)
 
     @Slot()
     def ask_release(self) -> None:

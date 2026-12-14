@@ -316,6 +316,11 @@ class MainWindow(QMainWindow):
         self.meters_page.batch_saved.connect(self.report_tab.on_lcr_saved)
         self.meters_page.message.connect(self.show_message)
         self.meters_page.selected.connect(lambda _ident: self._on_instrument_changed())
+        self.meters_page.scope_selected.connect(self._show_hantek)
+        if hasattr(worker, "set_meter_live"):
+            self.meters_page.scope_live_requested.connect(worker.set_meter_live)
+        if hasattr(worker, "captured"):
+            worker.captured.connect(self._on_hantek_captured)
         self.meters_page.settings_changed.connect(self.instruments_page.refresh_bench)
         self.meters_page.panel_leaving.connect(self.instruments_page.bench_page.instrument_leaving)
         self.meters_page.panel_closing.connect(self.instruments_page.bench_page.instrument_closing)
@@ -550,6 +555,14 @@ class MainWindow(QMainWindow):
         if page is self.analyse_tab:
             return page.view
         return self.capture_tab.view
+
+    def _on_hantek_captured(self, cap, settings, _live: bool = False) -> None:
+        self.meters_page.update_hantek_capture(cap, settings)
+
+    def _show_hantek(self) -> None:
+        """Jump from a Hantek watch-deck tile in Meters to Waveforms -> Hantek DSO2D15."""
+        self.tabs.setCurrentWidget(self.instruments_page)
+        self.instruments_page.select(HANTEK.id)
 
     def _show_meter(self, ident: str) -> None:
         """Jump from a BenchView meter lane directly to that meter in the Meters tab."""

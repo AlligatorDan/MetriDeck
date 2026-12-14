@@ -6,19 +6,23 @@ per-model reading definitions for Fluke ScopeMeters and OpenLCR bridges.
 """
 from __future__ import annotations
 
+import json
 import math
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMenu,
     QPushButton,
@@ -31,10 +35,10 @@ from PySide6.QtWidgets import (
 
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.models import MODELS
-from ..instruments.registry import InstrumentConfig
+from ..instruments.registry import HANTEK, InstrumentConfig
 from ..units import format_eng
 from . import colours
-from .status import instrument_view
+from .status import instrument_view, view as scope_status_view
 
 PRESETS: tuple[tuple[str, str], ...] = (
     ("overview", "All Meters (Overview)"),
@@ -53,6 +57,32 @@ _SI_BASE_UNITS: dict[str, str] = {
     "V": "V",
     "A": "A",
     "Hz": "Hz",
+    "s": "s",
+}
+
+_HANTEK_METRICS: list[tuple[str, str, str, str]] = [
+    ("vrms", "RMS (Vrms)", "Vrms", "V"),
+    ("vpp", "Peak-to-Peak (Vpp)", "Vpp", "V"),
+    ("vavg", "Average (Vavg)", "Vavg", "V"),
+    ("vmax", "Maximum (Vmax)", "Vmax", "V"),
+    ("vmin", "Minimum (Vmin)", "Vmin", "V"),
+    ("freq", "Frequency", "Freq", "Hz"),
+    ("period", "Period", "Period", "s"),
+    ("duty", "Duty Cycle", "Duty", "%"),
+    ("rise", "Rise Time", "Rise", "s"),
+    ("fall", "Fall Time", "Fall", "s"),
+]
+
+_HANTEK_READINGS: list[tuple[str, str]] = [
+    (f"ch{ch}.{key}", f"CH{ch} {label}")
+    for ch in (1, 2)
+    for key, label, _short, _unit in _HANTEK_METRICS
+]
+
+_HANTEK_UNITS: dict[str, str] = {
+    f"ch{ch}.{key}": unit
+    for ch in (1, 2)
+    for key, _label, _short, unit in _HANTEK_METRICS
 }
 
 _FLUKE_120_READINGS: list[tuple[str, str]] = [
@@ -78,14 +108,24 @@ _SHORT_TITLES: dict[str, str] = {
     "secondary": "Secondary",
     "z": "|Z|",
     "theta": "θ",
+    **{
+        f"ch{ch}.{key}": f"CH{ch} {short}"
+        for ch in (1, 2)
+        for key, _label, short, _unit in _HANTEK_METRICS
+    },
 }
 
+_LAYOUT_DATA_PREFIX = "layout:"
 DECK_MAX_HEIGHT = 270
 _MISSING = "–"
 
 
 def _is_meter_model(model: str) -> bool:
     return model in PROFILES or model == "openlcr"
+
+
+def _is_tile_source_model(model: str) -> bool:
+    return _is_meter_model(model) or model == HANTEK.model
 
 
 def format_reading_value(value: float | None, unit: str | None = None, *, digits: int = 4) -> str:
@@ -147,10 +187,12 @@ class MeterTileConfig:
 
 
 def available_readings_for(config: InstrumentConfig) -> list[tuple[str, str]]:
-    """Return `(reading_key, human_label)` choices for a configured meter."""
+    """Return `(reading_key, human_label)` choices for a meter or Hantek oscilloscope tile source."""
     desc = MODELS.get(config.model)
-    if desc is None or not _is_meter_model(config.model):
+    if desc is None or not _is_tile_source_model(config.model):
         return []
+    if config.model == HANTEK.model:
+        return list(_HANTEK_READINGS)
     if config.model == "openlcr":
         return list(_OPENLCR_READINGS)
     if "A.main" in desc.readings:
@@ -185,12 +227,47 @@ def _tile_title(tile_cfg: MeterTileConfig, configs: Mapping[str, InstrumentConfi
     if tile_cfg.label:
         return tile_cfg.label
     config = configs.get(tile_cfg.instrument)
+    if config is None and tile_cfg.instrument == HANTEK.id:
+        config = HANTEK
     if config is not None and config.model in MODELS:
         meter_name = MODELS[config.model].display_name
     else:
         meter_name = tile_cfg.instrument
     short = _SHORT_TITLES.get(tile_cfg.reading, tile_cfg.reading)
     return f"{meter_name} · {short}"
+
+
+def _trace_metric(trace: object, metric: str) -> float | None:
+    if trace is None:
+        return None
+    fn_name = {
+        "vrms": "rms",
+        "vpp": "vpp",
+        "vavg": "mean",
+        "vmax": "vmax",
+        "vmin": "vmin",
+        "freq": "freq",
+        "period": "period",
+        "duty": "duty",
+        "rise": "rise_time",
+        "fall": "fall_time",
+    }.get(metric)
+    if fn_name is None:
+        return None
+    fn = getattr(trace, fn_name, None)
+    if fn is None:
+        return None
+    try:
+        val = fn()
+    except Exception:  # noqa: BLE001 - unusable/flat trace returns None cleanly
+        return None
+    if val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
 
 
 class SparklineWidget(QWidget):
@@ -641,6 +718,7 @@ class MeterWatchDeck(QWidget):
     add_meter_requested = Signal()
     capture_all_requested = Signal()
     collapsed_changed = Signal(bool)
+    layout_recalled = Signal()
     layout_changed = Signal(dict)
 
     def __init__(
@@ -658,6 +736,8 @@ class MeterWatchDeck(QWidget):
         self._collapsed = False
         self._saved_height: int | None = None
         self._row_heights: dict[int, int] = {}
+        self._saved_layouts: dict[str, dict[str, Any]] = {}
+        self._active_layout: str | None = None
         self._dark = True
         self._active_instrument: str | None = None
         self._status: dict | None = None
@@ -684,6 +764,12 @@ class MeterWatchDeck(QWidget):
         self.add_tile_button = QPushButton("+ Add tile")
         self.add_tile_button.setMenu(self._add_tile_menu)
 
+        self._layouts_menu = QMenu(self)
+        self._layouts_menu.aboutToShow.connect(self._rebuild_layouts_menu)
+        self.layouts_button = QPushButton("Layouts")
+        self.layouts_button.setToolTip("Save, recall, delete, import, or export named watch-deck tile layouts")
+        self.layouts_button.setMenu(self._layouts_menu)
+
         self.reset_stats_button = QPushButton("Reset stats")
         self.reset_stats_button.setToolTip("Reset min / avg / max and sparkline history for all watch-deck tiles")
 
@@ -706,6 +792,7 @@ class MeterWatchDeck(QWidget):
         toolbar.addWidget(self.preset_combo)
         toolbar.addWidget(self.columns_combo)
         toolbar.addWidget(self.add_tile_button)
+        toolbar.addWidget(self.layouts_button)
         toolbar.addStretch(1)
         toolbar.addWidget(self.reset_stats_button)
         toolbar.addWidget(self.live_all_button)
@@ -856,13 +943,19 @@ class MeterWatchDeck(QWidget):
         return min(max(count, 1), 3)
 
     # ---- instruments & layout management ---------------------------------------------------------
+    def _known_tile_sources(self) -> dict[str, InstrumentConfig]:
+        sources = {HANTEK.id: HANTEK}
+        sources.update(self._configs)
+        return sources
+
     def set_instruments(self, configs: list[InstrumentConfig]) -> None:
         meters = [c for c in configs if c.model in MODELS and _is_meter_model(c.model)]
         self._configs_list = list(meters)
         self._configs = {c.id: c for c in meters}
+        known = self._known_tile_sources()
 
         if self._preset == "custom":
-            self._tiles = [t for t in self._tiles if t.instrument in self._configs]
+            self._tiles = [t for t in self._tiles if t.instrument in known]
         else:
             self._tiles = default_tiles_for(self._configs_list, self._preset)
 
@@ -872,6 +965,7 @@ class MeterWatchDeck(QWidget):
     def set_preset(self, preset_key: str) -> None:
         key = preset_key if preset_key in _PRESET_KEYS else "overview"
         self._preset = key
+        self._active_layout = None
         if key != "custom":
             self._tiles = default_tiles_for(self._configs_list, key)
         self._sync_toolbar_controls()
@@ -897,6 +991,7 @@ class MeterWatchDeck(QWidget):
     def add_tile(self, tile_cfg: MeterTileConfig) -> None:
         self._tiles.append(tile_cfg)
         self._preset = "custom"
+        self._active_layout = None
         self._sync_toolbar_controls()
         self._rebuild_tiles()
         self.layout_changed.emit(self.export_state())
@@ -907,6 +1002,7 @@ class MeterWatchDeck(QWidget):
             return
         self._tiles.pop(idx)
         self._preset = "custom"
+        self._active_layout = None
         self._sync_toolbar_controls()
         self._rebuild_tiles()
         self.layout_changed.emit(self.export_state())
@@ -921,9 +1017,141 @@ class MeterWatchDeck(QWidget):
         item = self._tiles.pop(idx)
         self._tiles.insert(new_idx, item)
         self._preset = "custom"
+        self._active_layout = None
         self._sync_toolbar_controls()
         self._rebuild_tiles()
         self.layout_changed.emit(self.export_state())
+
+    # ---- named saved layouts ---------------------------------------------------------------------
+    def saved_layout_names(self) -> list[str]:
+        return sorted(self._saved_layouts)
+
+    def active_layout_name(self) -> str | None:
+        return self._active_layout if self._active_layout in self._saved_layouts else None
+
+    def _snapshot_layout_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "preset": "custom",
+            "columns": self._columns,
+            "tiles": [tile.to_dict() for tile in self._tiles],
+        }
+        if self._saved_height is not None:
+            payload["height"] = int(self._saved_height)
+        if self._row_heights:
+            payload["row_heights"] = {str(r): int(h) for r, h in sorted(self._row_heights.items())}
+        return payload
+
+    @staticmethod
+    def _sanitize_layout_payload(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+        raw_tiles = raw.get("tiles")
+        if not isinstance(raw_tiles, list):
+            return None
+        tiles: list[dict[str, str]] = []
+        for entry in raw_tiles:
+            if isinstance(entry, Mapping):
+                try:
+                    tiles.append(MeterTileConfig.from_dict(entry).to_dict())
+                except ValueError:
+                    continue
+        cols_raw = raw.get("columns", "auto")
+        if isinstance(cols_raw, str) and cols_raw.strip().lower() == "auto":
+            cols: str | int = "auto"
+        else:
+            try:
+                num = int(cols_raw)
+                cols = num if num in (1, 2, 3, 4) else "auto"
+            except (TypeError, ValueError):
+                cols = "auto"
+        out: dict[str, Any] = {"preset": "custom", "columns": cols, "tiles": tiles}
+        raw_h = raw.get("height")
+        try:
+            parsed_h = int(raw_h) if raw_h is not None else None
+        except (TypeError, ValueError):
+            parsed_h = None
+        if parsed_h is not None and parsed_h >= 60:
+            out["height"] = parsed_h
+        raw_rows = raw.get("row_heights")
+        if isinstance(raw_rows, Mapping):
+            rows_clean: dict[str, int] = {}
+            for k, v in raw_rows.items():
+                try:
+                    r_idx, h_val = int(k), int(v)
+                except (TypeError, ValueError):
+                    continue
+                if r_idx >= 0 and MIN_ROW_HEIGHT <= h_val <= MAX_ROW_HEIGHT:
+                    rows_clean[str(r_idx)] = h_val
+            if rows_clean:
+                out["row_heights"] = rows_clean
+        return out
+
+    def save_layout(self, name: str) -> None:
+        clean = str(name or "").strip()
+        if not clean:
+            raise ValueError("layout name cannot be empty")
+        self._saved_layouts[clean] = self._snapshot_layout_payload()
+        self._active_layout = clean
+        self._sync_toolbar_controls()
+        self.layout_changed.emit(self.export_state())
+
+    def recall_layout(self, name: str) -> bool:
+        payload = self._saved_layouts.get(name)
+        if payload is None:
+            return False
+        self._preset = "custom"
+        self._active_layout = name
+        self._columns = payload.get("columns", "auto")
+        self._saved_height = payload.get("height")
+        raw_rows = payload.get("row_heights") or {}
+        self._row_heights = {int(k): int(v) for k, v in raw_rows.items()}
+        known = self._known_tile_sources()
+        parsed: list[MeterTileConfig] = []
+        for entry in payload.get("tiles", []):
+            try:
+                tile = MeterTileConfig.from_dict(entry)
+            except ValueError:
+                continue
+            if tile.instrument in known or not self._configs:
+                parsed.append(tile)
+        self._tiles = parsed
+        self._sync_toolbar_controls()
+        self._rebuild_tiles()
+        self.layout_recalled.emit()
+        self.layout_changed.emit(self.export_state())
+        return True
+
+    def delete_layout(self, name: str) -> bool:
+        if name not in self._saved_layouts:
+            return False
+        del self._saved_layouts[name]
+        if self._active_layout == name:
+            self._active_layout = None
+        self._sync_toolbar_controls()
+        self.layout_changed.emit(self.export_state())
+        return True
+
+    def export_layout_file(self, path: str | Path, *, name: str | None = None) -> Path:
+        out = Path(path)
+        payload = dict(self._snapshot_layout_payload())
+        if name:
+            payload["name"] = str(name).strip()
+        elif self._active_layout:
+            payload["name"] = self._active_layout
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return out
+
+    def import_layout_file(self, path: str | Path, *, name: str | None = None) -> str:
+        src = Path(path)
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError("layout file must contain a JSON object")
+        cleaned = self._sanitize_layout_payload(raw)
+        if cleaned is None:
+            raise ValueError("layout file does not contain a valid tile list")
+        layout_name = str(name or raw.get("name") or src.stem).strip() or "Imported layout"
+        self._saved_layouts[layout_name] = cleaned
+        self.recall_layout(layout_name)
+        return layout_name
 
     def set_collapsed(self, collapsed: bool) -> None:
         want = bool(collapsed)
@@ -952,6 +1180,10 @@ class MeterWatchDeck(QWidget):
             state["height"] = self._saved_height
         if self._row_heights:
             state["row_heights"] = {str(r): int(h) for r, h in sorted(self._row_heights.items())}
+        if self._saved_layouts:
+            state["saved_layouts"] = {k: dict(v) for k, v in sorted(self._saved_layouts.items())}
+        if self._active_layout in self._saved_layouts:
+            state["active_layout"] = self._active_layout
         return state
 
     def load_state(self, state: Mapping[str, Any] | None) -> None:
@@ -988,6 +1220,19 @@ class MeterWatchDeck(QWidget):
                 if r_idx >= 0 and MIN_ROW_HEIGHT <= h_val <= MAX_ROW_HEIGHT:
                     parsed_rows[r_idx] = h_val
         self._row_heights = parsed_rows
+
+        parsed_layouts: dict[str, dict[str, Any]] = {}
+        raw_layouts = data.get("saved_layouts")
+        if isinstance(raw_layouts, Mapping):
+            for lname, lpayload in raw_layouts.items():
+                clean_name = str(lname or "").strip()
+                if clean_name and isinstance(lpayload, Mapping):
+                    cleaned = self._sanitize_layout_payload(lpayload)
+                    if cleaned is not None:
+                        parsed_layouts[clean_name] = cleaned
+        self._saved_layouts = parsed_layouts
+        active_name = data.get("active_layout")
+        self._active_layout = str(active_name) if isinstance(active_name, str) and active_name in parsed_layouts else None
 
         raw_tiles = data.get("tiles")
         if self._preset == "custom" and isinstance(raw_tiles, list):
@@ -1075,6 +1320,48 @@ class MeterWatchDeck(QWidget):
             elif key == "theta":
                 widget.update_reading(theta_deg, unit="°", badge=badge, secondary="Phase θ")
 
+    def update_hantek_capture(
+        self,
+        capture: object,
+        settings: Mapping[str, object] | None = None,
+        *,
+        instrument_id: str = HANTEK.id,
+    ) -> None:
+        """Compute and push Hantek oscilloscope scalar metrics (Vrms, Vpp, Vavg, Duty, Freq, ...) to watch tiles."""
+        if capture is None:
+            return
+        traces = getattr(capture, "traces", None) or {}
+        tb_label = ""
+        if isinstance(settings, Mapping):
+            raw_tb = settings.get(":TIMebase:SCALe")
+            if raw_tb is not None:
+                try:
+                    tb_label = f"{format_eng(float(raw_tb), 's', 3)}/div"
+                except (TypeError, ValueError):
+                    tb_label = ""
+
+        for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
+            if tile_cfg.instrument != instrument_id:
+                continue
+            ch_part, dot, metric = tile_cfg.reading.partition(".")
+            if not dot or not ch_part.startswith("ch") or not ch_part[2:].isdigit():
+                continue
+            ch_num = int(ch_part[2:])
+            trace = traces.get(ch_num)
+            unit = _HANTEK_UNITS.get(tile_cfg.reading, "V")
+            if trace is None:
+                widget.update_reading(None, unit=unit, badge=f"CH{ch_num} · OFF")
+                continue
+            val = _trace_metric(trace, metric)
+            clipped = bool(getattr(trace, "clipped", False))
+            if clipped:
+                badge = f"CH{ch_num} · CLIPPED"
+            elif tb_label:
+                badge = f"CH{ch_num} · {tb_label}"
+            else:
+                badge = f"CH{ch_num}"
+            widget.update_reading(val, unit=unit, badge=badge)
+
     def set_active_instrument(self, instrument_id: str | None) -> None:
         self._active_instrument = instrument_id
         for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
@@ -1085,6 +1372,10 @@ class MeterWatchDeck(QWidget):
         self._me_pid = me_pid
         instruments = (status or {}).get("instruments") or {}
         for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
+            if tile_cfg.instrument == HANTEK.id:
+                sv = scope_status_view(status, me_pid)
+                widget.set_status_color(sv.color, sv.text)
+                continue
             public = instruments.get(tile_cfg.instrument)
             if public is None:
                 widget.set_status_color("green" if status is None else "red", "" if status is None else "Not available")
@@ -1117,7 +1408,19 @@ class MeterWatchDeck(QWidget):
 
     def _sync_toolbar_controls(self) -> None:
         self.preset_combo.blockSignals(True)
-        idx = self.preset_combo.findData(self._preset)
+        self.preset_combo.clear()
+        for key, label in PRESETS:
+            self.preset_combo.addItem(label, key)
+        if self._saved_layouts:
+            self.preset_combo.insertSeparator(self.preset_combo.count())
+            for name in self.saved_layout_names():
+                self.preset_combo.addItem(f"Layout: {name}", f"{_LAYOUT_DATA_PREFIX}{name}")
+        target_data = (
+            f"{_LAYOUT_DATA_PREFIX}{self._active_layout}"
+            if self._active_layout in self._saved_layouts
+            else self._preset
+        )
+        idx = self.preset_combo.findData(target_data)
         if idx >= 0:
             self.preset_combo.setCurrentIndex(idx)
         self.preset_combo.blockSignals(False)
@@ -1135,10 +1438,6 @@ class MeterWatchDeck(QWidget):
 
     def _rebuild_add_tile_menu(self) -> None:
         self._add_tile_menu.clear()
-        if not self._configs_list:
-            empty = self._add_tile_menu.addAction("No meters configured")
-            empty.setEnabled(False)
-            return
         for config in self._configs_list:
             desc = MODELS.get(config.model)
             name = desc.display_name if desc is not None else config.id
@@ -1151,6 +1450,68 @@ class MeterWatchDeck(QWidget):
                         MeterTileConfig(instrument=ident, reading=rkey)
                     )
                 )
+
+        # Always offer the built-in Hantek oscilloscope's scalar measurements (CH1 / CH2) as watch tiles.
+        if self._configs_list:
+            self._add_tile_menu.addSeparator()
+        hantek_menu = self._add_tile_menu.addMenu(MODELS[HANTEK.model].display_name)
+        for ch in (1, 2):
+            ch_menu = hantek_menu.addMenu(f"CH{ch}")
+            for metric_key, label, _short, _unit in _HANTEK_METRICS:
+                rkey = f"ch{ch}.{metric_key}"
+                action = ch_menu.addAction(label)
+                action.triggered.connect(
+                    lambda _=False, key=rkey: self.add_tile(
+                        MeterTileConfig(instrument=HANTEK.id, reading=key)
+                    )
+                )
+
+    def _rebuild_layouts_menu(self) -> None:
+        self._layouts_menu.clear()
+        save_act = self._layouts_menu.addAction("Save layout as…")
+        save_act.triggered.connect(self._prompt_save_layout)
+
+        names = self.saved_layout_names()
+        recall_menu = self._layouts_menu.addMenu("Recall layout")
+        delete_menu = self._layouts_menu.addMenu("Delete layout")
+        if not names:
+            for menu in (recall_menu, delete_menu):
+                empty = menu.addAction("No saved layouts")
+                empty.setEnabled(False)
+        else:
+            for name in names:
+                act = recall_menu.addAction(name)
+                act.setCheckable(True)
+                act.setChecked(name == self._active_layout)
+                act.triggered.connect(lambda _=False, n=name: self.recall_layout(n))
+                del_act = delete_menu.addAction(name)
+                del_act.triggered.connect(lambda _=False, n=name: self.delete_layout(n))
+
+        self._layouts_menu.addSeparator()
+        export_act = self._layouts_menu.addAction("Export layout to file…")
+        export_act.triggered.connect(self._prompt_export_layout)
+        import_act = self._layouts_menu.addAction("Import layout from file…")
+        import_act.triggered.connect(self._prompt_import_layout)
+
+    def _prompt_save_layout(self) -> None:
+        default_name = self._active_layout or "Bench layout"
+        name, ok = QInputDialog.getText(self, "Save tile layout", "Layout name:", text=default_name)
+        if ok and name.strip():
+            self.save_layout(name.strip())
+
+    def _prompt_export_layout(self) -> None:
+        suggested = f"{self._active_layout or 'metrideck-layout'}.json"
+        path, _f = QFileDialog.getSaveFileName(self, "Export tile layout", suggested, "Layout JSON (*.json)")
+        if path:
+            self.export_layout_file(path)
+
+    def _prompt_import_layout(self) -> None:
+        path, _f = QFileDialog.getOpenFileName(self, "Import tile layout", "", "Layout JSON (*.json)")
+        if path:
+            try:
+                self.import_layout_file(path)
+            except (OSError, ValueError):
+                pass
 
     def _rebuild_tiles(self) -> None:
         while self._grid.count():
@@ -1238,7 +1599,11 @@ class MeterWatchDeck(QWidget):
 
     def _on_preset_combo(self, _index: int) -> None:
         key = self.preset_combo.currentData()
-        if isinstance(key, str):
+        if not isinstance(key, str):
+            return
+        if key.startswith(_LAYOUT_DATA_PREFIX):
+            self.recall_layout(key[len(_LAYOUT_DATA_PREFIX):])
+        else:
             self.set_preset(key)
 
     def _on_columns_combo(self, _index: int) -> None:

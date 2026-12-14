@@ -7,6 +7,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -29,6 +30,7 @@ from metrideck.desk.openlcr_panel import OpenLcrPanel  # noqa: E402
 from metrideck.desk.openlcr_worker import OpenLcrWorker  # noqa: E402
 from metrideck.desk.report_tab import ReportTab  # noqa: E402
 from metrideck.instruments.fluke import sim199c  # noqa: E402
+from metrideck.waveform import Capture, Trace  # noqa: E402
 from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
 from metrideck.instruments.openlcr import (  # noqa: E402
     BatchSpec,
@@ -455,3 +457,122 @@ def test_watch_deck_multi_row_adjustable_row_heights_and_reset_stats(qtbot, tmp_
     deck.reset_stats_button.click()
     assert all(t.sparkline.min_val is None and t.sparkline.max_val is None for t in tiles)
     assert all("min – · avg – · max –" in t.stats_label.text() for t in tiles)
+
+
+def test_hantek_watch_deck_tiles_live_all_and_saved_layouts(qtbot, tmp_path):
+    from metrideck.desk.meter_deck import MeterTileConfig
+    from metrideck.desk.meters_page import MetersPage
+    from .test_fluke_panel import StubFlukeWorker
+
+    cfg_path = tmp_path / "metrideck.json"
+    cfg = DeskConfig(path=cfg_path, captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    lib = Library(cfg.captures_dir)
+    fluke_cfg = InstrumentConfig("fluke123", "fluke123", "COM8")
+    lcr_cfg = InstrumentConfig("openlcr", "openlcr", "COM7")
+
+    page = MetersPage(
+        lib,
+        cfg,
+        lambda c: StubFlukeWorker(c.id),
+        lambda c: OpenLcrWorker(c, connect_fn=lambda: OpenLCR(FakeLCRLink())).start(),
+        logs_dir=cfg.logs_dir,
+    )
+    qtbot.addWidget(page)
+    try:
+        page.set_instruments([fluke_cfg, lcr_cfg])
+        # ADR-001: Hantek never becomes a panel in MetersPage, yet its scalar measurements work as watch tiles
+        assert HANTEK.id not in page.panels
+
+        page.deck.set_preset("custom")
+        for existing in list(page.deck.tiles()):
+            page.deck.remove_tile(existing)
+        for key in ("ch1.vrms", "ch1.vpp", "ch1.vavg", "ch1.duty", "ch1.freq"):
+            page.deck.add_tile(MeterTileConfig(HANTEK.id, key))
+        page.deck.add_tile(MeterTileConfig("fluke123", "A.main"))
+        page.deck.set_columns(3)
+        page.deck.set_row_height(0, 185)
+        page.deck.set_row_height(1, 145)
+
+        # Feed a real square-wave capture -> Hantek tiles compute Vrms, Vpp, Vavg, Duty, Freq
+        t = np.arange(4000) / 1e6
+        sq = np.where((t * 1000.0) % 1.0 < 0.25, 4.0, 0.0)
+        cap = Capture({1: Trace(1, sq, 1e6, 2.0, 0.0)}, triggered=True)
+        page.update_hantek_capture(cap, {":TIMebase:SCALe": "500e-6"})
+        by_key = {tile.config.reading: tile for tile in page.deck.tile_widgets()}
+        assert "2 V" in by_key["ch1.vrms"].value_label.text()
+        assert "4 V" in by_key["ch1.vpp"].value_label.text()
+        assert "1 V" in by_key["ch1.vavg"].value_label.text()
+        assert "25 %" in by_key["ch1.duty"].value_label.text()
+        assert "1 kHz" in by_key["ch1.freq"].value_label.text()
+
+        # Clicking a Hantek tile requests switching to Waveforms -> Hantek (no duplicate panel in Meters)
+        scope_clicks: list[bool] = []
+        page.scope_selected.connect(lambda: scope_clicks.append(True))
+        by_key["ch1.vrms"].activated.emit(HANTEK.id)
+        assert scope_clicks == [True]
+
+        # Live All toggles Hantek live polling on/off alongside meters when Hantek tiles are present
+        scope_live_events: list[bool] = []
+        page.scope_live_requested.connect(scope_live_events.append)
+        page.start_live_all()
+        assert scope_live_events == [True]
+        page.stop_live_all()
+        assert scope_live_events == [True, False]
+
+        # Save named layout, switch away to Overview, then recall and verify exact restoration + persistence
+        page.deck.save_layout("Power Rail Check")
+        assert page.deck.saved_layout_names() == ["Power Rail Check"]
+        assert page.deck.active_layout_name() == "Power Rail Check"
+
+        page.deck.set_preset("overview")
+        assert len(page.deck.tiles()) == 2
+        assert page.deck.active_layout_name() is None
+
+        assert page.deck.recall_layout("Power Rail Check") is True
+        assert len(page.deck.tiles()) == 6
+        assert page.deck.columns() == 3
+        assert page.deck.row_height(0) == 185
+        assert page.deck.row_height(1) == 145
+        assert page.deck.active_layout_name() == "Power Rail Check"
+
+        # Persists cleanly across DeskConfig reload and JSON export/import
+        reloaded = DeskConfig.load(cfg_path)
+        assert "Power Rail Check" in reloaded.meter_deck.get("saved_layouts", {})
+        export_path = tmp_path / "rail_layout.json"
+        page.deck.export_layout_file(export_path)
+        assert page.deck.delete_layout("Power Rail Check") is True
+        assert page.deck.saved_layout_names() == []
+        imported_name = page.deck.import_layout_file(export_path)
+        assert imported_name == "Power Rail Check"
+        assert len(page.deck.tiles()) == 6
+        assert page.deck.row_height(0) == 185
+    finally:
+        page.shutdown()
+
+
+def test_fluke_and_openlcr_poll_readings_start_immediately_in_parallel(qtbot):
+    """Live All fires initial reads immediately on each worker's own thread (no 1.0s/0.5s stagger)."""
+    fluke_cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")
+    lcr_cfg = InstrumentConfig("openlcr", "openlcr", "COM7")
+    meter = FlukeScopeMeter(sim199c.fake_link(mode="scope"))
+    fluke_worker = FlukeWorker(
+        fluke_cfg,
+        connect=lambda *a, **kw: meter,
+    ).start()
+    lcr_worker = OpenLcrWorker(lcr_cfg, connect_fn=lambda: OpenLCR(FakeLCRLink())).start()
+    fluke_got: list[dict] = []
+    lcr_got: list[object] = []
+    fluke_worker.readings.connect(fluke_got.append)
+    lcr_worker.reading_ready.connect(lcr_got.append)
+    try:
+        from PySide6.QtCore import Q_ARG, QMetaObject
+        # Even with a long 10s interval, both emit their first reading immediately at t = 0 in parallel!
+        QMetaObject.invokeMethod(fluke_worker, "poll_readings", Qt.QueuedConnection, Q_ARG(float, 10.0))
+        lcr_worker.poll_readings(10.0)
+        qtbot.waitUntil(lambda: bool(fluke_got) and bool(lcr_got), timeout=3000)
+    finally:
+        QMetaObject.invokeMethod(fluke_worker, "stop_polling", Qt.QueuedConnection)
+        lcr_worker.stop_polling()
+        fluke_worker.shutdown(5.0)
+        lcr_worker.shutdown(5.0)
