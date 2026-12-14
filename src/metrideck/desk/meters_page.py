@@ -123,6 +123,8 @@ class MetersPage(QWidget):
         self._fluke_held: dict[str, bool] = {}
         self._fluke_settings: dict[str, dict[str, str]] = {}
         self._fluke_slots: dict[str, dict[str, tuple[str, str] | None]] = {}
+        self._conflicted: set[str] = set()
+        self._resolved_pending: set[str] = set()
         self._last_hantek: tuple[object, dict | None] | None = None
         self._last_openlcr: dict[str, object] = {}
         self._live_all = False
@@ -615,6 +617,21 @@ class MetersPage(QWidget):
             self.message.emit(messages[0])
         if not self._applying_splitter and self.deck.saved_height() is None:
             self._apply_deck_splitter_height()
+        conflicted = {ident for ident in self._configs if self.deck.has_conflict_for(ident)}
+        resolved = self._conflicted - conflicted
+        self._conflicted = conflicted
+        if resolved:
+            # A conflict blocks every write to its meter, so once it clears (a tile removed, or one switched
+            # to a reading the meter can show alongside the rest) the meter still needs setting up. A tile
+            # pick or layout recall that cleared it sets the meter up itself, dropping it from this set first.
+            self._resolved_pending |= resolved
+            QTimer.singleShot(0, self, self._configure_resolved)
+
+    def _configure_resolved(self) -> None:
+        pending, self._resolved_pending = self._resolved_pending, set()
+        for ident in sorted(pending):
+            if ident in self._configs and not self.deck.has_conflict_for(ident):
+                self._configure_scope_meter_tiles_for(ident)
 
     def _on_tile_measurement_selected(self, tile_cfg: MeterTileConfig) -> None:
         ident = tile_cfg.instrument
@@ -647,6 +664,7 @@ class MetersPage(QWidget):
                     self._configure_scope_meter_tiles_for(tile.instrument)
 
     def _configure_scope_meter_tiles_for(self, ident: str, *, focus: MeterTileConfig | None = None) -> None:
+        self._resolved_pending.discard(ident)       # set up here, so not again when a cleared conflict is
         cfg = self._configs.get(ident)
         panel = self.panels.get(ident)
         if cfg is None or panel is None or cfg.model not in PROFILES:

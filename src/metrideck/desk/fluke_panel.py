@@ -573,7 +573,12 @@ class FlukePanel(QWidget):
         self.meter_view.setVisible(not want)
 
     def _build_meter_view(self) -> QWidget:
-        """High-visibility live digital readout pane shown by default in the Meters tab."""
+        """High-visibility live digital readout pane shown by default in the Meters tab.
+
+        It scrolls rather than squashes: the Meters workbench can be dragged short (its stack ignores its
+        panels' minimum heights so the watch deck above can grow), and a plain layout then compresses the
+        readout cards below their contents, clipping the large values. In a scroll area the cards keep their
+        full height and the pane scrolls; with room to spare it still fills the column."""
         container = QWidget()
         container.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         outer = QVBoxLayout(container)
@@ -649,7 +654,13 @@ class FlukePanel(QWidget):
         self._meter_hint_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         outer.addWidget(self._meter_hint_label)
         outer.addStretch(1)
-        return container
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setWidget(container)
+        return scroll
 
     def _paint_meter_view(self) -> None:
         if not hasattr(self, "_meter_cards"):

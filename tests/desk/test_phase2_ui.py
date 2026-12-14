@@ -820,7 +820,8 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
         until(qtbot, lambda: decode_reading_slots_199c(link199._port.setup)["R2"] == ("B", "V AC"), timeout=10000)
         assert decode_199c(link199._port.setup).get("B") == "on"
 
-        # 6. Fluke 199C >2 simultaneous measurements conflict is validated clearly
+        # 6. Fluke 199C >2 simultaneous measurements conflict is validated clearly, as that alone: moving a
+        # tile between R1 and R2 cannot fix it, so the slot clash it also causes is not reported
         msgs, bad = validate_deck_tiles(
             [
                 MeterTileConfig("fluke199c", "R1", measurement="A · V rms"),
@@ -830,8 +831,20 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
             {"fluke199c": f199_cfg},
         )
         assert bad == {0, 1, 2}
-        assert any("Display R2 can only show one measurement" in m for m in msgs)
-        assert any("at most 2 simultaneous reading slots" in m for m in msgs)
+        assert len(msgs) == 1
+        assert "at most 2 different readings at once (Display R1 and R2)" in msgs[0]
+        assert "ask for 3: A · V rms, A · Hz, B · V AC" in msgs[0]
+        # Two readings sharing one slot is a slot clash, and says which slot to move one to
+        msgs, bad = validate_deck_tiles(
+            [
+                MeterTileConfig("fluke199c", "R2", measurement="A · Hz"),
+                MeterTileConfig("fluke199c", "R2", measurement="B · V AC"),
+            ],
+            {"fluke199c": f199_cfg},
+        )
+        assert bad == {0, 1}
+        assert msgs and "Display R2 can only show one measurement" in msgs[0]
+        assert "Display R1" in msgs[0]
     finally:
         page.shutdown()
 
@@ -1001,3 +1014,225 @@ def test_deck_collapse_button_says_hide_and_show_tiles(qtbot):
     assert deck.collapse_button.text() == "Show Tiles"
     deck.collapse_button.click()
     assert deck.collapse_button.text() == "Hide Tiles"
+
+
+# ---- Light theme, short Fluke readout, 199C readings the meter is not showing ----------------------------
+
+def test_light_theme_is_light_even_when_the_os_is_dark(qtbot, monkeypatch):
+    """Fusion's standard palette follows the OS colour scheme, so on a dark Windows desktop "light" used to
+    come out dark. Switching themes sets the scheme itself and an explicit palette, both ways."""
+    from PySide6.QtGui import QPalette
+    from PySide6.QtWidgets import QApplication
+
+    from PySide6.QtGui import QColor
+
+    from metrideck.service.theme import apply_dark, apply_light
+
+    app = QApplication.instance()
+    before = app.palette()
+
+    class DarkDesktopStyle:
+        """What Fusion reports as its standard palette on a dark Windows desktop (offscreen Qt has no OS
+        colour scheme to follow): #323232 windows, #242424 fields, #f0f0f0 text."""
+        @staticmethod
+        def standardPalette() -> QPalette:
+            p = QPalette(QColor("#323232"))
+            for role, colour in ((QPalette.Base, "#242424"), (QPalette.Text, "#f0f0f0"),
+                                 (QPalette.WindowText, "#f0f0f0"), (QPalette.ButtonText, "#f0f0f0")):
+                p.setColor(role, QColor(colour))
+            return p
+
+    monkeypatch.setattr(QApplication, "style", staticmethod(lambda: DarkDesktopStyle()))
+    try:
+        apply_dark(app)
+        dark = app.palette()
+        assert dark.color(QPalette.Window).lightness() < 80
+        assert dark.color(QPalette.WindowText).lightness() > 200
+
+        apply_light(app)
+        light = app.palette()
+        assert light.color(QPalette.Window).name() == "#efefef"
+        assert light.color(QPalette.Base).name() == "#ffffff"
+        assert light.color(QPalette.Text).name() == "#000000"
+        assert light.color(QPalette.Mid).lightness() > 150      # bevels and frames too, not just the window
+        assert light.color(QPalette.Disabled, QPalette.Text).lightness() > light.color(QPalette.Text).lightness()
+
+        apply_dark(app)
+        assert app.palette().color(QPalette.Window).name() == dark.color(QPalette.Window).name()
+        assert app.palette().color(QPalette.Base).lightness() < 60
+    finally:
+        app.setPalette(before)
+
+
+def test_fluke123_meter_readout_scrolls_instead_of_squashing_when_the_workbench_is_short(qtbot, tmp_path):
+    """The Meters workbench can be dragged short; the 123's channel cards keep their full height (the large
+    value is never clipped) inside a scrolling readout rather than being compressed."""
+    from PySide6.QtWidgets import QWidget
+
+    from metrideck.instruments.fluke.sim123 import fake_link as fake_link_123
+
+    meter = FlukeScopeMeter(fake_link_123())
+    cfg = InstrumentConfig("fluke123", "fluke123", "COM8")
+    worker = FlukeWorker(cfg, captures_dir=tmp_path, connect=lambda *a, **kw: meter).start()
+    host = QWidget()
+    qtbot.addWidget(host)
+    panel = FlukePanel(cfg, Library(tmp_path / "caps"), worker, parent=host, show_waveform=False)
+    try:
+        host.resize(1280, 300)
+        panel.setGeometry(0, 0, 1280, 300)      # shorter than the readout needs (as the splitter allows)
+        host.show()
+        qtbot.waitExposed(host)
+        assert panel.meter_view.isVisible()
+        assert panel.meter_view.verticalScrollBar().maximum() > 0
+        for key, parts in panel._meter_cards.items():
+            for part in ("frame", "value"):
+                widget = parts[part]
+                assert widget.height() >= widget.minimumSizeHint().height(), (key, part)
+        # Hidden while the waveform view is up, as before
+        panel.set_waveform_visible(True)
+        assert panel.meter_view.isHidden()
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_plan_slots_199c_shares_readings_keeps_what_the_meter_shows_and_refuses_a_third():
+    from metrideck.desk.meter_deck import MeterTileConfig as Tile, plan_slots_199c
+
+    one = {"R1": ("A", "V rms"), "R2": None}
+    both = {"R1": ("A", "V rms"), "R2": ("B", "Hz")}
+    # A new reading goes to the display no "as configured" tile is watching
+    assert plan_slots_199c([Tile("f", "R1"), Tile("f", "R1", measurement="B · Hz")], "f", one) == {"B · Hz": "R2"}
+    # A tile that asks for a reading takes over the display it was showing
+    assert plan_slots_199c([Tile("f", "R1", measurement="A · V AC")], "f", one) == {"A · V AC": "R1"}
+    # A reading the meter already shows is used where it is: no write, and tiles asking for it share it
+    assert plan_slots_199c(
+        [Tile("f", "R1", measurement="A · V rms"), Tile("f", "R2", measurement="A · V rms")], "f", both
+    ) == {"A · V rms": "R1"}
+    assert plan_slots_199c([Tile("f", "R1", measurement="B · Hz")], "f", both) == {"B · Hz": "R2"}
+    # Changing one of two readings rewrites only that reading's display
+    assert plan_slots_199c(
+        [Tile("f", "R1", measurement="A · V AC"), Tile("f", "R2", measurement="B · Hz")], "f", both
+    ) == {"A · V AC": "R1", "B · Hz": "R2"}
+    # Other meters' tiles do not count; a third reading is more than the meter can show at once
+    assert plan_slots_199c([Tile("g", "R1", measurement="A · V AC")], "f", both) == {}
+    assert plan_slots_199c(
+        [
+            Tile("f", "R1", measurement="A · V rms"),
+            Tile("f", "R2", measurement="B · Hz"),
+            Tile("f", "R1", measurement="A · V AC"),
+        ],
+        "f",
+        both,
+    ) is None
+
+
+def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_explained(qtbot, tmp_path):
+    """A 199C tile names the reading it wants (either input, any kind), not a display slot: picking one the
+    meter is not showing sets the meter up, with R1/R2 chosen for it. A third different reading is more than
+    the meter shows at once, so the deck says so and leaves the meter alone until a tile goes."""
+    from PySide6.QtWidgets import QMenu
+
+    from metrideck.desk.meter_deck import MeterTileConfig
+    from metrideck.instruments.fluke.codec import edit_setup
+    from metrideck.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, decode_reading_slots_199c
+
+    link199 = sim199c.fake_link(mode="scope")           # AUTO on: the meter refuses every write at first
+    meter199 = FlukeScopeMeter(link199)
+    f199_cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")
+
+    def slots() -> dict:
+        return decode_reading_slots_199c(link199._port.setup)
+
+    def make_fluke(inst_cfg: InstrumentConfig) -> FlukeWorker:
+        return FlukeWorker(inst_cfg, captures_dir=tmp_path / "caps", connect=lambda *a, **kw: meter199).start()
+
+    def actions(menu: QMenu) -> dict:
+        return {a.text(): a for a in menu.actions()}
+
+    def submenu(menu: QMenu, title: str) -> QMenu:
+        # Found through Qt's children, never through a QAction: PySide can hand the wrapper it returns for
+        # an action's submenu ownership of a menu Qt also frees, and the second free corrupts the heap.
+        live = menu.actions()
+        return next(
+            m for m in menu.findChildren(QMenu, options=Qt.FindDirectChildrenOnly)
+            if m.menuAction() in live and m.title().startswith(title)
+        )
+
+    page, _cfg = _meters_page_with(qtbot, tmp_path, make_fluke)
+    try:
+        page.set_instruments([f199_cfg])
+        page.show()
+        assert slots() == {"R1": ("A", "V rms"), "R2": ("A", "Hz")}
+        deck = page.deck
+        tile = next(t for t in deck.tiles() if t.instrument == "fluke199c")
+
+        # The tile menu lists every reading on both inputs, not "Display R1 — Input A" slot menus
+        menu = QMenu()
+        deck._build_tile_reading_menu(tile, menu)
+        top = actions(menu)
+        assert {"Input A", "Input B", "Display R1 (as configured on meter)"} <= set(top)
+        assert not any("—" in text for text in top)
+        kinds_b = [a.text() for a in submenu(menu, "Input B").actions()]
+        assert kinds_b == ["V rms", "V AC", "V AC PWM", "V peak-to-peak", "Hz"]
+
+        # Picking B · Hz, which neither display shows, is refused while AUTO is on, and says why
+        next(a for a in submenu(menu, "Input B").actions() if a.text() == "Hz").trigger()
+        until(qtbot, lambda: AUTO_BLOCKER_MESSAGE in deck.notice_label.text(), timeout=10000)
+        assert slots() == {"R1": ("A", "V rms"), "R2": ("A", "Hz")}
+
+        # With AUTO off on the meter, picking the same reading again sets the meter up to show it
+        link199._port.setup = edit_setup(link199._port.setup, {115: b"\x00", 20: b"\x00\x00"})
+        tile = next(t for t in deck.tiles() if t.instrument == "fluke199c")
+        menu = QMenu()
+        deck._build_tile_reading_menu(tile, menu)
+        again = next(a for a in submenu(menu, "Input B").actions() if a.text() == "Hz")
+        assert again.isChecked()
+        again.trigger()
+        until(qtbot, lambda: ("B", "Hz") in slots().values(), timeout=10000)
+        until(qtbot, lambda: AUTO_BLOCKER_MESSAGE not in deck.notice_label.text(), timeout=5000)
+        assert deck.notice_frame.isHidden()
+        tile = next(t for t in deck.tiles() if t.instrument == "fluke199c")
+        assert tile.measurement == "B · Hz"
+        assert slots()[tile.reading] == ("B", "Hz")
+        assert not deck.has_conflict_for("fluke199c")
+
+        # "+ Add tile" offers readings too; the new one gets the other display
+        deck._rebuild_add_tile_menu()
+        input_a = submenu(submenu(deck._add_tile_menu, "Fluke 199C"), "Input A")
+        next(a for a in input_a.actions() if a.text().startswith("V peak-to-peak")).trigger()
+        until(qtbot, lambda: sorted(slots().values()) == [("A", "V peak-to-peak"), ("B", "Hz")], timeout=10000)
+        readings = {t.measurement: t.reading for t in deck.tiles() if t.instrument == "fluke199c"}
+        assert readings == {"B · Hz": tile.reading, "A · V peak-to-peak": "R2" if tile.reading == "R1" else "R1"}
+
+        # With both displays in use, the menus say so
+        deck.add_tile(MeterTileConfig("fluke199c", "R1"))
+        menu = QMenu()
+        deck._build_tile_reading_menu(deck.tiles()[-1], menu)
+        warning = next(text for text in actions(menu) if text.startswith("Both displays are in use"))
+        assert "B · Hz" in warning and "A · V peak-to-peak" in warning
+        deck.remove_tile(deck.tiles()[-1])
+
+        # A third different reading is refused clearly; the meter is not touched
+        before = slots()
+        third = deck.add_reading_tile_199c("fluke199c", "A · V AC")
+        assert deck.has_conflict_for("fluke199c")
+        assert not deck.notice_frame.isHidden()
+        notice = deck.notice_label.text()
+        assert "at most 2 different readings at once" in notice
+        assert "B · Hz" in notice and "A · V peak-to-peak" in notice and "A · V AC" in notice
+        assert "Remove a tile" in notice
+        qtbot.wait(500)
+        assert slots() == before
+
+        # Removing the B · Hz tile clears it: the remaining two readings are put on the meter
+        deck.remove_tile(next(t for t in deck.tiles() if t.measurement == "B · Hz"))
+        assert not deck.has_conflict_for("fluke199c")
+        assert deck.notice_frame.isHidden()
+        until(qtbot, lambda: sorted(slots().values()) == [("A", "V AC"), ("A", "V peak-to-peak")], timeout=10000)
+        placed = {t.measurement: t.reading for t in deck.tiles() if t.instrument == "fluke199c"}
+        assert slots()[placed["A · V AC"]] == ("A", "V AC")
+        assert slots()[placed["A · V peak-to-peak"]] == ("A", "V peak-to-peak")
+        assert third.measurement == "A · V AC"
+    finally:
+        page.shutdown()
