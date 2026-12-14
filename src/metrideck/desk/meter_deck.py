@@ -10,7 +10,7 @@ import json
 import math
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..instruments.fluke.profiles import PROFILES
+from ..instruments.fluke.setup_map_123 import READING_FUNCTIONS_123, READING_UNITS_123
+from ..instruments.fluke.setup_map_199c import (
+    READING_KINDS_199C,
+    READING_SOURCES_199C,
+    READING_UNITS_199C,
+    parse_reading_spec_199c,
+)
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig
 from ..units import format_eng
@@ -116,6 +123,7 @@ _SHORT_TITLES: dict[str, str] = {
 }
 
 _LAYOUT_DATA_PREFIX = "layout:"
+TREND_MODES: tuple[str, ...] = ("relative", "absolute")
 DECK_MAX_HEIGHT = 270
 _MISSING = "–"
 
@@ -168,11 +176,17 @@ class MeterTileConfig:
     instrument: str
     reading: str
     label: str | None = None
+    measurement: str | None = None
+    trend_mode: str | None = None
 
     def to_dict(self) -> dict[str, str]:
         data: dict[str, str] = {"instrument": self.instrument, "reading": self.reading}
         if self.label is not None:
             data["label"] = self.label
+        if self.measurement is not None:
+            data["measurement"] = self.measurement
+        if self.trend_mode in TREND_MODES:
+            data["trend_mode"] = self.trend_mode
         return data
 
     @classmethod
@@ -183,7 +197,125 @@ class MeterTileConfig:
             raise ValueError(f"invalid MeterTileConfig payload: {data!r}")
         raw_label = data.get("label")
         label = str(raw_label) if raw_label is not None and str(raw_label) != "" else None
-        return cls(instrument=instrument, reading=reading, label=label)
+        raw_meas = data.get("measurement")
+        measurement = str(raw_meas).strip() if raw_meas is not None and str(raw_meas).strip() != "" else None
+        raw_trend = data.get("trend_mode")
+        trend_s = str(raw_trend).strip().lower() if raw_trend is not None else ""
+        trend_mode = trend_s if trend_s in TREND_MODES else None
+        return cls(
+            instrument=instrument,
+            reading=reading,
+            label=label,
+            measurement=measurement,
+            trend_mode=trend_mode,
+        )
+
+
+def validate_deck_tiles(
+    tiles: list[MeterTileConfig],
+    configs: Mapping[str, InstrumentConfig],
+) -> tuple[list[str], set[int]]:
+    """Validate simultaneous measurement requests across ScopeMeter watch tiles.
+
+    Returns `(messages, conflicting_tile_indices)` explaining any hardware limit or slot conflict:
+    - Fluke 120 family: 1 primary reading function per input channel (`A`, `B`); `A.sub`/`B.sub` are read-only.
+    - Fluke 190C family: at most 2 simultaneous reading display slots (`R1`, `R2`), 1 measurement per slot.
+    - Fluke 190 Series II: remote measurement function setup is unmapped (must be chosen on front panel).
+    """
+    messages: list[str] = []
+    conflicts: set[int] = set()
+    by_instrument: dict[str, list[tuple[int, MeterTileConfig]]] = {}
+    for idx, tile in enumerate(tiles):
+        by_instrument.setdefault(tile.instrument, []).append((idx, tile))
+
+    for ident, items in by_instrument.items():
+        cfg = configs.get(ident)
+        if cfg is None or cfg.model not in PROFILES:
+            continue
+        profile = PROFILES[cfg.model]
+        meter_name = MODELS[cfg.model].display_name if cfg.model in MODELS else ident
+
+        if profile.setup_map == "123":
+            by_channel: dict[str, list[tuple[int, str]]] = {}
+            for idx, tile in items:
+                if not tile.measurement:
+                    continue
+                if tile.reading in ("A.sub", "B.sub"):
+                    conflicts.add(idx)
+                    messages.append(
+                        f"{meter_name}: {tile.reading} is managed by the meter; "
+                        "select CH A (main) or CH B (main) to configure the measurement function."
+                    )
+                    continue
+                ch = "A" if tile.reading.startswith("A") else "B"
+                by_channel.setdefault(ch, []).append((idx, tile.measurement))
+            for ch, entries in by_channel.items():
+                distinct = list(dict.fromkeys(meas for _i, meas in entries))
+                if len(distinct) > 1:
+                    other = "B" if ch == "A" else "A"
+                    for i, _m in entries:
+                        conflicts.add(i)
+                    messages.append(
+                        f"{meter_name}: Channel {ch} can only measure one function at a time "
+                        f"(requested: {', '.join(distinct)}). Match both tiles or move one to Channel {other}."
+                    )
+        elif profile.setup_map == "199c":
+            by_slot: dict[str, list[tuple[int, str]]] = {}
+            all_requested: list[tuple[int, str]] = []
+            for idx, tile in items:
+                if not tile.measurement:
+                    continue
+                try:
+                    src, kind = parse_reading_spec_199c(tile.measurement)
+                    spec = f"{src} · {kind}"
+                except ValueError:
+                    spec = tile.measurement
+                by_slot.setdefault(tile.reading, []).append((idx, spec))
+                all_requested.append((idx, spec))
+            for slot, entries in by_slot.items():
+                distinct = list(dict.fromkeys(spec for _i, spec in entries))
+                if len(distinct) > 1:
+                    other = "R2" if slot == "R1" else "R1"
+                    for i, _s in entries:
+                        conflicts.add(i)
+                    messages.append(
+                        f"{meter_name}: Display {slot} can only show one measurement at a time "
+                        f"(requested: {', '.join(distinct)}). Assign one tile to Display {other} or match them."
+                    )
+            all_distinct = list(dict.fromkeys(spec for _i, spec in all_requested))
+            if len(all_distinct) > 2:
+                for i, _s in all_requested:
+                    conflicts.add(i)
+                messages.append(
+                    f"{meter_name} supports at most 2 simultaneous reading slots (R1 and R2); "
+                    f"cannot measure {len(all_distinct)} different functions at once ({', '.join(all_distinct)})."
+                )
+        else:
+            flagged = [idx for idx, tile in items if tile.measurement]
+            if flagged:
+                conflicts.update(flagged)
+                messages.append(
+                    f"{meter_name}: remote measurement configuration is not mapped for this model; "
+                    "select the measurement on the meter front panel."
+                )
+
+    return messages, conflicts
+
+
+def _selector_label(
+    tile_cfg: MeterTileConfig,
+    configs: Mapping[str, InstrumentConfig],
+    live_measurement: str | None = None,
+) -> str:
+    base = _SHORT_TITLES.get(tile_cfg.reading, tile_cfg.reading)
+    cfg = configs.get(tile_cfg.instrument)
+    if cfg is None and tile_cfg.instrument == HANTEK.id:
+        cfg = HANTEK
+    if cfg is not None and cfg.model in PROFILES:
+        meas = tile_cfg.measurement or live_measurement
+        if meas:
+            return f"{base} · {meas}"
+    return base
 
 
 def available_readings_for(config: InstrumentConfig) -> list[tuple[str, str]]:
@@ -271,19 +403,22 @@ def _trace_metric(trace: object, metric: str) -> float | None:
 
 
 class SparklineWidget(QWidget):
-    """Lightweight QPainter rolling sparkline strip with min/avg/max tracking."""
+    """Lightweight QPainter rolling sparkline strip with min/avg/max tracking and Rel/Abs scaling."""
 
     def __init__(
         self,
         max_samples: int = 60,
         *,
         accent_key: str = "ch2",
+        trend_mode: str = "relative",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._max_samples = max(2, int(max_samples))
         self._accent_key = accent_key
         self._dark = True
+        self._trend_mode = trend_mode if trend_mode in TREND_MODES else "relative"
+        self._unit: str | None = None
         self._samples: deque[float | None] = deque(maxlen=self._max_samples)
         self.min_val: float | None = None
         self.avg_val: float | None = None
@@ -296,6 +431,33 @@ class SparklineWidget(QWidget):
 
     def samples(self) -> list[float | None]:
         return list(self._samples)
+
+    def trend_mode(self) -> str:
+        return self._trend_mode
+
+    def set_trend_mode(self, mode: str) -> None:
+        norm = str(mode or "").strip().lower()
+        target = norm if norm in TREND_MODES else "relative"
+        if target != self._trend_mode:
+            self._trend_mode = target
+            self.update()
+
+    def set_unit(self, unit: str | None) -> None:
+        clean = None if unit is None else str(unit).strip()
+        if clean != self._unit:
+            self._unit = clean
+            if self._trend_mode == "absolute":
+                self.update()
+
+    def scale_bounds(self) -> tuple[float, float] | None:
+        """Return `(y_min, y_max)` used for rendering under the active trend mode (`relative` or `absolute`)."""
+        if self.min_val is None or self.max_val is None:
+            return None
+        if self._trend_mode == "absolute":
+            lo = min(0.0, self.min_val)
+            hi = max(100.0, self.max_val) if self._unit == "%" else max(0.0, self.max_val)
+            return lo, hi
+        return self.min_val, self.max_val
 
     def push(self, value: float | None) -> None:
         val: float | None
@@ -356,11 +518,27 @@ class SparklineWidget(QWidget):
         painter.drawLine(QPointF(plot.left(), plot.top()), QPointF(plot.right(), plot.top()))
         painter.drawLine(QPointF(plot.left(), plot.bottom()), QPointF(plot.right(), plot.bottom()))
 
-        if self.min_val is None or self.max_val is None or not self._samples:
+        bounds = self.scale_bounds()
+        if bounds is None or not self._samples:
             painter.end()
             return
 
-        span = self.max_val - self.min_val
+        lo, hi = bounds
+        span = hi - lo
+
+        def y_for(val: float) -> float:
+            if span <= 0.0:
+                return plot.bottom() if self._trend_mode == "absolute" else plot.center().y()
+            frac = (val - lo) / span
+            return plot.bottom() - frac * plot.height()
+
+        if self._trend_mode == "absolute" and lo < 0.0 < hi:
+            zero_color = QColor(colours.muted(self._dark))
+            zero_color.setAlpha(170)
+            painter.setPen(QPen(zero_color, 1.0, Qt.PenStyle.DotLine))
+            zy = y_for(0.0)
+            painter.drawLine(QPointF(plot.left(), zy), QPointF(plot.right(), zy))
+
         n = len(self._samples)
         accent = QColor(colours.trace(self._accent_key, self._dark))
         pen = QPen(accent, 1.8)
@@ -368,12 +546,6 @@ class SparklineWidget(QWidget):
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
-
-        def y_for(val: float) -> float:
-            if span <= 0.0:
-                return plot.center().y()
-            frac = (val - self.min_val) / span
-            return plot.bottom() - frac * plot.height()
 
         if n == 1:
             only = self._samples[0]
@@ -500,6 +672,7 @@ class MeterReadoutTile(QFrame):
     activated = Signal(str)
     remove_requested = Signal(object)
     move_requested = Signal(object, int)
+    trend_mode_toggled = Signal(object, str)
     row_resize_delta = Signal(object, int)
     row_resize_finished = Signal()
     row_resize_reset = Signal(object)
@@ -511,6 +684,8 @@ class MeterReadoutTile(QFrame):
         *,
         dark: bool = True,
         compact: bool = False,
+        trend_mode: str = "relative",
+        selector_text: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -520,10 +695,13 @@ class MeterReadoutTile(QFrame):
         self._compact = bool(compact)
         self._active = False
         self._status_color = "green"
+        self._trend_mode = trend_mode if trend_mode in TREND_MODES else "relative"
+        self._conflict_text = ""
         self._last_value: float | None = None
         self._last_unit: str | None = None
         self._badge = ""
         self._secondary = ""
+        self._reading_menu_builder: Any = None
 
         self.setFrameShape(QFrame.StyledPanel)
         self.setCursor(Qt.PointingHandCursor)
@@ -538,6 +716,11 @@ class MeterReadoutTile(QFrame):
         self.badge_label = QLabel()
         self.badge_label.setTextFormat(Qt.PlainText)
         self.badge_label.hide()
+
+        self.trend_mode_button = QToolButton()
+        self.trend_mode_button.setCursor(Qt.PointingHandCursor)
+        self.trend_mode_button.setFixedHeight(20)
+        self.trend_mode_button.clicked.connect(self._toggle_trend_mode)
 
         self.reset_button = self._header_button("", "Reset min / avg / max for this tile")
         self.reset_button.setIcon(_reset_icon(self._dark))
@@ -554,6 +737,16 @@ class MeterReadoutTile(QFrame):
         self.value_label.setTextFormat(Qt.PlainText)
         self.value_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
+        self._reading_menu = QMenu(self)
+        self._reading_menu.aboutToShow.connect(self._populate_reading_menu)
+        self.reading_button = QToolButton()
+        self.reading_button.setText(selector_text or _SHORT_TITLES.get(config.reading, config.reading))
+        self.reading_button.setToolTip("Change what measurement this tile reads")
+        self.reading_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.reading_button.setMenu(self._reading_menu)
+        self.reading_button.setCursor(Qt.PointingHandCursor)
+        self.reading_button.setFixedHeight(22)
+
         self.secondary_label = QLabel()
         self.secondary_label.setTextFormat(Qt.PlainText)
         self.secondary_label.hide()
@@ -561,7 +754,7 @@ class MeterReadoutTile(QFrame):
         self.stats_label = QLabel(f"min {_MISSING} · avg {_MISSING} · max {_MISSING}")
         self.stats_label.setTextFormat(Qt.PlainText)
 
-        self.sparkline = SparklineWidget(parent=self)
+        self.sparkline = SparklineWidget(trend_mode=self._trend_mode, parent=self)
         self.resize_grip = _RowResizeGrip(self)
         self.resize_grip.delta_moved.connect(lambda dy: self.row_resize_delta.emit(self.config, dy))
         self.resize_grip.drag_finished.connect(self.row_resize_finished)
@@ -569,25 +762,38 @@ class MeterReadoutTile(QFrame):
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(5)
+        header.setSpacing(4)
         header.addWidget(self.status_dot)
         header.addWidget(self.title_label, 1)
-        header.addWidget(self.badge_label)
+        header.addWidget(self.trend_mode_button)
         header.addWidget(self.reset_button)
         header.addWidget(self.move_left_button)
         header.addWidget(self.move_right_button)
         header.addWidget(self.remove_button)
 
+        value_row = QHBoxLayout()
+        value_row.setContentsMargins(0, 0, 0, 0)
+        value_row.setSpacing(6)
+        value_row.addWidget(self.value_label, 1)
+        value_row.addWidget(self.reading_button, 0, Qt.AlignRight | Qt.AlignVCenter)
+
+        stats_row = QHBoxLayout()
+        stats_row.setContentsMargins(0, 0, 0, 0)
+        stats_row.setSpacing(6)
+        stats_row.addWidget(self.stats_label, 1)
+        stats_row.addWidget(self.badge_label, 0, Qt.AlignRight | Qt.AlignVCenter)
+
         body = QVBoxLayout(self)
         body.setSpacing(3)
         self._body_layout = body
         body.addLayout(header)
-        body.addWidget(self.value_label)
+        body.addLayout(value_row)
         body.addWidget(self.secondary_label)
-        body.addWidget(self.stats_label)
+        body.addLayout(stats_row)
         body.addWidget(self.sparkline, 1)
         body.addWidget(self.resize_grip)
 
+        self._sync_trend_button()
         self._apply_compact_layout()
         self.apply_theme(self._dark)
 
@@ -605,6 +811,76 @@ class MeterReadoutTile(QFrame):
         self._title = title
         self.title_label.setText(title)
 
+    def set_selector_text(self, text: str) -> None:
+        self.reading_button.setText(text)
+
+    def set_reading_menu_builder(self, builder: Any) -> None:
+        self._reading_menu_builder = builder
+
+    def _populate_reading_menu(self) -> None:
+        self._reading_menu.clear()
+        if callable(self._reading_menu_builder):
+            self._reading_menu_builder(self.config, self._reading_menu)
+
+    def trend_mode(self) -> str:
+        return self._trend_mode
+
+    def set_trend_mode(self, mode: str) -> None:
+        norm = str(mode or "").strip().lower()
+        target = norm if norm in TREND_MODES else "relative"
+        self._trend_mode = target
+        self.sparkline.set_trend_mode(target)
+        self._sync_trend_button()
+        self._paint_styles()
+
+    def _toggle_trend_mode(self) -> None:
+        next_mode = "absolute" if self._trend_mode == "relative" else "relative"
+        self.set_trend_mode(next_mode)
+        self.trend_mode_toggled.emit(self.config, next_mode)
+
+    def _sync_trend_button(self) -> None:
+        is_abs = self._trend_mode == "absolute"
+        self.trend_mode_button.setText("Abs" if is_abs else "Rel")
+        self.trend_mode_button.setToolTip(
+            "Trend scale: Absolute (zero-anchored) — click to switch to Relative (min–max)"
+            if is_abs
+            else "Trend scale: Relative (auto-scaled min–max) — click to switch to Absolute (zero-anchored)"
+        )
+
+    def set_conflict(self, reason: str) -> None:
+        clean = str(reason or "").strip()
+        if clean != self._conflict_text:
+            self._conflict_text = clean
+            self.setToolTip(clean)
+            self.reading_button.setToolTip(clean or "Change what measurement this tile reads")
+            self._paint_styles()
+
+    def snapshot_live_state(self) -> dict[str, Any]:
+        return {
+            "samples": self.sparkline.samples(),
+            "last_value": self._last_value,
+            "last_unit": self._last_unit,
+            "badge": self._badge,
+            "secondary": self._secondary,
+        }
+
+    def restore_live_state(self, state: Mapping[str, Any]) -> None:
+        unit = state.get("last_unit")
+        self._last_unit = unit
+        self._last_value = state.get("last_value")
+        self.sparkline.set_unit(unit)
+        self.sparkline.clear()
+        for sample in state.get("samples", ()):
+            self.sparkline.push(sample)
+        self.value_label.setText(format_reading_value(self._last_value, unit))
+        self._refresh_stats_text(unit)
+        self._badge = str(state.get("badge") or "")
+        self.badge_label.setText(self._badge)
+        self.badge_label.setVisible(bool(self._badge))
+        self._secondary = str(state.get("secondary") or "")
+        self.secondary_label.setText(self._secondary)
+        self.secondary_label.setVisible(bool(self._secondary))
+
     def update_reading(
         self,
         value: float | None,
@@ -616,6 +892,7 @@ class MeterReadoutTile(QFrame):
         self._last_value = value
         self._last_unit = unit
         self.value_label.setText(format_reading_value(value, unit))
+        self.sparkline.set_unit(unit)
         self.sparkline.push(value)
         self._refresh_stats_text(unit)
 
@@ -663,6 +940,7 @@ class MeterReadoutTile(QFrame):
 
     def _apply_compact_layout(self) -> None:
         self.sparkline.setVisible(not self._compact)
+        self.trend_mode_button.setVisible(not self._compact)
         self.setMinimumHeight(MIN_ROW_HEIGHT if self._compact else 112)
         margins = (6, 4, 6, 2) if self._compact else (8, 6, 8, 2)
         self._body_layout.setContentsMargins(*margins)
@@ -682,7 +960,11 @@ class MeterReadoutTile(QFrame):
         bg = "#26262a" if self._dark else "#ffffff"
         fg = "#f0f0f0" if self._dark else "#18181b"
         muted = colours.muted(self._dark)
-        if self._active:
+        amber = colours.trace("amber", self._dark)
+        if self._conflict_text:
+            border_col = amber
+            border_px = 2
+        elif self._active:
             border_col = colours.CAPTURE_FILL
             border_px = 2
         else:
@@ -704,6 +986,29 @@ class MeterReadoutTile(QFrame):
             f"padding: 1px 5px; font-size: 11px;"
         )
 
+        is_abs = self._trend_mode == "absolute"
+        if is_abs:
+            chip_bg = colours.blend(colours.CAPTURE_FILL, bg, 0.25)
+            chip_border = colours.CAPTURE_FILL
+            chip_fg = "#ffffff" if self._dark else "#0c2d5c"
+        else:
+            chip_bg = "#323238" if self._dark else "#eceef2"
+            chip_border = "#4a4a54" if self._dark else "#c8cbd4"
+            chip_fg = "#cfd3dc" if self._dark else "#333842"
+        self.trend_mode_button.setStyleSheet(
+            f"QToolButton {{ background: {chip_bg}; color: {chip_fg}; border: 1px solid {chip_border}; "
+            f"border-radius: 4px; padding: 0px 5px; font-size: 10px; font-weight: bold; }}"
+        )
+
+        sel_bg = colours.blend(amber, bg, 0.18) if self._conflict_text else ("#303038" if self._dark else "#eef0f5")
+        sel_border = amber if self._conflict_text else ("#4a4a54" if self._dark else "#c4c8d4")
+        sel_fg = fg
+        self.reading_button.setStyleSheet(
+            f"QToolButton {{ background: {sel_bg}; color: {sel_fg}; border: 1px solid {sel_border}; "
+            f"border-radius: 4px; padding: 1px 16px 1px 7px; font-size: 11px; }}"
+            f"QToolButton::menu-indicator {{ subcontrol-position: right center; right: 4px; }}"
+        )
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         if event.button() == Qt.LeftButton:
             self.activated.emit(self.config.instrument)
@@ -720,6 +1025,8 @@ class MeterWatchDeck(QWidget):
     collapsed_changed = Signal(bool)
     layout_recalled = Signal()
     layout_changed = Signal(dict)
+    tile_measurement_selected = Signal(object)
+    conflicts_changed = Signal(list)
 
     def __init__(
         self,
@@ -733,6 +1040,8 @@ class MeterWatchDeck(QWidget):
         self._tile_widgets: list[MeterReadoutTile] = []
         self._preset = "overview"
         self._columns: str | int = "auto"
+        self._trend_mode = "relative"
+        self._live_state = "idle"
         self._collapsed = False
         self._saved_height: int | None = None
         self._row_heights: dict[int, int] = {}
@@ -743,6 +1052,11 @@ class MeterWatchDeck(QWidget):
         self._status: dict | None = None
         self._me_pid = 0
         self._last_auto_cols = 0
+        self._fluke_settings: dict[str, dict[str, str]] = {}
+        self._fluke_slots: dict[str, dict[str, tuple[str, str] | None]] = {}
+        self._conflict_messages: list[str] = []
+        self._conflict_indices: set[int] = set()
+        self._runtime_notices: dict[str, str] = {}
 
         self.preset_combo = QComboBox()
         self.preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -770,6 +1084,12 @@ class MeterWatchDeck(QWidget):
         self.layouts_button.setToolTip("Save, recall, delete, import, or export named watch-deck tile layouts")
         self.layouts_button.setMenu(self._layouts_menu)
 
+        self.trend_mode_button = QPushButton("Trend: Rel")
+        self.trend_mode_button.setCheckable(True)
+        self.trend_mode_button.setToolTip(
+            "Switch all tile sparklines between Relative (auto-scaled min–max) and Absolute (zero-anchored)"
+        )
+
         self.reset_stats_button = QPushButton("Reset stats")
         self.reset_stats_button.setToolTip("Reset min / avg / max and sparkline history for all watch-deck tiles")
 
@@ -794,11 +1114,32 @@ class MeterWatchDeck(QWidget):
         toolbar.addWidget(self.add_tile_button)
         toolbar.addWidget(self.layouts_button)
         toolbar.addStretch(1)
+        toolbar.addWidget(self.trend_mode_button)
         toolbar.addWidget(self.reset_stats_button)
         toolbar.addWidget(self.live_all_button)
         toolbar.addWidget(self.add_meter_button)
         toolbar.addWidget(self.capture_all_button)
         toolbar.addWidget(self.collapse_button)
+
+        self.notice_frame = QFrame(self)
+        self.notice_frame.setFrameShape(QFrame.StyledPanel)
+        self.notice_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        notice_layout = QHBoxLayout(self.notice_frame)
+        notice_layout.setContentsMargins(8, 4, 6, 4)
+        notice_layout.setSpacing(6)
+        self.notice_label = QLabel()
+        self.notice_label.setTextFormat(Qt.PlainText)
+        self.notice_label.setWordWrap(True)
+        self.notice_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.notice_dismiss_button = QToolButton()
+        self.notice_dismiss_button.setText("×")
+        self.notice_dismiss_button.setToolTip("Dismiss meter notice")
+        self.notice_dismiss_button.setAutoRaise(True)
+        self.notice_dismiss_button.setFixedSize(20, 20)
+        self.notice_dismiss_button.clicked.connect(self.clear_runtime_notices)
+        notice_layout.addWidget(self.notice_label, 1)
+        notice_layout.addWidget(self.notice_dismiss_button, 0, Qt.AlignTop)
+        self.notice_frame.hide()
 
         self._grid_container = QWidget()
         self._grid_outer = QVBoxLayout(self._grid_container)
@@ -822,17 +1163,22 @@ class MeterWatchDeck(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
         root.addWidget(toolbar_widget)
+        root.addWidget(self.notice_frame)
         root.addWidget(self._grid_scroll, 1)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self._grid_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         self.preset_combo.currentIndexChanged.connect(self._on_preset_combo)
         self.columns_combo.currentIndexChanged.connect(self._on_columns_combo)
+        self.trend_mode_button.clicked.connect(self._on_trend_mode_clicked)
         self.reset_stats_button.clicked.connect(self.reset_all_stats)
         self.live_all_button.toggled.connect(self.live_all_toggled)
         self.add_meter_button.clicked.connect(self.add_meter_requested)
         self.capture_all_button.clicked.connect(self.capture_all_requested)
         self.collapse_button.toggled.connect(self.set_collapsed)
+
+        self._paint_live_all_button()
+        self._paint_notice_banner()
 
         if configs is not None:
             self.set_instruments(configs)
@@ -856,6 +1202,66 @@ class MeterWatchDeck(QWidget):
 
     def is_collapsed(self) -> bool:
         return self._collapsed
+
+    def trend_mode(self) -> str:
+        return self._trend_mode
+
+    def live_state(self) -> str:
+        return self._live_state
+
+    def conflict_messages(self) -> list[str]:
+        return list(self._conflict_messages)
+
+    def has_conflict_for(self, instrument_id: str) -> bool:
+        return any(
+            idx in self._conflict_indices and self._tiles[idx].instrument == instrument_id
+            for idx in range(len(self._tiles))
+        )
+
+    def set_live_state(self, state: str) -> None:
+        """Update Live All button state: `"idle"` (`Live All`), `"live"` (`Live · Pause`), `"paused"` (`Paused · Resume`)."""
+        norm = state if state in ("idle", "live", "paused") else "idle"
+        self._live_state = norm
+        self.live_all_button.blockSignals(True)
+        self.live_all_button.setChecked(norm == "live")
+        if norm == "live":
+            self.live_all_button.setText("Live · Pause")
+            self.live_all_button.setToolTip("Live polling active — click to pause")
+        elif norm == "paused":
+            self.live_all_button.setText("Paused · Resume")
+            self.live_all_button.setToolTip("Live polling paused — click to resume")
+        else:
+            self.live_all_button.setText("Live All")
+            self.live_all_button.setToolTip("Start live reading polling for all tiles in the watch deck")
+        self.live_all_button.blockSignals(False)
+        self._paint_live_all_button()
+
+    def set_trend_mode(self, mode: str, *, emit: bool = True) -> None:
+        """Switch deck trend scaling between `"relative"` (min–max) and `"absolute"` (zero-anchored)."""
+        norm = str(mode or "").strip().lower()
+        target = norm if norm in TREND_MODES else "relative"
+        self._trend_mode = target
+        self._tiles = [replace(t, trend_mode=None) for t in self._tiles]
+        for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
+            widget.config = tile_cfg
+            widget.set_trend_mode(target)
+        self._sync_toolbar_controls()
+        if emit:
+            self.layout_changed.emit(self.export_state())
+
+    def set_runtime_notice(self, key: str, message: str | None) -> None:
+        """Show or clear a hardware/configuration notice (e.g. 199C AUTO mode refusal) in the deck banner."""
+        clean = str(message or "").strip()
+        if clean:
+            self._runtime_notices[str(key)] = clean
+        else:
+            self._runtime_notices.pop(str(key), None)
+        self._paint_notice_banner()
+
+    def clear_runtime_notices(self) -> None:
+        if self._runtime_notices:
+            self._runtime_notices.clear()
+            self._paint_notice_banner()
 
     def toolbar_height(self) -> int:
         return max(self._toolbar_widget.sizeHint().height(), 28)
@@ -913,12 +1319,13 @@ class MeterWatchDeck(QWidget):
         bar_h = self.toolbar_height()
         if self._collapsed:
             return bar_h
+        notice_h = (self.notice_frame.sizeHint().height() + 6) if not self.notice_frame.isHidden() else 0
         if not self._tile_widgets:
-            return bar_h + 44
+            return bar_h + notice_h + 44
         rows = self.row_count()
         total_rows_h = sum(self.row_height(r) for r in range(rows))
         grid_h = total_rows_h + max(0, rows - 1) * self._grid.verticalSpacing()
-        return bar_h + 6 + min(grid_h, 420) + 8
+        return bar_h + notice_h + 6 + min(grid_h, 420) + 8
 
     def sizeHint(self) -> QSize:
         return QSize(super().sizeHint().width(), self.preferred_height())
@@ -989,22 +1396,67 @@ class MeterWatchDeck(QWidget):
         self.layout_changed.emit(self.export_state())
 
     def add_tile(self, tile_cfg: MeterTileConfig) -> None:
+        snapshots = {i: w.snapshot_live_state() for i, w in enumerate(self._tile_widgets)}
         self._tiles.append(tile_cfg)
         self._preset = "custom"
         self._active_layout = None
         self._sync_toolbar_controls()
-        self._rebuild_tiles()
+        self._rebuild_tiles(preserve=snapshots)
         self.layout_changed.emit(self.export_state())
+        if tile_cfg.measurement:
+            self.tile_measurement_selected.emit(tile_cfg)
+
+    def update_tile(
+        self,
+        old_cfg: MeterTileConfig,
+        *,
+        reading: str,
+        measurement: str | None = None,
+    ) -> MeterTileConfig | None:
+        """Change a tile's reading slot and/or ScopeMeter measurement in place without moving it."""
+        idx = self._find_tile_index(old_cfg)
+        if idx is None:
+            return None
+        current = self._tiles[idx]
+        updated = replace(
+            current,
+            reading=str(reading).strip(),
+            measurement=None if measurement is None else (str(measurement).strip() or None),
+            label=None,
+        )
+        if updated == current:
+            return current
+        # Preserve live sparkline history on all *other* tiles while resetting the edited tile.
+        snapshots = {
+            i: widget.snapshot_live_state()
+            for i, widget in enumerate(self._tile_widgets)
+            if i != idx
+        }
+        self._tiles[idx] = updated
+        self._preset = "custom"
+        self._active_layout = None
+        self._runtime_notices.pop(updated.instrument, None)
+        self._sync_toolbar_controls()
+        self._rebuild_tiles(preserve=snapshots)
+        self.layout_changed.emit(self.export_state())
+        self.tile_measurement_selected.emit(updated)
+        return updated
 
     def remove_tile(self, tile_cfg: MeterTileConfig) -> None:
         idx = self._find_tile_index(tile_cfg)
         if idx is None:
             return
+        snapshots: dict[int, dict[str, Any]] = {}
+        for i, w in enumerate(self._tile_widgets):
+            if i < idx:
+                snapshots[i] = w.snapshot_live_state()
+            elif i > idx:
+                snapshots[i - 1] = w.snapshot_live_state()
         self._tiles.pop(idx)
         self._preset = "custom"
         self._active_layout = None
         self._sync_toolbar_controls()
-        self._rebuild_tiles()
+        self._rebuild_tiles(preserve=snapshots)
         self.layout_changed.emit(self.export_state())
 
     def move_tile(self, tile_cfg: MeterTileConfig, delta: int) -> None:
@@ -1014,12 +1466,17 @@ class MeterWatchDeck(QWidget):
         new_idx = max(0, min(len(self._tiles) - 1, idx + delta))
         if new_idx == idx:
             return
+        old_snaps = [w.snapshot_live_state() for w in self._tile_widgets]
         item = self._tiles.pop(idx)
         self._tiles.insert(new_idx, item)
+        if idx < len(old_snaps):
+            moved_snap = old_snaps.pop(idx)
+            old_snaps.insert(new_idx, moved_snap)
+        snapshots = {i: snap for i, snap in enumerate(old_snaps)}
         self._preset = "custom"
         self._active_layout = None
         self._sync_toolbar_controls()
-        self._rebuild_tiles()
+        self._rebuild_tiles(preserve=snapshots)
         self.layout_changed.emit(self.export_state())
 
     # ---- named saved layouts ---------------------------------------------------------------------
@@ -1033,6 +1490,7 @@ class MeterWatchDeck(QWidget):
         payload: dict[str, Any] = {
             "preset": "custom",
             "columns": self._columns,
+            "trend_mode": self._trend_mode,
             "tiles": [tile.to_dict() for tile in self._tiles],
         }
         if self._saved_height is not None:
@@ -1062,7 +1520,9 @@ class MeterWatchDeck(QWidget):
                 cols = num if num in (1, 2, 3, 4) else "auto"
             except (TypeError, ValueError):
                 cols = "auto"
-        out: dict[str, Any] = {"preset": "custom", "columns": cols, "tiles": tiles}
+        raw_trend = str(raw.get("trend_mode", "relative") or "relative").strip().lower()
+        trend_mode = raw_trend if raw_trend in TREND_MODES else "relative"
+        out: dict[str, Any] = {"preset": "custom", "columns": cols, "trend_mode": trend_mode, "tiles": tiles}
         raw_h = raw.get("height")
         try:
             parsed_h = int(raw_h) if raw_h is not None else None
@@ -1100,6 +1560,8 @@ class MeterWatchDeck(QWidget):
         self._preset = "custom"
         self._active_layout = name
         self._columns = payload.get("columns", "auto")
+        raw_trend = str(payload.get("trend_mode", self._trend_mode) or "relative").strip().lower()
+        self._trend_mode = raw_trend if raw_trend in TREND_MODES else "relative"
         self._saved_height = payload.get("height")
         raw_rows = payload.get("row_heights") or {}
         self._row_heights = {int(k): int(v) for k, v in raw_rows.items()}
@@ -1157,6 +1619,7 @@ class MeterWatchDeck(QWidget):
         want = bool(collapsed)
         self._collapsed = want
         self._grid_scroll.setVisible(not want)
+        self._paint_notice_banner()
         self._apply_collapse_constraints()
         self._sync_toolbar_controls()
         self.updateGeometry()
@@ -1173,6 +1636,7 @@ class MeterWatchDeck(QWidget):
         state: dict[str, Any] = {
             "preset": self._preset,
             "columns": self._columns,
+            "trend_mode": self._trend_mode,
             "collapsed": self._collapsed,
             "tiles": [tile.to_dict() for tile in self._tiles],
         }
@@ -1200,6 +1664,9 @@ class MeterWatchDeck(QWidget):
                 self._columns = num if num in (1, 2, 3, 4) else "auto"
             except (TypeError, ValueError):
                 self._columns = "auto"
+
+        raw_trend = str(data.get("trend_mode", "relative") or "relative").strip().lower()
+        self._trend_mode = raw_trend if raw_trend in TREND_MODES else "relative"
 
         self._collapsed = bool(data.get("collapsed", False))
         raw_height = data.get("height")
@@ -1253,6 +1720,51 @@ class MeterWatchDeck(QWidget):
         self._rebuild_tiles()
 
     # ---- live readings & status ------------------------------------------------------------------
+    def _live_measurement_for(self, tile_cfg: MeterTileConfig) -> str | None:
+        cfg = self._configs.get(tile_cfg.instrument)
+        if cfg is None or cfg.model not in PROFILES:
+            return None
+        profile = PROFILES[cfg.model]
+        if profile.setup_map == "123":
+            settings = self._fluke_settings.get(tile_cfg.instrument) or {}
+            if tile_cfg.reading == "A.main":
+                return settings.get("A reading")
+            if tile_cfg.reading == "B.main":
+                return settings.get("B reading")
+            return None
+        if profile.setup_map == "199c":
+            slots = self._fluke_slots.get(tile_cfg.instrument) or {}
+            slot_pair = slots.get(tile_cfg.reading)
+            if slot_pair is not None:
+                return f"{slot_pair[0]} · {slot_pair[1]}"
+            if tile_cfg.reading == "R1":
+                r1 = (self._fluke_settings.get(tile_cfg.instrument) or {}).get("Reading 1")
+                if r1 and not r1.startswith("unknown"):
+                    return r1
+        return None
+
+    def update_fluke_settings(
+        self,
+        instrument_id: str,
+        settings: Mapping[str, str] | None = None,
+        *,
+        reading_slots: Mapping[str, tuple[str, str] | None] | None = None,
+    ) -> None:
+        """Record decoded Fluke ScopeMeter settings / 199C slot bindings so tile selectors show active functions."""
+        if settings is not None:
+            merged = dict(self._fluke_settings.get(instrument_id, {}))
+            merged.update({str(k): str(v) for k, v in settings.items()})
+            self._fluke_settings[instrument_id] = merged
+        if reading_slots is not None:
+            merged_slots = dict(self._fluke_slots.get(instrument_id, {}))
+            merged_slots.update(reading_slots)
+            self._fluke_slots[instrument_id] = merged_slots
+        for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
+            if tile_cfg.instrument == instrument_id:
+                widget.set_selector_text(
+                    _selector_label(tile_cfg, self._configs, self._live_measurement_for(tile_cfg))
+                )
+
     def update_fluke_readings(
         self,
         instrument_id: str,
@@ -1263,6 +1775,7 @@ class MeterWatchDeck(QWidget):
     ) -> None:
         cfg = self._configs.get(instrument_id)
         profile = PROFILES.get(cfg.model) if cfg is not None else None
+        fsettings = self._fluke_settings.get(instrument_id) or {}
         for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
             if tile_cfg.instrument != instrument_id:
                 continue
@@ -1277,6 +1790,12 @@ class MeterWatchDeck(QWidget):
                     unit = None if entry[1] is None else str(entry[1])
             if unit is None and profile is not None:
                 unit = profile.reading_units.get(key)
+            if unit is None and profile is not None and profile.setup_map == "123":
+                fn_name = fsettings.get("A reading") if key == "A.main" else (
+                    fsettings.get("B reading") if key == "B.main" else None
+                )
+                if fn_name and fn_name in READING_UNITS_123:
+                    unit = READING_UNITS_123[fn_name] or None
 
             if held:
                 badge = f"{source} · HELD" if source else "HELD"
@@ -1388,6 +1907,68 @@ class MeterWatchDeck(QWidget):
         for widget in self._tile_widgets:
             widget.apply_theme(self._dark)
         self._empty_label.setStyleSheet(colours.style("muted", self._dark))
+        self._paint_live_all_button()
+        self._paint_notice_banner()
+
+    def _paint_live_all_button(self) -> None:
+        win_bg = colours.WINDOW[self._dark]
+        if self._live_state == "live":
+            green = colours.trace("green", self._dark)
+            bg = colours.blend(green, win_bg, 0.30 if self._dark else 0.22)
+            fg = "#ffffff" if self._dark else "#0e3b1f"
+            self.live_all_button.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {green}; "
+                f"border-radius: 4px; padding: 3px 10px; font-weight: bold; }}"
+            )
+        elif self._live_state == "paused":
+            amber = colours.trace("amber", self._dark)
+            bg = colours.blend(amber, win_bg, 0.26 if self._dark else 0.20)
+            fg = "#fff3d6" if self._dark else "#4d2f00"
+            self.live_all_button.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {amber}; "
+                f"border-radius: 4px; padding: 3px 10px; font-weight: bold; }}"
+            )
+        else:
+            self.live_all_button.setStyleSheet("")
+
+    def _paint_notice_banner(self) -> None:
+        all_msgs = list(self._conflict_messages) + list(self._runtime_notices.values())
+        if not all_msgs or self._collapsed:
+            self.notice_frame.hide()
+            return
+        amber = colours.trace("amber", self._dark)
+        win_bg = colours.WINDOW[self._dark]
+        bg = colours.blend(amber, win_bg, 0.20 if self._dark else 0.16)
+        fg = "#ffe8b0" if self._dark else "#4a2e00"
+        self.notice_frame.setStyleSheet(
+            f"QFrame {{ background: {bg}; border: 1px solid {amber}; border-radius: 5px; }}"
+        )
+        self.notice_label.setStyleSheet(f"color: {fg}; background: transparent; border: none; font-size: 12px;")
+        self.notice_label.setText("\n".join(all_msgs))
+        self.notice_dismiss_button.setVisible(bool(self._runtime_notices))
+        self.notice_frame.show()
+
+    def _validate_conflicts(self) -> None:
+        messages, indices = validate_deck_tiles(self._tiles, self._configs)
+        self._conflict_messages = messages
+        self._conflict_indices = indices
+        for idx, widget in enumerate(self._tile_widgets):
+            if idx in indices:
+                relevant = [
+                    m for m in messages
+                    if (
+                        self._tiles[idx].instrument in m.lower()
+                        or (
+                            self._tiles[idx].instrument in self._configs
+                            and MODELS[self._configs[self._tiles[idx].instrument].model].display_name in m
+                        )
+                    )
+                ]
+                widget.set_conflict(" ".join(relevant) or "Simultaneous reading conflict on this ScopeMeter")
+            else:
+                widget.set_conflict("")
+        self._paint_notice_banner()
+        self.conflicts_changed.emit(list(messages))
 
     # ---- internals -------------------------------------------------------------------------------
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
@@ -1435,6 +2016,118 @@ class MeterWatchDeck(QWidget):
         self.collapse_button.setChecked(self._collapsed)
         self.collapse_button.setText("Show deck" if self._collapsed else "Hide deck")
         self.collapse_button.blockSignals(False)
+
+        self.trend_mode_button.blockSignals(True)
+        self.trend_mode_button.setChecked(self._trend_mode == "absolute")
+        self.trend_mode_button.setText("Trend: Abs" if self._trend_mode == "absolute" else "Trend: Rel")
+        self.trend_mode_button.blockSignals(False)
+
+    def _on_trend_mode_clicked(self) -> None:
+        self.set_trend_mode("absolute" if self._trend_mode == "relative" else "relative")
+
+    def _build_tile_reading_menu(self, tile_cfg: MeterTileConfig, menu: QMenu) -> None:
+        cfg = self._configs.get(tile_cfg.instrument)
+        if cfg is None and tile_cfg.instrument == HANTEK.id:
+            cfg = HANTEK
+        if cfg is None:
+            return
+
+        if cfg.model == HANTEK.model:
+            for ch in (1, 2):
+                ch_menu = menu.addMenu(f"CH{ch}")
+                for metric_key, label, _short, _unit in _HANTEK_METRICS:
+                    rkey = f"ch{ch}.{metric_key}"
+                    act = ch_menu.addAction(label)
+                    act.setCheckable(True)
+                    act.setChecked(tile_cfg.reading == rkey)
+                    act.triggered.connect(
+                        lambda _=False, old=tile_cfg, rk=rkey: self.update_tile(old, reading=rk, measurement=None)
+                    )
+            return
+
+        if cfg.model == "openlcr":
+            for rkey, label in _OPENLCR_READINGS:
+                act = menu.addAction(label)
+                act.setCheckable(True)
+                act.setChecked(tile_cfg.reading == rkey)
+                act.triggered.connect(
+                    lambda _=False, old=tile_cfg, rk=rkey: self.update_tile(old, reading=rk, measurement=None)
+                )
+            return
+
+        profile = PROFILES.get(cfg.model)
+        if profile is None:
+            for rkey, label in available_readings_for(cfg):
+                act = menu.addAction(label)
+                act.setCheckable(True)
+                act.setChecked(tile_cfg.reading == rkey)
+                act.triggered.connect(
+                    lambda _=False, old=tile_cfg, rk=rkey: self.update_tile(old, reading=rk, measurement=None)
+                )
+            return
+
+        if profile.setup_map == "123":
+            live_meas = self._live_measurement_for(tile_cfg)
+            active_meas = tile_cfg.measurement or live_meas
+            for rkey, ch_label in (("A.main", "CH A (main) — configure meter"), ("B.main", "CH B (main) — configure meter")):
+                sub = menu.addMenu(ch_label)
+                for fn in READING_FUNCTIONS_123:
+                    act = sub.addAction(fn)
+                    act.setCheckable(True)
+                    act.setChecked(tile_cfg.reading == rkey and active_meas == fn)
+                    act.triggered.connect(
+                        lambda _=False, old=tile_cfg, rk=rkey, func=fn: self.update_tile(
+                            old, reading=rk, measurement=func
+                        )
+                    )
+            menu.addSeparator()
+            for rkey, label in _FLUKE_120_READINGS:
+                suffix = " (meter front panel)" if rkey.endswith(".main") else " (read-only)"
+                act = menu.addAction(f"{label}{suffix}")
+                act.setCheckable(True)
+                act.setChecked(tile_cfg.reading == rkey and tile_cfg.measurement is None)
+                act.triggered.connect(
+                    lambda _=False, old=tile_cfg, rk=rkey: self.update_tile(old, reading=rk, measurement=None)
+                )
+            return
+
+        if profile.setup_map == "199c":
+            live_meas = self._live_measurement_for(tile_cfg)
+            active_meas = tile_cfg.measurement or live_meas
+            for slot in ("R1", "R2"):
+                for src in READING_SOURCES_199C:
+                    sub = menu.addMenu(f"Display {slot} — Input {src}")
+                    for kind in READING_KINDS_199C:
+                        spec = f"{src} · {kind}"
+                        act = sub.addAction(kind)
+                        act.setCheckable(True)
+                        act.setChecked(tile_cfg.reading == slot and active_meas == spec)
+                        act.triggered.connect(
+                            lambda _=False, old=tile_cfg, sl=slot, sp=spec: self.update_tile(
+                                old, reading=sl, measurement=sp
+                            )
+                        )
+            menu.addSeparator()
+            for slot in ("R1", "R2"):
+                act = menu.addAction(f"Display {slot} (as configured on meter)")
+                act.setCheckable(True)
+                act.setChecked(tile_cfg.reading == slot and tile_cfg.measurement is None)
+                act.triggered.connect(
+                    lambda _=False, old=tile_cfg, sl=slot: self.update_tile(old, reading=sl, measurement=None)
+                )
+            return
+
+        # Fluke 190 Series II (unmapped setup block): offer slots + clear explanation.
+        for rkey, label in available_readings_for(cfg):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(tile_cfg.reading == rkey)
+            act.triggered.connect(
+                lambda _=False, old=tile_cfg, rk=rkey: self.update_tile(old, reading=rk, measurement=None)
+            )
+        menu.addSeparator()
+        note = menu.addAction("Remote function setup not mapped for this model (set on meter)")
+        note.setEnabled(False)
 
     def _rebuild_add_tile_menu(self) -> None:
         self._add_tile_menu.clear()
@@ -1513,7 +2206,7 @@ class MeterWatchDeck(QWidget):
             except (OSError, ValueError):
                 pass
 
-    def _rebuild_tiles(self) -> None:
+    def _rebuild_tiles(self, *, preserve: Mapping[int, dict[str, Any]] | None = None) -> None:
         while self._grid.count():
             item = self._grid.takeAt(0)
             widget = item.widget()
@@ -1524,21 +2217,46 @@ class MeterWatchDeck(QWidget):
         self._empty_label.setParent(None)
 
         compact = self._preset == "compact"
-        for tile_cfg in self._tiles:
+        for idx, tile_cfg in enumerate(self._tiles):
             title = _tile_title(tile_cfg, self._configs)
-            tile = MeterReadoutTile(tile_cfg, title, dark=self._dark, compact=compact, parent=self._grid_container)
+            eff_trend = tile_cfg.trend_mode or self._trend_mode
+            sel_text = _selector_label(tile_cfg, self._configs, self._live_measurement_for(tile_cfg))
+            tile = MeterReadoutTile(
+                tile_cfg,
+                title,
+                dark=self._dark,
+                compact=compact,
+                trend_mode=eff_trend,
+                selector_text=sel_text,
+                parent=self._grid_container,
+            )
+            tile.set_reading_menu_builder(self._build_tile_reading_menu)
             tile.activated.connect(self.instrument_selected)
             tile.remove_requested.connect(self.remove_tile)
             tile.move_requested.connect(self.move_tile)
+            tile.trend_mode_toggled.connect(self._on_tile_trend_mode_toggled)
             tile.row_resize_delta.connect(self._on_tile_row_resize_delta)
             tile.row_resize_finished.connect(self._on_tile_row_resize_finished)
             tile.row_resize_reset.connect(self._on_tile_row_resize_reset)
+            if preserve and idx in preserve:
+                tile.restore_live_state(preserve[idx])
             self._tile_widgets.append(tile)
 
         self._relayout_grid()
+        self._validate_conflicts()
         self.set_active_instrument(self._active_instrument)
         if self._status is not None:
             self.set_status(self._status, self._me_pid)
+
+    def _on_tile_trend_mode_toggled(self, tile_cfg: MeterTileConfig, new_mode: str) -> None:
+        idx = self._find_tile_index(tile_cfg)
+        if idx is None:
+            return
+        updated = replace(self._tiles[idx], trend_mode=new_mode)
+        self._tiles[idx] = updated
+        if idx < len(self._tile_widgets):
+            self._tile_widgets[idx].config = updated
+        self.layout_changed.emit(self.export_state())
 
     def _relayout_grid(self) -> None:
         while self._grid.count():

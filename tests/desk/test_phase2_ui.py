@@ -368,19 +368,22 @@ def test_meters_tab_hides_waveform_view_by_default_and_has_resizable_unclipped_d
         page.deck.set_collapsed(False)
         qtbot.waitUntil(lambda: page.deck.height() >= 250, timeout=3000)
 
-        # FlukePanel starts in Meter mode (WaveformView hidden by default) and toggles cleanly.
+        # FlukePanel starts in Meter mode (WaveformView hidden by default) and toggles button text cleanly.
         fluke_panel = page.panels["fluke123"]
         assert not fluke_panel.is_waveform_visible()
+        assert fluke_panel.waveform_view_button.text() == "Waveform view"
         assert fluke_panel.view.isHidden()
         assert not fluke_panel.meter_view.isHidden()
 
         fluke_panel.waveform_view_button.click()
         assert fluke_panel.is_waveform_visible()
+        assert fluke_panel.waveform_view_button.text() == "Meter view"
         assert not fluke_panel.view.isHidden()
         assert fluke_panel.meter_view.isHidden()
 
         fluke_panel.waveform_view_button.click()
         assert not fluke_panel.is_waveform_visible()
+        assert fluke_panel.waveform_view_button.text() == "Waveform view"
         assert fluke_panel.view.isHidden()
         assert not fluke_panel.meter_view.isHidden()
     finally:
@@ -576,3 +579,251 @@ def test_fluke_and_openlcr_poll_readings_start_immediately_in_parallel(qtbot):
         lcr_worker.stop_polling()
         fluke_worker.shutdown(5.0)
         lcr_worker.shutdown(5.0)
+
+
+def test_meters_tab_auto_starts_live_polling_and_supports_pause_resume(qtbot, tmp_path, monkeypatch):
+    """Entering Meters auto-starts Live All (green 'Live · Pause'); manual Pause ('Paused · Resume') persists
+    across tab switches; leaving while live suspends polling and returning auto-resumes."""
+    from metrideck.desk.window import MainWindow
+    from .test_fluke_panel import StubFlukeWorker
+    from .test_window import StubOpenLcrWorker, StubWorker
+
+    reg_path = tmp_path / "instruments.json"
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(reg_path))
+    reg_path.write_text(json.dumps({
+        "format": 1,
+        "instruments": [
+            {"id": "fluke123", "model": "fluke123", "port": "COM8"},
+            {"id": "openlcr", "model": "openlcr", "port": "COM7"},
+        ],
+    }), encoding="utf-8")
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=StubFlukeWorker, make_openlcr_worker=StubOpenLcrWorker)
+    qtbot.addWidget(win)
+    try:
+        mp = win.meters_page
+        w123 = mp.panels["fluke123"].worker
+        wlcr = mp.panels["openlcr"].worker
+
+        # Starts on Waveforms: not polling yet
+        assert win.tabs.currentWidget() is win.instruments_page
+        assert not mp.is_live_all()
+        assert mp.deck.live_state() == "idle"
+        assert mp.deck.live_all_button.text() == "Live All"
+
+        # Switching to Meters automatically starts Live All (green active style + 'Live · Pause')
+        win.tabs.setCurrentWidget(mp)
+        assert mp.is_live_all() is True
+        assert mp.is_user_paused() is False
+        assert mp.deck.live_state() == "live"
+        assert mp.deck.live_all_button.text() == "Live · Pause"
+        assert mp.deck.live_all_button.styleSheet() != ""
+        assert any(c.startswith("poll_readings") for c in w123.calls)
+        assert any(c.startswith("poll_readings") for c in wlcr.calls)
+
+        # Leaving Meters while actively live suspends polling cleanly (frees bench for Waveforms/Log)
+        win.tabs.setCurrentWidget(win.instruments_page)
+        assert mp.is_live_all() is False
+        assert mp.is_user_paused() is False
+        assert "stop_polling" in w123.calls
+
+        # Returning to Meters auto-resumes live polling
+        win.tabs.setCurrentWidget(mp)
+        assert mp.is_live_all() is True
+        assert mp.deck.live_all_button.text() == "Live · Pause"
+
+        # Clicking Pause stops polling, changes button to amber 'Paused · Resume', and stays paused across tab switch
+        mp.deck.live_all_button.click()
+        assert mp.is_live_all() is False
+        assert mp.is_user_paused() is True
+        assert mp.deck.live_state() == "paused"
+        assert mp.deck.live_all_button.text() == "Paused · Resume"
+        assert mp.deck.live_all_button.styleSheet() != ""
+
+        win.tabs.setCurrentWidget(win.instruments_page)
+        win.tabs.setCurrentWidget(mp)
+        assert mp.is_live_all() is False
+        assert mp.is_user_paused() is True
+        assert mp.deck.live_all_button.text() == "Paused · Resume"
+
+        # Clicking Resume restarts live polling immediately
+        mp.deck.live_all_button.click()
+        assert mp.is_live_all() is True
+        assert mp.is_user_paused() is False
+        assert mp.deck.live_all_button.text() == "Live · Pause"
+    finally:
+        win.close()
+
+
+def test_sparkline_relative_vs_absolute_trend_mode_and_persistence(qtbot, tmp_path):
+    """Deck-wide and per-tile Relative vs. Absolute trend modes scale properly and persist in DeskConfig/layouts."""
+    from metrideck.desk.meter_deck import MeterTileConfig, MeterWatchDeck, SparklineWidget
+
+    spark = SparklineWidget()
+    qtbot.addWidget(spark)
+    spark.resize(160, 40)
+    spark.show()
+    spark.set_unit("V")
+    spark.push(4.98)
+    spark.push(5.02)
+    assert spark.scale_bounds() == pytest.approx((4.98, 5.02))
+
+    spark.set_trend_mode("absolute")
+    assert spark.scale_bounds() == pytest.approx((0.0, 5.02))
+    spark.repaint()
+
+    spark.push(-1.25)
+    assert spark.scale_bounds() == pytest.approx((-1.25, 5.02))
+    spark.repaint()
+
+    # Percentage readings anchor at 0..100% in Absolute mode
+    spark_pct = SparklineWidget(trend_mode="absolute")
+    qtbot.addWidget(spark_pct)
+    spark_pct.set_unit("%")
+    spark_pct.push(24.0)
+    spark_pct.push(26.0)
+    assert spark_pct.scale_bounds() == pytest.approx((0.0, 100.0))
+
+    # Deck-wide toggle + per-tile override + DeskConfig & saved layout persistence
+    cfg_path = tmp_path / "metrideck.json"
+    cfg = DeskConfig(path=cfg_path)
+    meters = [InstrumentConfig("fluke123", "fluke123", "COM8"), InstrumentConfig("openlcr", "openlcr", "COM7")]
+    deck = MeterWatchDeck(meters)
+    qtbot.addWidget(deck)
+
+    assert deck.trend_mode() == "relative"
+    assert deck.trend_mode_button.text() == "Trend: Rel"
+    assert all(w.trend_mode() == "relative" and w.trend_mode_button.text() == "Rel" for w in deck.tile_widgets())
+
+    # Toggle whole deck to Absolute
+    deck.trend_mode_button.click()
+    assert deck.trend_mode() == "absolute"
+    assert deck.trend_mode_button.text() == "Trend: Abs"
+    assert all(w.trend_mode() == "absolute" and w.trend_mode_button.text() == "Abs" for w in deck.tile_widgets())
+
+    # Override tile 0 back to Relative while preserving its sparkline samples
+    t0 = deck.tile_widgets()[0]
+    t0.update_reading(5.0, unit="V")
+    t0.update_reading(5.1, unit="V")
+    t0.trend_mode_button.click()
+    assert t0.trend_mode() == "relative"
+    assert t0.trend_mode_button.text() == "Rel"
+    assert t0.sparkline.samples() == [5.0, 5.1]
+    assert deck.tile_widgets()[1].trend_mode() == "absolute"
+
+    deck.save_layout("Abs Mix")
+    cfg.meter_deck = deck.export_state()
+    cfg.save()
+
+    restored = MeterWatchDeck(meters)
+    qtbot.addWidget(restored)
+    restored.load_state(DeskConfig.load(cfg_path).meter_deck)
+    assert restored.trend_mode() == "absolute"
+    assert restored.trend_mode_button.text() == "Trend: Abs"
+    restored.recall_layout("Abs Mix")
+    assert restored.tile_widgets()[0].trend_mode() == "relative"
+    assert restored.tile_widgets()[1].trend_mode() == "absolute"
+
+
+def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communication(qtbot, tmp_path):
+    """Per-tile measurement selector works across Hantek/OpenLCR/Fluke, auto-configures Fluke 123 & 199C,
+    surfaces 199C AUTO refusals, and clearly communicates impossible simultaneous reading combinations."""
+    from metrideck.desk.meter_deck import MeterTileConfig, validate_deck_tiles
+    from metrideck.desk.meters_page import MetersPage
+    from metrideck.instruments.fluke.codec import edit_setup
+    from metrideck.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, decode_reading_slots_199c
+    from metrideck.instruments.fluke.sim123 import fake_link as fake_link_123
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    lib = Library(cfg.captures_dir)
+    f123_cfg = InstrumentConfig("fluke123", "fluke123", "COM8")
+    f199_cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")
+    lcr_cfg = InstrumentConfig("openlcr", "openlcr", "COM7")
+
+    link123 = fake_link_123()
+    meter123 = FlukeScopeMeter(link123)
+    link199 = sim199c.fake_link(mode="scope")
+    meter199 = FlukeScopeMeter(link199)
+
+    def make_fluke(inst_cfg: InstrumentConfig) -> FlukeWorker:
+        m = meter123 if inst_cfg.id == "fluke123" else meter199
+        return FlukeWorker(inst_cfg, captures_dir=cfg.captures_dir, connect=lambda *a, **kw: m).start()
+
+    page = MetersPage(
+        lib,
+        cfg,
+        make_fluke,
+        lambda c: OpenLcrWorker(c, connect_fn=lambda: OpenLCR(FakeLCRLink())).start(),
+        logs_dir=cfg.logs_dir,
+    )
+    qtbot.addWidget(page)
+    try:
+        page.set_instruments([f123_cfg, f199_cfg, lcr_cfg])
+        page.show()
+
+        # 1. Hantek & OpenLCR in-place tile measurement switch immediately replays cached values
+        page.deck.add_tile(MeterTileConfig(HANTEK.id, "ch1.vrms"))
+        t = np.arange(4000) / 1e6
+        sq = np.where((t * 1000.0) % 1.0 < 0.25, 4.0, 0.0)
+        cap = Capture({1: Trace(1, sq, 1e6, 2.0, 0.0)}, triggered=True)
+        page.update_hantek_capture(cap, {":TIMebase:SCALe": "500e-6"})
+        h_tile = next(w for w in page.deck.tile_widgets() if w.config.instrument == HANTEK.id)
+        assert "2 V" in h_tile.value_label.text()
+
+        # Switch Hantek tile from ch1.vrms -> ch1.duty in place
+        page.deck.update_tile(h_tile.config, reading="ch1.duty", measurement=None)
+        h_tile_after = next(w for w in page.deck.tile_widgets() if w.config.instrument == HANTEK.id)
+        assert h_tile_after.config.reading == "ch1.duty"
+        assert "25 %" in h_tile_after.value_label.text()
+
+        # 2. Fluke 123: selecting 'Hz' on tile auto-configures the real FlukeWorker & simulated Fluke 123
+        f123_tile = next(w for w in page.deck.tile_widgets() if w.config.instrument == "fluke123")
+        page.deck.update_tile(f123_tile.config, reading="A.main", measurement="Hz")
+        until(qtbot, lambda: meter123.settings().get("A reading") == "Hz", timeout=10000)
+        f123_after = next(w for w in page.deck.tile_widgets() if w.config.instrument == "fluke123")
+        assert "Hz" in f123_after.reading_button.text()
+
+        # 3. Fluke 123 conflict: adding a second tile on CH A asking for 'V DC' flags conflict clearly
+        page.deck.add_tile(MeterTileConfig("fluke123", "A.main", measurement="V DC"))
+        assert page.deck.has_conflict_for("fluke123") is True
+        assert not page.deck.notice_frame.isHidden()
+        assert "Channel A can only measure one function at a time" in page.deck.notice_label.text()
+        assert "Channel B" in page.deck.notice_label.text()
+
+        # Resolving by moving second tile to CH B clears the conflict AND configures B reading = V DC
+        second_123 = [t for t in page.deck.tiles() if t.instrument == "fluke123"][1]
+        page.deck.update_tile(second_123, reading="B.main", measurement="V DC")
+        assert page.deck.has_conflict_for("fluke123") is False
+        until(qtbot, lambda: meter123.settings().get("B reading") == "V DC" and meter123.settings().get("B") == "on",
+              timeout=10000)
+
+        # 4. Fluke 199C with AUTO on refuses cleanly and surfaces AUTO_BLOCKER_MESSAGE in deck notice banner
+        f199_tile = next(w for w in page.deck.tile_widgets() if w.config.instrument == "fluke199c")
+        page.deck.update_tile(f199_tile.config, reading="R2", measurement="B · Hz")
+        until(qtbot, lambda: AUTO_BLOCKER_MESSAGE in page.deck.notice_label.text(), timeout=10000)
+        assert not page.deck.notice_frame.isHidden()
+
+        # 5. Turning AUTO off on 199C allows automatic configuration of node 52 + input B
+        link199._port.setup = edit_setup(link199._port.setup, {115: b"\x00", 20: b"\x00\x00"})
+        f199_cur = next(t for t in page.deck.tiles() if t.instrument == "fluke199c")
+        page.deck.update_tile(f199_cur, reading="R2", measurement="B · V AC")
+        until(qtbot, lambda: decode_reading_slots_199c(meter199.setup().raw)["R2"] == ("B", "V AC"), timeout=10000)
+        assert meter199.settings().get("B") == "on"
+
+        # 6. Fluke 199C >2 simultaneous measurements conflict is validated clearly
+        msgs, bad = validate_deck_tiles(
+            [
+                MeterTileConfig("fluke199c", "R1", measurement="A · V rms"),
+                MeterTileConfig("fluke199c", "R2", measurement="A · Hz"),
+                MeterTileConfig("fluke199c", "R2", measurement="B · V AC"),
+            ],
+            {"fluke199c": f199_cfg},
+        )
+        assert bad == {0, 1, 2}
+        assert any("Display R2 can only show one measurement" in m for m in msgs)
+        assert any("at most 2 simultaneous reading slots" in m for m in msgs)
+    finally:
+        page.shutdown()

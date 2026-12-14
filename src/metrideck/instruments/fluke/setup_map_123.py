@@ -37,6 +37,20 @@ _READINGS: dict[bytes, str] = {
     bytes.fromhex("010f01"): "dBm 50 Ω",
 }
 _READING_CODES: dict[str, bytes] = {text: code for code, text in _READINGS.items()}
+READING_FUNCTIONS_123: tuple[str, ...] = tuple(_READINGS.values())
+READING_UNITS_123: dict[str, str] = {
+    "V DC": "V",
+    "V AC": "V",
+    "V AC+DC": "V",
+    "V peak-to-peak": "V",
+    "crest factor": "",
+    "duty cycle +": "%",
+    "Hz": "Hz",
+    "pulse width +": "s",
+    "dB V AC": "dBV",
+    "dB V DC": "dBV",
+    "dBm 50 Ω": "dBm",
+}
 
 # Every 1-2-5 step the bench wrote and checked, at 1:1 (F5c).
 _RANGE_1_TO_1_VALUES: tuple[str, ...] = (

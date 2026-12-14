@@ -411,11 +411,13 @@ class FlukePanel(QWidget):
         self.view.set_empty_text(f"{self.display} on {config.port}: capture {', '.join(self._inputs)} "
                                  f"or {self._combo_label}.")
         self._waveform_visible = bool(show_waveform)
-        self.waveform_view_button = QPushButton("Waveform view")
+        self.waveform_view_button = QPushButton("Meter view" if self._waveform_visible else "Waveform view")
         self.waveform_view_button.setCheckable(True)
         self.waveform_view_button.setChecked(self._waveform_visible)
         self.waveform_view_button.setToolTip(
-            "Show or hide the ScopeMeter waveform plot (hidden by default in the Meters tab)"
+            "Switch back to the digital Meter readout view"
+            if self._waveform_visible
+            else "Switch to the ScopeMeter waveform plot view"
         )
         self.waveform_view_button.toggled.connect(self.set_waveform_visible)
 
@@ -560,6 +562,12 @@ class FlukePanel(QWidget):
         self._waveform_visible = want
         with QSignalBlocker(self.waveform_view_button):
             self.waveform_view_button.setChecked(want)
+        self.waveform_view_button.setText("Meter view" if want else "Waveform view")
+        self.waveform_view_button.setToolTip(
+            "Switch back to the digital Meter readout view"
+            if want
+            else "Switch to the ScopeMeter waveform plot view"
+        )
         self.view.setVisible(want)
         self.meter_view.setVisible(not want)
 

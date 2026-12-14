@@ -74,6 +74,46 @@ class StubWorker(QObject):
     def shutdown(self): self.calls.append("shutdown")
 
 
+class StubOpenLcrWorker(QObject):
+    """Threadless stub matching OpenLcrWorker's signals/slots so window tests never spawn a real service."""
+
+    reading_ready = Signal(object)
+    config_ready = Signal(object)
+    identity_ready = Signal(object)
+    sweep_point = Signal(object, int, int)
+    sweep_finished = Signal(object)
+    batch_row = Signal(object, int)
+    batch_finished = Signal(object)
+    screen_ready = Signal(bytes)
+    busy = Signal(bool, str)
+    failed = Signal(str)
+    message = Signal(str)
+
+    def __init__(self, config: InstrumentConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.instrument_id = config.id
+        self.calls: list[str] = []
+
+    def read_once(self) -> None: self.calls.append("read_once")
+    def read_config(self) -> None: self.calls.append("read_config")
+    def apply_setting(self, kind: str, value: object) -> None: self.calls.append(f"apply_setting {kind}={value}")
+    def auto_all(self) -> None: self.calls.append("auto_all")
+    def start_sweep(self, params: dict) -> None: self.calls.append("start_sweep")
+    def record_batch_manual(self, params: dict) -> None: self.calls.append("record_batch_manual")
+    def reset_batch(self) -> None: self.calls.append("reset_batch")
+    def start_auto_batch(self, params: dict) -> None: self.calls.append("start_auto_batch")
+    def stop_auto_batch(self) -> None: self.calls.append("stop_auto_batch")
+    def capture_screen(self) -> None: self.calls.append("capture_screen")
+    def poll_readings(self, interval_s: float = 0.5) -> None: self.calls.append(f"poll_readings {interval_s}")
+    def stop_polling(self) -> None: self.calls.append("stop_polling")
+    def ask_release(self) -> None: self.calls.append("ask_release")
+    def override(self) -> None: self.calls.append("override")
+    def shutdown(self, timeout_s: float = 2.0) -> bool:
+        self.calls.append("shutdown")
+        return True
+
+
 GREEN = StatusView("green", "Free", None, True, None, None)
 HOLDER = {"name": "pytest", "pid": 4242, "kind": "client"}
 AMBER = StatusView("amber", "In use by pytest (PID 4242)", HOLDER, False, "waiting for pytest",
@@ -86,7 +126,7 @@ RED_USB = StatusView("red", "Scope not connected", None, False, "scope not conne
 def made(qtbot, tmp_path):
     cfg = DeskConfig(path=tmp_path / "cfg.json")
     w = StubWorker()
-    win = MainWindow(cfg, w, make_fluke_worker=StubFlukeWorker)
+    win = MainWindow(cfg, w, make_fluke_worker=StubFlukeWorker, make_openlcr_worker=StubOpenLcrWorker)
     qtbot.addWidget(win)
     yield win, w, cfg
     apply_dark(QApplication.instance())

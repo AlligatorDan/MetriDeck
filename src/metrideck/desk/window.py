@@ -276,6 +276,7 @@ class MainWindow(QMainWindow):
         self.library_tab.record_deleted.connect(self._on_record_deleted)
         self.library_tab.folders_changed.connect(self._on_folders_changed)
         self.tabs.setCurrentIndex(0)            # replacing the placeholders left the last-inserted tab current
+        self._last_tab: QWidget | None = self.instruments_page
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.analyse_tab.message.connect(self.show_message)
         # a save whose verified re-read failed once stays pending: every listing retries it (math F1)
@@ -858,11 +859,17 @@ class MainWindow(QMainWindow):
             self.analyse_tab.on_capture_saved(fresh)
 
     def _on_tab_changed(self, _i: int) -> None:
+        prev = self._last_tab
         w = self.tabs.currentWidget()
+        self._last_tab = w
+        if prev is self.meters_page and w is not self.meters_page:
+            self.meters_page.on_tab_left()
         self._update_instrument_actions()
         if not self._capturing:
             self._paint_status_bar()
-        if w is self.report_tab or w is self.library_tab:
+        if w is self.meters_page:
+            self.meters_page.on_tab_entered()
+        elif w is self.report_tab or w is self.library_tab:
             w.activated()
 
     def _on_open_external(self, record: CaptureRecord) -> None:

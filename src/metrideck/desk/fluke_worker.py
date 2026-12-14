@@ -254,6 +254,9 @@ class FlukeWorker(QObject):
                                                 # {"settings": [names], "readback": {name: decoded value}}, else None;
                                                 # said once per write, an aborted or never-sent write included
     write_blocked = Signal(str)              # why writes are refused now ("" when they are allowed), on Refresh
+    reading_slots = Signal(dict)             # decoded display slots {R1: (source, kind) | None, ...} for 199C
+    reading_configured = Signal(str, str, dict, str)    # slot, measurement label, read-back settings, backup path
+    reading_config_failed = Signal(str, str)            # slot, human explanation when configuring a reading fails
 
     _release_timer_stop = Signal(int)
 
@@ -797,6 +800,11 @@ class FlukeWorker(QObject):
         self._emit(self.settings, settings)
         self._emit(self.writable, choices)
         self._emit(self.write_blocked, blocked or "")
+        slots_fn = getattr(meter, "reading_slots_from", None)
+        if slots_fn is not None:
+            slots = slots_fn(block)
+            if slots:
+                self._emit(self.reading_slots, slots)
 
     def _read_numbers(self, meter) -> None:
         """The meter's readings, or `READINGS_PAUSED` while its TrendPlot records and a reading would end it. A 199C
@@ -994,6 +1002,44 @@ class FlukeWorker(QObject):
             self.settings_written.emit(result.settings, str(result.backup), write_id)
             self._emit(self.settings, result.settings)
         self._run(act, name="set_settings", write=True, write_id=write_id)
+
+    @Slot(str, str, str)
+    def configure_reading(self, slot: str, measurement: str, source: str = "") -> None:
+        """Configure a ScopeMeter reading slot (`A.main`/`B.main` on 120; `R1`/`R2` on 199C) with backup
+        and readback verification, then immediately read fresh numbers so the watch deck updates."""
+        slot_s = str(slot or "").strip()
+        meas_s = str(measurement or "").strip()
+        src_s = str(source or "").strip()
+        if self._cleaned or self._stopping.is_set():
+            self.reading_config_failed.emit(slot_s, "the meter worker is closing")
+            return
+
+        def act() -> None:
+            try:
+                if self._captures_dir is None:
+                    raise DsoError("no captures folder is configured, and a setup backup is required "
+                                   "before configuring meter readings")
+                backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
+                meter = self._ensure()
+                result = meter.configure_reading(slot_s, meas_s, backup_dir, source=src_s or None)
+            except Exception as exc:  # noqa: BLE001 - report clearly to the watch deck without killing thread
+                if isinstance(exc, Cancelled) or self._stopping.is_set():
+                    raise
+                self._emit(self.reading_config_failed, slot_s, _explain(exc))
+                if isinstance(exc, Preempted) or is_outage(exc) or str(exc).startswith(SLOT_STOPPING):
+                    raise
+                return
+            label = f"{src_s} · {meas_s}" if src_s else meas_s
+            self._emit(self.settings, result.settings)
+            self._emit(self.reading_configured, slot_s, label, result.settings, str(result.backup))
+            if src_s and slot_s in ("R1", "R2"):
+                self._emit(self.reading_slots, {slot_s: (src_s, meas_s)})
+            try:
+                self._read_numbers(meter)
+            except Exception:  # noqa: BLE001 - config succeeded; next poll will refresh readings
+                pass
+
+        self._run(act, name="configure_reading", busy=False)
 
     @Slot(str)
     def save_screenshot(self, path: str) -> None:

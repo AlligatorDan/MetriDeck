@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..instruments.fluke.profiles import PROFILES
+from ..instruments.fluke.setup_map_199c import parse_reading_spec_199c
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
 from . import colours
@@ -31,8 +32,8 @@ from .add_instrument import AddInstrumentDialog
 from .config import DeskConfig
 from .fluke_panel import FlukePanel
 from .library import Library
-from .meter_deck import MeterWatchDeck
-from .status import StatusView, instrument_view
+from .meter_deck import MeterTileConfig, MeterWatchDeck
+from .status import StatusView, instrument_view, is_me
 
 log = logging.getLogger(__name__)
 
@@ -119,7 +120,13 @@ class MetersPage(QWidget):
         self._views: dict[str, StatusView] = {}
         self._fluke_info: dict[str, dict[str, tuple[str | None, str | None]]] = {}
         self._fluke_held: dict[str, bool] = {}
+        self._fluke_settings: dict[str, dict[str, str]] = {}
+        self._fluke_slots: dict[str, dict[str, tuple[str, str] | None]] = {}
+        self._last_hantek: tuple[object, dict | None] | None = None
+        self._last_openlcr: dict[str, object] = {}
         self._live_all = False
+        self._user_paused = False
+        self._tab_active = False
         self._polling_fluke: set[str] = set()
         self._polling_openlcr: set[str] = set()
         self._polling_scope = False
@@ -186,8 +193,10 @@ class MetersPage(QWidget):
         self.deck.add_meter_requested.connect(self.add_requested)
         self.deck.capture_all_requested.connect(self.capture_all_requested)
         self.deck.collapsed_changed.connect(self._on_deck_collapsed_changed)
-        self.deck.layout_recalled.connect(self._apply_deck_splitter_height)
+        self.deck.layout_recalled.connect(self._on_layout_recalled)
         self.deck.layout_changed.connect(self._on_deck_layout_changed)
+        self.deck.tile_measurement_selected.connect(self._on_tile_measurement_selected)
+        self.deck.conflicts_changed.connect(self._on_deck_conflicts_changed)
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
 
         self.reload()
@@ -239,6 +248,7 @@ class MetersPage(QWidget):
 
     def update_hantek_capture(self, capture: object, settings: dict | None = None) -> None:
         """Feed a Hantek oscilloscope capture into any Hantek scalar watch-deck tiles."""
+        self._last_hantek = (capture, dict(settings) if isinstance(settings, dict) else settings)
         self.deck.update_hantek_capture(capture, settings)
 
     def select(self, ident: str) -> None:
@@ -336,6 +346,8 @@ class MetersPage(QWidget):
 
         if self._live_all:
             self._apply_live_all_polling()
+        elif self._tab_active and not self._user_paused and (self.panels or self.deck.tiles()):
+            self.start_live_all()
         self.instruments_changed.emit()
 
     def _add_panel(self, config: InstrumentConfig) -> None:
@@ -398,6 +410,20 @@ class MetersPage(QWidget):
             worker.held.connect(lambda held, i=ident: self._on_fluke_held(i, held))
         if hasattr(worker, "readings"):
             worker.readings.connect(lambda values, i=ident: self._on_fluke_readings(i, values))
+        if hasattr(worker, "settings"):
+            worker.settings.connect(lambda settings, i=ident: self._on_fluke_settings(i, settings))
+        if hasattr(worker, "reading_slots"):
+            worker.reading_slots.connect(lambda slots, i=ident: self._on_fluke_reading_slots(i, slots))
+        if hasattr(worker, "reading_configured"):
+            worker.reading_configured.connect(
+                lambda slot, label, settings, _backup, i=ident: self._on_fluke_reading_configured(
+                    i, slot, label, settings
+                )
+            )
+        if hasattr(worker, "reading_config_failed"):
+            worker.reading_config_failed.connect(
+                lambda slot, reason, i=ident: self._on_fluke_reading_config_failed(i, slot, reason)
+            )
 
         panel.capture_saved.connect(self.capture_saved)
         panel.record_changed.connect(self.record_changed)
@@ -406,7 +432,7 @@ class MetersPage(QWidget):
 
     def _wire_openlcr_panel(self, ident: str, panel: QWidget, _worker: object) -> None:
         if hasattr(panel, "reading_updated"):
-            panel.reading_updated.connect(lambda reading, i=ident: self.deck.update_openlcr_reading(i, reading))
+            panel.reading_updated.connect(lambda reading, i=ident: self._on_openlcr_reading(i, reading))
             panel.reading_updated.connect(lambda _reading: self.settings_changed.emit())
         if hasattr(panel, "sweep_saved"):
             panel.sweep_saved.connect(self.sweep_saved)
@@ -434,6 +460,9 @@ class MetersPage(QWidget):
             self.panels.pop(ident)
             self._fluke_info.pop(ident, None)
             self._fluke_held.pop(ident, None)
+            self._fluke_settings.pop(ident, None)
+            self._fluke_slots.pop(ident, None)
+            self._last_openlcr.pop(ident, None)
             self.stack.removeWidget(panel)
             panel.hide()
             panel.setParent(None)
@@ -517,19 +546,175 @@ class MetersPage(QWidget):
             held=self._fluke_held.get(ident, False),
         )
 
+    def _on_fluke_settings(self, ident: str, settings: dict) -> None:
+        merged = dict(self._fluke_settings.get(ident, {}))
+        merged.update({str(k): str(v) for k, v in dict(settings).items()})
+        self._fluke_settings[ident] = merged
+        self.deck.update_fluke_settings(ident, merged)
+
+    def _on_fluke_reading_slots(self, ident: str, slots: dict) -> None:
+        merged = dict(self._fluke_slots.get(ident, {}))
+        merged.update(dict(slots))
+        self._fluke_slots[ident] = merged
+        self.deck.update_fluke_settings(ident, reading_slots=merged)
+
+    def _on_fluke_reading_configured(self, ident: str, slot: str, label: str, settings: dict) -> None:
+        self._on_fluke_settings(ident, settings)
+        self.deck.set_runtime_notice(ident, None)
+        self.message.emit(f"{self.display_name(ident)}: configured {slot} to {label}")
+
+    def _on_fluke_reading_config_failed(self, ident: str, slot: str, reason: str) -> None:
+        text = f"{self.display_name(ident)} ({slot}): {reason}"
+        self.deck.set_runtime_notice(ident, text)
+        self.message.emit(text)
+        if not self._applying_splitter and self.deck.saved_height() is None:
+            self._apply_deck_splitter_height()
+
+    def _on_openlcr_reading(self, ident: str, reading: object) -> None:
+        self._last_openlcr[ident] = reading
+        self.deck.update_openlcr_reading(ident, reading)
+
+    def _on_deck_conflicts_changed(self, messages: list[str]) -> None:
+        if messages:
+            self.message.emit(messages[0])
+        if not self._applying_splitter and self.deck.saved_height() is None:
+            self._apply_deck_splitter_height()
+
+    def _on_tile_measurement_selected(self, tile_cfg: MeterTileConfig) -> None:
+        ident = tile_cfg.instrument
+        if ident == HANTEK.id:
+            if self._last_hantek is not None:
+                self.deck.update_hantek_capture(*self._last_hantek)
+            return
+        cfg = self._configs.get(ident)
+        if cfg is None:
+            return
+        if cfg.model == "openlcr":
+            if ident in self._last_openlcr:
+                self.deck.update_openlcr_reading(ident, self._last_openlcr[ident])
+            return
+        if cfg.model not in PROFILES:
+            return
+        if self.deck.has_conflict_for(ident):
+            return
+        # Configure every non-conflicting tile for this ScopeMeter with an explicit measurement
+        # (including any previously conflict-blocked slot that is now valid).
+        self._configure_scope_meter_tiles_for(ident, focus=tile_cfg)
+
+    def _on_layout_recalled(self) -> None:
+        self._apply_deck_splitter_height()
+        seen: set[str] = set()
+        for tile in self.deck.tiles():
+            if tile.measurement and tile.instrument not in seen and tile.instrument in self._configs:
+                seen.add(tile.instrument)
+                if not self.deck.has_conflict_for(tile.instrument):
+                    self._configure_scope_meter_tiles_for(tile.instrument)
+
+    def _configure_scope_meter_tiles_for(self, ident: str, *, focus: MeterTileConfig | None = None) -> None:
+        cfg = self._configs.get(ident)
+        panel = self.panels.get(ident)
+        if cfg is None or panel is None or cfg.model not in PROFILES:
+            return
+        profile = PROFILES[cfg.model]
+        if profile.setup_map is None:
+            if focus is not None and focus.measurement:
+                msg = (
+                    f"{self.display_name(ident)}: remote measurement configuration is not mapped for this model; "
+                    "select the measurement on the meter front panel."
+                )
+                self.deck.set_runtime_notice(ident, msg)
+                self.message.emit(msg)
+            return
+
+        # Deduplicate by slot so two identical tiles on the same slot only write once.
+        by_slot: dict[str, MeterTileConfig] = {}
+        for tile in self.deck.tiles():
+            if tile.instrument == ident and tile.measurement:
+                by_slot[tile.reading] = tile
+        if focus is not None and focus.instrument == ident and focus.measurement:
+            by_slot[focus.reading] = focus
+
+        for slot, tile in by_slot.items():
+            meas = tile.measurement
+            if not meas:
+                continue
+            if profile.setup_map == "123":
+                if slot not in ("A.main", "B.main"):
+                    continue
+                cur_settings = self._fluke_settings.get(ident) or {}
+                setting_key = "A reading" if slot == "A.main" else "B reading"
+                b_ok = slot != "B.main" or cur_settings.get("B") == "on"
+                if cur_settings.get(setting_key) == meas and b_ok:
+                    continue
+                self._invoke_configure_reading(panel, slot, meas, "")
+            elif profile.setup_map == "199c":
+                if slot not in ("R1", "R2"):
+                    continue
+                try:
+                    src, kind = parse_reading_spec_199c(meas)
+                except ValueError as exc:
+                    self._on_fluke_reading_config_failed(ident, slot, str(exc))
+                    continue
+                cur_slot = (self._fluke_slots.get(ident) or {}).get(slot)
+                cur_settings = self._fluke_settings.get(ident) or {}
+                b_ok = src != "B" or cur_settings.get("B") == "on"
+                if cur_slot == (src, kind) and b_ok:
+                    continue
+                self._invoke_configure_reading(panel, slot, kind, src)
+
+    @staticmethod
+    def _invoke_configure_reading(panel: QWidget, slot: str, measurement: str, source: str) -> None:
+        worker = getattr(panel, "worker", None)
+        if worker is None or not hasattr(worker, "configure_reading"):
+            return
+        if (
+            isinstance(worker, QObject)
+            and getattr(worker, "qthread", None) is not None
+            and worker.thread() is not QThread.currentThread()
+        ):
+            QMetaObject.invokeMethod(
+                worker,
+                "configure_reading",
+                Qt.QueuedConnection,
+                Q_ARG(str, slot),
+                Q_ARG(str, measurement),
+                Q_ARG(str, source),
+            )
+        else:
+            worker.configure_reading(slot, measurement, source)
+
     def is_live_all(self) -> bool:
         return self._live_all
 
+    def is_user_paused(self) -> bool:
+        return self._user_paused
+
+    def on_tab_entered(self) -> None:
+        """Called by MainWindow when entering the Meters tab: auto-start Live All unless manually paused."""
+        self._tab_active = True
+        if not self._user_paused and not self._live_all and (self.panels or self.deck.tiles()):
+            self.start_live_all()
+
+    def on_tab_left(self) -> None:
+        """Called by MainWindow when leaving the Meters tab: suspend polling cleanly without setting manual pause."""
+        self._tab_active = False
+        if self._live_all:
+            self.stop_live_all()
+
     def start_live_all(self) -> None:
         self._live_all = True
-        with QSignalBlocker(self.deck.live_all_button):
-            self.deck.live_all_button.setChecked(True)
+        self._user_paused = False
+        self.deck.set_live_state("live")
         self._apply_live_all_polling()
+
+    def pause_live_all(self) -> None:
+        """User-initiated Pause: stops live polling and remembers the pause across tab switches."""
+        self._user_paused = True
+        self.stop_live_all()
 
     def stop_live_all(self) -> None:
         self._live_all = False
-        with QSignalBlocker(self.deck.live_all_button):
-            self.deck.live_all_button.setChecked(False)
+        self.deck.set_live_state("paused" if self._user_paused else "idle")
         for ident, panel in self.panels.items():
             self._stop_panel_polling(panel, ident)
         self._polling_fluke.clear()
@@ -542,7 +727,11 @@ class MetersPage(QWidget):
         if checked:
             self.start_live_all()
         else:
-            self.stop_live_all()
+            self.pause_live_all()
+
+    def _held_by_other(self, ident: str) -> bool:
+        sv = self._views.get(ident)
+        return sv is not None and sv.holder is not None and not is_me(sv.holder, self._me_pid)
 
     def _apply_live_all_polling(self) -> None:
         deck_tiles = self.deck.tiles()
@@ -561,14 +750,15 @@ class MetersPage(QWidget):
             self.scope_live_requested.emit(False)
         for ident, panel in self.panels.items():
             cfg = self._configs.get(ident)
+            should_poll = ident in targets and not self._held_by_other(ident)
             if cfg is not None and cfg.model == "openlcr":
-                if ident in targets:
+                if should_poll:
                     if ident not in self._polling_openlcr and hasattr(panel, "start_polling"):
                         panel.start_polling(OPENLCR_POLL_INTERVAL_S)
                         self._polling_openlcr.add(ident)
                 elif ident in self._polling_openlcr:
                     self._stop_panel_polling(panel, ident)
-            elif ident in targets:
+            elif should_poll:
                 if ident not in self._polling_fluke:
                     self._start_fluke_polling(panel, FLUKE_POLL_INTERVAL_S)
                     self._polling_fluke.add(ident)
@@ -853,6 +1043,8 @@ class MetersPage(QWidget):
         for ident, panel in self.panels.items():
             if hasattr(panel, "set_status"):
                 panel.set_status(instruments.get(ident), me_pid)
+        if self._live_all:
+            self._apply_live_all_polling()
 
     def set_status(self, status: dict | None, me_pid: int) -> None:
         self._service, self._me_pid = status, me_pid

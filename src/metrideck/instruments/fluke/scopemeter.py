@@ -36,8 +36,9 @@ from .link import FlukeLink, Reply, SerialLink
 from .profiles import PROFILES, SERIES_II_READING_SOURCES, FlukeProfile
 from .setup_map_123 import WRITABLE_123, decode_positions, decode_scales, decode_settings
 from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
-                             decode_scales as decode_scales_199c, decode_settings as decode_settings_199c,
-                             write_blocker_199c)
+                             decode_reading_slots_199c, decode_scales as decode_scales_199c,
+                             decode_settings as decode_settings_199c, encode_reading_slot_199c,
+                             parse_reading_spec_199c, write_blocker_199c)
 from .writable import SetReadbackError, WritableSetting, choices, parse_value
 
 log = logging.getLogger(__name__)
@@ -1253,6 +1254,140 @@ class FlukeScopeMeter:
                 # F7: every exception that leaves the transaction from here - whatever its class, a
                 # KeyboardInterrupt or a Preempted included - carries the phase reached and the backup's
                 # path, and is re-raised as itself.
+                with contextlib.suppress(AttributeError):
+                    err.backup = backup_path  # type: ignore[attr-defined]
+                    err.phase = phase  # type: ignore[attr-defined]
+                raise
+
+    def reading_slots_from(self, block: SetupBlock) -> dict[str, tuple[str, str] | None]:
+        """Decode display reading slots `(source, kind)` from `block` for 199C-family meters (else `{}`)."""
+        if self.profile.setup_map == "199c":
+            return decode_reading_slots_199c(block.raw)
+        return {}
+
+    def configure_reading(
+        self,
+        slot: str,
+        measurement: str,
+        backup_dir: Path,
+        *,
+        source: str | None = None,
+    ) -> SetResult:
+        """Configure a ScopeMeter's primary reading slot using bench-verified setup nodes.
+
+        - Fluke 120 family (`123`/`124`/`125`): `slot` is `"A"`/`"A.main"` or `"B"`/`"B.main"`, `measurement` is one
+          of `READING_FUNCTIONS_123`; delegates to `set_settings()` (turning input B on when configuring B).
+        - Fluke 190C family (`199c`/`192c`/`196c`/`215c`/`225c`): `slot` is `"R1"` (node 51) or `"R2"` (node 52),
+          with `source` (`"A"`/`"B"`) and `measurement` in `READING_KINDS_199C` (or combined `"A · V rms"`). Uses the
+          same recording guard, `AUTO` write blocker, pre-PS backup, 4-byte `PS`, and post-PS readback verification.
+        - Unmapped models (e.g. Fluke 190 Series II) raise `FlukeError` clearly without sending anything.
+        """
+        if backup_dir is None:
+            raise FlukeError("a backup directory is required before configuring meter readings")
+        setup_key = self.profile.setup_map
+        if setup_key == "123":
+            slot_norm = str(slot or "").strip()
+            if slot_norm in ("A", "A.main"):
+                return self.set_settings({"A reading": str(measurement).strip()}, backup_dir)
+            if slot_norm in ("B", "B.main"):
+                return self.set_settings({"B": "on", "B reading": str(measurement).strip()}, backup_dir)
+            if slot_norm in ("A.sub", "B.sub"):
+                raise ValueError(
+                    f"{self.display_name}: {slot_norm} is controlled by the meter; "
+                    "select CH A (main) or CH B (main) to configure the measurement function"
+                )
+            raise ValueError(f"{self.display_name}: unknown reading slot {slot!r}; choose A.main or B.main")
+
+        if setup_key != "199c":
+            raise FlukeError(
+                f"Remote measurement configuration is not mapped for {self.display_name}; "
+                "select the measurement on the meter front panel."
+            )
+
+        slot_norm = str(slot or "").strip().upper()
+        src, kind = parse_reading_spec_199c(measurement, source)
+        setup_map = _SETUP_MAPS["199c"]
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("PS")
+            pre_block = self.setup()
+            pre_nodes = {node.id: node.data for node in pre_block.nodes}
+
+            if setup_map.write_blocker is not None:
+                blocker = setup_map.write_blocker(pre_nodes)
+                if blocker is not None:
+                    raise FlukeError(blocker)
+
+            edited_nodes = encode_reading_slot_199c(slot_norm, src, kind, pre_nodes)
+            edited_raw = edit_setup(pre_block.raw, edited_nodes)
+            backup_path = self._write_backup(pre_block, backup_dir)
+            phase = PHASE_BEFORE_PS
+
+            def _mark_sent() -> None:
+                nonlocal phase
+                phase = PHASE_PS_UNCERTAIN
+
+            def _raise_ps_refusal(err: FlukeRejected) -> None:
+                explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
+                refused = FlukeRejected(err.command, err.ack, err.error_word, explanation)
+                refused.backup = backup_path  # type: ignore[attr-defined]
+                raise refused from err
+
+            def _rethrow_or_wrap(err: BaseException, context: str) -> None:
+                if isinstance(err, RecordingWouldStop):
+                    with contextlib.suppress(AttributeError):
+                        err.backup = backup_path  # type: ignore[attr-defined]
+                    raise err
+                meter_timeout = isinstance(err, ScopeTimeout) and self.service_lost is None
+                if isinstance(err, ProtocolError) or meter_timeout:
+                    wrapped = FlukeError(f"{context} ({err}); backup: {backup_path}")
+                    wrapped.backup = backup_path  # type: ignore[attr-defined]
+                    raise wrapped from err
+                with contextlib.suppress(AttributeError):
+                    err.backup = backup_path  # type: ignore[attr-defined]
+                raise err
+
+            try:
+                try:
+                    self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
+                    phase = PHASE_PS_SENT
+                except FlukeRejected as first_err:
+                    if first_err.ack == _NOT_AVAILABLE:
+                        try:
+                            check_nodes = {n.id: n.data for n in self.setup().nodes}
+                        except Exception as read_err:
+                            _rethrow_or_wrap(read_err, "write outcome uncertain")
+                        ignored = setup_map.dependent_nodes
+                        before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
+                        after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
+                        if before_cmp == after_cmp:
+                            try:
+                                self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
+                                phase = PHASE_PS_SENT
+                            except FlukeRejected as second_err:
+                                _raise_ps_refusal(second_err)
+                            except Exception as link_err:
+                                _rethrow_or_wrap(link_err, "write outcome uncertain")
+                        else:
+                            _raise_ps_refusal(first_err)
+                    else:
+                        _raise_ps_refusal(first_err)
+                except Exception as link_err:
+                    _rethrow_or_wrap(link_err, "write outcome uncertain")
+
+                try:
+                    post_block = self.setup()
+                except Exception as read_err:
+                    _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
+
+                post_nodes = {node.id: node.data for node in post_block.nodes}
+                for node_id, expected in edited_nodes.items():
+                    if post_nodes.get(node_id) != expected:
+                        label = f"{slot_norm} ({src} · {kind})" if node_id in (51, 52) else "B"
+                        raise SetReadbackError(label, node_id, backup_path, wanted=f"{src} · {kind}", readback=None)
+
+                return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
+            except BaseException as err:
                 with contextlib.suppress(AttributeError):
                     err.backup = backup_path  # type: ignore[attr-defined]
                     err.phase = phase  # type: ignore[attr-defined]
