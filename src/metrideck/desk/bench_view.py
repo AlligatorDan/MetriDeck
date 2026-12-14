@@ -3,8 +3,9 @@
 The lanes are a second view of the same panels the instrument list switches between: each shows what the
 service reports about its instrument, the settings and the latest capture its own panel already has, and
 clicking its name switches to that panel. Nothing here opens an instrument or waits for one: a Capture all
-asks each panel in turn for its own capture, and waits on `bench_capture_done(tag, record, reason)` - the
-one answer every request always gives, whether it was captured, refused, cancelled or never started.
+asks every capturable panel in parallel for its own capture, and waits on
+`bench_capture_done(tag, record, reason)` - the one answer every request always gives, whether it was
+captured, refused, cancelled or never started.
 
 `BENCH_WAIT_S` is how long one instrument is willing to *wait for a lock* another program holds before it
 is given up on. It is not a time limit on a capture: once an instrument is answering, however long its
@@ -140,7 +141,7 @@ class Lane(QWidget):
 
 
 class BenchView(QWidget):
-    """Every instrument at once, and one Capture all button that asks them one instrument at a time."""
+    """Every instrument at once, and one Capture all button that captures every instrument in parallel."""
 
     message = Signal(str)
     selected = Signal(str)              # a lane's name was clicked: show that instrument
@@ -174,7 +175,7 @@ class BenchView(QWidget):
 
         self.capture_button = QPushButton(CAPTURE_ALL)
         self.capture_button.setToolTip(
-            "One capture from every instrument, one after the other. An instrument another program is using "
+            "Capture every instrument in parallel. An instrument another program is using "
             f"is waited for for {BENCH_WAIT_S:g} s and then skipped.")
         self.note = QLabel("")
         self.note.setWordWrap(True)
@@ -288,8 +289,8 @@ class BenchView(QWidget):
 
     # ---- Capture all --------------------------------------------------------------------------------
     def capture(self) -> None:
-        """The button. Asks for one capture at a time, in the order of the list, and returns at once: the
-        rest happens by itself as each panel answers."""
+        """The button. Starts a capture on every capturable instrument in parallel and returns at once:
+        the rest happens asynchronously as each panel answers."""
         if self.running() or not self.lanes:
             return
         self.group = {"id": uuid.uuid4().hex,
@@ -371,8 +372,9 @@ class BenchView(QWidget):
         return None if panel is None else getattr(panel, "bench_saving", lambda: None)()
 
     def _advance(self) -> None:
-        """Ask the next instrument - and keep going while the answers arrive as fast as the questions."""
-        if self._advancing or self._outstanding:
+        """Launch every instrument waiting in `self._seq` in parallel, and finish once all outstanding
+        requests have answered."""
+        if self._advancing:
             return
         self._advancing = True
         try:
@@ -391,8 +393,6 @@ class BenchView(QWidget):
                     continue
                 self._outstanding[ident], self._asked[ident] = tag, panel
                 ask(tag, self.group, captures_dir=self._run_dir)
-                if ident in self._outstanding:
-                    return                      # it is still working: its answer continues the run
         finally:
             self._advancing = False
         if self.group is not None and not self._finished and not self._seq and not self._outstanding:

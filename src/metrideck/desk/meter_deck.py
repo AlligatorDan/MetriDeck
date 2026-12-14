@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -324,12 +324,108 @@ class SparklineWidget(QWidget):
         painter.end()
 
 
+DEFAULT_ROW_HEIGHT = 162
+COMPACT_ROW_HEIGHT = 92
+MIN_ROW_HEIGHT = 72
+MAX_ROW_HEIGHT = 440
+
+
+def _reset_icon(dark: bool) -> QIcon:
+    """Crisp circular reset arrow drawn with QPainter so it never depends on platform Unicode fonts."""
+    pm = QPixmap(14, 14)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor("#d4d4dc" if dark else "#303038"), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    p.drawArc(QRectF(2.5, 2.5, 9.0, 9.0), 40 * 16, 285 * 16)
+    # Small arrowhead at top-right of the arc
+    p.drawLine(QPointF(9.8, 2.2), QPointF(10.6, 5.1))
+    p.drawLine(QPointF(7.6, 4.7), QPointF(10.6, 5.1))
+    p.end()
+    return QIcon(pm)
+
+
+class _RowResizeGrip(QWidget):
+    """Subtle bottom-edge vertical drag handle for adjusting a watch-deck row's height."""
+
+    delta_moved = Signal(int)
+    drag_finished = Signal()
+    reset_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._dark = True
+        self._dragging = False
+        self._last_y = 0
+        self.setFixedHeight(7)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setToolTip("Drag vertically to resize this row (double-click to reset height)")
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        col = QColor("#666670" if self._dark else "#a8aab4")
+        col.setAlpha(180 if self._dragging else 120)
+        painter.setPen(QPen(col, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(cx - 14.0, cy), QPointF(cx + 14.0, cy))
+        painter.end()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._last_y = int(event.globalPosition().y())
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
+        if self._dragging:
+            y = int(event.globalPosition().y())
+            dy = y - self._last_y
+            if dy:
+                self._last_y = y
+                self.delta_moved.emit(dy)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
+        if self._dragging and event.button() == Qt.LeftButton:
+            self._dragging = False
+            self.update()
+            self.drag_finished.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
+        if event.button() == Qt.LeftButton:
+            self._dragging = False
+            self.reset_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class MeterReadoutTile(QFrame):
     """High-visibility live readout card for one meter channel or reading slot."""
 
     activated = Signal(str)
     remove_requested = Signal(object)
     move_requested = Signal(object, int)
+    row_resize_delta = Signal(object, int)
+    row_resize_finished = Signal()
+    row_resize_reset = Signal(object)
 
     def __init__(
         self,
@@ -366,9 +462,13 @@ class MeterReadoutTile(QFrame):
         self.badge_label.setTextFormat(Qt.PlainText)
         self.badge_label.hide()
 
+        self.reset_button = self._header_button("", "Reset min / avg / max for this tile")
+        self.reset_button.setIcon(_reset_icon(self._dark))
+        self.reset_button.setIconSize(QSize(13, 13))
         self.move_left_button = self._header_button("←", "Move tile left")
         self.move_right_button = self._header_button("→", "Move tile right")
         self.remove_button = self._header_button("×", "Remove tile")
+        self.reset_button.clicked.connect(self.reset_stats)
         self.move_left_button.clicked.connect(lambda: self.move_requested.emit(self.config, -1))
         self.move_right_button.clicked.connect(lambda: self.move_requested.emit(self.config, +1))
         self.remove_button.clicked.connect(lambda: self.remove_requested.emit(self.config))
@@ -385,6 +485,10 @@ class MeterReadoutTile(QFrame):
         self.stats_label.setTextFormat(Qt.PlainText)
 
         self.sparkline = SparklineWidget(parent=self)
+        self.resize_grip = _RowResizeGrip(self)
+        self.resize_grip.delta_moved.connect(lambda dy: self.row_resize_delta.emit(self.config, dy))
+        self.resize_grip.drag_finished.connect(self.row_resize_finished)
+        self.resize_grip.reset_requested.connect(lambda: self.row_resize_reset.emit(self.config))
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
@@ -392,6 +496,7 @@ class MeterReadoutTile(QFrame):
         header.addWidget(self.status_dot)
         header.addWidget(self.title_label, 1)
         header.addWidget(self.badge_label)
+        header.addWidget(self.reset_button)
         header.addWidget(self.move_left_button)
         header.addWidget(self.move_right_button)
         header.addWidget(self.remove_button)
@@ -404,6 +509,7 @@ class MeterReadoutTile(QFrame):
         body.addWidget(self.secondary_label)
         body.addWidget(self.stats_label)
         body.addWidget(self.sparkline, 1)
+        body.addWidget(self.resize_grip)
 
         self._apply_compact_layout()
         self.apply_theme(self._dark)
@@ -473,13 +579,15 @@ class MeterReadoutTile(QFrame):
     def apply_theme(self, dark: bool) -> None:
         self._dark = bool(dark)
         self.sparkline.apply_theme(self._dark)
+        self.resize_grip.apply_theme(self._dark)
+        self.reset_button.setIcon(_reset_icon(self._dark))
         self._paint_dot()
         self._paint_styles()
 
     def _apply_compact_layout(self) -> None:
         self.sparkline.setVisible(not self._compact)
-        self.setMinimumHeight(78 if self._compact else 138)
-        margins = (6, 4, 6, 4) if self._compact else (8, 6, 8, 6)
+        self.setMinimumHeight(MIN_ROW_HEIGHT if self._compact else 112)
+        margins = (6, 4, 6, 2) if self._compact else (8, 6, 8, 2)
         self._body_layout.setContentsMargins(*margins)
         mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         mono.setBold(True)
@@ -549,6 +657,7 @@ class MeterWatchDeck(QWidget):
         self._columns: str | int = "auto"
         self._collapsed = False
         self._saved_height: int | None = None
+        self._row_heights: dict[int, int] = {}
         self._dark = True
         self._active_instrument: str | None = None
         self._status: dict | None = None
@@ -565,14 +674,18 @@ class MeterWatchDeck(QWidget):
         self.columns_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.columns_combo.setMinimumContentsLength(9)
         self.columns_combo.addItem("Auto", "auto")
-        self.columns_combo.addItem("2 columns", 2)
-        self.columns_combo.addItem("3 columns", 3)
-        self.columns_combo.addItem("4 columns", 4)
+        self.columns_combo.addItem("1 per row", 1)
+        self.columns_combo.addItem("2 per row", 2)
+        self.columns_combo.addItem("3 per row", 3)
+        self.columns_combo.addItem("4 per row", 4)
 
         self._add_tile_menu = QMenu(self)
         self._add_tile_menu.aboutToShow.connect(self._rebuild_add_tile_menu)
         self.add_tile_button = QPushButton("+ Add tile")
         self.add_tile_button.setMenu(self._add_tile_menu)
+
+        self.reset_stats_button = QPushButton("Reset stats")
+        self.reset_stats_button.setToolTip("Reset min / avg / max and sparkline history for all watch-deck tiles")
 
         self.live_all_button = QPushButton("Live All")
         self.live_all_button.setCheckable(True)
@@ -594,15 +707,21 @@ class MeterWatchDeck(QWidget):
         toolbar.addWidget(self.columns_combo)
         toolbar.addWidget(self.add_tile_button)
         toolbar.addStretch(1)
+        toolbar.addWidget(self.reset_stats_button)
         toolbar.addWidget(self.live_all_button)
         toolbar.addWidget(self.add_meter_button)
         toolbar.addWidget(self.capture_all_button)
         toolbar.addWidget(self.collapse_button)
 
         self._grid_container = QWidget()
-        self._grid = QGridLayout(self._grid_container)
+        self._grid_outer = QVBoxLayout(self._grid_container)
+        self._grid_outer.setContentsMargins(0, 0, 0, 0)
+        self._grid_outer.setSpacing(0)
+        self._grid = QGridLayout()
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setSpacing(8)
+        self._grid_outer.addLayout(self._grid)
+        self._grid_outer.addStretch(1)
 
         self._grid_scroll = QScrollArea()
         self._grid_scroll.setWidgetResizable(True)
@@ -622,6 +741,7 @@ class MeterWatchDeck(QWidget):
 
         self.preset_combo.currentIndexChanged.connect(self._on_preset_combo)
         self.columns_combo.currentIndexChanged.connect(self._on_columns_combo)
+        self.reset_stats_button.clicked.connect(self.reset_all_stats)
         self.live_all_button.toggled.connect(self.live_all_toggled)
         self.add_meter_button.clicked.connect(self.add_meter_requested)
         self.capture_all_button.clicked.connect(self.capture_all_requested)
@@ -664,21 +784,54 @@ class MeterWatchDeck(QWidget):
         if emit:
             self.layout_changed.emit(self.export_state())
 
+    def default_row_height(self) -> int:
+        return COMPACT_ROW_HEIGHT if self._preset == "compact" else DEFAULT_ROW_HEIGHT
+
+    def row_count(self) -> int:
+        if not self._tile_widgets:
+            return 0
+        return math.ceil(len(self._tile_widgets) / max(1, self.effective_columns()))
+
+    def row_height(self, row: int) -> int:
+        default = self.default_row_height()
+        custom = self._row_heights.get(int(row))
+        if custom is None:
+            return default
+        floor = MIN_ROW_HEIGHT if self._preset == "compact" else 112
+        return max(floor, min(MAX_ROW_HEIGHT, int(custom)))
+
+    def row_heights(self) -> dict[int, int]:
+        return {r: self.row_height(r) for r in range(self.row_count())}
+
+    def set_row_height(self, row: int, height: int | None, *, emit: bool = True) -> None:
+        idx = int(row)
+        if idx < 0:
+            return
+        if height is None:
+            self._row_heights.pop(idx, None)
+        else:
+            floor = MIN_ROW_HEIGHT if self._preset == "compact" else 112
+            self._row_heights[idx] = max(floor, min(MAX_ROW_HEIGHT, int(height)))
+        self._apply_row_heights()
+        if emit:
+            self.layout_changed.emit(self.export_state())
+
+    def reset_all_stats(self) -> None:
+        """Reset min / avg / max and sparkline history for every tile in the watch deck."""
+        for widget in self._tile_widgets:
+            widget.reset_stats()
+
     def preferred_height(self) -> int:
-        """Ideal vertical height for the deck: fits full tiles with no clipping by default."""
+        """Ideal vertical height for the deck: fits configured rows cleanly without clipping."""
         bar_h = self.toolbar_height()
         if self._collapsed:
             return bar_h
         if not self._tile_widgets:
             return bar_h + 44
-        cols = max(1, self.effective_columns())
-        rows = math.ceil(len(self._tile_widgets) / cols)
-        row_h = max(max(w.minimumHeight(), w.sizeHint().height()) for w in self._tile_widgets)
-        # Allow a little room for an optional secondary line (e.g. OpenLCR "C · D 0.28") so tiles never clip.
-        if self._preset != "compact":
-            row_h = max(row_h, 162)
-        grid_h = rows * row_h + max(0, rows - 1) * self._grid.verticalSpacing()
-        return bar_h + 6 + min(grid_h, 360) + 8
+        rows = self.row_count()
+        total_rows_h = sum(self.row_height(r) for r in range(rows))
+        grid_h = total_rows_h + max(0, rows - 1) * self._grid.verticalSpacing()
+        return bar_h + 6 + min(grid_h, 420) + 8
 
     def sizeHint(self) -> QSize:
         return QSize(super().sizeHint().width(), self.preferred_height())
@@ -735,7 +888,7 @@ class MeterWatchDeck(QWidget):
             except (TypeError, ValueError):
                 normalized = "auto"
             else:
-                normalized = num if num in (2, 3, 4) else "auto"
+                normalized = num if num in (1, 2, 3, 4) else "auto"
         self._columns = normalized
         self._sync_toolbar_controls()
         self._relayout_grid()
@@ -797,6 +950,8 @@ class MeterWatchDeck(QWidget):
         }
         if self._saved_height is not None:
             state["height"] = self._saved_height
+        if self._row_heights:
+            state["row_heights"] = {str(r): int(h) for r, h in sorted(self._row_heights.items())}
         return state
 
     def load_state(self, state: Mapping[str, Any] | None) -> None:
@@ -810,7 +965,7 @@ class MeterWatchDeck(QWidget):
         else:
             try:
                 num = int(cols)
-                self._columns = num if num in (2, 3, 4) else "auto"
+                self._columns = num if num in (1, 2, 3, 4) else "auto"
             except (TypeError, ValueError):
                 self._columns = "auto"
 
@@ -821,6 +976,18 @@ class MeterWatchDeck(QWidget):
         except (TypeError, ValueError):
             parsed_h = None
         self._saved_height = parsed_h if parsed_h is not None and parsed_h >= 60 else None
+
+        parsed_rows: dict[int, int] = {}
+        raw_rows = data.get("row_heights")
+        if isinstance(raw_rows, Mapping):
+            for k, v in raw_rows.items():
+                try:
+                    r_idx, h_val = int(k), int(v)
+                except (TypeError, ValueError):
+                    continue
+                if r_idx >= 0 and MIN_ROW_HEIGHT <= h_val <= MAX_ROW_HEIGHT:
+                    parsed_rows[r_idx] = h_val
+        self._row_heights = parsed_rows
 
         raw_tiles = data.get("tiles")
         if self._preset == "custom" and isinstance(raw_tiles, list):
@@ -1002,6 +1169,9 @@ class MeterWatchDeck(QWidget):
             tile.activated.connect(self.instrument_selected)
             tile.remove_requested.connect(self.remove_tile)
             tile.move_requested.connect(self.move_tile)
+            tile.row_resize_delta.connect(self._on_tile_row_resize_delta)
+            tile.row_resize_finished.connect(self._on_tile_row_resize_finished)
+            tile.row_resize_reset.connect(self._on_tile_row_resize_reset)
             self._tile_widgets.append(tile)
 
         self._relayout_grid()
@@ -1032,6 +1202,39 @@ class MeterWatchDeck(QWidget):
             col = idx % ncols
             self._grid.addWidget(tile, row, col)
             tile.show()
+        self._apply_row_heights()
+
+    def _apply_row_heights(self) -> None:
+        ncols = max(1, self.effective_columns())
+        nrows = self.row_count()
+        for row in range(max(nrows, self._grid.rowCount())):
+            self._grid.setRowMinimumHeight(row, self.row_height(row) if row < nrows else 0)
+        for idx, tile in enumerate(self._tile_widgets):
+            row = idx // ncols
+            tile.setFixedHeight(self.row_height(row))
+        self._grid_container.updateGeometry()
+        self.updateGeometry()
+
+    def _row_of_tile(self, tile_cfg: MeterTileConfig) -> int | None:
+        idx = self._find_tile_index(tile_cfg)
+        if idx is None:
+            return None
+        return idx // max(1, self.effective_columns())
+
+    def _on_tile_row_resize_delta(self, tile_cfg: MeterTileConfig, dy: int) -> None:
+        row = self._row_of_tile(tile_cfg)
+        if row is None:
+            return
+        self.set_row_height(row, self.row_height(row) + int(dy), emit=False)
+
+    def _on_tile_row_resize_finished(self) -> None:
+        self.layout_changed.emit(self.export_state())
+
+    def _on_tile_row_resize_reset(self, tile_cfg: MeterTileConfig) -> None:
+        row = self._row_of_tile(tile_cfg)
+        if row is None:
+            return
+        self.set_row_height(row, None, emit=True)
 
     def _on_preset_combo(self, _index: int) -> None:
         key = self.preset_combo.currentData()

@@ -302,20 +302,33 @@ def test_capture_all_one_record_per_instrument(qtbot, desk):
     assert desk.messages[-1] == "Captured Hantek DSO2D15, Fluke 123"
 
 
-def test_capture_all_asks_one_instrument_at_a_time(qtbot, make_desk):
-    """In list order, and never two at once: a panel is only asked when the last one has answered."""
-    desk = make_desk(FLUKE, OTHER)
-    order: list[str] = []
+def test_capture_all_runs_instruments_in_parallel(qtbot, make_desk):
+    """Capture all launches every capturable instrument simultaneously in parallel, waits for all of them
+    even if they finish out of order, and preserves deterministic bench order in the manifest & summary."""
+    hantek = HantekStub(answer="never")
+    desk = make_desk(FLUKE, OTHER, hantek=hantek, answer="never")
     for ident in (FLUKE.id, OTHER.id):
         worker = desk.worker(ident)
         worker.capture_value = replace(worker.capture_value, timestamp=datetime(2026, 11, 18, 9, 32))
-        worker.captured.connect(lambda _c, _s, tag, ident=ident: order.append(str(tag[1])))
+
     desk.bench.capture_button.click()
+    # All three instruments are requested simultaneously (in parallel, not one by one)
+    qtbot.waitUntil(
+        lambda: bool(hantek.depths) and bool(desk.worker(FLUKE.id).open_tags) and bool(desk.worker(OTHER.id).open_tags),
+        timeout=5000,
+    )
+    assert set(desk.bench._outstanding) == {HANTEK.id, FLUKE.id, OTHER.id}
+
+    # Complete out of order (OTHER -> FLUKE -> HANTEK); manifest & summary keep deterministic bench order
+    desk.worker(OTHER.id).finish()
+    desk.worker(FLUKE.id).finish()
+    assert desk.bench.running()
+    hantek._answer()
     manifest = desk.wait_for_manifest()
-    assert order == [FLUKE.id, OTHER.id]
     assert list(manifest["instruments"]) == [HANTEK.id, FLUKE.id, OTHER.id]
     assert set(manifest["captured"]) == {HANTEK.id, FLUKE.id, OTHER.id}
     assert len(desk.files()) == 3
+    assert desk.messages[-1] == "Captured Hantek DSO2D15, Fluke 123, Fluke 123"
 
 
 def test_a_lane_shows_its_instrument_and_its_last_capture(qtbot, desk):
@@ -670,10 +683,10 @@ EXPECTS = {
     "save failure": (set(), {HANTEK.id, FLUKE.id}),
     "cancelled": ({FLUKE.id}, {HANTEK.id}),
     "panel removed mid-capture": ({HANTEK.id}, {FLUKE.id}),
-    "window closed while a save runs": ({HANTEK.id}, {FLUKE.id}),
+    "window closed while a save runs": ({HANTEK.id, FLUKE.id}, set()),
     "window closed after the first instrument has captured": ({HANTEK.id}, {FLUKE.id}),
     "panel removed while its save is queued": ({HANTEK.id, FLUKE.id}, set()),
-    "save slower than the close drain": ({HANTEK.id}, {FLUKE.id}),
+    "save slower than the close drain": ({HANTEK.id, FLUKE.id}, set()),
 }
 
 
@@ -711,7 +724,10 @@ def test_bench_done_exactly_once_on_every_path(qtbot, monkeypatch, make_desk, ca
         monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
         closed = _watch_base_close(monkeypatch)
         desk.bench.capture_button.click()
-        qtbot.waitUntil(entered.is_set, timeout=10000)
+        qtbot.waitUntil(
+            lambda: entered.is_set() and (bool(desk.dones_for(FLUKE.id)) or panel.saves_pending()),
+            timeout=10000,
+        )
         timer = threading.Timer(0.4, gate.set)     # the drain waits its full save timeout: the gate opens
         timer.start()                              # part way through it, and the close lands on the record
         desk.win.close()
@@ -744,7 +760,10 @@ def test_bench_done_exactly_once_on_every_path(qtbot, monkeypatch, make_desk, ca
             monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
             closed = _watch_base_close(monkeypatch)
             desk.bench.capture_button.click()
-            qtbot.waitUntil(entered.is_set, timeout=10000)
+            qtbot.waitUntil(
+                lambda: entered.is_set() and (bool(desk.dones_for(FLUKE.id)) or panel.saves_pending()),
+                timeout=10000,
+            )
             desk.win.close()                                   # it gives up on the save and hides, waiting
             assert not closed(), "it closed while a capture was still being written"
             gate.set()                                         # and that save lands while it waits
@@ -782,7 +801,8 @@ def test_bench_done_exactly_once_on_every_path(qtbot, monkeypatch, make_desk, ca
     if case == "panel removed mid-capture":
         assert manifest["skipped"][FLUKE.id] == "cancelled"
     if case in ("window closed while a save runs", "save slower than the close drain"):
-        assert manifest["skipped"][FLUKE.id] == "cancelled"    # never asked, so never captured
+        assert set(manifest["captured"]) == {HANTEK.id, FLUKE.id}  # both started in parallel and drained cleanly
+        assert manifest["skipped"] == {}
         assert manifest["captured"][HANTEK.id] in desk.files()  # the save that was running is in the Library
 
 
@@ -808,23 +828,24 @@ def test_capture_all_delegates_input_selection_to_worker_regardless_of_cached_se
     assert answers == [(tag2, None, "this meter is already capturing")]
 
 
-# ---- F3: removing a queued lane does not start the next lane while one is in flight -----------------
+# ---- F3: removing a meter mid-parallel capture cancels only that meter ------------------------------
 
-def test_removing_queued_meter_does_not_start_next_lane_while_hantek_outstanding(qtbot, make_desk):
-    """F3: Hantek outstanding, queued meter B removed -> meter A is NOT requested until Hantek finishes."""
+def test_removing_meter_mid_parallel_capture_leaves_other_instruments_running(qtbot, make_desk):
+    """F3: Hantek + Fluke A + Fluke B capturing in parallel; removing Fluke B cancels only Fluke B while
+    Hantek and Fluke A remain in flight and complete normally."""
     hantek = HantekStub(answer="never")
     desk = make_desk(FLUKE, OTHER, hantek=hantek, answer="never")
     desk.bench.capture_button.click()
-    qtbot.waitUntil(lambda: bool(hantek.depths), timeout=5000)
-    assert desk.worker(FLUKE.id).calls == []
-    assert desk.worker(OTHER.id).calls == []
+    qtbot.waitUntil(
+        lambda: bool(hantek.depths) and bool(desk.worker(FLUKE.id).open_tags) and bool(desk.worker(OTHER.id).open_tags),
+        timeout=5000,
+    )
 
-    desk.without(OTHER.id)                                  # remove queued meter B while Hantek is in flight
-    assert desk.worker(FLUKE.id).calls == [], "meter A was requested before Hantek finished"
-    assert list(desk.bench._outstanding) == [HANTEK.id]
+    desk.without(OTHER.id)                                  # remove meter B mid-flight
+    assert set(desk.bench._outstanding) == {HANTEK.id, FLUKE.id}
+    assert desk.bench.running()
 
     hantek._answer()
-    qtbot.waitUntil(lambda: bool(desk.worker(FLUKE.id).open_tags), timeout=5000)
     desk.worker(FLUKE.id).finish()
     manifest = desk.wait_for_manifest()
     assert set(manifest["captured"]) == {HANTEK.id, FLUKE.id}

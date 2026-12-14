@@ -696,8 +696,9 @@ class MetersPage(QWidget):
                     top_h = max(self.deck.minimumHeight(), min(saved, max(self.deck.minimumHeight(), total - 140)))
                 else:
                     pref = self.deck.preferred_height()
-                    # Leave at least 52% of compact windows for the active meter workbench below.
-                    max_auto = max(self.deck.minimumHeight(), int(total * 0.48))
+                    # Give multi-row decks enough room to show multiple rows while keeping the workbench usable.
+                    frac = 0.56 if self.deck.row_count() > 1 else 0.48
+                    max_auto = max(self.deck.minimumHeight(), int(total * frac))
                     top_h = min(pref, max_auto)
             bottom_h = max(120, total - top_h)
             self.splitter.setSizes([top_h, bottom_h])

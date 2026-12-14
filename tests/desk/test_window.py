@@ -825,7 +825,7 @@ def test_space_captures_on_the_meter_page(made, qtbot):
     qtbot.waitUntil(lambda: not panel.capture_in_progress(), timeout=10000)
 
 
-def test_space_captures_the_one_input_that_is_on(made):
+def test_space_captures_the_one_input_that_is_on(made, qtbot):
     """A 123 with input A off: A+B is off, so Space takes B through the panel's own B button, and nothing else."""
     win, worker, _ = made
     add_meters(win, FLUKE)
@@ -841,6 +841,7 @@ def test_space_captures_the_one_input_that_is_on(made):
     panel.worker.settings.emit({"A": "off", "B": "off"})
     win.capture_action.trigger()
     assert len(asked) == 1                              # both inputs off: nothing is asked
+    qtbot.waitUntil(lambda: not panel.capture_in_progress(), timeout=10000)
 
 
 def test_space_does_nothing_on_the_bench(made):

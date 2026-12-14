@@ -383,3 +383,75 @@ def test_meters_tab_hides_waveform_view_by_default_and_has_resizable_unclipped_d
         assert not fluke_panel.meter_view.isHidden()
     finally:
         page.shutdown()
+
+
+def test_watch_deck_multi_row_adjustable_row_heights_and_reset_stats(qtbot, tmp_path):
+    from metrideck.desk.meter_deck import DEFAULT_ROW_HEIGHT, MeterWatchDeck
+
+    cfg_path = tmp_path / "metrideck.json"
+    cfg = DeskConfig(path=cfg_path)
+    meters = [
+        InstrumentConfig("fluke123", "fluke123", "COM8"),
+        InstrumentConfig("fluke199c", "fluke199c", "COM6"),
+        InstrumentConfig("openlcr", "openlcr", "COM7"),
+    ]
+    deck = MeterWatchDeck(meters)
+    qtbot.addWidget(deck)
+    deck.resize(1200, 500)
+    deck.show()
+
+    # 3 meters with 2 per row -> 2 rows; 1 per row -> 3 rows
+    deck.set_columns(2)
+    assert deck.row_count() == 2
+    deck.set_columns(1)
+    assert deck.row_count() == 3
+    deck.set_columns(2)
+    assert deck.row_count() == 2
+
+    # Independent per-row heights: Row 0 = 230 px, Row 1 = 128 px
+    deck.set_row_height(0, 230)
+    deck.set_row_height(1, 128)
+    tiles = deck.tile_widgets()
+    assert tiles[0].height() == 230
+    assert tiles[1].height() == 230
+    assert tiles[2].height() == 128
+
+    # Dragging row 1's bottom grip adjusts row 1 independently without touching row 0
+    tiles[2].row_resize_delta.emit(tiles[2].config, 32)
+    tiles[2].row_resize_finished.emit()
+    assert deck.row_height(0) == 230
+    assert deck.row_height(1) == 160
+
+    # Persist and reload per-row heights through DeskConfig
+    cfg.meter_deck = deck.export_state()
+    cfg.save()
+    restored = MeterWatchDeck(meters)
+    qtbot.addWidget(restored)
+    restored.load_state(DeskConfig.load(cfg_path).meter_deck)
+    assert restored.columns() == 2
+    assert restored.row_height(0) == 230
+    assert restored.row_height(1) == 160
+
+    # Double-click grip reset restores default height for that row only
+    tiles[0].row_resize_reset.emit(tiles[0].config)
+    assert deck.row_height(0) == DEFAULT_ROW_HEIGHT
+    assert deck.row_height(1) == 160
+
+    # Per-tile reset button clears ONLY that tile; Reset stats button clears ALL tiles
+    deck.update_fluke_readings("fluke123", {"A.main": 3.3})
+    deck.update_fluke_readings("fluke123", {"A.main": 5.0})
+    deck.update_fluke_readings("fluke199c", {"R1": 1.2})
+    deck.update_fluke_readings("fluke199c", {"R1": 2.4})
+    assert tiles[0].sparkline.min_val == pytest.approx(3.3)
+    assert tiles[0].sparkline.max_val == pytest.approx(5.0)
+    assert tiles[1].sparkline.min_val == pytest.approx(1.2)
+
+    tiles[0].reset_button.click()
+    assert tiles[0].sparkline.min_val is None
+    assert "min – · avg – · max –" in tiles[0].stats_label.text()
+    assert tiles[1].sparkline.min_val == pytest.approx(1.2)
+
+    deck.update_fluke_readings("fluke123", {"A.main": 4.2})
+    deck.reset_stats_button.click()
+    assert all(t.sparkline.min_val is None and t.sparkline.max_val is None for t in tiles)
+    assert all("min – · avg – · max –" in t.stats_label.text() for t in tiles)
