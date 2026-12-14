@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _WAIT_TIMEOUT_CAP_MS = 60000
+_RESYNC_S = 20.0            # how long a resync reads past stale replies (a screen cut short: ~13 s at 115200)
 
 
 @runtime_checkable
@@ -87,6 +88,10 @@ class SerialOpenLcrLink:
         self._serial: Any = None
         self._identity: LcrIdentity | None = None
         self._lock = threading.RLock()
+        # An exchange that failed partway (a reply later than the timeout, a block cut short) can leave the rest
+        # of its reply on the way, which the next command would read as its own answer: every later reading
+        # one behind (review finding 4). Out of step, the next exchange first puts the link back (`_resync`).
+        self._out_of_step = False
 
     def open(self) -> LcrIdentity:
         """Open the serial port (115200 8N1, DTR asserted) and verify `*IDN?`."""
@@ -183,18 +188,54 @@ class SerialOpenLcrLink:
             self._send_line(ser, cmd)
             return self._readline_unlocked(ser, cmd)
 
+    @contextlib.contextmanager
+    def _exchange(self) -> Iterator[Any]:
+        """One exchange with the meter, with the lock held: a link out of step is put back in step first, and
+        one that fails partway is out of step until the next exchange has done that."""
+        ser = self._require_open()
+        if self._out_of_step:
+            self._resync_unlocked(ser)
+        try:
+            yield ser
+        except BaseException:
+            self._out_of_step = True
+            raise
+
+    def _resync_unlocked(self, ser: Any) -> None:
+        """Put the link back in step: drop what has arrived, send `*IDN?`, and read past every line until its
+        answer. The meter answers in order, so whatever it still owed (a late reply, the rest of a block) comes
+        before that answer, and nothing after it is stale. Until the answer is found the link stays out of step,
+        and the exchange that asked is refused with the reason."""
+        if hasattr(ser, "reset_input_buffer"):
+            ser.reset_input_buffer()
+        self._drain_stale(ser)
+        deadline = time.monotonic() + _RESYNC_S
+        with self._with_timeout(ser, self._timeout_s):
+            self._send_line(ser, "*IDN?")
+            while time.monotonic() < deadline:
+                raw = ser.read_until(b"\n")
+                if not raw:
+                    break                               # nothing more is coming: no answer to *IDN?
+                try:
+                    parse_idn(raw.decode("ascii", errors="replace"))
+                except (DsoError, ValueError):
+                    continue                            # a stale reply, or a piece of a block cut short
+                self._out_of_step = False
+                log.info("OpenLCR on %s: back in step after a reply that came late", self.port)
+                return
+        raise ScopeTimeout(f"OpenLCR on {self.port} is out of step after a late or cut-short reply, and did "
+                           "not answer *IDN? to put it back; the next command tries again")
+
     def query(self, cmd: str, timeout_s: float | None = None) -> str:
-        with self._lock:
+        with self._lock, self._exchange():
             return self._query_unlocked(cmd, timeout_s=timeout_s)
 
     def write(self, cmd: str) -> None:
-        with self._lock:
-            ser = self._require_open()
+        with self._lock, self._exchange() as ser:
             self._send_line(ser, cmd)
 
     def read_screen_bmp(self, timeout_s: float = 10.0) -> bytes:
-        with self._lock:
-            ser = self._require_open()
+        with self._lock, self._exchange() as ser:
             with self._with_timeout(ser, timeout_s):
                 self._send_line(ser, "SCREEN?")
                 header = self._readline_unlocked(ser, "SCREEN?")
@@ -213,8 +254,7 @@ class SerialOpenLcrLink:
         end_marker: str,
         timeout_s: float = 10.0,
     ) -> list[str]:
-        with self._lock:
-            ser = self._require_open()
+        with self._lock, self._exchange() as ser:
             with self._with_timeout(ser, timeout_s):
                 self._send_line(ser, cmd)
                 first = self._readline_unlocked(ser, cmd)

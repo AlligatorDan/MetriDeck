@@ -1145,7 +1145,8 @@ def memory_list(ctx, meter: FlukeScopeMeter):
     entries = meter.list_memory_registers()
     data = {
         "registers": [
-            {"register": entry.register, "text": entry.text, "nodes": entry.nodes, "settings": entry.settings}
+            {"register": entry.register, "readable": entry.readable, "text": entry.text, "nodes": entry.nodes,
+             "settings": entry.settings}
             for entry in entries
         ]
     }
@@ -1154,6 +1155,10 @@ def memory_list(ctx, meter: FlukeScopeMeter):
     else:
         lines = []
         for entry in entries:
+            if not entry.readable:
+                lines.append(f"register {entry.register:>2}: not shown by the meter (QS refused with \"invalid "
+                             "number of parameters\"); it may hold a setup")
+                continue
             summary = entry.text or ", ".join(f"{k}={v}" for k, v in list(entry.settings.items())[:4])
             lines.append(f"register {entry.register:>2}: {entry.nodes} nodes"
                          + (f"  ({summary})" if summary else ""))

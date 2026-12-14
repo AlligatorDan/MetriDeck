@@ -304,3 +304,82 @@ def test_zero_pyside6_imports_in_openlcr_package() -> None:
             assert lcr.measure().is_stable
     finally:
         builtins.__import__ = old_import
+
+
+class _LatePort:
+    """A serial port whose answer to the first `MEAS?` comes after the read timeout: it lands ahead of the next
+    command's own answer, as a slow meter's late reply does. Each `MEAS?` row carries its command's number."""
+
+    def __init__(self) -> None:
+        self.timeout = 3.0
+        self.in_waiting = 0
+        self.rx: list[bytes] = []
+        self.late: bytes | None = None
+        self.n = 0
+        self.sent: list[str] = []
+
+    def write(self, data: bytes) -> None:
+        cmd = data.decode().strip()
+        self.sent.append(cmd)
+        self.n += 1
+        if self.late is not None:
+            self.rx.append(self.late)
+            self.late = None
+        name = cmd.split()[0]
+        reply = {
+            "MEAS?": f"{self.n}.000,1000,stable,C,1.00000e-06,F,ESR,4.5e-01,Ohm,1.59e+03,-89.9\n",
+            "*IDN?": "FNIRSI,LC1020E,0,OpenLCR v1.0.0\n",
+            "SYST:ERR?": "0,No error\n",
+        }.get(name, "")
+        if name == "MEAS?" and self.n == 1:
+            self.late = reply.encode()
+            return
+        if reply:
+            self.rx.append(reply.encode())
+
+    def flush(self) -> None:
+        pass
+
+    def read_until(self, _term: bytes) -> bytes:
+        return self.rx.pop(0) if self.rx else b""
+
+
+def test_a_late_reply_does_not_shift_every_later_answer() -> None:
+    """Review finding 4: one `MEAS?` answered after the timeout used to be read as the next command's answer,
+    and every reading after it one behind. The link now puts itself back in step (`*IDN?`) first."""
+    from metrideck.instruments.openlcr.driver import SerialOpenLcrLink
+    from metrideck.instruments.openlcr.protocol import parse_idn
+
+    link = SerialOpenLcrLink("COMX")
+    port = _LatePort()
+    link._serial = port
+    link._identity = parse_idn("FNIRSI,LC1020E,0,OpenLCR v1.0.0")
+    lcr = OpenLCR(link)
+    with pytest.raises(ScopeTimeout):
+        lcr.measure()
+    second = lcr.measure()                      # its own row (command 3), not command 1's late one
+    assert port.sent[1:] == ["*IDN?", "MEAS?"]
+    assert second.t_s == 3.0
+    third = lcr.measure()                       # in step: no more *IDN?
+    assert third.t_s == 4.0 and port.sent[-1] == "MEAS?" and port.sent.count("*IDN?") == 1
+
+
+def test_a_link_that_cannot_be_put_back_in_step_refuses_and_tries_again() -> None:
+    from metrideck.instruments.openlcr.driver import SerialOpenLcrLink
+    from metrideck.instruments.openlcr.protocol import parse_idn
+
+    link = SerialOpenLcrLink("COMX")
+    port = _LatePort()
+    link._serial = port
+    link._identity = parse_idn("FNIRSI,LC1020E,0,OpenLCR v1.0.0")
+    lcr = OpenLCR(link)
+    with pytest.raises(ScopeTimeout):
+        lcr.measure()
+    port.late = None                            # the meter went quiet: *IDN? is not answered either
+    real_write = port.write
+    port.write = lambda data: port.sent.append(data.decode().strip())
+    with pytest.raises(ScopeTimeout, match="out of step"):
+        lcr.measure()
+    assert port.sent[-1] == "*IDN?"             # the MEAS? was never sent out of step
+    port.write = real_write                     # it answers again: the next exchange gets back in step
+    assert lcr.measure().t_s == float(port.n)

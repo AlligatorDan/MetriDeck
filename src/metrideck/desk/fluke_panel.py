@@ -42,6 +42,12 @@ READINGS = (("Main", "main"), ("Sub", "sub"), ("Maximum", "max"), ("Average", "a
 TIMED = {"max": "max_time", "avg": "avg_time", "min": "min_time"}
 CHANNELS = {"A": "A", "B": "B", "A+B": "AB"}
 REFRESH_AFTER = ("auto_set", "default_setup", "recall_setup", "load_setup", "reset")
+RECALL_CAPTURE_QUESTION = (
+    "Recall setup register {register} into the {display} and capture?\n\n"
+    "The setup the meter has now is replaced by register {register}'s. MetriDeck saves a backup of it first, "
+    "in this meter's setup backups folder.\n\n"
+    "The traces are captured live, as the meter acquires under the recalled setup: they are not a waveform "
+    "stored with the register.")
 CLOCK_OFF_S = 60                    # more than this off the PC's clock: offer to sync the meter
 BENCH_KEYS = ("Timebase", "A range", "B range", "C range", "D range", "Trigger source")   # a bench lane's settings
 SAVE_WAIT_MS = 60_000               # a save is compressing a record: as long as CaptureTab waits
@@ -1032,20 +1038,25 @@ class FlukePanel(QWidget):
         if reg is None:
             self._tell(f"{self.display}: no saved memory register selected")
             return
+        if not self._confirm("Recall & capture", RECALL_CAPTURE_QUESTION.format(register=int(reg),
+                                                                                display=self.display)):
+            return
         self.recall_and_capture(int(reg))
 
     def recall_and_capture(self, register: int, label: str | None = None) -> None:
-        """Recall stored register `register` and capture its traces under one hold."""
+        """Recall stored register `register` and capture its traces under one hold. The worker backs up the
+        setup the meter had first; the panel reads the meter again after, since it has another setup now."""
         if not self._can_recall_capture:
             return
         label = label or self._combo_label
         self._request += 1
         tag = self._request
         name, notes = self.meta.take()
-        self._pending[tag] = (label, None, None, f"{name} (mem {int(register)})", notes)
+        self._pending[tag] = (label, None, None, f"{name} (setup {int(register)})", notes)
         self._ask_recall_capture.emit(
             int(register), self._capture_channels[label], self.minmax_check.isChecked(), tag,
         )
+        self._ask_refresh.emit()                    # the meter is a different setup now
         self._paint_controls()
 
     @Slot(object)
@@ -1058,12 +1069,16 @@ class FlukePanel(QWidget):
             self._tell(f"{self.display}: no occupied saved memory registers found")
             self._paint_controls()
             return
+        unshown = 0
         for entry in self._memory_registers:
             reg = int(getattr(entry, "register", 0))
             parts: list[str] = [f"Register {reg}"]
             text = str(getattr(entry, "text", "") or "").strip()
             settings = getattr(entry, "settings", None) or {}
-            if text:
+            if not getattr(entry, "readable", True):
+                unshown += 1
+                parts.append("not shown by the meter, may hold a setup")
+            elif text:
                 parts.append(text.splitlines()[0][:28])
             elif settings.get("Timebase"):
                 tb = settings.get("Timebase", "")
@@ -1074,8 +1089,13 @@ class FlukePanel(QWidget):
                 nodes = int(getattr(entry, "nodes", 0))
                 parts.append(f"{nodes} nodes")
             self.memory_combo.addItem(" — ".join(parts), reg)
-        self._tell(f"{self.display}: found {len(self._memory_registers)} occupied memory "
-                   f"{'register' if len(self._memory_registers) == 1 else 'registers'}")
+        shown = len(self._memory_registers) - unshown
+        found = f"found {shown} occupied memory {'register' if shown == 1 else 'registers'}"
+        if unshown:
+            found += (f"; it would not show {unshown} more ({'it is' if unshown == 1 else 'they are'} listed: "
+                      f"{'it' if unshown == 1 else 'each'} may hold a setup, and Recall & capture can still "
+                      "recall it)")
+        self._tell(f"{self.display}: {found}")
         self._paint_controls()
 
     def sync_clock(self) -> None:

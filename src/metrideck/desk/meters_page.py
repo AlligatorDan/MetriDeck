@@ -113,6 +113,7 @@ class MetersPage(QWidget):
         self._configs: dict[str, InstrumentConfig] = {}
         self._ordered: list[str] = []
         self._selected: str | None = None
+        self._lent: tuple[str, bool] | None = None     # a ScopeMeter panel Waveforms is showing, and its view here
         self._stopped: set[object] = set()
         self._closing: list[QWidget] = []
         self._dark = getattr(config, "theme", "dark") != "light"
@@ -295,10 +296,46 @@ class MetersPage(QWidget):
             ident = self._ordered[0]
             panel = self.panels[ident]
         self._selected = ident
-        self.stack.setCurrentWidget(panel)
+        self._show_in_stack(panel)
         self.deck.set_active_instrument(ident)
         self._sync_meter_bar()
         self.selected.emit(ident)
+
+    def _show_in_stack(self, panel: QWidget) -> None:
+        """Show a meter's panel in the workbench, unless Waveforms has it (`lend_panel`): it shows there."""
+        if self.stack.indexOf(panel) >= 0:
+            self.stack.setCurrentWidget(panel)
+
+    # ---- a ScopeMeter shown in Waveforms ---------------------------------------------------------
+    def lend_panel(self, ident: str) -> QWidget | None:
+        """A ScopeMeter's panel, taken out of this page's workbench for the Waveforms tab to show, switched to
+        its Waveform view. One panel and one worker per meter still (ADR-001): Waveforms shows the very panel
+        this page owns, and gives it back with `reclaim_panel` when it stops showing, which puts it back in the
+        view it had here. None for an OpenLCR (no waveform) or an instrument this page does not have."""
+        panel = self.panels.get(ident)
+        if not isinstance(panel, FlukePanel):
+            return None
+        if self._lent is not None and self._lent[0] != ident:
+            self.reclaim_panel()
+        if self._lent is None:
+            self._lent = (ident, panel.is_waveform_visible())
+            self.stack.removeWidget(panel)
+        panel.set_waveform_visible(True)
+        return panel
+
+    def reclaim_panel(self) -> None:
+        """Put the panel Waveforms borrowed back in the workbench, in the view it had here."""
+        if self._lent is None:
+            return
+        ident, was_waveform = self._lent
+        self._lent = None
+        panel = self.panels.get(ident)
+        if panel is None:
+            return
+        self.stack.addWidget(panel)
+        panel.set_waveform_visible(was_waveform)
+        if self._selected == ident:
+            self.stack.setCurrentWidget(panel)
 
     # ---- instruments lifecycle -------------------------------------------------------------------
     def reload(self) -> None:
@@ -363,7 +400,7 @@ class MetersPage(QWidget):
         self._apply_deck_splitter_height()
 
         if self._selected in self.panels:
-            self.stack.setCurrentWidget(self.panels[self._selected])
+            self._show_in_stack(self.panels[self._selected])
             self.deck.set_active_instrument(self._selected)
             self._sync_meter_bar()
             if self._selected in stale:
@@ -494,7 +531,9 @@ class MetersPage(QWidget):
             if hasattr(panel, "shutdown"):
                 panel.shutdown()
             QCoreApplication.sendPostedEvents()
-            self.panel_closing.emit(ident)
+            self.panel_closing.emit(ident)         # Waveforms gives it back here if it had it
+            if self._lent is not None and self._lent[0] == ident:
+                self._lent = None
             self.panels.pop(ident)
             self._fluke_info.pop(ident, None)
             self._fluke_held.pop(ident, None)

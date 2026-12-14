@@ -137,19 +137,38 @@ def test_a_setting_is_written_through_auto_the_same_way(tmp_path):
     assert commands.index("RS") < commands.index("PS")
 
 
-def test_a_recall_that_leaves_auto_on_names_the_backup_and_sends_no_change(tmp_path, monkeypatch):
+def test_a_register_the_meter_will_not_show_is_recalled_anyway_and_takes_the_meter_out_of_auto(tmp_path):
+    """The review's finding: the 199C refused `QS 1`-`QS 15` with acknowledge 2, error word 32 ("invalid number
+    of parameters") on 2026-12-08, registers that held setups included. That is not "empty": register 15 is
+    recalled anyway, and the write goes through."""
+    meter, port = meter_in_auto(manual_register=15, qs_registers_refused=True)
+    with pytest.raises(FlukeRejected) as unshown:
+        meter.setup(15)
+    assert (unshown.value.ack, unshown.value.error_word) == (2, 32)
+    assert "would not show setup register 15" in str(unshown.value) and "empty" not in str(unshown.value)
+    mark = len(port.log)
+    result = meter.configure_reading("R2", "V AC", tmp_path, source="B", auto_off_register=15)
+    assert result.left_auto == 15
+    assert "QS 15" in port.log[mark:] and "RS 15" in port.log[mark:]
+    assert nodes(port.setup)[115] == MANUAL
+    assert decode_reading_slots_199c(port.setup)["R2"] == ("B", "V AC")
+
+
+def test_registers_the_meter_will_not_show_are_listed_as_unshown_not_dropped():
+    meter, port = meter_in_auto(manual_register=15, qs_registers_refused=True)
+    listed = meter.list_memory_registers()
+    assert [entry.register for entry in listed] == list(range(1, 16))
+    assert not any(entry.readable for entry in listed)
+    port.qs_registers_refused = False                        # the meter shows them again: 15 is held, the rest empty
+    (held,) = meter.list_memory_registers()
+    assert held.register == 15 and held.readable and held.nodes > 0
+
+
+def test_a_recall_that_leaves_auto_on_names_the_backup_and_sends_no_change(tmp_path):
     """`QS n` refused (as on 2026-12-08): the register cannot be checked first, so it is recalled and judged
     after. One that was stored with AUTO on leaves the meter in AUTO with that setup, and the edit is not sent."""
-    meter, port = meter_in_auto()
+    meter, port = meter_in_auto(qs_registers_refused=True)
     port.stored[15] = edit_setup(port.setup, {14: bytes.fromhex("0000000400")})   # AUTO on as well
-    real_setup = meter.setup
-
-    def setup(register=None):
-        if register is not None:
-            raise FlukeRejected(f"QS {register}", 1, 4, "invalid number of parameters")
-        return real_setup()
-
-    monkeypatch.setattr(meter, "setup", setup)
     mark = len(port.log)
     with pytest.raises(SetReadbackError) as err:
         meter.configure_reading("R2", "Hz", tmp_path, source="B", auto_off_register=15)
@@ -160,16 +179,8 @@ def test_a_recall_that_leaves_auto_on_names_the_backup_and_sends_no_change(tmp_p
     assert port.setup == port.stored[15]
 
 
-def test_a_recall_the_meter_refuses_changes_nothing_and_says_so(tmp_path, monkeypatch):
-    meter, port = meter_in_auto()                            # register 15 empty: RS is refused
-    real_setup = meter.setup
-
-    def setup(register=None):
-        if register is not None:
-            raise FlukeRejected(f"QS {register}", 1, 4, "invalid number of parameters")
-        return real_setup()
-
-    monkeypatch.setattr(meter, "setup", setup)
+def test_a_recall_the_meter_refuses_changes_nothing_and_says_so(tmp_path):
+    meter, port = meter_in_auto(qs_registers_refused=True)   # register 15 empty, and not shown: RS is refused
     before, mark = port.setup, len(port.log)
     with pytest.raises(FlukeRejected) as err:
         meter.configure_reading("R2", "Hz", tmp_path, source="B", auto_off_register=15)
@@ -177,3 +188,27 @@ def test_a_recall_the_meter_refuses_changes_nothing_and_says_so(tmp_path, monkey
     assert err.value.phase == PHASE_BEFORE_PS
     assert "PS" not in sent(port, mark)
     assert port.setup == before
+
+
+def test_a_reading_write_the_meter_takes_as_invalid_is_reported_with_the_backup(tmp_path, monkeypatch):
+    """Review finding 2: the reading-slot encodings were read off the front panel and have not been written from
+    a PC on the bench. The 199C takes an invalid setup by falling into full AUTO, so a reading write after which
+    it reads back in AUTO is reported as that, with the backup of the setup it had."""
+    meter, port = meter_in_auto()
+    port.setup = edit_setup(port.setup, {115: MANUAL})          # AUTO off: the write goes straight out
+    had = port.setup
+    receive = port._receive_block
+
+    def falls_into_auto(data: bytes) -> None:
+        receive(data)
+        if port._block is None:                                 # the whole block was taken: then, as an
+            port.setup = edit_setup(port.setup, {115: b"\x1f"})  # invalid setup does on the bench, full AUTO
+
+    monkeypatch.setattr(port, "_receive_block", falls_into_auto)
+    with pytest.raises(SetReadbackError) as err:
+        meter.configure_reading("R2", "Hz", tmp_path, source="B")
+    assert "fell into full AUTO after the R2 (B · Hz) write" in str(err.value)
+    assert "has not been bench-run" in str(err.value)
+    (backup,) = backups(tmp_path)
+    assert err.value.backup == backup and str(backup) in str(err.value)
+    assert bytes.fromhex(json.loads(backup.read_text(encoding="utf-8"))["raw_hex"]) == had

@@ -463,10 +463,17 @@ def test_adr_001_zero_duplication_between_waveforms_and_meters(made):
     assert FLUKE.id not in win.instruments_page.panels and lcr.id not in win.instruments_page.panels
     assert set(win.meters_page.panels) == {FLUKE.id, lcr.id}
     assert "hantek" not in win.meters_page.panels
-    # Clicking a meter lane in Waveforms -> All instruments jumps to that meter in the Meters tab
+    # A ScopeMeter's lane in Waveforms -> All instruments opens it in Waveforms: the Meters tab's own panel, lent
+    panel = win.meters_page.panels[FLUKE.id]
     win.instruments_page.bench_page.selected.emit(FLUKE.id)
+    assert win.tabs.currentWidget() is win.instruments_page
+    assert win.instruments_page.stack.currentWidget() is panel
+    assert set(win.instruments_page.panels) == {"hantek"}
+    # an OpenLCR's lane jumps to it in the Meters tab, which has its ScopeMeter panel back
+    win.instruments_page.bench_page.selected.emit(lcr.id)
     assert win.tabs.currentWidget() is win.meters_page
-    assert win.meters_page.current() == FLUKE.id
+    assert win.meters_page.current() == lcr.id
+    assert win.meters_page.stack.indexOf(panel) >= 0
 
 
 def test_it_starts_on_the_hantek_page(made):
@@ -495,15 +502,16 @@ def test_the_list_shows_what_the_instrument_list_holds(made):
     assert win.instruments_page.instrument_list.ids() == [BENCH, "hantek", None]
     add_meters(win, FLUKE)
     # Waveforms sidebar reflects all configured instruments under All instruments, while meters remain
-    # exclusively owned by MetersPage (clicking a meter row jumps to Meters with zero duplication).
+    # exclusively owned by MetersPage (a ScopeMeter row shows the Meters page's own panel, lent).
     assert win.instruments_page.instrument_list.labels() == [
         "All instruments", "Hantek DSO2D15", "Fluke 123 · COM6", "+ Add instrument…"]
     assert FLUKE.id not in win.instruments_page.panels
     assert win.meters_page.ordered_ids() == [FLUKE.id]
     assert isinstance(win.meters_page.panels[FLUKE.id].worker, StubFlukeWorker)
     win.instruments_page.instrument_list.setCurrentRow(2)
-    assert win.tabs.currentWidget() is win.meters_page
-    assert win.meters_page.current() == FLUKE.id
+    assert win.tabs.currentWidget() is win.instruments_page
+    assert win.instruments_page.current() == FLUKE.id
+    assert win.instruments_page.visible_plot() is win.meters_page.panels[FLUKE.id].view
 
 
 def test_fluke_capture_enters_the_library(made, qtbot):

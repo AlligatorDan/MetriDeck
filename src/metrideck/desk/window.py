@@ -295,6 +295,8 @@ class MainWindow(QMainWindow):
         self.instruments_page.trend_log_saved.connect(lambda _path: self.library_tab.refresh())
         self.instruments_page.selected.connect(lambda _ident: self._on_instrument_changed())
         self.instruments_page.meter_selected.connect(self._show_meter)
+        # a ScopeMeter picked in Waveforms opens there, in its Waveform view: the Meters page lends its panel
+        self.instruments_page.set_meter_lender(self.meters_page)
         self.instruments_page.instruments_changed.connect(self.meters_page.reload)
         self.instruments_page.instruments_changed.connect(
             lambda: self.log_tab.set_instruments(self._log_instruments())
@@ -566,7 +568,7 @@ class MainWindow(QMainWindow):
         self.instruments_page.select(HANTEK.id)
 
     def _show_meter(self, ident: str) -> None:
-        """Jump from a BenchView meter lane directly to that meter in the Meters tab."""
+        """Jump from a Waveforms meter row or lane that does not open there (an OpenLCR) to the Meters tab."""
         self.tabs.setCurrentWidget(self.meters_page)
         self.meters_page.select(ident)
 
@@ -753,17 +755,24 @@ class MainWindow(QMainWindow):
         return (self.tabs.currentWidget() is self.instruments_page
                 and self.instruments_page.current() == HANTEK.id)
 
+    def _shown_meter(self) -> str | None:
+        """The meter whose panel is showing: the Meters tab's selection, or a ScopeMeter opened in Waveforms."""
+        page = self.tabs.currentWidget()
+        if page is self.meters_page:
+            return self.meters_page.current()
+        if page is self.instruments_page:
+            return self.instruments_page.shown_meter()
+        return None
+
     def _meter_panel(self):
-        """The meter panel being shown on the Meters tab, or None."""
-        if self.tabs.currentWidget() is not self.meters_page:
-            return None
-        ident = self.meters_page.current()
+        """The meter panel being shown (on the Meters tab, or a ScopeMeter's in Waveforms), or None."""
+        ident = self._shown_meter()
         return None if ident is None else self.meters_page.panels.get(ident)
 
     def _shown_status(self) -> StatusView:
         """What the status bar shows: the selected instrument's state, or every instrument's at the bench."""
-        if self.tabs.currentWidget() is self.meters_page:
-            ident = self.meters_page.current()
+        if self.tabs.currentWidget() is self.meters_page or self._shown_meter() is not None:
+            ident = self._shown_meter()
             if ident is not None and ident in self.meters_page.panels:
                 panel = self.meters_page.panels[ident]
                 view = self._meter_view(ident)
@@ -798,8 +807,8 @@ class MainWindow(QMainWindow):
         often the very refusal Ask/Override exist for."""
         v = self._shown_status()
         mine = st.is_me(v.holder, self._me_pid)
-        if self.tabs.currentWidget() is self.meters_page:
-            ident = self.meters_page.current()
+        if self.tabs.currentWidget() is self.meters_page or self._shown_meter() is not None:
+            ident = self._shown_meter()
             one = ident is not None and ident in self.meters_page.panels
             held = self._meter_view(ident).color == "amber" if one else (v.color == "amber")
         else:
@@ -864,11 +873,15 @@ class MainWindow(QMainWindow):
         self._last_tab = w
         if prev is self.meters_page and w is not self.meters_page:
             self.meters_page.on_tab_left()
+        if prev is self.instruments_page and w is not self.instruments_page:
+            self.instruments_page.on_tab_left()     # a borrowed ScopeMeter panel goes back to Meters first
         self._update_instrument_actions()
         if not self._capturing:
             self._paint_status_bar()
         if w is self.meters_page:
             self.meters_page.on_tab_entered()
+        elif w is self.instruments_page:
+            self.instruments_page.on_tab_entered()
         elif w is self.report_tab or w is self.library_tab:
             w.activated()
 

@@ -1241,15 +1241,19 @@ def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_de
                 f"{ident}: {widget} ({top_left.y()}..{bottom_right.y()}) outside viewport 0..{viewport.height()}"
             )
 
-    # Meters tab starts in Meter readout mode; full waveform readout is one click away via Waveform view
+    # A ScopeMeter's lane opens that meter in Waveforms, in its Waveform view (the Meters tab's own panel,
+    # lent); on Meters it is back in the Meter readout it starts in there
     desk.bench.lanes[FLUKE.id].name.click()
     QApplication.processEvents()
-    assert desk.win.tabs.currentWidget() is desk.win.meters_page
+    assert desk.win.tabs.currentWidget() is desk.win.instruments_page
+    assert desk.page.shown_meter() == FLUKE.id
+    assert desk.panel(FLUKE.id).is_waveform_visible()
+    assert desk.panel(FLUKE.id).view._readout_scroll.isVisible()
+    desk.win.tabs.setCurrentWidget(desk.win.meters_page)
+    desk.meters.select(FLUKE.id)
+    QApplication.processEvents()
     assert desk.meters.current() == FLUKE.id
     assert not desk.panel(FLUKE.id).is_waveform_visible()
-    desk.panel(FLUKE.id).waveform_view_button.click()
-    QApplication.processEvents()
-    assert desk.panel(FLUKE.id).view._readout_scroll.isVisible()
 
 
 def test_lane_shows_record_math_read_only(qtbot, desk):

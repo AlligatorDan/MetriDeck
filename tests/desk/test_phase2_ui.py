@@ -55,7 +55,7 @@ def test_fluke_panel_saved_memory_scan_and_recall_capture(qtbot, tmp_path):
     meter = FlukeScopeMeter(link)
     cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")
     library = Library(tmp_path / "caps")
-    worker = FlukeWorker(cfg, connect=lambda *a, **kw: meter).start()
+    worker = FlukeWorker(cfg, connect=lambda *a, **kw: meter, captures_dir=tmp_path / "caps").start()
     panel = FlukePanel(cfg, library, worker)
     qtbot.addWidget(panel)
     try:
@@ -67,11 +67,29 @@ def test_fluke_panel_saved_memory_scan_and_recall_capture(qtbot, tmp_path):
 
         saved: list = []
         panel.capture_saved.connect(saved.append)
+        asked: list[str] = []
+        before = port.setup
+
+        def say_no(title: str, text: str) -> bool:
+            asked.append(text)
+            return False
+
+        panel._confirm = say_no                    # it asks first, and No changes nothing
+        panel.recall_capture_button.click()
+        assert len(asked) == 1 and "replaced by register 15's" in asked[0] and "backup" in asked[0]
+        qtbot.wait(200)
+        assert not any(line.startswith("RS") for line in port.log) and port.setup == before
+
+        panel._confirm = lambda title, text: True
         panel.recall_capture_button.click()
         until(qtbot, lambda: len(saved) == 1 and not panel.capture_in_progress(), timeout=15000)
         rec = saved[0]
         assert rec.settings.get("Fluke recalled register") == "15"
-        assert "(mem 15)" in rec.name
+        assert rec.settings.get("Fluke capture") == "live, under setup register 15 as recalled"
+        backup = Path(rec.settings["Fluke setup backup"])           # the setup it had, saved before RS
+        assert backup.parent == tmp_path / "caps" / "setup-backups" / "fluke199c"
+        assert bytes.fromhex(json.loads(backup.read_text(encoding="utf-8"))["raw_hex"]) == before
+        assert "(setup 15)" in rec.name
         assert bool(panel.view.curves)
     finally:
         assert worker.shutdown(5.0) is True
@@ -1251,3 +1269,75 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
         assert third.measurement == "A · V AC"
     finally:
         page.shutdown()
+
+
+def test_a_scopemeter_picked_in_waveforms_opens_there_in_its_waveform_view(qtbot, tmp_path, monkeypatch):
+    """Waveforms: a 123 or 199C row opens that meter's own panel there, in its Waveform view, rather than
+    jumping to Meters. The panel is the Meters tab's (one panel, one worker): Meters gets it back, in the view
+    it had there, whenever Waveforms stops showing, and Waveforms borrows it again on coming back. An OpenLCR
+    (no waveform) still jumps to Meters."""
+    from metrideck.desk.instruments_page import BENCH
+    from metrideck.desk.window import MainWindow
+    from metrideck.instruments.registry import HANTEK
+    from .test_fluke_panel import StubFlukeWorker
+    from .test_window import StubOpenLcrWorker, StubWorker
+
+    reg_path = tmp_path / "instruments.json"
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(reg_path))
+    reg_path.write_text(json.dumps({
+        "format": 1,
+        "instruments": [
+            {"id": "fluke123", "model": "fluke123", "port": "COM8"},
+            {"id": "fluke199c", "model": "fluke199c", "port": "COM6"},
+            {"id": "openlcr", "model": "openlcr", "port": "COM7"},
+        ],
+    }), encoding="utf-8")
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    win = MainWindow(cfg, StubWorker(), make_fluke_worker=StubFlukeWorker, make_openlcr_worker=StubOpenLcrWorker)
+    qtbot.addWidget(win)
+    try:
+        wp, mp = win.instruments_page, win.meters_page
+        rows = wp.instrument_list
+        p123, p199 = mp.panels["fluke123"], mp.panels["fluke199c"]
+        assert not p123.is_waveform_visible() and not p199.is_waveform_visible()   # Meters shows readings
+        assert "(Meters tab)" not in rows.item(rows.ids().index("fluke199c")).toolTip()
+        assert "(Meters tab)" in rows.item(rows.ids().index("openlcr")).toolTip()
+
+        rows.setCurrentRow(rows.ids().index("fluke199c"))
+        assert win.tabs.currentWidget() is wp                       # stayed in Waveforms
+        assert wp.current() == "fluke199c" and wp.shown_meter() == "fluke199c"
+        assert wp.stack.currentWidget() is p199
+        assert p199.is_waveform_visible()
+        assert wp.visible_plot() is p199.view
+        assert win._meter_panel() is p199                           # Space and Ctrl+Shift+R reach its buttons
+        assert mp.stack.indexOf(p199) < 0
+
+        rows.setCurrentRow(rows.ids().index("fluke123"))           # another meter: the first goes back
+        assert wp.stack.currentWidget() is p123 and p123.is_waveform_visible()
+        assert mp.stack.indexOf(p199) >= 0 and not p199.is_waveform_visible()
+
+        win.tabs.setCurrentWidget(mp)                               # Meters has it back, as it was there
+        assert wp.shown_meter() is None
+        assert mp.stack.indexOf(p123) >= 0 and not p123.is_waveform_visible()
+        mp.select("fluke123")
+        assert mp.stack.currentWidget() is p123
+
+        win.tabs.setCurrentWidget(wp)                               # and Waveforms opens it again
+        assert wp.stack.currentWidget() is p123 and p123.is_waveform_visible()
+
+        jumped: list[str] = []
+        wp.meter_selected.connect(jumped.append)
+        rows.setCurrentRow(rows.ids().index("openlcr"))             # an OpenLCR still jumps to Meters
+        assert jumped == ["openlcr"]
+        assert win.tabs.currentWidget() is mp
+
+        win.tabs.setCurrentWidget(wp)
+        wp.select(BENCH)
+        assert wp.shown_meter() is None and mp.stack.indexOf(p123) >= 0
+        wp.bench_page.selected.emit("fluke199c")                    # its lane in All instruments opens it too
+        assert wp.stack.currentWidget() is p199 and win.tabs.currentWidget() is wp
+        wp.select(HANTEK.id)
+        assert wp.stack.currentWidget() is win.capture_tab and mp.stack.indexOf(p199) >= 0
+    finally:
+        win.close()

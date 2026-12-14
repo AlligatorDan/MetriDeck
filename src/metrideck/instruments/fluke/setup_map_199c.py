@@ -47,8 +47,11 @@ _TRIGGER_MODE_CODES = {"free run": 0x00, "on trigger": 0x01}
 _READING_1_NODE = 51
 _READING_1_KINDS = {0x03: "V rms", 0x04: "V peak-to-peak"}
 
-# Bench-verified node 51 (R1) / node 52 (R2) payloads (`docs/hardware-notes.md` section 199C-6):
-# byte 0 = 0x80 (on), byte 1 = source (0x01 A, 0x02 B), byte 2 = kind, bytes 3-4 = sub-options.
+# Node 51 (R1) / node 52 (R2) payloads, as read off front-panel changes (`docs/hardware-notes.md` 199C-6, the
+# Reading 1 / 2 row): byte 0 = 0x80 (on), byte 1 = source (0x01 A, 0x02 B), byte 2 = kind, bytes 3-4 = sub-options.
+# Observed, not yet written from a PC on the bench: no PS of node 52, of source B, of Hz (sub-options 0a 08), or of
+# one slot on alone has been sent to the meter (the watch fixtures only show both slots' byte 0 changing together).
+# The 199C takes an invalid setup by falling into full AUTO, which `configure_reading` checks for after its PS.
 READING_SLOT_NODES_199C: dict[str, int] = {"R1": 51, "R2": 52}
 READING_SOURCES_199C: dict[str, int] = {"A": 0x01, "B": 0x02}
 _READING_SOURCE_NAMES_199C: dict[int, str] = {code: name for name, code in READING_SOURCES_199C.items()}
@@ -375,7 +378,7 @@ def decode_reading_slots_199c(raw: bytes) -> dict[str, tuple[str, str] | None]:
 
 
 def encode_reading_slot_199c(slot: str, source: str, kind: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
-    """Encode a verified Fluke 199C reading slot (R1 -> node 51, R2 -> node 52).
+    """Encode a Fluke 199C reading slot (R1 -> node 51, R2 -> node 52) in the front-panel-observed encoding.
 
     Enables input B (node 20 bit 0x80) in the same setup when `source == "B"` and input B is currently off.
     Refuses unknown slots, unmapped kinds, or missing/unexpectedly sized nodes rather than guessing bytes.

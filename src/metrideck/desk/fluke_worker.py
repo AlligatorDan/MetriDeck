@@ -55,7 +55,8 @@ SLOT_STOPPING = "the MetriDeck service is stopping"
 
 # Record-only keys kept in saved capture metadata, never shown in the live panel's Settings table.
 _RECORD_ONLY_KEYS = frozenset({
-    "Instrument", "Fluke identity", "Serial port", "Fluke recalled register",
+    "Instrument", "Fluke identity", "Serial port", "Fluke recalled register", "Fluke capture",
+    "Fluke setup backup",
     "Fluke first sample (s from trigger)", "Fluke waveform clock",
     "Channel 1 label", "Channel 2 label",
 })
@@ -72,6 +73,17 @@ def _record_only_key(key: object) -> bool:
     name = str(key)
     return (name in _RECORD_ONLY_KEYS or name.startswith(":")
             or (name.startswith("Channel ") and name.endswith(" label")))
+
+
+def _recalled_note(e: BaseException) -> str:
+    """What a Recall & capture that failed after its `RS` left behind: the recalled setup on the meter, and the
+    backup of the one it had (`FlukeScopeMeter.recall_and_capture`)."""
+    register = getattr(e, "recalled", None)
+    if register is None:
+        return ""
+    backup = getattr(e, "backup", None)
+    kept = f"; the setup it had is in {backup}" if backup is not None else ""
+    return f" (the meter now has setup register {register}, recalled before the capture failed{kept})"
 
 
 def _leaves_auto(meter) -> bool:
@@ -973,17 +985,24 @@ class FlukeWorker(QObject):
 
     @Slot(int, str, bool, object)
     def recall_and_capture(self, register: int, channels: str, minmax: bool, tag: object = None) -> None:
-        """Recall stored register `register` and capture its waveform traces under one hold."""
+        """Recall stored register `register` and capture its waveform traces under one hold. The setup the
+        meter had is backed up first, where settings writes keep theirs; a capture that fails after the recall
+        says the meter now has the recalled setup, and where the one it had is."""
         def act() -> None:
             try:
+                if self._captures_dir is None:
+                    raise DsoError("no captures folder is configured, and a setup backup is required "
+                                   "before recalling a setup register")
                 meter = self._ensure()
                 selected = channels or "".join(self.model.channels)
-                capture, settings = meter.recall_and_capture(int(register), selected, minmax=bool(minmax))
+                backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
+                capture, settings = meter.recall_and_capture(int(register), selected, minmax=bool(minmax),
+                                                             backup_dir=backup_dir)
             except Cancelled:
                 raise
             except Exception as e:
                 if tag is not None:
-                    self._emit(self.capture_failed, tag, _explain(e))
+                    self._emit(self.capture_failed, tag, _explain(e) + _recalled_note(e))
                 raise
             self._emit(self.captured, capture, settings, tag)
             panel_settings = _panel_settings(settings)

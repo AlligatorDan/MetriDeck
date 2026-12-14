@@ -12,6 +12,7 @@ from metrideck import cli
 from metrideck.errors import ProtocolError, RecordingWouldStop
 from metrideck.instruments.fluke import Fluke123, MemoryRegister
 from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke.codec import edit_setup
 from metrideck.instruments.fluke.profiles import (
     PROFILE_123, PROFILE_124, PROFILE_125,
     PROFILE_190_II,
@@ -139,6 +140,34 @@ def test_recall_and_capture_123_and_199c_guard():
         with pytest.raises(ValueError, match="min/max"):
             meter.recall_and_capture(1, "A", minmax=True)
     assert not any(cmd.startswith("RS") for cmd in idle.log)
+
+
+def test_recall_and_capture_backs_up_the_setup_first_and_says_the_capture_is_live(tmp_path):
+    """Review finding 3: `RS` replaces the meter's setup, so the setup it had is saved before it; the 199C does
+    not hold after `RS`, so the traces are a live capture under the recalled setup, and the settings say so."""
+    port = FakeFluke199CPort(mode="scope")
+    had = port.setup
+    port.stored[2] = edit_setup(had, {111: bytes.fromhex("0000001800")})
+    with FlukeScopeMeter(_link_for(port, PROFILE_199C)) as meter:
+        _captured, settings = meter.recall_and_capture(2, "A", backup_dir=tmp_path)
+    (backup,) = tmp_path.glob("*.fluke-setup.json")
+    assert bytes.fromhex(json.loads(backup.read_text(encoding="utf-8"))["raw_hex"]) == had
+    assert settings["Fluke setup backup"] == str(backup)
+    assert settings["Fluke capture"] == "live, under setup register 2 as recalled"
+    commands = [line.split(" ")[0] for line in port.log]
+    assert commands.index("QS") < commands.index("RS") < commands.index("QW")
+
+    # a capture that fails after the recall says the meter has the recalled setup, and where the old one is
+    port = FakeFluke199CPort(mode="scope")
+    port.stored[2] = port.setup
+    with FlukeScopeMeter(_link_for(port, PROFILE_199C)) as meter:
+        def fails(*_args, **_kwargs):
+            raise ProtocolError("the transfer broke off")
+        meter.capture = fails
+        with pytest.raises(ProtocolError) as err:
+            meter.recall_and_capture(2, "A", backup_dir=tmp_path / "again")
+    assert err.value.recalled == 2
+    assert err.value.backup is not None and err.value.backup.parent == tmp_path / "again"
 
 
 def test_cli_fluke_memory_list_and_recall(tmp_path, monkeypatch):

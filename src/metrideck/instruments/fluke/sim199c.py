@@ -27,6 +27,7 @@ _INTERFACE_VERSION = "1993.0"   # CV, as recorded
 _READINGS = (11, 21)            # QM <no> that answer in scope and TrendPlot modes; QM 31 and the rest are refused
 _TRACES = (10, 11, 20, 21)      # QW <trace>; TrendPlot records 11 and 21 only
 _REGISTERS = range(1, 16)       # SS, RS and QS <n> stores
+_PARAMETER_COUNT = 32           # error word: "invalid number of parameters"
 
 
 def _recorded(name: str) -> bytes:
@@ -52,12 +53,15 @@ class FakeFluke199CPort(FakeFluke123Port):
 
     `auto_refuses_writes` keeps the real meter's AUTO rule (`_receive_block`); off by default, so a test that edits
     the recorded setup, which has AUTO on, is not refused. `manual_register` stores, as the bench meter keeps in
-    register 15, the starting setup with AUTO off (MANUAL) in that register, for the desk's way out of AUTO."""
+    register 15, the starting setup with AUTO off (MANUAL) in that register, for the desk's way out of AUTO.
+    `qs_registers_refused` refuses every `QS <n>` of a stored register with acknowledge 2 and error word 32
+    ("invalid number of parameters"), held or empty, as the bench meter did on 2026-12-08 while `RS` still
+    recalled them."""
 
     _PS_BUMP_NODES: tuple[int, ...] = ()           # 199C stores a received PS block unchanged
 
     def __init__(self, *, mode: str = "scope", table_changes: int = 0, auto_refuses_writes: bool = False,
-                 manual_register: int | None = None, **port_kwargs: Any):
+                 manual_register: int | None = None, qs_registers_refused: bool = False, **port_kwargs: Any):
         if mode not in ("scope", "meter", "trend", "trend_stopped"):
             raise ValueError(f"a simulated 199C is in 'scope', 'meter', 'trend' or 'trend_stopped', not {mode!r}")
         # the 123's constructor reads its own setup for `mode`: start it as a scope and set the 199C's own state
@@ -72,6 +76,7 @@ class FakeFluke199CPort(FakeFluke123Port):
         self.table_changes = table_changes      # how many times its display slots move while it is read
         self._table_queries = 0
         self.auto_refuses_writes = auto_refuses_writes
+        self.qs_registers_refused = qs_registers_refused
         if manual_register is not None:
             self.stored[_number_or_refused(str(manual_register))] = edit_setup(self.setup, {AUTO_NODE_199C: b"\x00"})
 
@@ -107,6 +112,8 @@ class FakeFluke199CPort(FakeFluke123Port):
         if name == "QS":
             if argument in ("", "0"):               # QS and QS 0: the live setup
                 return self.setup
+            if self.qs_registers_refused:
+                raise _Rejected(2, _PARAMETER_COUNT)
             return self._register(argument)         # 1 to 15 when stored; out of range is acknowledge 2
         if name == "QP":
             if argument not in ("0", "0,0"):
