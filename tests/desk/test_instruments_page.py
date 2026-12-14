@@ -14,9 +14,11 @@ from PySide6.QtCore import QObject, Signal  # noqa: E402
 from PySide6.QtWidgets import QWidget  # noqa: E402
 
 from metrideck.desk import colours  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
 from metrideck.desk.instruments_page import (ADD_LABEL, BENCH, BENCH_LABEL, WORKER_TRIES,  # noqa: E402
                                              InstrumentsPage)
 from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.plot import WaveformView  # noqa: E402
 from metrideck.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
 from metrideck.desk.instruments_page import LIST_WIDTH  # noqa: E402
@@ -86,13 +88,14 @@ class StubCaptureTab(QWidget):
 
 
 class Page:
-    """An InstrumentsPage and everything it made: its workers and its stub capture tab."""
+    """`InstrumentsPage` (Waveforms) + `MetersPage` (Meters), wired together like `MainWindow`."""
 
-    def __init__(self, widget: InstrumentsPage, capture_tab: StubCaptureTab, workers: list[StubFlukeWorker]):
-        self.widget, self.capture_tab, self.workers = widget, capture_tab, workers
+    def __init__(self, widget: InstrumentsPage, meters: MetersPage, capture_tab: StubCaptureTab,
+                 workers: list[StubFlukeWorker]):
+        self.widget, self.meters, self.capture_tab, self.workers = widget, meters, capture_tab, workers
 
     def panel(self, ident: str):
-        return self.widget.panels[ident]
+        return self.widget.panels[ident] if ident in self.widget.panels else self.meters.panels[ident]
 
     def worker(self, ident: str) -> StubFlukeWorker:
         return next(w for w in self.workers if w.instrument_id == ident)
@@ -102,6 +105,10 @@ class Page:
 
     def ids(self) -> list[str]:
         return self.widget.instrument_list.ids()
+
+    def reload(self) -> None:
+        self.meters.reload()
+        self.widget.reload()
 
 
 def _slot(ident: str, port: str, **kw) -> dict:
@@ -139,9 +146,14 @@ def make_page(qtbot, registry, tmp_path):
             workers.append(worker)
             return worker
 
-        widget = InstrumentsPage(capture_tab, Library(tmp_path / "library"), make_worker)
+        lib = Library(tmp_path / "library")
+        cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=lib.dir, reports_dir=tmp_path / "reports")
+        meters = MetersPage(lib, cfg, make_worker)
+        qtbot.addWidget(meters)
+        widget = InstrumentsPage(capture_tab, lib, meter_panels=meters.panels)
         qtbot.addWidget(widget)
-        page = Page(widget, capture_tab, workers)
+        meters.instruments_changed.connect(widget.sync_bench)
+        page = Page(widget, meters, capture_tab, workers)
         pages.append(page)
         return page
 
@@ -150,6 +162,8 @@ def make_page(qtbot, registry, tmp_path):
     finally:
         for page in pages:
             page.widget.stop_workers()
+            page.meters.stop_workers()
+            page.meters.shutdown()
             page.widget.shutdown()
 
 
@@ -161,20 +175,25 @@ def test_it_starts_on_the_hantek_page_with_its_plot(make_page):
 
 
 def test_the_rows_are_the_bench_the_instruments_and_add(make_page):
+    """Waveforms sidebar lists All instruments, oscilloscopes, and Add; meters live in MetersPage (ADR-001)."""
     page = make_page(FLUKE, OTHER)
-    assert page.rows() == [BENCH_LABEL, "Hantek DSO2D15", "Fluke 123 · COM6", "Fluke 123 · COM7", ADD_LABEL]
-    assert page.ids() == [BENCH, HANTEK.id, FLUKE.id, OTHER.id, None]
+    assert page.rows() == [BENCH_LABEL, "Hantek DSO2D15", ADD_LABEL]
+    assert page.ids() == [BENCH, HANTEK.id, None]
+    assert set(page.widget.panels) == {HANTEK.id}
+    assert page.meters.ordered_ids() == [FLUKE.id, OTHER.id]
 
 
 def test_selecting_a_row_switches_the_page(make_page):
     page = make_page(FLUKE, OTHER)
     seen: list[str] = []
-    page.widget.selected.connect(seen.append)
-    page.widget.instrument_list.select(OTHER.id)
-    assert page.widget.current() == OTHER.id and seen == [OTHER.id]
-    assert page.widget.visible_plot() is page.panel(OTHER.id).view
+    page.meters.selected.connect(seen.append)
+    page.meters.select(OTHER.id)
+    assert page.meters.current() == OTHER.id and seen == [OTHER.id]
+    assert page.meters.visible_plot() is page.panel(OTHER.id).view
+    wave_seen: list[str] = []
+    page.widget.selected.connect(wave_seen.append)
     page.widget.select(BENCH)
-    assert page.widget.current() == BENCH and seen[-1] == BENCH
+    assert page.widget.current() == BENCH and wave_seen[-1] == BENCH
     assert page.widget.instrument_list.current_id() == BENCH
 
 
@@ -182,9 +201,9 @@ def test_the_add_row_asks_and_leaves_the_page_where_it_was(make_page):
     page = make_page(FLUKE)
     asked: list[bool] = []
     page.widget.add_requested.connect(lambda: asked.append(True))
-    page.widget.select(FLUKE.id)
+    page.widget.select(BENCH)
     page.widget.instrument_list.setCurrentRow(page.ids().index(None))
-    assert asked == [True] and page.widget.current() == FLUKE.id
+    assert asked == [True] and page.widget.current() == BENCH
 
 
 def test_a_capture_saved_by_either_page_reaches_the_window(make_page):
@@ -192,7 +211,9 @@ def test_a_capture_saved_by_either_page_reaches_the_window(make_page):
     saved: list[object] = []
     told: list[str] = []
     page.widget.capture_saved.connect(saved.append)
+    page.meters.capture_saved.connect(saved.append)
     page.widget.message.connect(told.append)
+    page.meters.message.connect(told.append)
     page.capture_tab.capture_saved.emit("hantek record")
     page.capture_tab.message.emit("the scope is busy")
     page.panel(FLUKE.id).capture_saved.emit("fluke record")
@@ -203,56 +224,56 @@ def test_a_capture_saved_by_either_page_reaches_the_window(make_page):
 
 def test_reload_adds_a_panel_for_a_meter_that_appeared(make_page, registry):
     page = make_page(FLUKE)
-    assert sorted(page.widget.panels) == ["fluke123", "hantek"]
+    assert sorted(page.meters.panels) == ["fluke123"]
+    assert sorted(page.widget.panels) == ["hantek"]
     registry(FLUKE, OTHER)
-    page.widget.reload()
-    assert sorted(page.widget.panels) == ["fluke123", "fluke123-2", "hantek"]
+    page.reload()
+    assert sorted(page.meters.panels) == ["fluke123", "fluke123-2"]
     assert page.worker(OTHER.id) is not None
-    assert page.rows()[2:4] == ["Fluke 123 · COM6", "Fluke 123 · COM7"]
+    assert page.meters.ordered_ids() == [FLUKE.id, OTHER.id]
 
 
 def test_reload_rebuilds_a_panel_whose_port_changed(make_page, registry):
     page = make_page(FLUKE)
     before, worker = page.panel(FLUKE.id), page.worker(FLUKE.id)
     registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))
-    page.widget.reload()
+    page.reload()
     assert page.panel(FLUKE.id) is not before
     assert page.panel(FLUKE.id).config.port == "COM9"
     assert "shutdown" in worker.calls                     # its worker is stopped and its saves drained
-    assert page.widget.current() == "hantek"              # its page went away under the selection
+    assert page.meters.current() == FLUKE.id              # selection stays on the rebuilt meter
 
 
 def test_a_changed_model_replaces_the_panel_it_built(make_page):
     page = make_page(FLUKE)
     before, worker = page.panel(FLUKE.id), page.worker(FLUKE.id)
-    page.widget.set_instruments([HANTEK, InstrumentConfig(FLUKE.id, "fluke123", FLUKE.port)])
+    page.meters.set_instruments([HANTEK, InstrumentConfig(FLUKE.id, "fluke123", FLUKE.port)])
     assert page.panel(FLUKE.id) is before                 # nothing about it changed
-    page.widget.set_instruments([HANTEK, InstrumentConfig(FLUKE.id, "dso2d15", FLUKE.port)])
-    assert FLUKE.id not in page.widget.panels             # a meter panel no longer fits this entry
+    page.meters.set_instruments([HANTEK, InstrumentConfig(FLUKE.id, "dso2d15", FLUKE.port)])
+    assert FLUKE.id not in page.meters.panels             # a meter panel no longer fits this entry
     assert "shutdown" in worker.calls
 
 
 def test_reload_keeps_the_panel_and_the_worker_of_an_unchanged_meter(make_page):
     page = make_page(FLUKE, OTHER)
     before = page.panel(FLUKE.id)
-    page.widget.select(FLUKE.id)
-    page.widget.reload()
+    page.meters.select(FLUKE.id)
+    page.reload()
     assert page.panel(FLUKE.id) is before
     assert page.worker(FLUKE.id).calls == []              # nothing was asked of it, and it was not stopped
-    assert page.widget.current() == FLUKE.id              # and the person is still looking at it
-    assert page.widget.instrument_list.current_id() == FLUKE.id
+    assert page.meters.current() == FLUKE.id              # and the person is still looking at it
 
 
 def test_a_removed_meter_is_shut_down_and_its_page_goes(make_page, registry):
     page = make_page(FLUKE, OTHER)
-    page.widget.select(OTHER.id)
+    page.meters.select(OTHER.id)
     worker = page.worker(OTHER.id)
     registry(FLUKE)
-    page.widget.reload()
-    assert OTHER.id not in page.widget.panels
+    page.reload()
+    assert OTHER.id not in page.meters.panels
     assert "shutdown" in worker.calls
-    assert page.widget.current() == "hantek"
-    assert page.rows() == [BENCH_LABEL, "Hantek DSO2D15", "Fluke 123 · COM6", ADD_LABEL]
+    assert page.meters.current() == FLUKE.id
+    assert page.meters.ordered_ids() == [FLUKE.id]
 
 
 def test_the_dots_come_from_the_service_status(make_page):
@@ -262,20 +283,23 @@ def test_the_dots_come_from_the_service_status(make_page):
         FLUKE.id: _slot(FLUKE.id, "COM6", state="open",
                         holder={"name": "notebook", "pid": 99, "kind": "client"}),
         OTHER.id: _slot(OTHER.id, "COM7", state="error", error="could not open COM7")}}
+    page.meters.set_status(status, ME)
     page.widget.set_status(status, ME)
-    assert listing.state_of(FLUKE.id) == "amber"
-    assert listing.state_of(OTHER.id) == "red"
     assert listing.state_of(HANTEK.id) == "green"
-    assert "could not open COM7" in listing.tooltip_of(OTHER.id)
-    page.widget.set_status({"usb": "error", "holder": None, "clients": []}, ME)   # a v1 service knows no meters
-    assert listing.state_of(FLUKE.id) == "red" and listing.state_of(HANTEK.id) == "red"
-    page.widget.set_status(None, ME)                      # no service at all
-    assert listing.state_of(HANTEK.id) == "red" and listing.state_of(OTHER.id) == "red"
+    assert page.meters._views[FLUKE.id].color == "amber"
+    assert page.meters._views[OTHER.id].color == "red"
+    assert "could not open COM7" in page.meters._views[OTHER.id].text
+    page.meters.set_status({"usb": "error", "holder": None, "clients": []}, ME)
+    page.widget.set_status({"usb": "error", "holder": None, "clients": []}, ME)
+    assert listing.state_of(HANTEK.id) == "red" and page.meters._views[FLUKE.id].color == "red"
+    page.meters.set_status(None, ME)
+    page.widget.set_status(None, ME)
+    assert listing.state_of(HANTEK.id) == "red" and page.meters._views[OTHER.id].color == "red"
 
 
 def test_each_panel_shows_the_status_of_its_own_meter(make_page):
     page = make_page(FLUKE, OTHER)
-    page.widget.set_status({"instruments": {OTHER.id: _slot(OTHER.id, "COM7", state="error",
+    page.meters.set_status({"instruments": {OTHER.id: _slot(OTHER.id, "COM7", state="error",
                                                             error="the cable is out")}}, ME)
     assert "the cable is out" in page.panel(OTHER.id).status_label.text()
     assert not page.panel(OTHER.id).capture_ab_button.isEnabled()
@@ -287,10 +311,11 @@ def test_each_panel_shows_the_status_of_its_own_meter(make_page):
 def test_close_stops_every_worker_and_drains_every_page(make_page):
     page = make_page(FLUKE, OTHER)
     workers = list(page.workers)
-    page.widget.stop_workers()                    # no capture can arrive after the saves are drained
+    page.meters.stop_workers()
     assert [w.calls.count("shutdown") for w in workers] == [1, 1]
-    page.widget.stop_workers()                    # a worker is stopped once, not twice
+    page.meters.stop_workers()                    # a worker is stopped once, not twice
     assert [w.calls.count("shutdown") for w in workers] == [1, 1]
+    page.meters.shutdown()
     page.widget.shutdown()                        # then every page's saves, the capture tab's too
     assert page.capture_tab.calls == ["shutdown"]
 
@@ -301,10 +326,10 @@ def test_one_worker_that_will_not_stop_does_not_hide_the_others(make_page):
     page = make_page(FLUKE, OTHER)
     stuck = StubbornWorker(FLUKE.id)              # the first panel in the list, so a short cut would hide OTHER
     page.panel(FLUKE.id).worker = stuck
-    assert page.widget.stop_workers() is False
+    assert page.meters.stop_workers() is False
     assert stuck.shutdown_asks == WORKER_TRIES
     assert page.worker(OTHER.id).calls.count("shutdown") == 1, "the other meter was never asked to stop"
-    assert page.widget.stop_workers() is False
+    assert page.meters.stop_workers() is False
     assert page.worker(OTHER.id).calls.count("shutdown") == 1     # stopped once, not twice
 
 
@@ -316,10 +341,10 @@ def test_a_panel_parked_by_a_reload_still_has_its_worker_stopped(make_page, regi
     stuck.qthread = StubThread()                  # its thread is still running when the panel is closed
     page.panel(OTHER.id).worker = stuck
     registry(FLUKE)                               # OTHER is gone: its panel is parked, not thrown away
-    page.widget.reload()
-    assert len(page.widget._closing) == 1
+    page.reload()
+    assert len(page.meters._closing) == 1
     assert stuck.shutdown_asks == WORKER_TRIES    # the reload tried, and could not finish
-    assert page.widget.stop_workers() is False    # so it is asked again with the others
+    assert page.meters.stop_workers() is False    # so it is asked again with the others
     assert stuck.shutdown_asks == 2 * WORKER_TRIES
 
 
@@ -328,13 +353,13 @@ def test_what_is_remembered_is_the_worker_not_its_address(make_page, registry):
     worker, and the next one can take over its address and be left running."""
     page = make_page(FLUKE)
     first = page.panel(FLUKE.id).worker
-    assert page.widget.stop_workers() is True
-    assert first in page.widget._stopped          # the worker itself, not `id(worker)`
+    assert page.meters.stop_workers() is True
+    assert first in page.meters._stopped          # the worker itself, not `id(worker)`
     registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))    # same id, new port: a new worker
-    page.widget.reload()
+    page.reload()
     second = page.panel(FLUKE.id).worker
     assert second is not first
-    assert page.widget.stop_workers() is True
+    assert page.meters.stop_workers() is True
     assert second.calls.count("shutdown") == 1    # the new worker was stopped on its own account
 
 
@@ -342,11 +367,11 @@ def test_a_meter_that_appears_later_gets_the_theme_and_the_status(make_page, reg
     """A panel built after the window painted itself starts where the others are: the current theme, and
     what the service already said about its meter."""
     page = make_page()
-    page.widget.apply_theme(False)
-    page.widget.set_status({"instruments": {FLUKE.id: _slot(FLUKE.id, "COM6", state="error",
+    page.meters.apply_theme(False)
+    page.meters.set_status({"instruments": {FLUKE.id: _slot(FLUKE.id, "COM6", state="error",
                                                             error="could not open COM6: no meter")}}, ME)
     registry(FLUKE)
-    page.widget.reload()
+    page.reload()
     panel = page.panel(FLUKE.id)
     assert "could not open COM6" in panel.status_label.text()
     assert not panel.capture_ab_button.isEnabled() and panel.refresh_button.isEnabled()
@@ -382,7 +407,6 @@ def test_reassigned_meter_rebuilds_panel_and_files_captures_with_new_port(qtbot,
     from metrideck.desk.fluke_panel import FlukePanel
 
     registry(FLUKE)
-    capture_tab = StubCaptureTab()
     workers: list[StubFlukeWorker] = []
 
     def make_worker(config):
@@ -391,7 +415,9 @@ def test_reassigned_meter_rebuilds_panel_and_files_captures_with_new_port(qtbot,
         workers.append(w)
         return w
 
-    page = InstrumentsPage(capture_tab, Library(tmp_path / "lib"), make_worker)
+    lib = Library(tmp_path / "lib")
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=lib.dir, reports_dir=tmp_path / "reports")
+    page = MetersPage(lib, cfg, make_worker)
     qtbot.addWidget(page)
     try:
         assert seen_configs[-1] == FLUKE
@@ -419,7 +445,6 @@ def test_replaced_meter_panels_and_last_captures_are_destroyed(qtbot, registry, 
     from PySide6.QtCore import QCoreApplication, QEvent
 
     registry(FLUKE)
-    capture_tab = StubCaptureTab()
     live_workers: list[StubFlukeWorker] = []
 
     def make_worker(config):
@@ -427,7 +452,9 @@ def test_replaced_meter_panels_and_last_captures_are_destroyed(qtbot, registry, 
         live_workers.append(w)
         return w
 
-    page = InstrumentsPage(capture_tab, Library(tmp_path / "lib"), make_worker)
+    lib = Library(tmp_path / "lib")
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=lib.dir, reports_dir=tmp_path / "reports")
+    page = MetersPage(lib, cfg, make_worker)
     qtbot.addWidget(page)
     panel_refs: list[weakref.ref] = []
     worker_refs: list[weakref.ref] = []
@@ -474,7 +501,8 @@ def test_replaced_meter_with_save_in_flight_finishes_save_then_destroys_panel(qt
         return real_save(cap, **kwargs)
 
     monkeypatch.setattr(lib, "save_capture", gated_save)
-    page = InstrumentsPage(StubCaptureTab(), lib, StubFlukeWorker)
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=lib.dir, reports_dir=tmp_path / "reports")
+    page = MetersPage(lib, cfg, StubFlukeWorker)
     qtbot.addWidget(page)
     try:
         panel = page.panels[FLUKE.id]
@@ -512,9 +540,9 @@ def test_panel_parked_after_exhausted_shutdown_retries_is_disposed_when_both_thr
     from PySide6.QtCore import QCoreApplication, QEvent
 
     registry(FLUKE)
-    capture_tab = StubCaptureTab()
-
-    page = InstrumentsPage(capture_tab, Library(tmp_path / "lib"), StubFlukeWorker)
+    lib = Library(tmp_path / "lib")
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=lib.dir, reports_dir=tmp_path / "reports")
+    page = MetersPage(lib, cfg, StubFlukeWorker)
     qtbot.addWidget(page)
     try:
         panel = page.panels[FLUKE.id]
@@ -551,7 +579,7 @@ def test_status_arriving_mid_teardown_is_deferred_until_reload_finishes(qtbot, m
     from PySide6.QtCore import QMetaObject, Qt, Slot
 
     page = make_page(FLUKE)
-    page.widget.select(FLUKE.id)
+    page.meters.select(FLUKE.id)
     old_panel = page.panel(FLUKE.id)
     events: list[str] = []
 
@@ -560,9 +588,9 @@ def test_status_arriving_mid_teardown_is_deferred_until_reload_finishes(qtbot, m
         def trigger(self) -> None:
             events.append("mid_teardown_status")
             registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))
-            page.widget.set_status({"instruments": {FLUKE.id: _slot(FLUKE.id, "COM9")},
+            page.meters.set_status({"instruments": {FLUKE.id: _slot(FLUKE.id, "COM9")},
                                     "usb": "ok", "holder": None, "clients": []}, ME)
-            assert page.widget._refresh_guard > 0
+            assert page.meters._refresh_guard > 0
 
     emitter = MidTeardownEmitter()
     orig_shutdown = old_panel.worker.shutdown
@@ -574,13 +602,13 @@ def test_status_arriving_mid_teardown_is_deferred_until_reload_finishes(qtbot, m
 
     old_panel.worker.shutdown = shutdown_and_post
     registry(InstrumentConfig(FLUKE.id, FLUKE.model, "COM8"))
-    page.widget.reload()
+    page.reload()
 
     assert events == ["shutdown", "mid_teardown_status"]
-    qtbot.waitUntil(lambda: FLUKE.id in page.widget.panels
-                    and page.widget.panels[FLUKE.id].config.port == "COM9", timeout=5000)
-    assert page.widget.current() == FLUKE.id
-    assert page.widget.stack.currentWidget() is page.panel(FLUKE.id)
+    qtbot.waitUntil(lambda: FLUKE.id in page.meters.panels
+                    and page.meters.panels[FLUKE.id].config.port == "COM9", timeout=5000)
+    assert page.meters.current() == FLUKE.id
+    assert page.meters.stack.currentWidget() is page.panel(FLUKE.id)
 
 
 FLUKE199C = InstrumentConfig("fluke199c", "fluke199c", "COM8")

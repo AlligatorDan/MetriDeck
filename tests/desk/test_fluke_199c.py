@@ -130,9 +130,11 @@ def test_the_199c_panel_is_on_the_instrument_list_and_its_add_dialog(qtbot, tmp_
     qtbot.addWidget(dialog)
     assert dialog.model_combo.findData("fluke199c") >= 0
 
+    from metrideck.desk.meters_page import MetersPage
+
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": "fluke199c", "model": "fluke199c", "port": "COM9"}]}), encoding="utf-8")
-    page = InstrumentsPage(StubCaptureTab(), Library(tmp_path / "lib"), StubFlukeWorker)
+    page = MetersPage(Library(tmp_path / "lib"), DeskConfig(path=tmp_path / "cfg.json"), StubFlukeWorker)
     qtbot.addWidget(page)
     panel = page.panels["fluke199c"]
     assert isinstance(panel, FlukePanel)
@@ -722,8 +724,9 @@ def test_space_on_199c_panel_uses_guarded_capture(qtbot, tmp_path):
     qtbot.addWidget(win)
     add_meters(win, FLUKE199C)
     hantek.status_changed.emit(GREEN)
-    win.instruments_page.select(FLUKE199C.id)
-    panel = win.instruments_page.panels[FLUKE199C.id]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE199C.id)
+    panel = win.meters_page.panels[FLUKE199C.id]
     asked = []
     panel._ask_capture.connect(lambda *args: asked.append(args))
     win.capture_action.trigger()
@@ -754,8 +757,9 @@ def test_space_on_a_recording_199c_with_the_real_worker_sends_no_query_that_stop
     try:
         add_meters(win, FLUKE199C)
         hantek.status_changed.emit(GREEN)
-        win.instruments_page.select(FLUKE199C.id)
-        panel = win.instruments_page.panels[FLUKE199C.id]
+        win.tabs.setCurrentWidget(win.meters_page)
+        win.meters_page.select(FLUKE199C.id)
+        panel = win.meters_page.panels[FLUKE199C.id]
         asked: list[tuple] = []
         panel._ask_capture.connect(lambda *args: asked.append(args))
         mark = len(port.log)

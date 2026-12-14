@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineE
                                QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from .config import DeskConfig
-from .library import Library, display_group, group_mark, safe_name
+from .library import LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark, safe_name
 from .listing import CaptureLister
 from .math_channels import available_math_ids
 from .quantities import points, short_channel_label
@@ -24,16 +24,26 @@ class _Done(QObject):
 class _Task(QRunnable):
     """`export_report` off the GUI thread (deep captures take seconds)."""
 
-    def __init__(self, records, name: str, sections: dict, reports_dir: Path) -> None:
+    def __init__(self, records, name: str, sections: dict, reports_dir: Path, *,
+                 lcr_sweeps: list | None = None, lcr_batches: list | None = None,
+                 log_csvs: list[Path] | None = None) -> None:
         super().__init__()
-        self.args = (records, name, sections, reports_dir)
+        self.args = (records, name, sections, reports_dir, list(lcr_sweeps or ()),
+                     list(lcr_batches or ()), list(log_csvs or ()))
         self.signals = _Done()
 
     def run(self) -> None:
-        records, name, sections, reports_dir = self.args
+        records, name, sections, reports_dir, lcr_sweeps, lcr_batches, log_csvs = self.args
         folder = error = None
         try:
-            folder = export_report(records, name=name, sections=sections, reports_dir=reports_dir)
+            kwargs: dict = {}
+            if lcr_sweeps:
+                kwargs["lcr_sweeps"] = lcr_sweeps
+            if lcr_batches:
+                kwargs["lcr_batches"] = lcr_batches
+            if log_csvs:
+                kwargs["log_csvs"] = log_csvs
+            folder = export_report(records, name=name, sections=sections, reports_dir=reports_dir, **kwargs)
         except OSError as e:                            # PermissionError included: the message has the path
             error = str(e)
         except Exception as e:  # noqa: BLE001
@@ -60,6 +70,14 @@ class ReportTab(QWidget):
         self.capture_list = QListWidget()
         self.capture_list.itemChanged.connect(self._update_buttons)
         self.capture_list.currentItemChanged.connect(self._update_buttons)
+        self.lcr_box = QGroupBox("OpenLCR sweeps & component batches")
+        self.lcr_list = QListWidget()
+        self.lcr_list.setMaximumHeight(130)
+        self.lcr_list.itemChanged.connect(self._update_buttons)
+        lcr_lay = QVBoxLayout(self.lcr_box)
+        lcr_lay.setContentsMargins(6, 6, 6, 6)
+        lcr_lay.addWidget(self.lcr_list)
+        self.lcr_box.hide()
         self.all_button = QPushButton("Select all")
         self.none_button = QPushButton("Select none")
         self.group_button = QPushButton("Add whole group")
@@ -100,14 +118,15 @@ class ReportTab(QWidget):
         self.status_label.setTextFormat(Qt.RichText)
         self.status_label.setOpenExternalLinks(True)
 
-        self.empty_label = QLabel("No captures yet. Captures you take in the Capture tab are listed here; "
-                                  "tick the ones to put in the report.")
+        self.empty_label = QLabel("No captures yet. Captures you take in the Waveforms or Meters tabs are listed "
+                                  "here; tick the ones to put in the report.")
         self.empty_label.setWordWrap(True)
         self.empty_label.hide()
         left = QVBoxLayout()
         left.addWidget(QLabel("Captures (newest first) – tick the ones to include"))
         left.addWidget(self.empty_label)
         left.addWidget(self.capture_list, 1)
+        left.addWidget(self.lcr_box)
         sel = QHBoxLayout()
         sel.addWidget(self.all_button)
         sel.addWidget(self.none_button)
@@ -164,11 +183,57 @@ class ReportTab(QWidget):
                 item.setCheckState(Qt.Checked if rec.npz in keep else Qt.Unchecked)
             self.capture_list.addItem(item)
         self.capture_list.blockSignals(False)
-        self.empty_label.setVisible(not recs)
+        self._fill_lcr()
+        self.empty_label.setVisible(not recs and self.lcr_list.count() == 0)
         self._update_buttons()
+
+    def _fill_lcr(self) -> None:
+        """Populate the OpenLCR sweeps & component batches checklist, keeping checked selections."""
+        keep = {rec.path for rec in self._checked_lcr()}
+        sweeps = self.library.list_lcr_sweeps() if hasattr(self.library, "list_lcr_sweeps") else []
+        batches = self.library.list_lcr_batches() if hasattr(self.library, "list_lcr_batches") else []
+        combined = sorted([*sweeps, *batches], key=lambda r: (r.created_epoch_seconds, r.path.name), reverse=True)
+        self.lcr_list.blockSignals(True)
+        self.lcr_list.clear()
+        for rec in combined:
+            if isinstance(rec, LcrSweepRecord):
+                label = (f"{rec.created_label}  [Sweep] {rec.name}  "
+                         f"({rec.points} pts, {rec.func}/{rec.sec})")
+            else:
+                label = (f"{rec.created_label}  [Batch] {rec.name}  "
+                         f"({rec.total} parts: {rec.pass_count} PASS / {rec.fail_count} FAIL)")
+            if isinstance(rec.group, dict) and rec.group.get("id"):
+                label += f"  ({group_mark(rec.group)})"
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, rec)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if rec.path in keep else Qt.Unchecked)
+            self.lcr_list.addItem(item)
+        self.lcr_list.blockSignals(False)
+        self.lcr_box.setVisible(bool(combined))
+
+    def _checked_lcr(self) -> list[LcrSweepRecord | LcrBatchRecord]:
+        items = (self.lcr_list.item(i) for i in range(self.lcr_list.count()))
+        return [it.data(Qt.UserRole) for it in items if it.checkState() == Qt.Checked]
+
+    def _correlated_logs(self, records: list) -> list[Path]:
+        """Collect existing correlated datalog CSVs referenced by ticked capture groups."""
+        logs: list[Path] = []
+        for rec in records:
+            group = getattr(rec, "group", None)
+            if isinstance(group, dict) and group.get("log"):
+                candidate = Path(group["log"])
+                if candidate.is_file() and candidate not in logs:
+                    logs.append(candidate)
+        return logs
 
     def on_capture_saved(self, _rec) -> None:
         self.refresh()
+
+    def on_lcr_saved(self, _rec=None) -> None:
+        self._fill_lcr()
+        self.empty_label.setVisible(self.capture_list.count() == 0 and self.lcr_list.count() == 0)
+        self._update_buttons()
 
     def showEvent(self, event) -> None:
         self.activated()
@@ -205,6 +270,17 @@ class ReportTab(QWidget):
                     it.setCheckState(Qt.Checked)
         finally:
             self.capture_list.blockSignals(False)
+        if ident is not None:
+            self.lcr_list.blockSignals(True)
+            try:
+                for row in range(self.lcr_list.count()):
+                    it = self.lcr_list.item(row)
+                    rec = it.data(Qt.UserRole)
+                    rec_group = getattr(rec, "group", None)
+                    if isinstance(rec_group, dict) and str(rec_group.get("id")) == ident:
+                        it.setCheckState(Qt.Checked)
+            finally:
+                self.lcr_list.blockSignals(False)
         self._update_buttons()
 
     def _add_whole_group(self) -> None:
@@ -222,16 +298,19 @@ class ReportTab(QWidget):
 
     def _update_buttons(self, *_a) -> None:
         checked = self._checked()
-        ok = not self._tasks and bool(checked) and bool(self.name_edit.text().strip())
+        checked_lcr = self._checked_lcr()
+        any_selected = bool(checked or checked_lcr)
+        ok = not self._tasks and any_selected and bool(self.name_edit.text().strip())
         self.export_button.setEnabled(ok)
         current = self.capture_list.currentItem()
         record = None if current is None else current.data(Qt.UserRole)
         self.group_button.setEnabled(record is not None and record.error is None
                                      and getattr(record, "group", None) is not None)
-        self._summarise(checked)
-        if self._name_auto and checked:                 # the newest ticked capture's name
-            newest = max(checked, key=lambda r: r.created_epoch_seconds)
-            name = newest.name if len(checked) == 1 else f"{newest.name} and {len(checked) - 1} more"
+        self._summarise(checked, checked_lcr)
+        if self._name_auto and any_selected:            # the newest ticked item's name
+            pool = [*checked, *checked_lcr]
+            newest = max(pool, key=lambda r: r.created_epoch_seconds)
+            name = newest.name if len(pool) == 1 else f"{newest.name} and {len(pool) - 1} more"
             self.name_edit.blockSignals(True)
             self.name_edit.setText(name)
             self.name_edit.blockSignals(False)
@@ -240,8 +319,9 @@ class ReportTab(QWidget):
     def _name_edited(self, _text: str) -> None:
         self._name_auto = False
 
-    def _summarise(self, checked: list) -> None:
-        if not checked:
+    def _summarise(self, checked: list, checked_lcr: list | None = None) -> None:
+        lcr_items = list(checked_lcr or ())
+        if not checked and not lcr_items:
             self.summary_label.setText("Tick the captures to put in the report.")
             return
         sec = {k: b.isChecked() for k, b in self.section_boxes.items()}
@@ -258,10 +338,31 @@ class ReportTab(QWidget):
                                             ((e.get("params") or {}).get("kind") == "histogram"
                                              and sec.get("histogram_chart"))):
                     charts += 1
+        sweeps = [item for item in lcr_items if isinstance(item, LcrSweepRecord)]
+        batches = [item for item in lcr_items if isinstance(item, LcrBatchRecord)]
+        charts += len(sweeps)
+        logs = self._correlated_logs(checked)
+
         def n(k, one, many):
             return f"{k} {one if k == 1 else many}"
-        self.summary_label.setText(f"Will include {n(len(checked), 'capture', 'captures')}, "
-                                   f"{n(n_an, 'analysis', 'analyses')} and {n(charts, 'chart', 'charts')}.")
+
+        if not lcr_items and not logs:
+            self.summary_label.setText(f"Will include {n(len(checked), 'capture', 'captures')}, "
+                                       f"{n(n_an, 'analysis', 'analyses')} and {n(charts, 'chart', 'charts')}.")
+            return
+        parts = []
+        if checked:
+            parts.append(n(len(checked), "capture", "captures"))
+        if sweeps:
+            parts.append(n(len(sweeps), "LCR sweep", "LCR sweeps"))
+        if batches:
+            parts.append(n(len(batches), "LCR batch", "LCR batches"))
+        if logs:
+            parts.append(n(len(logs), "correlated log", "correlated logs"))
+        if n_an:
+            parts.append(n(n_an, "analysis", "analyses"))
+        parts.append(n(charts, "chart", "charts"))
+        self.summary_label.setText("Will include " + ", ".join(parts[:-1]) + f" and {parts[-1]}.")
 
     def _tick_all(self, on: bool) -> None:
         self.capture_list.blockSignals(True)
@@ -270,6 +371,12 @@ class ReportTab(QWidget):
             if it.flags() & Qt.ItemIsUserCheckable:
                 it.setCheckState(Qt.Checked if on else Qt.Unchecked)
         self.capture_list.blockSignals(False)
+        self.lcr_list.blockSignals(True)
+        for i in range(self.lcr_list.count()):
+            it = self.lcr_list.item(i)
+            if it.flags() & Qt.ItemIsUserCheckable:
+                it.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self.lcr_list.blockSignals(False)
         self._update_buttons()
 
     def include(self, record) -> None:
@@ -297,13 +404,18 @@ class ReportTab(QWidget):
 
     # ---- export --------------------------------------------------------------------------------
     def _on_export(self) -> None:
-        records, name = self._checked(), self.name_edit.text().strip()
-        if self._tasks or not records or not name:
+        records = self._checked()
+        checked_lcr = self._checked_lcr()
+        name = self.name_edit.text().strip()
+        if self._tasks or not (records or checked_lcr) or not name:
             return
+        sweeps = [item for item in checked_lcr if isinstance(item, LcrSweepRecord)]
+        batches = [item for item in checked_lcr if isinstance(item, LcrBatchRecord)]
+        logs = self._correlated_logs(records)
         self._set_files(None)
         self._exported_name = name
         task = _Task(records, name, {k: b.isChecked() for k, b in self.section_boxes.items()},
-                     self.config.reports_dir)
+                     self.config.reports_dir, lcr_sweeps=sweeps, lcr_batches=batches, log_csvs=logs)
         self._tasks.add(task)
         task.signals.done.connect(self._on_done)
         self.progress.show()

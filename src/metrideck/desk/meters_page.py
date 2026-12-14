@@ -1,0 +1,798 @@
+"""The Meters workspace tab: configurable live watch deck, active meter bar, and meter panels.
+
+Holds every configured meter (`FlukePanel` for Fluke 120 / 190C / 190 ScopeMeters and
+`OpenLcrPanel` for OpenLCR bridges) with zero duplication of USB bench oscilloscopes.
+"""
+from __future__ import annotations
+
+import inspect
+import logging
+from collections.abc import Callable
+from pathlib import Path
+
+from PySide6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, QSignalBlocker, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..instruments.fluke.profiles import PROFILES
+from ..instruments.models import MODELS
+from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
+from . import colours
+from .add_instrument import AddInstrumentDialog
+from .config import DeskConfig
+from .fluke_panel import FlukePanel
+from .library import Library
+from .meter_deck import MeterWatchDeck
+from .status import StatusView, instrument_view
+
+log = logging.getLogger(__name__)
+
+WORKER_WAIT_S = 2.0
+WORKER_TRIES = 4
+FLUKE_POLL_INTERVAL_S = 1.0
+OPENLCR_POLL_INTERVAL_S = 0.5
+
+
+def _dot_pixmap(colour: str, dark: bool) -> QPixmap:
+    pm = QPixmap(12, 12)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor(colours.trace(colour, dark)))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(1, 1, 10, 10)
+    p.end()
+    return pm
+
+
+def _call_with_optional_kwargs(fn: Callable[..., object], *args: object, **optional: object) -> object:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args)
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_var_kw:
+        return fn(*args, **optional)
+    filtered = {k: v for k, v in optional.items() if k in sig.parameters}
+    return fn(*args, **filtered)
+
+
+class MetersPage(QWidget):
+    """The Meters tab: top watch deck, slim active meter bar, and per-meter workbench stack."""
+
+    capture_saved = Signal(object)
+    record_changed = Signal(object)
+    group_finished = Signal(object)
+    message = Signal(str)
+    trend_log_saved = Signal(str)
+    sweep_saved = Signal(object)
+    batch_saved = Signal(object)
+    selected = Signal(str)
+    add_requested = Signal()
+    capture_all_requested = Signal()
+    instruments_changed = Signal()
+    settings_changed = Signal()
+    panel_leaving = Signal(str)
+    panel_closing = Signal(str)
+
+    def __init__(
+        self,
+        library: Library,
+        config: DeskConfig,
+        make_fluke_worker: Callable[[InstrumentConfig], object],
+        make_openlcr_worker: Callable[[InstrumentConfig], object] | None = None,
+        *,
+        make_openlcr_panel: Callable[..., QWidget] | None = None,
+        logs_dir: Path | str | None = None,
+        device_math=None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.library = library
+        self.config = config
+        self._make_fluke_worker = make_fluke_worker
+        self._make_openlcr_worker = make_openlcr_worker
+        self._make_openlcr_panel = make_openlcr_panel
+        self._logs_dir = logs_dir
+        self._device_math = device_math
+
+        self.panels: dict[str, QWidget] = {}
+        self._configs: dict[str, InstrumentConfig] = {}
+        self._ordered: list[str] = []
+        self._selected: str | None = None
+        self._stopped: set[object] = set()
+        self._closing: list[QWidget] = []
+        self._dark = getattr(config, "theme", "dark") != "light"
+        self._service: dict | None = None
+        self._me_pid = 0
+        self._views: dict[str, StatusView] = {}
+        self._fluke_info: dict[str, dict[str, tuple[str | None, str | None]]] = {}
+        self._fluke_held: dict[str, bool] = {}
+        self._live_all = False
+        self._polling_fluke: set[str] = set()
+        self._polling_openlcr: set[str] = set()
+
+        self._refresh_pending = False
+        self._refresh_guard = 0
+        self._last_assignment_snapshot: tuple[bool, dict[str, tuple[object, object, bool]]] | None = None
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(0)
+        self._refresh_timer.timeout.connect(self._apply_service_refresh)
+
+        self.demo = False
+        self.add_dialog: AddInstrumentDialog | None = None
+
+        self.deck = MeterWatchDeck(parent=self)
+        self.deck.load_state(config.meter_deck)
+        self.deck.apply_theme(self._dark)
+
+        self._meter_bar = QWidget(self)
+        self._meter_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._meter_bar_layout = QHBoxLayout(self._meter_bar)
+        self._meter_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._meter_bar_layout.setSpacing(6)
+        self._meter_bar_layout.addStretch(1)
+        self._meter_buttons: dict[str, QPushButton] = {}
+
+        self.stack = QStackedWidget(self)
+        self.empty_widget = QLabel(
+            'No meters configured yet. Click "+ Add meter" to add a Fluke ScopeMeter or OpenLCR.'
+        )
+        self.empty_widget.setAlignment(Qt.AlignCenter)
+        self.empty_widget.setWordWrap(True)
+        self.empty_widget.setStyleSheet(colours.style("muted", self._dark))
+        self.stack.addWidget(self.empty_widget)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+        root.addWidget(self.deck)
+        root.addWidget(self._meter_bar)
+        root.addWidget(self.stack, 1)
+
+        self.deck.instrument_selected.connect(self.select)
+        self.deck.live_all_toggled.connect(self._on_live_all_toggled)
+        self.deck.add_meter_requested.connect(self.add_requested)
+        self.deck.capture_all_requested.connect(self.capture_all_requested)
+        self.deck.layout_changed.connect(self._on_deck_layout_changed)
+
+        self.reload()
+
+    # ---- queries & selection ---------------------------------------------------------------------
+    @staticmethod
+    def _is_meter(model: object) -> bool:
+        return isinstance(model, str) and (model in PROFILES or model == "openlcr")
+
+    def current(self) -> str | None:
+        return self._selected
+
+    def ordered_ids(self) -> list[str]:
+        return list(self._ordered)
+
+    def panel_for(self, ident: str) -> QWidget | None:
+        return self.panels.get(ident)
+
+    def workers(self) -> list[object]:
+        out: list[object] = []
+        for panel in self.panels.values():
+            worker = getattr(panel, "worker", None)
+            if worker is not None:
+                out.append(worker)
+        return out
+
+    def display_name(self, ident: str) -> str:
+        config = self._configs.get(ident)
+        if config is not None and config.model in MODELS:
+            return MODELS[config.model].display_name
+        return ident
+
+    def visible_plot(self):
+        panel = self.panels.get(self._selected) if self._selected is not None else None
+        return getattr(panel, "view", None) if panel is not None else None
+
+    def capture_in_progress(self) -> bool:
+        return any(
+            bool(getattr(panel, "capture_in_progress", lambda: False)())
+            for panel in self.panels.values()
+        )
+
+    def select(self, ident: str) -> None:
+        panel = self.panels.get(ident)
+        if panel is None:
+            if not self._ordered:
+                self._selected = None
+                self.stack.setCurrentWidget(self.empty_widget)
+                self.deck.set_active_instrument(None)
+                self._sync_meter_bar()
+                return
+            ident = self._ordered[0]
+            panel = self.panels[ident]
+        self._selected = ident
+        self.stack.setCurrentWidget(panel)
+        self.deck.set_active_instrument(ident)
+        self._sync_meter_bar()
+        self.selected.emit(ident)
+
+    # ---- instruments lifecycle -------------------------------------------------------------------
+    def reload(self) -> None:
+        self._refresh_guard += 1
+        try:
+            self.set_instruments(self._wanted_instruments())
+        finally:
+            self._refresh_guard -= 1
+        if self._refresh_guard == 0 and self._refresh_pending:
+            self._drain_pending_refresh()
+
+    def _wanted_instruments(self) -> list[InstrumentConfig]:
+        configured = load_instruments()
+        known = {config.id for config in configured}
+        extra = [config for config in self._service_instruments() if config.id not in known]
+        return configured + sorted(extra, key=lambda config: config.id)
+
+    def _service_instruments(self) -> list[InstrumentConfig]:
+        instruments = (self._service or {}).get("instruments")
+        if not isinstance(instruments, dict):
+            return []
+        found: list[InstrumentConfig] = []
+        for ident, slot in instruments.items():
+            if ident == HANTEK.id or not isinstance(slot, dict) or slot.get("retiring"):
+                continue
+            model = slot.get("model")
+            if not isinstance(model, str) or model not in MODELS or not self._is_meter(model):
+                continue
+            port = slot.get("port")
+            found.append(InstrumentConfig(ident, model, normalize_port(port) if isinstance(port, str) else None))
+        return found
+
+    def set_instruments(self, items: list[InstrumentConfig]) -> None:
+        meters = [
+            config for config in items
+            if config.id != HANTEK.id and config.model in MODELS and self._is_meter(config.model)
+        ]
+        wanted = {config.id: config for config in meters}
+
+        stale: set[str] = set()
+        for ident, panel in self.panels.items():
+            config = wanted.get(ident)
+            panel_cfg = getattr(panel, "config", None)
+            if (
+                config is None
+                or panel_cfg is None
+                or (panel_cfg.model, panel_cfg.port) != (config.model, config.port)
+            ):
+                stale.add(ident)
+
+        for ident in sorted(stale):
+            self._close_panel(ident)
+        for config in meters:
+            if config.id not in self.panels:
+                self._add_panel(config)
+
+        self._configs = wanted
+        self._ordered = [config.id for config in meters]
+        self.deck.set_instruments(meters)
+        self._rebuild_meter_bar()
+
+        if self._selected in self.panels:
+            self.stack.setCurrentWidget(self.panels[self._selected])
+            self.deck.set_active_instrument(self._selected)
+            self._sync_meter_bar()
+            if self._selected in stale:
+                self.selected.emit(self._selected)
+        elif self._ordered:
+            self.select(self._ordered[0])
+        else:
+            self._selected = None
+            self.stack.setCurrentWidget(self.empty_widget)
+            self.deck.set_active_instrument(None)
+            self._sync_meter_bar()
+
+        if self._live_all:
+            self._apply_live_all_polling()
+        self.instruments_changed.emit()
+
+    def _add_panel(self, config: InstrumentConfig) -> None:
+        ident = config.id
+        if config.model == "openlcr":
+            worker = self._build_openlcr_worker(config)
+            panel = self._build_openlcr_panel(config, worker)
+            self._wire_openlcr_panel(ident, panel, worker)
+        else:
+            worker = self._make_fluke_worker(config)
+            panel = FlukePanel(
+                config,
+                self.library,
+                worker,
+                logs_dir=self._logs_dir,
+                device_math=self._device_math,
+            )
+            self._wire_fluke_panel(ident, panel, worker)
+
+        if hasattr(panel, "apply_theme"):
+            panel.apply_theme(self._dark)
+        if hasattr(panel, "set_status"):
+            slot = ((self._service or {}).get("instruments") or {}).get(ident)
+            panel.set_status(slot, self._me_pid)
+
+        self.panels[ident] = panel
+        self.stack.addWidget(panel)
+
+    def _build_openlcr_worker(self, config: InstrumentConfig) -> object:
+        factory = self._make_openlcr_worker
+        if factory is None:
+            from .openlcr_worker import OpenLcrWorker
+
+            return OpenLcrWorker(config).start()
+        return _call_with_optional_kwargs(factory, config)
+
+    def _build_openlcr_panel(self, config: InstrumentConfig, worker: object) -> QWidget:
+        factory = self._make_openlcr_panel
+        if factory is None:
+            from .openlcr_panel import OpenLcrPanel
+
+            factory = OpenLcrPanel
+        return _call_with_optional_kwargs(
+            factory,
+            config,
+            self.library,
+            worker,
+            logs_dir=self._logs_dir,
+            reports_dir=getattr(self.config, "reports_dir", None),
+            device_math=self._device_math,
+        )
+
+    def _wire_fluke_panel(self, ident: str, panel: FlukePanel, worker: object) -> None:
+        if hasattr(worker, "trend_log_saved"):
+            worker.trend_log_saved.connect(self.trend_log_saved)
+        if hasattr(worker, "reading_info"):
+            worker.reading_info.connect(lambda info, i=ident: self._on_fluke_reading_info(i, info))
+        if hasattr(worker, "held"):
+            worker.held.connect(lambda held, i=ident: self._on_fluke_held(i, held))
+        if hasattr(worker, "readings"):
+            worker.readings.connect(lambda values, i=ident: self._on_fluke_readings(i, values))
+
+        panel.capture_saved.connect(self.capture_saved)
+        panel.record_changed.connect(self.record_changed)
+        panel.settings_changed.connect(self.settings_changed)
+        panel.message.connect(self.message)
+
+    def _wire_openlcr_panel(self, ident: str, panel: QWidget, _worker: object) -> None:
+        if hasattr(panel, "reading_updated"):
+            panel.reading_updated.connect(lambda reading, i=ident: self.deck.update_openlcr_reading(i, reading))
+            panel.reading_updated.connect(lambda _reading: self.settings_changed.emit())
+        if hasattr(panel, "sweep_saved"):
+            panel.sweep_saved.connect(self.sweep_saved)
+        if hasattr(panel, "batch_saved"):
+            panel.batch_saved.connect(self.batch_saved)
+        if hasattr(panel, "capture_saved"):
+            panel.capture_saved.connect(self.capture_saved)
+        if hasattr(panel, "message"):
+            panel.message.connect(self.message)
+
+    def _close_panel(self, ident: str) -> None:
+        panel = self.panels.get(ident)
+        if panel is None:
+            return
+        self._refresh_guard += 1
+        try:
+            self.panel_leaving.emit(ident)
+            self._stop_panel_polling(panel, ident)
+            self._stop_worker(panel)
+            QCoreApplication.sendPostedEvents()
+            if hasattr(panel, "shutdown"):
+                panel.shutdown()
+            QCoreApplication.sendPostedEvents()
+            self.panel_closing.emit(ident)
+            self.panels.pop(ident)
+            self._fluke_info.pop(ident, None)
+            self._fluke_held.pop(ident, None)
+            self.stack.removeWidget(panel)
+            panel.hide()
+            panel.setParent(None)
+            self._closing.append(panel)
+            worker = getattr(panel, "worker", None)
+            for thread in (getattr(worker, "qthread", None), getattr(worker, "_ctrl_thread", None)):
+                if thread is not None and hasattr(thread, "finished"):
+                    thread.finished.connect(self._on_closing_changed, Qt.QueuedConnection)
+            if hasattr(panel, "saves_finished"):
+                panel.saves_finished.connect(self._on_closing_changed, Qt.QueuedConnection)
+            self._try_dispose(panel)
+        finally:
+            self._refresh_guard -= 1
+        if self._refresh_guard == 0 and self._refresh_pending:
+            self._drain_pending_refresh()
+
+    def _panel_ready_to_dispose(self, panel: QWidget) -> bool:
+        worker = getattr(panel, "worker", None)
+        threads_done = all(
+            thread is None or thread.isFinished()
+            for thread in (getattr(worker, "qthread", None), getattr(worker, "_ctrl_thread", None))
+        )
+        saves_done = not getattr(panel, "saves_pending", lambda: False)()
+        return threads_done and saves_done
+
+    @Slot()
+    def _on_closing_changed(self) -> None:
+        for panel in list(self._closing):
+            self._try_dispose(panel)
+
+    def _try_dispose(self, panel: QWidget) -> None:
+        if panel not in self._closing or not self._panel_ready_to_dispose(panel):
+            return
+        self._closing.remove(panel)
+        worker = getattr(panel, "worker", None)
+        if worker is not None:
+            self._stopped.discard(worker)
+        if hasattr(panel, "_last_capture"):
+            panel._last_capture = None
+        if hasattr(panel, "_last_capture_record"):
+            panel._last_capture_record = None
+        if hasattr(panel, "_last_capture_name"):
+            panel._last_capture_name = None
+        if hasattr(panel, "_last_capture_settings"):
+            panel._last_capture_settings = None
+        panel.deleteLater()
+
+    def _stop_worker(self, panel: QWidget) -> bool:
+        worker = getattr(panel, "worker", None)
+        if worker is None or not hasattr(worker, "shutdown"):
+            return True
+        if worker in self._stopped:
+            return True
+        for _ in range(WORKER_TRIES):
+            if worker.shutdown(WORKER_WAIT_S):
+                self._stopped.add(worker)
+                return True
+        ident = getattr(panel, "instrument_id", getattr(getattr(panel, "config", None), "id", "meter"))
+        self.message.emit(f"{ident}: its meter is still answering; MetriDeck is waiting for it")
+        return False
+
+    # ---- live readings & polling -----------------------------------------------------------------
+    def _on_fluke_reading_info(self, ident: str, info: dict) -> None:
+        self._fluke_info[ident] = {
+            str(k): (
+                None if v[0] is None else str(v[0]),
+                None if v[1] is None else str(v[1]),
+            )
+            for k, v in dict(info).items()
+            if isinstance(v, (tuple, list)) and len(v) >= 2
+        }
+
+    def _on_fluke_held(self, ident: str, held: bool) -> None:
+        self._fluke_held[ident] = bool(held)
+
+    def _on_fluke_readings(self, ident: str, values: dict) -> None:
+        self.deck.update_fluke_readings(
+            ident,
+            values,
+            self._fluke_info.get(ident),
+            held=self._fluke_held.get(ident, False),
+        )
+
+    def is_live_all(self) -> bool:
+        return self._live_all
+
+    def start_live_all(self) -> None:
+        self._live_all = True
+        with QSignalBlocker(self.deck.live_all_button):
+            self.deck.live_all_button.setChecked(True)
+        self._apply_live_all_polling()
+
+    def stop_live_all(self) -> None:
+        self._live_all = False
+        with QSignalBlocker(self.deck.live_all_button):
+            self.deck.live_all_button.setChecked(False)
+        for ident, panel in self.panels.items():
+            self._stop_panel_polling(panel, ident)
+        self._polling_fluke.clear()
+        self._polling_openlcr.clear()
+
+    def _on_live_all_toggled(self, checked: bool) -> None:
+        if checked:
+            self.start_live_all()
+        else:
+            self.stop_live_all()
+
+    def _apply_live_all_polling(self) -> None:
+        deck_tiles = self.deck.tiles()
+        tile_ids = {tile.instrument for tile in deck_tiles}
+        targets = (
+            {ident for ident in tile_ids if ident in self.panels}
+            if deck_tiles
+            else set(self.panels)
+        )
+        for ident, panel in self.panels.items():
+            cfg = self._configs.get(ident)
+            if cfg is not None and cfg.model == "openlcr":
+                if ident in targets:
+                    if ident not in self._polling_openlcr and hasattr(panel, "start_polling"):
+                        panel.start_polling(OPENLCR_POLL_INTERVAL_S)
+                        self._polling_openlcr.add(ident)
+                elif ident in self._polling_openlcr:
+                    self._stop_panel_polling(panel, ident)
+            elif ident in targets:
+                if ident not in self._polling_fluke:
+                    self._start_fluke_polling(panel, FLUKE_POLL_INTERVAL_S)
+                    self._polling_fluke.add(ident)
+            else:
+                if ident in self._polling_fluke:
+                    self._stop_panel_polling(panel, ident)
+
+    @staticmethod
+    def _start_fluke_polling(panel: QWidget, interval_s: float) -> None:
+        worker = getattr(panel, "worker", None)
+        if worker is None or not hasattr(worker, "poll_readings"):
+            return
+        if (
+            isinstance(worker, QObject)
+            and getattr(worker, "qthread", None) is not None
+            and worker.thread() is not QThread.currentThread()
+        ):
+            QMetaObject.invokeMethod(worker, "poll_readings", Qt.QueuedConnection, Q_ARG(float, interval_s))
+        else:
+            worker.poll_readings(interval_s)
+
+    def _stop_panel_polling(self, panel: QWidget, ident: str | None = None) -> None:
+        if ident is not None:
+            self._polling_fluke.discard(ident)
+            self._polling_openlcr.discard(ident)
+        if hasattr(panel, "stop_polling"):
+            panel.stop_polling()
+        worker = getattr(panel, "worker", None)
+        if worker is not None and hasattr(worker, "stop_polling"):
+            if (
+                isinstance(worker, QObject)
+                and getattr(worker, "qthread", None) is not None
+                and worker.thread() is not QThread.currentThread()
+            ):
+                QMetaObject.invokeMethod(worker, "stop_polling", Qt.QueuedConnection)
+            else:
+                worker.stop_polling()
+
+    # ---- active meter bar ------------------------------------------------------------------------
+    def _rebuild_meter_bar(self) -> None:
+        for btn in self._meter_buttons.values():
+            self._meter_bar_layout.removeWidget(btn)
+            btn.hide()
+            btn.deleteLater()
+        self._meter_buttons.clear()
+
+        for pos, ident in enumerate(self._ordered):
+            config = self._configs[ident]
+            desc = MODELS[config.model]
+            text = f"{desc.display_name} · {config.port}" if config.port else desc.display_name
+            btn = QPushButton(text, self._meter_bar)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _=False, i=ident: self.select(i))
+            self._meter_buttons[ident] = btn
+            self._meter_bar_layout.insertWidget(pos, btn)
+
+        self._meter_bar.setVisible(bool(self._ordered))
+        self._paint_meter_bar()
+
+    def _sync_meter_bar(self) -> None:
+        for ident, btn in self._meter_buttons.items():
+            with QSignalBlocker(btn):
+                btn.setChecked(ident == self._selected)
+        self._paint_meter_bar()
+
+    def _paint_meter_bar(self) -> None:
+        for ident, btn in self._meter_buttons.items():
+            config = self._configs.get(ident)
+            desc = MODELS.get(config.model) if config is not None else None
+            sv = self._views.get(ident)
+            color = sv.color if sv is not None else ("green" if self._service is None else "red")
+            btn.setIcon(QIcon(_dot_pixmap(color, self._dark)))
+
+            tip_parts: list[str] = [btn.text()]
+            if desc is not None and desc.tested_firmware is None:
+                tip_parts.append("(protocol-compatible)")
+            if sv is not None and sv.text:
+                tip_parts.append(sv.text)
+            btn.setToolTip(" — ".join(tip_parts))
+
+            active = ident == self._selected
+            if active:
+                bg = colours.blend(colours.CAPTURE_FILL, colours.WINDOW[self._dark], 0.28)
+                fg = "#ffffff" if self._dark else "#111111"
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {colours.CAPTURE_FILL}; "
+                    f"border-radius: 11px; padding: 3px 10px; font-weight: bold; }}"
+                )
+            else:
+                bg = "#35353a" if self._dark else "#e6e6eb"
+                fg = "#dcdcdc" if self._dark else "#202020"
+                border = "#4a4a52" if self._dark else "#c4c4cc"
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; "
+                    f"border-radius: 11px; padding: 3px 10px; }}"
+                )
+
+    # ---- add-instrument dialog & deck persistence ------------------------------------------------
+    def set_demo(self, demo: bool) -> None:
+        self.demo = bool(demo)
+        if self.add_dialog is not None:
+            self.add_dialog.set_demo(self.demo)
+
+    def open_add_dialog(self) -> None:
+        if self.add_dialog is not None:
+            self.add_dialog.show()
+            self.add_dialog.raise_()
+            self.add_dialog.activateWindow()
+            return
+        dialog = AddInstrumentDialog(demo=self.demo, parent=self)
+        dialog.message.connect(self.message)
+        dialog.change_finished.connect(self._on_instruments_changed)
+        dialog.finished.connect(self._retire_add_dialog)
+        dialog.job_finished.connect(self._retire_add_dialog)
+        self.add_dialog = dialog
+        dialog.show()
+
+    def _retire_add_dialog(self) -> None:
+        dialog = self.add_dialog
+        if dialog is None or dialog.isVisible() or dialog.busy():
+            return
+        self.add_dialog = None
+        dialog.deleteLater()
+
+    def _on_instruments_changed(self, note: str) -> None:
+        if note:
+            self.message.emit(note)
+        self.reload()
+
+    @Slot(dict)
+    def _on_deck_layout_changed(self, state: dict) -> None:
+        self.config.meter_deck = dict(state)
+        try:
+            self.config.save()
+        except OSError as exc:
+            log.warning("could not save meter deck layout: %s", exc)
+        if self._live_all:
+            self._apply_live_all_polling()
+        self.instruments_changed.emit()
+
+    # ---- service status, theme, and shutdown -----------------------------------------------------
+    def _assignment_snapshot(
+        self,
+        status: dict | None,
+    ) -> tuple[bool, dict[str, tuple[object, object, bool]]] | None:
+        if not isinstance(status, dict):
+            return None
+        instruments = status.get("instruments")
+        if not isinstance(instruments, dict):
+            return None
+        snapshot: dict[str, tuple[object, object, bool]] = {}
+        for ident, slot in instruments.items():
+            if ident == HANTEK.id or not isinstance(slot, dict):
+                continue
+            model = slot.get("model")
+            if not self._is_meter(model):
+                continue
+            port = slot.get("port")
+            if isinstance(port, str):
+                port = normalize_port(port)
+            snapshot[ident] = (model, port, bool(slot.get("retiring")))
+        return ("usb" in status, snapshot)
+
+    def _service_assignments_differ(self, status: dict | None) -> bool:
+        if not isinstance(status, dict):
+            return False
+        instruments = status.get("instruments")
+        if not isinstance(instruments, dict):
+            return False
+        full_status = "usb" in status
+        for ident, panel in self.panels.items():
+            slot = instruments.get(ident)
+            if slot is None:
+                if full_status:
+                    return True
+                continue
+            if not isinstance(slot, dict) or slot.get("retiring"):
+                return True
+            model = slot.get("model")
+            if not self._is_meter(model):
+                return True
+            slot_port = slot.get("port")
+            if isinstance(slot_port, str):
+                slot_port = normalize_port(slot_port)
+            panel_cfg = getattr(panel, "config", None)
+            if panel_cfg is None or (panel_cfg.model, panel_cfg.port) != (model, slot_port):
+                return True
+        for ident, slot in instruments.items():
+            if (
+                ident != HANTEK.id
+                and isinstance(slot, dict)
+                and not slot.get("retiring")
+                and self._is_meter(slot.get("model"))
+                and ident not in self.panels
+            ):
+                return True
+        return False
+
+    def _needs_service_refresh(self, status: dict | None) -> bool:
+        snapshot = self._assignment_snapshot(status)
+        if snapshot is None or snapshot == self._last_assignment_snapshot:
+            return False
+        return self._service_assignments_differ(status)
+
+    def _schedule_service_refresh(self) -> None:
+        self._refresh_pending = True
+        if self._refresh_guard == 0 and not self._refresh_timer.isActive():
+            self._refresh_timer.start()
+
+    def _drain_pending_refresh(self) -> None:
+        if not self._refresh_pending or self._refresh_guard:
+            return
+        self._refresh_pending = False
+        if self._needs_service_refresh(self._service) and not self._refresh_timer.isActive():
+            self._refresh_timer.start()
+
+    @Slot()
+    def _apply_service_refresh(self) -> None:
+        if self._refresh_guard:
+            self._refresh_pending = True
+            return
+        self._refresh_pending = False
+        status = self._service
+        if not self._needs_service_refresh(status):
+            return
+        self._last_assignment_snapshot = self._assignment_snapshot(status)
+        self.reload()
+
+    def set_status(self, status: dict | None, me_pid: int) -> None:
+        self._service, self._me_pid = status, me_pid
+        if self._needs_service_refresh(status):
+            self._schedule_service_refresh()
+        instruments = (status or {}).get("instruments") or {}
+        self._views = {
+            ident: instrument_view(instruments.get(ident), me_pid)
+            for ident in self._ordered
+        }
+        self.deck.set_status(status, me_pid)
+        self._paint_meter_bar()
+        for ident, panel in self.panels.items():
+            if hasattr(panel, "set_status"):
+                panel.set_status(instruments.get(ident), me_pid)
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        self.deck.apply_theme(self._dark)
+        self._paint_meter_bar()
+        self.empty_widget.setStyleSheet(colours.style("muted", self._dark))
+        for panel in self.panels.values():
+            if hasattr(panel, "apply_theme"):
+                panel.apply_theme(self._dark)
+
+    def stop_workers(self) -> bool:
+        self.stop_live_all()
+        panels = [panel for _ident, panel in sorted(self.panels.items())]
+        panels += list(self._closing)
+        results = [self._stop_worker(panel) for panel in panels]
+        for panel in list(self._closing):
+            self._try_dispose(panel)
+        return all(results)
+
+    def shutdown(self) -> bool:
+        self._refresh_pending = False
+        self._refresh_timer.stop()
+        if self.add_dialog is not None:
+            self.add_dialog.close()
+        self.stop_workers()
+        QCoreApplication.sendPostedEvents()
+        draining = [
+            panel.shutdown() if hasattr(panel, "shutdown") else True
+            for panel in list(self.panels.values()) + list(self._closing)
+        ]
+        QCoreApplication.sendPostedEvents()
+        for panel in list(self._closing):
+            self._try_dispose(panel)
+        return all(result is not False for result in draining)

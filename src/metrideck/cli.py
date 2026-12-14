@@ -27,13 +27,15 @@ import click
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
-from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, ReadingRef,
-                      Waveform, header_units)
+from .cli_lcr import lcr
+from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, OpenLcrSource,
+                      ReadingRef, TriggerRule, Waveform, export_log_parquet, header_units, parquet_available)
 from .datalog.definition import validate as validate_log_definition
 from .datalog.runner import pc_now
 from .errors import CheckFailed, DsoError, NoTrigger
 from .instruments.fluke import Fluke123
 from .instruments.fluke.profiles import PROFILES
+from .instruments.openlcr import OpenLCR
 from .instruments import registry
 from .instruments.models import MODELS
 from .instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, remove_instrument
@@ -46,7 +48,7 @@ from .waveform import Capture
 _UNITS = {"scale": "V/div", "offset": "V", "level": "V", "freq": "Hz", "amplitude": "V", "position": "s",
           "srate": "Sa/s", "duty": "%", "width": "s", "time": "s", "holdoff": "s", "high": "V", "low": "V",
           "scl_level": "V", "sda_level": "V", "clk_level": "V", "data_level": "V", "deviation": "Hz", "depth": "%"}
-_ACTION_ORDER = ("capture", "measure", "watch", "fluke", "log")     # how "(available: ...)" lists them
+_ACTION_ORDER = ("capture", "measure", "watch", "fluke", "lcr", "log")     # how "(available: ...)" lists them
 _NOT_RUNNING = "MetriDeck service not running"
 _OLD_SERVICE_NOTICE = "The running service is older: restart it to see other instruments."
 _SAVED_NOTICE = "Saved; the running service will use it after a restart."
@@ -849,7 +851,7 @@ _LOG_CLIENT = "metrideck log"          # how the service, and the Library, see t
 # with a profile is a meter a log can take readings from. The 190 Series II is in it although the registry
 # refuses to hold it (`MODELS[...].addable` is False): a log reaches it the way every other entry point does,
 # through the running service's instrument list.
-_LOG_METERS = tuple(PROFILES)
+_LOG_METERS = (*PROFILES, "openlcr")
 _LOG_METER_NAMES = ", ".join(MODELS[model].display_name for model in _LOG_METERS if model in MODELS)
 _LOG_DURATION = re.compile(r"\s*(\d+(?:\.\d+)?)\s*([hms]?)\s*")
 _LOG_DURATION_S = {"h": 3600.0, "m": 60.0, "s": 1.0, "": 1.0}
@@ -887,7 +889,7 @@ def _log_exit_codes(ctx: click.Context):
 
 
 def _log_definition(ctx: click.Context, reads, every, duration, rows, waveform_every, name,
-                    preset_file) -> LogDefinition:
+                    preset_file, triggers=()) -> LogDefinition:
     """What to log: the preset first, then what the command line says, then the defaults - validated once,
     here, before any instrument is named or opened. A reading its instrument does not have, an interval
     below 0.2 s or a preset that cannot be read is refused while nothing on the bench has been touched."""
@@ -897,7 +899,8 @@ def _log_definition(ctx: click.Context, reads, every, duration, rows, waveform_e
               "interval_s": preset.interval_s if preset else 1.0,
               "duration_s": preset.duration_s if preset else None,
               "max_rows": preset.max_rows if preset else None,
-              "waveform_every": preset.waveform_every if preset else None}
+              "waveform_every": preset.waveform_every if preset else None,
+              "triggers": preset.triggers if preset else ()}
     if name is not None:
         chosen["name"] = name
     if reads:
@@ -910,7 +913,32 @@ def _log_definition(ctx: click.Context, reads, every, duration, rows, waveform_e
         chosen["max_rows"] = rows
     if waveform_every is not None:
         chosen["waveform_every"] = waveform_every
+    if triggers:
+        chosen["triggers"] = tuple(TriggerRule.parse(expr) for expr in triggers)
     return LogDefinition(**chosen)
+
+
+def _resolve_log_instrument(ident: str, configured: dict[str, InstrumentConfig],
+                            reported_box: list[dict[str, InstrumentConfig] | None]) -> InstrumentConfig:
+    if ident == HANTEK.id:
+        return HANTEK
+    config = configured.get(ident)
+    if config is None:
+        if reported_box[0] is None:
+            reported_box[0] = registry.service_reported(configured=configured.values())
+        config = reported_box[0].get(ident)
+    if config is None:
+        model = ident if ident in MODELS and MODELS[ident].addable else "<model>"
+        raise DsoError(f"no instrument named {ident!r} (configured: {', '.join(configured) or 'none'}); "
+                       f"metrideck instruments add {model} COMx")
+    if config.model not in _LOG_METERS:
+        shown = MODELS[config.model].display_name if config.model in MODELS else config.model
+        raise DsoError(f"log cannot read {ident} ({shown}): only the Hantek, a Fluke ScopeMeter, or an OpenLCR "
+                       f"({_LOG_METER_NAMES})")
+    if not config.port:
+        raise DsoError(f"{ident} has no serial port in the instrument list: metrideck instruments "
+                       f"add {config.model} COMx")
+    return config
 
 
 def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
@@ -920,55 +948,48 @@ def _log_instruments(definition: LogDefinition) -> dict[str, InstrumentConfig]:
     instrument only the running service reports (`registry.service_reported`) counts as named: that is the only
     way to a Fluke 190, which the list itself refuses to hold."""
     configured = {config.id: config for config in load_instruments()}
-    reported: dict[str, InstrumentConfig] | None = None      # asked for only if the list does not name one
+    reported_box: list[dict[str, InstrumentConfig] | None] = [None]
     wanted: dict[str, InstrumentConfig] = {}
     for ref in definition.readings:
-        ident = ref.instrument
-        if ident in wanted:
-            continue
-        if ident == HANTEK.id:
-            wanted[ident] = HANTEK                      # always there, never in the file
-            continue
-        config = configured.get(ident)
-        if config is None:
-            if reported is None:
-                reported = registry.service_reported(configured=configured.values())
-            config = reported.get(ident)
-        if config is None:
-            model = ident if ident in MODELS and MODELS[ident].addable else "<model>"
-            raise DsoError(f"no instrument named {ident!r} (configured: {', '.join(configured) or 'none'}); "
-                           f"metrideck instruments add {model} COMx")
-        if config.model not in _LOG_METERS:
-            shown = MODELS[config.model].display_name if config.model in MODELS else config.model
-            raise DsoError(f"log cannot read {ident} ({shown}): only the Hantek and a Fluke ScopeMeter "
-                           f"({_LOG_METER_NAMES})")
-        if not config.port:
-            raise DsoError(f"{ident} has no serial port in the instrument list: metrideck instruments "
-                           f"add {config.model} COMx")
-        wanted[ident] = config
+        if ref.instrument not in wanted:
+            wanted[ref.instrument] = _resolve_log_instrument(ref.instrument, configured, reported_box)
     return wanted
 
 
-_FAKE_LOG_METER = "fluke123"            # the meter `--fake` builds one of, in this program
+def _log_capture_instruments(definition: LogDefinition,
+                             reading_instruments: dict[str, InstrumentConfig]) -> dict[str, InstrumentConfig]:
+    """Extra capture-only instruments needed by cross-instrument correlation trigger rules."""
+    configured = {config.id: config for config in load_instruments()}
+    reported_box: list[dict[str, InstrumentConfig] | None] = [None]
+    extra: dict[str, InstrumentConfig] = {}
+    has_capturable_source = any(bool(MODELS[c.model].captures) for c in reading_instruments.values() if c.model in MODELS)
+    for rule in definition.triggers:
+        if rule.action not in ("capture", "both"):
+            continue
+        target = rule.capture_instrument
+        if target is None:
+            if has_capturable_source:
+                continue
+            target = HANTEK.id
+        if target in reading_instruments or target in extra:
+            continue
+        extra[target] = _resolve_log_instrument(target, configured, reported_box)
+    return extra
+
+
+_FAKE_LOG_METERS = ("fluke123", "openlcr")            # the meters `--fake` builds locally, in this program
 
 
 def _log_check_instruments(ctx: click.Context, definition: LogDefinition,
-                           instruments: dict[str, InstrumentConfig]) -> None:
-    """What the resolved instruments say about the definition, checked before any of them is opened.
-
-    Each reading is checked against the model its instrument resolved to (`datalog.definition.validate`), which
-    is how an instrument only the service names is checked at all: the instrument list cannot tell a `bench190`
-    served as a Fluke 190 from a name made up on the command line, and guessing from the id's spelling checks
-    it against the wrong model.
-
-    And `--fake` is refused for a meter it does not simulate. That flag opens this program's own simulated
-    meter, which is a Fluke 123, while a simulated 190 is a slot of the service: the reading would be asked of
-    a 123 that has no such slot to answer from, and the log would fill with blanks."""
-    validate_log_definition(definition, models={ident: config.model for ident, config in instruments.items()})
+                           instruments: dict[str, InstrumentConfig],
+                           capture_instruments: dict[str, InstrumentConfig] | None = None) -> None:
+    """What the resolved instruments say about the definition, checked before any of them is opened."""
+    all_instruments = {**instruments, **(capture_instruments or {})}
+    validate_log_definition(definition, models={ident: config.model for ident, config in all_instruments.items()})
     if not ctx.obj["fake"]:
         return
-    for ident, config in instruments.items():
-        if ident == HANTEK.id or config.model == _FAKE_LOG_METER:
+    for ident, config in all_instruments.items():
+        if ident == HANTEK.id or config.model in _FAKE_LOG_METERS:
             continue
         shown = MODELS[config.model].display_name if config.model in MODELS else config.model
         raise click.UsageError(f"--fake logs from this program's own simulated Fluke 123, which has no reading "
@@ -978,12 +999,7 @@ def _log_check_instruments(ctx: click.Context, definition: LogDefinition,
 
 @contextlib.contextmanager
 def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
-    """One instrument of the log, opened for it and closed when the log ends. It is a shared client: the
-    log holds it for one row at a time and gives it back, so other programs keep their turns. A log is
-    always a service client (`--direct` is refused for it, ruling L9, and `service_only` rules out the USB
-    fallback as well), and a meter always connects on the port its instrument was resolved from - the
-    instrument list, or the running service's report when the list does not name it (`_log_instruments`) -
-    so its session ends through the service (ruling L3)."""
+    """One instrument of the log, opened for it and closed when the log ends."""
     o = ctx.obj
     if ident == HANTEK.id:
         scope = Scope.open(o["resource"], fake=o["fake"], strict=o["strict"],
@@ -993,6 +1009,18 @@ def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
             yield HantekSource(scope, ident)
         finally:
             scope.close()
+        return
+    if config.model == "openlcr":
+        if o["fake"]:
+            lcr_meter = OpenLCR.open(None, fake=True)
+        else:
+            lcr_meter = OpenLCR.connect(ident, kind="client", share=True, name=_LOG_CLIENT,
+                                        wait_s=o["wait_scope"], on_wait=_waiting_notice(f"LCR ({ident})"),
+                                        expect_port=config.port)
+        try:
+            yield OpenLcrSource(lcr_meter, ident)
+        finally:
+            lcr_meter.close()
         return
     if o["fake"]:
         # `--fake` is this program's own simulated meter, and it simulates a Fluke 123: a simulated 190 is a
@@ -1037,6 +1065,11 @@ def _log_notice(kind: str, event: dict) -> None:
     what = event.get("reading") or event.get("instrument") or ""
     if kind == "waveform":
         click.echo(f"  waveform {where}-> {event.get('npz', '')}", err=True)
+    elif kind == "bookmark":
+        desc = event.get("label") or event.get("rule") or event.get("reason") or "triggered"
+        val = event.get("value")
+        detail = f"{desc} (value={val:g})" if isinstance(val, (int, float)) else str(desc)
+        click.echo(f"  bookmark {where}{what}: {detail}", err=True)
     elif kind == "delay":
         click.echo(f"  late {where}by {event.get('late_s', 0):.1f} s", err=True)
     elif kind == "settings_change":
@@ -1045,46 +1078,50 @@ def _log_notice(kind: str, event: dict) -> None:
         click.echo(f"  warning {where}{what}: {event.get('reason', 'no reading')}", err=True)
 
 
-def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None) -> None:
+def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None,
+             *, parquet: bool = False) -> None:
     """The run: open every instrument the readings name, log one row at a time, and close them all
     whatever happens in between - an `ExitStack`, so a later failure lets go of everything opened before
     it, and the meter's session always ends through its client."""
     from .desk.config import DeskConfig        # the log and captures folders, as `trend download --log` does
     from .desk.library import Library
 
+    if parquet and not parquet_available():
+        raise DsoError('Parquet export requires pyarrow. Install with: pip install "metrideck[parquet]"')
+
     settings = DeskConfig.load()
     folder = out_dir if out_dir is not None else settings.logs_dir
     started = pc_now()
     instruments = _log_instruments(definition)      # the service is asked about these names once, for all of
-    _log_check_instruments(ctx, definition, instruments)    # and nothing is opened until they all check out
+    extra_captures = _log_capture_instruments(definition, instruments)
+    _log_check_instruments(ctx, definition, instruments, extra_captures)    # nothing is opened until all check out
     with contextlib.ExitStack() as stack:
         sources = {}
         for ident, config in instruments.items():
             sources[ident] = stack.enter_context(_log_source(ctx, ident, config))
+        capture_sources = {}
+        for ident, config in extra_captures.items():
+            capture_sources[ident] = stack.enter_context(_log_source(ctx, ident, config))
         units = header_units(definition, sources)      # from the models' tables: no instrument traffic
         writer = CsvLogWriter(folder, definition, sources, started=started, units=units)
-        # From here the writer owns open files, so it gets a cleanup owner at once: if anything between
-        # here and the run fails or is interrupted, the log is still finalized. `close` does nothing once
-        # the runner has closed the log itself, so it is never closed twice.
         stack.callback(writer.close, "failed to start")
         library = Library(settings.captures_dir)
-        # A waveform a log saves belongs to that log, and the log is wherever `--out` said, not necessarily
-        # the configured log folder: the path is saved with the capture so the Library can name the log that
-        # produced a row - and two logs that started in the same second, in two different folders, are not
-        # mistaken for one another. The writer resolves its folder when it is made, so this is a path a
-        # program reading it later can open: `--out run-output` and Windows' `--out D:run-output` are both
-        # relative to a working directory this Library will not be standing in.
         group = {"id": writer.csv_path.stem, "started": started.isoformat(timespec="seconds"),
-                 "instruments": list(sources), "log": str(writer.csv_path)}
+                 "instruments": list(dict.fromkeys([*sources, *capture_sources])), "log": str(writer.csv_path)}
         rows_done = 0
 
-        def save_waveform(capture, instrument_settings, instrument, row) -> Waveform:
-            """One waveform, in the Library as part of this log's group. A capture the Library kept without
-            its metadata comes back with the warning that says so: the waveform is on disk and worth
-            recovering, its group and settings are not, and the log has to carry that beside the file rather
-            than note an ordinary success."""
+        def save_waveform(capture, instrument_settings, instrument, row, trigger=None) -> Waveform:
+            notes = ""
+            if isinstance(trigger, dict):
+                label = trigger.get("label") or trigger.get("reading") or "trigger"
+                rule = trigger.get("rule") or ""
+                val = trigger.get("value")
+                val_txt = f"value={val:g}" if isinstance(val, (int, float)) else ""
+                parts = [p for p in (rule, val_txt) if p]
+                notes = f"Correlated trigger: {label}" + (f" ({', '.join(parts)})" if parts else "")
             saved = library.save_capture(capture, name=f"{definition.name} row {row} {instrument}",
-                                         settings=instrument_settings, client=_LOG_CLIENT, group=group)
+                                         notes=notes, settings=instrument_settings,
+                                         client=_LOG_CLIENT, group=group)
             return Waveform(saved.npz, saved.warning)
 
         def row_reported(row: dict) -> None:
@@ -1095,7 +1132,7 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
         click.echo(f"logging {len(definition.readings)} readings from {', '.join(sources)} every "
                    f"{format_eng(definition.interval_s, 's')} to {writer.csv_path}", err=True)
         runner = LogRunner(definition, sources, writer, save_capture=save_waveform, on_row=row_reported,
-                           on_notice=_log_notice)
+                           on_notice=_log_notice, capture_sources=capture_sources or None)
         interrupted = False
         try:
             reason = runner.run()
@@ -1105,19 +1142,19 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
         click.echo(f"error: {reason} ({rows_done} rows written)", err=True)
         ctx.exit(2)
     if reason.startswith("failed:"):
-        # a log that lost an instrument is not a log that finished: the reason says what it lost, and the
-        # exit code says it did not end well (ruling L11: it does not pick the service back up by itself)
         click.echo(f"error: {reason} ({rows_done} rows written)", err=True)
         ctx.exit(2)
     click.echo(f"{reason}: {rows_done} rows in {writer.csv_path}", err=True)
+    if parquet and writer.csv_path.is_file():
+        pq_path = export_log_parquet(writer.csv_path)
+        click.echo(f"parquet: {pq_path}", err=True)
     if interrupted:
         ctx.exit(0)                                       # Ctrl-C ends a log the way it ends `watch`
 
 
 @main.command()
 @click.option("--read", "reads", metavar="INSTR:READING", multiple=True,
-              help="One reading to log (hantek:ch1.freq, fluke123:A.main); repeat it for more. The log's "
-                   "instruments are the ones these name, not the one -i names.")
+              help="One reading to log (hantek:ch1.freq, fluke123:A.main, openlcr:primary); repeat for more.")
 @click.option("--every", type=float, default=None, metavar="S",
               help="Seconds between rows (default: 1, or the preset's).")
 @click.option("--duration", callback=_log_duration, default=None, metavar="2h|90m|30s",
@@ -1125,6 +1162,11 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
 @click.option("--rows", type=int, default=None, metavar="N", help="Stop after N rows.")
 @click.option("--waveform-every", "waveform_every", type=int, default=None, metavar="N",
               help="Save a waveform into the Library every N rows.")
+@click.option("--trigger", "triggers", metavar="EXPR", multiple=True,
+              help="Cross-instrument correlation rule, e.g. 'openlcr:primary<9e-6->both:hantek' or "
+                   "'fluke123:A.main>5->bookmark'. Repeatable.")
+@click.option("--parquet", is_flag=True,
+              help="Also export the finished log to Apache Parquet (requires metrideck[parquet]).")
 @click.option("--name", default=None, metavar="NAME", help="The log's name, in its file names (default: log).")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False), default=None, metavar="DIR",
               help="Where the log goes (default: the log folder, so the Library lists it).")
@@ -1133,8 +1175,8 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
 @click.option("--save-preset", "save_preset", type=click.Path(dir_okay=False), default=None, metavar="FILE",
               help="Write the definition here and stop: no instrument is opened.")
 @click.pass_context
-def log(ctx: click.Context, reads, every, duration, rows, waveform_every, name, out_dir, preset_file,
-        save_preset):
+def log(ctx: click.Context, reads, every, duration, rows, waveform_every, triggers, parquet, name, out_dir,
+        preset_file, save_preset):
     """Log readings from one or more instruments until --duration or --rows, or Ctrl-C.
 
     One log is three files in --out (default: the log folder): a CSV with one row per reading set, a JSON
@@ -1151,7 +1193,8 @@ def log(ctx: click.Context, reads, every, duration, rows, waveform_every, name, 
         if ctx.obj["direct"]:
             raise click.UsageError("log goes through the scope service, so --direct cannot be used with it",
                                    ctx)
-        definition = _log_definition(ctx, reads, every, duration, rows, waveform_every, name, preset_file)
+        definition = _log_definition(ctx, reads, every, duration, rows, waveform_every, name, preset_file,
+                                     triggers=triggers)
         if save_preset:
             definition.save_preset(save_preset)
             if ctx.obj["json"]:
@@ -1161,7 +1204,7 @@ def log(ctx: click.Context, reads, every, duration, rows, waveform_every, name, 
             else:
                 click.echo(f"saved {save_preset}")
             return
-        _run_log(ctx, definition, Path(out_dir) if out_dir else None)
+        _run_log(ctx, definition, Path(out_dir) if out_dir else None, parquet=parquet)
 
 
 # ---- the service and the instrument list ------------------------------------------------------------------
@@ -1337,7 +1380,8 @@ def instruments_scan(ctx: click.Context, add_found):
             report()
 
 
-main.add_command(fluke)                          # the Fluke 123 meter: metrideck fluke ...
+main.add_command(fluke)                          # Fluke ScopeMeters: metrideck fluke ...
+main.add_command(lcr)                            # FNIRSI LC1020E (OpenLCR): metrideck lcr ...
 
 
 if __name__ == "__main__":

@@ -207,6 +207,7 @@ EXPECTED_ROOT_COMMANDS = (
     "get",
     "info",
     "instruments",
+    "lcr",
     "log",
     "measure",
     "mod",

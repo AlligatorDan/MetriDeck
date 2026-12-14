@@ -83,7 +83,8 @@ def test_refuses_duplicate_port_unknown_model_reserved_id(reg):
     assert add_instrument("fluke123", "COM7", id="a" * 32, path=reg).id == "a" * 32
 
 
-@pytest.mark.parametrize("port", ["", "LPT1", "COM0", "/dev/ttyUSB0", "COM1000", "COM06", "COM6\n", " COM6"])
+@pytest.mark.parametrize("port", ["", "LPT1", "COM0", "COM1000", "COM06", "COM6\n", " COM6",
+                                  "/dev/null", "/dev/ttyUSB0\n", "/dev/tty/../passwd", "/dev/ttyUSB0/", "/tmp/tty0"])
 def test_refuses_invalid_port(reg, port):
     with pytest.raises(ValueError, match="invalid port"):
         add_instrument("fluke123", port, path=reg)
@@ -92,6 +93,19 @@ def test_refuses_invalid_port(reg, port):
     assert load_instruments(reg) == [HANTEK]
     with pytest.raises(ValueError, match="invalid port"):
         load_instruments(reg, strict=True)
+
+
+@pytest.mark.parametrize("port", [
+    "/dev/ttyUSB0",
+    "/dev/ttyACM0",
+    "/dev/cu.usbmodem14101",
+    "/dev/serial/by-id/usb-STMicroelectronics_OpenLCR-if00",
+])
+def test_accepts_posix_serial_ports_preserving_case(reg, port):
+    assert normalize_port(port) == port
+    added = add_instrument("openlcr", port, path=reg)
+    assert added.port == port
+    assert load_instruments(reg, strict=True)[1].port == port
 
 
 def test_ports_normalized(reg):
@@ -240,8 +254,14 @@ def test_start_service_passes_absolute_registry(tmp_path, monkeypatch):
 
 def test_models_describe_fluke_and_hantek():
     # the 190 Series II models are here so a service slot or a named port can be driven, and are never addable
-    assert set(MODELS) == {"dso2d15", "fluke123", "fluke190", "fluke190-2ch", "fluke199c"}
-    scope, meter = MODELS["dso2d15"], MODELS["fluke123"]
+    assert set(MODELS) == {
+        "dso2d15",
+        "fluke123", "fluke124", "fluke125",
+        "fluke190", "fluke190-2ch",
+        "fluke199c", "fluke192c", "fluke196c", "fluke215c", "fluke225c",
+        "openlcr",
+    }
+    scope, meter, lcr = MODELS["dso2d15"], MODELS["fluke123"], MODELS["openlcr"]
 
     assert (scope.id, scope.display_name, scope.connection) == ("dso2d15", "Hantek DSO2D15", "usb")
     assert scope.channels == ("CH1", "CH2")
@@ -249,6 +269,7 @@ def test_models_describe_fluke_and_hantek():
     assert scope.readings == tuple(f"ch{c}.{i}" for c in (1, 2) for i in hw.MEASURE_ITEMS)
     assert scope.actions == frozenset(main.commands)
     assert (scope.has_generator, scope.decodable_setup, scope.addable) == (True, False, False)
+    assert scope.tested_firmware == "3.0.0(230831.00)"
 
     assert (meter.id, meter.display_name, meter.connection) == ("fluke123", "Fluke 123", "serial")
     assert meter.channels == ("A", "B")
@@ -256,6 +277,17 @@ def test_models_describe_fluke_and_hantek():
     assert meter.readings == tuple(READING_FIELDS)
     assert meter.actions == frozenset({"capture", "measure", "watch", "fluke", "log"})
     assert (meter.has_generator, meter.decodable_setup, meter.addable) == (False, True, True)
+    assert meter.tested_firmware == "V02.04"
+
+    # Protocol-compatible family siblings are explicitly unlabeled as tested hardware
+    for sibling in ("fluke124", "fluke125", "fluke192c", "fluke196c", "fluke215c", "fluke225c"):
+        assert MODELS[sibling].addable is True
+        assert MODELS[sibling].tested_firmware is None
+    assert MODELS["fluke199c"].tested_firmware == "V08.04"
+
+    assert (lcr.id, lcr.connection, lcr.channels, lcr.addable) == ("openlcr", "serial", (), True)
+    assert lcr.readings == ("primary", "secondary", "z", "theta")
+    assert lcr.tested_firmware == "OpenLCR v1.0.0"
 
     with pytest.raises(AttributeError):
         scope.addable = True                               # frozen

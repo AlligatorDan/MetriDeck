@@ -48,7 +48,7 @@ SLOT_STOPPING = "the MetriDeck service is stopping"
 
 # Record-only keys kept in saved capture metadata, never shown in the live panel's Settings table.
 _RECORD_ONLY_KEYS = frozenset({
-    "Instrument", "Fluke identity", "Serial port",
+    "Instrument", "Fluke identity", "Serial port", "Fluke recalled register",
     "Fluke first sample (s from trigger)", "Fluke waveform clock",
     "Channel 1 label", "Channel 2 label",
 })
@@ -240,6 +240,7 @@ class FlukeWorker(QObject):
                                                # which the panel asks the person about before it sends them on
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
+    memory_registers = Signal(object)        # list[MemoryRegister] of occupied stored memory registers
     trend_log_saved = Signal(str)            # the CSV of a TrendPlot recording saved as a log
     trend_log_notice = Signal(str)           # what the meter's clock has to say about that log's times
     done = Signal(str)                       # one action the panel asked for is finished
@@ -925,6 +926,35 @@ class FlukeWorker(QObject):
         def act() -> None:
             self._ensure().recall_setup(int(register))
         self._run(act, name="recall_setup")
+
+    @Slot()
+    def list_memory_registers(self) -> None:
+        """Scan readable stored memory registers (`QS <n>`) and emit the occupied `MemoryRegister` list."""
+        def act() -> None:
+            meter = self._ensure()
+            self._emit(self.memory_registers, meter.list_memory_registers())
+        self._run(act, name="list_memory_registers")
+
+    @Slot(int, str, bool, object)
+    def recall_and_capture(self, register: int, channels: str, minmax: bool, tag: object = None) -> None:
+        """Recall stored register `register` and capture its waveform traces under one hold."""
+        def act() -> None:
+            try:
+                meter = self._ensure()
+                selected = channels or "".join(self.model.channels)
+                capture, settings = meter.recall_and_capture(int(register), selected, minmax=bool(minmax))
+            except Cancelled:
+                raise
+            except Exception as e:
+                if tag is not None:
+                    self._emit(self.capture_failed, tag, _explain(e))
+                raise
+            self._emit(self.captured, capture, settings, tag)
+            panel_settings = _panel_settings(settings)
+            if panel_settings:
+                self._emit(self.settings, panel_settings)
+            self._note_held(meter)
+        self._run(act, name="recall_and_capture")
 
     @Slot(str)
     def save_setup(self, path: str) -> None:

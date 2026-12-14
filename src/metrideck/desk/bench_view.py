@@ -146,10 +146,12 @@ class BenchView(QWidget):
     selected = Signal(str)              # a lane's name was clicked: show that instrument
     group_finished = Signal(object)     # the manifest was written for the finished Capture all
 
-    def __init__(self, library, panels: dict[str, object], parent: QWidget | None = None) -> None:
+    def __init__(self, library, panels: dict[str, object], parent: QWidget | None = None, *,
+                 meter_panels: dict[str, object] | None = None) -> None:
         super().__init__(parent)
         self.library = library
-        self.panels = panels            # the page's live instrument -> panel map, so a reload needs no notice
+        self.panels = panels            # scope panels on Waveforms (live dict)
+        self._meter_panels: dict[str, object] = meter_panels if meter_panels is not None else {}
         self.lanes: dict[str, Lane] = {}
         self.group: dict | None = None      # the Capture all being taken, or the last one taken
         self.manifest: dict | None = None   # its outcome, as written; None until every one has answered
@@ -189,6 +191,18 @@ class BenchView(QWidget):
         self.capture_button.clicked.connect(self.capture)
 
     # ---- what the page tells us ---------------------------------------------------------------------
+    def set_meter_panels(self, meter_panels: dict[str, object] | None) -> None:
+        """Bind the live meter-panel dictionary owned by `MetersPage`."""
+        self._meter_panels = meter_panels if meter_panels is not None else {}
+
+    def _all_panels(self) -> dict[str, object]:
+        """Combined live panel mapping across Waveforms (scopes) and Meters."""
+        if not self._meter_panels:
+            return self.panels
+        merged = dict(self._meter_panels)
+        merged.update(self.panels)
+        return merged
+
     @staticmethod
     def _sync_lane(lane: Lane, panel: object) -> None:
         if panel is None:
@@ -214,19 +228,23 @@ class BenchView(QWidget):
             self._lane_layout.removeWidget(lane)
             lane.hide()
             lane.deleteLater()
+        all_panels = self._all_panels()
         for position, config in enumerate(wanted):
             lane = self.lanes.get(config.id)
+            desc = MODELS.get(config.model)
             if lane is None:
                 lane = Lane(config.id, display_name(config.id, config), self._dark)
-                if config.id != HANTEK.id:          # a meter's inputs are named A, B, ... as its own panel names them
-                    lane.plot.set_channel_names({n: letter for n, letter in enumerate(MODELS[config.model].channels,
-                                                                                      start=1)})
+                if config.id != HANTEK.id and desc is not None:
+                    if desc.channels:
+                        lane.plot.set_channel_names({n: letter for n, letter in enumerate(desc.channels, start=1)})
+                    if not desc.captures:
+                        lane.plot.set_empty_text("Scalar meter — open in Meters tab for live readout, sweeps & batches")
                 lane.selected.connect(self.selected)
                 self.lanes[config.id] = lane
                 self._lane_layout.insertWidget(position, lane, 1)
             else:
                 lane.set_title(display_name(config.id, config))
-            panel = self.panels.get(config.id)
+            panel = all_panels.get(config.id)
             prev_panel = self._lane_panels.get(config.id)
             if panel is not prev_panel or old_configs.get(config.id) != config:
                 lane.say("", None)
@@ -236,8 +254,8 @@ class BenchView(QWidget):
         # instrument's page alive: the connection belongs to the panel itself, so a result that arrives while
         # it is still closing (the page parks those) reaches the run it was asked by all the same
         self._watched = [watched for watched in self._watched
-                         if any(watched is live for live in self.panels.values())]
-        for ident, panel in self.panels.items():
+                         if any(watched is live for live in all_panels.values())]
+        for ident, panel in all_panels.items():
             answer = getattr(panel, "bench_capture_done", None)
             if answer is None or any(watched is panel for watched in self._watched):
                 continue
@@ -258,8 +276,9 @@ class BenchView(QWidget):
 
     def refresh(self) -> None:
         """What each panel shows now: its key settings, and the capture it last took."""
+        all_panels = self._all_panels()
         for ident, lane in self.lanes.items():
-            self._sync_lane(lane, self.panels.get(ident))
+            self._sync_lane(lane, all_panels.get(ident))
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
@@ -344,7 +363,7 @@ class BenchView(QWidget):
         """The panel this run asked `ident` through: the live one while it is on the bench, and the one that
         was taken out of it while it still owes an answer, so a parked panel can still be asked whether it is
         writing a record."""
-        return self._asked.get(ident) or self.panels.get(ident)
+        return self._asked.get(ident) or self._all_panels().get(ident)
 
     def _saving(self, ident: str) -> object:
         """The tag whose record this instrument's panel is still writing (None: it is capturing, not saving)."""
@@ -360,7 +379,12 @@ class BenchView(QWidget):
             while self._seq and not self._aborted:
                 ident = self._seq.pop(0)
                 tag = (str(self.group["id"]), ident)
-                panel = self.panels.get(ident)
+                cfg = self._configs.get(ident)
+                desc = MODELS.get(cfg.model) if cfg is not None else None
+                if desc is not None and not desc.captures:
+                    self._resolve(ident, tag, None, "scalar meter (no waveform capture)")
+                    continue
+                panel = self._all_panels().get(ident)
                 ask = getattr(panel, "request_bench_capture", None) if panel is not None else None
                 if ask is None:
                     self._resolve(ident, tag, None, "this instrument cannot be captured")
@@ -387,8 +411,8 @@ class BenchView(QWidget):
         panel = self._asked.pop(ident, None)    # this request is answered: its panel no longer owes one
         self._abandon(panel, tag)
         lane = self.lanes.get(ident)
-        live_panel = self.panels.get(ident)
-        paint_lane = lane is not None and panel is live_panel
+        live_panel = self._all_panels().get(ident)
+        paint_lane = lane is not None and (panel is live_panel or panel is None)
         if record is not None:
             self._captured[ident] = str(record.npz.name)
             # None = identity expected but unknown (the read failed): the listing then matches it to nothing

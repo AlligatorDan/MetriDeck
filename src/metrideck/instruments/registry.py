@@ -23,7 +23,8 @@ from .models import MODELS
 log = logging.getLogger(__name__)
 
 _FORMAT = 1
-_PORT = re.compile(r"COM[1-9][0-9]{0,2}")
+_WIN_PORT = re.compile(r"COM[1-9][0-9]{0,2}")
+_POSIX_PORT = re.compile(r"/dev/(?:tty|cu\.|serial/)[A-Za-z0-9._/-]+")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _CHANGE_WAIT_S = 60.0          # an add, a remove or a scan waits this long for a lock, which a scan holds
 _SERVICE_ANSWER_S = 5.0         # a scan waits this long for a running service to say which ports it has
@@ -59,8 +60,17 @@ HANTEK = InstrumentConfig("hantek", "dso2d15", None)     # always there, and nev
 
 
 def normalize_port(port: str) -> str:
-    """`com6` and `\\\\.\\COM6` are both `COM6`."""
-    return port.removeprefix("\\\\.\\").upper()
+    """`com6` and `\\\\.\\COM6` are both `COM6`; POSIX device paths like `/dev/ttyACM0` preserve case."""
+    stripped = port.removeprefix("\\\\.\\")
+    if stripped.startswith("/"):
+        return stripped
+    return stripped.upper()
+
+
+def _valid_port(port: str) -> bool:
+    if _WIN_PORT.fullmatch(port):
+        return True
+    return bool(_POSIX_PORT.fullmatch(port) and ".." not in port.split("/") and not port.endswith("/"))
 
 
 def instruments_path() -> Path:
@@ -80,8 +90,8 @@ def _validate(entry: object, others: list[InstrumentConfig]) -> InstrumentConfig
     if not isinstance(model, str) or model not in MODELS or not MODELS[model].addable:
         addable = ", ".join(m.id for m in MODELS.values() if m.addable)
         raise ValueError(f"unknown model {model!r}; choose from {addable}")
-    if not isinstance(port, str) or not _PORT.fullmatch(normalize_port(port)):
-        raise ValueError(f"invalid port {port!r}; expected a COM port such as COM6")
+    if not isinstance(port, str) or not _valid_port(normalize_port(port)):
+        raise ValueError(f"invalid port {port!r}; expected a serial port such as COM6 or /dev/ttyACM0")
     port = normalize_port(port)
     if not isinstance(ident, str) or not _ID.fullmatch(ident):
         raise ValueError(f"invalid id {ident!r}; use up to 32 of a-z, 0-9 and '-', not starting with '-'")
@@ -289,12 +299,70 @@ def _reserved_ports() -> set[str]:
     return {normalize_port(port) for port in status.get("reserved_ports", ())}
 
 
+def _is_openlcr_identity(line: str) -> bool:
+    """True when an `*IDN?` reply identifies an OpenLCR device (e.g. `FNIRSI,LC1020E,0,OpenLCR v1.0.0`)."""
+    parts = [part.strip() for part in line.split(",")]
+    if len(parts) < 4:
+        return False
+    upper = line.upper()
+    return "OPENLCR" in upper or (parts[0].upper() == "FNIRSI" and parts[1].upper() == "LC1020E")
+
+
+def _probe_openlcr(port: str, timeout_s: float, open_port: Callable[..., Any] | None = None) -> str | None:
+    """Non-destructive OpenLCR `*IDN?` probe at 115200 8N1 (DTR=True).
+
+    Only called on a port that did not answer Fluke `ID`. Clears any partial line left by the Fluke probe
+    with an LF + `*CLS` before querying `*IDN?`, and closes the port in all cases.
+    """
+    from .fluke import link as fluke_link
+
+    opener = open_port or fluke_link._open_serial
+    read_timeout = min(max(timeout_s, 0.05), 0.5)
+    ser = opener(port, 115200, timeout=read_timeout, write_timeout=1)
+    try:
+        if hasattr(ser, "dtr"):
+            with contextlib.suppress(OSError, ValueError):
+                ser.dtr = True
+        if hasattr(ser, "reset_input_buffer"):
+            with contextlib.suppress(OSError):
+                ser.reset_input_buffer()
+        # Flush any partial line left by the Fluke `\x1b\x11ID\r` probe, clear the resulting parse error,
+        # then ask `*IDN?`. None of these alter measurement settings.
+        ser.write(b"\n*CLS\n*IDN?\n")
+        deadline = time.monotonic() + max(timeout_s, 0.1)
+        buf = bytearray()
+        while time.monotonic() < deadline:
+            chunk = ser.read(1)
+            if not chunk:
+                break
+            if chunk == b"\n":
+                line = buf.decode("ascii", "replace").strip()
+                buf.clear()
+                if not line or line.upper().startswith("ERR "):
+                    continue
+                return line
+            if len(buf) < 512:
+                buf.extend(chunk)
+        if buf:
+            line = buf.decode("ascii", "replace").strip()
+            if line and not line.upper().startswith("ERR "):
+                return line
+        return None
+    finally:
+        try:
+            ser.close()
+        except OSError as e:
+            log.warning("closing %s failed: %s", port, e)
+
+
 def _addable_model_for(identity: str) -> str | None:
     """The addable model whose profile's `id_match` takes this `ID` reply, or None. Only addable models are
     offered: a 190 answers a scan too, and is left alone (`MODELS[...].addable` is False for it)."""
     for model_id, profile in PROFILES.items():
         if MODELS[model_id].addable and profile.id_match(identity):
             return model_id
+    if MODELS["openlcr"].addable and _is_openlcr_identity(identity):
+        return "openlcr"
     return None
 
 
@@ -306,8 +374,8 @@ def scan(*, list_ports: Callable[[], list[str]] | None = None, open_port: Callab
     The service folder's lock and the registry's are held throughout, so neither the list nor the service's
     slots can gain a port meanwhile (whatever list the service reads, and while one is starting): the scan
     never speaks on a port the service may use. A port that cannot be opened, or that does not answer (each of
-    two speeds has `timeout_s`), is logged and skipped. Raises, with no port opened, if the list cannot be
-    read in full or a running service does not say which ports it has."""
+    two Fluke speeds and an OpenLCR fallback has `timeout_s`), is logged and skipped. Raises, with no port
+    opened, if the list cannot be read in full or a running service does not say which ports it has."""
     from .fluke.link import SerialLink
 
     path = instruments_path()
@@ -319,6 +387,8 @@ def scan(*, list_ports: Callable[[], list[str]] | None = None, open_port: Callab
                 continue
             try:
                 identity = SerialLink(port, open_port=open_port).identify_only(timeout_s)
+                if identity is None:
+                    identity = _probe_openlcr(port, timeout_s, open_port=open_port)
             except Exception as e:  # noqa: BLE001 - whatever is wrong with one port, the others are scanned
                 log.warning("scan: %s skipped: %s", port, e)
                 continue

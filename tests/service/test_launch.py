@@ -264,8 +264,8 @@ def test_fake_service_serves_exactly_hantek_and_fluke123(spawn_env, monkeypatch)
     add_instrument("fluke123", "COM250", id="bench")
     add_instrument("fluke123", "COM251")                       # the id the simulated meter has, elsewhere
     ep = launch.ensure_service()
-    expected = {"hantek": None, "fluke123": "FAKE"}
-    assert _meters(ep) == expected and list(_meters(ep)) == ["hantek", "fluke123"]
+    expected = {"hantek": None, "fluke123": "FAKE", "openlcr": "FAKELCR"}
+    assert _meters(ep) == expected and list(_meters(ep)) == ["hantek", "fluke123", "openlcr"]
     meter = Fluke123.connect("fluke123", share=True, name="t")
     try:
         assert meter.identity.startswith("FLUKE 123") and meter.status().on     # the simulated meter answers
@@ -283,7 +283,7 @@ def test_status_command_prints_every_instrument(spawn_env, capsys):
     launch.ensure_service()
     assert app.main(["--status"]) == 0
     status = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert status["protocol"] == 2 and list(status["instruments"]) == ["hantek", "fluke123"]
+    assert status["protocol"] == 2 and list(status["instruments"]) == ["hantek", "fluke123", "openlcr"]
     assert {"usb", "resource", "holder", "waiting", "clients"} <= set(status)
 
 

@@ -31,6 +31,7 @@ from metrideck.desk.config import DeskConfig  # noqa: E402
 from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
 from metrideck.desk.instruments_page import BENCH, InstrumentsPage  # noqa: E402
 from metrideck.desk.library import Library, capture_fingerprint  # noqa: E402
+from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.desk.worker import ScopeWorker  # noqa: E402
 from metrideck.errors import DsoError  # noqa: E402
@@ -118,11 +119,11 @@ class FlukeStub(StubFlukeWorker):
 # ---- the bench, its two pages, and everything they said -------------------------------------------
 
 class Desk:
-    """`InstrumentsPage` with the real `CaptureTab` and `FlukePanel`s under it, and the bench page itself."""
+    """`InstrumentsPage` (Waveforms) + `MetersPage` (Meters) with real `CaptureTab` and `FlukePanel`s."""
 
-    def __init__(self, qtbot, page: InstrumentsPage, library: Library, hantek: HantekStub,
+    def __init__(self, qtbot, page: InstrumentsPage, meters: MetersPage, library: Library, hantek: HantekStub,
                  win: MainWindow | None = None) -> None:
-        self.qtbot, self.page = qtbot, page
+        self.qtbot, self.page, self.meters = qtbot, page, meters
         self.library, self.hantek, self.win = library, hantek, win
         self.tab = page.panels[HANTEK.id]
         self.bench = page.bench_page
@@ -132,15 +133,14 @@ class Desk:
         self.bench.message.connect(self.messages.append)
         self.bench.selected.connect(self.selections.append)
         self.tab.bench_capture_done.connect(lambda *a: self.dones.append((HANTEK.id, *a)))
-        for ident, panel in self.page.panels.items():
-            if ident != HANTEK.id:
-                panel.bench_capture_done.connect(lambda *a, ident=ident: self.dones.append((ident, *a)))
+        for ident, panel in self.meters.panels.items():
+            panel.bench_capture_done.connect(lambda *a, ident=ident: self.dones.append((ident, *a)))
 
     def panel(self, ident: str = FLUKE.id):
-        return self.page.panels[ident]
+        return self.page.panels[ident] if ident in self.page.panels else self.meters.panels[ident]
 
     def worker(self, ident: str = FLUKE.id) -> FlukeStub:
-        return self.page.panels[ident].worker
+        return self.meters.panels[ident].worker
 
     def dones_for(self, ident: str) -> list[tuple]:
         return [done for done in self.dones if done[0] == ident]
@@ -159,15 +159,22 @@ class Desk:
         self.qtbot.waitUntil(lambda: self.manifest() is not None, timeout=timeout)
         return self.manifest()
 
+    def reload(self) -> None:
+        """Reload both MetersPage and InstrumentsPage after editing the instrument registry."""
+        self.meters.reload()
+        self.page.reload()
+
     def without(self, *idents: str) -> None:
         """Take meters out of the instrument list and reload, the way removing one does."""
-        keep = [c for c in (FLUKE, OTHER) if c.id in self.page.panels and c.id not in idents]
+        keep = [c for c in (FLUKE, OTHER) if c.id in self.meters.panels and c.id not in idents]
         instruments_path().write_text(json.dumps({"format": 1, "instruments": [
             {"id": c.id, "model": c.model, "port": c.port} for c in keep]}), encoding="utf-8")
-        self.page.reload()
+        self.reload()
 
     def close(self) -> None:
         self.page.stop_workers()
+        self.meters.stop_workers()
+        self.meters.shutdown()
         self.page.shutdown()
 
 
@@ -193,15 +200,26 @@ def make_desk(qtbot, tmp_path):
                              reports_dir=tmp_path / "reports")
             win = MainWindow(cfg, hantek, make_fluke_worker=make_worker)
             qtbot.addWidget(win)
-            page, library = win.instruments_page, win.library
+            page, meters_page, library = win.instruments_page, win.meters_page, win.library
         else:
             library = Library(tmp_path / "library")
+            cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=library.dir,
+                             reports_dir=tmp_path / "reports")
             tab = CaptureTab(hantek, library, lambda _w: None, lambda _w: None)
             qtbot.addWidget(tab)
-            page = InstrumentsPage(tab, library, make_worker)
+            meters_page = MetersPage(library, cfg, make_worker)
+            qtbot.addWidget(meters_page)
+            page = InstrumentsPage(tab, library, meter_panels=meters_page.panels)
             qtbot.addWidget(page)
+            meters_page.capture_saved.connect(lambda _rec: page.refresh_bench())
+            meters_page.record_changed.connect(lambda _rec: page.refresh_bench())
+            meters_page.settings_changed.connect(page.refresh_bench)
+            meters_page.panel_leaving.connect(page.bench_page.instrument_leaving)
+            meters_page.panel_closing.connect(page.bench_page.instrument_closing)
+            meters_page.instruments_changed.connect(page.sync_bench)
+            page.meter_selected.connect(meters_page.select)
             win = None
-        desk = Desk(qtbot, page, library, hantek, win)
+        desk = Desk(qtbot, page, meters_page, library, hantek, win)
         desk.workers = workers
         made.append(desk)
         return desk
@@ -321,9 +339,12 @@ def test_a_lane_shows_its_instrument_and_its_last_capture(qtbot, desk):
 
 
 def test_clicking_a_lane_selects_that_instrument(qtbot, desk):
+    meter_clicks: list[str] = []
+    desk.page.meter_selected.connect(meter_clicks.append)
     desk.bench.lanes[FLUKE.id].name.click()
     assert desk.selections == [FLUKE.id]
-    assert desk.page.current() == FLUKE.id                    # the page follows a lane click
+    assert meter_clicks == [FLUKE.id]
+    assert desk.meters.current() == FLUKE.id
 
 
 def test_capture_all_waits_for_a_slow_capture(qtbot, make_desk):
@@ -336,7 +357,7 @@ def test_capture_all_waits_for_a_slow_capture(qtbot, make_desk):
     desk.bench.capture_button.click()
     assert time.monotonic() - started < 0.5                   # asked and returned: no blocking wait
     qtbot.waitUntil(lambda: desk.worker().hold_waits == [BENCH_WAIT_S], timeout=5000)
-    assert desk.page.capture_in_progress()                    # the window would ask before closing
+    assert desk.meters.capture_in_progress()                  # the window would ask before closing
     qtbot.waitUntil(lambda: ticks.n >= 5, timeout=5000)       # the GUI thread kept working while it ran
     assert desk.manifest() is None                            # nothing written: the group is not over
     assert desk.dones_for(FLUKE.id) == []
@@ -492,7 +513,8 @@ def test_a_late_capture_is_not_saved_into_a_run_that_already_skipped_it(qtbot, d
     desk.bench.capture_button.click()
     qtbot.waitUntil(lambda: bool(worker.hold_waits), timeout=10000)
     desk.page.stop_workers()                             # closing: nothing more is asked or started
-    panel = desk.page.panels[FLUKE.id]
+    desk.meters.stop_workers()
+    panel = desk.meters.panels[FLUKE.id]
     panel.shutdown()                                     # the panel answers first, as the page's own close does
     desk.page.bench_page.shutdown()                      # and the run answers for the meter mid-transfer
     manifest = desk.wait_for_manifest()
@@ -520,20 +542,24 @@ def test_a_meter_whose_link_is_gone_is_skipped_not_left_owing(qtbot, tmp_path):
     meter = FlukeWorker(FLUKE.id, connect=gone).start()
     tab = CaptureTab(HantekStub(), library, lambda _w: None, lambda _w: None)
     qtbot.addWidget(tab)
-    page = InstrumentsPage(tab, library, lambda _ident: meter)
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=library.dir, reports_dir=tmp_path / "reports")
+    meters_page = MetersPage(library, cfg, lambda _ident: meter)
+    qtbot.addWidget(meters_page)
+    page = InstrumentsPage(tab, library, meter_panels=meters_page.panels)
     qtbot.addWidget(page)
     try:
-        panel = page.panels[FLUKE.id]
+        panel = meters_page.panels[FLUKE.id]
         panel.refresh()                                  # its link is gone: the panel says so, once
         qtbot.waitUntil(lambda: panel.last_failure, timeout=10000)
         started = time.monotonic()
         page.bench_page.capture_button.click()
-        page.panels[FLUKE.id].refresh()                  # a second outage: reported once, not twice
+        meters_page.panels[FLUKE.id].refresh()           # a second outage: reported once, not twice
         qtbot.waitUntil(lambda: page.bench_page.manifest is not None, timeout=20000)
         taken = time.monotonic() - started
     finally:
         meter.shutdown()
         assert meter.qthread is None or meter.qthread.wait(5000)
+        meters_page.shutdown()
         page.shutdown()
 
     manifest = page.bench_page.manifest
@@ -596,7 +622,10 @@ def test_capture_all_skips_held_instrument(qtbot, tmp_path, rig, no_link_pauses)
 
     tab = CaptureTab(scope, library, lambda _w: None, lambda _w: None)
     qtbot.addWidget(tab)
-    page = InstrumentsPage(tab, library, make_worker)
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=library.dir, reports_dir=tmp_path / "reports")
+    meters_page = MetersPage(library, cfg, make_worker)
+    qtbot.addWidget(meters_page)
+    page = InstrumentsPage(tab, library, meter_panels=meters_page.panels)
     qtbot.addWidget(page)
     holder = RemoteTransport.connect(rig.ep, name="pytest", pid=4120)     # a lifetime client: it holds it
     try:
@@ -609,6 +638,8 @@ def test_capture_all_skips_held_instrument(qtbot, tmp_path, rig, no_link_pauses)
         for worker in [scope, *meters]:
             worker.shutdown()
             assert worker.qthread is None or worker.qthread.wait(5000)
+        meters_page.shutdown()
+        page.shutdown()
 
     assert BENCH_WAIT_S - 1 < taken < 15, f"the Hantek was given up after {taken:.1f} s"
     manifest = page.bench_page.manifest
@@ -880,16 +911,19 @@ def _bench_with_real_workers(qtbot, tmp_path):
 
     tab = CaptureTab(scope, library, lambda _w: None, lambda _w: None)
     qtbot.addWidget(tab)
-    page = InstrumentsPage(tab, library, make_worker)
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=library.dir, reports_dir=tmp_path / "reports")
+    meters_page = MetersPage(library, cfg, make_worker)
+    qtbot.addWidget(meters_page)
+    page = InstrumentsPage(tab, library, meter_panels=meters_page.panels)
     qtbot.addWidget(page)
-    return library, scope, meters, page
+    return library, scope, meters, page, meters_page
 
 
 def test_capture_all_cold_panel_with_a_on_b_off_captures_a_only(qtbot, tmp_path, rig, no_link_pauses):
     """F5: A cold panel with A on and B off reads QS inside the hold, captures A only, and keeps A."""
     rig.port.setup = _qs_with_inputs(rig.port.setup, a_on=True, b_on=False)
     _install_off_channel_refusal(rig.port)
-    library, scope, meters, page = _bench_with_real_workers(qtbot, tmp_path)
+    library, scope, meters, page, meters_page = _bench_with_real_workers(qtbot, tmp_path)
     try:
         page.bench_page.capture_button.click()
         qtbot.waitUntil(lambda: page.bench_page.manifest is not None, timeout=30000)
@@ -905,6 +939,7 @@ def test_capture_all_cold_panel_with_a_on_b_off_captures_a_only(qtbot, tmp_path,
         for w in [scope, *meters]:
             w.shutdown()
             assert w.qthread is None or w.qthread.wait(5000)
+        meters_page.shutdown()
         page.shutdown()
 
 
@@ -912,9 +947,9 @@ def test_capture_all_picks_up_b_turned_on_after_cached_b_off(qtbot, tmp_path, ri
     """F5: Turning B on at the meter after a cached B-off Refresh captures both A and B."""
     rig.port.setup = _qs_with_inputs(rig.port.setup, a_on=True, b_on=False)
     _install_off_channel_refusal(rig.port)
-    library, scope, meters, page = _bench_with_real_workers(qtbot, tmp_path)
+    library, scope, meters, page, meters_page = _bench_with_real_workers(qtbot, tmp_path)
     try:
-        panel = page.panels[FLUKE.id]
+        panel = meters_page.panels[FLUKE.id]
         panel.refresh()
         # the 123's panel now has a settings form (its table from Task 8), so B is a form control and the
         # read-only table no longer lists it (R7-6): the panel keeps the full decoded mapping in `_settings`
@@ -932,13 +967,14 @@ def test_capture_all_picks_up_b_turned_on_after_cached_b_off(qtbot, tmp_path, ri
         for w in [scope, *meters]:
             w.shutdown()
             assert w.qthread is None or w.qthread.wait(5000)
+        meters_page.shutdown()
         page.shutdown()
 
 
 def test_capture_all_skips_with_clear_message_when_both_inputs_off_in_qs(qtbot, tmp_path, rig, no_link_pauses):
     """F5: When QS shows both inputs off, Capture all skips the meter with a clear per-lane message."""
     rig.port.setup = _qs_with_inputs(rig.port.setup, a_on=False, b_on=False)
-    library, scope, meters, page = _bench_with_real_workers(qtbot, tmp_path)
+    library, scope, meters, page, meters_page = _bench_with_real_workers(qtbot, tmp_path)
     try:
         page.bench_page.capture_button.click()
         qtbot.waitUntil(lambda: page.bench_page.manifest is not None, timeout=30000)
@@ -951,6 +987,7 @@ def test_capture_all_skips_with_clear_message_when_both_inputs_off_in_qs(qtbot, 
         for w in [scope, *meters]:
             w.shutdown()
             assert w.qthread is None or w.qthread.wait(5000)
+        meters_page.shutdown()
         page.shutdown()
 
 
@@ -1085,7 +1122,7 @@ def test_bench_lane_clears_waveform_when_reassigned_or_cleared(qtbot, make_desk)
 
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
-    desk.page.reload()
+    desk.reload()
 
     reassigned_lane = desk.bench.lanes[FLUKE.id]
     assert reassigned_lane.shown is None
@@ -1100,7 +1137,7 @@ def test_bench_lane_clears_waveform_when_reassigned_or_cleared(qtbot, make_desk)
     assert FLUKE.id not in desk.bench.lanes
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": FLUKE.id, "model": FLUKE.model, "port": "COM6"}]}), encoding="utf-8")
-    desk.page.reload()
+    desk.reload()
     assert desk.bench.lanes[FLUKE.id].shown is None
     assert not desk.bench.lanes[FLUKE.id].plot.curves
 
@@ -1133,7 +1170,7 @@ def test_late_save_from_a_retired_panel_records_the_manifest_but_leaves_the_new_
 
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
-    desk.page.reload()                                  # same id, new port: the panel retires mid-save
+    desk.reload()                                       # same id, new port: the panel retires mid-save
     lane = desk.bench.lanes[FLUKE.id]
     assert lane.shown is None and not lane.plot.curves  # the replacement lane starts blank
 
@@ -1183,10 +1220,11 @@ def test_two_populated_bench_lanes_fit_1280x800_without_scrolling(qtbot, make_de
                 f"{ident}: {widget} ({top_left.y()}..{bottom_right.y()}) outside viewport 0..{viewport.height()}"
             )
 
-    # Full readout remains one click away in each instrument's own panel
+    # Full readout remains one click away in each instrument's own panel (meters jump to Meters tab)
     desk.bench.lanes[FLUKE.id].name.click()
     QApplication.processEvents()
-    assert desk.page.current() == FLUKE.id
+    assert desk.win.tabs.currentWidget() is desk.win.meters_page
+    assert desk.meters.current() == FLUKE.id
     assert desk.panel(FLUKE.id).view._readout_scroll.isVisible()
 
 
@@ -1201,8 +1239,8 @@ def test_lane_shows_record_math_read_only(qtbot, desk):
     lane.show_capture(make_capture(), name="x", math=[])        # a record without math shows none
     assert lane.plot.math() == [] and lane.plot.math_traces() == {}
     # a panel with no record yet shows the device's setup; the page's own record's math once it has one
-    desk.page.panels[FLUKE.id].view.set_math([mul])
-    assert desk.page.panels[FLUKE.id].last_capture_math == [mul]
+    desk.meters.panels[FLUKE.id].view.set_math([mul])
+    assert desk.meters.panels[FLUKE.id].last_capture_math == [mul]
 
 
 def test_hantek_lane_pairs_the_saved_waveform_with_its_own_math(qtbot, desk):

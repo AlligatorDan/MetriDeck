@@ -1,0 +1,319 @@
+"""Phase 2 GUI integration tests: Fluke saved memory recall, LogTab correlation triggers & Parquet export,
+ReportTab OpenLCR + correlated log export, and BenchView scalar-meter handling."""
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtWidgets import QFileDialog  # noqa: E402
+
+from metrideck.datalog.definition import LogDefinition, ReadingRef, TriggerRule  # noqa: E402
+from metrideck.desk.bench_view import BenchView  # noqa: E402
+from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.desk.fluke_panel import FlukePanel  # noqa: E402
+from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk import log_tab as log_tab_mod  # noqa: E402
+from metrideck.desk.log_tab import LogTab  # noqa: E402
+from metrideck.desk.log_worker import LogWorker  # noqa: E402
+from metrideck.desk.openlcr_panel import OpenLcrPanel  # noqa: E402
+from metrideck.desk.openlcr_worker import OpenLcrWorker  # noqa: E402
+from metrideck.desk.report_tab import ReportTab  # noqa: E402
+from metrideck.instruments.fluke import sim199c  # noqa: E402
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
+from metrideck.instruments.openlcr import (  # noqa: E402
+    BatchSpec,
+    CapacitorDut,
+    FakeLCRLink,
+    OpenLCR,
+)
+from metrideck.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
+
+from .conftest import make_capture  # noqa: E402
+from .test_bench_view import FlukeStub, HantekStub  # noqa: E402
+from .test_fluke_panel import until  # noqa: E402
+
+
+# ---- P2.2: Fluke saved memory recall UI ------------------------------------------------------------
+
+def test_fluke_panel_saved_memory_scan_and_recall_capture(qtbot, tmp_path):
+    """Scanning saved memory on a simulated 199C finds stored registers and recalls+captures into Library."""
+    link = sim199c.fake_link(mode="scope")
+    port = link._port
+    port.stored[15] = port.setup
+    meter = FlukeScopeMeter(link)
+    cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")
+    library = Library(tmp_path / "caps")
+    worker = FlukeWorker(cfg, connect=lambda *a, **kw: meter).start()
+    panel = FlukePanel(cfg, library, worker)
+    qtbot.addWidget(panel)
+    try:
+        assert not panel.memory_box.isHidden()
+        panel.list_memory_button.click()
+        until(qtbot, lambda: len(panel._memory_registers) == 1, timeout=10000)
+        assert panel.memory_combo.count() == 1
+        assert panel.memory_combo.currentData() == 15
+
+        saved: list = []
+        panel.capture_saved.connect(saved.append)
+        panel.recall_capture_button.click()
+        until(qtbot, lambda: len(saved) == 1 and not panel.capture_in_progress(), timeout=15000)
+        rec = saved[0]
+        assert rec.settings.get("Fluke recalled register") == "15"
+        assert "(mem 15)" in rec.name
+        assert bool(panel.view.curves)
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_fluke190_hides_saved_memory_box(qtbot, tmp_path):
+    """Fluke 190 Series II has qs_registers=None, so Saved memory is hidden."""
+    from .test_fluke_panel import StubFlukeWorker
+
+    cfg = InstrumentConfig("fluke190", "fluke190", "FAKE190")
+    panel = FlukePanel(cfg, Library(tmp_path / "caps"), StubFlukeWorker(cfg))
+    qtbot.addWidget(panel)
+    assert panel.memory_box.isHidden()
+
+
+# ---- P2.4 & P2.1: LogTab OpenLCR readings, correlation triggers, and Parquet export ----------------
+
+def test_log_tab_openlcr_readings_and_correlation_triggers_preset_roundtrip(qtbot, tmp_path, monkeypatch):
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    lib = Library(cfg.captures_dir)
+    worker = LogWorker(library=lib)
+    tab = LogTab(lib, cfg, worker)
+    qtbot.addWidget(tab)
+
+    tab.set_instruments([("hantek", "dso2d15"), ("openlcr", "openlcr")])
+    assert "openlcr:primary" in tab.reading_checks
+    assert "openlcr:z" in tab.reading_checks
+
+    idx = tab.trigger_reading_combo.findData("openlcr:primary")
+    assert idx >= 0
+    tab.trigger_reading_combo.setCurrentIndex(idx)
+    tab.trigger_op_combo.setCurrentIndex(tab.trigger_op_combo.findData("outside"))
+    assert not tab.trigger_high_edit.isHidden()
+    tab.trigger_threshold_edit.setText("90e-6")
+    tab.trigger_high_edit.setText("110e-6")
+    tab.trigger_action_combo.setCurrentIndex(tab.trigger_action_combo.findData("both"))
+    tab.trigger_target_combo.setCurrentIndex(tab.trigger_target_combo.findData("hantek"))
+    tab.add_trigger_button.click()
+
+    assert len(tab.trigger_rules()) == 1
+    assert tab.reading_checks["openlcr:primary"].isChecked()  # auto-ticked
+    defn = tab.definition()
+    assert len(defn.triggers) == 1
+    rule = defn.triggers[0]
+    assert rule.op == "outside" and rule.threshold == pytest.approx(90e-6)
+    assert rule.threshold_high == pytest.approx(110e-6)
+    assert rule.action == "both" and rule.capture_instrument == "hantek"
+
+    preset_path = tmp_path / "corr_preset.json"
+    defn.save_preset(preset_path)
+
+    # Remove trigger, then load preset back
+    tab.triggers_list.setCurrentRow(0)
+    tab.remove_trigger_button.click()
+    assert tab.trigger_rules() == ()
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(preset_path), "")))
+    tab.load_preset_button.click()
+    assert len(tab.trigger_rules()) == 1
+    assert tab.trigger_rules()[0] == rule
+
+
+def test_log_tab_highlights_bookmarked_rows_and_parquet_missing_hint(qtbot, tmp_path, monkeypatch):
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    lib = Library(cfg.captures_dir)
+    worker = LogWorker(library=lib)
+    tab = LogTab(lib, cfg, worker)
+    qtbot.addWidget(tab)
+
+    tab._add_row({
+        "row": 1,
+        "time": "2026-12-13T20:00:00",
+        "elapsed_s": 0.0,
+        "values": {"openlcr:primary": 1.2e-4},
+        "events": [{"kind": "bookmark", "label": "cap high", "value": 1.2e-4}],
+    })
+    assert tab.table.rowCount() == 1
+    assert "cap high" in tab.table.item(0, 0).toolTip()
+
+    # LogRunner emits (kind, event_dict) tuples from _stage(); verify those also highlight & tooltip.
+    tab._add_row({
+        "row": 2,
+        "time": "2026-12-13T20:00:01",
+        "elapsed_s": 1.0,
+        "values": {"openlcr:primary": 1.5e-4},
+        "events": [("bookmark", {"label": "tuple bookmark", "rule": "openlcr:primary>1e-4", "value": 1.5e-4})],
+    })
+    assert tab.table.rowCount() == 2
+    assert "tuple bookmark" in tab.table.item(1, 0).toolTip()
+    assert tab.table.item(1, 0).background().color().alpha() > 0
+
+    # Non-capturable trigger target (openlcr) is refused upfront by preset_refusals().
+    from metrideck.datalog.definition import LogDefinition, ReadingRef, TriggerRule
+    bad_defn = LogDefinition(
+        name="bad_target",
+        readings=(ReadingRef("openlcr", "primary"),),
+        interval_s=1.0,
+        triggers=(TriggerRule(
+            reading=ReadingRef("openlcr", "primary"),
+            op="gt",
+            threshold=1.0,
+            action="capture",
+            capture_instrument="openlcr",
+        ),),
+    )
+    refusals = log_tab_mod.preset_refusals(bad_defn, {"openlcr:primary"}, models={"openlcr": "openlcr"})
+    assert any("does not support waveform captures" in msg for msg in refusals)
+
+    csv_file = tmp_path / "sample.csv"
+    csv_file.write_text("row,time\n1,2026-12-13T20:00:00\n", encoding="utf-8")
+    tab._last_csv_path = csv_file
+    tab._paint_running()
+    assert tab.export_parquet_button.isEnabled()
+
+    heard: list[str] = []
+    tab.message.connect(heard.append)
+    monkeypatch.setattr(log_tab_mod, "parquet_available", lambda: False)
+    tab.export_parquet_button.click()
+    assert heard and "metrideck[parquet]" in heard[-1]
+
+
+# ---- P2.3 & P2.4: ReportTab OpenLCR sweeps/batches + correlated log CSVs ---------------------------
+
+def test_report_tab_exports_lcr_sweep_batch_and_correlated_log(qtbot, tmp_path):
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    lib = Library(cfg.captures_dir)
+    lcr = OpenLCR(FakeLCRLink(CapacitorDut(100e-6, esr_ohm=0.25)))
+    sweep = lcr.sweep([100, 1000, 10000], name="Cap sweep")
+    batch_session = lcr.batch_session(BatchSpec(nominal=100e-6, unit="F", tol_pct=10.0), name="Cap batch")
+    batch_session.record_manual(label="C1")
+    batch = batch_session.result()
+
+    group_id = "corr-group-1"
+    log_csv = cfg.logs_dir / "corr.csv"
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    log_csv.write_text("row,time,elapsed_s,openlcr:primary\n1,2026-12-13T20:00:00,0.0,0.0001\n", encoding="utf-8")
+    log_csv.with_suffix(".json").write_text(json.dumps({"name": "Corr log", "rows": 1}), encoding="utf-8")
+    log_csv.with_suffix(".events.jsonl").write_text(
+        json.dumps({"kind": "bookmark", "row": 1, "reading": "openlcr:primary",
+                    "value": 0.0001, "label": "triggered"}) + "\n",
+        encoding="utf-8",
+    )
+    group = {"id": group_id, "started": "2026-12-13T20:00:00",
+             "instruments": ["openlcr", "hantek"], "log": str(log_csv)}
+    cap_rec = lib.save_capture(make_capture(), name="Trig cap", settings={}, group=group)
+    sweep_rec = lib.save_lcr_sweep(sweep, group=group)
+    batch_rec = lib.save_lcr_batch(batch, group=group)
+
+    tab = ReportTab(lib, cfg, lambda: None)
+    qtbot.addWidget(tab)
+    tab.refresh()
+    tab.lister.wait()
+
+    assert not tab.lcr_box.isHidden()
+    assert tab.lcr_list.count() == 2
+
+    # Add whole group ticks capture AND grouped LCR sweep & batch!
+    tab.capture_list.setCurrentRow(0)
+    tab.group_button.click()
+    assert [r.npz for r in tab._checked()] == [cap_rec.npz]
+    assert {r.path for r in tab._checked_lcr()} == {sweep_rec.path, batch_rec.path}
+    assert "correlated log" in tab.summary_label.text()
+
+    tab.name_edit.setText("phase2 combined")
+    tab.export_button.click()
+    qtbot.waitUntil(lambda: not tab._tasks, timeout=20000)
+    assert tab._folder is not None and (tab._folder / "phase2 combined.xlsx").is_file()
+    assert (tab._folder / "corr.csv").is_file()
+
+
+# ---- BenchView scalar meter skipping ---------------------------------------------------------------
+
+def test_bench_view_skips_scalar_openlcr_gracefully_during_capture_all(qtbot, tmp_path):
+    from metrideck.desk.capture_tab import CaptureTab
+
+    lib = Library(tmp_path / "caps")
+    hantek = HantekStub()
+    tab = CaptureTab(hantek, lib, lambda _w: None, lambda _w: None)
+    qtbot.addWidget(tab)
+
+    lcr_cfg = InstrumentConfig("openlcr", "openlcr", "COM7")
+    lcr_worker = OpenLcrWorker(lcr_cfg, connect_fn=lambda: OpenLCR(FakeLCRLink())).start()
+    lcr_panel = OpenLcrPanel(lcr_cfg, lib, lcr_worker)
+    qtbot.addWidget(lcr_panel)
+    try:
+        bench = BenchView(lib, {HANTEK.id: tab}, meter_panels={lcr_cfg.id: lcr_panel})
+        qtbot.addWidget(bench)
+        bench.set_instruments([HANTEK, lcr_cfg])
+        assert lcr_cfg.id in bench.lanes
+        assert "Scalar" in bench.lanes[lcr_cfg.id].settings_label.text()
+        lcr_panel.refresh_button.click()
+        until(qtbot, lambda: lcr_panel._last_reading is not None, timeout=5000)
+        bench.refresh()
+        assert "Hz" in bench.lanes[lcr_cfg.id].settings_label.text()
+
+        bench.capture_button.click()
+        qtbot.waitUntil(lambda: bench.manifest is not None, timeout=15000)
+        assert HANTEK.id in bench.manifest["captured"]
+        assert lcr_cfg.id in bench.manifest["skipped"]
+        assert "scalar" in bench.manifest["skipped"][lcr_cfg.id].lower()
+    finally:
+        lcr_worker.shutdown(5.0)
+        lcr_panel.shutdown()
+        tab.shutdown()
+
+
+def test_watch_deck_prunes_stale_custom_tiles_on_startup(qtbot):
+    from metrideck.desk.meter_deck import MeterWatchDeck
+
+    deck = MeterWatchDeck()
+    qtbot.addWidget(deck)
+    deck.load_state({
+        "preset": "custom",
+        "columns": 2,
+        "collapsed": False,
+        "tiles": [
+            {"instrument": "fluke123", "reading": "A.main"},
+            {"instrument": "removed_meter", "reading": "R1"},
+        ],
+    })
+    deck.set_instruments([InstrumentConfig("fluke123", "fluke123", "COM8")])
+    assert [(t.instrument, t.reading) for t in deck.tiles()] == [("fluke123", "A.main")]
+
+
+def test_openlcr_panel_refuses_bias_with_0_6v_before_sweep(qtbot, tmp_path):
+    lib = Library(tmp_path / "caps")
+    cfg = InstrumentConfig("openlcr", "openlcr", "COM7")
+    worker = OpenLcrWorker(cfg, connect_fn=lambda: OpenLCR(FakeLCRLink())).start()
+    panel = OpenLcrPanel(cfg, lib, worker)
+    qtbot.addWidget(panel)
+    try:
+        from PySide6.QtCore import QSignalBlocker
+        with QSignalBlocker(panel.level_combo), QSignalBlocker(panel.bias_combo):
+            panel.level_combo.setCurrentText("0.6")
+            panel.bias_combo.setCurrentText("ON")
+        heard: list[str] = []
+        panel.message.connect(heard.append)
+        panel.run_sweep_button.click()
+        assert panel.last_failure is not None and "0.6" in panel.last_failure
+        assert heard and "0.6" in heard[-1]
+    finally:
+        worker.shutdown(5.0)
+        panel.shutdown()

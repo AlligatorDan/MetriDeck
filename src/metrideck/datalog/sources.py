@@ -13,6 +13,7 @@ from ..instruments.fluke.f123 import Fluke123
 from ..instruments.fluke.scopemeter import FlukeScopeMeter
 from ..instruments.fluke.setup_map_123 import active_channels, decode_settings
 from ..instruments.models import MODELS
+from ..instruments.openlcr.driver import OpenLCR
 from ..scope import Scope
 from ..waveform import Capture
 
@@ -310,3 +311,80 @@ def capture_available(meter: FlukeScopeMeter) -> tuple[Capture, dict[str, str]]:
     if not channels:
         raise ValueError("inputs A and B are off on the meter: there is no waveform to capture")
     return meter.capture(channels)
+
+
+class OpenLcrSource:
+    """A FNIRSI LC1020E (OpenLCR) LCR meter through an open `OpenLCR` session."""
+
+    _STATIC_UNITS: dict[str, str | None] = {
+        "primary": None,     # dynamic per active function/range (F, H, Ohm)
+        "secondary": None,   # dynamic per secondary parameter (Ohm, deg, dimensionless D/Q)
+        "z": "Ohm",
+        "theta": "deg",
+    }
+
+    def __init__(self, meter: OpenLCR, id: str = "openlcr"):  # noqa: A002
+        self.id = id
+        self.model = "openlcr"
+        self._meter = meter
+        self._last_units: dict[str, str | None] = dict(self._STATIC_UNITS)
+
+    def identity(self) -> str:
+        return self._meter.identity.raw
+
+    def hold(self, wait_s: float | None) -> contextlib.AbstractContextManager[None]:
+        return self._meter.hold(wait_s=wait_s)
+
+    def units(self, readings: list[str]) -> dict[str, str | None]:
+        """Static column units with zero instrument traffic (ruling L5)."""
+        return {name: self._STATIC_UNITS.get(name) for name in readings}
+
+    def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
+        """Take one `MEAS?` reading and return `(value, reason)` for each requested field."""
+        reading = self._meter.measure()
+        self._last_units = {
+            "primary": reading.unit or None,
+            "secondary": reading.sec_unit or None,
+            "z": "Ohm",
+            "theta": "deg",
+        }
+        if reading.is_open:
+            return {name: (None, "open fixture (no component connected)") for name in readings}
+        mapping: dict[str, float | None] = {
+            "primary": reading.value,
+            "secondary": reading.sec_value,
+            "z": reading.z_ohm,
+            "theta": reading.theta_deg,
+        }
+        out: dict[str, tuple[float | None, str | None]] = {}
+        for name in readings:
+            if name not in mapping:
+                out[name] = (None, f"unknown OpenLCR reading {name!r}")
+                continue
+            val = mapping[name]
+            out[name] = (val, None) if val is not None else (None, "no valid LCR measurement")
+        return out
+
+    def snapshot(self) -> dict[str, str]:
+        cfg = self._meter.config()
+        return {
+            "frequency": f"{cfg.freq_hz} Hz ({'AUTO' if cfg.freq_auto else 'fixed'})",
+            "level": f"{cfg.level_v:g} V ({'AUTO' if cfg.level_auto else 'fixed'})",
+            "speed": cfg.speed,
+            "function": cfg.func,
+            "secondary": cfg.sec,
+            "circuit": cfg.circuit,
+            "range": cfg.range_mode,
+            "bias": f"{'on' if cfg.bias else 'off'} ({'AUTO' if cfg.bias_auto else 'manual'}, from {cfg.bias_from})",
+        }
+
+    def capture(self) -> tuple[Capture, dict[str, str]]:
+        raise ProtocolError("OpenLCR has no waveform capture")
+
+    @property
+    def lost(self) -> str | None:
+        return self._meter.service_lost
+
+    @property
+    def taken_over(self) -> str | None:
+        return self._meter.service_taken_over

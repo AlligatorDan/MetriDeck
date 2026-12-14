@@ -31,6 +31,7 @@ RECENT_LIMIT = 200                      # per kind, in memory and in the sidecar
 _SIDECAR_MIN_INTERVAL_S = 1.0           # the sidecar is rewritten at most once a second
 COUNT_KEYS = {"error": "errors", "settings_change": "settings_changes",
               "delay": "delays", "waveform": "waveforms"}   # the sidecar's `counts`, for every log writer
+BOOKMARK_COUNT_KEY = "bookmarks"        # added to `counts` only once at least one bookmark fires
 
 
 class LogWriteError(OSError):
@@ -168,6 +169,8 @@ def _advance(state: _State, events: tuple, rows_delta: int, staged: tuple = ()) 
         key = COUNT_KEYS.get(kind)
         if key is not None:
             counts[key] = counts.get(key, 0) + 1
+        elif kind == "bookmark":
+            counts[BOOKMARK_COUNT_KEY] = counts.get(BOOKMARK_COUNT_KEY, 0) + 1
         recent[kind] = (recent.get(kind, ()) + (event,))[-RECENT_LIMIT:]
     return _State(rows=state.rows + rows_delta, counts=counts, recent=recent,
                   instruments=state.instruments, staged=staged)

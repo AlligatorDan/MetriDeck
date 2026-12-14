@@ -855,8 +855,9 @@ def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, li
     qtbot.addWidget(win)
     win.resize(1280, 800)
     win.show()
-    win.instruments_page.select("fluke123")
-    panel = win.instruments_page.panels["fluke123"]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select("fluke123")
+    panel = win.meters_page.panels["fluke123"]
     panel.worker.identity.emit(
         "FLUKE 123;V02.04;2009-01-12;English,French,German,Dutch,Spanish,Portugese,Italian,Japanese,Korean,Chinese")
     panel.worker.settings.emit({
@@ -871,6 +872,20 @@ def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, li
     scroll = panel.findChild(QScrollArea)
     assert scroll is not None
     hbar = scroll.horizontalScrollBar()
+    assert not hbar.isVisible() or hbar.maximum() == 0
+    # Horizontal fit with watch deck expanded, and full vertical+horizontal fit when deck is collapsed
+    vp = scroll.viewport().rect()
+    for btn in (panel.auto_set_button, panel.arm_button,
+                panel.force_trigger_button, panel.screenshot_button, panel.clock_button,
+                panel.keypad_button, panel.save_setup_button, panel.load_setup_button,
+                panel.meter_button):
+        top_left = btn.mapTo(scroll.viewport(), QPoint(0, 0))
+        bottom_right = btn.mapTo(scroll.viewport(), QPoint(btn.width() - 1, btn.height() - 1))
+        assert top_left.x() >= vp.left() and bottom_right.x() <= vp.right(), (
+            f"{btn.text()} clipped horizontally: {top_left}..{bottom_right} vs {vp}"
+        )
+    win.meters_page.deck.set_collapsed(True)
+    QApplication.processEvents()
     assert not hbar.isVisible() or hbar.maximum() == 0
     vp = scroll.viewport().rect()
     for btn in (panel.auto_set_button, panel.arm_button,
@@ -1028,8 +1043,9 @@ def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtb
     qtbot.addWidget(win)
     win.resize(1280, 800)
     win.show()
-    win.instruments_page.select("fluke123")
-    panel = win.instruments_page.panels["fluke123"]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select("fluke123")
+    panel = win.meters_page.panels["fluke123"]
     QApplication.processEvents()
 
     empty_left_w = panel.splitter.sizes()[0]
@@ -1076,8 +1092,9 @@ def test_fluke_panel_status_line_does_not_jump_between_free_and_in_use(qtbot, li
     qtbot.addWidget(win)
     win.resize(1280, 800)
     win.show()
-    win.instruments_page.select("fluke123")
-    panel = win.instruments_page.panels["fluke123"]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select("fluke123")
+    panel = win.meters_page.panels["fluke123"]
     free = slot(state="closed")
     held = slot(state="open", holder={"name": "notebook", "pid": 99, "kind": "client"}, since=1_700_000_000.0)
 

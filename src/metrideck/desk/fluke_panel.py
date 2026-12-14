@@ -133,6 +133,8 @@ class FlukePanel(QWidget):
     _ask_action = Signal(str)
     _ask_store_setup = Signal(int)
     _ask_recall_setup = Signal(int)
+    _ask_list_memory = Signal()
+    _ask_recall_capture = Signal(int, str, bool, object)
     _ask_save_setup = Signal(str)
     _ask_load_setup = Signal(str)
     _ask_screenshot = Signal(str)
@@ -197,6 +199,9 @@ class FlukePanel(QWidget):
         self._request = 0
         self._keypad_locked = False
         self._raw_dialog = None
+        self._memory_registers: list = []
+        self._can_list_memory = False
+        self._can_recall_capture = False
         self._can_download_recording = False    # this panel's worker can save a TrendPlot as a log
         # Whether the meter says its TrendPlot is recording, for a meter that decodes no setup to follow:
         # its worker probes the meter itself on each Refresh and answers here (review I1). None: not asked
@@ -333,6 +338,31 @@ class FlukePanel(QWidget):
         self.meter_button = QPushButton("Meter")
         self.meter_button.setMenu(self.meter_menu)
 
+        self.memory_box = QGroupBox("Saved memory")
+        self.memory_box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.memory_combo = QComboBox()
+        self.memory_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.memory_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.memory_combo.setMinimumContentsLength(8)
+        for reg in self._store_registers():
+            self.memory_combo.addItem(f"Register {reg}", reg)
+        self.list_memory_button = QPushButton("Scan")
+        self.list_memory_button.clicked.connect(self.list_memory_registers)
+        self.recall_capture_button = QPushButton("Recall & capture")
+        self.recall_capture_button.clicked.connect(self.recall_selected_memory)
+        mem_layout = QVBoxLayout(self.memory_box)
+        mem_layout.setContentsMargins(4, 4, 4, 4)
+        mem_layout.setSpacing(4)
+        mem_layout.addWidget(self.memory_combo)
+        mem_btns = QHBoxLayout()
+        mem_btns.setSpacing(4)
+        mem_btns.addWidget(self.list_memory_button)
+        mem_btns.addWidget(self.recall_capture_button)
+        mem_layout.addLayout(mem_btns)
+        self._supports_memory_list = (self._profile is None or self._profile.qs_registers is not None)
+        if not self._supports_memory_list:
+            self.memory_box.hide()
+
         self.sync_clock_button = self.clock_button      # one button: the clock's own, marked when the meter is off
 
         # ---- the layout ---------------------------------------------------------------------------
@@ -364,6 +394,7 @@ class FlukePanel(QWidget):
                                         self.save_setup_button, self.load_setup_button)):
             actions.addWidget(button, index // ACTION_COLUMNS, index % ACTION_COLUMNS)
         controls.addLayout(actions)
+        controls.addWidget(self.memory_box)
         if not self.model.decodable_setup:
             controls.addStretch(1)      # no settings table to fill the column: the spare room goes below the controls
         box = QWidget()
@@ -446,6 +477,14 @@ class FlukePanel(QWidget):
             self._ask_set_settings.connect(self.worker.set_settings)
         if hasattr(self.worker, "done"):
             self.worker.done.connect(self._on_worker_done)
+        if hasattr(self.worker, "memory_registers"):
+            self.worker.memory_registers.connect(self._on_memory_registers)
+        if hasattr(self.worker, "list_memory_registers"):
+            self._ask_list_memory.connect(self.worker.list_memory_registers)
+            self._can_list_memory = True
+        if hasattr(self.worker, "recall_and_capture"):
+            self._ask_recall_capture.connect(self.worker.recall_and_capture)
+            self._can_recall_capture = True
         # a TrendPlot download is a worker job like any other: its path and anything the meter's clock has
         # to say about its times come back here, and it asks through this panel's own worker
         if hasattr(self.worker, "save_trend_log"):
@@ -784,6 +823,66 @@ class FlukePanel(QWidget):
     def recall_setup(self, register: int) -> None:
         self._ask_recall_setup.emit(int(register))
         self._ask_refresh.emit()                    # the meter is a different setup now
+
+    def list_memory_registers(self) -> None:
+        """Ask the meter which stored memory registers are occupied."""
+        if not self._supports_memory_list or not self._can_list_memory:
+            return
+        self._ask_list_memory.emit()
+
+    def recall_selected_memory(self) -> None:
+        """Recall the selected saved memory register and capture its waveform traces into the Library."""
+        if not self._supports_memory_list or not self._can_recall_capture:
+            return
+        reg = self.memory_combo.currentData()
+        if reg is None:
+            self._tell(f"{self.display}: no saved memory register selected")
+            return
+        self.recall_and_capture(int(reg))
+
+    def recall_and_capture(self, register: int, label: str | None = None) -> None:
+        """Recall stored register `register` and capture its traces under one hold."""
+        if not self._can_recall_capture:
+            return
+        label = label or self._combo_label
+        self._request += 1
+        tag = self._request
+        name, notes = self.meta.take()
+        self._pending[tag] = (label, None, None, f"{name} (mem {int(register)})", notes)
+        self._ask_recall_capture.emit(
+            int(register), self._capture_channels[label], self.minmax_check.isChecked(), tag,
+        )
+        self._paint_controls()
+
+    @Slot(object)
+    def _on_memory_registers(self, registers: list) -> None:
+        """Populate the memory dropdown with the occupied registers returned by `list_memory_registers()`."""
+        self._memory_registers = list(registers or ())
+        self.memory_combo.clear()
+        if not self._memory_registers:
+            self.memory_combo.addItem("No saved memories found", None)
+            self._tell(f"{self.display}: no occupied saved memory registers found")
+            self._paint_controls()
+            return
+        for entry in self._memory_registers:
+            reg = int(getattr(entry, "register", 0))
+            parts: list[str] = [f"Register {reg}"]
+            text = str(getattr(entry, "text", "") or "").strip()
+            settings = getattr(entry, "settings", None) or {}
+            if text:
+                parts.append(text.splitlines()[0][:28])
+            elif settings.get("Timebase"):
+                tb = settings.get("Timebase", "")
+                ar = settings.get("A range", "")
+                summary = f"{tb}, A {ar}" if ar else tb
+                parts.append(summary)
+            else:
+                nodes = int(getattr(entry, "nodes", 0))
+                parts.append(f"{nodes} nodes")
+            self.memory_combo.addItem(" — ".join(parts), reg)
+        self._tell(f"{self.display}: found {len(self._memory_registers)} occupied memory "
+                   f"{'register' if len(self._memory_registers) == 1 else 'registers'}")
+        self._paint_controls()
 
     def sync_clock(self) -> None:
         self._ask_sync_clock.emit()
@@ -2026,6 +2125,8 @@ class FlukePanel(QWidget):
             (self.raw_setup_button, "See the setup exactly as the meter sent it"),
             (self.meter_button, f"Default setup, the meter's {len(self._store_registers())} setup registers, "
                                 "power off and resets"),
+            (self.list_memory_button, "Scan the meter's saved memory registers for occupied slots"),
+            (self.recall_capture_button, "Recall the selected saved memory register and capture its waveform"),
         ]
 
     def _paint_controls(self) -> None:
@@ -2051,6 +2152,11 @@ class FlukePanel(QWidget):
             if why is not None:                 # a recording the meter is not making is not worth asking for
                 self.trend_log_button.setEnabled(False)
                 self.trend_log_button.setToolTip(why)
+            if not self._can_list_memory:
+                self.list_memory_button.setEnabled(False)
+            if not self._can_recall_capture or self.memory_combo.currentData() is None:
+                self.recall_capture_button.setEnabled(False)
+        self.memory_combo.setEnabled(free and self.memory_combo.count() > 0)
         if self.settings_form is not None:
             free_form = self._form_free()
             for name, widget in self.form_controls.items():

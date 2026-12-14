@@ -55,7 +55,7 @@ def test_lists_captures_and_reports(rig):
     rig.tab.refresh()
     rig.win.lister.wait()
     t = rig.tab.captures_table
-    assert t.rowCount() == 2 and rig.win.tabs.widget(4) is rig.tab
+    assert t.rowCount() == 2 and rig.win.tabs.widget(5) is rig.tab
     names = {t.item(r, 1).text() for r in range(2)}
     assert names == {"alpha", "beta"}
     row = next(r for r in range(2) if t.item(r, 1).text() == "alpha")
@@ -115,7 +115,7 @@ def test_open_external_npz(rig, monkeypatch, qtbot):
     with qtbot.waitSignal(rig.win.library_tab.open_requested, timeout=10000):
         rig.tab.open_button.click()
     assert rig.win.current_record.npz == ext.npz
-    assert rig.win.tabs.currentIndex() == 2
+    assert rig.win.tabs.currentIndex() == 3
     assert rig.win.analyse_tab._rec.npz == ext.npz
 
 

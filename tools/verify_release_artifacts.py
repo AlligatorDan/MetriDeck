@@ -255,11 +255,13 @@ assert cap.ch1 is not None and len(cap.ch1.volts) > 0
         ["--json", "find", "ch1", "pulses", "width_lt=20u", "--from", str(npz_path)],
         ["--json", "stats", "ch1", "periods", "--from", str(npz_path)],
         ["--json", "spectrum", "ch1", "--from", str(npz_path)],
+        ["--json", "--fake", "lcr", "measure"],
+        ["--json", "--fake", "lcr", "sweep", "--freqs", "100,1000,10000"],
     ):
         res = _run([str(cli), *args], cwd=workdir, env=env)
         json.loads(res.stdout)
 
-    print("[ok] cli-only: simulated capture and offline find/stats/spectrum passed")
+    print("[ok] cli-only: simulated capture, OpenLCR measure/sweep, and offline find/stats/spectrum passed")
 
     # 3. Isolated service check in CLI-only environment (headless, no PySide6)
     _exercise_isolated_service(scripts, workdir=workdir, env=env, label="cli-only")
@@ -362,7 +364,12 @@ def exercise(win):
         assert str(venv_dir) not in diag
         assert "FAKE0001" not in diag
 
-        # 3. Capture simulated waveform in demo mode
+        # 3. Verify ADR-001 Waveforms / Meters workspace split and capture simulated waveform in demo mode
+        assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
+            "Waveforms", "Meters", "Log", "Analyse", "Report", "Library"
+        ]
+        assert set(win.instruments_page.panels) == set(["hantek"])
+        assert set(["fluke123", "fluke199c", "openlcr"]) <= set(win.meters_page.panels)
         capture = win.capture_tab
         saved = []
         capture.capture_saved.connect(saved.append)

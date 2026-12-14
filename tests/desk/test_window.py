@@ -409,8 +409,24 @@ def test_theme_switch_saved(made):
 def test_tab_order_with_log(made):
     win, *_ = made
     names = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-    assert names == ["Capture", "Log", "Analyse", "Report", "Library"]
-    assert win.log_tab is win.tabs.widget(1)
+    assert names == ["Waveforms", "Meters", "Log", "Analyse", "Report", "Library"]
+    assert win.meters_page is win.tabs.widget(1)
+    assert win.log_tab is win.tabs.widget(2)
+
+
+def test_adr_001_zero_duplication_between_waveforms_and_meters(made):
+    """ADR-001 Invariant #2: Waveforms owns oscilloscopes only; Meters owns Fluke/OpenLCR only — zero duplication."""
+    win, *_ = made
+    lcr = InstrumentConfig("openlcr", "openlcr", "COM7")
+    add_meters(win, FLUKE, lcr)
+    assert set(win.instruments_page.panels) == {"hantek"}
+    assert FLUKE.id not in win.instruments_page.panels and lcr.id not in win.instruments_page.panels
+    assert set(win.meters_page.panels) == {FLUKE.id, lcr.id}
+    assert "hantek" not in win.meters_page.panels
+    # Clicking a meter lane in Waveforms -> All instruments jumps to that meter in the Meters tab
+    win.instruments_page.bench_page.selected.emit(FLUKE.id)
+    assert win.tabs.currentWidget() is win.meters_page
+    assert win.meters_page.current() == FLUKE.id
 
 
 def test_it_starts_on_the_hantek_page(made):
@@ -430,6 +446,7 @@ def add_meters(win: MainWindow, *configs: InstrumentConfig) -> None:
     """The owner adds meters to the instrument list, and the window rereads it."""
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": c.id, "model": c.model, "port": c.port} for c in configs]}), encoding="utf-8")
+    win.meters_page.reload()
     win.instruments_page.reload()
 
 
@@ -437,18 +454,22 @@ def test_the_list_shows_what_the_instrument_list_holds(made):
     win, *_ = made
     assert win.instruments_page.instrument_list.ids() == [BENCH, "hantek", None]
     add_meters(win, FLUKE)
+    # Waveforms sidebar lists oscilloscopes + All instruments; meters live exclusively in Meters (ADR-001)
     assert win.instruments_page.instrument_list.labels() == [
-        "All instruments", "Hantek DSO2D15", "Fluke 123 · COM6", "+ Add instrument…"]
-    assert isinstance(win.instruments_page.panels[FLUKE.id].worker, StubFlukeWorker)
+        "All instruments", "Hantek DSO2D15", "+ Add instrument…"]
+    assert FLUKE.id not in win.instruments_page.panels
+    assert win.meters_page.ordered_ids() == [FLUKE.id]
+    assert isinstance(win.meters_page.panels[FLUKE.id].worker, StubFlukeWorker)
 
 
 def test_fluke_capture_enters_the_library(made, qtbot):
     """The meter's capture is saved once, by its own panel, and the other tabs hear about it."""
     win, *_ = made
     add_meters(win, FLUKE)
-    win.instruments_page.select(FLUKE.id)
-    panel = win.instruments_page.panels[FLUKE.id]
-    assert panel.view is win.instruments_page.visible_plot()
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
+    panel = win.meters_page.panels[FLUKE.id]
+    assert panel.view is win.meters_page.visible_plot()
     with qtbot.waitSignal(panel.capture_saved, timeout=10000):
         panel.capture_ab_button.click()
     records = win.library.list_captures()
@@ -487,8 +508,9 @@ def test_fluke_panel_trend_download_lists_log(qtbot, tmp_path):
     qtbot.addWidget(win)
     try:
         add_meters(win, FLUKE)
-        win.instruments_page.select(FLUKE.id)
-        panel = win.instruments_page.panels[FLUKE.id]
+        win.tabs.setCurrentWidget(win.meters_page)
+        win.meters_page.select(FLUKE.id)
+        panel = win.meters_page.panels[FLUKE.id]
         assert panel.logs_dir == cfg.logs_dir                 # the panel was given the desk's log folder
         panel.worker.settings.emit({"TrendPlot": "on", "A": "on", "B": "off"})
         panel.trend_log_button.click()
@@ -515,14 +537,16 @@ def test_the_status_bar_shows_the_instrument_being_shown(made, qtbot):
     def status(inst: dict) -> dict:
         return {"instruments": {FLUKE.id: inst}, "usb": "ok", "holder": None, "clients": []}
     worker.service_status.emit(status(free))
-    win.instruments_page.select(FLUKE.id)
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
     assert win.desk_status.text() == "Free" and win.desk_status.color() == "green"
     worker.service_status.emit(status(held))
     assert win.desk_status.text() == "In use by notebook (PID 99)" and win.desk_status.color() == "amber"
-    win.instruments_page.panels[FLUKE.id].worker.failed.emit("the meter refused that")
+    win.meters_page.panels[FLUKE.id].worker.failed.emit("the meter refused that")
     worker.service_status.emit(status(free))              # the slot looks fine again; the panel's words win
     assert win.desk_status.text() == "the meter refused that"
     assert win.desk_status.color() == "red"               # the panel shows it in red, so the bar does too
+    win.tabs.setCurrentWidget(win.instruments_page)
     win.instruments_page.select(BENCH)
     assert "Hantek DSO2D15" in win.desk_status.text() and "Fluke 123" in win.desk_status.text()
     assert not win.desk_status.ask_button.isVisible() and not win.desk_status.override_button.isVisible()
@@ -533,7 +557,7 @@ def test_registry_change_from_elsewhere_rebuilds_the_open_panel(made, qtbot):
     open. The service's next status says COM8; the COM6 panel must be rebuilt without a manual reload."""
     win, worker, _ = made
     add_meters(win, FLUKE)
-    old_panel = win.instruments_page.panels[FLUKE.id]
+    old_panel = win.meters_page.panels[FLUKE.id]
     old_worker = old_panel.worker
 
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
@@ -543,8 +567,8 @@ def test_registry_change_from_elsewhere_rebuilds_the_open_panel(made, qtbot):
     worker.service_status.emit({"instruments": {FLUKE.id: moved},
                                 "usb": "ok", "holder": None, "clients": []})   # the window's event path
 
-    until(qtbot, lambda: win.instruments_page.panels[FLUKE.id] is not old_panel, timeout=5000)
-    new_panel = win.instruments_page.panels[FLUKE.id]
+    until(qtbot, lambda: win.meters_page.panels[FLUKE.id] is not old_panel, timeout=5000)
+    new_panel = win.meters_page.panels[FLUKE.id]
     assert new_panel is not old_panel, "the panel stayed stale after the service reported COM8"
     assert new_panel.config.port == "COM8"
     assert "shutdown" in old_worker.calls                    # the stale panel's worker was stopped
@@ -557,12 +581,13 @@ def test_queued_retiring_and_replacement_statuses_keep_selected_panel(made, qtbo
     import sys
     import threading
     from PySide6.QtCore import QCoreApplication, QtMsgType, qInstallMessageHandler
-    from metrideck.desk import instruments_page as page_module
+    from metrideck.desk import meters_page as page_module
 
     win, worker, _ = made
     add_meters(win, FLUKE)
-    win.instruments_page.select(FLUKE.id)
-    old_panel = win.instruments_page.panels[FLUKE.id]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
+    old_panel = win.meters_page.panels[FLUKE.id]
 
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
@@ -609,19 +634,18 @@ def test_queued_retiring_and_replacement_statuses_keep_selected_panel(made, qtbo
         t.join(timeout=5)
         assert not t.is_alive()
 
-        until(qtbot, lambda: FLUKE.id in win.instruments_page.panels
-              and win.instruments_page.panels[FLUKE.id] is not old_panel, timeout=5000)
+        until(qtbot, lambda: FLUKE.id in win.meters_page.panels
+              and win.meters_page.panels[FLUKE.id] is not old_panel, timeout=5000)
         qtbot.wait(50)
         QCoreApplication.processEvents()
 
         assert slot_errors == []
         assert qt_errors == []
-        assert FLUKE.id in win.instruments_page.panels
-        new_panel = win.instruments_page.panels[FLUKE.id]
+        assert FLUKE.id in win.meters_page.panels
+        new_panel = win.meters_page.panels[FLUKE.id]
         assert new_panel.config.port == "COM8"
-        assert win.instruments_page.current() == FLUKE.id
-        assert win.instruments_page.instrument_list.current_id() == FLUKE.id
-        assert win.instruments_page.stack.currentWidget() is new_panel
+        assert win.meters_page.current() == FLUKE.id
+        assert win.meters_page.stack.currentWidget() is new_panel
         assert load_calls == 1
     finally:
         sys.excepthook = prev_excepthook
@@ -632,12 +656,13 @@ def test_activity_and_holder_statuses_cause_no_registry_rereads(made, qtbot, mon
     """P2: ten statuses that differ only in activity or holder after the COM8 panel is in place (including
     while the old slot reports retiring) must cause zero further registry reads."""
     from PySide6.QtCore import QCoreApplication
-    from metrideck.desk import instruments_page as page_module
+    from metrideck.desk import meters_page as page_module
 
     win, worker, _ = made
     add_meters(win, FLUKE)
-    win.instruments_page.select(FLUKE.id)
-    old_panel = win.instruments_page.panels[FLUKE.id]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
+    old_panel = win.meters_page.panels[FLUKE.id]
 
     instruments_path().write_text(json.dumps({"format": 1, "instruments": [
         {"id": FLUKE.id, "model": FLUKE.model, "port": "COM8"}]}), encoding="utf-8")
@@ -657,8 +682,8 @@ def test_activity_and_holder_statuses_cause_no_registry_rereads(made, qtbot, mon
                      "identity": None, "holder": None, "since": None, "waiting": [], "retiring": True}
     worker.service_status.emit({"instruments": {FLUKE.id: retiring_base},
                                 "usb": "ok", "holder": None, "clients": []})
-    until(qtbot, lambda: win.instruments_page.panels[FLUKE.id] is not old_panel, timeout=5000)
-    assert win.instruments_page.panels[FLUKE.id].config.port == "COM8"
+    until(qtbot, lambda: win.meters_page.panels[FLUKE.id] is not old_panel, timeout=5000)
+    assert win.meters_page.panels[FLUKE.id].config.port == "COM8"
     assert load_calls == 1
 
     # Ten statuses while retiring that vary only in activity/holder cause zero further registry reads.
@@ -696,27 +721,29 @@ def test_override_targets_the_selected_instrument(made, monkeypatch):
             "identity": None, "holder": {"name": "notebook", "pid": 99, "kind": "client"},
             "since": None, "waiting": [], "retiring": False}
     worker.service_status.emit({"instruments": {FLUKE.id: held}, "usb": "ok", "holder": None, "clients": []})
-    win.instruments_page.select(FLUKE.id)
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
     assert win.desk_status.override_button.isVisible() and win.desk_status.ask_button.isVisible()
     # the panel's own refusal (the meter is held elsewhere) shows red, and Ask/Override stay on offer
-    win.instruments_page.panels[FLUKE.id]._failure = "the meter is in use by notebook"
+    win.meters_page.panels[FLUKE.id]._failure = "the meter is in use by notebook"
     win._paint_status_bar()
     assert win.desk_status._colour == "red"
     assert win.desk_status.override_button.isVisible() and win.desk_status.ask_button.isVisible()
-    win.instruments_page.panels[FLUKE.id]._failure = None
+    win.meters_page.panels[FLUKE.id]._failure = None
     win._paint_status_bar()
     asked: list[str] = []
     Btn = QMessageBox.StandardButton
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or Btn.Yes)
     win.desk_status.override_button.click()
     win.desk_status.ask_button.click()
-    meter_worker = win.instruments_page.panels[FLUKE.id].worker
+    meter_worker = win.meters_page.panels[FLUKE.id].worker
     assert meter_worker.calls == ["override", "ask_release"]
     assert "override" not in worker.calls and "ask_release" not in worker.calls
     assert "notebook" in asked[0] and "meter" in asked[0]
     win._on_release_asked(True)
     assert "notebook" in win.statusBar().currentMessage()
 
+    win.tabs.setCurrentWidget(win.instruments_page)
     win.instruments_page.select("hantek")               # the scope again: the scope's worker is asked
     worker.status_changed.emit(AMBER)
     win.desk_status.override_button.click()
@@ -730,9 +757,14 @@ def test_fit_and_scope_view_act_on_the_visible_plot(made, monkeypatch):
     entry = next(a for a in win.menuBar().actions() if a.text() == "&View")
     fit = next(a for a in entry.menu().actions() if "Fit" in a.text())
     scope = next(a for a in entry.menu().actions() if "Scope view" in a.text())
-    plots = {"hantek": win.capture_tab.view, FLUKE.id: win.instruments_page.panels[FLUKE.id].view}
-    for select, plot in plots.items():
-        win.instruments_page.select(select)
+    cases = (
+        ("hantek", lambda: (win.tabs.setCurrentWidget(win.instruments_page), win.instruments_page.select("hantek")),
+         win.capture_tab.view),
+        (FLUKE.id, lambda: (win.tabs.setCurrentWidget(win.meters_page), win.meters_page.select(FLUKE.id)),
+         win.meters_page.panels[FLUKE.id].view),
+    )
+    for select, show_fn, plot in cases:
+        show_fn()
         seen: list[str] = []
         monkeypatch.setattr(plot, "fit", lambda s=select: seen.append(f"fit {s}"))
         monkeypatch.setattr(plot, "reset_view", lambda s=select: seen.append(f"scope {s}"))
@@ -755,9 +787,11 @@ def test_instrument_actions_follow_the_page_shown(made):
     actions = (win.capture_action, win.read_action, win.live_action)
     assert any("Read settings" in a.text() for a in actions)
     assert all(a.isEnabled() for a in actions)
-    win.instruments_page.select(FLUKE.id)
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
     assert win.capture_action.isEnabled() and win.read_action.isEnabled()
     assert not win.live_action.isEnabled()
+    win.tabs.setCurrentWidget(win.instruments_page)
     win.instruments_page.select(BENCH)                  # the bench view: no instrument keys at all
     assert not any(a.isEnabled() for a in actions)
     win.instruments_page.select("hantek")
@@ -774,8 +808,9 @@ def test_space_captures_on_the_meter_page(made, qtbot):
     win, worker, _ = made
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
-    win.instruments_page.select(FLUKE.id)
-    panel = win.instruments_page.panels[FLUKE.id]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
+    panel = win.meters_page.panels[FLUKE.id]
     asked = []
     panel._ask_capture.connect(lambda *args: asked.append(args))
     scope_before = worker.calls.count("capture")
@@ -791,8 +826,9 @@ def test_space_captures_the_one_input_that_is_on(made):
     win, worker, _ = made
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
-    win.instruments_page.select(FLUKE.id)
-    panel = win.instruments_page.panels[FLUKE.id]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
+    panel = win.meters_page.panels[FLUKE.id]
     asked = []
     panel._ask_capture.connect(lambda *args: asked.append(args))
     panel.worker.settings.emit({"A": "off", "B": "on"})
@@ -818,8 +854,9 @@ def test_ctrl_shift_r_refreshes_the_meter_shown(made):
     win, worker, _ = made
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
-    win.instruments_page.select(FLUKE.id)
-    panel = win.instruments_page.panels[FLUKE.id]
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
+    panel = win.meters_page.panels[FLUKE.id]
     refreshes = []
     panel.refresh_button.clicked.connect(lambda: refreshes.append(1))
     scope_before = worker.calls.count("read_settings")
@@ -832,7 +869,8 @@ def test_l_stays_hantek_only(made):
     win, worker, _ = made
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
-    win.instruments_page.select(FLUKE.id)
+    win.tabs.setCurrentWidget(win.meters_page)
+    win.meters_page.select(FLUKE.id)
     assert not win.live_action.isEnabled()
     win.live_action.trigger()
     assert not win.capture_tab.live_button.isChecked()
@@ -851,11 +889,11 @@ def test_a_meter_panel_reloads_when_its_entry_changes(made):
     """The owner edits the port of a meter: its worker is stopped and the panel is built again."""
     win, *_ = made
     add_meters(win, FLUKE)
-    panel, worker = win.instruments_page.panels[FLUKE.id], win.instruments_page.panels[FLUKE.id].worker
+    panel, worker = win.meters_page.panels[FLUKE.id], win.meters_page.panels[FLUKE.id].worker
     add_meters(win, InstrumentConfig(FLUKE.id, FLUKE.model, "COM9"))
-    assert win.instruments_page.panels[FLUKE.id] is not panel
+    assert win.meters_page.panels[FLUKE.id] is not panel
     assert "shutdown" in worker.calls
-    assert win.instruments_page.panels[FLUKE.id].worker.calls == []
+    assert win.meters_page.panels[FLUKE.id].worker.calls == []
 
 
 def test_close_shuts_every_meter_down_and_drains_its_saves(made, monkeypatch):
@@ -863,7 +901,7 @@ def test_close_shuts_every_meter_down_and_drains_its_saves(made, monkeypatch):
     order = []
     w.shutdown = lambda: order.append("worker")
     add_meters(win, FLUKE)
-    meter_worker = win.instruments_page.panels[FLUKE.id].worker
+    meter_worker = win.meters_page.panels[FLUKE.id].worker
     meter_worker.shutdown = lambda timeout_s=10.0: order.append("fluke worker") or True
     for name in ("analyse_tab", "report_tab", "library_tab"):
         monkeypatch.setattr(getattr(win, name), "shutdown", lambda n=name: order.append(n))
@@ -871,7 +909,7 @@ def test_close_shuts_every_meter_down_and_drains_its_saves(made, monkeypatch):
     page_shutdown = win.instruments_page.shutdown
     monkeypatch.setattr(win.instruments_page, "shutdown",
                         lambda: order.append("instruments_page") or page_shutdown())
-    win.instruments_page.panels[FLUKE.id].shutdown = lambda: order.append("fluke panel")
+    win.meters_page.panels[FLUKE.id].shutdown = lambda: order.append("fluke panel")
     win.capture_tab.shutdown = lambda: order.append("capture_tab")
     win.show()
     win.close()
@@ -898,7 +936,7 @@ def test_close_waits_for_a_meter_thread_that_will_not_stop(made, monkeypatch, qt
     second, and only then drains the saves - so no capture can arrive after the draining started."""
     win, *_ = made
     add_meters(win, FLUKE)
-    meter_worker = win.instruments_page.panels[FLUKE.id].worker
+    meter_worker = win.meters_page.panels[FLUKE.id].worker
     asks: list[float] = []
 
     def shutdown(timeout_s: float = 10.0) -> bool:
@@ -936,7 +974,7 @@ def test_close_during_a_fluke_transfer_finishes_promptly(qtbot, tmp_path, monkey
     win = MainWindow(cfg, ScopeWorker().start(), make_fluke_worker=lambda ident: FlukeWorker(ident).start())
     qtbot.addWidget(win)
     win.show()
-    panel = win.instruments_page.panels["fluke123"]
+    panel = win.meters_page.panels["fluke123"]
     until(qtbot, lambda: win.desk_status.color() == "green", timeout=10000)
     panel.capture_ab_button.click()                      # a first capture, which the meter answers
     until(qtbot, lambda: win.library.list_captures(), timeout=20000)
@@ -1085,7 +1123,7 @@ def test_status_emitted_before_the_window_connected_is_not_lost(qtbot):
 def test_opens_on_the_capture_tab(qtbot):
     win = MainWindow(DeskConfig(), StubWorker())
     qtbot.addWidget(win)
-    assert win.tabs.currentIndex() == 0 and win.tabs.tabText(0) == "Capture"
+    assert win.tabs.currentIndex() == 0 and win.tabs.tabText(0) == "Waveforms"
 
 
 # ---- final review ----------------------------------------------------------------------
@@ -1471,7 +1509,7 @@ def test_bench_status_follows_sidebar_order(made, qtbot):
     slot = {"id": "fluke190", "model": "fluke190", "port": "COM9", "state": "closed", "error": None,
             "identity": None, "holder": None, "since": None, "waiting": [], "retiring": False}
     worker.service_status.emit({"instruments": {"fluke190": slot}, "usb": "ok", "holder": None, "clients": []})
-    qtbot.waitUntil(lambda: "fluke190" in win.instruments_page.panels, timeout=5000)
+    qtbot.waitUntil(lambda: "fluke190" in win.meters_page.panels, timeout=5000)
     win.instruments_page.select(BENCH)
     text = win._shown_status().text
     assert text.index("Fluke 199C") < text.index("Fluke 190")
@@ -1484,12 +1522,13 @@ def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
     mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
     sub = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
     add_meters(win, FLUKE)
-    meter = win.instruments_page.panels[FLUKE.id]
+    meter = win.meters_page.panels[FLUKE.id]
     shared = win.device_math
     assert win.capture_tab.math_keeper._device_math is shared      # the very same object everywhere
     assert meter.math_keeper._device_math is shared
     assert win.log_worker._math_for.__self__ is shared
     assert win.instruments_page._device_math is shared
+    assert win.meters_page._device_math is shared
     for view, device in ((win.capture_tab.view, "hantek"), (meter.view, FLUKE.id)):
         new = [mul]
         view.set_math(new)
@@ -1502,10 +1541,10 @@ def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
     assert win.log_worker._math_for(FLUKE.id) == [sub] and win.log_worker._math_for("hantek") == [mul]
     # a panel built later (the list reloaded) starts from the device's setup
     add_meters(win, FLUKE, InstrumentConfig("fluke123b", "fluke123", "COM7"))
-    for panel in win.instruments_page.panels.values():
+    for panel in (*win.instruments_page.panels.values(), *win.meters_page.panels.values()):
         assert panel.math_keeper._device_math is shared         # every page, the new panels too
-    assert win.instruments_page.panels[FLUKE.id].view.math() == [sub]
-    assert win.instruments_page.panels["fluke123b"].view.math() == []
+    assert win.meters_page.panels[FLUKE.id].view.math() == [sub]
+    assert win.meters_page.panels["fluke123b"].view.math() == []
 
 
 def test_page_math_edit_syncs_analyse_report_and_bench_and_survives_analyse_edit(made, qtbot):

@@ -469,7 +469,7 @@ def test_connect_to_a_held_190_takes_no_lock_and_sends_nothing(service_with_held
 # ---- the simulated slot on a fake service, and who can find it (slice 3b-i) -----------------------------
 
 _FAKE190_ENV = "METRIDECK_FAKE_FLUKE190"
-_TODAYS_INSTRUMENTS = {"hantek", "fluke123"}          # what a fake service served before the 190 slot
+_TODAYS_INSTRUMENTS = {"hantek", "fluke123", "openlcr"}  # default fake service instruments without 190 slot
 
 
 def no_meter_pauses(monkeypatch):

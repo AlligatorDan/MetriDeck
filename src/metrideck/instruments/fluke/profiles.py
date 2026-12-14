@@ -276,11 +276,57 @@ PROFILE_199C = FlukeProfile(
 )
 
 
+# Protocol-compatible siblings of the Fluke 123 (same 120-series optical serial protocol and framing;
+# not yet individually hardware-verified — `MODELS[id].tested_firmware` is None).
+PROFILE_124 = replace(
+    PROFILE_123,
+    model_id="fluke124",
+    display_name="Fluke 124",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 124"),
+)
+PROFILE_125 = replace(
+    PROFILE_123,
+    model_id="fluke125",
+    display_name="Fluke 125",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 125"),
+)
+
+# Protocol-compatible siblings of the Fluke 199C (same 190C/215C/225C optical serial protocol and
+# `queries_stop_recording` safety guard; not yet individually hardware-verified — `tested_firmware` is None).
+PROFILE_192C = replace(
+    PROFILE_199C,
+    model_id="fluke192c",
+    display_name="Fluke 192C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 192C"),
+)
+PROFILE_196C = replace(
+    PROFILE_199C,
+    model_id="fluke196c",
+    display_name="Fluke 196C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 196C"),
+)
+PROFILE_215C = replace(
+    PROFILE_199C,
+    model_id="fluke215c",
+    display_name="Fluke 215C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 215C"),
+)
+PROFILE_225C = replace(
+    PROFILE_199C,
+    model_id="fluke225c",
+    display_name="Fluke 225C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 225C"),
+)
+
+
 # Every model this MetriDeck can drive, by the id the instrument list and a service hello reply use: adding a
 # profile here is enough for the service path to reach it (`remote.py` resolves a link's profile from this, and
 # the meter layer reads that profile), before any model-specific class exists for it.
-PROFILES: dict[str, FlukeProfile] = {profile.model_id: profile for profile in
-                                     (PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH, PROFILE_199C)}
+PROFILES: dict[str, FlukeProfile] = {profile.model_id: profile for profile in (
+    PROFILE_123, PROFILE_124, PROFILE_125,
+    PROFILE_190_II, PROFILE_190_II_2CH,
+    PROFILE_199C, PROFILE_192C, PROFILE_196C, PROFILE_215C, PROFILE_225C,
+)}
 
 
 def profile_for(model_id: str | None) -> FlukeProfile | None:

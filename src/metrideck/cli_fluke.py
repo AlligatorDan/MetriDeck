@@ -549,7 +549,7 @@ def _direct_port(ctx: click.Context, entry: InstrumentConfig | None = None) -> s
 
 
 def _configured_meters() -> list[InstrumentConfig]:
-    return [config for config in load_instruments() if config.model == _MODEL]
+    return [config for config in load_instruments() if config.model in PROFILES]
 
 
 def _service_instrument(ctx: click.Context, *, for_log: bool = False) -> InstrumentConfig | None:
@@ -1039,14 +1039,34 @@ def screen(ctx, meter: Fluke123, out):
 
 class _Register(click.ParamType):
     """A setup register of the meter this command line names: the registers its profile has (`store_registers`
-    - 1 to 10 for a Fluke 123, 1 to 15 for a Series II, 190 reference pp. 26, 48) rather than the 123's ten
-    whatever the meter was. The range is read at parse time from `-i`, and the answer is Click's own
-    `IntRange` of that range, so a 123's refusal of a register outside 1 to 10 is the words it has always
-    used, and the meter's own `_register` still bounds what reaches the wire."""
+    - 1 to 10 for a Fluke 120 family, 1 to 15 for a 190C or Series II) rather than the 123's ten
+    whatever the meter was. The range is read at parse time from `-i` (or the sole configured Fluke meter),
+    and the answer is Click's own `IntRange` of that range, so a 123's refusal of a register outside 1 to 10
+    is the words it has always used, and the meter's own `_register` still bounds what reaches the wire."""
     name = "integer"
 
+    def _profile(self, ctx: click.Context | None) -> FlukeProfile:
+        if ctx is not None and getattr(ctx, "obj", None):
+            if ctx.obj.get("instrument_name") is not None:
+                return _named_fluke_profile(ctx)
+            if not (ctx.obj.get("fluke_fake") or ctx.obj.get("fake") or ctx.obj.get("fluke_direct")
+                    or ctx.obj.get("fluke_port")):
+                meters = _configured_meters()
+                if len(meters) == 1:
+                    return PROFILES.get(meters[0].model, PROFILE_123)
+        return _named_fluke_profile(ctx)
+
     def convert(self, value, param, ctx):
-        registers = _named_fluke_profile(ctx).store_registers
+        registers = self._profile(ctx).store_registers
+        return click.IntRange(registers[0], registers[-1]).convert(value, param, ctx)
+
+
+class _QsRegister(_Register):
+    """A setup register `QS` can read (`qs_registers`, falling back to `store_registers` for Click bounds)."""
+
+    def convert(self, value, param, ctx):
+        profile = self._profile(ctx)
+        registers = profile.qs_registers or profile.store_registers
         return click.IntRange(registers[0], registers[-1]).convert(value, param, ctx)
 
 
@@ -1055,12 +1075,12 @@ _register = click.argument("register", type=_Register(), metavar="N")
 
 @fluke.group()
 def setup():
-    """The meter's setup: show it, save and load files, use the meter's registers 1 to 10."""
+    """The meter's setup: show it, save and load files, use the meter's stored registers."""
 
 
 @setup.command()
 @click.option("--raw", is_flag=True, help="Also list every node's id and bytes.")
-@click.option("--register", type=click.IntRange(1, 10), metavar="N",
+@click.option("--register", type=_QsRegister(), metavar="N",
               help="Describe the setup stored in register N instead of the present one.")
 @_meter_command
 def show(ctx, meter: Fluke123, raw, register):
@@ -1105,10 +1125,66 @@ def store(ctx, meter: Fluke123, register):
 @_register
 @_meter_command
 def recall(ctx, meter: Fluke123, register):
-    """Recall the setup in the meter's register N (1 to 10)."""
+    """Recall the setup in the meter's register N."""
     meter.recall_setup(register)
     _emit(ctx, {"command": "setup recall", "register": register}, f"setup recalled from register {register}")
     _note_held(meter)       # a Series II is left frozen by RS (p. 48); a 123 is never asked (review I2)
+
+
+# ---- saved device memory --------------------------------------------------------------------------------
+
+@fluke.group()
+def memory():
+    """Saved device memory: list occupied registers or recall and capture one."""
+
+
+@memory.command(name="list")
+@_meter_command
+def memory_list(ctx, meter: FlukeScopeMeter):
+    """List occupied memory registers stored on the meter."""
+    entries = meter.list_memory_registers()
+    data = {
+        "registers": [
+            {"register": entry.register, "text": entry.text, "nodes": entry.nodes, "settings": entry.settings}
+            for entry in entries
+        ]
+    }
+    if not entries:
+        text = "no stored memory registers"
+    else:
+        lines = []
+        for entry in entries:
+            summary = entry.text or ", ".join(f"{k}={v}" for k, v in list(entry.settings.items())[:4])
+            lines.append(f"register {entry.register:>2}: {entry.nodes} nodes"
+                         + (f"  ({summary})" if summary else ""))
+        text = "\n".join(lines)
+    _emit(ctx, data, text)
+
+
+@memory.command(name="recall")
+@_register
+@click.argument("inputs", default="A", metavar="[A|B|AB]", callback=_capture_inputs_argument,
+                type=_InputLetters(("A", "B", "AB")))
+@click.option("--minmax", is_flag=True, help="Download the min/max record after recalling.")
+@click.option("--csv", "csv_path", type=click.Path(dir_okay=False), help="Save recalled capture as CSV.")
+@click.option("--npz", "npz_path", type=click.Path(dir_okay=False), help="Save recalled capture as NumPy .npz.")
+@_meter_command(check=_check_capture_outputs)
+def memory_recall(ctx, meter: FlukeScopeMeter, register, inputs, minmax, csv_path, npz_path):
+    """Recall saved register N and capture its trace(s)."""
+    captured, _settings = meter.recall_and_capture(register, inputs, minmax=minmax)
+    saved = {}
+    with _output_files(npz_path and _npz_name(npz_path), csv_path) as part:
+        if npz_path:
+            npz_path = _npz_name(npz_path)
+            captured.save(part(npz_path))
+            saved["npz"] = npz_path
+        if csv_path:
+            write_fluke_csv(captured, part(csv_path), meter.profile.inputs)
+            saved["csv"] = csv_path
+    data, text = _capture_report(meter, captured, saved)
+    data["register"] = register
+    _emit(ctx, data, f"recalled register {register}\n{text}")
+    _note_held(meter)
 
 
 # ---- settings -------------------------------------------------------------------------------------------

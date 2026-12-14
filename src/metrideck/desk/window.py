@@ -33,6 +33,7 @@ from .library_tab import LibraryTab
 from .listing import CaptureLister
 from .log_tab import LogTab
 from .log_worker import LogWorker
+from .meters_page import MetersPage
 from .report import app_version
 from .report_tab import ReportTab
 from .status import StatusView
@@ -46,7 +47,7 @@ CLOSE_RETRY_MS = 1000                 # a meter thread that will not stop: the w
 LOG_SHUTDOWN_S = 2.0                  # one try at stopping the log's thread; the retry timer tries again
 MESSAGE_MS = 15000
 HISTORY = 200                           # messages kept for View > Messages
-TABS = ("Capture", "Log", "Analyse", "Report", "Library")
+TABS = ("Waveforms", "Meters", "Log", "Analyse", "Report", "Library")
 # the bench status shows the worst of its instruments: one instrument in trouble is worth looking at
 WORSE = {"green": 0, "amber": 1, "red": 2}
 
@@ -173,7 +174,8 @@ class MainWindow(QMainWindow):
     _override = Signal()
     _read_settings = Signal()
 
-    def __init__(self, config: DeskConfig, worker=None, make_fluke_worker=None) -> None:
+    def __init__(self, config: DeskConfig, worker=None, make_fluke_worker=None,
+                 make_openlcr_worker=None) -> None:
         super().__init__()
         self.config = config
         self.setWindowTitle(f"MetriDeck {app_version()}")
@@ -186,7 +188,13 @@ class MainWindow(QMainWindow):
 
             def make_fluke_worker(instrument):
                 return FlukeWorker(instrument, captures_dir=config.captures_dir).start()
+        if make_openlcr_worker is None:
+            from .openlcr_worker import OpenLcrWorker
+
+            def make_openlcr_worker(instrument):
+                return OpenLcrWorker(instrument).start()
         self._make_fluke_worker = make_fluke_worker
+        self._make_openlcr_worker = make_openlcr_worker
         self.worker = worker
         self._me_pid = getattr(worker, "me_pid", os.getpid())
         self._scope_controls: list[tuple[QWidget, str]] = []
@@ -223,27 +231,33 @@ class MainWindow(QMainWindow):
         self.device_math = DeviceMath(config)       # each instrument page's math setup, kept in the desk config
         self.capture_tab = CaptureTab(worker, self.library, self.register_scope_control,
                                       self.register_settings_control, device_math=self.device_math)
-        # The Capture tab is the instrument list on the left and the page of the instrument it shows: the
-        # Hantek's page is today's CaptureTab, unchanged, and every meter in the instrument list gets its own.
-        self.instruments_page = InstrumentsPage(self.capture_tab, self.library, self._make_fluke_worker,
-                                                logs_dir=config.logs_dir, device_math=self.device_math)
+        # Per ADR-001 (Option B: Data-Model Split), Waveforms owns bench oscilloscopes + the bench-wide
+        # "All instruments" overview, while Meters owns Fluke ScopeMeters and OpenLCR bridges with zero
+        # duplication between tabs.
+        self.meters_page = MetersPage(self.library, config, self._make_fluke_worker, self._make_openlcr_worker,
+                                      logs_dir=config.logs_dir, device_math=self.device_math)
+        self.instruments_page = InstrumentsPage(self.capture_tab, self.library,
+                                                logs_dir=config.logs_dir, device_math=self.device_math,
+                                                meter_panels=self.meters_page.panels)
         self.tabs.removeTab(0)
         self.tabs.insertTab(0, self.instruments_page, TABS[0])
+        self.tabs.removeTab(1)
+        self.tabs.insertTab(1, self.meters_page, TABS[1])
         # The Log tab is the desk's own log: its worker runs the log on a thread of its own, and saves any
         # waveforms it takes into this window's Library.
         self.log_worker = LogWorker(library=self.library, math_for=self.device_math.get)
         self.log_tab = LogTab(self.library, config, self.log_worker)
-        self.tabs.removeTab(1)
-        self.tabs.insertTab(1, self.log_tab, TABS[1])
-        self.analyse_tab = AnalyseTab(self.library, lambda: self.latest_saved, self.lister)
         self.tabs.removeTab(2)
-        self.tabs.insertTab(2, self.analyse_tab, TABS[2])
-        self.report_tab = ReportTab(self.library, config, lambda: self.current_record, self.lister)
+        self.tabs.insertTab(2, self.log_tab, TABS[2])
+        self.analyse_tab = AnalyseTab(self.library, lambda: self.latest_saved, self.lister)
         self.tabs.removeTab(3)
-        self.tabs.insertTab(3, self.report_tab, TABS[3])
-        self.library_tab = LibraryTab(self.library, config, self.lister)
+        self.tabs.insertTab(3, self.analyse_tab, TABS[3])
+        self.report_tab = ReportTab(self.library, config, lambda: self.current_record, self.lister)
         self.tabs.removeTab(4)
-        self.tabs.insertTab(4, self.library_tab, TABS[4])
+        self.tabs.insertTab(4, self.report_tab, TABS[4])
+        self.library_tab = LibraryTab(self.library, config, self.lister)
+        self.tabs.removeTab(5)
+        self.tabs.insertTab(5, self.library_tab, TABS[5])
         for page in (self.capture_tab, self.log_tab, self.analyse_tab, self.report_tab, self.library_tab):
             _fit_page(page)
         self.log_tab.message.connect(self.show_message)
@@ -279,9 +293,32 @@ class MainWindow(QMainWindow):
         # soon as it lands (the panel itself says where it went, through its own message)
         self.instruments_page.trend_log_saved.connect(lambda _path: self.library_tab.refresh())
         self.instruments_page.selected.connect(lambda _ident: self._on_instrument_changed())
+        self.instruments_page.meter_selected.connect(self._show_meter)
+        self.instruments_page.instruments_changed.connect(self.meters_page.reload)
         # The "+ Add instrument…" row: the dialog writes the instrument list and tells a running service
-        # about it, and the page follows what it changed - a new meter gets a panel, a removed one loses it.
+        # about it, and both Waveforms (BenchView) and Meters follow what it changed.
         self.instruments_page.add_requested.connect(self.instruments_page.open_add_dialog)
+        # Meters tab signals -> shared Library / Analyse / Report / BenchView pipeline.
+        self.meters_page.capture_saved.connect(self._on_capture_saved)
+        self.meters_page.capture_saved.connect(self.library_tab.on_capture_saved)
+        self.meters_page.capture_saved.connect(self.analyse_tab.on_capture_saved)
+        self.meters_page.capture_saved.connect(self.report_tab.on_capture_saved)
+        self.meters_page.capture_saved.connect(lambda _rec: self.instruments_page.refresh_bench())
+        self.meters_page.record_changed.connect(self._on_record_updated)
+        self.meters_page.record_changed.connect(self.analyse_tab.on_record_changed)
+        self.meters_page.record_changed.connect(lambda _r: self.report_tab.refresh())
+        self.meters_page.record_changed.connect(lambda _r: self.instruments_page.refresh_bench())
+        self.meters_page.trend_log_saved.connect(lambda _path: self.library_tab.refresh())
+        self.meters_page.sweep_saved.connect(self.report_tab.on_lcr_saved)
+        self.meters_page.batch_saved.connect(self.report_tab.on_lcr_saved)
+        self.meters_page.message.connect(self.show_message)
+        self.meters_page.selected.connect(lambda _ident: self._on_instrument_changed())
+        self.meters_page.settings_changed.connect(self.instruments_page.refresh_bench)
+        self.meters_page.panel_leaving.connect(self.instruments_page.bench_page.instrument_leaving)
+        self.meters_page.panel_closing.connect(self.instruments_page.bench_page.instrument_closing)
+        self.meters_page.instruments_changed.connect(self.instruments_page.sync_bench)
+        self.meters_page.add_requested.connect(self.instruments_page.open_add_dialog)
+        self.meters_page.capture_all_requested.connect(self._capture_all_bench)
         self.capture_tab.message.connect(self.show_message)
         self.capture_tab.cancelling.connect(self._on_cancelling)
         self.capture_tab.controls_changed.connect(self._apply_controls)
@@ -454,15 +491,17 @@ class MainWindow(QMainWindow):
         self.show_message("Diagnostics copied to clipboard.")
 
     def _update_instrument_actions(self) -> None:
-        """Capture and Read settings work while the Hantek's page or a meter's page is showing on the Capture tab;
-        Live is the Hantek's only. The bench view and the other tabs take no instrument key."""
+        """Capture and Read settings work while the Hantek's page (Waveforms) or a meter's page (Meters) is
+        showing; Live is the Hantek's only. The bench view and the other tabs take no instrument key."""
         if not hasattr(self, "capture_action"):
             return
-        on_capture_tab = self.tabs.currentWidget() is self.instruments_page
-        shown = on_capture_tab and (self._hantek_visible() or self._meter_panel() is not None)
-        self.capture_action.setEnabled(shown)
-        self.read_action.setEnabled(shown)
-        self.live_action.setEnabled(self._hantek_visible())
+        meter = self._meter_panel()
+        hantek = self._hantek_visible()
+        can_capture = hantek or (meter is not None and hasattr(meter, "primary_capture_button"))
+        can_read = hantek or (meter is not None and hasattr(meter, "refresh_button"))
+        self.capture_action.setEnabled(can_capture)
+        self.read_action.setEnabled(can_read)
+        self.live_action.setEnabled(hantek)
 
     def _capture_shown(self) -> None:
         """Space: one capture of the instrument page that is showing. A meter's capture is its own panel's
@@ -471,7 +510,7 @@ class MainWindow(QMainWindow):
             button = self.capture_tab.capture_button
         else:
             panel = self._meter_panel()
-            if panel is None:
+            if panel is None or not hasattr(panel, "primary_capture_button"):
                 return
             button = panel.primary_capture_button
             if not button.isEnabled():
@@ -489,7 +528,7 @@ class MainWindow(QMainWindow):
             button = self.capture_tab.read_button
         else:
             panel = self._meter_panel()
-            if panel is None:
+            if panel is None or not hasattr(panel, "refresh_button"):
                 return
             button = panel.refresh_button
         if button.isEnabled():
@@ -499,9 +538,22 @@ class MainWindow(QMainWindow):
         page = self.tabs.currentWidget()
         if page is self.instruments_page:
             return self.instruments_page.visible_plot()
+        if page is self.meters_page:
+            return self.meters_page.visible_plot() or self.capture_tab.view
         if page is self.analyse_tab:
             return page.view
         return self.capture_tab.view
+
+    def _show_meter(self, ident: str) -> None:
+        """Jump from a BenchView meter lane directly to that meter in the Meters tab."""
+        self.tabs.setCurrentWidget(self.meters_page)
+        self.meters_page.select(ident)
+
+    def _capture_all_bench(self) -> None:
+        """Triggered by the Meters deck's Capture all button: switch to All instruments and capture."""
+        self.tabs.setCurrentWidget(self.instruments_page)
+        self.instruments_page.select(BENCH)
+        self.instruments_page.bench_page.capture()
 
     def _run_analysis(self) -> None:
         self.tabs.setCurrentWidget(self.analyse_tab)
@@ -589,6 +641,7 @@ class MainWindow(QMainWindow):
         for w in (self.capture_tab, self.analyse_tab, self.library_tab, self.desk_status):
             w.apply_theme(dark)
         self.instruments_page.apply_theme(dark)
+        self.meters_page.apply_theme(dark)
 
     def set_theme(self, theme: str) -> None:
         self._apply_theme(theme)
@@ -655,6 +708,7 @@ class MainWindow(QMainWindow):
         """The service's own status, which names every instrument (None: no service, or one too old to say).
         The instrument list's dots and the meter panels come from this, not from the Hantek's `StatusView`."""
         self._service_status = status
+        self.meters_page.set_status(status, self._me_pid)
         self.instruments_page.set_status(status, self._me_pid)
         self.log_tab.set_instruments(self._log_instruments())
         if not self._capturing:
@@ -679,17 +733,28 @@ class MainWindow(QMainWindow):
                 and self.instruments_page.current() == HANTEK.id)
 
     def _meter_panel(self):
-        """The meter panel being shown, or None (the Hantek's page, or the bench view)."""
-        ident = self.instruments_page.current()
-        return None if ident in (HANTEK.id, BENCH) else self.instruments_page.panels.get(ident)
+        """The meter panel being shown on the Meters tab, or None."""
+        if self.tabs.currentWidget() is not self.meters_page:
+            return None
+        ident = self.meters_page.current()
+        return None if ident is None else self.meters_page.panels.get(ident)
 
     def _shown_status(self) -> StatusView:
         """What the status bar shows: the selected instrument's state, or every instrument's at the bench."""
+        if self.tabs.currentWidget() is self.meters_page:
+            ident = self.meters_page.current()
+            if ident is not None and ident in self.meters_page.panels:
+                panel = self.meters_page.panels[ident]
+                view = self._meter_view(ident)
+                # a panel that failed its own request says why: the slot may still look fine, and its words are better
+                return view if getattr(panel, "last_failure", None) is None else StatusView(
+                    "red", panel.last_failure, view.holder, view.can_use_scope, view.reason, None)
+            return self._view or st.view(self._service_status, self._me_pid)
         ident = self.instruments_page.current()
         if ident == BENCH:
             instruments = (self._service_status or {}).get("instruments") or {}
             shown = [(MODELS[HANTEK.model].display_name, self._view or st.view(self._service_status, self._me_pid))]
-            for panel_ident in self.instruments_page.ordered_ids():     # the sidebar's order, Hantek first
+            for panel_ident in self.instruments_page.ordered_ids():     # bench order, Hantek first
                 if panel_ident != HANTEK.id:
                     label = self.instruments_page.display_name(panel_ident)
                     shown.append((label, st.instrument_view(instruments.get(panel_ident), self._me_pid)))
@@ -699,13 +764,7 @@ class MainWindow(QMainWindow):
                     colour = v.color
             return StatusView(colour, " · ".join(f"{label}: {v.text}" for label, v in shown),
                               None, False, None, None)
-        if ident == HANTEK.id:
-            return self._view or st.view(self._service_status, self._me_pid)
-        panel = self.instruments_page.panels[ident]
-        view = self._meter_view(ident)
-        # a panel that failed its own request says why: the slot may still look fine, and its words are better
-        return view if panel.last_failure is None else StatusView(
-            "red", panel.last_failure, view.holder, view.can_use_scope, view.reason, None)
+        return self._view or st.view(self._service_status, self._me_pid)
 
     def _meter_view(self, ident: str) -> StatusView:
         slot = ((self._service_status or {}).get("instruments") or {}).get(ident)
@@ -718,11 +777,14 @@ class MainWindow(QMainWindow):
         often the very refusal Ask/Override exist for."""
         v = self._shown_status()
         mine = st.is_me(v.holder, self._me_pid)
-        ident = self.instruments_page.current()
-        one = ident != BENCH
-        held = v.color == "amber"
-        if one and ident != HANTEK.id and ident in self.instruments_page.panels:
-            held = self._meter_view(ident).color == "amber"
+        if self.tabs.currentWidget() is self.meters_page:
+            ident = self.meters_page.current()
+            one = ident is not None and ident in self.meters_page.panels
+            held = self._meter_view(ident).color == "amber" if one else (v.color == "amber")
+        else:
+            ident = self.instruments_page.current()
+            one = ident != BENCH
+            held = v.color == "amber"
         self.desk_status.set_state(v.color, v.text, buttons=one and held and not mine)
 
     def _on_instrument_changed(self) -> None:
@@ -778,6 +840,8 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, _i: int) -> None:
         w = self.tabs.currentWidget()
         self._update_instrument_actions()
+        if not self._capturing:
+            self._paint_status_bar()
         if w is self.report_tab or w is self.library_tab:
             w.activated()
 
@@ -852,7 +916,7 @@ class MainWindow(QMainWindow):
     def _on_release_asked(self, delivered: bool) -> None:
         holder = self._shown_status().holder or {}
         name = holder.get("name", "the holder")
-        what = "scope" if self.instruments_page.current() == HANTEK.id else "meter"
+        what = "meter" if self._meter_panel() is not None else "scope"
         msg = (f"Asked {name} to release the {what}" if delivered else
                f"{name} doesn't respond to release requests — use Override to take the {what}")
         self.show_message(msg)
@@ -898,7 +962,8 @@ class MainWindow(QMainWindow):
         if self.log_worker.is_logging():
             answers["log"] = QMessageBox.question(self, "Close MetriDeck", CLOSE_DURING_LOG,
                                                   Btn.Yes | Btn.No, Btn.No) == Btn.Yes
-        if self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress():
+        if (self.capture_tab.capture_in_progress() or self.instruments_page.capture_in_progress()
+                or self.meters_page.capture_in_progress()):
             answers["capture"] = QMessageBox.question(self, "Close MetriDeck", CLOSE_DURING_CAPTURE,
                                                       Btn.Yes | Btn.No, Btn.No) == Btn.Yes
         return answers
@@ -939,7 +1004,9 @@ class MainWindow(QMainWindow):
             self.worker.shutdown()              # first: no capture can arrive after the saves are drained
             self.log_worker.shutdown()          # a log that already ended leaves no thread behind
             self._close_asked = True            # asked once: a retry is not a new request to close
-        if not self.instruments_page.stop_workers():
+        waveforms_stopped = self.instruments_page.stop_workers()
+        meters_stopped = self.meters_page.stop_workers()
+        if not (waveforms_stopped and meters_stopped):
             # A meter thread is still talking to its meter. Its saves must not be drained while a capture
             # can still land in them, so nothing is drained yet: the window hides itself, stays open, and
             # asks that meter again a second later until every thread has stopped.
@@ -952,9 +1019,9 @@ class MainWindow(QMainWindow):
             return
         self._close_timer.stop()
         QCoreApplication.sendPostedEvents()     # a capture already on its way is delivered (and saved)
-        # the Hantek's page is one of the instrument page's panels: that page drains its saves, so the window
-        # must not wait for them a second time itself (a slow save would block a close attempt twice over)
-        draining = [self._drain(tab) for tab in (self.instruments_page,
+        # Drain meters_page before instruments_page so any meter Capture all saves land and emit
+        # bench_capture_done before instruments_page.bench_page.shutdown() finalizes the manifest.
+        draining = [self._drain(tab) for tab in (self.meters_page, self.instruments_page,
                                                  self.analyse_tab, self.report_tab, self.library_tab)]
         if False in draining:
             # A capture is still being written. Its record and the note for the Capture all it was part of

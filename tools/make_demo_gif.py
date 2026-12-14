@@ -25,8 +25,8 @@ SCALE_W, SCALE_H = 1000, 620
 BANNER_H = 42
 
 STEPS = (
-    "1. Capture",
-    "2. Multi-Instrument",
+    "1. Waveforms",
+    "2. Meters & OpenLCR",
     "3. Find 10 us Glitch",
     "4. Export Excel",
 )
@@ -199,11 +199,12 @@ def main() -> int:
                 _pump(app)
                 snap(win, 0, "CH1 1 kHz square wave captured & saved", 2400)
 
-                # Scene 2 (~3.4s): Multi-instrument view (Fluke 123 panel + All instruments bench)
-                page = win.instruments_page
+                # Scene 2 (~4.2s): Meters tab (watch deck + Fluke 123 capture + OpenLCR sweep)
+                meters = win.meters_page
+                win.tabs.setCurrentWidget(meters)
                 meter_id = demo.SIMULATED_METER.id
-                page.select(meter_id)
-                panel = page.panels[meter_id]
+                meters.select(meter_id)
+                panel = meters.panels[meter_id]
                 panel.refresh()
                 _wait(app, lambda: _panel_answered(panel), "Fluke 123 panel to answer")
                 panel.capture_ab_button.click()
@@ -213,18 +214,17 @@ def main() -> int:
                     "Fluke 123 A+B capture",
                 )
                 _pump(app)
-                snap(win, 1, "Fluke 123 ScopeMeter readings & A+B trace", 1700)
+                snap(win, 1, "Meters watch deck + Fluke 123 ScopeMeter", 1900)
 
-                page.select(BENCH)
-                bench = page.bench_page
-                _wait(
-                    app,
-                    lambda: all(lane.settings_label.text() != NOT_READ for lane in bench.lanes.values()),
-                    "bench lane settings",
-                )
-                _wait(app, lambda: all(lane.shown is not None for lane in bench.lanes.values()), "bench lane captures")
+                lcr_id = demo.SIMULATED_LCR.id
+                meters.select(lcr_id)
+                lcr_panel = meters.panels[lcr_id]
+                lcr_panel.refresh_button.click()
+                _wait(app, lambda: lcr_panel._last_reading is not None, "OpenLCR live reading")
+                lcr_panel.run_sweep_button.click()
+                _wait(app, lambda: lcr_panel._last_sweep is not None, "OpenLCR frequency sweep")
                 _pump(app)
-                snap(win, 1, "All instruments unified bench view", 1700)
+                snap(win, 1, "OpenLCR live readout & 100 Hz-100 kHz sweep", 2100)
 
                 # Scene 3 (~2.5s): Click "Open glitch sample" -> Analyse tab showing Demo glitch
                 glitch_btn = next(

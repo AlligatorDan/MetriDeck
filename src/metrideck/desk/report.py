@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import xlsxwriter
@@ -16,8 +18,11 @@ from metrideck.waveform import Capture, Trace
 
 from . import analyses, colours
 from . import quantities as qty
-from .library import CaptureRecord, snapshot_sidecar, safe_name
+from .library import CaptureRecord, LcrBatchRecord, LcrSweepRecord, Library, safe_name, snapshot_sidecar
 from .math_channels import MATH_IDS, all_traces, display_name, parse_defs
+
+if TYPE_CHECKING:
+    from metrideck.instruments.openlcr.workflows import BatchResult, SweepResult
 
 SECTIONS: dict[str, tuple[str, bool]] = {
     "details": ("Capture details", True),
@@ -762,8 +767,337 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
     return row + 1
 
 
-def export_report(records: list[CaptureRecord], *, name: str, sections: dict[str, bool], reports_dir: Path,
-                  now: datetime | None = None) -> Path:
+def _write_csv_file(path: Path, rows: list[list]) -> None:
+    text_buf = io.StringIO()
+    writer = csv.writer(text_buf, lineterminator="\r\n")
+    for r in rows:
+        writer.writerow(["" if v is None else v for v in r])
+    raw = text_buf.getvalue()
+    try:
+        path.write_bytes(raw.encode("ascii"))
+    except UnicodeEncodeError:
+        path.write_bytes(b"\xef\xbb\xbf" + raw.encode("utf-8"))
+
+
+def _lcr_sweep_block(
+    book: _Book,
+    item: SweepResult | LcrSweepRecord,
+    folder: Path,
+    sections: dict[str, bool],
+    row: int,
+    *,
+    index: int,
+    first: bool = False,
+) -> int:
+    from metrideck.instruments.openlcr.workflows import SweepResult
+
+    sweep = item if isinstance(item, SweepResult) else item.load()
+    title = item.name if isinstance(item, LcrSweepRecord) else (sweep.name or f"LCR sweep {index}")
+    notes = item.notes if isinstance(item, LcrSweepRecord) else (sweep.notes or "")
+    ws = book.summary
+    if not first:
+        book.new_page(row)
+    book.keep(row, 12 + len(sweep.points))
+    ws.write_string(row, 0, title, book.title)
+    ws.set_row(row, 24)
+    row += 2
+
+    ws.write(row, 0, "LCR frequency sweep", book.h)
+    row += 1
+    meta = [
+        ("Instrument", f"{sweep.identity.vendor} {sweep.identity.model} ({sweep.identity.firmware})"),
+        ("Started", sweep.started),
+        ("Function / Secondary", f"{sweep.func} / {sweep.sec} ({sweep.circuit})"),
+        ("AC Level / Speed / DC Bias", f"{sweep.level_v:g} V · {sweep.speed} · {'ON' if sweep.bias else 'OFF'}"),
+    ]
+    if notes:
+        meta.append(("Notes", notes))
+    for k, v in meta:
+        ws.write_string(row, 0, k)
+        ws.write_string(row, 1, v)
+        row += 1
+    row += 1
+
+    prim_unit = next((p.unit for p in sweep.points if p.unit), "")
+    sec_unit = next((p.sec_unit for p in sweep.points if p.sec_unit), "")
+    prim_param = next((p.param for p in sweep.points if p.param), sweep.func)
+    sec_param = next((p.sec_param for p in sweep.points if p.sec_param), sweep.sec)
+    headers = [
+        "Frequency (Hz)",
+        "State",
+        f"{prim_param} ({prim_unit})" if prim_unit else prim_param,
+        f"{sec_param} ({sec_unit})" if sec_unit else sec_param,
+        "|Z| (Ohm)",
+        "Phase (deg)",
+    ]
+    ws.write_row(row, 0, headers, book.bold)
+    row += 1
+    for pt in sweep.points:
+        ws.write_number(row, 0, float(pt.freq_hz), book.num("#,##0"))
+        ws.write_string(row, 1, pt.state)
+        for col_idx, val in ((2, pt.value), (3, pt.sec_value), (4, pt.z_ohm), (5, pt.theta_deg)):
+            if val is not None and math.isfinite(val):
+                ws.write_number(row, col_idx, float(val), book.num("0.000E+00" if abs(val) < 1e-3 and val != 0 else "0.0000"))
+            else:
+                ws.write_string(row, col_idx, "–")
+        row += 1
+    row += 1
+
+    csv_name = f"lcr_sweep_{index}_{safe_name(title)}.csv"
+    _write_csv_file(folder / csv_name, sweep.to_csv_rows())
+
+    # Plot primary (Y1) and secondary (Y2) on a log-frequency X axis
+    valid_pts = [p for p in sweep.points if p.freq_hz > 0 and p.value is not None and math.isfinite(p.value)]
+    if len(valid_pts) >= 2:
+        fx = np.array([float(p.freq_hz) for p in valid_pts], dtype=float)
+        py = np.array([float(p.value) for p in valid_pts], dtype=float)
+        extra = []
+        sec_pts = [p for p in valid_pts if p.sec_value is not None and math.isfinite(p.sec_value)]
+        if len(sec_pts) >= 2:
+            sx = np.array([float(p.freq_hz) for p in sec_pts], dtype=float)
+            sy = np.array([float(p.sec_value) for p in sec_pts], dtype=float)
+            sec_label = f"{sec_param} ({sec_unit})" if sec_unit else sec_param
+            extra.append((sec_label, sx, sy, "#D95F02"))
+        prim_label = f"{prim_param} ({prim_unit})" if prim_unit else prim_param
+        x_min = 10 ** math.floor(math.log10(float(fx.min())))
+        row = book.chart(
+            row,
+            f"{title}: {prim_label} vs Frequency",
+            prim_label,
+            fx,
+            py,
+            "Frequency",
+            prim_label,
+            log_x=True,
+            x_min=x_min,
+            x_format=_FREQ_FORMAT,
+            colour="#1F77B4",
+            extra=extra or None,
+            y2_title=(f"{sec_param} ({sec_unit})" if sec_unit else sec_param) if extra else None,
+        )
+        row += 1
+
+    if sections["links"]:
+        book.keep(row, 3)
+        ws.write(row, 0, "Data files", book.h)
+        row += 1
+        _link(book, row, csv_name)
+        row += 2
+
+    book.last_row = max(book.last_row, row)
+    return row + 1
+
+
+def _lcr_batch_block(
+    book: _Book,
+    item: BatchResult | LcrBatchRecord,
+    folder: Path,
+    sections: dict[str, bool],
+    row: int,
+    *,
+    index: int,
+    first: bool = False,
+) -> int:
+    from metrideck.instruments.openlcr.workflows import BatchResult
+
+    batch = item if isinstance(item, BatchResult) else item.load()
+    title = item.name if isinstance(item, LcrBatchRecord) else (batch.name or f"LCR batch {index}")
+    notes = item.notes if isinstance(item, LcrBatchRecord) else (batch.notes or "")
+    ws = book.summary
+    if not first:
+        book.new_page(row)
+    book.keep(row, 12)
+    ws.write_string(row, 0, title, book.title)
+    ws.set_row(row, 24)
+    row += 2
+
+    ws.write(row, 0, "LCR component batch", book.h)
+    row += 1
+    spec = batch.spec
+    low, high = spec.bounds()
+    total = len(batch.rows)
+    evaluated = batch.pass_count + batch.fail_count
+    yield_str = f"{(100.0 * batch.pass_count / evaluated):.1f}%" if evaluated else "–"
+    tol_desc = f"±{spec.tol_pct:g}% [{low:g}, {high:g}] {spec.unit}" if spec.tol_pct is not None else f"[{low:g}, {high:g}] {spec.unit}"
+    meta = [
+        ("Instrument", f"{batch.identity.vendor} {batch.identity.model} ({batch.identity.firmware})"),
+        ("Started", batch.started),
+        ("Nominal / Tolerance", f"{spec.nominal:g} {spec.unit} ({spec.param}) · {tol_desc}"),
+        ("Summary", f"{total} parts: {batch.pass_count} PASS, {batch.fail_count} FAIL, {batch.open_count} OPEN (yield {yield_str})"),
+    ]
+    if spec.sec_max is not None or spec.sec_min is not None:
+        meta.append(("Secondary limits", f"{spec.sec_param or 'AUTO'} min={spec.sec_min} max={spec.sec_max}"))
+    if notes:
+        meta.append(("Notes", notes))
+    for k, v in meta:
+        ws.write_string(row, 0, k)
+        ws.write_string(row, 1, v)
+        row += 1
+    row += 1
+
+    pass_fmt = book._cached(("batch_verdict", "PASS"), {"bold": True, "font_color": "#0F6E32", "bg_color": "#E6F4EA"})
+    fail_fmt = book._cached(("batch_verdict", "FAIL"), {"bold": True, "font_color": "#B31412", "bg_color": "#FCE8E6"})
+    open_fmt = book._cached(("batch_verdict", "OPEN"), {"bold": True, "font_color": "#9A6700", "bg_color": "#FEF7E0"})
+
+    headers = ["Part", "State", "Primary", "Unit", "Secondary", "Verdict", "Reason"]
+    ws.write_row(row, 0, headers, book.bold)
+    row += 1
+    for br in batch.rows:
+        ws.write_string(row, 0, br.label)
+        ws.write_string(row, 1, br.state)
+        if br.value is not None and math.isfinite(br.value):
+            ws.write_number(row, 2, float(br.value))
+        else:
+            ws.write_string(row, 2, "–")
+        ws.write_string(row, 3, f"{br.param} ({br.unit})" if br.unit else br.param)
+        if br.sec_value is not None and math.isfinite(br.sec_value):
+            ws.write_string(row, 4, f"{br.sec_param}={br.sec_value:g} {br.sec_unit}".strip())
+        else:
+            ws.write_string(row, 4, "–")
+        vfmt = {"PASS": pass_fmt, "FAIL": fail_fmt, "OPEN": open_fmt}.get(br.verdict, book.bold)
+        ws.write_string(row, 5, br.verdict, vfmt)
+        ws.write_string(row, 6, br.reason)
+        row += 1
+    row += 1
+
+    csv_name = f"lcr_batch_{index}_{safe_name(title)}.csv"
+    _write_csv_file(folder / csv_name, batch.to_csv_rows())
+    if sections["links"]:
+        book.keep(row, 3)
+        ws.write(row, 0, "Data files", book.h)
+        row += 1
+        _link(book, row, csv_name)
+        row += 2
+
+    book.last_row = max(book.last_row, row)
+    return row + 1
+
+
+def _log_correlation_block(
+    book: _Book,
+    log_csv: Path,
+    folder: Path,
+    sections: dict[str, bool],
+    row: int,
+    *,
+    first: bool = False,
+) -> int:
+    log_csv = Path(log_csv)
+    ws = book.summary
+    if not first:
+        book.new_page(row)
+    book.keep(row, 10)
+    ws.write_string(row, 0, f"Log: {log_csv.name}", book.title)
+    ws.set_row(row, 24)
+    row += 2
+
+    if not log_csv.is_file():
+        ws.write_string(row, 0, f"Could not read {log_csv.name}: file not found", book.err)
+        return row + 2
+
+    shutil.copy2(log_csv, folder / log_csv.name)
+    sidecar = log_csv.with_suffix(".json")
+    journal = log_csv.with_suffix(".events.jsonl")
+    meta: dict = {}
+    if sidecar.is_file():
+        shutil.copy2(sidecar, folder / sidecar.name)
+        try:
+            meta = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+    if journal.is_file():
+        shutil.copy2(journal, folder / journal.name)
+
+    row_times: dict[int, str] = {}
+    with open(log_csv, "r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for idx, line in enumerate(reader):
+            row_times[idx] = str(line.get("time") or line.get("timestamp") or line.get("elapsed_s") or "")
+    total_rows = len(row_times)
+
+    # Combine bookmarks and triggered waveforms from the .events.jsonl journal, keyed by row index
+    by_row: dict[int, dict[str, list[str]]] = {}
+    if journal.is_file():
+        for raw_line in journal.read_text(encoding="utf-8").splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                ev = json.loads(raw_line)
+            except ValueError:
+                continue
+            kind = ev.get("kind")
+            rnum = ev.get("row")
+            if not isinstance(rnum, int):
+                continue
+            if kind == "bookmark":
+                desc = ev.get("label") or ev.get("rule") or ev.get("reading") or "bookmark"
+                val = ev.get("value")
+                txt = f"{desc} ({val:g})" if isinstance(val, (int, float)) else str(desc)
+                by_row.setdefault(rnum, {"events": [], "captures": []})["events"].append(txt)
+            elif kind == "waveform":
+                npz = str(ev.get("npz") or "")
+                if npz:
+                    entry = by_row.setdefault(rnum, {"events": [], "captures": []})
+                    entry["captures"].append(npz)
+                    if ev.get("trigger") and not entry["events"]:
+                        trig = ev["trigger"]
+                        entry["events"].append(str(trig.get("label") or trig.get("rule") or "triggered capture"))
+
+    flagged: list[tuple[int, str, str, str]] = [
+        (rnum, row_times.get(rnum, ""), "; ".join(info["events"]), ", ".join(info["captures"]))
+        for rnum, info in sorted(by_row.items())
+    ]
+
+    ws.write(row, 0, "Correlated log & anomalies", book.h)
+    row += 1
+    ws.write_string(row, 0, "Log file")
+    ws.write_string(row, 1, log_csv.name)
+    row += 1
+    if meta.get("name"):
+        ws.write_string(row, 0, "Log name")
+        ws.write_string(row, 1, str(meta["name"]))
+        row += 1
+    ws.write_string(row, 0, "Rows / Flagged events")
+    ws.write_string(row, 1, f"{total_rows} rows, {len(flagged)} bookmarked/triggered")
+    row += 2
+
+    if flagged:
+        ws.write_row(row, 0, ["Row", "Timestamp", "Events / Bookmarks", "Triggered capture"], book.bold)
+        row += 1
+        for rnum, ts, ev, cap_file in flagged[:200]:
+            ws.write_number(row, 0, rnum)
+            ws.write_string(row, 1, ts)
+            ws.write_string(row, 2, ev or "–")
+            ws.write_string(row, 3, cap_file or "–")
+            row += 1
+        if len(flagged) > 200:
+            ws.write_string(row, 0, f"Truncated: {len(flagged) - 200} more flagged rows are in {log_csv.name}.", book.err)
+            row += 1
+        row += 1
+
+    if sections["links"]:
+        book.keep(row, 3)
+        ws.write(row, 0, "Data files", book.h)
+        row += 1
+        _link(book, row, log_csv.name)
+        row += 2
+
+    book.last_row = max(book.last_row, row)
+    return row + 1
+
+
+def export_report(
+    records: list[CaptureRecord],
+    *,
+    name: str,
+    sections: dict[str, bool],
+    reports_dir: Path,
+    now: datetime | None = None,
+    lcr_sweeps: list[SweepResult | LcrSweepRecord] | None = None,
+    lcr_batches: list[BatchResult | LcrBatchRecord] | None = None,
+    log_csvs: list[Path] | None = None,
+) -> Path:
     """Write `<YYYY-MM-DD_HHMM>_<name>/` with the workbook, the CSVs and copies of the captures; return it."""
     now = now or datetime.now()
     sections = selection(sections)
@@ -776,13 +1110,24 @@ def export_report(records: list[CaptureRecord], *, name: str, sections: dict[str
         book.summary.set_row(0, 24)
         book.summary.write(1, 0, f"Report created {now:%Y-%m-%d %H:%M}")
         row = 3
-        for n, rec in enumerate(records):
+        first_block = True
+        for log_csv in log_csvs or ():
+            row = _log_correlation_block(book, Path(log_csv), folder, sections, row, first=first_block)
+            first_block = False
+        for rec in records:
             rec, sidecar_bytes = snapshot_sidecar(rec)
             if rec.npz.exists():
                 shutil.copy2(rec.npz, folder / rec.npz.name)
             if sidecar_bytes is not None:
                 (folder / rec.sidecar.name).write_bytes(sidecar_bytes)
-            row = _record_block(book, rec, folder, sections, row, first=n == 0)
+            row = _record_block(book, rec, folder, sections, row, first=first_block)
+            first_block = False
+        for idx, sweep in enumerate(lcr_sweeps or (), 1):
+            row = _lcr_sweep_block(book, sweep, folder, sections, row, index=idx, first=first_block)
+            first_block = False
+        for idx, batch in enumerate(lcr_batches or (), 1):
+            row = _lcr_batch_block(book, batch, folder, sections, row, index=idx, first=first_block)
+            first_block = False
         try:
             book.close()
         except (PermissionError, FileCreateError, OSError) as e:
@@ -792,3 +1137,44 @@ def export_report(records: list[CaptureRecord], *, name: str, sections: dict[str
         shutil.rmtree(folder, ignore_errors=True)
         raise
     return folder
+
+
+def export_group_report(
+    library: Library,
+    group_id: str,
+    *,
+    name: str,
+    sections: dict[str, bool],
+    reports_dir: Path,
+    log_csv: Path | None = None,
+    now: datetime | None = None,
+) -> Path:
+    """Export every capture, OpenLCR sweep/batch, and correlated log CSV in `group_id` into one report."""
+    captures = library.captures_in_group(group_id)
+    sweeps = [
+        rec for rec in library.list_lcr_sweeps()
+        if isinstance(rec.group, dict) and rec.group.get("id") == group_id
+    ]
+    batches = [
+        rec for rec in library.list_lcr_batches()
+        if isinstance(rec.group, dict) and rec.group.get("id") == group_id
+    ]
+    logs: list[Path] = []
+    if log_csv is not None and Path(log_csv).is_file():
+        logs.append(Path(log_csv))
+    else:
+        for rec in captures:
+            if isinstance(rec.group, dict) and rec.group.get("log"):
+                candidate = Path(rec.group["log"])
+                if candidate.is_file() and candidate not in logs:
+                    logs.append(candidate)
+    return export_report(
+        captures,
+        name=name,
+        sections=sections,
+        reports_dir=reports_dir,
+        now=now,
+        lcr_sweeps=sweeps,
+        lcr_batches=batches,
+        log_csvs=logs,
+    )

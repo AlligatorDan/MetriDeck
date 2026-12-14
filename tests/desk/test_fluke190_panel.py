@@ -438,6 +438,9 @@ def test_the_capture_tab_lists_the_190_the_service_reports(qtbot, fake_190_servi
     registry_file = Path(os.environ["METRIDECK_INSTRUMENTS"])
     before = registry_file.read_bytes() if registry_file.exists() else None
 
+    from metrideck.desk.config import DeskConfig
+    from metrideck.desk.meters_page import MetersPage
+
     started: list[FlukeWorker] = []
 
     def make_worker(config: InstrumentConfig) -> FlukeWorker:
@@ -445,15 +448,14 @@ def test_the_capture_tab_lists_the_190_the_service_reports(qtbot, fake_190_servi
         started.append(worker)
         return worker
 
-    page = InstrumentsPage(StubCaptureTab(), library, make_worker)
+    page = MetersPage(library, DeskConfig(path=library.dir / "cfg.json"), make_worker)
     qtbot.addWidget(page)
     try:
         page.set_status(fake_190_service.status_v2(), os.getpid())   # what the window's status poll hands it
         until(qtbot, lambda: "fluke190" in page.panels, timeout=20000)   # the page's own scheduled refresh
         assert "fluke123" in page.panels
-        labels = page.instrument_list.labels()
-        assert "Fluke 190 Series II · FAKE190" in labels
-        assert "Fluke 123 · FAKE" in labels                       # the 123 slot, as today
+        assert "fluke190" in page.ordered_ids()
+        assert "fluke123" in page.ordered_ids()
 
         page.select("fluke190")
         assert page.current() == "fluke190"

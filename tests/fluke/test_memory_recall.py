@@ -1,0 +1,193 @@
+"""Tests for Fluke family expansion (120 / 190C siblings) and saved device memory recall (P2.2)."""
+from __future__ import annotations
+
+import json
+from importlib.resources import files
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from metrideck import cli
+from metrideck.errors import ProtocolError, RecordingWouldStop
+from metrideck.instruments.fluke import Fluke123, MemoryRegister
+from metrideck.instruments.fluke import link as link_module
+from metrideck.instruments.fluke.profiles import (
+    PROFILE_123, PROFILE_124, PROFILE_125,
+    PROFILE_190_II,
+    PROFILE_192C, PROFILE_196C, PROFILE_199C, PROFILE_215C, PROFILE_225C,
+    PROFILES,
+)
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.fluke.sim123 import FakeFluke123Port
+from metrideck.instruments.fluke.sim199c import FakeFluke199CPort
+from metrideck.instruments.models import MODELS
+from metrideck.instruments.registry import add_instrument
+
+
+@pytest.fixture(autouse=True)
+def fast_link(monkeypatch):
+    for name in ("_PAUSE_S", "_CHAR_GAP_S", "_SETTLE_S", "_STATUS_PAUSE_S"):
+        monkeypatch.setattr(link_module, name, 0.0)
+    monkeypatch.setattr(link_module, "_RETRY_PAUSES_S", (0.0, 0.0, 0.0))
+
+
+def _link_for(port, profile):
+    link = link_module.SerialLink(
+        "FAKE",
+        profile=profile,
+        open_port=lambda *_a, **_kw: port,
+    )
+    link.open()
+    return link
+
+
+def test_family_profiles_match_models_and_preserve_tested_firmware_labels():
+    for model_id, profile, id_reply in (
+        ("fluke124", PROFILE_124, "FLUKE 124;V03.00;2000-01-01;English"),
+        ("fluke125", PROFILE_125, "FLUKE 125;V04.01;2005-01-01;English"),
+        ("fluke192c", PROFILE_192C, "FLUKE 192C;V08.04;2009-11-05"),
+        ("fluke196c", PROFILE_196C, "FLUKE 196C;V08.04;2009-11-05"),
+        ("fluke215c", PROFILE_215C, "FLUKE 215C;V08.04;2009-11-05"),
+        ("fluke225c", PROFILE_225C, "FLUKE 225C;V08.04;2009-11-05"),
+    ):
+        assert PROFILES[model_id] is profile
+        assert profile.id_match(id_reply)
+        assert not profile.id_match("FLUKE 123;V02.04")
+        assert not profile.id_match("FLUKE 199C;V08.04")
+        desc = MODELS[model_id]
+        assert desc.addable is True
+        assert desc.tested_firmware is None
+        assert desc.channels == profile.inputs
+        assert desc.readings == tuple(profile.reading_fields)
+
+    assert MODELS["fluke123"].tested_firmware == "V02.04"
+    assert MODELS["fluke199c"].tested_firmware == "V08.04"
+
+
+def test_list_memory_registers_123_skips_empty_and_decodes_occupied():
+    port = FakeFluke123Port(mode="scope")
+    qs_scope = (files("metrideck.instruments.fluke") / "sim_data/123/qs_scope.bin").read_bytes()
+    port.registers[2] = qs_scope
+    port.registers[7] = qs_scope
+
+    with Fluke123(_link_for(port, PROFILE_123)) as meter:
+        entries = meter.list_memory_registers()
+
+    assert [e.register for e in entries] == [2, 7]
+    assert all(isinstance(e, MemoryRegister) for e in entries)
+    assert entries[0].nodes == 29
+    assert "AUTO" in entries[0].text
+    assert entries[0].settings
+
+
+def test_list_memory_registers_199c_respects_recording_guard_and_15_slots():
+    port = FakeFluke199CPort(mode="trend")
+    with FlukeScopeMeter(_link_for(port, PROFILE_199C)) as meter:
+        with pytest.raises(RecordingWouldStop):
+            meter.list_memory_registers()
+    assert not any(cmd.startswith("QS") for cmd in port.log)
+
+    idle = FakeFluke199CPort(mode="scope")
+    qs_199c = (files("metrideck.instruments.fluke") / "sim_data/199c/qs_scope_200us.bin").read_bytes()
+    idle.stored[1] = qs_199c
+    idle.stored[15] = qs_199c
+    with FlukeScopeMeter(_link_for(idle, PROFILE_199C)) as meter:
+        entries = meter.list_memory_registers()
+    assert [e.register for e in entries] == [1, 15]
+    assert entries[1].settings
+
+
+def test_list_memory_registers_refused_on_190_series_ii():
+    class _Stub190Link:
+        profile = PROFILE_190_II
+        model = "fluke190"
+        identity = "FLUKE 190-504;V11.00"
+
+        def exchange(self, *args, **kwargs):
+            raise AssertionError("should not send commands")
+
+        def close(self):
+            pass
+
+    meter = FlukeScopeMeter(_Stub190Link())
+    with pytest.raises(ProtocolError, match="listing stored memory registers"):
+        meter.list_memory_registers()
+
+
+def test_recall_and_capture_123_and_199c_guard():
+    port = FakeFluke123Port(mode="scope")
+    qs_scope = (files("metrideck.instruments.fluke") / "sim_data/123/qs_scope.bin").read_bytes()
+    port.registers[3] = qs_scope
+
+    with Fluke123(_link_for(port, PROFILE_123)) as meter:
+        captured, settings = meter.recall_and_capture(3, "A")
+    assert 1 in captured.traces
+    assert settings["Fluke recalled register"] == "3"
+    assert "RS 3" in port.log
+
+    # Recording guard prevents RS on 199C when TrendPlot is active
+    rec = FakeFluke199CPort(mode="trend")
+    with FlukeScopeMeter(_link_for(rec, PROFILE_199C)) as meter:
+        with pytest.raises(RecordingWouldStop):
+            meter.recall_and_capture(1, "A")
+    assert not any(cmd.startswith("RS") for cmd in rec.log)
+
+    # Validation happens before sending RS (e.g. minmax refused on 199C)
+    idle = FakeFluke199CPort(mode="scope")
+    with FlukeScopeMeter(_link_for(idle, PROFILE_199C)) as meter:
+        with pytest.raises(ValueError, match="min/max"):
+            meter.recall_and_capture(1, "A", minmax=True)
+    assert not any(cmd.startswith("RS") for cmd in idle.log)
+
+
+def test_cli_fluke_memory_list_and_recall(tmp_path, monkeypatch):
+    from metrideck.instruments.fluke import sim123
+
+    qs_scope = (files("metrideck.instruments.fluke") / "sim_data/123/qs_scope.bin").read_bytes()
+
+    def seeded_fake_link(**kwargs):
+        port = FakeFluke123Port(mode=kwargs.get("mode", "scope"))
+        port.registers[4] = qs_scope
+        return _link_for(port, PROFILE_123)
+
+    monkeypatch.setattr(sim123, "fake_link", seeded_fake_link)
+    runner = CliRunner()
+
+    res_list = runner.invoke(cli.main, ["--json", "fluke", "--fake", "memory", "list"])
+    assert res_list.exit_code == 0, res_list.output
+    payload = json.loads(res_list.output)
+    assert [r["register"] for r in payload["registers"]] == [4]
+
+    csv_out = tmp_path / "recalled.csv"
+    res_recall = runner.invoke(cli.main, ["--json", "fluke", "--fake", "memory", "recall", "4", "A",
+                                          "--csv", str(csv_out)])
+    assert res_recall.exit_code == 0, res_recall.output
+    rec_data = json.loads(res_recall.output)
+    assert rec_data["register"] == 4
+    assert "A" in rec_data["channels"]
+    assert csv_out.is_file() and csv_out.stat().st_size > 0
+
+
+def test_cli_setup_show_register_accepts_15_for_199c_and_configured_meters_generalized(tmp_path, monkeypatch):
+    reg = tmp_path / "instruments.json"
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(reg))
+    add_instrument("fluke199c", "COM6", path=reg)
+
+    from metrideck import cli_fluke
+    meters = cli_fluke._configured_meters()
+    assert [m.model for m in meters] == ["fluke199c"]
+
+    # Direct open of 199C with --register 15 passes Click's _QsRegister bound (previously capped at 10)
+    idle = FakeFluke199CPort(mode="scope")
+    qs_199c = (files("metrideck.instruments.fluke") / "sim_data/199c/qs_scope_200us.bin").read_bytes()
+    idle.stored[15] = qs_199c
+    monkeypatch.setattr(cli_fluke, "refuse_port_held_by_service", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_fluke, "SerialLink", lambda port, profile=PROFILE_123: link_module.SerialLink(
+        port, profile=profile, open_port=lambda *_a, **_kw: idle))
+
+    runner = CliRunner()
+    res = runner.invoke(cli.main, ["--json", "-i", "fluke199c", "fluke", "--direct",
+                                   "setup", "show", "--register", "15"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.output)["nodes"] > 0

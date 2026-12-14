@@ -271,6 +271,16 @@ class SetupBlock:
     text: str                       # the readable words of the closing node
 
 
+@dataclass(frozen=True)
+class MemoryRegister:
+    """One occupied setup/memory register stored on the meter (`QS <n>`)."""
+
+    register: int
+    text: str
+    settings: dict[str, str]
+    nodes: int
+
+
 def _id_model_field(field: str) -> str:
     """A meter's own model field, in the one spelling a comparison can use: case aside, and with hyphen and
     space taken as the same separator.
@@ -944,17 +954,27 @@ class FlukeScopeMeter:
 
     # ---- setups -----------------------------------------------------------------------------------
 
+    def _is_empty_register_error(self, err: FlukeRejected) -> bool:
+        """True when `err` is the meter saying a stored setup register is empty.
+
+        Bench-verified: Fluke 123 (V02.04) returns ack=2 with error_word=0;
+        Fluke 199C (V08.04) returns ack=2 with error_word=32 (bit 32).
+        """
+        if err.ack != _NOT_AVAILABLE:
+            return False
+        if err.error_word == 0:
+            return True
+        return self.profile.framing == "190" and err.error_word == 32
+
     def setup(self, register: int | None = None) -> SetupBlock:
         """The present setup, or the one stored in a register this model has."""
         command = "QS" if register is None else f"QS {self._register(register, self.profile.qs_registers)}"
         try:
             raw = self._query(command, Reply.SETUP, retry_rejected=True)
         except FlukeRejected as e:
-            # On the bench every empty register answered acknowledge 2 with error word 0. Any other word is a
-            # different refusal and keeps the meter's own explanation.
             if register is not None and e.ack == _NOT_AVAILABLE:
-                if e.error_word == 0:
-                    raise FlukeRejected(command, e.ack, 0, f"setup register {register} is empty") from e
+                if self._is_empty_register_error(e):
+                    raise FlukeRejected(command, e.ack, e.error_word, f"setup register {register} is empty") from e
                 if e.error_word is None:
                     raise FlukeRejected(command, e.ack, None, f"setup register {register} may be empty (the "
                                         "meter's error word could not be read to say why it refused)") from e
@@ -1353,6 +1373,59 @@ class FlukeScopeMeter:
         (`recall_holds`: a Series II, 190 reference p. 48) the meter is left frozen on what came back with the
         setup, and this returns normally: `status().display_held` says so and `arm()` runs it again."""
         self._do(f"RS {self._register(register, self.profile.store_registers)}")
+
+    def list_memory_registers(self) -> list[MemoryRegister]:
+        """Inspect every readable setup/memory register (`QS <n>`) and return the occupied ones in order.
+
+        Empty registers (acknowledge 2 with error word 0 or unreadable) are skipped. Models whose profile has
+        no readable setup registers (`qs_registers is None`, such as the 190 Series II) are refused by name.
+        On models whose queries stop a TrendPlot recording (`queries_stop_recording`, the 190C family), an
+        active recording raises `RecordingWouldStop` before any `QS` is sent.
+        """
+        registers = self.profile.qs_registers
+        if registers is None:
+            raise self._not_supported("listing stored memory registers")
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        occupied: list[MemoryRegister] = []
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("QS")
+            for reg in registers:
+                try:
+                    block = self.setup(reg)
+                except FlukeRejected as e:
+                    if self._is_empty_register_error(e) or (e.ack == _NOT_AVAILABLE and e.error_word is None):
+                        continue
+                    raise
+                decoded = setup_map.settings(block.raw) if setup_map is not None else {}
+                occupied.append(MemoryRegister(register=reg, text=block.text, settings=decoded,
+                                               nodes=len(block.nodes)))
+        return occupied
+
+    def recall_and_capture(self, register: int, channels: str | None = None, *,
+                           minmax: bool = False) -> tuple[Capture, dict[str, str]]:
+        """Recall stored register `register` (`RS <n>`) and capture its waveform traces under one hold.
+
+        Validates `register`, `channels`, and `minmax` before touching the meter. On models whose queries stop
+        a TrendPlot recording (`queries_stop_recording`), refuses with `RecordingWouldStop` before sending `RS`.
+        """
+        reg = self._register(register, self.profile.store_registers)
+        inputs = self.profile.inputs
+        if channels is None:
+            channels = "".join(inputs)
+        wanted = "".join(letter for letter in inputs if letter in channels)
+        if not channels or channels != wanted:
+            quoted = ", ".join(f'"{letter}"' for letter in inputs)
+            raise ValueError(f'channels must be {quoted} or "{"".join(inputs)}", not {channels!r}')
+        for letter in channels:
+            self._trace_number(letter, minmax)
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("RS")
+            self.recall_setup(reg)
+            captured, settings = self.capture(channels, minmax=minmax)
+        settings["Fluke recalled register"] = str(reg)
+        return captured, settings
 
     @staticmethod
     def _register(register: int, allowed: range | None) -> int:

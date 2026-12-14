@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import copy
+import csv
+import hashlib
 import json
 import os
 import re
 import threading
 import time
-import hashlib
 import uuid
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,12 +21,20 @@ from ._record_lock import record_lock
 from .config import atomic_write_text
 from .math_channels import parse_defs, to_json
 
+if TYPE_CHECKING:
+    from ..instruments.openlcr.workflows import BatchResult, SweepResult
+
 READ_TRIES, READ_DELAY = 5, 0.1
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 # a capture being written: it ends in .npz (numpy insists), but it is never a capture of its own
 TMP_PREFIX = ".capture-tmp-"
 # one Capture all (a Capture across every instrument): its folder, and what an id of one may look like
 GROUPS_DIR = "groups"
+LCR_SWEEPS_DIR = "lcr_sweeps"
+LCR_BATCHES_DIR = "lcr_batches"
+SCREENSHOTS_DIR = "screenshots"
+_SWEEP_SUFFIX = ".lcr-sweep.json"
+_BATCH_SUFFIX = ".lcr-batch.json"
 _GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
 # a log's own group id: the stem `datalog.writer.reserve_stem` claims for a log's three files - the instant
 # it started, then its name (never empty), then "_2", "_3", ... when that name was already taken
@@ -179,6 +188,116 @@ class CaptureRecord:
 
     def load_capture(self) -> Capture:
         return Capture.load(self.npz)
+
+
+def _parse_iso_datetime(value: str | None, fallback_path: Path) -> datetime:
+    if value:
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(fallback_path.stat().st_mtime)
+    except OSError:
+        return datetime.fromtimestamp(0)
+
+
+def _epoch_seconds(dt: datetime) -> float:
+    try:
+        return dt.timestamp()
+    except (OSError, OverflowError, ValueError):
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+
+
+@dataclass
+class LcrSweepRecord:
+    """One saved OpenLCR frequency sweep in `<captures_dir>/lcr_sweeps/`."""
+
+    path: Path
+    name: str
+    notes: str
+    created: datetime
+    instrument: str
+    points: int
+    func: str
+    sec: str
+    group: dict | None = None
+
+    @property
+    def csv_path(self) -> Path:
+        base = self.path.name[:-len(_SWEEP_SUFFIX)] if self.path.name.endswith(_SWEEP_SUFFIX) else self.path.stem
+        return self.path.with_name(f"{base}.csv")
+
+    @property
+    def created_label(self) -> str:
+        return self.created.isoformat(sep=" ", timespec="seconds")
+
+    @property
+    def created_epoch_seconds(self) -> float:
+        return _epoch_seconds(self.created)
+
+    def load(self) -> SweepResult:
+        from ..instruments.openlcr.workflows import SweepResult
+
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        return SweepResult.from_dict(data["sweep"])
+
+
+@dataclass
+class LcrBatchRecord:
+    """One saved OpenLCR component batch in `<captures_dir>/lcr_batches/`."""
+
+    path: Path
+    name: str
+    notes: str
+    created: datetime
+    instrument: str
+    total: int
+    pass_count: int
+    fail_count: int
+    open_count: int
+    group: dict | None = None
+
+    @property
+    def csv_path(self) -> Path:
+        base = self.path.name[:-len(_BATCH_SUFFIX)] if self.path.name.endswith(_BATCH_SUFFIX) else self.path.stem
+        return self.path.with_name(f"{base}.csv")
+
+    @property
+    def created_label(self) -> str:
+        return self.created.isoformat(sep=" ", timespec="seconds")
+
+    @property
+    def created_epoch_seconds(self) -> float:
+        return _epoch_seconds(self.created)
+
+    def load(self) -> BatchResult:
+        from ..instruments.openlcr.workflows import BatchResult
+
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        return BatchResult.from_dict(data["batch"])
+
+
+def _write_csv_rows_atomic(path: Path, rows: list[list]) -> None:
+    lines: list[str] = []
+    import io
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    for row in rows:
+        writer.writerow(["" if v is None else v for v in row])
+    atomic_write_text(path, buf.getvalue())
+
+
+def _reserve_unique_stem(folder: Path, stem: str, suffix: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while True:
+        candidate = folder / (f"{stem}{suffix}" if n == 1 else f"{stem}_{n}{suffix}")
+        try:
+            with open(candidate, "xb"):
+                return candidate
+        except FileExistsError:
+            n += 1
 
 
 def _same_run(a: dict, b: dict) -> bool:
@@ -613,3 +732,200 @@ class Library:
                 raise OSError(f"{rec.npz.name} is an empty capture. If it is still saving, wait and try again.")
             paths = [rec.npz] + ([rec.sidecar] if rec.sidecar.exists() else [])
             trash.to_recycle_bin(paths)
+
+    # ---- OpenLCR sweeps, batches, screenshots, and group queries ----------------------------------
+
+    def lcr_sweeps_dir(self, captures_dir: Path | None = None) -> Path:
+        return (self.dir if captures_dir is None else Path(captures_dir)) / LCR_SWEEPS_DIR
+
+    def lcr_batches_dir(self, captures_dir: Path | None = None) -> Path:
+        return (self.dir if captures_dir is None else Path(captures_dir)) / LCR_BATCHES_DIR
+
+    def screenshots_dir(self, captures_dir: Path | None = None) -> Path:
+        return (self.dir if captures_dir is None else Path(captures_dir)) / SCREENSHOTS_DIR
+
+    def save_lcr_sweep(
+        self,
+        sweep: SweepResult,
+        *,
+        name: str | None = None,
+        notes: str | None = None,
+        instrument: str = "openlcr",
+        group: dict | None = None,
+        captures_dir: Path | None = None,
+    ) -> LcrSweepRecord:
+        """Persist an OpenLCR frequency sweep as JSON + companion CSV under `lcr_sweeps/`."""
+        title = name if name is not None else (sweep.name or "LCR sweep")
+        note_text = notes if notes is not None else (sweep.notes or "")
+        created = _parse_iso_datetime(sweep.started, self.dir)
+        folder = self.lcr_sweeps_dir(captures_dir)
+        stem = f"{created:%Y-%m-%d_%H%M%S}_{safe_name(title)}"
+        target = _reserve_unique_stem(folder, stem, _SWEEP_SUFFIX)
+        payload = {
+            "format": 1,
+            "kind": "lcr_sweep",
+            "name": title,
+            "notes": note_text,
+            "created": created.isoformat(),
+            "instrument": instrument,
+            "group": dict(group) if group is not None else None,
+            "sweep": sweep.to_dict(),
+        }
+        rec = LcrSweepRecord(
+            path=target,
+            name=title,
+            notes=note_text,
+            created=created,
+            instrument=instrument,
+            points=len(sweep.points),
+            func=sweep.func,
+            sec=sweep.sec,
+            group=dict(group) if group is not None else None,
+        )
+        try:
+            atomic_write_text(target, json.dumps(payload, indent=2))
+            _write_csv_rows_atomic(rec.csv_path, sweep.to_csv_rows())
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return rec
+
+    def list_lcr_sweeps(self) -> list[LcrSweepRecord]:
+        """List saved OpenLCR sweeps, newest first."""
+        folder = self.lcr_sweeps_dir()
+        if not folder.is_dir():
+            return []
+        records: list[LcrSweepRecord] = []
+        for path in folder.glob(f"*{_SWEEP_SUFFIX}"):
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                sweep = data["sweep"]
+                records.append(LcrSweepRecord(
+                    path=path,
+                    name=str(data.get("name") or path.stem),
+                    notes=str(data.get("notes", "")),
+                    created=_parse_iso_datetime(data.get("created") or sweep.get("started"), path),
+                    instrument=str(data.get("instrument") or "openlcr"),
+                    points=len(sweep.get("points") or ()),
+                    func=str(sweep.get("func") or "AUTO"),
+                    sec=str(sweep.get("sec") or "AUTO"),
+                    group=dict(data["group"]) if isinstance(data.get("group"), dict) else None,
+                ))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        records.sort(key=lambda r: (r.created_epoch_seconds, r.path.name), reverse=True)
+        return records
+
+    def save_lcr_batch(
+        self,
+        batch: BatchResult,
+        *,
+        name: str | None = None,
+        notes: str | None = None,
+        instrument: str = "openlcr",
+        group: dict | None = None,
+        captures_dir: Path | None = None,
+    ) -> LcrBatchRecord:
+        """Persist an OpenLCR component batch as JSON + companion CSV under `lcr_batches/`."""
+        title = name if name is not None else (batch.name or "LCR batch")
+        note_text = notes if notes is not None else (batch.notes or "")
+        created = _parse_iso_datetime(batch.started, self.dir)
+        folder = self.lcr_batches_dir(captures_dir)
+        stem = f"{created:%Y-%m-%d_%H%M%S}_{safe_name(title)}"
+        target = _reserve_unique_stem(folder, stem, _BATCH_SUFFIX)
+        payload = {
+            "format": 1,
+            "kind": "lcr_batch",
+            "name": title,
+            "notes": note_text,
+            "created": created.isoformat(),
+            "instrument": instrument,
+            "group": dict(group) if group is not None else None,
+            "batch": batch.to_dict(),
+        }
+        rec = LcrBatchRecord(
+            path=target,
+            name=title,
+            notes=note_text,
+            created=created,
+            instrument=instrument,
+            total=len(batch.rows),
+            pass_count=batch.pass_count,
+            fail_count=batch.fail_count,
+            open_count=batch.open_count,
+            group=dict(group) if group is not None else None,
+        )
+        try:
+            atomic_write_text(target, json.dumps(payload, indent=2))
+            _write_csv_rows_atomic(rec.csv_path, batch.to_csv_rows())
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return rec
+
+    def list_lcr_batches(self) -> list[LcrBatchRecord]:
+        """List saved OpenLCR component batches, newest first."""
+        folder = self.lcr_batches_dir()
+        if not folder.is_dir():
+            return []
+        records: list[LcrBatchRecord] = []
+        for path in folder.glob(f"*{_BATCH_SUFFIX}"):
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                batch = data["batch"]
+                rows = batch.get("rows") or ()
+                pass_count = sum(1 for r in rows if isinstance(r, dict) and r.get("verdict") == "PASS")
+                fail_count = sum(1 for r in rows if isinstance(r, dict) and r.get("verdict") == "FAIL")
+                open_count = sum(1 for r in rows if isinstance(r, dict) and r.get("verdict") == "OPEN")
+                records.append(LcrBatchRecord(
+                    path=path,
+                    name=str(data.get("name") or path.stem),
+                    notes=str(data.get("notes", "")),
+                    created=_parse_iso_datetime(data.get("created") or batch.get("started"), path),
+                    instrument=str(data.get("instrument") or "openlcr"),
+                    total=len(rows),
+                    pass_count=pass_count,
+                    fail_count=fail_count,
+                    open_count=open_count,
+                    group=dict(data["group"]) if isinstance(data.get("group"), dict) else None,
+                ))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        records.sort(key=lambda r: (r.created_epoch_seconds, r.path.name), reverse=True)
+        return records
+
+    def save_screenshot(
+        self,
+        data: bytes,
+        *,
+        name: str,
+        ext: str = ".png",
+        captures_dir: Path | None = None,
+    ) -> Path:
+        """Save an instrument screen dump (Fluke PNG or OpenLCR BMP) atomically under `screenshots/`."""
+        suffix = ext if ext.startswith(".") else f".{ext}"
+        folder = self.screenshots_dir(captures_dir)
+        stem = f"{datetime.now():%Y-%m-%d_%H%M%S}_{safe_name(name)}"
+        target = _reserve_unique_stem(folder, stem, suffix)
+        tmp = target.with_name(f".shot-tmp-{uuid.uuid4().hex}{suffix}")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+            return target
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
+            raise
+
+    def captures_in_group(self, group_id: str) -> list[CaptureRecord]:
+        """All captures belonging to `group_id`, ordered oldest to newest."""
+        matches = [
+            rec for rec in self.list_captures()
+            if isinstance(rec.group, dict) and rec.group.get("id") == group_id
+        ]
+        matches.sort(key=lambda r: (r.created_epoch_seconds, r.npz.name))
+        return matches
