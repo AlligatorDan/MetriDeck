@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -35,6 +36,11 @@ from .hantek_meter_panel import HantekMeterPanel
 from .library import Library
 from .meter_deck import MeterTileConfig, MeterWatchDeck
 from .status import StatusView, instrument_view, is_me, view as scope_status_view
+
+# A reading change asked of a ScopeMeter and not yet answered is not asked again (review finding 6): its settings
+# only update when it lands. Past this long the request is taken as lost (a job cancelled with no answer).
+CONFIGURE_PENDING_S = 120.0
+SPLITTER_SAVE_MS = 400       # how long a splitter drag rests before the deck height is saved
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +72,46 @@ def _call_with_optional_kwargs(fn: Callable[..., object], *args: object, **optio
         return fn(*args, **optional)
     filtered = {k: v for k, v in optional.items() if k in sig.parameters}
     return fn(*args, **filtered)
+
+
+class _FlukeRelay(QObject):
+    """Brings one Fluke worker's signals to its MetersPage on the GUI thread.
+
+    A lambda connected to a worker signal runs on the worker's own thread in PySide6 - with a queued
+    connection too - and the deck's widgets must never be touched there (rebuilding tiles from it crashed the
+    desk). A method of a QObject that lives on the GUI thread is queued to that thread, so the relay is one."""
+
+    def __init__(self, page: MetersPage, ident: str) -> None:
+        super().__init__(page)
+        self._page, self._ident = page, ident
+
+    @Slot(dict)
+    def reading_info(self, info: dict) -> None:
+        self._page._on_fluke_reading_info(self._ident, info)
+
+    @Slot(bool)
+    def held(self, held: bool) -> None:
+        self._page._on_fluke_held(self._ident, held)
+
+    @Slot(dict)
+    def readings(self, values: dict) -> None:
+        self._page._on_fluke_readings(self._ident, values)
+
+    @Slot(object)
+    def settings(self, settings: object) -> None:
+        self._page._on_fluke_settings(self._ident, settings)
+
+    @Slot(dict)
+    def reading_slots(self, slots: dict) -> None:
+        self._page._on_fluke_reading_slots(self._ident, slots)
+
+    @Slot(str, str, dict, str)
+    def reading_configured(self, slot: str, label: str, settings: dict, _backup: str) -> None:
+        self._page._on_fluke_reading_configured(self._ident, slot, label, settings)
+
+    @Slot(str, str)
+    def reading_config_failed(self, slot: str, reason: str) -> None:
+        self._page._on_fluke_reading_config_failed(self._ident, slot, reason)
 
 
 class MetersPage(QWidget):
@@ -124,6 +170,9 @@ class MetersPage(QWidget):
         self._fluke_held: dict[str, bool] = {}
         self._fluke_settings: dict[str, dict[str, str]] = {}
         self._fluke_slots: dict[str, dict[str, tuple[str, str] | None]] = {}
+        # ident -> slot -> (measurement, source, monotonic time asked): reading changes sent and not yet answered
+        self._configuring: dict[str, dict[str, tuple[str, str, float]]] = {}
+        self._fluke_relays: dict[str, _FlukeRelay] = {}
         self._conflicted: set[str] = set()
         self._resolved_pending: set[str] = set()
         self._last_hantek: tuple[object, dict | None] | None = None
@@ -142,6 +191,12 @@ class MetersPage(QWidget):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(0)
         self._refresh_timer.timeout.connect(self._apply_service_refresh)
+        # A splitter drag moves many times a second: its height is saved once the drag rests, not on every
+        # move (review finding 13)
+        self._splitter_save_timer = QTimer(self)
+        self._splitter_save_timer.setSingleShot(True)
+        self._splitter_save_timer.setInterval(SPLITTER_SAVE_MS)
+        self._splitter_save_timer.timeout.connect(self._save_splitter_height)
 
         self.demo = False
         self.add_dialog: AddInstrumentDialog | None = None
@@ -479,26 +534,16 @@ class MetersPage(QWidget):
     def _wire_fluke_panel(self, ident: str, panel: FlukePanel, worker: object) -> None:
         if hasattr(worker, "trend_log_saved"):
             worker.trend_log_saved.connect(self.trend_log_saved)
-        if hasattr(worker, "reading_info"):
-            worker.reading_info.connect(lambda info, i=ident: self._on_fluke_reading_info(i, info))
-        if hasattr(worker, "held"):
-            worker.held.connect(lambda held, i=ident: self._on_fluke_held(i, held))
-        if hasattr(worker, "readings"):
-            worker.readings.connect(lambda values, i=ident: self._on_fluke_readings(i, values))
-        if hasattr(worker, "settings"):
-            worker.settings.connect(lambda settings, i=ident: self._on_fluke_settings(i, settings))
-        if hasattr(worker, "reading_slots"):
-            worker.reading_slots.connect(lambda slots, i=ident: self._on_fluke_reading_slots(i, slots))
-        if hasattr(worker, "reading_configured"):
-            worker.reading_configured.connect(
-                lambda slot, label, settings, _backup, i=ident: self._on_fluke_reading_configured(
-                    i, slot, label, settings
-                )
-            )
-        if hasattr(worker, "reading_config_failed"):
-            worker.reading_config_failed.connect(
-                lambda slot, reason, i=ident: self._on_fluke_reading_config_failed(i, slot, reason)
-            )
+        # never lambdas: those would run on the worker's thread (see _FlukeRelay)
+        old = self._fluke_relays.pop(ident, None)
+        if old is not None:
+            old.deleteLater()
+        relay = self._fluke_relays[ident] = _FlukeRelay(self, ident)
+        for name in ("reading_info", "held", "readings", "settings", "reading_slots", "reading_configured",
+                     "reading_config_failed"):
+            signal = getattr(worker, name, None)
+            if signal is not None:
+                signal.connect(getattr(relay, name))
 
         panel.capture_saved.connect(self.capture_saved)
         panel.record_changed.connect(self.record_changed)
@@ -539,6 +584,10 @@ class MetersPage(QWidget):
             self._fluke_held.pop(ident, None)
             self._fluke_settings.pop(ident, None)
             self._fluke_slots.pop(ident, None)
+            self._configuring.pop(ident, None)
+            relay = self._fluke_relays.pop(ident, None)
+            if relay is not None:                  # what the worker still had queued goes with it
+                relay.deleteLater()
             self._last_openlcr.pop(ident, None)
             self.stack.removeWidget(panel)
             panel.hide()
@@ -636,12 +685,15 @@ class MetersPage(QWidget):
         self.deck.update_fluke_settings(ident, reading_slots=merged)
 
     def _on_fluke_reading_configured(self, ident: str, slot: str, label: str, settings: dict) -> None:
+        self._configuring.get(ident, {}).pop(slot, None)
         self._on_fluke_settings(ident, settings)
         self.deck.set_runtime_notice(ident, None)
         self.message.emit(f"{self.display_name(ident)}: configured {slot} to {label}")
 
     def _on_fluke_reading_config_failed(self, ident: str, slot: str, reason: str) -> None:
+        self._configuring.get(ident, {}).pop(slot, None)
         text = f"{self.display_name(ident)} ({slot}): {reason}"
+        self.deck.revert_reading(ident, slot)       # its tiles say what the slot shows, not what was asked
         self.deck.set_runtime_notice(ident, text)
         self.message.emit(text)
         if not self._applying_splitter and self.deck.saved_height() is None:
@@ -739,7 +791,8 @@ class MetersPage(QWidget):
                 b_ok = slot != "B.main" or cur_settings.get("B") == "on"
                 if cur_settings.get(setting_key) == meas and b_ok:
                     continue
-                self._invoke_configure_reading(panel, slot, meas, "")
+                if self._ask_configure(ident, slot, meas, ""):
+                    self._invoke_configure_reading(panel, slot, meas, "")
             elif profile.setup_map == "199c":
                 if slot not in ("R1", "R2"):
                     continue
@@ -753,7 +806,19 @@ class MetersPage(QWidget):
                 b_ok = src != "B" or cur_settings.get("B") == "on"
                 if cur_slot == (src, kind) and b_ok:
                     continue
-                self._invoke_configure_reading(panel, slot, kind, src)
+                if self._ask_configure(ident, slot, kind, src):
+                    self._invoke_configure_reading(panel, slot, kind, src)
+
+    def _ask_configure(self, ident: str, slot: str, measurement: str, source: str) -> bool:
+        """Whether to send this reading change: not when the same one is already on its way (a tile pick, a
+        layout recall and a cleared conflict can each ask for it before the first answer lands)."""
+        pending = self._configuring.setdefault(ident, {})
+        now = time.monotonic()
+        asked = pending.get(slot)
+        if asked is not None and asked[:2] == (measurement, source) and now - asked[2] < CONFIGURE_PENDING_S:
+            return False
+        pending[slot] = (measurement, source, now)
+        return True
 
     @staticmethod
     def _invoke_configure_reading(panel: QWidget, slot: str, measurement: str, source: str) -> None:
@@ -1027,8 +1092,15 @@ class MetersPage(QWidget):
         if self._applying_splitter or self.deck.is_collapsed():
             return
         sizes = self.splitter.sizes()
-        if sizes and sizes[0] >= 60:
-            self.deck.set_saved_height(sizes[0], emit=True)
+        if sizes and sizes[0] >= 60 and sizes[0] != self.deck.saved_height():
+            self.deck.set_saved_height(sizes[0])
+            self._splitter_save_timer.start()
+
+    @Slot()
+    def _save_splitter_height(self) -> None:
+        """The drag has rested (or the page is closing): the deck's height goes into the saved layout."""
+        self._splitter_save_timer.stop()
+        self.deck.layout_changed.emit(self.deck.export_state())
 
     @Slot(dict)
     def _on_deck_layout_changed(self, state: dict) -> None:
@@ -1184,6 +1256,8 @@ class MetersPage(QWidget):
     def shutdown(self) -> bool:
         self._refresh_pending = False
         self._refresh_timer.stop()
+        if self._splitter_save_timer.isActive():     # a drag that had not rested yet is still saved
+            self._save_splitter_height()
         if self.add_dialog is not None:
             self.add_dialog.close()
         self.stop_workers()

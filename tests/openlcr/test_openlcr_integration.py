@@ -243,3 +243,27 @@ def test_core_headless_modules_import_zero_pyside6():
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_cli_lcr_set_warns_when_the_meter_sets_something_else_and_holds_the_meter(monkeypatch):
+    """Review finding 7: `lcr set` reads each setting back, and one the meter set differently from the request
+    (5500 Hz becomes one of its own frequencies) is a warning, not silence. The writes run under one hold."""
+    from metrideck.instruments.openlcr import driver as lcr_driver
+
+    held: list[str] = []
+    real_hold = lcr_driver.OpenLCR.hold
+
+    def hold(self, wait_s=None):
+        held.append("hold")
+        return real_hold(self, wait_s)
+
+    monkeypatch.setattr(lcr_driver.OpenLCR, "hold", hold)
+    runner = CliRunner()
+    res = runner.invoke(cli.main, ["--json", "lcr", "--fake", "set", "--freq", "5500", "--sec", "ESR"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["freq_hz"] != 5500
+    assert data["warnings"] == [f"FREQ: asked for 5500 Hz, the meter has {data['freq_hz']} Hz"]
+    assert held == ["hold"]
+    res = runner.invoke(cli.main, ["lcr", "--fake", "set", "--freq", "10K"])
+    assert res.exit_code == 0 and "warning" not in res.output

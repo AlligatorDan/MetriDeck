@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import QFileDialog  # noqa: E402
 
 from metrideck.datalog.definition import LogDefinition, ReadingRef, TriggerRule  # noqa: E402
@@ -30,6 +30,7 @@ from metrideck.desk.openlcr_panel import OpenLcrPanel  # noqa: E402
 from metrideck.desk.openlcr_worker import OpenLcrWorker  # noqa: E402
 from metrideck.desk.report_tab import ReportTab  # noqa: E402
 from metrideck.instruments.fluke import sim199c  # noqa: E402
+from metrideck.instruments.fluke.codec import edit_setup  # noqa: E402
 from metrideck.waveform import Capture, Trace  # noqa: E402
 from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
 from metrideck.instruments.openlcr import (  # noqa: E402
@@ -375,9 +376,26 @@ def test_meters_tab_hides_waveform_view_by_default_and_has_resizable_unclipped_d
         # Tiles fit cleanly with no vertical cut-off and splitter can be resized vertically.
         tile = page.deck.tile_widgets()[0]
         assert page.deck.height() >= tile.minimumHeight() + page.deck.toolbar_height()
+        # A drag moves many times; the config is written once it rests, not per move (review finding 13)
+        saves: list[int] = []
+        real_save = page.config.save
+        page.config.save = lambda *a, **kw: (saves.append(1), real_save(*a, **kw))[1]
+        for top in (300, 295, 290, 285, 280):
+            page.splitter.setSizes([top, 800 - top])
+            page._on_splitter_moved(top, 1)
+        assert page.deck.saved_height() == 280
+        assert saves == []
+        qtbot.waitUntil(lambda: len(saves) == 1, timeout=3000)
+        assert DeskConfig.load(cfg_path).meter_deck["height"] == 280
+        page.splitter.setSizes([270, 530])
+        page._on_splitter_moved(270, 1)
+        page.config.save = real_save
+        page._save_splitter_height()            # what closing the page does with a drag not rested yet
+        assert DeskConfig.load(cfg_path).meter_deck["height"] == 270
+        assert len(saves) == 1
         page.splitter.setSizes([280, 520])
         page._on_splitter_moved(280, 1)
-        assert page.deck.saved_height() == 280
+        page._save_splitter_height()
         assert DeskConfig.load(cfg_path).meter_deck["height"] == 280
 
         # Collapse still shrinks tightly to toolbar height, and expand restores saved height.
@@ -937,6 +955,41 @@ def test_fluke123_live_poll_reads_its_setup_so_tiles_and_cards_show_units(qtbot,
         page.shutdown()
 
 
+def test_a_fluke_workers_results_reach_the_page_on_the_gui_thread(qtbot, tmp_path):
+    """The page's Fluke handlers touch the deck's widgets (a refused reading change rebuilds tiles), so they
+    must run on the GUI thread. A lambda connected to the worker's signals ran them on the worker's own
+    thread, and rebuilding tiles there crashed the desk."""
+    import threading
+
+    from metrideck.instruments.fluke.sim123 import fake_link as fake_link_123
+
+    gui = threading.get_ident()
+    meter = FlukeScopeMeter(fake_link_123())
+    page, _cfg = _meters_page_with(
+        qtbot, tmp_path,
+        lambda c: FlukeWorker(c, captures_dir=tmp_path / "caps", connect=lambda *a, **kw: meter).start(),
+    )
+    ran_on: dict[str, set[bool]] = {}
+    for name in ("_on_fluke_readings", "_on_fluke_settings", "_on_fluke_reading_config_failed"):
+        real = getattr(page, name)
+
+        def spy(*args, _real=real, _name=name):
+            ran_on.setdefault(_name, set()).add(threading.get_ident() == gui)
+            return _real(*args)
+
+        setattr(page, name, spy)
+    try:
+        page.set_instruments([InstrumentConfig("fluke123", "fluke123", "COM8")])
+        page.show()
+        page.on_tab_entered()
+        until(qtbot, lambda: "_on_fluke_readings" in ran_on and "_on_fluke_settings" in ran_on, timeout=10000)
+        page._invoke_configure_reading(page.panels["fluke123"], "A", "no such reading", "A")  # refused
+        until(qtbot, lambda: "_on_fluke_reading_config_failed" in ran_on, timeout=10000)
+        assert ran_on == {name: {True} for name in ran_on}, ran_on
+    finally:
+        page.shutdown()
+
+
 def test_hantek_tile_shows_its_meter_and_waveform_view_in_the_meters_workbench(qtbot, tmp_path):
     """Selecting a Hantek tile opens the Hantek's own Meter view below the deck (every measurement of each
     channel, the clicked one large), with a Waveform view / Meter view toggle like a ScopeMeter's; it does not
@@ -1207,8 +1260,12 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
         next(a for a in submenu(menu, "Input B").actions() if a.text() == "Hz").trigger()
         until(qtbot, lambda: "setup register 15 is empty" in deck.notice_label.text(), timeout=10000)
         assert slots() == {"R1": ("A", "V rms"), "R2": ("A", "Hz")}
+        # the refused tile is not left labelled with B · Hz: it goes back to what its display shows, or to
+        # following the display when the meter has not said yet (review finding 9)
+        tile = next(t for t in deck.tiles() if t.instrument == "fluke199c")
+        assert tile.measurement in (None, "{} · {}".format(*slots()[tile.reading]))
 
-        # With a MANUAL setup stored in register 15 (AUTO stays on), picking the same reading again leaves AUTO
+        # With a MANUAL setup stored in register 15 (AUTO stays on), picking the reading again leaves AUTO
         # by that register and sets the meter up to show it; the status bar says AUTO was left
         link199._port.setup = edit_setup(link199._port.setup, {20: b"\x00\x00"})
         link199._port.stored[15] = edit_setup(link199._port.setup, {115: b"\x00"})
@@ -1218,7 +1275,7 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
         menu = QMenu()
         deck._build_tile_reading_menu(tile, menu)
         again = next(a for a in submenu(menu, "Input B").actions() if a.text() == "Hz")
-        assert again.isChecked()
+        assert not again.isChecked()
         again.trigger()
         until(qtbot, lambda: ("B", "Hz") in slots().values(), timeout=10000)
         until(qtbot, lambda: "register 15" not in deck.notice_label.text(), timeout=5000)
@@ -1341,3 +1398,46 @@ def test_a_scopemeter_picked_in_waveforms_opens_there_in_its_waveform_view(qtbot
         assert wp.stack.currentWidget() is win.capture_tab and mp.stack.indexOf(p199) >= 0
     finally:
         win.close()
+
+
+def test_a_reading_change_already_on_its_way_is_not_asked_again_and_an_unneeded_one_sends_nothing(qtbot, tmp_path):
+    """Review finding 6: a tile pick, a layout recall and a cleared conflict can each ask for the same 199C reading
+    before the first answer lands (the deck only learns the meter's slots then): it is asked once. And a reading
+    the meter already shows is not written at all: no backup pushed into the 50 kept, no ten-second PS."""
+    from metrideck.desk.meter_deck import MeterTileConfig
+    from metrideck.desk.meters_page import MetersPage
+    from .test_fluke_panel import StubFlukeWorker
+
+    class Worker(StubFlukeWorker):
+        reading_configured = Signal(str, str, dict, str)
+        reading_config_failed = Signal(str, str)
+        asked: list[tuple[str, str, str]] = []
+
+        def configure_reading(self, slot, measurement, source=""):
+            self.asked.append((slot, measurement, source))
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    page = MetersPage(Library(cfg.captures_dir), cfg, Worker, logs_dir=cfg.logs_dir)
+    qtbot.addWidget(page)
+    f199 = InstrumentConfig("fluke199c", "fluke199c", "COM6")
+    page.set_instruments([f199])
+    worker = page.panels["fluke199c"].worker
+    page.deck.add_tile(MeterTileConfig("fluke199c", "R2", measurement="A · Hz"))
+    page._configure_scope_meter_tiles_for("fluke199c")
+    page._configure_scope_meter_tiles_for("fluke199c")              # asked again before the first answer
+    assert [a for a in worker.asked if a[0] == "R2"] == [("R2", "Hz", "A")]
+    worker.reading_config_failed.emit("R2", "the meter refused it")  # answered: the tile goes back (finding 9)
+    (tile,) = [t for t in page.deck.tiles() if t.instrument == "fluke199c" and t.reading == "R2"]
+    assert tile.measurement is None                                  # the meter has said nothing of R2 yet
+    page.deck.update_tile(tile, reading="R2", measurement="A · Hz")  # picked again: asked again
+    assert [a for a in worker.asked if a[0] == "R2"] == [("R2", "Hz", "A")] * 2
+
+    # the driver: a reading the meter already shows writes nothing (no backup, no PS)
+    link = sim199c.fake_link(mode="scope")
+    link._port.setup = edit_setup(link._port.setup, {115: b"\x00"})
+    meter = FlukeScopeMeter(link)
+    mark = len(link._port.log)
+    result = meter.configure_reading("R1", "V rms", tmp_path / "backups", source="A")   # R1 is A · V rms already
+    assert result.backup is None and not (tmp_path / "backups").exists()
+    assert not any(line.startswith("PS") for line in link._port.log[mark:])

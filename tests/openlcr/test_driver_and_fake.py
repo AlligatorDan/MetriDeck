@@ -383,3 +383,36 @@ def test_a_link_that_cannot_be_put_back_in_step_refuses_and_tries_again() -> Non
     assert port.sent[-1] == "*IDN?"             # the MEAS? was never sent out of step
     port.write = real_write                     # it answers again: the next exchange gets back in step
     assert lcr.measure().t_s == float(port.n)
+
+
+def test_a_failed_run_keeps_its_own_error_and_the_restore_puts_bias_back_last() -> None:
+    """Review finding 8: the restore after a run puts bias back last, even when the meter writes its BIAS:FROM
+    threshold in a form `set_bias` does not take, and a run that failed raises its own error, not the restore's."""
+    link = FakeLCRLink(ResistorDut(100.0))
+    with OpenLCR(link) as lcr:
+        lcr.set_level(0.3)
+        lcr.set_freq("1K")
+        lcr.set_bias(True, bias_from="1e-4")
+        link.bias_from = "0.0001"                       # a real meter may answer BIAS:FROM? like this
+        with pytest.raises(RuntimeError, match="the run broke"):
+            with lcr.preserved():
+                lcr.set_bias(False)
+                lcr.set_freq("100K")
+                raise RuntimeError("the run broke")
+        restored = lcr.config()
+        assert restored.bias is True and restored.freq_hz == 1000 and restored.bias_from == "1e-4"
+
+        # a restore that fails as well is named on the run's error, which is still the one raised
+        real_set_func = lcr.set_func
+
+        def refuse_func(func):
+            raise OpenLcrError(-222, "data out of range")
+
+        with pytest.raises(RuntimeError) as err:
+            with lcr.preserved():
+                lcr.set_func("Z")
+                lcr.set_func = refuse_func
+                raise RuntimeError("the run broke again")
+        assert "function" in err.value.restore_failed and "data out of range" in err.value.restore_failed
+        assert lcr.config().bias is True                # the other steps, bias included, still ran
+        lcr.set_func = real_set_func

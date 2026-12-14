@@ -1107,6 +1107,9 @@ class MeterWatchDeck(QWidget):
         self._configs_list: list[InstrumentConfig] = []
         self._configs: dict[str, InstrumentConfig] = {}
         self._tiles: list[MeterTileConfig] = []
+        # Custom-layout tiles for an instrument not in the list (yet): kept out of sight with their place in
+        # the layout, saved with it, and shown again when the instrument appears (review finding 11)
+        self._parked_tiles: list[tuple[int, MeterTileConfig]] = []
         self._tile_widgets: list[MeterReadoutTile] = []
         self._preset = "overview"
         self._columns: str | int = "auto"
@@ -1316,6 +1319,7 @@ class MeterWatchDeck(QWidget):
         target = norm if norm in TREND_MODES else "relative"
         self._trend_mode = target
         self._tiles = [replace(t, trend_mode=None) for t in self._tiles]
+        self._parked_tiles = [(i, replace(t, trend_mode=None)) for i, t in self._parked_tiles]
         for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
             widget.config = tile_cfg
             widget.set_trend_mode(target)
@@ -1429,16 +1433,36 @@ class MeterWatchDeck(QWidget):
         sources.update(self._configs)
         return sources
 
+    def _all_tiles(self) -> list[MeterTileConfig]:
+        """Every tile of the layout in its order, the parked ones for absent instruments among them."""
+        out = list(self._tiles)
+        for pos, tile in sorted(self._parked_tiles, key=lambda p: p[0]):
+            out.insert(min(pos, len(out)), tile)
+        return out
+
+    def _take_tiles(self, tiles: list[MeterTileConfig]) -> None:
+        """Make `tiles` the layout: those for instruments in the list are shown, the rest parked. With no
+        instruments listed yet nothing is parked, as the list has not been given."""
+        if not self._configs:
+            self._tiles, self._parked_tiles = list(tiles), []
+            return
+        known = self._known_tile_sources()
+        self._tiles = [t for t in tiles if t.instrument in known]
+        self._parked_tiles = [(i, t) for i, t in enumerate(tiles) if t.instrument not in known]
+
     def set_instruments(self, configs: list[InstrumentConfig]) -> None:
         meters = [c for c in configs if c.model in MODELS and _is_meter_model(c.model)]
+        everything = self._all_tiles()
         self._configs_list = list(meters)
         self._configs = {c.id: c for c in meters}
-        known = self._known_tile_sources()
 
         if self._preset == "custom":
-            self._tiles = [t for t in self._tiles if t.instrument in known]
+            known = self._known_tile_sources()
+            self._tiles = [t for t in everything if t.instrument in known]
+            self._parked_tiles = [(i, t) for i, t in enumerate(everything) if t.instrument not in known]
         else:
             self._tiles = default_tiles_for(self._configs_list, self._preset)
+            self._parked_tiles = []
 
         self._rebuild_add_tile_menu()
         self._rebuild_tiles()
@@ -1449,6 +1473,7 @@ class MeterWatchDeck(QWidget):
         self._active_layout = None
         if key != "custom":
             self._tiles = default_tiles_for(self._configs_list, key)
+            self._parked_tiles = []
         self._sync_toolbar_controls()
         self._rebuild_tiles()
         self.layout_changed.emit(self.export_state())
@@ -1517,6 +1542,29 @@ class MeterWatchDeck(QWidget):
         self.layout_changed.emit(self.export_state())
         self.tile_measurement_selected.emit(updated)
         return updated
+
+    def revert_reading(self, instrument_id: str, slot: str) -> None:
+        """A reading change the meter did not take (review finding 9): the tiles on that slot go back to the
+        reading the meter last said it shows there - or to none, following whatever the slot shows - so no
+        tile is labelled with a reading it is not getting. Nothing is asked of the meter."""
+        shown = None
+        for tile in self._tiles:
+            if tile.instrument == instrument_id and tile.reading == slot:
+                shown = self._live_measurement_for(replace(tile, measurement=None))
+                break
+        changed = [i for i, tile in enumerate(self._tiles)
+                   if tile.instrument == instrument_id and tile.reading == slot and tile.measurement
+                   and tile.measurement != shown]
+        if not changed:
+            return
+        snapshots = {i: w.snapshot_live_state() for i, w in enumerate(self._tile_widgets) if i not in changed}
+        for i in changed:
+            self._tiles[i] = replace(self._tiles[i], measurement=shown, label=None)
+        self._preset = "custom"
+        self._active_layout = None
+        self._sync_toolbar_controls()
+        self._rebuild_tiles(preserve=snapshots)
+        self.layout_changed.emit(self.export_state())
 
     def choose_reading_199c(self, old_cfg: MeterTileConfig, spec: str) -> MeterTileConfig | None:
         """Point a Fluke 199C tile at reading `spec` (`"A · V rms"`), whatever the meter shows now.
@@ -1644,7 +1692,7 @@ class MeterWatchDeck(QWidget):
             "preset": "custom",
             "columns": self._columns,
             "trend_mode": self._trend_mode,
-            "tiles": [tile.to_dict() for tile in self._tiles],
+            "tiles": [tile.to_dict() for tile in self._all_tiles()],
         }
         if self._saved_height is not None:
             payload["height"] = int(self._saved_height)
@@ -1718,16 +1766,13 @@ class MeterWatchDeck(QWidget):
         self._saved_height = payload.get("height")
         raw_rows = payload.get("row_heights") or {}
         self._row_heights = {int(k): int(v) for k, v in raw_rows.items()}
-        known = self._known_tile_sources()
         parsed: list[MeterTileConfig] = []
         for entry in payload.get("tiles", []):
             try:
-                tile = MeterTileConfig.from_dict(entry)
+                parsed.append(MeterTileConfig.from_dict(entry))
             except ValueError:
                 continue
-            if tile.instrument in known or not self._configs:
-                parsed.append(tile)
-        self._tiles = parsed
+        self._take_tiles(parsed)
         self._sync_toolbar_controls()
         self._rebuild_tiles()
         self.layout_recalled.emit()
@@ -1791,7 +1836,7 @@ class MeterWatchDeck(QWidget):
             "columns": self._columns,
             "trend_mode": self._trend_mode,
             "collapsed": self._collapsed,
-            "tiles": [tile.to_dict() for tile in self._tiles],
+            "tiles": [tile.to_dict() for tile in self._all_tiles()],
         }
         if self._saved_height is not None:
             state["height"] = self._saved_height
@@ -1863,9 +1908,10 @@ class MeterWatchDeck(QWidget):
                         parsed.append(MeterTileConfig.from_dict(entry))
                     except ValueError:
                         continue
-            self._tiles = parsed
+            self._take_tiles(parsed)
         else:
             self._tiles = default_tiles_for(self._configs_list, self._preset)
+            self._parked_tiles = []
 
         self._grid_scroll.setVisible(not self._collapsed)
         self._apply_collapse_constraints()

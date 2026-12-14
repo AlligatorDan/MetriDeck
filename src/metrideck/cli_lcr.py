@@ -5,6 +5,7 @@ import contextlib
 import csv
 import functools
 import json
+import math
 import os
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from .instruments.openlcr import (
     BatchSpec,
     OpenLCR,
 )
+from .instruments.openlcr.protocol import format_bias_arg, format_freq_arg, format_level_arg, format_range_arg
 from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 
 _MODEL = "openlcr"
@@ -325,33 +327,74 @@ def set_(
     bias_from: str | None,
     auto_all: bool,
 ) -> None:
-    """Configure OpenLCR measurement parameters and verify each write."""
+    """Configure OpenLCR measurement parameters and verify each write.
+
+    The writes and their error checks run under one hold of the meter, so another client's command cannot land
+    between a write and its `SYST:ERR?`. Each setting is read back, and one the meter set differently from what
+    was asked (a frequency it rounds to one it has, say) is reported as a warning."""
     if not any([freq, level, speed, func, sec, circuit, range_mode, bias, bias_from, auto_all]):
         raise ValueError("specify at least one setting to change (see `metrideck lcr set --help`)")
-    if auto_all:
-        meter.auto_all()
-    if bias is not None and bias.strip().lower() in ("0", "off", "false"):
-        meter.set_bias(bias, bias_from=bias_from)
-        bias = None
-        bias_from = None
-    if freq is not None:
-        meter.set_freq(freq)
-    if level is not None:
-        meter.set_level(level)
-    if speed is not None:
-        meter.set_speed(speed)
-    if func is not None:
-        meter.set_func(func)
-    if sec is not None:
-        meter.set_sec(sec)
-    if circuit is not None:
-        meter.set_circuit(circuit)
-    if range_mode is not None:
-        meter.set_range(range_mode)
-    if bias is not None or bias_from is not None:
-        meter.set_bias(bias if bias is not None else meter.config().bias, bias_from=bias_from)
-    cfg = meter.config()
-    _emit(ctx, cfg.to_dict(), json.dumps(cfg.to_dict(), indent=2))
+    warnings: list[str] = []
+    with meter.hold():
+        if auto_all:
+            meter.auto_all()
+        if bias is not None and bias.strip().lower() in ("0", "off", "false"):
+            _check_bias(warnings, bias, meter.set_bias(bias, bias_from=bias_from))
+            bias = None
+            bias_from = None
+        if freq is not None:
+            _check_freq(warnings, freq, meter.set_freq(freq))
+        if level is not None:
+            _check_level(warnings, level, meter.set_level(level))
+        if speed is not None:
+            _check_token(warnings, "SPEED", speed.strip().upper(), meter.set_speed(speed))
+        if func is not None:
+            _check_token(warnings, "FUNC", func.strip().upper(), meter.set_func(func))
+        if sec is not None:
+            _check_token(warnings, "SEC", sec.strip().upper(), meter.set_sec(sec))
+        if circuit is not None:
+            _check_token(warnings, "CIRC", circuit.strip().upper(), meter.set_circuit(circuit))
+        if range_mode is not None:
+            _check_token(warnings, "RANGE", format_range_arg(range_mode), meter.set_range(range_mode))
+        if bias is not None or bias_from is not None:
+            asked = bias if bias is not None else meter.config().bias
+            _check_bias(warnings, asked, meter.set_bias(asked, bias_from=bias_from))
+        cfg = meter.config()
+    data = cfg.to_dict()
+    text = json.dumps(data, indent=2)
+    if warnings:
+        data = {**data, "warnings": warnings}
+        text += "".join(f"\nwarning: {line}" for line in warnings)
+    _emit(ctx, data, text)
+
+
+def _check_token(warnings: list[str], name: str, asked: str, got: str) -> None:
+    """A setting read back as another token than the one asked for. AUTO is not compared: the meter answers
+    with what AUTO chose."""
+    if asked != "AUTO" and str(got).strip().upper() != asked:
+        warnings.append(f"{name}: asked for {asked}, the meter has {got}")
+
+
+def _check_freq(warnings: list[str], asked: object, got_hz: int) -> None:
+    token = format_freq_arg(asked)
+    if token == "AUTO":
+        return
+    hz = {"1K": 1000, "10K": 10000, "100K": 100000}.get(token) or int(token)
+    if int(got_hz) != hz:
+        warnings.append(f"FREQ: asked for {hz} Hz, the meter has {int(got_hz)} Hz")
+
+
+def _check_level(warnings: list[str], asked: object, got_v: float) -> None:
+    token = format_level_arg(asked)
+    if token != "AUTO" and not math.isclose(float(token), float(got_v), abs_tol=1e-6):
+        warnings.append(f"LEV: asked for {token} V, the meter has {float(got_v):g} V")
+
+
+def _check_bias(warnings: list[str], asked: object, got_on: bool) -> None:
+    token = format_bias_arg(asked)
+    if token != "AUTO" and bool(got_on) != (token == "1"):
+        warnings.append(f"BIAS: asked for {'on' if token == '1' else 'off'}, the meter has it "
+                        f"{'on' if got_on else 'off'}")
 
 
 @lcr.command()
@@ -398,19 +441,20 @@ def sweep(
     if not freq_tokens:
         raise ValueError("--freqs must list at least one frequency")
 
-    res = meter.sweep(
-        freq_tokens,
-        func=func,
-        sec=sec,
-        circuit=circuit,
-        level=level,
-        speed=speed,
-        bias=bias,
-        settle_ms=settle_ms,
-        preserve=not no_preserve,
-        name=name,
-        notes=notes,
-    )
+    with meter.hold():          # one hold for the whole sweep and its restore, as the desk's sweep takes
+        res = meter.sweep(
+            freq_tokens,
+            func=func,
+            sec=sec,
+            circuit=circuit,
+            level=level,
+            speed=speed,
+            bias=bias,
+            settle_ms=settle_ms,
+            preserve=not no_preserve,
+            name=name,
+            notes=notes,
+        )
     out_info: dict[str, Any] = res.to_dict()
     lines = [f"LCR sweep: {res.name} ({res.func}/{res.sec}, {res.circuit}, {res.level_v:g} V)"]
     for pt in res.points:

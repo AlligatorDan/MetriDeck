@@ -130,6 +130,7 @@ class OpenLcrPanel(QWidget):
         self._busy = False
         self._polling = False
         self._auto_batch_active = False
+        self._auto_batch_gen: int | None = None    # the run start_auto_batch returned, None when unnumbered
         self._busy_text = ""
         self._status: StatusView | None = None
         self._reason: str | None = None
@@ -413,6 +414,9 @@ class OpenLcrPanel(QWidget):
         worker.sweep_finished.connect(self._on_sweep_finished)
         worker.batch_row.connect(self._on_batch_row)
         worker.batch_finished.connect(self._on_batch_finished)
+        ended = getattr(worker, "auto_batch_ended", None)
+        if ended is not None:
+            ended.connect(self._on_auto_batch_ended)
         worker.screen_ready.connect(self._on_screen_ready)
         worker.busy.connect(self._on_busy_changed)
         worker.failed.connect(self._on_worker_failed)
@@ -650,11 +654,26 @@ class OpenLcrPanel(QWidget):
             self._auto_batch_active = True
             self.auto_batch_button.setText("Stop Auto-Stab")
             self._busy_text = "Auto-batch waiting for parts…"
-            self.worker.start_auto_batch(params)
+            gen = self.worker.start_auto_batch(params)
+            self._auto_batch_gen = gen if isinstance(gen, int) else None
         else:
             self._auto_batch_active = False
             self.auto_batch_button.setText("Auto-Stab")
             self.worker.stop_auto_batch()
+
+    @Slot(int)
+    def _on_auto_batch_ended(self, gen: int) -> None:
+        """The worker's auto-batch run stopped on its own (no meter, a failure): Auto-Stab goes back up. A run
+        that ended because Stop was pressed, or that a newer run replaced, changes nothing here."""
+        if not self._auto_batch_active or (self._auto_batch_gen is not None and gen != self._auto_batch_gen):
+            return
+        self._auto_batch_active = False
+        with QSignalBlocker(self.auto_batch_button):
+            self.auto_batch_button.setChecked(False)
+        self.auto_batch_button.setText("Auto-Stab")
+        if not self._busy:
+            self._busy_text = ""
+        self._paint_controls()
 
     @Slot()
     def _on_clear_batch_clicked(self) -> None:
@@ -819,12 +838,10 @@ class OpenLcrPanel(QWidget):
         if self._busy:
             self.status_row.show_busy(self._busy_text or "Working…")
         else:
-            if self._auto_batch_active:
-                self._auto_batch_active = False
-                with QSignalBlocker(self.auto_batch_button):
-                    self.auto_batch_button.setChecked(False)
-                self.auto_batch_button.setText("Auto-Stab")
-            self._busy_text = ""
+            # Another job finishing - one queued ahead of the auto batch, say - says nothing about the auto
+            # batch; only auto_batch_ended takes Auto-Stab down (review finding 10)
+            if not self._auto_batch_active:
+                self._busy_text = ""
             if self.last_failure:
                 self.status_row.show_error(self.last_failure)
             else:

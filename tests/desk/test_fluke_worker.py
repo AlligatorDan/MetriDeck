@@ -45,7 +45,8 @@ METERS = {"fluke123": "COM6", "fluke123-2": "COM7"}                    # as `rig
 SIGNALS = ("busy", "writing", "failed", "identity", "settings", "setup_block", "readings", "reading_info",
            "readings_paused", "readings_stale", "readings_failed", "settings_paused", "clock", "captured", "capture_skipped", "capture_failed",
            "screenshot_saved", "setup_saved", "done", "released", "trend_log_saved", "trend_log_notice",
-           "writable", "settings_written", "settings_write_failed", "write_blocked", "auto_left")
+           "writable", "settings_written", "settings_write_failed", "write_blocked", "auto_left",
+           "reading_config_failed")
 FLUKE190_CONFIG = InstrumentConfig("fluke190", "fluke190", "FAKE190")
 FLUKE199C_CONFIG = InstrumentConfig("fluke199c", "fluke199c", "COM9")
 
@@ -99,12 +100,14 @@ class Driver(QObject):
     stop_polling = Signal()
     set_keypad = Signal(bool)
     set_settings = Signal(dict, int)
+    configure_reading = Signal(str, str, str)
 
     def __init__(self, w: FlukeWorker):
         super().__init__()
         for name in ("refresh", "read_setup", "run_action", "store_setup", "recall_setup", "save_setup",
                      "load_setup", "save_screenshot", "save_trend_log", "sync_clock", "ask_release",
-                     "override", "poll_readings", "stop_polling", "set_keypad", "set_settings"):
+                     "override", "poll_readings", "stop_polling", "set_keypad", "set_settings",
+                     "configure_reading"):
             getattr(self, name).connect(getattr(w, name))
         self.capture.connect(w.capture)
 
@@ -129,6 +132,8 @@ class Recorder(QObject):
     def _on_busy(self, v): self.events.append(("busy", (v,)))
     @Slot(bool)
     def _on_writing(self, v): self.events.append(("writing", (v,)))
+    @Slot(str, str)
+    def _on_reading_config_failed(self, slot, why): self.events.append(("reading_config_failed", (slot, why)))
     @Slot(str)
     def _on_failed(self, v): self.events.append(("failed", (v,)))
     @Slot(str)
@@ -991,6 +996,41 @@ def test_set_settings_on_an_auto_meter_leaves_auto_by_the_manual_register(qtbot,
     assert {n.id: n.data for n in parse_setup(link._port.setup)}[115] == b"\x00"
     saved = json.loads(Path(backup).read_text(encoding="utf-8"))
     assert saved["settings"]["Timebase"] != "1 ms/div"      # the backup is the setup AUTO had
+
+
+def test_a_failed_reading_configure_says_what_it_left_the_meter_with(qtbot, workers, tmp_path):
+    """Review finding 5: a reading change is a setup write, and its failure is worded like one. Here the link
+    dies after `RS 15` took the meter out of AUTO: the outcome is uncertain, says the meter may have register
+    15's setup now, and names the backup of the setup it had. The job is busy, like the meter's other actions."""
+    link = sim199c.fake_link(mode="scope", auto_refuses_writes=True, manual_register=15)
+    meter = FlukeScopeMeter(link)
+
+    def link_drops():
+        raise OSError("the link dropped after the recall")
+
+    meter.arm = link_drops
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.configure_reading.emit("R2", "Hz", "B")
+    until(qtbot, lambda: rec.args("reading_config_failed"), timeout=20000)
+    (slot, text), = rec.args("reading_config_failed")
+    assert slot == "R2"
+    assert text.startswith("the write outcome is uncertain: the link dropped after the recall")
+    assert "may now have that register's setup" in text
+    (backup,) = (tmp_path / "setup-backups" / "fluke199c").glob("*.fluke-setup.json")
+    assert str(backup) in text
+    assert (True,) in rec.args("busy")
+
+
+def test_a_reading_configure_refused_before_the_backup_says_it_was_not_sent(qtbot, workers, tmp_path):
+    link = sim199c.fake_link(mode="scope", auto_refuses_writes=True)      # AUTO on, register 15 empty
+    meter = FlukeScopeMeter(link)
+    worker = workers(FLUKE199C_CONFIG, connect=lambda *a, **kw: meter, captures_dir=tmp_path)
+    rec, drv = Recorder(worker), Driver(worker)
+    drv.configure_reading.emit("R2", "Hz", "B")
+    until(qtbot, lambda: rec.args("reading_config_failed"), timeout=20000)
+    (_slot, text), = rec.args("reading_config_failed")
+    assert text.startswith("the write was not sent: ") and "setup register 15 is empty" in text
 
 
 def test_set_settings_failure_after_a_backup_names_it(qtbot, workers, tmp_path):

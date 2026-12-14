@@ -438,3 +438,34 @@ def test_panel_batch_screen_bmp_and_export(qtbot, library: Library, tmp_path: Pa
         qtbot.waitUntil(lambda: any("override" in m.lower() for m in messages), timeout=3000)
     finally:
         assert panel.shutdown() is True
+
+
+def test_auto_stab_stays_on_through_another_jobs_late_busy_and_drops_when_its_own_run_stops(
+    qtbot, library: Library, tmp_path: Path
+) -> None:
+    """Review finding 10: a job queued ahead of the auto batch reports busy(False) after Auto-Stab is pressed;
+    that must not take Auto-Stab down while the batch runs. Only the batch run's own end does."""
+    worker, link = _make_worker(FakeLCRLink(OpenFixtureDut()))     # no part on the fixture: the batch waits
+    panel = OpenLcrPanel(OPENLCR_CONFIG, library, worker, reports_dir=tmp_path / "reports")
+    qtbot.addWidget(panel)
+    ended: list[int] = []
+    worker.auto_batch_ended.connect(ended.append)
+    try:
+        panel.auto_batch_button.click()
+        gen = panel._auto_batch_gen
+        assert isinstance(gen, int)
+
+        worker.busy.emit(False)                  # the earlier job finishing late
+        assert panel.auto_batch_button.isChecked()
+        assert panel.auto_batch_button.text() == "Stop Auto-Stab"
+        assert panel.capture_in_progress()
+        worker.auto_batch_ended.emit(gen - 1)    # an older run's end says nothing about this one
+        assert panel.auto_batch_button.isChecked()
+
+        link.close()                             # the meter goes away: the run stops by itself
+        qtbot.waitUntil(lambda: gen in ended, timeout=5000)
+        qtbot.waitUntil(lambda: not panel.auto_batch_button.isChecked(), timeout=3000)
+        assert panel.auto_batch_button.text() == "Auto-Stab"
+        assert not panel.capture_in_progress() or panel._busy
+    finally:
+        assert panel.shutdown() is True

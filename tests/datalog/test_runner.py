@@ -403,6 +403,30 @@ def test_stop_from_a_row_callback_does_not_capture(tmp_path):
     assert not (Path(tmp_path) / "hantek-0.npz").exists()
 
 
+def test_scheduled_waveforms_skip_a_first_column_that_cannot_capture(tmp_path):
+    """Review finding 12: an LCR meter's column first in the run cannot give a waveform. The scheduled one
+    comes from the first column that can, with no error note per row for the meter that cannot."""
+    clock = RunClock()
+    clock.row_work_s = INTERVAL / 5
+    definition = make_definition((ReadingRef("openlcr", "primary"), REF_HZ), max_rows=2, waveform_every=1)
+    sources = make_sources(clock)
+    sources["openlcr"] = FakeSource("openlcr", ["primary"], model="openlcr", units={"primary": "F"},
+                                    identity="OpenLCR v1.0.0", snapshot={"freq": "1 kHz"}, clock=clock)
+    del sources["fluke123"]
+    saved: list = []
+
+    def save(capture, settings, instrument, row):
+        saved.append((instrument, row))
+        return tmp_path / f"{instrument}-{row}.npz"
+
+    writer, runner = make_log(tmp_path, definition, sources, clock=clock, save_capture=save)
+    assert runner.run() == "rows"
+
+    assert saved == [("hantek", 0), ("hantek", 1)]
+    assert sources["openlcr"].asked["capture"] == 0
+    assert [e for e in journal_events(writer) if e["kind"] == "error"] == []
+
+
 def test_stop_while_the_waveform_hold_is_being_waited_for_does_not_capture(tmp_path):
     """Stop pressed while the runner is still waiting for the waveform hold: the hold is granted and
     released, but nothing is captured under it and no waveform is noted."""

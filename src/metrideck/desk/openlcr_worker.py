@@ -68,6 +68,7 @@ class OpenLcrWorker(QObject):
     sweep_finished = Signal(object)  # SweepResult
     batch_row = Signal(object)       # BatchRow
     batch_finished = Signal(object)  # BatchResult
+    auto_batch_ended = Signal(int)   # the auto-batch run start_auto_batch numbered has stopped
     screen_ready = Signal(bytes)     # BMP bytes
     busy = Signal(bool)
     failed = Signal(str)
@@ -246,11 +247,13 @@ class OpenLcrWorker(QObject):
                 self._outage = str(exc)
                 self._emit(self.failed, str(exc))
             return
+        restore = getattr(exc, "restore_failed", None)       # a sweep's settings restore failed as well
+        also = f" (and the settings it changed were not all put back: {restore})" if restore else ""
         if isinstance(exc, (DsoError, ValueError, TypeError)):
-            self._emit(self.failed, str(exc))
+            self._emit(self.failed, f"{exc}{also}")
             return
         log.exception("OpenLCR worker job failed")
-        self._emit(self.failed, f"{type(exc).__name__}: {exc}")
+        self._emit(self.failed, f"{type(exc).__name__}: {exc}{also}")
 
     # ---- public GUI-thread-safe methods ---------------------------------------------------
 
@@ -451,9 +454,11 @@ class OpenLcrWorker(QObject):
         self._batch_session = None
 
     @Slot("QVariant")
-    def start_auto_batch(self, params: dict) -> None:
+    def start_auto_batch(self, params: dict) -> int | None:
+        """Start an auto batch and return its run number; `auto_batch_ended` carries it when the run stops,
+        whether it was stopped or failed. Other jobs' `busy(False)` say nothing about it (review finding 10)."""
         if self._stopping.is_set():
-            return
+            return None
         if QThread.currentThread() is not self.thread():
             with self._state_lock:
                 self._batch_gen += 1
@@ -466,12 +471,13 @@ class OpenLcrWorker(QObject):
                 Q_ARG(int, gen),
                 Q_ARG("QVariant", dict(params)),
             )
-            return
+            return gen
         with self._state_lock:
             self._batch_gen += 1
             self._batch_running = True
             gen = self._batch_gen
         self._run_auto_batch(gen, dict(params))
+        return gen
 
     @Slot(int, "QVariant")
     def _run_auto_batch(self, gen: int, params: dict) -> None:
@@ -501,6 +507,7 @@ class OpenLcrWorker(QObject):
             with self._state_lock:
                 if gen == self._batch_gen:
                     self._batch_running = False
+            self._emit(self.auto_batch_ended, gen)
 
     @Slot()
     def stop_auto_batch(self) -> None:

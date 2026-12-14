@@ -22,6 +22,7 @@ from ..errors import DisplayChanged, DsoError, FlukeRejected, Preempted, Protoco
 from ..instruments.fluke import Fluke123
 from ..instruments.fluke.backups import setup_backup_dir
 from ..instruments.fluke.profiles import PROFILES
+from ..instruments.fluke.scopemeter import PHASE_RECALLED
 from ..instruments.fluke.setup_map_123 import active_channels
 from ..instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, AUTO_OFF_REGISTER_199C
 from ..instruments.fluke.writable import SetReadbackError
@@ -161,6 +162,28 @@ def _write_reason(e: Exception) -> str:
     if isinstance(e, (DsoError, ValueError, TypeError)):
         return _explain(e)
     return str(e) or "the worker is closing"
+
+
+def _write_outcome(e: Exception) -> str:
+    """A failed setup write's outcome in words, by `_write_failure`'s one rule (R7-7, R7-15): without the backup
+    the driver attaches once it is written, nothing was sent ("the write was not sent: ..."); with it, the
+    meter's definite answers keep their own words and every other outcome is uncertain and says so. A write
+    that recalled a setup register to leave a 199C's AUTO before it failed says that too (its phase), and
+    the backup's path is named whenever the text does not already name it."""
+    backup = getattr(e, "backup", None)
+    reason = _write_reason(e)
+    if backup is None:
+        return f"the write was not sent: {reason}"
+    if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
+        text = reason                       # the meter answered definitely: keep its own words
+    else:
+        text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
+        if getattr(e, "phase", None) == PHASE_RECALLED:
+            text += (" (it had already recalled the setup register that takes the meter out of AUTO, so the "
+                     "meter may now have that register's setup)")
+    if str(backup) not in text:             # I4: the path, not the word "backup", decides
+        text = f"{text}; backup: {backup}"
+    return text
 
 
 def _with_backup(e: Exception) -> str:
@@ -736,26 +759,16 @@ class FlukeWorker(QObject):
             if self._outage is None:
                 self._outage = str(e)
         # One wording rule for every exit, the same whether or not the worker is stopping (R7-15 / N8).
-        if backup is None:
-            # No backup: the write never started, so nothing may have reached the meter.
-            self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id, None)
-            return
-        reason = _write_reason(e)
         mismatch = None
-        if isinstance(e, SetReadbackError):
+        if backup is not None and isinstance(e, SetReadbackError):
             # Finding 6: the setting that failed its read-back, and what the meter actually has when the
             # post-write setup decoded it, from the failed write itself - no refresh needed
             mismatch = {"settings": [e.setting],
                         "readback": {e.setting: e.readback} if e.readback is not None else {}}
-        if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
-            text = reason                   # the meter answered definitely: keep its own words
-        else:
-            if not isinstance(e, (DsoError, ValueError, TypeError)):
-                log.exception("fluke settings write failed")
-            text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
-        if str(backup) not in text:         # I4: the path, not the word "backup", decides
-            text = f"{text}; backup: {backup}"
-        self.settings_write_failed.emit(text, write_id, mismatch)
+        if backup is not None and not isinstance(
+                e, (FlukeRejected, SetReadbackError, RecordingWouldStop, DsoError, ValueError, TypeError)):
+            log.exception("fluke settings write failed")
+        self.settings_write_failed.emit(_write_outcome(e), write_id, mismatch)
 
     def _ctrl_failure(self, e: Exception) -> None:
         if isinstance(e, Cancelled) or self._stopping.is_set():
@@ -1072,13 +1085,15 @@ class FlukeWorker(QObject):
             except Exception as exc:  # noqa: BLE001 - report clearly to the watch deck without killing thread
                 if isinstance(exc, Cancelled) or self._stopping.is_set():
                     raise
-                self._emit(self.reading_config_failed, slot_s, _explain(exc))
+                # a setup write like `set_settings`: what it left the meter with, and where its backup is
+                self._emit(self.reading_config_failed, slot_s, _write_outcome(exc))
                 if isinstance(exc, Preempted) or is_outage(exc) or str(exc).startswith(SLOT_STOPPING):
                     raise
                 return
             label = f"{src_s} · {meas_s}" if src_s else meas_s
             self._emit(self.settings, result.settings)
-            self._emit(self.reading_configured, slot_s, label, result.settings, str(result.backup))
+            backup = "" if result.backup is None else str(result.backup)      # "": nothing needed writing
+            self._emit(self.reading_configured, slot_s, label, result.settings, backup)
             if src_s and slot_s in ("R1", "R2"):
                 self._emit(self.reading_slots, {slot_s: (src_s, meas_s)})
             self._say_left_auto(result)
@@ -1087,7 +1102,8 @@ class FlukeWorker(QObject):
             except Exception:  # noqa: BLE001 - config succeeded; next poll will refresh readings
                 pass
 
-        self._run(act, name="configure_reading", busy=False)
+        # busy, as the meter's other actions are: the panel holds them for the ~10 s this setup write takes
+        self._run(act, name="configure_reading")
 
     def _say_left_auto(self, result) -> None:
         register = getattr(result, "left_auto", None)

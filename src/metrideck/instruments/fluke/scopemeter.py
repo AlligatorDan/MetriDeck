@@ -154,10 +154,11 @@ _SETUP_MAPS: dict[str | None, SetupMap] = {
 
 @dataclass(frozen=True)
 class SetResult:
-    """The decoded settings read back after `set_settings()`, and the backup file written before `PS`."""
+    """The decoded settings read back after `set_settings()`, and the backup file written before `PS`. A
+    `configure_reading` that found the meter already set as asked wrote and sent nothing: `backup` is None."""
 
     settings: dict[str, str]
-    backup: Path
+    backup: Path | None
     left_auto: int | None = None      # the register recalled to turn a 199C's AUTO off first, when one was
 
 
@@ -1420,6 +1421,10 @@ class FlukeScopeMeter:
             if way_out is not None:
                 edited_nodes[AUTO_NODE_199C] = AUTO_OFF_199C
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
+            if edited_raw == pre_block.raw:
+                # already set as asked (review finding 6): no backup to push an older one out, and no PS,
+                # which on a 199C is ten seconds of the meter's time
+                return SetResult(settings=setup_map.settings(pre_block.raw), backup=None)
             backup_path = self._write_backup(pre_block, backup_dir)
             phase = PHASE_BEFORE_PS
             present_nodes = pre_nodes              # what the meter has before the PS (a recalled setup, after AUTO)

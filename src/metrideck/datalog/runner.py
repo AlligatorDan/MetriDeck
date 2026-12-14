@@ -592,8 +592,11 @@ class LogRunner:
         every = self.definition.waveform_every
         periodic_instrument: str | None = None
         if every is not None and committed % every == 0:
+            # the first column instrument that can capture a waveform at all: an LCR meter column first in
+            # the run would otherwise turn every scheduled waveform into an error note (review finding 12)
             for instrument in self._columns:
-                if self.sources.get(instrument) is not None:
+                source = self.sources.get(instrument)
+                if source is not None and _source_is_capturable(source):
                     periodic_instrument = instrument
                     break
 

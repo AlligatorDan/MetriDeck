@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import socket
 import sys
 import threading
@@ -77,6 +78,24 @@ class OpenLcrLink(Protocol):
     ) -> list[str]: ...
 
     def close(self) -> None: ...
+
+
+def _bias_threshold(token: str | None) -> str | None:
+    """A `BIAS:FROM?` reply as the token `set_bias` takes (`1e-6` ... `1e-3`), matched by value when the meter
+    writes it another way (`0.0001`, `1.000e-04`); None when it matches none, so the threshold is left alone."""
+    if token is None:
+        return None
+    text = token.strip().lower()
+    if text in SUPPORTED_BIAS_THRESHOLDS:
+        return text
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    for allowed in SUPPORTED_BIAS_THRESHOLDS:
+        if math.isclose(value, float(allowed), rel_tol=1e-6):
+            return allowed
+    return None
 
 
 class SerialOpenLcrLink:
@@ -576,29 +595,54 @@ class OpenLCR:
         return self.config()
 
     def _restore_config(self, cfg: LcrConfig) -> None:
-        # Disable DC bias first so restoring 0.6 V AC level never triggers -221.
-        self._link.write("BIAS 0")
-        self._raise_if_error()
+        """Put back a configuration `config()` read. DC bias is switched off first, so restoring a 0.6 V AC
+        level never triggers -221, and is put back last. Every step is tried even when one is refused, so one
+        refusal does not leave the rest - bias included - as the run left them (review finding 8); the
+        refusals are raised together once all were tried. A `BIAS:FROM?` threshold in a form `set_bias` does
+        not take (only the simulator's form is known) is matched to a supported one by value, or left as the
+        meter has it, and bias itself is still put back."""
+        failures: list[str] = []
 
-        self.set_freq("AUTO" if cfg.freq_auto else cfg.freq_hz)
-        self.set_level("AUTO" if cfg.level_auto else cfg.level_v)
-        self.set_speed(cfg.speed)
-        self.set_func(cfg.func)
-        self.set_sec(cfg.sec)
-        self.set_circuit(cfg.circuit)
-        self.set_range(cfg.range_mode)
+        def step(what: str, fn: Callable[..., object], *args: object, **kwargs: object) -> None:
+            try:
+                fn(*args, **kwargs)
+            except (DsoError, ValueError) as exc:
+                failures.append(f"{what}: {exc}")
 
+        def bias_off() -> None:
+            self._link.write("BIAS 0")
+            self._raise_if_error()
+
+        step("bias off", bias_off)
+        step("frequency", self.set_freq, "AUTO" if cfg.freq_auto else cfg.freq_hz)
+        step("AC level", self.set_level, "AUTO" if cfg.level_auto else cfg.level_v)
+        step("speed", self.set_speed, cfg.speed)
+        step("function", self.set_func, cfg.func)
+        step("secondary", self.set_sec, cfg.sec)
+        step("circuit", self.set_circuit, cfg.circuit)
+        step("range", self.set_range, cfg.range_mode)
         bias_arg: bool | str = "AUTO" if cfg.bias_auto else cfg.bias
-        self.set_bias(bias_arg, bias_from=cfg.bias_from)
+        step("bias", self.set_bias, bias_arg, bias_from=_bias_threshold(cfg.bias_from))
+        if failures:
+            raise ProtocolError("OpenLCR settings were not all restored: " + "; ".join(failures))
 
     @contextlib.contextmanager
     def preserved(self) -> Iterator[OpenLCR]:
-        """Snapshot the initial `LcrConfig`, yield `self`, and restore it on exit."""
+        """Snapshot the initial `LcrConfig`, yield `self`, and restore it on exit. When the run itself failed,
+        its own error is what is raised: a restore that fails too is logged and named on that error as
+        `restore_failed`, never put in its place."""
         initial = self.config()
         try:
             yield self
-        finally:
-            self._restore_config(initial)
+        except BaseException as exc:
+            try:
+                self._restore_config(initial)
+            except Exception as restore_exc:  # noqa: BLE001 - the run's own error is the one to raise
+                log.warning("OpenLCR: restoring the settings after a failed run failed too: %s", restore_exc)
+                with contextlib.suppress(AttributeError):
+                    exc.restore_failed = str(restore_exc)  # type: ignore[attr-defined]
+            raise
+        self._restore_config(initial)
 
     def screenshot_bmp(self, timeout_s: float = 10.0) -> bytes:
         """Capture the meter screen as a 320x240 RGB565 BMP (`SCREEN?`)."""

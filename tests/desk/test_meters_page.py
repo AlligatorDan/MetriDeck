@@ -369,6 +369,48 @@ def test_custom_deck_add_remove_reorder_and_desk_config_persistence(qtbot, tmp_p
     assert restored.tiles() == [t1, t2, t3, t4]
 
 
+def test_custom_tiles_for_an_instrument_not_listed_yet_are_kept_saved_and_come_back(qtbot):
+    """Review finding 11: a service-only instrument's status can arrive after the deck has its list. Its
+    custom tiles are not dropped (and the loss saved); they wait out of sight in their place and come back."""
+    deck = MeterWatchDeck([FLUKE_123, OPENLCR])
+    qtbot.addWidget(deck)
+    deck.set_preset("custom")
+    for tile in list(deck.tiles()):
+        deck.remove_tile(tile)
+    t1, t2, t3 = (MeterTileConfig("fluke123", "A.main"), MeterTileConfig("openlcr", "primary"),
+                  MeterTileConfig("fluke123", "B.main"))
+    for t in (t1, t2, t3):
+        deck.add_tile(t)
+
+    deck.set_instruments([FLUKE_123])                  # the OpenLCR is not listed (yet)
+    assert deck.tiles() == [t1, t3]
+    assert len(deck.tile_widgets()) == 2
+    state = deck.export_state()
+    assert [MeterTileConfig.from_dict(d) for d in state["tiles"]] == [t1, t2, t3]
+    deck.save_layout("bench")                           # a layout saved meanwhile keeps it too
+    assert [MeterTileConfig.from_dict(d) for d in deck._saved_layouts["bench"]["tiles"]] == [t1, t2, t3]
+
+    deck.set_instruments([FLUKE_123, OPENLCR])         # it arrives: back in its place
+    assert deck.tiles() == [t1, t2, t3]
+
+    # Recalling a layout and loading a saved state park the same way; neither drops it
+    deck.set_instruments([FLUKE_123])
+    assert deck.recall_layout("bench")
+    assert deck.tiles() == [t1, t3]
+    restored = MeterWatchDeck([FLUKE_123])
+    qtbot.addWidget(restored)
+    restored.load_state(state)
+    assert restored.tiles() == [t1, t3]
+    restored.set_instruments([FLUKE_123, OPENLCR])
+    assert restored.tiles() == [t1, t2, t3]
+
+    # A preset is the deck's own choice of tiles: nothing stays parked behind it
+    deck.set_preset("overview")
+    deck.set_instruments([FLUKE_123, OPENLCR])
+    assert all(t.instrument in ("fluke123", "openlcr", HANTEK.id) for t in deck.tiles())
+    assert deck._parked_tiles == []
+
+
 def test_deck_adjustable_columns_rearrange_grid_positions(qtbot):
     deck = MeterWatchDeck([FLUKE_123, FLUKE_199C, OPENLCR])
     qtbot.addWidget(deck)
