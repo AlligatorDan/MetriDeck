@@ -403,17 +403,17 @@ def test_deck_collapse_and_expand(qtbot):
 
     assert not deck.is_collapsed()
     assert not deck._grid_scroll.isHidden()
-    assert deck.collapse_button.text() == "Hide deck"
+    assert deck.collapse_button.text() == "Hide Tiles"
 
     deck.collapse_button.click()
     assert deck.is_collapsed()
     assert deck._grid_scroll.isHidden()
-    assert deck.collapse_button.text() == "Show deck"
+    assert deck.collapse_button.text() == "Show Tiles"
 
     deck.collapse_button.click()
     assert not deck.is_collapsed()
     assert not deck._grid_scroll.isHidden()
-    assert deck.collapse_button.text() == "Hide deck"
+    assert deck.collapse_button.text() == "Hide Tiles"
 
 
 # ---- MetersPage integration, live readings, selection, Live All, zero Hantek duplication ---------

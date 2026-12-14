@@ -561,7 +561,7 @@ class MainWindow(QMainWindow):
         self.meters_page.update_hantek_capture(cap, settings)
 
     def _show_hantek(self) -> None:
-        """Jump from a Hantek watch-deck tile in Meters to Waveforms -> Hantek DSO2D15."""
+        """Jump from the Hantek view's "Open in Waveforms" in Meters to Waveforms -> Hantek DSO2D15 (its controls)."""
         self.tabs.setCurrentWidget(self.instruments_page)
         self.instruments_page.select(HANTEK.id)
 

@@ -61,6 +61,7 @@ Fluke 123 / 199C / 190 Series II ScopeMeters are handheld instruments that bridg
 * **Single Home:** When Phase 2 introduces **Meters**, every `FlukePanel` migrates completely out of **Capture** (renamed/narrowed to **Waveforms**) into **Meters**.
 * **No Feature Loss:** Inside **Meters**, `FlukePanel` retains all existing ScopeMeter capabilities—live readings, setup editor, device memory recall, screen dumps, waveform capture, min/max envelope capture, and TrendPlot download—emitting the exact same `CaptureRecord` (`.npz` + `.json` sidecar) and log files into **Log**, **Analyse**, **Library**, and **Report**.
 * **Zero Overlap:** **Waveforms** contains zero Fluke panels or meter controls; **Meters** contains zero bench oscilloscope (`CaptureTab`) controls.
+* **Read-only Hantek monitor (2026-12-13):** when Hantek measurement tiles are on the watch deck, selecting one shows `HantekMeterPanel` in the **Meters** workbench: a Meter view of every scalar measurement per channel and a Waveform view of the same live frame. It owns no worker and sends the scope nothing (it shows the frames **Live All** already streams for those tiles); capture, save, Live and settings stay on the Hantek's page in **Waveforms**, which its **Open in Waveforms** button opens. The invariant above therefore still holds: no `CaptureTab` control exists in **Meters**.
 
 ---
 

@@ -509,11 +509,14 @@ def test_hantek_watch_deck_tiles_live_all_and_saved_layouts(qtbot, tmp_path):
         assert "25 %" in by_key["ch1.duty"].value_label.text()
         assert "1 kHz" in by_key["ch1.freq"].value_label.text()
 
-        # Clicking a Hantek tile requests switching to Waveforms -> Hantek (no duplicate panel in Meters)
+        # Clicking a Hantek tile shows the Hantek's own view below the deck; it no longer jumps to Waveforms
         scope_clicks: list[bool] = []
         page.scope_selected.connect(lambda: scope_clicks.append(True))
         by_key["ch1.vrms"].activated.emit(HANTEK.id)
-        assert scope_clicks == [True]
+        assert scope_clicks == []
+        assert page.current() == HANTEK.id
+        assert page.stack.currentWidget() is page.hantek_panel
+        assert HANTEK.id not in page.panels
 
         # Live All toggles Hantek live polling on/off alongside meters when Hantek tiles are present
         scope_live_events: list[bool] = []
@@ -733,7 +736,9 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
     from metrideck.desk.meter_deck import MeterTileConfig, validate_deck_tiles
     from metrideck.desk.meters_page import MetersPage
     from metrideck.instruments.fluke.codec import edit_setup
+    from metrideck.instruments.fluke.setup_map_123 import decode_settings as decode_123
     from metrideck.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, decode_reading_slots_199c
+    from metrideck.instruments.fluke.setup_map_199c import decode_settings as decode_199c
     from metrideck.instruments.fluke.sim123 import fake_link as fake_link_123
 
     cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
@@ -782,7 +787,9 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
         # 2. Fluke 123: selecting 'Hz' on tile auto-configures the real FlukeWorker & simulated Fluke 123
         f123_tile = next(w for w in page.deck.tile_widgets() if w.config.instrument == "fluke123")
         page.deck.update_tile(f123_tile.config, reading="A.main", measurement="Hz")
-        until(qtbot, lambda: meter123.settings().get("A reading") == "Hz", timeout=10000)
+        # The meters' state is read from the simulators' stored setups, never by a query from this thread:
+        # each link belongs to its worker's thread, and a second caller on it collides with the worker's job.
+        until(qtbot, lambda: decode_123(link123._port.setup).get("A reading") == "Hz", timeout=10000)
         f123_after = next(w for w in page.deck.tile_widgets() if w.config.instrument == "fluke123")
         assert "Hz" in f123_after.reading_button.text()
 
@@ -797,8 +804,8 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
         second_123 = [t for t in page.deck.tiles() if t.instrument == "fluke123"][1]
         page.deck.update_tile(second_123, reading="B.main", measurement="V DC")
         assert page.deck.has_conflict_for("fluke123") is False
-        until(qtbot, lambda: meter123.settings().get("B reading") == "V DC" and meter123.settings().get("B") == "on",
-              timeout=10000)
+        until(qtbot, lambda: decode_123(link123._port.setup).get("B reading") == "V DC"
+              and decode_123(link123._port.setup).get("B") == "on", timeout=10000)
 
         # 4. Fluke 199C with AUTO on refuses cleanly and surfaces AUTO_BLOCKER_MESSAGE in deck notice banner
         f199_tile = next(w for w in page.deck.tile_widgets() if w.config.instrument == "fluke199c")
@@ -810,8 +817,8 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
         link199._port.setup = edit_setup(link199._port.setup, {115: b"\x00", 20: b"\x00\x00"})
         f199_cur = next(t for t in page.deck.tiles() if t.instrument == "fluke199c")
         page.deck.update_tile(f199_cur, reading="R2", measurement="B · V AC")
-        until(qtbot, lambda: decode_reading_slots_199c(meter199.setup().raw)["R2"] == ("B", "V AC"), timeout=10000)
-        assert meter199.settings().get("B") == "on"
+        until(qtbot, lambda: decode_reading_slots_199c(link199._port.setup)["R2"] == ("B", "V AC"), timeout=10000)
+        assert decode_199c(link199._port.setup).get("B") == "on"
 
         # 6. Fluke 199C >2 simultaneous measurements conflict is validated clearly
         msgs, bad = validate_deck_tiles(
@@ -827,3 +834,170 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
         assert any("at most 2 simultaneous reading slots" in m for m in msgs)
     finally:
         page.shutdown()
+
+
+# ---- Meters tab follow-ups: 123 units, Hantek view, OpenLCR squash, Hide Tiles --------------------------
+
+def _meters_page_with(qtbot, tmp_path, make_fluke):
+    from metrideck.desk.meters_page import MetersPage
+
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    page = MetersPage(
+        Library(cfg.captures_dir),
+        cfg,
+        make_fluke,
+        lambda c: OpenLcrWorker(c, connect_fn=lambda: OpenLCR(FakeLCRLink())).start(),
+        logs_dir=cfg.logs_dir,
+    )
+    qtbot.addWidget(page)
+    return page, cfg
+
+
+def test_fluke123_live_poll_reads_its_setup_so_tiles_and_cards_show_units(qtbot, tmp_path, monkeypatch):
+    """A 123's `QM` readings are bare numbers; their unit is the function its setup names. Live polling (the
+    Meters tab starts it on entry, with no Refresh ever pressed) reads that setup on its first tick, so every
+    tile and channel card shows its unit and active function from the first value - and re-reads it while
+    polling, so a function changed on the meter's own keys changes the unit too."""
+    from metrideck.desk import fluke_worker as fluke_worker_mod
+    from metrideck.instruments.fluke.codec import edit_setup
+    from metrideck.instruments.fluke.sim123 import fake_link as fake_link_123
+
+    monkeypatch.setattr(fluke_worker_mod, "POLL_SETTINGS_REFRESH_S", 0.3)
+    link = fake_link_123()                 # sim: A and B on, both reading "V AC" (0.361 V and 2.452 V)
+    meter = FlukeScopeMeter(link)
+    page, cfg = _meters_page_with(
+        qtbot, tmp_path,
+        lambda c: FlukeWorker(c, captures_dir=tmp_path / "caps", connect=lambda *a, **kw: meter).start(),
+    )
+    try:
+        page.set_instruments([InstrumentConfig("fluke123", "fluke123", "COM8")])
+        page.deck.set_preset("all_channels")
+        page.show()
+        page.on_tab_entered()
+
+        def tile(reading: str):
+            return next(w for w in page.deck.tile_widgets() if w.config.reading == reading)
+
+        until(qtbot, lambda: tile("A.main").value_label.text() == "361 mV"
+              and tile("B.main").value_label.text() == "2.452 V", timeout=10000)
+        assert "V AC" in tile("A.main").reading_button.text()
+        assert "361 mV" in tile("A.main").stats_label.text()
+        card = page.panels["fluke123"]._meter_cards["A"]
+        assert card["value"].text() == "0.361 V"
+        assert "not read yet" not in page.panels["fluke123"].identity_label.text()
+        assert card["header"].text() == "Channel A · V AC"
+
+        # The function changes on the meter itself (node 12: V AC -> Hz): the next setup read moves the unit
+        link._port.setup = edit_setup(link._port.setup, {12: bytes.fromhex("0b0a01020101")})
+        until(qtbot, lambda: tile("A.main").value_label.text() == "361 mHz", timeout=10000)
+        assert "Hz" in tile("A.main").reading_button.text()
+        assert tile("B.main").value_label.text() == "2.452 V"
+    finally:
+        page.shutdown()
+
+
+def test_hantek_tile_shows_its_meter_and_waveform_view_in_the_meters_workbench(qtbot, tmp_path):
+    """Selecting a Hantek tile opens the Hantek's own Meter view below the deck (every measurement of each
+    channel, the clicked one large), with a Waveform view / Meter view toggle like a ScopeMeter's; it does not
+    jump to Waveforms. "Open in Waveforms" still does, and the view follows the Hantek tiles."""
+    from metrideck.desk.meter_deck import MeterTileConfig
+    from .test_fluke_panel import StubFlukeWorker
+
+    page, _cfg = _meters_page_with(qtbot, tmp_path, lambda c: StubFlukeWorker(c.id))
+    try:
+        page.set_instruments([InstrumentConfig("fluke123", "fluke123", "COM8")])
+        page.deck.set_preset("custom")
+        page.deck.add_tile(MeterTileConfig(HANTEK.id, "ch1.vrms"))
+        page.deck.add_tile(MeterTileConfig(HANTEK.id, "ch1.duty"))
+        page.show()
+        assert HANTEK.id in page._meter_buttons            # the Hantek gets a pill beside the meters
+        assert page.current() == "fluke123"
+
+        t = np.arange(4000) / 1e6
+        sq = np.where((t * 1000.0) % 1.0 < 0.25, 4.0, 0.0)
+        page.update_hantek_capture(Capture({1: Trace(1, sq, 1e6, 2.0, 0.0)}, triggered=True),
+                                   {":TIMebase:SCALe": "500e-6"})
+
+        jumps: list[bool] = []
+        page.scope_selected.connect(lambda: jumps.append(True))
+        duty_tile = next(w for w in page.deck.tile_widgets() if w.config.reading == "ch1.duty")
+        qtbot.mouseClick(duty_tile, Qt.LeftButton)
+        assert jumps == []
+        assert page.current() == HANTEK.id
+        panel = page.hantek_panel
+        assert page.stack.currentWidget() is panel
+        assert page._meter_buttons[HANTEK.id].isChecked()
+
+        ch1, ch2 = panel.cards[1], panel.cards[2]
+        assert ch1.header.text() == "CH1 · Duty"
+        assert ch1.value.text() == "25 %"
+        assert ch1.cells["vrms"].text() == "2 V"
+        assert ch1.cells["vpp"].text() == "4 V"
+        assert ch1.cells["freq"].text() == "1 kHz"
+        assert ch1.badge.text() == "2 V/div"
+        assert ch2.badge.text() == "OFF" and ch2.value.text() == "–"
+        assert "500 µs/div" in panel.info_label.text()
+
+        # Meter view <-> Waveform view, the button naming the view it switches to
+        assert panel.waveform_view_button.text() == "Waveform view"
+        assert page.visible_plot() is None
+        panel.waveform_view_button.click()
+        assert panel.waveform_view_button.text() == "Meter view"
+        assert panel.view.isVisible() and not panel.meter_view.isVisible()
+        assert page.visible_plot() is panel.view
+        assert 1 in panel.view._traces
+        panel.waveform_view_button.click()
+        assert panel.waveform_view_button.text() == "Waveform view"
+        assert panel.meter_view.isVisible() and not panel.view.isVisible()
+
+        # The scope's own controls stay in Waveforms: one button goes there
+        panel.open_button.click()
+        assert jumps == [True]
+
+        # No Hantek tiles left: its pill goes and the workbench returns to the first meter
+        for tile_cfg in [t for t in page.deck.tiles() if t.instrument == HANTEK.id]:
+            page.deck.remove_tile(tile_cfg)
+        assert HANTEK.id not in page._meter_buttons
+        assert page.current() == "fluke123"
+    finally:
+        page.shutdown()
+
+
+def test_openlcr_columns_scroll_instead_of_squashing_when_the_workbench_is_short(qtbot, tmp_path):
+    """The Meters workbench can be dragged short; the OpenLCR panel's Live Readout and Meter Settings keep
+    their full height inside a scrolling column rather than being compressed into overlapping rows."""
+    from PySide6.QtWidgets import QGroupBox, QWidget
+
+    cfg = InstrumentConfig("openlcr", "openlcr", "COM7")
+    worker = OpenLcrWorker(cfg, connect_fn=lambda: OpenLCR(FakeLCRLink())).start()
+    host = QWidget()
+    qtbot.addWidget(host)
+    panel = OpenLcrPanel(cfg, Library(tmp_path / "caps"), worker, parent=host)
+    try:
+        host.resize(1200, 200)
+        panel.setGeometry(0, 0, 1200, 200)     # shorter than the controls column needs (as the splitter allows)
+        host.show()
+        qtbot.waitExposed(host)
+        groups = {g.title(): g for g in panel.findChildren(QGroupBox)}
+        for title in ("Live Readout", "Meter Settings"):
+            group = groups[title]
+            assert group.height() >= group.minimumSizeHint().height(), title
+        assert panel.controls_scroll.verticalScrollBar().maximum() > 0
+        for combo in (panel.freq_combo, panel.bias_combo):
+            assert combo.height() >= combo.minimumSizeHint().height()
+    finally:
+        worker.shutdown(5.0)
+        panel.shutdown()
+
+
+def test_deck_collapse_button_says_hide_and_show_tiles(qtbot):
+    from metrideck.desk.meter_deck import MeterWatchDeck
+
+    deck = MeterWatchDeck()
+    qtbot.addWidget(deck)
+    assert deck.collapse_button.text() == "Hide Tiles"
+    deck.collapse_button.click()
+    assert deck.collapse_button.text() == "Show Tiles"
+    deck.collapse_button.click()
+    assert deck.collapse_button.text() == "Hide Tiles"

@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +31,11 @@ from .worker import Cancelled, ScopeWorker, is_outage
 log = logging.getLogger("metrideck.desk")
 
 POLL_MIN_MS = 50                     # a readings poll may not spin
+# While a readings poll runs, how often a meter whose readings carry no unit of their own re-reads the setup that
+# names them (a 123: `QM <no>` is a bare number, and the function - V DC, Hz, duty... - is node 12 / 22 of its
+# setup). The first tick of every poll reads it for any model with a decoded setup, so the watch deck knows the
+# units and active functions from the start; the repeat catches a function changed on the meter's own keys.
+POLL_SETTINGS_REFRESH_S = 20.0
 
 # What the panel shows instead of readings while a 199C's TrendPlot records: its `QM` would end the recording
 # (`FlukeProfile.queries_stop_recording`), so the numbers wait for the recording to stop, or for a download the
@@ -320,6 +326,11 @@ class FlukeWorker(QObject):
         self._poll_timer: QTimer | None = None
         self._polling = False
         self._poll_interval_ms = POLL_MIN_MS
+        # when the next poll tick also reads the setup (monotonic seconds; None: never during this poll)
+        self._poll_settings_next: float | None = None
+        self._poll_identity_due = False      # the first tick of a poll says what meter it is (cached: no traffic)
+        # a 123's readings are bare numbers whose unit is the function its setup names
+        self._units_from_setup = self._profile is not None and self._profile.setup_map == "123"
 
     # ---- thread ----------------------------------------------------------------------
     def start(self) -> "FlukeWorker":
@@ -1126,6 +1137,10 @@ class FlukeWorker(QObject):
         was_polling = self._polling
         self._poll_interval_ms = max(POLL_MIN_MS, int(float(interval_s) * 1000))
         self._polling = True
+        if not was_polling:
+            self._poll_identity_due = True
+            if self.model.decodable_setup:
+                self._poll_settings_next = 0.0    # the first tick reads the setup too: units and functions
         if self._poll_timer is not None:
             if not was_polling:
                 self._poll_timer.stop()
@@ -1145,11 +1160,37 @@ class FlukeWorker(QObject):
             return
         try:
             def act() -> None:
-                self._read_numbers(self._ensure())
+                meter = self._ensure()
+                if self._poll_identity_due:
+                    self._poll_identity_due = False
+                    self._emit(self.identity, meter.identity)
+                if self._poll_settings_due():
+                    self._poll_settings(meter)
+                self._read_numbers(meter)
             self._run(act, busy=False)
         finally:
             if self._polling and not self._stopping.is_set() and not self._cleaned and self._poll_timer is not None:
                 self._poll_timer.start(self._poll_interval_ms)
+
+    def _poll_settings_due(self) -> bool:
+        """Whether this poll tick reads the setup as well: the first tick of a poll (any model with a decoded
+        setup), then every `POLL_SETTINGS_REFRESH_S` for a model whose readings take their unit from it."""
+        due_at = self._poll_settings_next
+        if due_at is None or time.monotonic() < due_at:
+            return False
+        self._poll_settings_next = (time.monotonic() + POLL_SETTINGS_REFRESH_S) if self._units_from_setup else None
+        return True
+
+    def _poll_settings(self, meter) -> None:
+        """The setup read of a poll tick. A meter that refuses or garbles this one read still has its numbers read
+        on the same tick (they are what the poll is for), and the setup is asked again on the next due tick; a lost
+        connection or a takeover goes to the job's own failure handling, as any read does."""
+        try:
+            self._read_settings(meter)
+        except (FlukeRejected, ProtocolError) as e:
+            log.warning("%s: setup read while polling failed: %s", self.instrument_id, e)
+            if self._poll_settings_next is None:
+                self._poll_settings_next = time.monotonic() + POLL_SETTINGS_REFRESH_S
 
     # ---- the meter another program is holding -------------------------------------------
     def _do_ask_release(self) -> None:

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
@@ -60,6 +61,7 @@ _UNIT_CHOICES = ("Ohm", "F", "H", "V", "A")
 _BATCH_PARAM_CHOICES = ("AUTO", "C", "L", "R", "Z")
 _CONTROLS_MIN_W = 290
 _CONTROLS_MAX_W = 350
+_SWEEP_PLOT_MIN_H = 150
 
 
 def _fmt_value(value: float | None, unit: str = "") -> str:
@@ -74,6 +76,21 @@ def _fmt_num(value: float | None) -> str:
     if value is None or not math.isfinite(value):
         return "–"
     return f"{value:.5g}"
+
+
+def _column_scroll(widget: QWidget, *, horizontal: bool = True) -> QScrollArea:
+    """One workbench column that scrolls instead of being squashed. The Meters tab's workbench can be dragged
+    short (its stack ignores its panels' minimum heights so the watch deck above can grow), and a plain layout
+    then compresses group boxes below their contents - overlapping labels and flattened combo boxes. Inside a
+    scroll area each column keeps its natural minimum height and scrolls; when there is room it still fills
+    the column (the widget is resizable), so plots and tables grow as before."""
+    scroll = QScrollArea()
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if horizontal else Qt.ScrollBarAlwaysOff)
+    scroll.setWidget(widget)
+    return scroll
 
 
 def _verdict_colours(verdict: str, dark: bool) -> tuple[str, str]:
@@ -123,8 +140,7 @@ class OpenLcrPanel(QWidget):
 
         # ---- Left column: Controls & Live Readout -----------------------------------------
         left_box = QWidget()
-        left_box.setMinimumWidth(_CONTROLS_MIN_W)
-        left_box.setMaximumWidth(_CONTROLS_MAX_W)
+        left_box.setMinimumWidth(_CONTROLS_MIN_W)     # its maximum is its scroll area's (below)
         left_layout = QVBoxLayout(left_box)
         left_layout.setContentsMargins(4, 4, 4, 4)
         left_layout.setSpacing(8)
@@ -274,7 +290,7 @@ class OpenLcrPanel(QWidget):
         self.sweep_plot.showGrid(x=True, y=True, alpha=0.25)
         self.sweep_plot.setLabel("bottom", "Frequency", units="Hz")
         self.sweep_plot.setLabel("left", "Primary")
-        self.sweep_plot.setMinimumHeight(200)
+        self.sweep_plot.setMinimumHeight(_SWEEP_PLOT_MIN_H)
         self._sweep_legend = self.sweep_plot.addLegend()
         self._primary_curve = self.sweep_plot.plot(
             [], [], name="Primary", pen=pg.mkPen("#f2c744", width=2), symbol="o", symbolSize=7
@@ -373,12 +389,21 @@ class OpenLcrPanel(QWidget):
         right_layout.addWidget(self.batch_table, 1)
 
         # ---- Assemble 3-column workbench --------------------------------------------------
+        # Each column scrolls on its own rather than being squashed when the workbench is short (see
+        # `_column_scroll`). The controls column keeps its fixed width band, plus room for its scrollbar.
+        self.controls_scroll = _column_scroll(left_box, horizontal=False)
+        sb_w = self.controls_scroll.verticalScrollBar().sizeHint().width()
+        self.controls_scroll.setMinimumWidth(_CONTROLS_MIN_W + sb_w)
+        self.controls_scroll.setMaximumWidth(_CONTROLS_MAX_W + sb_w)
+        self.sweep_scroll = _column_scroll(center_group)
+        self.batch_scroll = _column_scroll(right_group)
+
         root = QHBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(8)
-        root.addWidget(left_box, 0)
-        root.addWidget(center_group, 1)
-        root.addWidget(right_group, 1)
+        root.addWidget(self.controls_scroll, 0)
+        root.addWidget(self.sweep_scroll, 1)
+        root.addWidget(self.batch_scroll, 1)
 
         # ---- Connect worker signals -------------------------------------------------------
         worker.reading_ready.connect(self._on_reading_ready)

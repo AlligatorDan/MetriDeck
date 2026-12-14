@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QForm
 
 from ..instruments.fluke.scopemeter import HELD_MESSAGE, level_origin, writable_choices, writable_grid
 from ..instruments.fluke.profiles import PROFILES
-from ..instruments.fluke.setup_map_123 import active_channels
+from ..instruments.fluke.setup_map_123 import READING_UNITS_123, active_channels
 from ..instruments.fluke.units import _VOLT_UNITS, _eng
 from ..instruments.fluke.writable import format_divs, parse_unit_value
 from ..instruments.models import MODELS
@@ -67,9 +67,10 @@ def _number(value: float | None) -> str:
     return MISSING if value is None else f"{value:g}"
 
 
-def _reading(value: float | None, at: float | None) -> str:
-    """A reading, with the time the meter took it when it keeps one (TrendPlot max, avg and min)."""
-    text = reading_text(value, None)
+def _reading(value: float | None, at: float | None, unit: str | None = None) -> str:
+    """A reading, in its unit when known, with the time the meter took it when it keeps one (TrendPlot max, avg
+    and min)."""
+    text = reading_text(value, unit)
     return text if at is None or value is None else f"{text} (at {_number(at)} s)"
 
 
@@ -683,14 +684,17 @@ class FlukePanel(QWidget):
                 stats.setText("")
                 stats.hide()
             else:
-                hdr.setText(f"Channel {key}")
-                val.setText(_reading(self._readings.get(f"{key}.main"), None))
+                unit = self._channel_unit(key)
+                function = self._settings.get(f"{key} reading", "")
+                shown_function = function if function and not function.startswith("unknown") else ""
+                hdr.setText(f"Channel {key} · {shown_function}" if shown_function else f"Channel {key}")
+                val.setText(_reading(self._readings.get(f"{key}.main"), None, unit))
                 sub_txt = _reading(self._readings.get(f"{key}.sub"), None)
                 sub.setText(f"Sub: {sub_txt}" if sub_txt != MISSING else "")
                 sub.setVisible(sub_txt != MISSING)
-                mn = _reading(self._readings.get(f"{key}.min"), self._readings.get(f"{key}.min_time"))
-                av = _reading(self._readings.get(f"{key}.avg"), self._readings.get(f"{key}.avg_time"))
-                mx = _reading(self._readings.get(f"{key}.max"), self._readings.get(f"{key}.max_time"))
+                mn = _reading(self._readings.get(f"{key}.min"), self._readings.get(f"{key}.min_time"), unit)
+                av = _reading(self._readings.get(f"{key}.avg"), self._readings.get(f"{key}.avg_time"), unit)
+                mx = _reading(self._readings.get(f"{key}.max"), self._readings.get(f"{key}.max_time"), unit)
                 stats.setText(f"Min {mn}   ·   Avg {av}   ·   Max {mx}")
                 stats.show()
 
@@ -701,6 +705,14 @@ class FlukePanel(QWidget):
         self._meter_summary_label.setText("  ·  ".join(bit for bit in summary_bits if bit))
         self._meter_summary_label.setStyleSheet(f"color: {fg};")
         self._meter_hint_label.setStyleSheet(f"color: {muted};")
+
+    def _channel_unit(self, channel: str) -> str | None:
+        """The unit of a 123-style input's main reading (and its TrendPlot max/avg/min): the function its decoded
+        setup names (`A reading` / `B reading`). None until the setup has been read, for a function the bench
+        never decoded ("unknown (..)"), and for a unitless one (crest factor) - never a guess."""
+        if self._profile is None or self._profile.setup_map != "123":
+            return None
+        return READING_UNITS_123.get(self._settings.get(f"{channel} reading", "")) or None
 
     def _fit_readings_height(self) -> None:
         """Show the header and every reading row without a vertical scrollbar."""
@@ -1251,7 +1263,9 @@ class FlukePanel(QWidget):
             for row, (_label, key) in enumerate(self._reading_rows):
                 for column, channel in enumerate(("A", "B"), start=1):
                     name = f"{channel}.{key}"
-                    text = _reading(self._readings.get(name), self._readings.get(f"{channel}.{TIMED.get(key, '')}"))
+                    unit = self._channel_unit(channel) if key in ("main", "max", "avg", "min") else None
+                    text = _reading(self._readings.get(name), self._readings.get(f"{channel}.{TIMED.get(key, '')}"),
+                                    unit)
                     item = self.readings_table.item(row, column) or QTableWidgetItem()
                     item.setText(text)
                     self.readings_table.setItem(row, column, item)

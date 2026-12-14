@@ -523,7 +523,7 @@ metrideck -i fluke190 fluke capture AB --csv ab.csv
 
 ### In the desktop app
 
-Bench instruments are split across two dedicated top-level tabs: **Waveforms** holds bench oscilloscopes (`Hantek`), the bench-wide **All instruments** view, and **+ Add instrument…**; **Meters** holds configured Fluke ScopeMeters and `OpenLCR` meters beneath a configurable live watch deck (presets, adjustable columns, custom tiles, rolling sparklines, **Live All**, and **Hide deck**). Selecting a tile or meter pill switches the workbench below.
+Bench instruments are split across two dedicated top-level tabs: **Waveforms** holds bench oscilloscopes (`Hantek`), the bench-wide **All instruments** view, and **+ Add instrument…**; **Meters** holds configured Fluke ScopeMeters and `OpenLCR` meters beneath a configurable live watch deck (presets, adjustable columns, custom tiles, rolling sparklines, **Live All**, and **Hide Tiles** / **Show Tiles**). Selecting a tile or meter pill switches the workbench below; a Hantek measurement tile opens a read-only Hantek view there (every scalar measurement of CH1 and CH2 in a Meter view, or the live frame in a Waveform view), with **Open in Waveforms** for the scope's own capture and settings controls.
 
 ![The Meters tab with the configurable live watch deck and Fluke 123 panel (demo mode)](docs/images/metrideck-demo-instruments.png)
 

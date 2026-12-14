@@ -31,9 +31,10 @@ from . import colours
 from .add_instrument import AddInstrumentDialog
 from .config import DeskConfig
 from .fluke_panel import FlukePanel
+from .hantek_meter_panel import HantekMeterPanel
 from .library import Library
 from .meter_deck import MeterTileConfig, MeterWatchDeck
-from .status import StatusView, instrument_view, is_me
+from .status import StatusView, instrument_view, is_me, view as scope_status_view
 
 log = logging.getLogger(__name__)
 
@@ -163,6 +164,13 @@ class MetersPage(QWidget):
         self.empty_widget.setWordWrap(True)
         self.empty_widget.setStyleSheet(colours.style("muted", self._dark))
         self.stack.addWidget(self.empty_widget)
+        # The Hantek's Meter / Waveform view (a monitor of the frames Live All streams for its tiles; the
+        # scope's controls stay in Waveforms, ADR-001). Never one of `panels`: those are the meters this page
+        # owns a worker for, and the bench, Capture all and shutdown go through them.
+        self.hantek_panel = HantekMeterPanel(self)
+        self.hantek_panel.apply_theme(self._dark)
+        self.hantek_panel.open_waveforms_requested.connect(self.scope_selected)
+        self.stack.addWidget(self.hantek_panel)
 
         self._workbench_pane = QWidget(self)
         self._workbench_pane.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
@@ -189,6 +197,7 @@ class MetersPage(QWidget):
         root.addWidget(self.splitter, 1)
 
         self.deck.instrument_selected.connect(self._on_deck_instrument_selected)
+        self.deck.tile_selected.connect(self._on_deck_tile_selected)
         self.deck.live_all_toggled.connect(self._on_live_all_toggled)
         self.deck.add_meter_requested.connect(self.add_requested)
         self.deck.capture_all_requested.connect(self.capture_all_requested)
@@ -231,6 +240,8 @@ class MetersPage(QWidget):
         return ident
 
     def visible_plot(self):
+        if self._selected == HANTEK.id:
+            return self.hantek_panel.view if self.hantek_panel.is_waveform_visible() else None
         panel = self.panels.get(self._selected) if self._selected is not None else None
         return getattr(panel, "view", None) if panel is not None else None
 
@@ -241,19 +252,38 @@ class MetersPage(QWidget):
         )
 
     def _on_deck_instrument_selected(self, ident: str) -> None:
-        if ident == HANTEK.id:
-            self.scope_selected.emit()
-            return
         self.select(ident)
 
+    def _on_deck_tile_selected(self, tile: MeterTileConfig) -> None:
+        if tile.instrument == HANTEK.id:
+            self.hantek_panel.set_focus(tile.reading)
+
     def update_hantek_capture(self, capture: object, settings: dict | None = None) -> None:
-        """Feed a Hantek oscilloscope capture into any Hantek scalar watch-deck tiles."""
+        """Feed a Hantek oscilloscope capture into any Hantek scalar watch-deck tiles and the Hantek view."""
         self._last_hantek = (capture, dict(settings) if isinstance(settings, dict) else settings)
         self.deck.update_hantek_capture(capture, settings)
+        self.hantek_panel.update_capture(capture, settings)
+
+    def hantek_on_deck(self) -> bool:
+        """Whether any watch tile reads the Hantek: then it has a view (and a pill) in this tab's workbench."""
+        return any(tile.instrument == HANTEK.id for tile in self.deck.tiles())
+
+    def _show_hantek_panel(self) -> None:
+        self._selected = HANTEK.id
+        self.stack.setCurrentWidget(self.hantek_panel)
+        self.deck.set_active_instrument(HANTEK.id)
+        self._sync_meter_bar()
+        self.selected.emit(HANTEK.id)
 
     def select(self, ident: str) -> None:
+        if ident == HANTEK.id and self.hantek_on_deck():
+            self._show_hantek_panel()
+            return
         panel = self.panels.get(ident)
         if panel is None:
+            if not self._ordered and self.hantek_on_deck():
+                self._show_hantek_panel()
+                return
             if not self._ordered:
                 self._selected = None
                 self.stack.setCurrentWidget(self.empty_widget)
@@ -336,8 +366,14 @@ class MetersPage(QWidget):
             self._sync_meter_bar()
             if self._selected in stale:
                 self.selected.emit(self._selected)
+        elif self._selected == HANTEK.id and self.hantek_on_deck():
+            self.stack.setCurrentWidget(self.hantek_panel)
+            self.deck.set_active_instrument(HANTEK.id)
+            self._sync_meter_bar()
         elif self._ordered:
             self.select(self._ordered[0])
+        elif self.hantek_on_deck():
+            self._show_hantek_panel()
         else:
             self._selected = None
             self.stack.setCurrentWidget(self.empty_widget)
@@ -722,6 +758,7 @@ class MetersPage(QWidget):
         if self._polling_scope:
             self._polling_scope = False
             self.scope_live_requested.emit(False)
+        self.hantek_panel.set_live(False)
 
     def _on_live_all_toggled(self, checked: bool) -> None:
         if checked:
@@ -748,6 +785,7 @@ class MetersPage(QWidget):
         elif not want_scope and self._polling_scope:
             self._polling_scope = False
             self.scope_live_requested.emit(False)
+        self.hantek_panel.set_live(self._polling_scope)
         for ident, panel in self.panels.items():
             cfg = self._configs.get(ident)
             should_poll = ident in targets and not self._held_by_other(ident)
@@ -805,17 +843,21 @@ class MetersPage(QWidget):
             btn.deleteLater()
         self._meter_buttons.clear()
 
-        for pos, ident in enumerate(self._ordered):
+        pills: list[tuple[str, str]] = []
+        for ident in self._ordered:
             config = self._configs[ident]
             desc = MODELS[config.model]
-            text = f"{desc.display_name} · {config.port}" if config.port else desc.display_name
+            pills.append((ident, f"{desc.display_name} · {config.port}" if config.port else desc.display_name))
+        if self.hantek_on_deck():
+            pills.append((HANTEK.id, f"{MODELS[HANTEK.model].display_name} · USB"))
+        for pos, (ident, text) in enumerate(pills):
             btn = QPushButton(text, self._meter_bar)
             btn.setCheckable(True)
             btn.clicked.connect(lambda _=False, i=ident: self.select(i))
             self._meter_buttons[ident] = btn
             self._meter_bar_layout.insertWidget(pos, btn)
 
-        self._meter_bar.setVisible(bool(self._ordered))
+        self._meter_bar.setVisible(bool(self._meter_buttons))
         self._paint_meter_bar()
 
     def _sync_meter_bar(self) -> None:
@@ -826,9 +868,9 @@ class MetersPage(QWidget):
 
     def _paint_meter_bar(self) -> None:
         for ident, btn in self._meter_buttons.items():
-            config = self._configs.get(ident)
+            config = HANTEK if ident == HANTEK.id else self._configs.get(ident)
             desc = MODELS.get(config.model) if config is not None else None
-            sv = self._views.get(ident)
+            sv = scope_status_view(self._service, self._me_pid) if ident == HANTEK.id else self._views.get(ident)
             color = sv.color if sv is not None else ("green" if self._service is None else "red")
             btn.setIcon(QIcon(_dot_pixmap(color, self._dark)))
 
@@ -940,8 +982,19 @@ class MetersPage(QWidget):
             log.warning("could not save meter deck layout: %s", exc)
         if not self._applying_splitter and self.deck.saved_height() is None:
             self._apply_deck_splitter_height()
+        self._sync_hantek_view()
         if self._live_all:
             self._apply_live_all_polling()
+
+    def _sync_hantek_view(self) -> None:
+        """Hantek tiles came or went: its pill follows them, and a Hantek view left with no tile to feed it
+        hands the workbench back to the first meter."""
+        on_deck = self.hantek_on_deck()
+        if on_deck != (HANTEK.id in self._meter_buttons):
+            self._rebuild_meter_bar()
+        if not on_deck and self._selected == HANTEK.id:
+            self._selected = None
+            self.select(self._ordered[0] if self._ordered else "")
 
     # ---- service status, theme, and shutdown -----------------------------------------------------
     def _assignment_snapshot(
@@ -1055,6 +1108,7 @@ class MetersPage(QWidget):
     def apply_theme(self, dark: bool) -> None:
         self._dark = bool(dark)
         self.deck.apply_theme(self._dark)
+        self.hantek_panel.apply_theme(self._dark)
         self._paint_meter_bar()
         self.empty_widget.setStyleSheet(colours.style("muted", self._dark))
         for panel in self.panels.values():

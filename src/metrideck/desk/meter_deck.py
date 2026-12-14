@@ -670,6 +670,7 @@ class MeterReadoutTile(QFrame):
     """High-visibility live readout card for one meter channel or reading slot."""
 
     activated = Signal(str)
+    tile_activated = Signal(object)   # this tile's MeterTileConfig, on the same click as `activated`
     remove_requested = Signal(object)
     move_requested = Signal(object, int)
     trend_mode_toggled = Signal(object, str)
@@ -1012,6 +1013,7 @@ class MeterReadoutTile(QFrame):
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt override
         if event.button() == Qt.LeftButton:
             self.activated.emit(self.config.instrument)
+            self.tile_activated.emit(self.config)
         super().mousePressEvent(event)
 
 
@@ -1019,6 +1021,7 @@ class MeterWatchDeck(QWidget):
     """Top watch deck of configurable readout tiles with presets, column selector, and persistence."""
 
     instrument_selected = Signal(str)
+    tile_selected = Signal(object)          # the clicked tile's MeterTileConfig (after instrument_selected)
     live_all_toggled = Signal(bool)
     add_meter_requested = Signal()
     capture_all_requested = Signal()
@@ -1099,7 +1102,7 @@ class MeterWatchDeck(QWidget):
         self.add_meter_button = QPushButton("+ Add meter")
         self.capture_all_button = QPushButton("Capture all")
 
-        self.collapse_button = QPushButton("Hide deck")
+        self.collapse_button = QPushButton("Hide Tiles")
         self.collapse_button.setCheckable(True)
 
         toolbar_widget = QWidget()
@@ -1855,7 +1858,7 @@ class MeterWatchDeck(QWidget):
             raw_tb = settings.get(":TIMebase:SCALe")
             if raw_tb is not None:
                 try:
-                    tb_label = f"{format_eng(float(raw_tb), 's', 3)}/div"
+                    tb_label = f"{format_reading_value(float(raw_tb), 's', digits=3)}/div"
                 except (TypeError, ValueError):
                     tb_label = ""
 
@@ -2014,7 +2017,7 @@ class MeterWatchDeck(QWidget):
 
         self.collapse_button.blockSignals(True)
         self.collapse_button.setChecked(self._collapsed)
-        self.collapse_button.setText("Show deck" if self._collapsed else "Hide deck")
+        self.collapse_button.setText("Show Tiles" if self._collapsed else "Hide Tiles")
         self.collapse_button.blockSignals(False)
 
         self.trend_mode_button.blockSignals(True)
@@ -2232,6 +2235,7 @@ class MeterWatchDeck(QWidget):
             )
             tile.set_reading_menu_builder(self._build_tile_reading_menu)
             tile.activated.connect(self.instrument_selected)
+            tile.tile_activated.connect(self.tile_selected)
             tile.remove_requested.connect(self.remove_tile)
             tile.move_requested.connect(self.move_tile)
             tile.trend_mode_toggled.connect(self._on_tile_trend_mode_toggled)
