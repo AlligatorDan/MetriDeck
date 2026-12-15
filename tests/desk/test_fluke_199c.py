@@ -733,6 +733,9 @@ def test_space_on_199c_panel_uses_guarded_capture(qtbot, tmp_path):
     assert len(asked) == 1
     assert asked[0][0] == panel._capture_channels[panel._combo_label]
     assert "capture" not in hantek.calls
+    # the capture's save finishes on its own thread: teardown must not close the window mid-capture (closing would
+    # ask "A capture is in progress — close anyway?", which a busy machine reached)
+    qtbot.waitUntil(lambda: not panel.capture_in_progress(), timeout=10000)
 
 
 def test_space_on_a_recording_199c_with_the_real_worker_sends_no_query_that_stops_it(qtbot, tmp_path):
