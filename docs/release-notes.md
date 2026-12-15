@@ -67,6 +67,7 @@ Phase 2 of the [roadmap](metrideck-strategic-roadmap.md) (P2.1–P2.4), built on
   - A capture that fails after the recall now says that the meter has the recalled setup, and where the backup of the old one is.
 - A meter's refusal notice clears when its panel gives it another setup (Recall setup, Recall & capture, Load setup, Default setup).
 - The scope service's own windows (Show clients, Stop service) now carry the MetriDeck icon, as the desktop app's do. The tray icon stays the status dot.
+- The icon's 256 px image, which Windows shows in large icon views and on high-DPI screens, now matches the smaller sizes. It was drawn differently and had jagged edges; it is now the 128 px image enlarged.
 - A failed scope poll for the Meters tab's Hantek tiles is now said in the deck's notice and the status bar, named as the Hantek's. It used to show in the status bar as a bare scope error, could be taken as a failed Waveforms settings read, and wasn't said again after Live All was paused and resumed.
 - OpenLCR:
   - After an exchange that failed partway, the link resyncs with `*IDN?`, so a late reply is no longer read as the next answer.
