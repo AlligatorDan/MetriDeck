@@ -886,13 +886,16 @@ def test_reconnect_probe_never_restarts_a_stopped_service(qtbot, desk, monkeypat
         starts.append(1)
         raise DsoError("could not start the scope service (test)")
     monkeypatch.setattr(launch, "start_service", start_service)
+    n_states = len(rec.live_states)
     service.stop()
-    qtbot.wait(450)                                   # several probe intervals
+    # Live says "service not running" only once a probe has found it stopped (and set the outage): wait for
+    # that queued signal, then give several more probe intervals the chance to start the service again
+    until(qtbot, lambda: "scope service not running" in [r for _, r in rec.live_states[n_states:]])
+    qtbot.wait(3 * int(ScopeWorker.PROBE_INTERVAL_S * 1000))
     drv.set_live.emit(False)
     assert starts == []
     assert w._outage == "service"
-    assert ("scope service not running" in [r for _, r in rec.live_states])
-    assert rec.views[-1].text == "Scope service not running"
+    until(qtbot, lambda: rec.views[-1].text == "Scope service not running")
 
 
 def test_reconnect_probe_keeps_an_override_hold(qtbot, desk, monkeypatch):
@@ -987,12 +990,15 @@ def test_reconnect_probe_lost_connection_is_a_service_outage(qtbot, desk, monkey
     monkeypatch.setattr(worker_mod.RemoteTransport, "connect", staticmethod(lost))
     real_failure = w._failure
     monkeypatch.setattr(w, "_failure", lambda e, *a, **k: (errors.append(e), real_failure(e, *a, **k)))
+    n_views = len(rec.views)
     drv.set_live.emit(True)
     until(qtbot, lambda: errors, timeout=5000)
     drv.set_live.emit(False)
     assert isinstance(errors[0], DsoError)
-    until(qtbot, lambda: rec.views[-1].text == "Scope service not running")
-    assert ("scope service not running" in [r for _, r in rec.live_states])
+    # `status_changed` and then `live_state` are two queued signals: wait for each. Only connect fails here, the
+    # service still runs, so the next poll shows "Scope not connected" again: look among the views since Live.
+    until(qtbot, lambda: "Scope service not running" in [v.text for v in rec.views[n_views:]])
+    until(qtbot, lambda: "scope service not running" in [r for _, r in rec.live_states])
     assert starts == []
 
 
