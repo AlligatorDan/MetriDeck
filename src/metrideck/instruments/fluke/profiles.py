@@ -102,6 +102,9 @@ class FlukeProfile:
                                       # those numbers a meter sends is `id_match`'s standing assumption.
     setup_map: Literal["123", "199c"] | None            # which decoder reads this model's setup nodes into its
                                       # scales, positions and settings (`scopemeter._SETUP_MAPS`); None: none
+    qs_shows_live: bool = False       # does `QS n` answer the LIVE setup rather than what register n holds? Then
+                                      # a register's `QS` reply says nothing about its contents: the memory list
+                                      # shows no contents for it, and nothing is decided from it
 
 
 PROFILE_123 = FlukeProfile(
@@ -256,7 +259,10 @@ PROFILE_199C = FlukeProfile(
     transfer_baud=19200,                           # findings.md, 2026-12-05 13:51 command trial (as above)
 
     qs_registers=range(1, 16),                     # findings.md, 2026-12-05 14:05 setup registers: QS 1 and QS 15
-                                                   # answered a stored setup; QS 16 gave ack 2
+                                                   # answered a setup; QS 16 gave ack 2
+    qs_shows_live=True,                            # hardware-notes.md 199C-6, 2026-12-14: QS 15 answered the live
+                                                   # setup (AUTO on, and a reading just written to the live setup),
+                                                   # while RS 15 recalled the stored one (AUTO off, B off)
     store_registers=range(1, 16),                  # findings.md, 2026-12-05 14:05 setup registers: SS 1..15 accepted;
                                                    # SS 0, 16 and 17 gave ack 2
     recall_holds=False,                            # findings.md, 2026-12-05 14:05: IS showed no HOLD after RS 1

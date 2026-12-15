@@ -849,7 +849,7 @@ def test_tile_measurement_selector_scopemeter_auto_config_and_conflict_communica
         before = link199._port.setup
         f199_tile = next(w for w in page.deck.tile_widgets() if w.config.instrument == "fluke199c")
         page.deck.update_tile(f199_tile.config, reading="R2", measurement="B · Hz")
-        until(qtbot, lambda: "setup register 15 is empty" in page.deck.notice_label.text(), timeout=10000)
+        until(qtbot, lambda: "would not recall setup register 15" in page.deck.notice_label.text(), timeout=10000)
         assert "store that setup in register 15" in page.deck.notice_label.text()
         assert not page.deck.notice_frame.isHidden()
         assert link199._port.setup == before
@@ -1256,9 +1256,10 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
         kinds_b = [a.text() for a in submenu(menu, "Input B").actions()]
         assert kinds_b == ["V rms", "V AC", "V AC PWM", "V peak-to-peak", "Hz"]
 
-        # Picking B · Hz, which neither display shows, cannot leave AUTO while register 15 is empty, and says so
+        # Picking B · Hz, which neither display shows, cannot leave AUTO while register 15 is empty (the meter
+        # refuses to recall it, which changes nothing), and says so
         next(a for a in submenu(menu, "Input B").actions() if a.text() == "Hz").trigger()
-        until(qtbot, lambda: "setup register 15 is empty" in deck.notice_label.text(), timeout=10000)
+        until(qtbot, lambda: "would not recall setup register 15" in deck.notice_label.text(), timeout=10000)
         assert slots() == {"R1": ("A", "V rms"), "R2": ("A", "Hz")}
         # the refused tile is not left labelled with B · Hz: it goes back to what its display shows, or to
         # following the display when the meter has not said yet (review finding 9)
@@ -1276,11 +1277,12 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
         deck._build_tile_reading_menu(tile, menu)
         again = next(a for a in submenu(menu, "Input B").actions() if a.text() == "Hz")
         assert not again.isChecked()
+        mark = len(link199._port.log)
         again.trigger()
         until(qtbot, lambda: ("B", "Hz") in slots().values(), timeout=10000)
         until(qtbot, lambda: "register 15" not in deck.notice_label.text(), timeout=5000)
         assert deck.notice_frame.isHidden()
-        assert link199._port.log.count("RS 15") == 1
+        assert link199._port.log[mark:].count("RS 15") == 1
         until(qtbot, lambda: any("recalled setup register 15 to turn AUTO off" in m for m in said), timeout=5000)
         tile = next(t for t in deck.tiles() if t.instrument == "fluke199c")
         assert tile.measurement == "B · Hz"
@@ -1324,6 +1326,50 @@ def test_fluke199c_tiles_pick_readings_the_meter_is_not_showing_and_too_many_is_
         assert slots()[placed["A · V AC"]] == ("A", "V AC")
         assert slots()[placed["A · V peak-to-peak"]] == ("A", "V peak-to-peak")
         assert third.measurement == "A · V AC"
+    finally:
+        page.shutdown()
+
+
+def test_recall_and_capture_of_a_setup_with_b_off_saves_a_and_clears_the_stale_refusal(qtbot, tmp_path):
+    """The bench, 2026-12-14. A reading the 199C could not be set to (AUTO on, register 15 empty) left a refusal
+    on the deck; a Recall & capture then gave the meter register 15's setup, so that refusal was about a setup
+    it no longer had - it goes. The recalled setup had B off and the meter refused `QW 20`, which saved
+    nothing: input A is captured, and the panel says B was left out."""
+    from metrideck.instruments.fluke.setup_map_199c import decode_settings
+
+    link199 = sim199c.fake_link(mode="scope", auto_refuses_writes=True)   # AUTO on, register 15 empty
+    meter199 = FlukeScopeMeter(link199)
+    f199_cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")
+
+    def make_fluke(inst_cfg: InstrumentConfig) -> FlukeWorker:
+        return FlukeWorker(inst_cfg, captures_dir=tmp_path / "caps", connect=lambda *a, **kw: meter199).start()
+
+    page, _cfg = _meters_page_with(qtbot, tmp_path, make_fluke)
+    try:
+        page.set_instruments([f199_cfg])
+        page.show()
+        deck = page.deck
+        tile = next(t for t in deck.tiles() if t.instrument == "fluke199c")
+        deck.choose_reading_199c(tile, "B · Hz")
+        until(qtbot, lambda: "would not recall setup register 15" in deck.notice_label.text(), timeout=10000)
+        assert not deck.notice_frame.isHidden()
+
+        port = link199._port
+        port.stored[15] = edit_setup(port.setup, {20: b"\x00\x00", 115: b"\x00"})   # MANUAL, input B off
+        panel = page.panels["fluke199c"]
+        said: list[str] = []
+        saved: list = []
+        page.message.connect(said.append)
+        panel.capture_saved.connect(saved.append)
+        panel._confirm = lambda title, text: True
+        until(qtbot, lambda: panel._can_recall_capture, timeout=10000)
+        panel.recall_and_capture(15, "A+B")
+        assert deck.notice_frame.isHidden()                     # the setup the refusal was about is gone
+        until(qtbot, lambda: len(saved) == 1 and not panel.capture_in_progress(), timeout=15000)
+        assert decode_settings(port.setup)["B"] == "off"
+        assert "QW 20" not in port.log
+        assert saved[0].settings["Fluke inputs not captured"] == "B (off in setup register 15)"
+        assert any("input B (off in setup register 15), so it was not captured" in m for m in said)
     finally:
         page.shutdown()
 

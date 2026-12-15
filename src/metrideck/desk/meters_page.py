@@ -113,6 +113,10 @@ class _FlukeRelay(QObject):
     def reading_config_failed(self, slot: str, reason: str) -> None:
         self._page._on_fluke_reading_config_failed(self._ident, slot, reason)
 
+    @Slot()
+    def setup_replaced(self) -> None:
+        self._page._on_fluke_setup_replaced(self._ident)
+
 
 class MetersPage(QWidget):
     """The Meters tab: top watch deck, slim active meter bar, and per-meter workbench stack."""
@@ -549,6 +553,8 @@ class MetersPage(QWidget):
         panel.record_changed.connect(self.record_changed)
         panel.settings_changed.connect(self.settings_changed)
         panel.message.connect(self.message)
+        if hasattr(panel, "setup_replaced"):
+            panel.setup_replaced.connect(relay.setup_replaced)
 
     def _wire_openlcr_panel(self, ident: str, panel: QWidget, _worker: object) -> None:
         if hasattr(panel, "reading_updated"):
@@ -689,6 +695,11 @@ class MetersPage(QWidget):
         self._on_fluke_settings(ident, settings)
         self.deck.set_runtime_notice(ident, None)
         self.message.emit(f"{self.display_name(ident)}: configured {slot} to {label}")
+
+    def _on_fluke_setup_replaced(self, ident: str) -> None:
+        """The person gave this meter another whole setup from its panel: a refusal the deck still shows is
+        about the setup it had, so it goes (a refusal of what comes next says so again)."""
+        self.deck.set_runtime_notice(ident, None)
 
     def _on_fluke_reading_config_failed(self, ident: str, slot: str, reason: str) -> None:
         self._configuring.get(ident, {}).pop(slot, None)

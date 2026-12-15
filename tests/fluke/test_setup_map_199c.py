@@ -80,6 +80,14 @@ def test_a_trigger_source_code_not_in_the_table_is_shown_as_its_bytes():
     }
 
 
+def test_every_reading_kind_the_picker_writes_decodes_in_reading_1():
+    """The bench, 2026-12-14: after the desk set R1 to A · Hz (node 51 = 80 01 0b 0a 08), the settings read
+    "Reading 1: unknown (0x80010b0a08)". Every kind the reading picker writes decodes by name."""
+    for payload, name in (("8001030101", "V rms"), ("8002020101", "V AC"), ("8001200101", "V AC PWM"),
+                          ("8001040101", "V peak-to-peak"), ("80010b0a08", "Hz")):
+        assert decode_settings(_block((51, bytes.fromhex(payload))))["Reading 1"] == name
+
+
 def test_a_timebase_missing_from_the_block_leaves_its_key_out():
     raw = _block(
         (11, b"\x03"), (14, bytes.fromhex("00000004ff")),

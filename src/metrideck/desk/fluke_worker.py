@@ -186,14 +186,13 @@ def _write_outcome(e: Exception) -> str:
     return text
 
 
-def _with_backup(e: Exception) -> str:
-    """The failure text of an error raised after a setup backup was written, naming that backup for the
-    person, unless the text already says where it is (`set_settings` wraps its own link failures with
-    "; backup: <path>", and `SetReadbackError` names it too). Only a path the driver attached is said:
-    the takeover and outage classes keep their exact messages for classification."""
-    text = str(e)
+def _with_backup(text: str, e: BaseException) -> str:
+    """`text`, the failure of `e`, naming the setup backup `e` carries (one the driver attached after writing
+    it), unless the text already names that path (`set_settings` wraps its own link failures with
+    "; backup: <path>", `SetReadbackError` names it, and so does `_recalled_note`). Only a path the driver
+    attached is said: the takeover and outage classes keep their exact messages for classification."""
     backup = getattr(e, "backup", None)
-    if backup is not None and "backup" not in text:
+    if backup is not None and str(backup) not in text:
         return f"{text}; backup: {backup}"
     return text
 
@@ -699,23 +698,23 @@ class FlukeWorker(QObject):
                 except Exception:  # noqa: BLE001
                     pass
             return
+        # A Recall & capture that failed after its `RS` left the meter on the recalled setup: every branch
+        # says so, and where the setup it had is (`_recalled_note`; "" for every other failure).
         if isinstance(e, Preempted):        # another MetriDeck took the meter for good
             self._drop()
-            self._emit(self.failed, str(e))
+            self._emit(self.failed, str(e) + _recalled_note(e))
             return
         if is_outage(e) or str(e).startswith(SLOT_STOPPING):
             self._drop()                    # the next call reconnects to the service
             if self._outage is None:
                 self._outage = str(e)
-                self._emit(self.failed, str(e))
+                self._emit(self.failed, str(e) + _recalled_note(e))
             return
         if isinstance(e, (DsoError, ValueError, TypeError)):
-            self._emit(self.failed, _with_backup(_explain(e)))
+            self._emit(self.failed, _with_backup(_explain(e) + _recalled_note(e), e))
             return
         log.exception("fluke worker job failed")
-        backup = getattr(e, "backup", None)
-        suffix = f"; backup: {backup}" if backup is not None and "backup" not in str(e) else ""
-        self._emit(self.failed, f"{type(e).__name__}: {e}{suffix}")
+        self._emit(self.failed, _with_backup(f"{type(e).__name__}: {e}{_recalled_note(e)}", e))
 
     def _write_failure(self, e: Exception, write_id: int | None) -> None:
         """The terminal outcome of a failed `set_settings` (rulings R7-7, R7-8, R7-15): said once, tied to

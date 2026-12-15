@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from metrideck import cli
-from metrideck.errors import ProtocolError, RecordingWouldStop
+from metrideck.errors import FlukeRejected, ProtocolError, RecordingWouldStop
 from metrideck.instruments.fluke import Fluke123, MemoryRegister
 from metrideck.instruments.fluke import link as link_module
 from metrideck.instruments.fluke.codec import edit_setup
@@ -96,7 +96,8 @@ def test_list_memory_registers_199c_respects_recording_guard_and_15_slots():
     with FlukeScopeMeter(_link_for(idle, PROFILE_199C)) as meter:
         entries = meter.list_memory_registers()
     assert [e.register for e in entries] == [1, 15]
-    assert entries[1].settings
+    # a 199C answers QS n with its live setup (hardware-notes 199C-6, 2026-12-14): held, contents not known
+    assert not any(e.readable or e.settings or e.nodes for e in entries)
 
 
 def test_list_memory_registers_refused_on_190_series_ii():
@@ -170,6 +171,33 @@ def test_recall_and_capture_backs_up_the_setup_first_and_says_the_capture_is_liv
     assert err.value.backup is not None and err.value.backup.parent == tmp_path / "again"
 
 
+def test_recall_and_capture_leaves_out_an_input_the_recalled_setup_has_off(tmp_path):
+    """The bench, 2026-12-14: register 15's setup had B off, and after `RS 15` the 199C refused `QW 20`, so a
+    Recall & capture of A+B saved nothing. The inputs the recalled setup has on are captured, and the settings
+    say which one was left out. Asked for B alone, the meter's own refusal still comes back."""
+    port = FakeFluke199CPort(mode="scope")
+    port.stored[15] = edit_setup(port.setup, {20: b"\x00\x00"})          # input B off
+    with FlukeScopeMeter(_link_for(port, PROFILE_199C)) as meter:
+        captured, settings = meter.recall_and_capture(15, "AB", backup_dir=tmp_path)
+    assert list(captured.traces) == [1]
+    assert settings["Fluke inputs not captured"] == "B (off in setup register 15)"
+    assert "QW 20" not in port.log
+    assert "QW 10" in port.log
+
+    only_b = FakeFluke199CPort(mode="scope")
+    only_b.stored[15] = port.stored[15]
+    with FlukeScopeMeter(_link_for(only_b, PROFILE_199C)) as meter:
+        with pytest.raises(FlukeRejected) as err:
+            meter.recall_and_capture(15, "B", backup_dir=tmp_path)
+    assert err.value.command == "QW 20" and err.value.recalled == 15
+
+    both = FakeFluke199CPort(mode="scope")                                  # B on: both are captured
+    both.stored[15] = both.setup
+    with FlukeScopeMeter(_link_for(both, PROFILE_199C)) as meter:
+        captured, settings = meter.recall_and_capture(15, "AB", backup_dir=tmp_path)
+    assert sorted(captured.traces) == [1, 2] and "Fluke inputs not captured" not in settings
+
+
 def test_cli_fluke_memory_list_and_recall(tmp_path, monkeypatch):
     from metrideck.instruments.fluke import sim123
 
@@ -219,4 +247,6 @@ def test_cli_setup_show_register_accepts_15_for_199c_and_configured_meters_gener
     res = runner.invoke(cli.main, ["--json", "-i", "fluke199c", "fluke", "--direct",
                                    "setup", "show", "--register", "15"])
     assert res.exit_code == 0, res.output
-    assert json.loads(res.output)["nodes"] > 0
+    shown = json.loads(res.output)
+    assert shown["nodes"] > 0
+    assert "answers QS 15 with its live setup" in shown["warning"]     # in the JSON, not mixed into it

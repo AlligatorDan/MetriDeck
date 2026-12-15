@@ -1087,6 +1087,12 @@ def show(ctx, meter: Fluke123, raw, register):
     """Describe the present setup, or one stored in the meter (--register N)."""
     block = meter.setup(register)
     data: dict = {"text": block.text, "nodes": len(block.nodes)}
+    if register is not None and meter.profile.qs_shows_live:
+        warning = (f"a {meter.profile.display_name} answers QS {register} with its live setup, not with what "
+                   f"register {register} holds: this is the setup the meter has now")
+        data["warning"] = warning                   # --json: in the reply, so the JSON on stdout stays whole
+        if not ctx.obj["json"]:
+            click.echo(f"warning: {warning}", err=True)
     lines = [block.text, f"{len(block.nodes)} nodes"]
     if raw:
         data["raw"] = [{"id": node.id, "hex": node.data.hex()} for node in block.nodes]

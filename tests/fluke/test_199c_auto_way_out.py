@@ -67,27 +67,34 @@ def test_without_a_way_out_auto_still_refuses_and_nothing_is_sent(tmp_path):
     assert backups(tmp_path) == []
 
 
-def test_an_empty_register_is_refused_before_the_meter_is_touched(tmp_path):
+def test_an_empty_register_is_recalled_refused_and_nothing_changes(tmp_path):
+    """The register is not read first (`QS 15` answers the live setup on the bench meter): an empty one is found
+    by the meter refusing `RS 15`, and that changes nothing."""
     meter, port = meter_in_auto()
     before, mark = port.setup, len(port.log)
-    with pytest.raises(FlukeError) as err:
+    with pytest.raises(FlukeRejected) as err:
         meter.configure_reading("R2", "Hz", tmp_path, source="B", auto_off_register=15)
     text = str(err.value)
-    assert "setup register 15 is empty" in text
+    assert "would not recall setup register 15 to leave AUTO, and was not changed" in text
     assert "turn AUTO off on the meter once (MANUAL) and store that setup in register 15" in text
     assert "Meter menu: Store setup, 15" in text
-    assert "RS" not in sent(port, mark) and "PS" not in sent(port, mark)
-    assert port.setup == before and backups(tmp_path) == []
+    assert "QS 15" not in port.log[mark:] and "RS 15" in port.log[mark:]
+    assert "PS" not in sent(port, mark)
+    assert port.setup == before
 
 
-def test_a_register_stored_with_auto_on_is_refused_before_the_meter_is_touched(tmp_path):
-    meter, port = meter_in_auto()
-    port.stored[15] = port.setup                             # stored while AUTO was on: no way out
-    before, mark = port.setup, len(port.log)
-    with pytest.raises(FlukeError, match="setup register 15 was stored with AUTO on"):
-        meter.set_settings({"Timebase": "1 ms/div"}, tmp_path, auto_off_register=15)
-    assert "RS" not in sent(port, mark) and "PS" not in sent(port, mark)
-    assert port.setup == before and backups(tmp_path) == []
+def test_a_register_whose_qs_shows_auto_on_is_recalled_and_takes_the_meter_out_of_auto(tmp_path):
+    """The bench meter on 2026-12-14: `QS 15` answered the live setup (AUTO on) while register 15 held one with
+    AUTO off. Judging the register by `QS 15` refused a way out that worked; it is recalled and judged after."""
+    meter, port = meter_in_auto(manual_register=15, qs_shows_live=True)
+    assert nodes(meter.setup(15).raw)[115] != MANUAL           # what QS 15 shows: the live setup, AUTO on
+    assert nodes(port.stored[15])[115] == MANUAL               # what register 15 holds
+    mark = len(port.log)
+    result = meter.configure_reading("R2", "V AC", tmp_path, source="B", auto_off_register=15)
+    assert result.left_auto == 15
+    assert "QS 15" not in port.log[mark:] and "RS 15" in port.log[mark:]
+    assert nodes(port.setup)[115] == MANUAL
+    assert decode_reading_slots_199c(port.setup)["R2"] == ("B", "V AC")
 
 
 def test_a_reading_is_set_by_recalling_the_manual_register_then_writing_autos_setup_with_auto_off(tmp_path):
@@ -149,7 +156,7 @@ def test_a_register_the_meter_will_not_show_is_recalled_anyway_and_takes_the_met
     mark = len(port.log)
     result = meter.configure_reading("R2", "V AC", tmp_path, source="B", auto_off_register=15)
     assert result.left_auto == 15
-    assert "QS 15" in port.log[mark:] and "RS 15" in port.log[mark:]
+    assert "QS 15" not in port.log[mark:] and "RS 15" in port.log[mark:]
     assert nodes(port.setup)[115] == MANUAL
     assert decode_reading_slots_199c(port.setup)["R2"] == ("B", "V AC")
 
@@ -159,15 +166,16 @@ def test_registers_the_meter_will_not_show_are_listed_as_unshown_not_dropped():
     listed = meter.list_memory_registers()
     assert [entry.register for entry in listed] == list(range(1, 16))
     assert not any(entry.readable for entry in listed)
-    port.qs_registers_refused = False                        # the meter shows them again: 15 is held, the rest empty
+    port.qs_registers_refused = False                        # the meter answers again: 15 is held, the rest empty
+    port.qs_shows_live = True                                # and, as on 2026-12-14, QS 15 answers the live setup
     (held,) = meter.list_memory_registers()
-    assert held.register == 15 and held.readable and held.nodes > 0
+    assert held.register == 15 and not held.readable and held.nodes == 0 and held.settings == {}
 
 
 def test_a_recall_that_leaves_auto_on_names_the_backup_and_sends_no_change(tmp_path):
-    """`QS n` refused (as on 2026-12-08): the register cannot be checked first, so it is recalled and judged
-    after. One that was stored with AUTO on leaves the meter in AUTO with that setup, and the edit is not sent."""
-    meter, port = meter_in_auto(qs_registers_refused=True)
+    """The register is never checked first, so it is recalled and judged after. One that was stored with AUTO on
+    leaves the meter in AUTO with that setup, and the edit is not sent."""
+    meter, port = meter_in_auto()
     port.stored[15] = edit_setup(port.setup, {14: bytes.fromhex("0000000400")})   # AUTO on as well
     mark = len(port.log)
     with pytest.raises(SetReadbackError) as err:

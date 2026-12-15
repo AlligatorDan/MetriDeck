@@ -130,6 +130,8 @@ class FlukePanel(QWidget):
     capture_saved = Signal(object)          # CaptureRecord
     message = Signal(str)
     settings_changed = Signal()             # the panel re-read what its meter is set to: a lane re-reads it
+    setup_replaced = Signal()               # the person gave the meter another whole setup from here (a recall,
+                                            # a file, the default): an earlier refusal is about a setup it left
     bench_capture_done = Signal(object, object, object)   # Capture all: tag, CaptureRecord | None, reason
     saves_finished = Signal()               # no save tasks remain in flight on this panel
 
@@ -1014,6 +1016,8 @@ class FlukePanel(QWidget):
         if confirm is not None and not self._confirm(*confirm):
             return
         self._ask_action.emit(name)
+        if name == "default_setup":
+            self.setup_replaced.emit()
         if name in REFRESH_AFTER:
             self._ask_refresh.emit()
 
@@ -1022,6 +1026,7 @@ class FlukePanel(QWidget):
 
     def recall_setup(self, register: int) -> None:
         self._ask_recall_setup.emit(int(register))
+        self.setup_replaced.emit()
         self._ask_refresh.emit()                    # the meter is a different setup now
 
     def list_memory_registers(self) -> None:
@@ -1056,6 +1061,7 @@ class FlukePanel(QWidget):
         self._ask_recall_capture.emit(
             int(register), self._capture_channels[label], self.minmax_check.isChecked(), tag,
         )
+        self.setup_replaced.emit()
         self._ask_refresh.emit()                    # the meter is a different setup now
         self._paint_controls()
 
@@ -1130,6 +1136,7 @@ class FlukePanel(QWidget):
                              "Write this setup into the meter? The settings it has now are replaced."):
             return
         self._ask_load_setup.emit(path)
+        self.setup_replaced.emit()
         self._ask_refresh.emit()
 
     def _screenshot_to_file(self) -> None:
@@ -1418,6 +1425,9 @@ class FlukePanel(QWidget):
         if captures_dir is not None:
             kwargs["captures_dir"] = captures_dir
         task = self._save(capture, kwargs)
+        skipped = settings.get("Fluke inputs not captured")
+        if skipped:                       # a Recall & capture of a setup with an input off: say what is missing
+            self._tell(f"{self.display}: input {skipped}, so it was not captured")
         if typed:
             self._meta_saves[task] = name  # the Name field counts up once this one is saved
         if tag == self._bench_tag:

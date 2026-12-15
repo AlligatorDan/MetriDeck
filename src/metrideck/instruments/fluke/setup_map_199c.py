@@ -45,7 +45,6 @@ _TRIGGER_MODES = {0x00: "free run", 0x01: "on trigger", 0x02: "single shot"}
 _TRIGGER_MODE_CODES = {"free run": 0x00, "on trigger": 0x01}
 
 _READING_1_NODE = 51
-_READING_1_KINDS = {0x03: "V rms", 0x04: "V peak-to-peak"}
 
 # Node 51 (R1) / node 52 (R2) payloads, as read off front-panel changes (`docs/hardware-notes.md` 199C-6, the
 # Reading 1 / 2 row): byte 0 = 0x80 (on), byte 1 = source (0x01 A, 0x02 B), byte 2 = kind, bytes 3-4 = sub-options.
@@ -261,7 +260,8 @@ def decode_settings(raw: bytes) -> dict[str, str]:
 
     if _READING_1_NODE in nodes:
         data = nodes[_READING_1_NODE]
-        kind = _READING_1_KINDS.get(data[2]) if len(data) == _NUMBER_LENGTH else None
+        # every kind the reading picker writes (Hz read back as "unknown" on the bench, 2026-12-14)
+        kind = _READING_KIND_NAMES_199C.get(data[2]) if len(data) == _NUMBER_LENGTH else None
         settings["Reading 1"] = kind or _unknown(data)
 
     return settings

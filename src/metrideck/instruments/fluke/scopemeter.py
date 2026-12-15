@@ -280,8 +280,8 @@ class SetupBlock:
 @dataclass(frozen=True)
 class MemoryRegister:
     """One occupied setup/memory register stored on the meter (`QS <n>`). `readable=False`: the meter would
-    not show it (`QS <n>` refused with "invalid number of parameters"), so it may hold a setup, and its text,
-    settings and node count are not known."""
+    not show it (`QS <n>` refused with "invalid number of parameters", or answered with the live setup on a
+    `qs_shows_live` model), so it may hold a setup, and its text, settings and node count are not known."""
 
     register: int
     text: str
@@ -1097,15 +1097,14 @@ class FlukeScopeMeter:
                       auto_off_register: int | None) -> int | None:
         """How a write meets the model's write blocker, decided before anything is written or sent. None: the
         meter takes writes as it is. A register: a 199C in AUTO that `_leave_auto` takes out of AUTO by recalling
-        that register, because the caller named one. Otherwise a `FlukeError`: the blocker's own refusal, or why
-        the register cannot be the way out.
+        that register, because the caller named one. Otherwise a `FlukeError`: the blocker's own refusal.
 
-        The register is read first (`QS n`, which changes nothing). One the meter says is empty (acknowledge 2,
-        error word 0), or one stored with AUTO on (recalling it could not turn AUTO off), is refused here. Any
-        other refusal of `QS n` - the 199C's "invalid number of parameters" (error word 32) of 2026-12-08, which
-        it gave for registers that held setups while `RS` still recalled them, or a word that could not be read -
-        leaves the register the way out: `_leave_auto` judges it by what the meter has after the recall, and an
-        `RS` the meter refuses changes nothing."""
+        The register is not read first: the bench 199C answers `QS n` with its live setup, not with what register
+        n holds (`docs/hardware-notes.md` 199C-6, 2026-12-14). `QS 15` showed AUTO on while register 15 held a
+        setup with AUTO off, so judging the register by it refused a way out that worked. (It refused `QS 1` to
+        `QS 14` outright, "invalid number of parameters", as on 2026-12-08.) The register is judged by what the
+        meter has after the recall instead: `_leave_auto` reports a recall that left AUTO on, naming the backup,
+        and an `RS` the meter refuses, as for an empty register, changes nothing."""
         if setup_map.write_blocker is None:
             return None
         blocker = setup_map.write_blocker(pre_nodes)
@@ -1113,20 +1112,7 @@ class FlukeScopeMeter:
             return None
         if auto_off_register is None or self.profile.setup_map != "199c" or AUTO_NODE_199C not in pre_nodes:
             raise FlukeError(blocker)
-        register = self._register(auto_off_register, self.profile.store_registers)
-        help_text = auto_register_help_199c(register)
-        stored: SetupBlock | None = None
-        try:
-            if self.profile.qs_registers is not None and register in self.profile.qs_registers:
-                stored = self.setup(register)
-        except FlukeRejected as err:
-            if self._is_empty_register_error(err):
-                raise FlukeError(f"the meter is in AUTO, and setup register {register} is empty: {help_text}") from err
-            stored = None
-        if stored is not None and auto_on_199c({node.id: node.data for node in stored.nodes}):
-            raise FlukeError(f"the meter is in AUTO, and setup register {register} was stored with AUTO on, so "
-                             f"recalling it would not turn AUTO off: {help_text}")
-        return register
+        return self._register(auto_off_register, self.profile.store_registers)
 
     def _leave_auto(self, register: int, backup_path: Path,
                     on_recalled: Callable[[], None] | None = None) -> dict[int, bytes]:
@@ -1642,7 +1628,9 @@ class FlukeScopeMeter:
         Empty registers (acknowledge 2 with error word 0, or with a word that could not be read) are skipped.
         A register the meter would not show (acknowledge 2, error word 32: the 199C's refusal of 2026-12-08,
         given for registers that held setups) is listed with `readable=False`, since it may hold one and `RS`
-        can still recall it. Models whose profile has
+        can still recall it. On a model whose `QS n` answers the live setup (`qs_shows_live`, the 199C) a register
+        that answers is listed with `readable=False` too: it may hold a setup, and the reply is not its contents.
+        Models whose profile has
         no readable setup registers (`qs_registers is None`, such as the 190 Series II) are refused by name.
         On models whose queries stop a TrendPlot recording (`queries_stop_recording`, the 190C family), an
         active recording raises `RecordingWouldStop` before any `QS` is sent.
@@ -1665,6 +1653,9 @@ class FlukeScopeMeter:
                     if self._is_empty_register_error(e) or (e.ack == _NOT_AVAILABLE and e.error_word is None):
                         continue
                     raise
+                if self.profile.qs_shows_live:
+                    occupied.append(MemoryRegister(register=reg, text="", settings={}, nodes=0, readable=False))
+                    continue
                 decoded = setup_map.settings(block.raw) if setup_map is not None else {}
                 occupied.append(MemoryRegister(register=reg, text=block.text, settings=decoded,
                                                nodes=len(block.nodes)))
@@ -1681,9 +1672,11 @@ class FlukeScopeMeter:
         settings write saves it, and the settings name the file ("Fluke setup backup"). A recall that does not
         hold the display (`recall_holds` False: the 199C, bench-checked on 2026-12-05, and the 123 as its profile
         assumes) leaves the meter acquiring under the recalled setup, so the traces are what it acquires then,
-        not a waveform stored with the register; the settings say which ("Fluke capture"). A capture that fails
-        after the recall leaves the meter on the recalled setup: its exception carries `recalled` (the register)
-        and `backup` (the backup file, or None).
+        not a waveform stored with the register; the settings say which ("Fluke capture"). Asked for more than
+        one input, it captures the ones the recalled setup has on (`_inputs_on`): the 199C refused `QW 20` after
+        recalling a setup with B off (2026-12-14), and the settings name an input left out ("Fluke inputs not
+        captured"). A capture that fails after the recall leaves the meter on the recalled setup: its exception
+        carries `recalled` (the register) and `backup` (the backup file, or None).
         """
         reg = self._register(register, self.profile.store_registers)
         inputs = self.profile.inputs
@@ -1703,7 +1696,8 @@ class FlukeScopeMeter:
                 backup = self._write_backup(self.setup(), Path(backup_dir))
             self.recall_setup(reg)
             try:
-                captured, settings = self.capture(channels, minmax=minmax)
+                taken = self._inputs_on(channels) if len(channels) > 1 else channels
+                captured, settings = self.capture(taken, minmax=minmax)
             except BaseException as e:
                 with contextlib.suppress(AttributeError):
                     e.recalled, e.backup = reg, backup
@@ -1711,9 +1705,22 @@ class FlukeScopeMeter:
         settings["Fluke recalled register"] = str(reg)
         settings["Fluke capture"] = (f"held by the recall of setup register {reg}" if self.profile.recall_holds
                                      else f"live, under setup register {reg} as recalled")
+        skipped = [letter for letter in channels if letter not in taken]
+        if skipped:
+            settings["Fluke inputs not captured"] = f"{' and '.join(skipped)} (off in setup register {reg})"
         if backup is not None:
             settings["Fluke setup backup"] = str(backup)
         return captured, settings
+
+    def _inputs_on(self, channels: str) -> str:
+        """`channels` without the inputs the meter's present setup has off (its decoded "A" / "B" on or off). An
+        input whose state is not decoded is kept, and so is every one when all are off: the capture then fails
+        in the meter's own words."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None:
+            return channels
+        decoded = setup_map.settings(self.setup().raw)
+        return "".join(letter for letter in channels if decoded.get(letter) != "off") or channels
 
     @staticmethod
     def _register(register: int, allowed: range | None) -> int:

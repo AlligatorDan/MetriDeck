@@ -56,12 +56,14 @@ class FakeFluke199CPort(FakeFluke123Port):
     register 15, the starting setup with AUTO off (MANUAL) in that register, for the desk's way out of AUTO.
     `qs_registers_refused` refuses every `QS <n>` of a stored register with acknowledge 2 and error word 32
     ("invalid number of parameters"), held or empty, as the bench meter did on 2026-12-08 while `RS` still
-    recalled them."""
+    recalled them. `qs_shows_live` answers `QS <n>` of a register that holds a setup with the live setup instead,
+    as the bench meter did on 2026-12-14 (an empty register is still refused as empty)."""
 
     _PS_BUMP_NODES: tuple[int, ...] = ()           # 199C stores a received PS block unchanged
 
     def __init__(self, *, mode: str = "scope", table_changes: int = 0, auto_refuses_writes: bool = False,
-                 manual_register: int | None = None, qs_registers_refused: bool = False, **port_kwargs: Any):
+                 manual_register: int | None = None, qs_registers_refused: bool = False,
+                 qs_shows_live: bool = False, **port_kwargs: Any):
         if mode not in ("scope", "meter", "trend", "trend_stopped"):
             raise ValueError(f"a simulated 199C is in 'scope', 'meter', 'trend' or 'trend_stopped', not {mode!r}")
         # the 123's constructor reads its own setup for `mode`: start it as a scope and set the 199C's own state
@@ -77,6 +79,7 @@ class FakeFluke199CPort(FakeFluke123Port):
         self._table_queries = 0
         self.auto_refuses_writes = auto_refuses_writes
         self.qs_registers_refused = qs_registers_refused
+        self.qs_shows_live = qs_shows_live
         if manual_register is not None:
             self.stored[_number_or_refused(str(manual_register))] = edit_setup(self.setup, {AUTO_NODE_199C: b"\x00"})
 
@@ -114,7 +117,8 @@ class FakeFluke199CPort(FakeFluke123Port):
                 return self.setup
             if self.qs_registers_refused:
                 raise _Rejected(2, _PARAMETER_COUNT)
-            return self._register(argument)         # 1 to 15 when stored; out of range is acknowledge 2
+            stored = self._register(argument)       # 1 to 15 when stored; out of range is acknowledge 2
+            return self.setup if self.qs_shows_live else stored
         if name == "QP":
             if argument not in ("0", "0,0"):
                 raise _Rejected(1, _OUT_OF_RANGE)
@@ -173,6 +177,8 @@ class FakeFluke199CPort(FakeFluke123Port):
         if self.mode == "scope":
             if trace not in (10, 20) or modifier:
                 raise _Rejected(2, 0)           # 11 and 21 are TrendPlot records only
+            if trace == 20 and not _b_on(self.setup):
+                raise _Rejected(2, 0)           # input B off: the bench meter refused QW 20 (2026-12-14)
             return _recorded(f"qw{trace}_scope.bin")
         if trace not in (11, 21):               # a trend mode: only the TrendPlot records answer
             raise _Rejected(2, 0)
@@ -206,6 +212,15 @@ class FakeFluke199CPort(FakeFluke123Port):
         if number not in self.stored:
             raise _Rejected(2, 0)
         return self.stored[number]
+
+
+def _b_on(setup: bytes) -> bool:
+    """Input B's on bit (node 20, 0x80); a setup that cannot be read counts as B on, as this fake always did."""
+    try:
+        data = {node.id: node.data for node in parse_setup(setup)}.get(20)
+    except ProtocolError:
+        return True
+    return data is None or bool(data[0] & 0x80)
 
 
 def _auto_on(setup: bytes) -> bool:
