@@ -716,6 +716,7 @@ Zadig replaces the Windows driver for **DSO2D15** with **WinUSB**, which Hantek'
 
 - [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) defines MetriDeck's multi-instrument architecture, hardware archetypes, and phased roadmap.
 - [ADR 001: Meter Workspace Boundary](docs/adr/001-meter-workspace.md) documents the Waveforms + Meters UI architecture boundary.
+- [Release notes](docs/release-notes.md) list what Phase 2 adds and fixes, what was verified on the bench, and what is still open.
 - [Hardware quirks](docs/hardware-notes.md) documents firmware behavior, waveform metadata, and deep-transfer recovery, and what the Fluke 123 and 199C were observed to do.
 - [Lessons learned](docs/lessons-learned.md) covers reliable captures and automated bench tests.
 - [Planned features](docs/planned-features.md) outlines ideas for future releases.
