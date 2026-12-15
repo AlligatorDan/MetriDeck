@@ -121,7 +121,10 @@ class InstrumentSlot:
         with self.io:
             try:
                 self._link = self._open_link(self.config)
-                identity = self._link.identity
+                raw_identity = self._link.identity
+                identity = getattr(raw_identity, "raw", raw_identity)
+                if identity is not None and not isinstance(identity, str):
+                    identity = str(identity)
             except Exception as e:  # noqa: BLE001 - whatever it is, the slot shows it and the next op retries
                 failure = e
         if failure is None:
@@ -153,7 +156,8 @@ class InstrumentSlot:
                 unrestored, closed = self._close_link(), True
         if isinstance(failure, OSError):
             self._set_state("error", _joined(str(failure), unrestored), unrestored=unrestored)
-            raise DsoError(f"lost the Fluke on {self.config.port}: {failure}") from failure
+            kind = "OpenLCR" if self.config.model == "openlcr" else "Fluke"
+            raise DsoError(f"lost the {kind} on {self.config.port}: {failure}") from failure
         if closed:
             if lost:
                 why = failure if failure is not None else "lost track of the meter's speed"

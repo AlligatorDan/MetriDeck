@@ -17,10 +17,10 @@ from ..errors import (DsoError, FlukeRejected, NoTrigger, Preempted, ProtocolErr
 PROTOCOL = 2
 
 MAX_HEADER = 1 << 16
-# The biggest payload the service legitimately relays: an ARB upload (8192 code bytes + a small header)
-# or one waveform packet (4000 data bytes + a 128 byte header). The limit bounds what an unauthenticated
-# local process can make the service allocate, so it stays close to that.
-MAX_PAYLOAD = 1 << 16
+# The biggest payload the service legitimately relays: an ARB upload (8192 code bytes + a small header),
+# a waveform packet (4000 data bytes + a 128 byte header), or an OpenLCR 320x240 RGB565 BMP screen dump
+# (153,666 bytes). Bounded well below 1 MiB to cap unauthenticated local allocations.
+MAX_PAYLOAD = 1 << 18
 
 # What `fluke_exchange` takes: one command, no CR or LF (use with fullmatch).
 FLUKE_COMMAND = re.compile(r"[A-Z]{2}( [ -~]*)?")

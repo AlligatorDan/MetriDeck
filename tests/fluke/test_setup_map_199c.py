@@ -80,6 +80,14 @@ def test_a_trigger_source_code_not_in_the_table_is_shown_as_its_bytes():
     }
 
 
+def test_every_reading_kind_the_picker_writes_decodes_in_reading_1():
+    """The bench, 2026-12-14: after the desk set R1 to A · Hz (node 51 = 80 01 0b 0a 08), the settings read
+    "Reading 1: unknown (0x80010b0a08)". Every kind the reading picker writes decodes by name."""
+    for payload, name in (("8001030101", "V rms"), ("8002020101", "V AC"), ("8001200101", "V AC PWM"),
+                          ("8001040101", "V peak-to-peak"), ("80010b0a08", "Hz")):
+        assert decode_settings(_block((51, bytes.fromhex(payload))))["Reading 1"] == name
+
+
 def test_a_timebase_missing_from_the_block_leaves_its_key_out():
     raw = _block(
         (11, b"\x03"), (14, bytes.fromhex("00000004ff")),
@@ -112,3 +120,91 @@ def test_the_nodes_are_found_by_id_not_by_their_place_in_the_block():
     reordered = _block(*reversed(nodes))
     assert decode_settings(reordered) == decode_settings(_fixture("qs_scope_1ms.bin"))
     assert decode_scales(reordered) == {1: 1.0, 2: 5.0}
+
+
+import pytest
+
+def test_decode_and_encode_reading_slots_199c_verified_bytes():
+    from metrideck.instruments.fluke.setup_map_199c import (
+        READING_KINDS_199C,
+        decode_reading_slots_199c,
+        encode_reading_slot_199c,
+        parse_reading_spec_199c,
+    )
+
+    raw_meter = _fixture("qs_meter.bin")
+    assert decode_reading_slots_199c(raw_meter) == {"R1": ("A", "V rms"), "R2": ("A", "Hz")}
+    assert decode_reading_slots_199c(_fixture("qs_scope_1ms.bin")) == {
+        "R1": ("A", "V peak-to-peak"),
+        "R2": ("A", "Hz"),
+    }
+
+    assert parse_reading_spec_199c("A · V rms") == ("A", "V rms")
+    assert parse_reading_spec_199c("B · Hz") == ("B", "Hz")
+    assert parse_reading_spec_199c("V AC PWM", source="b") == ("B", "V AC PWM")
+
+    nodes = {n.id: n.data for n in parse_setup(raw_meter)}
+    # Verify exact bytes for all 5 bench-verified kinds on R1 and R2
+    assert encode_reading_slot_199c("R1", "A", "V rms", nodes) == {51: bytes.fromhex("8001030101")}
+    assert encode_reading_slot_199c("R1", "A", "V AC", nodes) == {51: bytes.fromhex("8001020101")}
+    assert encode_reading_slot_199c("R1", "A", "V AC PWM", nodes) == {51: bytes.fromhex("8001200101")}
+    assert encode_reading_slot_199c("R1", "A", "V peak-to-peak", nodes) == {51: bytes.fromhex("8001040101")}
+    assert encode_reading_slot_199c("R2", "A", "Hz", nodes) == {52: bytes.fromhex("80010b0a08")}
+    assert set(READING_KINDS_199C) == {"V rms", "V AC", "V AC PWM", "V peak-to-peak", "Hz"}
+
+    # Selecting source B automatically enables input B (node 20 bit 0x80) if B was off
+    b_off_nodes = dict(nodes)
+    b_off_nodes[20] = b"\x00\x00"
+    edits = encode_reading_slot_199c("R2", "B", "Hz", b_off_nodes)
+    assert edits == {52: bytes.fromhex("80020b0a08"), 20: b"\x80\x00"}
+
+    # Unmapped kind or wrong slot refuses cleanly without guessing
+    with pytest.raises(ValueError, match="verified kinds"):
+        encode_reading_slot_199c("R1", "A", "V DC", nodes)
+    with pytest.raises(ValueError, match="reading slot"):
+        encode_reading_slot_199c("R3", "A", "Hz", nodes)
+
+
+def test_scopemeter_configure_reading_199c_123_and_190(tmp_path):
+    from metrideck.errors import FlukeError, RecordingWouldStop
+    from metrideck.instruments.fluke import sim190, sim199c
+    from metrideck.instruments.fluke.codec import edit_setup
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+    from metrideck.instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, decode_reading_slots_199c
+    from metrideck.instruments.fluke.sim123 import fake_link as fake_link_123
+
+    # 1. Fluke 199C with AUTO on (fixture default node 115 = 0x1f) refuses before sending PS
+    link199 = sim199c.fake_link(mode="scope")
+    meter199 = FlukeScopeMeter(link199)
+    with pytest.raises(FlukeError) as exc_info:
+        meter199.configure_reading("R2", "B · Hz", tmp_path / "b199")
+    assert AUTO_BLOCKER_MESSAGE in str(exc_info.value)
+
+    # 2. Fluke 199C with AUTO off (node 115 = 0x00) backs up, writes node 52 + enables B, verifies readback
+    link199._port.setup = edit_setup(link199._port.setup, {115: b"\x00", 20: b"\x00\x00"})
+    res = meter199.configure_reading("R2", "B · Hz", tmp_path / "b199")
+    assert res.backup.is_file()
+    assert res.settings["B"] == "on"
+    assert decode_reading_slots_199c(meter199.setup().raw)["R2"] == ("B", "Hz")
+
+    # 3. Fluke 199C recording refuses with RecordingWouldStop
+    link199._port.recording = True
+    with pytest.raises(RecordingWouldStop):
+        meter199.configure_reading("R1", "A · V AC", tmp_path / "b199")
+
+    # 4. Fluke 123 configures A.main and B.main (enabling B) with backup + readback, refuses A.sub
+    link123 = fake_link_123()
+    meter123 = FlukeScopeMeter(link123)
+    res123 = meter123.configure_reading("A.main", "Hz", tmp_path / "b123")
+    assert res123.backup.is_file()
+    assert res123.settings["A reading"] == "Hz"
+    res123_b = meter123.configure_reading("B.main", "V AC", tmp_path / "b123")
+    assert res123_b.settings["B"] == "on"
+    assert res123_b.settings["B reading"] == "V AC"
+    with pytest.raises(ValueError, match="A.sub"):
+        meter123.configure_reading("A.sub", "Hz", tmp_path / "b123")
+
+    # 5. Fluke 190 Series II refuses clearly as unmapped
+    meter190 = FlukeScopeMeter(sim190.fake_link())
+    with pytest.raises(FlukeError, match="not mapped"):
+        meter190.configure_reading("R1", "A · V rms", tmp_path / "b190")

@@ -1,0 +1,104 @@
+# MetriDeck release notes
+
+## Phase 2: Meter workspace, Fluke expansion and OpenLCR (unreleased, planned `v0.2.x`)
+
+Phase 2 of the [roadmap](metrideck-strategic-roadmap.md) (P2.1–P2.4), built on `v0.2.0`. The package version stays `0.2.0` until the release is tagged. The layout follows [ADR 001](adr/001-meter-workspace.md): **Waveforms** holds the bench oscilloscopes, **Meters** holds the Fluke ScopeMeters and the OpenLCR, and both feed the shared Log, Analyse, Library and Report tabs.
+
+### New
+
+**Meters tab and live watch deck**
+
+- A watch deck of live tiles above the selected meter's workbench:
+  - Presets, `Auto` or 1–4 tiles per row, and per-row heights you drag (double-click resets).
+  - **+ Add tile** grouped by meter and channel, and rolling min/avg/max sparklines.
+  - **Trend: Rel** / **Abs**, **Reset stats** (deck-wide or per tile), and **Hide Tiles** / **Show Tiles**.
+  - Named tile layouts: save, recall and delete them, or import and export them as JSON.
+  - Everything is kept in `metrideck.json`.
+- **Live All** starts when you open Meters and stops when you leave. **Pause** / **Resume** stays as you set it. Every meter's first reading is read at once, in parallel.
+- **Hantek tiles.** Tiles for CH1/CH2 V rms, Vpp, Vavg, Vmax, Vmin, frequency, period, duty, rise and fall are computed from the streamed frame. Selecting one opens a read-only Hantek view, a Meter view or Waveform view, with **Open in Waveforms**.
+- **Fluke 123 tiles** show units: live polling reads the meter's setup on its first tick, and every 20 s after. A tile's measurement selector sets the meter up for that reading.
+- **Fluke 199C tiles** name the reading they want: V rms, V AC, V AC PWM, V peak-to-peak or Hz, on input A or B.
+  - Picking one the meter isn't showing sets the meter up, with R1 or R2 chosen to save writes.
+  - A third different reading is flagged, and the meter is left alone.
+  - A refused change puts the tile back to what its display shows.
+- **A 199C in AUTO no longer blocks changes.** The app leaves AUTO by recalling setup register 15, then writes the setup AUTO had chosen with AUTO off, plus your change. Every write saves a backup first.
+  - Once, on the meter: press MANUAL, then **Meter → Store setup → 15**.
+  - Press AUTO on the meter to autorange again.
+- Picking a Fluke 123 or 199C in **Waveforms** opens it there, in its waveform view. It is the same panel the Meters tab uses, handed back when you switch tabs.
+
+**Fluke family**
+
+- Profiles for the Fluke 124/125 (120 family) and 192C/196C/215C/225C (190C family). They are labelled protocol-compatible and are not tested on hardware.
+- Saved memory:
+  - On the command line: `metrideck fluke memory list` and `metrideck fluke memory recall N`.
+  - In the panel: **Scan** and **Recall & capture**. It asks first and backs up the meter's setup. It captures live under the recalled setup, and only the inputs that setup has on.
+- `metrideck --demo` adds a simulated Fluke 199C and OpenLCR beside the Hantek and the Fluke 123.
+
+**OpenLCR (FNIRSI LC1020E)**
+
+- A USB-CDC driver reached through the MetriDeck service, and a simulated `FakeLCR`.
+- `metrideck lcr` commands:
+  - `info`, `measure`, `watch` and `screen` (BMP).
+  - `set`, which reads every setting back and warns about any the meter changed.
+  - `sweep` (100 Hz – 100 kHz), which puts the meter's settings back when it ends.
+  - `batch` and `export`.
+- The OpenLCR panel has:
+  - A live readout and the meter's settings.
+  - Frequency sweeps with a log-frequency chart.
+  - Component batches with nominal, tolerance and PASS/FAIL, run with **Record Part** or **Auto-Stab** (records a part once its reading is stable).
+  - **Save to Library** and **Export .xlsx**.
+- **Report** includes OpenLCR sweeps (log-X charts) and component batches (PASS/FAIL tables).
+
+**Logging and correlation**
+
+- Correlation triggers (`>`, `<`, `outside`) bookmark log rows in `.events.jsonl` and/or take synchronized scope captures into the log's Library group. Use `metrideck log --trigger` or the Log tab's **Correlation triggers**. Report includes the correlated logs.
+- Apache Parquet export: `metrideck log --parquet`, or **Export Parquet…** in the Log tab. Install with `pip install "metrideck[parquet]"`.
+- **Capture all** captures every instrument in parallel. The manifest keeps the bench order.
+
+### Fixed
+
+- The app could crash when a Fluke result reached the Meters page: the page rebuilt its tiles on the meter's worker thread. Results now reach the page on the GUI thread.
+- 199C:
+  - The way out of AUTO no longer reads register 15 first. The 199C answers `QS 15` with its live setup, so that check refused a way out that worked.
+  - The memory list no longer shows the live setup as a register's contents, and `metrideck fluke setup show --register N` warns that it is the live setup.
+  - The settings now name every reading kind the picker writes. Hz used to show as "unknown".
+- Recall & capture:
+  - It no longer fails when the recalled setup has an input off: the meter refused that input's trace and nothing was saved.
+  - A capture that fails after the recall now says that the meter has the recalled setup, and where the backup of the old one is.
+- A meter's refusal notice clears when its panel gives it another setup (Recall setup, Recall & capture, Load setup, Default setup).
+- OpenLCR:
+  - After an exchange that failed partway, the link resyncs with `*IDN?`, so a late reply is no longer read as the next answer.
+  - `lcr set` and `lcr sweep` hold the meter for the whole command.
+  - A sweep's settings restore is best effort, bias last, and never hides the sweep's own error.
+- Auto-Stab now turns off only when its own batch run ends.
+- Custom tiles for an instrument not listed yet are kept and saved.
+- A log's scheduled waveforms come from its first column that can capture.
+- The light theme stays light on a dark Windows desktop.
+- The Fluke and OpenLCR workbenches scroll instead of squashing when the Meters workbench is dragged short.
+
+### Verified on the bench
+
+The Fluke 199C (firmware `V08.04`, COM6) was checked through the desktop app on 2026-12-14. Details are in the [hardware notes](hardware-notes.md#bench-run-2026-12-14-desktop-app).
+
+- **Reading change with AUTO off:** R1 to A · Hz. It was written, read back and shown.
+- **Reading change with AUTO on:** the app recalled register 15, AUTO went off, and only the reading and AUTO changed. The ranges AUTO had chosen were kept.
+- **A refused change:** handled on the GUI thread without a crash, and the tile went back to the meter's reading.
+- **Recall & capture of register 15:** the backup was saved and the setup recalled. That setup had B off, so the meter refused B's trace. The fix, which captures only the inputs that are on, has been tested on the simulator, not yet on the bench.
+- The meter was left as found.
+
+### Known limitations and open items
+
+- **Not yet checked on the bench:** LC1020E Auto-Stab, in particular that it stays on through another job, such as a screenshot, finishing.
+- **199C:**
+  - Of the reading writes, only R1 A · Hz has been sent from a PC on the bench. Reading 2, input B and the other kinds come from front-panel observation.
+  - `QS n` answers the live setup, so a register's contents can't be read.
+- **On the command line:**
+  - `fluke set` still refuses while a 199C is in AUTO. The desktop app leaves AUTO by itself.
+  - `fluke memory recall` doesn't back up the meter's setup first. The desktop's Recall & capture does.
+- **Not yet in this release:** a keypress or footswitch trigger for component batches. Use **Record Part**, **Auto-Stab** or `lcr batch --manual`.
+- **Untested models:**
+  - The Fluke 124/125 and 192C/196C/215C/225C are protocol-compatible only.
+  - The Fluke 190 Series II runs on the simulator only.
+  - The Fluke 123's setup recall (`RS`) has no hardware test.
+
+For releases up to `v0.2.0`, see the GitHub release pages. [`beta-release-notes.md`](beta-release-notes.md) is the FreeScope 0.1.0 Windows beta draft.

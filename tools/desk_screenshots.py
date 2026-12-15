@@ -109,15 +109,26 @@ def main() -> int:
                 _wait(app, lambda: win.desk_status.color() == "green", "the demo service to answer")
 
                 page = win.instruments_page
+                meters = win.meters_page
                 meter = demo.SIMULATED_METER.id
-                assert meter in page.panels, f"the demo's meter has no panel: {sorted(page.panels)}"
-                page.select(meter)
-                panel = page.panels[meter]
+                assert meter in meters.panels, f"the demo's meter has no panel: {sorted(meters.panels)}"
+                win.tabs.setCurrentWidget(meters)
+                meters.select(meter)
+                panel = meters.panels[meter]
                 # what a person does with the splitter handle: the controls column wants the whole
                 # "Capture A / B / A+B / Min/Max" row on screen, which its share at this size would hide
                 panel.findChild(QSplitter).setSizes([790, 900])
                 panel.refresh()
                 _wait(app, lambda: _panel_answered(panel), "the meter panel to read its meter")
+                # Also populate the other two demo meters so all three top watch-deck tiles show live values.
+                if demo.SIMULATED_199C.id in meters.panels:
+                    f199 = meters.panels[demo.SIMULATED_199C.id]
+                    f199.refresh()
+                    _wait(app, lambda: any(f199.reading_values().values()), "the Fluke 199C panel to read")
+                if demo.SIMULATED_LCR.id in meters.panels:
+                    lcr_panel = meters.panels[demo.SIMULATED_LCR.id]
+                    lcr_panel.refresh_button.click()
+                    _wait(app, lambda: lcr_panel._last_reading is not None, "the OpenLCR panel to read")
                 panel.capture_ab_button.click()
                 _wait(app, lambda: panel.last_capture is not None and not panel.capture_in_progress()
                       and bool(panel.view.curves), "the meter panel to show its capture")
@@ -130,11 +141,10 @@ def main() -> int:
                     time.sleep(0.02)
                 _shoot(win, LIST_SHOT)
 
+                win.tabs.setCurrentWidget(page)
                 page.select(BENCH)
                 bench = page.bench_page
-                win.resize(1280, 800)       # both lanes fit cleanly at a standard 1280x800 laptop size
-                _wait(app, lambda: all(lane.settings_label.text() != NOT_READ for lane in bench.lanes.values()),
-                      "every bench lane to show its settings")
+                win.resize(1280, 800)       # lanes fit cleanly at a standard 1280x800 laptop size
                 # M1 on the demo Hantek: the scope has only CH1, so invert it (−CH1) so the math curve is clearly
                 # distinct from CH1 on the square wave. Set before Capture all, so the capture is saved with it
                 hantek = win.capture_tab
@@ -143,8 +153,9 @@ def main() -> int:
                 _wait(app, lambda: not bench.running() and bench.manifest is not None,
                       "Capture all to finish", timeout_s=120.0)
                 page.select(BENCH)              # the lanes show what their panels captured
-                _wait(app, lambda: all(lane.shown is not None for lane in bench.lanes.values()),
-                      "every lane to have a capture to show")
+                capturable = [ident for ident in bench.lanes if ident != demo.SIMULATED_LCR.id]
+                _wait(app, lambda: all(bench.lanes[ident].shown is not None for ident in capturable),
+                      "every waveform lane to have a capture to show")
                 _wait(app, lambda: "M1" in hantek.view.math_traces(), "M1 to be computed on the demo Hantek")
                 _shoot(win, BENCH_SHOT)
 
@@ -158,6 +169,7 @@ def main() -> int:
                 _shoot(dialog, ADD_SHOT)
 
                 _wait(app, lambda: not win.instruments_page.capture_in_progress()
+                      and not win.meters_page.capture_in_progress()
                       and not win.capture_tab.capture_in_progress(), "the captures to be saved")
                 dialog.close()
                 win.close()

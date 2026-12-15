@@ -31,11 +31,13 @@ from PySide6.QtCore import QObject, QMetaObject, QThread, Qt, Signal, Slot
 
 from ..datalog.definition import LogDefinition
 from ..datalog.runner import LogRunner, Waveform, header_units, pc_now
-from ..datalog.sources import FlukeSource, HantekSource
+from ..datalog.sources import FlukeSource, HantekSource, OpenLcrSource
 from ..datalog.writer import CsvLogWriter
 from ..errors import DsoError
 from ..instruments.fluke.f123 import Fluke123
+from ..instruments.fluke.profiles import PROFILES
 from ..instruments.models import MODELS
+from ..instruments.openlcr import OpenLCR
 from ..instruments.registry import HANTEK, find_instrument, load_instruments
 from ..scope import Scope
 from ..service.protocol import is_cancelled
@@ -93,6 +95,18 @@ def open_fluke(*, ident: str, port: str | None, kind: str, share: bool, name: st
         meter.close()                 # through the client: the meter ends at 1200 baud
 
 
+@contextlib.contextmanager
+def open_openlcr(*, ident: str, port: str | None, kind: str, share: bool, name: str,
+                 cancel: threading.Event | None, on_socket: Callable[[socket.socket], None] | None):
+    """An OpenLCR meter through the service on the port the instrument list names."""
+    meter = OpenLCR.connect(ident, kind=kind, share=share, name=name, expect_port=port,
+                            cancel=cancel, on_socket=on_socket)
+    try:
+        yield OpenLcrSource(meter, ident)
+    finally:
+        meter.close()
+
+
 class LogWorker(QObject):
     """One log at a time: the instruments, the runner and the bounded view of what happened."""
 
@@ -102,11 +116,12 @@ class LogWorker(QObject):
     def __init__(self, *, library: Library | None = None,
                  connect_hantek: Callable = open_hantek,
                  connect_fluke: Callable = open_fluke,
+                 connect_openlcr: Callable = open_openlcr,
                  math_for: Callable[[str], list[dict]] | None = None) -> None:
         super().__init__()
         self.library = library
         self._math_for = math_for                  # an instrument's math setup, saved with its waveforms
-        self._connect = {"dso2d15": connect_hantek, "fluke123": connect_fluke}
+        self._connect = {"dso2d15": connect_hantek, "fluke123": connect_fluke, "openlcr": connect_openlcr}
         self.qthread: QThread | None = None
         # the log's one stop token: the connects cancel on it and the runner stops on it
         self.stop_event = threading.Event()
@@ -126,6 +141,7 @@ class LogWorker(QObject):
         self._logging = False
         self._definition: LogDefinition | None = None
         self._folder: Path | None = None
+        self._csv_path: Path | None = None
 
     # ---- the thread --------------------------------------------------------------------------------------
 
@@ -140,6 +156,11 @@ class LogWorker(QObject):
 
     def is_logging(self) -> bool:
         return self._logging
+
+    @property
+    def csv_path(self) -> Path | None:
+        """The CSV file path written by the active or most recent log run, if one was created."""
+        return self._csv_path
 
     def shutdown(self, timeout_s: float = 10.0) -> bool:
         """Stop the log and end the thread; returns whether the thread stopped. The window that gets False
@@ -164,6 +185,7 @@ class LogWorker(QObject):
         self.stop_event = threading.Event()
         self._definition = definition
         self._folder = Path(folder)
+        self._csv_path = None
         self._logging = True
         with self._lock:
             self._row, self._rows, self._elapsed_s = None, 0, 0.0
@@ -265,7 +287,8 @@ class LogWorker(QObject):
                     # Each instrument's sockets are the worker's to close only while its connect is running:
                     # `_open` tracks them for that while and hands them back to the client afterwards, so a
                     # Stop during a row lets the read finish and the client say its own goodbye.
-                    for ident, (model, port) in self._instruments(definition).items():
+                    reading_instruments = self._instruments(definition)
+                    for ident, (model, port) in reading_instruments.items():
                         if self.stop_event.is_set():
                             break                       # a Stop is never followed by another instrument's work
                         connector = self._connector(model)
@@ -274,17 +297,29 @@ class LogWorker(QObject):
                         sources[ident] = self._open(
                             stack, connector, ident=ident, port=port, kind="gui", share=True, name=CLIENT,
                             cancel=self.stop_event)     # `_open` supplies this connect's own `on_socket`
+                    capture_sources = {}
+                    for ident, (model, port) in self._capture_instruments(definition, reading_instruments).items():
+                        if self.stop_event.is_set():
+                            break
+                        connector = self._connector(model)
+                        if connector is None:
+                            raise DsoError(f"{ident} is a {model}: the Log tab cannot capture from it")
+                        capture_sources[ident] = self._open(
+                            stack, connector, ident=ident, port=port, kind="gui", share=True, name=CLIENT,
+                            cancel=self.stop_event)
                     if self.stop_event.is_set():
                         raise _Cancelled()
                     units = header_units(definition, sources)      # the models' tables: no instrument traffic
                     writer = CsvLogWriter(folder, definition, sources, started=pc_now(), units=units)
+                    self._csv_path = writer.csv_path
                     # From here the writer owns open files, so it gets a cleanup owner at once: if anything
                     # between here and the run fails, the log is still finalized. `close` does nothing once the
                     # runner has closed the log itself, so it is never closed twice.
                     stack.callback(writer.close, _STARTUP_ENDING)
                     runner = LogRunner(definition, sources, writer,
-                                       save_capture=self._save_waveform(definition, writer),
-                                       on_row=self._on_row, on_notice=self._on_notice)
+                                       save_capture=self._save_waveform(definition, writer, capture_sources),
+                                       on_row=self._on_row, on_notice=self._on_notice,
+                                       capture_sources=capture_sources or None)
                     runner.stop_event = self.stop_event      # the same token the connects cancelled on
                     reason = runner.run()
             except _Cancelled:
@@ -370,35 +405,87 @@ class LogWorker(QObject):
             wanted[ident] = (config.model, config.port)
         return wanted
 
+    def _capture_instruments(self, definition: LogDefinition,
+                             reading_instruments: dict[str, tuple[str, str | None]]) -> dict[str, tuple[str, str | None]]:
+        """Extra capture-only instruments requested by cross-instrument correlation trigger rules."""
+        if not definition.triggers:
+            return {}
+        try:
+            configured = {config.id: config for config in load_instruments()}
+        except Exception as e:  # noqa: BLE001
+            log.warning("log: the instrument list could not be read: %s", e)
+            configured = {}
+        has_capturable = any(
+            bool(MODELS[model].captures) for model, _port in reading_instruments.values() if model in MODELS
+        )
+        extra: dict[str, tuple[str, str | None]] = {}
+        for rule in definition.triggers:
+            if rule.action not in ("capture", "both"):
+                continue
+            target = rule.capture_instrument
+            if target is None:
+                if has_capturable:
+                    continue
+                target = HANTEK.id
+            if target in reading_instruments or target in extra:
+                continue
+            if target == HANTEK.id:
+                extra[target] = (HANTEK.model, HANTEK.port)
+                continue
+            config = configured.get(target) or find_instrument(target, configs=list(configured.values()))
+            if config is None:
+                model = target if target in MODELS and MODELS[target].addable else "<model>"
+                raise DsoError(f"no instrument named {target!r} "
+                               f"(configured: {', '.join(configured) or 'none'}); "
+                               f"metrideck instruments add {model} COMx")
+            model_desc = MODELS.get(config.model)
+            if self._connector(config.model) is None or (model_desc is not None and not model_desc.captures):
+                shown = model_desc.display_name if model_desc is not None else config.model
+                raise DsoError(f"the log cannot capture from {target} ({shown})")
+            if not config.port:
+                raise DsoError(f"{target} has no serial port in the instrument list")
+            extra[target] = (config.model, config.port)
+        return extra
+
     def _connector(self, model: str) -> Callable | None:
-        """How this log opens that instrument. Every Fluke ScopeMeter goes through the service the same way -
-        it is the meter's own profile, not the model name, that decides the commands it answers - so a 190
-        Series II is opened on the 123's door. A model with no door here is None."""
+        """How this log opens that instrument. Every Fluke ScopeMeter shares the Fluke connector; OpenLCR
+        uses its own connector."""
         if model in self._connect:
             return self._connect[model]
-        if model in MODELS and MODELS[model].connection == "serial":
+        if model in PROFILES:
             return self._connect["fluke123"]
         return None
 
     # ---- what the log says, and how it reaches the view ----------------------------------------------------
 
-    def _save_waveform(self, definition: LogDefinition, writer: CsvLogWriter):
+    def _save_waveform(self, definition: LogDefinition, writer: CsvLogWriter,
+                       capture_sources: dict | None = None):
         """The runner's save callback: the capture goes into the window's Library as part of this log's
         group, which is how the Library can say which log a waveform came from. What the Library could not
         write comes back with it, so the log's journal says what is missing."""
         if self.library is None:
             return None
+        instruments = list(dict.fromkeys([*(ref.instrument for ref in definition.readings),
+                                          *(capture_sources or ())]))
         group = {"id": writer.csv_path.stem, "started": writer.started.isoformat(timespec="seconds"),
-                 "instruments": [ref.instrument for ref in definition.readings],
+                 "instruments": instruments,
                  # the writer's folder is resolved when the log is opened, so a `--out`-style folder named
                  # relative to some other program's working directory still says where this log really is
                  "log": str(writer.csv_path)}
 
-        def save(capture, settings, instrument: str, row: int):
+        def save(capture, settings, instrument: str, row: int, trigger: dict | None = None):
             """One waveform, in the Library as part of this log's group; the runner notes the file, and the
             warning too when the Library had to keep the capture without its metadata."""
+            notes = ""
+            if isinstance(trigger, dict):
+                label = trigger.get("label") or trigger.get("reading") or "trigger"
+                rule = trigger.get("rule") or ""
+                val = trigger.get("value")
+                val_txt = f"value={val:g}" if isinstance(val, (int, float)) else ""
+                parts = [p for p in (rule, val_txt) if p]
+                notes = f"Correlated trigger: {label}" + (f" ({', '.join(parts)})" if parts else "")
             saved = self.library.save_capture(
-                capture, name=f"{definition.name} row {row} {instrument}", settings=settings,
+                capture, name=f"{definition.name} row {row} {instrument}", notes=notes, settings=settings,
                 client=CLIENT, group=group, math=self._math_of(instrument))
             return Waveform(saved.npz, saved.warning)
         return save
@@ -420,7 +507,7 @@ class LogWorker(QObject):
             self._rows += 1
             self._elapsed_s = float(row["elapsed_s"])
             self._row = {"row": row["row"], "time": row["time"], "elapsed_s": row["elapsed_s"],
-                         "values": values}
+                         "values": values, "events": list(row.get("events", ()))}
         self._wakeup()
 
     def _on_notice(self, kind: str, event: dict) -> None:
@@ -521,6 +608,11 @@ def notice_text(kind: str, event: dict) -> str:
     what = event.get("reading") or event.get("instrument") or ""
     if kind == "waveform":
         return f"waveform {where}-> {event.get('npz', '')}"
+    if kind == "bookmark":
+        desc = event.get("label") or event.get("rule") or event.get("reason") or "triggered"
+        val = event.get("value")
+        detail = f"{desc} (value={val:g})" if isinstance(val, (int, float)) else str(desc)
+        return f"bookmark {where}{what}: {detail}"
     if kind == "delay":
         return f"late {where}by {event.get('late_s', 0):.1f} s"
     if kind == "settings_change":

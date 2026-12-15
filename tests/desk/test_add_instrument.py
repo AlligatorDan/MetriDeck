@@ -27,6 +27,7 @@ from metrideck.desk.config import DeskConfig  # noqa: E402
 from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
 from metrideck.desk.instruments_page import ADD_LABEL, InstrumentsPage  # noqa: E402
 from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.errors import DsoError  # noqa: E402
 from metrideck.fake import FakeTransport  # noqa: E402
@@ -106,18 +107,20 @@ def registry_file(tmp_path, monkeypatch):
 
 
 class Page:
-    """An `InstrumentsPage` and everything it made, with the Add row driven the way the window drives it."""
+    """`InstrumentsPage` (Waveforms) + `MetersPage` (Meters), wired together the way `MainWindow` drives them."""
 
-    def __init__(self, widget: InstrumentsPage, workers: list[object]) -> None:
-        self.widget, self.workers = widget, workers
-        widget.add_requested.connect(widget.open_add_dialog)        # as `MainWindow` connects it
+    def __init__(self, widget: InstrumentsPage, meters: MetersPage, workers: list[object]) -> None:
+        self.widget, self.meters, self.workers = widget, meters, workers
+        widget.add_requested.connect(widget.open_add_dialog)
+        widget.instruments_changed.connect(meters.reload)
+        meters.instruments_changed.connect(widget.sync_bench)
 
     @property
     def panels(self) -> dict[str, object]:
-        return self.widget.panels
+        return {**self.widget.panels, **self.meters.panels}
 
     def worker(self, ident: str):
-        return self.widget.panels[ident].worker
+        return self.meters.panels[ident].worker
 
     def current(self) -> str:
         return self.widget.current()
@@ -143,9 +146,13 @@ def make_page(qtbot, registry_file, tmp_path):
             workers.append(worker)
             return worker
 
-        widget = InstrumentsPage(StubCaptureTab(), library or Library(tmp_path / "library"), make_worker)
+        lib = library or Library(tmp_path / "library")
+        cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=lib.dir, reports_dir=tmp_path / "reports")
+        meters = MetersPage(lib, cfg, make_worker)
+        qtbot.addWidget(meters)
+        widget = InstrumentsPage(StubCaptureTab(), lib, meter_panels=meters.panels)
         qtbot.addWidget(widget)
-        pages.append(Page(widget, workers))
+        pages.append(Page(widget, meters, workers))
         return pages[-1]
 
     try:
@@ -154,7 +161,9 @@ def make_page(qtbot, registry_file, tmp_path):
         for page in pages:
             if page.widget.add_dialog is not None:
                 page.widget.add_dialog.close()
+            page.meters.stop_workers()
             page.widget.stop_workers()
+            page.meters.shutdown()
             page.widget.shutdown()
 
 
@@ -621,7 +630,7 @@ def test_the_configured_list_shows_what_is_set_up_and_the_hantek_cannot_be_remov
 
 def test_remove_selected_instrument(qtbot, rig, make_page):
     page = make_page(FLUKE, OTHER)
-    page.widget.select(OTHER.id)
+    page.meters.select(OTHER.id)
     worker = page.worker(OTHER.id)
     told: list[str] = []
     page.widget.message.connect(told.append)
@@ -633,7 +642,8 @@ def test_remove_selected_instrument(qtbot, rig, make_page):
     wait_until(lambda: OTHER.id not in rig.status()["instruments"], timeout=20)   # the service let the slot go
     qtbot.waitUntil(lambda: OTHER.id not in page.panels, timeout=10000)
     assert "shutdown" in worker.calls                 # its meter thread was stopped, and its saves drained
-    assert page.current() == HANTEK.id                # and the page that went away under the selection
+    assert page.meters.current() == FLUKE.id          # selection falls back to remaining meter
+    assert page.current() == HANTEK.id
     assert registry.load_instruments() == [HANTEK, FLUKE]
     assert dialog.configured_ids() == [HANTEK.id, FLUKE.id]
     assert told and "restart" not in told[-1].lower()
@@ -692,7 +702,7 @@ def test_the_demo_service_really_reloads_its_instruments(qtbot, tmp_path, monkey
 
     monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
     with demo.session():
-        assert registry.load_instruments() == [HANTEK, demo.SIMULATED_METER]
+        assert registry.load_instruments() == [HANTEK, *demo.DEMO_METERS]
         dialog = build_dialog(qtbot, demo=True, list_ports=lambda: ["COM6"])
         told: list[str] = []
         dialog.change_finished.connect(told.append)

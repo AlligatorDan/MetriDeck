@@ -195,10 +195,15 @@ def _instruments(fake: bool) -> dict:
         from ..instruments.fluke.sim123 import fake_link
         from ..instruments.fluke.sim190 import fake_link as fake_190_link
         from ..instruments.fluke.sim199c import fake_link as fake_199c_link
+        from ..instruments.openlcr.fake import FakeLCRLink
 
         model = _fake_fluke190_model()
-        instruments = [HANTEK, InstrumentConfig("fluke123", "fluke123", "FAKE")]
-        fakes = {"fluke123": fake_link}
+        instruments = [
+            HANTEK,
+            InstrumentConfig("fluke123", "fluke123", "FAKE"),
+            InstrumentConfig("openlcr", "openlcr", "FAKELCR"),
+        ]
+        fakes = {"fluke123": fake_link, "openlcr": FakeLCRLink}
         if model:
             # its own port name, because a service gives two meters on one port one slot: nothing opens this
             # one, but it has to be able to exist beside the simulated 123

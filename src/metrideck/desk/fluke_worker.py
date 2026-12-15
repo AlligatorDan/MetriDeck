@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -21,7 +22,9 @@ from ..errors import DisplayChanged, DsoError, FlukeRejected, Preempted, Protoco
 from ..instruments.fluke import Fluke123
 from ..instruments.fluke.backups import setup_backup_dir
 from ..instruments.fluke.profiles import PROFILES
+from ..instruments.fluke.scopemeter import PHASE_RECALLED
 from ..instruments.fluke.setup_map_123 import active_channels
+from ..instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, AUTO_OFF_REGISTER_199C
 from ..instruments.fluke.writable import SetReadbackError
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig, find_instrument, normalize_port
@@ -30,6 +33,11 @@ from .worker import Cancelled, ScopeWorker, is_outage
 log = logging.getLogger("metrideck.desk")
 
 POLL_MIN_MS = 50                     # a readings poll may not spin
+# While a readings poll runs, how often a meter whose readings carry no unit of their own re-reads the setup that
+# names them (a 123: `QM <no>` is a bare number, and the function - V DC, Hz, duty... - is node 12 / 22 of its
+# setup). The first tick of every poll reads it for any model with a decoded setup, so the watch deck knows the
+# units and active functions from the start; the repeat catches a function changed on the meter's own keys.
+POLL_SETTINGS_REFRESH_S = 20.0
 
 # What the panel shows instead of readings while a 199C's TrendPlot records: its `QM` would end the recording
 # (`FlukeProfile.queries_stop_recording`), so the numbers wait for the recording to stop, or for a download the
@@ -48,7 +56,8 @@ SLOT_STOPPING = "the MetriDeck service is stopping"
 
 # Record-only keys kept in saved capture metadata, never shown in the live panel's Settings table.
 _RECORD_ONLY_KEYS = frozenset({
-    "Instrument", "Fluke identity", "Serial port",
+    "Instrument", "Fluke identity", "Serial port", "Fluke recalled register", "Fluke capture",
+    "Fluke setup backup",
     "Fluke first sample (s from trigger)", "Fluke waveform clock",
     "Channel 1 label", "Channel 2 label",
 })
@@ -65,6 +74,27 @@ def _record_only_key(key: object) -> bool:
     name = str(key)
     return (name in _RECORD_ONLY_KEYS or name.startswith(":")
             or (name.startswith("Channel ") and name.endswith(" label")))
+
+
+def _recalled_note(e: BaseException) -> str:
+    """What a Recall & capture that failed after its `RS` left behind: the recalled setup on the meter, and the
+    backup of the one it had (`FlukeScopeMeter.recall_and_capture`)."""
+    register = getattr(e, "recalled", None)
+    if register is None:
+        return ""
+    backup = getattr(e, "backup", None)
+    kept = f"; the setup it had is in {backup}" if backup is not None else ""
+    return f" (the meter now has setup register {register}, recalled before the capture failed{kept})"
+
+
+def _leaves_auto(meter) -> bool:
+    """A 199C: the desk takes it out of AUTO itself for a write, by recalling `AUTO_OFF_REGISTER_199C`."""
+    return getattr(getattr(meter, "profile", None), "setup_map", None) == "199c"
+
+
+def _way_out(meter) -> dict:
+    """The keyword a write on this meter is given so that AUTO does not refuse it (none for other models)."""
+    return {"auto_off_register": AUTO_OFF_REGISTER_199C} if _leaves_auto(meter) else {}
 
 
 def display_held(meter) -> bool | None:
@@ -134,14 +164,35 @@ def _write_reason(e: Exception) -> str:
     return str(e) or "the worker is closing"
 
 
-def _with_backup(e: Exception) -> str:
-    """The failure text of an error raised after a setup backup was written, naming that backup for the
-    person, unless the text already says where it is (`set_settings` wraps its own link failures with
-    "; backup: <path>", and `SetReadbackError` names it too). Only a path the driver attached is said:
-    the takeover and outage classes keep their exact messages for classification."""
-    text = str(e)
+def _write_outcome(e: Exception) -> str:
+    """A failed setup write's outcome in words, by `_write_failure`'s one rule (R7-7, R7-15): without the backup
+    the driver attaches once it is written, nothing was sent ("the write was not sent: ..."); with it, the
+    meter's definite answers keep their own words and every other outcome is uncertain and says so. A write
+    that recalled a setup register to leave a 199C's AUTO before it failed says that too (its phase), and
+    the backup's path is named whenever the text does not already name it."""
     backup = getattr(e, "backup", None)
-    if backup is not None and "backup" not in text:
+    reason = _write_reason(e)
+    if backup is None:
+        return f"the write was not sent: {reason}"
+    if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
+        text = reason                       # the meter answered definitely: keep its own words
+    else:
+        text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
+        if getattr(e, "phase", None) == PHASE_RECALLED:
+            text += (" (it had already recalled the setup register that takes the meter out of AUTO, so the "
+                     "meter may now have that register's setup)")
+    if str(backup) not in text:             # I4: the path, not the word "backup", decides
+        text = f"{text}; backup: {backup}"
+    return text
+
+
+def _with_backup(text: str, e: BaseException) -> str:
+    """`text`, the failure of `e`, naming the setup backup `e` carries (one the driver attached after writing
+    it), unless the text already names that path (`set_settings` wraps its own link failures with
+    "; backup: <path>", `SetReadbackError` names it, and so does `_recalled_note`). Only a path the driver
+    attached is said: the takeover and outage classes keep their exact messages for classification."""
+    backup = getattr(e, "backup", None)
+    if backup is not None and str(backup) not in text:
         return f"{text}; backup: {backup}"
     return text
 
@@ -240,6 +291,7 @@ class FlukeWorker(QObject):
                                                # which the panel asks the person about before it sends them on
     screenshot_saved = Signal(str)
     setup_saved = Signal(str)
+    memory_registers = Signal(object)        # list[MemoryRegister] of occupied stored memory registers
     trend_log_saved = Signal(str)            # the CSV of a TrendPlot recording saved as a log
     trend_log_notice = Signal(str)           # what the meter's clock has to say about that log's times
     done = Signal(str)                       # one action the panel asked for is finished
@@ -253,6 +305,10 @@ class FlukeWorker(QObject):
                                                 # {"settings": [names], "readback": {name: decoded value}}, else None;
                                                 # said once per write, an aborted or never-sent write included
     write_blocked = Signal(str)              # why writes are refused now ("" when they are allowed), on Refresh
+    reading_slots = Signal(dict)             # decoded display slots {R1: (source, kind) | None, ...} for 199C
+    reading_configured = Signal(str, str, dict, str)    # slot, measurement label, read-back settings, backup path
+    reading_config_failed = Signal(str, str)            # slot, human explanation when configuring a reading fails
+    auto_left = Signal(int)                  # a write found a 199C in AUTO and left it by recalling this register first
 
     _release_timer_stop = Signal(int)
 
@@ -314,6 +370,13 @@ class FlukeWorker(QObject):
         self._overridden_wait = False
         self._override_timer: QTimer | None = None
         self._poll_timer: QTimer | None = None
+        self._polling = False
+        self._poll_interval_ms = POLL_MIN_MS
+        # when the next poll tick also reads the setup (monotonic seconds; None: never during this poll)
+        self._poll_settings_next: float | None = None
+        self._poll_identity_due = False      # the first tick of a poll says what meter it is (cached: no traffic)
+        # a 123's readings are bare numbers whose unit is the function its setup names
+        self._units_from_setup = self._profile is not None and self._profile.setup_map == "123"
 
     # ---- thread ----------------------------------------------------------------------
     def start(self) -> "FlukeWorker":
@@ -334,6 +397,7 @@ class FlukeWorker(QObject):
     @Slot()
     def _on_started(self) -> None:
         self._poll_timer = QTimer(self)
+        self._poll_timer.setSingleShot(True)
         self._poll_timer.timeout.connect(self._poll_tick)
 
     def _init_ctrl_timers(self, parent: QObject) -> None:
@@ -634,23 +698,23 @@ class FlukeWorker(QObject):
                 except Exception:  # noqa: BLE001
                     pass
             return
+        # A Recall & capture that failed after its `RS` left the meter on the recalled setup: every branch
+        # says so, and where the setup it had is (`_recalled_note`; "" for every other failure).
         if isinstance(e, Preempted):        # another MetriDeck took the meter for good
             self._drop()
-            self._emit(self.failed, str(e))
+            self._emit(self.failed, str(e) + _recalled_note(e))
             return
         if is_outage(e) or str(e).startswith(SLOT_STOPPING):
             self._drop()                    # the next call reconnects to the service
             if self._outage is None:
                 self._outage = str(e)
-                self._emit(self.failed, str(e))
+                self._emit(self.failed, str(e) + _recalled_note(e))
             return
         if isinstance(e, (DsoError, ValueError, TypeError)):
-            self._emit(self.failed, _with_backup(_explain(e)))
+            self._emit(self.failed, _with_backup(_explain(e) + _recalled_note(e), e))
             return
         log.exception("fluke worker job failed")
-        backup = getattr(e, "backup", None)
-        suffix = f"; backup: {backup}" if backup is not None and "backup" not in str(e) else ""
-        self._emit(self.failed, f"{type(e).__name__}: {e}{suffix}")
+        self._emit(self.failed, _with_backup(f"{type(e).__name__}: {e}{_recalled_note(e)}", e))
 
     def _write_failure(self, e: Exception, write_id: int | None) -> None:
         """The terminal outcome of a failed `set_settings` (rulings R7-7, R7-8, R7-15): said once, tied to
@@ -694,26 +758,16 @@ class FlukeWorker(QObject):
             if self._outage is None:
                 self._outage = str(e)
         # One wording rule for every exit, the same whether or not the worker is stopping (R7-15 / N8).
-        if backup is None:
-            # No backup: the write never started, so nothing may have reached the meter.
-            self.settings_write_failed.emit(f"the write was not sent: {_write_reason(e)}", write_id, None)
-            return
-        reason = _write_reason(e)
         mismatch = None
-        if isinstance(e, SetReadbackError):
+        if backup is not None and isinstance(e, SetReadbackError):
             # Finding 6: the setting that failed its read-back, and what the meter actually has when the
             # post-write setup decoded it, from the failed write itself - no refresh needed
             mismatch = {"settings": [e.setting],
                         "readback": {e.setting: e.readback} if e.readback is not None else {}}
-        if isinstance(e, (FlukeRejected, SetReadbackError, RecordingWouldStop)):
-            text = reason                   # the meter answered definitely: keep its own words
-        else:
-            if not isinstance(e, (DsoError, ValueError, TypeError)):
-                log.exception("fluke settings write failed")
-            text = reason if "uncertain" in reason else f"the write outcome is uncertain: {reason}"
-        if str(backup) not in text:         # I4: the path, not the word "backup", decides
-            text = f"{text}; backup: {backup}"
-        self.settings_write_failed.emit(text, write_id, mismatch)
+        if backup is not None and not isinstance(
+                e, (FlukeRejected, SetReadbackError, RecordingWouldStop, DsoError, ValueError, TypeError)):
+            log.exception("fluke settings write failed")
+        self.settings_write_failed.emit(_write_outcome(e), write_id, mismatch)
 
     def _ctrl_failure(self, e: Exception) -> None:
         if isinstance(e, Cancelled) or self._stopping.is_set():
@@ -787,12 +841,19 @@ class FlukeWorker(QObject):
             choices = table(block)
             blocker = getattr(meter, "write_blocker", None)
             blocked = blocker(block) if blocker is not None else None
+            if blocked == AUTO_BLOCKER_MESSAGE and _leaves_auto(meter):
+                blocked = None              # AUTO is no refusal here: a write leaves it first (`_way_out`)
         except RecordingWouldStop:
             self._emit(self.settings_paused, SETTINGS_PAUSED)
             return
         self._emit(self.settings, settings)
         self._emit(self.writable, choices)
         self._emit(self.write_blocked, blocked or "")
+        slots_fn = getattr(meter, "reading_slots_from", None)
+        if slots_fn is not None:
+            slots = slots_fn(block)
+            if slots:
+                self._emit(self.reading_slots, slots)
 
     def _read_numbers(self, meter) -> None:
         """The meter's readings, or `READINGS_PAUSED` while its TrendPlot records and a reading would end it. A 199C
@@ -926,6 +987,42 @@ class FlukeWorker(QObject):
             self._ensure().recall_setup(int(register))
         self._run(act, name="recall_setup")
 
+    @Slot()
+    def list_memory_registers(self) -> None:
+        """Scan readable stored memory registers (`QS <n>`) and emit the occupied `MemoryRegister` list."""
+        def act() -> None:
+            meter = self._ensure()
+            self._emit(self.memory_registers, meter.list_memory_registers())
+        self._run(act, name="list_memory_registers")
+
+    @Slot(int, str, bool, object)
+    def recall_and_capture(self, register: int, channels: str, minmax: bool, tag: object = None) -> None:
+        """Recall stored register `register` and capture its waveform traces under one hold. The setup the
+        meter had is backed up first, where settings writes keep theirs; a capture that fails after the recall
+        says the meter now has the recalled setup, and where the one it had is."""
+        def act() -> None:
+            try:
+                if self._captures_dir is None:
+                    raise DsoError("no captures folder is configured, and a setup backup is required "
+                                   "before recalling a setup register")
+                meter = self._ensure()
+                selected = channels or "".join(self.model.channels)
+                backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
+                capture, settings = meter.recall_and_capture(int(register), selected, minmax=bool(minmax),
+                                                             backup_dir=backup_dir)
+            except Cancelled:
+                raise
+            except Exception as e:
+                if tag is not None:
+                    self._emit(self.capture_failed, tag, _explain(e) + _recalled_note(e))
+                raise
+            self._emit(self.captured, capture, settings, tag)
+            panel_settings = _panel_settings(settings)
+            if panel_settings:
+                self._emit(self.settings, panel_settings)
+            self._note_held(meter)
+        self._run(act, name="recall_and_capture")
+
     @Slot(str)
     def save_setup(self, path: str) -> None:
         def act() -> None:
@@ -957,10 +1054,60 @@ class FlukeWorker(QObject):
                 raise DsoError("no captures folder is configured, and a setup backup is required "
                                "before writing settings")
             backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
-            result = self._ensure().set_settings(dict(changes), backup_dir)
+            meter = self._ensure()
+            result = meter.set_settings(dict(changes), backup_dir, **_way_out(meter))
             self.settings_written.emit(result.settings, str(result.backup), write_id)
             self._emit(self.settings, result.settings)
+            self._say_left_auto(result)
         self._run(act, name="set_settings", write=True, write_id=write_id)
+
+    @Slot(str, str, str)
+    def configure_reading(self, slot: str, measurement: str, source: str = "") -> None:
+        """Configure a ScopeMeter reading slot (`A.main`/`B.main` on 120; `R1`/`R2` on 199C) with backup
+        and readback verification, then immediately read fresh numbers so the watch deck updates."""
+        slot_s = str(slot or "").strip()
+        meas_s = str(measurement or "").strip()
+        src_s = str(source or "").strip()
+        if self._cleaned or self._stopping.is_set():
+            self.reading_config_failed.emit(slot_s, "the meter worker is closing")
+            return
+
+        def act() -> None:
+            try:
+                if self._captures_dir is None:
+                    raise DsoError("no captures folder is configured, and a setup backup is required "
+                                   "before configuring meter readings")
+                backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
+                meter = self._ensure()
+                result = meter.configure_reading(slot_s, meas_s, backup_dir, source=src_s or None,
+                                                 **_way_out(meter))
+            except Exception as exc:  # noqa: BLE001 - report clearly to the watch deck without killing thread
+                if isinstance(exc, Cancelled) or self._stopping.is_set():
+                    raise
+                # a setup write like `set_settings`: what it left the meter with, and where its backup is
+                self._emit(self.reading_config_failed, slot_s, _write_outcome(exc))
+                if isinstance(exc, Preempted) or is_outage(exc) or str(exc).startswith(SLOT_STOPPING):
+                    raise
+                return
+            label = f"{src_s} · {meas_s}" if src_s else meas_s
+            self._emit(self.settings, result.settings)
+            backup = "" if result.backup is None else str(result.backup)      # "": nothing needed writing
+            self._emit(self.reading_configured, slot_s, label, result.settings, backup)
+            if src_s and slot_s in ("R1", "R2"):
+                self._emit(self.reading_slots, {slot_s: (src_s, meas_s)})
+            self._say_left_auto(result)
+            try:
+                self._read_numbers(meter)
+            except Exception:  # noqa: BLE001 - config succeeded; next poll will refresh readings
+                pass
+
+        # busy, as the meter's other actions are: the panel holds them for the ~10 s this setup write takes
+        self._run(act, name="configure_reading")
+
+    def _say_left_auto(self, result) -> None:
+        register = getattr(result, "left_auto", None)
+        if register is not None:
+            self._emit(self.auto_left, int(register))
 
     @Slot(str)
     def save_screenshot(self, path: str) -> None:
@@ -1042,21 +1189,65 @@ class FlukeWorker(QObject):
 
     @Slot(float)
     def poll_readings(self, interval_s: float) -> None:
-        """Emit the numbers every `interval_s` until `stop_polling()`. Each read takes its own turn at the
-        meter, so another program's command always fits in, and a poll never says "busy"."""
+        """Emit the numbers immediately and then every `interval_s` until `stop_polling()`. Each read takes
+        its own turn at the meter, so another program's command always fits in, and a poll never says "busy"."""
+        was_polling = self._polling
+        self._poll_interval_ms = max(POLL_MIN_MS, int(float(interval_s) * 1000))
+        self._polling = True
+        if not was_polling:
+            self._poll_identity_due = True
+            if self.model.decodable_setup:
+                self._poll_settings_next = 0.0    # the first tick reads the setup too: units and functions
         if self._poll_timer is not None:
-            self._poll_timer.start(max(POLL_MIN_MS, int(float(interval_s) * 1000)))
+            if not was_polling:
+                self._poll_timer.stop()
+                QTimer.singleShot(0, self._poll_tick)
+            elif not self._poll_timer.isActive():
+                self._poll_timer.start(self._poll_interval_ms)
 
     @Slot()
     def stop_polling(self) -> None:
+        self._polling = False
         if self._poll_timer is not None:
             self._poll_timer.stop()
 
     @Slot()
     def _poll_tick(self) -> None:
-        def act() -> None:
-            self._read_numbers(self._ensure())
-        self._run(act, busy=False)
+        if not self._polling or self._stopping.is_set() or self._cleaned:
+            return
+        try:
+            def act() -> None:
+                meter = self._ensure()
+                if self._poll_identity_due:
+                    self._poll_identity_due = False
+                    self._emit(self.identity, meter.identity)
+                if self._poll_settings_due():
+                    self._poll_settings(meter)
+                self._read_numbers(meter)
+            self._run(act, busy=False)
+        finally:
+            if self._polling and not self._stopping.is_set() and not self._cleaned and self._poll_timer is not None:
+                self._poll_timer.start(self._poll_interval_ms)
+
+    def _poll_settings_due(self) -> bool:
+        """Whether this poll tick reads the setup as well: the first tick of a poll (any model with a decoded
+        setup), then every `POLL_SETTINGS_REFRESH_S` for a model whose readings take their unit from it."""
+        due_at = self._poll_settings_next
+        if due_at is None or time.monotonic() < due_at:
+            return False
+        self._poll_settings_next = (time.monotonic() + POLL_SETTINGS_REFRESH_S) if self._units_from_setup else None
+        return True
+
+    def _poll_settings(self, meter) -> None:
+        """The setup read of a poll tick. A meter that refuses or garbles this one read still has its numbers read
+        on the same tick (they are what the poll is for), and the setup is asked again on the next due tick; a lost
+        connection or a takeover goes to the job's own failure handling, as any read does."""
+        try:
+            self._read_settings(meter)
+        except (FlukeRejected, ProtocolError) as e:
+            log.warning("%s: setup read while polling failed: %s", self.instrument_id, e)
+            if self._poll_settings_next is None:
+                self._poll_settings_next = time.monotonic() + POLL_SETTINGS_REFRESH_S
 
     # ---- the meter another program is holding -------------------------------------------
     def _do_ask_release(self) -> None:

@@ -1,9 +1,13 @@
-"""The Capture tab's left-hand instrument list, and the page it switches between.
+"""The Waveforms tab's left-hand oscilloscope list, and the page it switches between.
 
-One row per configured instrument (plus "All instruments" and "Add instrument"), a dot for what the service
-says about it, and a stack holding the Hantek's page - today's `CaptureTab`, unchanged - and one `FlukePanel`
-per configured meter. The window talks to this page: which instrument is showing, what its plot is, and what
-has to be closed when the window closes.
+Per ADR-001 (Option B: Data-Model Split), Waveforms owns bench oscilloscopes (starting with the Hantek
+`CaptureTab`) plus the bench-wide "All instruments" (`BenchView`) overview. Fluke ScopeMeters and OpenLCR
+meters live exclusively in `MetersPage` (`Meters` tab) with zero duplication.
+
+A ScopeMeter row (or its lane in "All instruments") opens that meter here, in its Waveform view: the page
+borrows the one panel `MetersPage` owns (`set_meter_lender`) and gives it back when Waveforms stops showing,
+so there is still one panel and one worker per meter. An OpenLCR has no waveform: its row emits
+`meter_selected(ident)` and the window jumps to it in the Meters tab, as every meter row did before.
 """
 from __future__ import annotations
 
@@ -14,12 +18,12 @@ from PySide6.QtCore import QCoreApplication, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QSplitter, QStackedWidget, QWidget
 
+from ..instruments.fluke.profiles import PROFILES
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
 from . import colours
 from .add_instrument import AddInstrumentDialog
 from .bench_view import BenchView
-from .fluke_panel import FlukePanel
 from .status import StatusView, instrument_view, view
 
 BENCH = "*bench*"                 # the selection that means "show every instrument"; no registry id has a *
@@ -49,10 +53,14 @@ class InstrumentList(QListWidget):
 
     add_requested = Signal()
     selected = Signal(str)
+    meter_selected = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._views: dict[str, StatusView] = {}
+        self._meter_ids: set[str] = set()           # every meter row
+        self._scope_meter_ids: set[str] = set()     # the ScopeMeters among them, which can open here
+        self._opens_here = False                    # whether they do (the page has a lender)
         self._dark = True
         self._ident = HANTEK.id           # what is showing, so "Add instrument" can put it back
         self.currentRowChanged.connect(self._on_current_row)
@@ -69,11 +77,27 @@ class InstrumentList(QListWidget):
         return None if row < 0 else self.ids()[row]
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
-        """Rebuild the rows from the instrument list, keeping the selection where it still exists."""
+        """Rebuild the Waveforms sidebar rows: "All instruments", every configured instrument, and
+        "+ Add instrument…".
+
+        Meter rows (Fluke ScopeMeters, OpenLCR) act purely as status-bearing navigation links into the
+        Meters tab: no meter panel is ever instantiated inside Waveforms (ADR-001 Invariant #2).
+        """
         wanted = {BENCH: BENCH_LABEL, HANTEK.id: MODELS[HANTEK.model].display_name}
+        meter_ids: set[str] = set()
+        scope_meter_ids: set[str] = set()
         for config in items:
             if config.id != HANTEK.id:
-                wanted[config.id] = f"{MODELS[config.model].display_name} · {config.port}"
+                desc = MODELS.get(config.model)
+                label = desc.display_name if desc is not None else config.model
+                wanted[config.id] = f"{label} · {config.port}" if config.port else label
+                if InstrumentsPage._is_meter(config.model):
+                    meter_ids.add(config.id)
+                    if config.model in PROFILES:
+                        scope_meter_ids.add(config.id)
+        self._meter_ids = meter_ids
+        self._scope_meter_ids = scope_meter_ids
+        meter_ids = {ident for ident in meter_ids if self._jumps(ident)}
         was = self._ident
         self.blockSignals(True)
         self.clear()
@@ -84,12 +108,22 @@ class InstrumentList(QListWidget):
         add = QListWidgetItem(ADD_LABEL)
         self.addItem(add)
         self.blockSignals(False)
-        self._select_row(was if was in wanted else HANTEK.id)
+        target = was if (was in wanted and was not in meter_ids) else HANTEK.id
+        self._select_row(target)
         self._repaint_rows()
 
     def select(self, ident: str) -> None:
         """Show `ident` (the same thing a click on its row does)."""
         self._select_row(ident)
+
+    def set_opens_here(self, opens_here: bool) -> None:
+        """Whether a ScopeMeter row opens its meter on this page (True) or jumps to the Meters tab."""
+        self._opens_here = bool(opens_here)
+        self._repaint_rows()
+
+    def _jumps(self, ident: str | None) -> bool:
+        """A row that is a shortcut to the Meters tab: an OpenLCR, or any meter when nothing can open it here."""
+        return ident in self._meter_ids and not (self._opens_here and ident in self._scope_meter_ids)
 
     def set_status(self, status: dict | None, me_pid: int) -> None:
         """The dots and tooltips: the Hantek from `view`, every meter from its own slot in the service's
@@ -129,12 +163,13 @@ class InstrumentList(QListWidget):
                 item.setToolTip("Every instrument at once")
                 continue
             shown = self._views.get(ident)
+            suffix = " (Meters tab)" if self._jumps(ident) else ""
             if shown is None:
                 item.setIcon(QIcon(_dot_pixmap("green", self._dark)))
-                item.setToolTip(item.text())         # the full name, even before a status says more
+                item.setToolTip(f"{item.text()}{suffix}")         # the full name, even before a status says more
                 continue
             item.setIcon(QIcon(_dot_pixmap(shown.color, self._dark)))
-            item.setToolTip(f"{item.text()}: {shown.text}")
+            item.setToolTip(f"{item.text()}{suffix}: {shown.text}")
 
     def _select_row(self, ident: str) -> None:
         for row, row_ident in enumerate(self.ids()):
@@ -145,42 +180,51 @@ class InstrumentList(QListWidget):
     def _on_current_row(self, row: int) -> None:
         ident = self.current_id()
         if ident is None:                           # "Add instrument…": ask, and put the page back
+            self.blockSignals(True)
             self._select_row(self._ident)
+            self.blockSignals(False)
             self.add_requested.emit()
+            return
+        if self._jumps(ident):                      # meter shortcut: keep Waveforms where it is, jump to Meters
+            self.blockSignals(True)
+            self._select_row(self._ident)
+            self.blockSignals(False)
+            self.meter_selected.emit(ident)
             return
         self._ident = ident
         self.selected.emit(ident)
 
 
 class InstrumentsPage(QWidget):
-    """The Capture tab: the list, and the page of whichever instrument it shows."""
+    """The Waveforms tab: oscilloscope list, scope pages, and the bench-wide "All instruments" view."""
 
     capture_saved = Signal(object)          # whatever the visible page saved
     record_changed = Signal(object)         # a page rewrote the shown capture's math
     group_finished = Signal(object)         # Capture all manifest was written
     message = Signal(str)
-    trend_log_saved = Signal(str)           # a meter's TrendPlot, saved as a log: the Library lists it
+    trend_log_saved = Signal(str)           # kept for signal parity; meter downloads emit from MetersPage
     selected = Signal(str)
+    meter_selected = Signal(str)            # a meter that does not open here was picked: switch to Meters tab
+    instruments_changed = Signal()          # Add/Remove dialog updated the instrument registry
     add_requested = Signal()
 
-    def __init__(self, capture_tab, library, make_fluke_worker: Callable[[InstrumentConfig], object],
+    def __init__(self, capture_tab, library, make_fluke_worker: Callable[[InstrumentConfig], object] | None = None,
                  logs_dir: Path | str | None = None, parent: QWidget | None = None,
-                 device_math=None) -> None:
+                 device_math=None, *, meter_panels: dict[str, object] | None = None) -> None:
         super().__init__(parent)
         self.capture_tab = capture_tab
-        self._device_math = device_math              # each meter's math setup, by its instrument id
+        self._device_math = device_math
         self.library = library
         self._make_worker = make_fluke_worker
-        # the folder a meter panel downloads a TrendPlot recording into: the desk's log folder, the same one
-        # the Log tab writes and the Library lists
         self._logs_dir = logs_dir
         self.panels: dict[str, QWidget] = {HANTEK.id: capture_tab}
         self._configs: dict[str, InstrumentConfig] = {}
+        self._bench_order: list[str] = [HANTEK.id]
         self._selected = HANTEK.id
-        self._stopped: set[object] = set()             # meter workers already shut down, so we do not ask twice
-        self._closing: list[QWidget] = []              # panels whose meter thread has not stopped yet
-        self._dark = True                              # the theme the window is using, for a panel built later
-        self._service: dict | None = None              # the last status the window passed in, and who we are
+        self._stopped: set[object] = set()
+        self._closing: list[QWidget] = []
+        self._dark = True
+        self._service: dict | None = None
         self._me_pid = 0
         self._refresh_pending = False
         self._refresh_guard = 0
@@ -189,13 +233,16 @@ class InstrumentsPage(QWidget):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(0)
         self._refresh_timer.timeout.connect(self._apply_service_refresh)
-        self.demo = False                              # `metrideck --demo`: its own meters, nothing to scan for
-        self.add_dialog: AddInstrumentDialog | None = None   # the "+ Add instrument…" dialog, while it is open
+        self.demo = False
+        self.add_dialog: AddInstrumentDialog | None = None
+        self._lender = None                         # the Meters page, which lends a ScopeMeter's panel here
+        self._lent: tuple[str, QWidget] | None = None   # the ScopeMeter panel borrowed and showing now
+        self._active = True                         # Waveforms is the tab showing (the window says when not)
 
         self.instrument_list = InstrumentList()
         self.instrument_list.setMinimumWidth(LIST_MIN_WIDTH)
         self.stack = QStackedWidget()
-        self.bench_page = BenchView(library, self.panels)     # "All instruments": every lane at once
+        self.bench_page = BenchView(library, self.panels, meter_panels=meter_panels)
         self.stack.addWidget(self.bench_page)
         self.stack.addWidget(capture_tab)
         split = QSplitter(Qt.Horizontal)
@@ -211,11 +258,11 @@ class InstrumentsPage(QWidget):
         layout.addWidget(split)
 
         self.instrument_list.selected.connect(self.select)
+        self.instrument_list.meter_selected.connect(self.meter_selected)
         self.instrument_list.add_requested.connect(self.add_requested)
-        self.bench_page.selected.connect(self.select)         # clicking a lane goes to that instrument
+        self.bench_page.selected.connect(self._on_bench_selected)
         self.bench_page.message.connect(self.message)
         self.bench_page.group_finished.connect(self.group_finished)
-        # a lane shows what its panel shows: refresh it when that panel changes or captures
         capture_tab.capture_saved.connect(lambda _rec: self.refresh_bench())
         capture_tab.controls_changed.connect(self.refresh_bench)
         capture_tab.capture_saved.connect(self.capture_saved)
@@ -230,13 +277,103 @@ class InstrumentsPage(QWidget):
         return self._selected
 
     def ordered_ids(self) -> list[str]:
-        """The sidebar's instrument ids top to bottom, Hantek first; no bench or add rows."""
-        return self.instrument_list.ids_in_order()
+        """The bench instrument ids top to bottom, Hantek first; no bench or add rows."""
+        return list(self._bench_order)
+
+    def _on_bench_selected(self, ident: str) -> None:
+        if ident == BENCH or ident in self.panels or self._opens_here(ident):
+            self.select(ident)
+        else:
+            self.meter_selected.emit(ident)
+
+    # ---- a ScopeMeter opened here ------------------------------------------------------------------
+    def set_meter_lender(self, lender) -> None:
+        """Open ScopeMeters on this page. `lender` is the Meters page: `lend_panel(ident)` hands over the panel
+        it owns for that meter (None for one it cannot lend) and `reclaim_panel()` takes it back. A panel it
+        closes while lent here (its instrument removed or changed) is given back first, through its
+        `panel_closing` signal."""
+        self._lender = lender
+        self.instrument_list.set_opens_here(lender is not None)
+        closing = getattr(lender, "panel_closing", None)
+        if closing is not None:
+            closing.connect(self._on_meter_closing)
+
+    def shown_meter(self) -> str | None:
+        """The ScopeMeter whose panel this page is showing, or None."""
+        return self._lent[0] if self._lent is not None else None
+
+    def _opens_here(self, ident: str | None) -> bool:
+        config = self._configs.get(ident) if ident is not None else None
+        return self._lender is not None and config is not None and config.model in PROFILES
+
+    def _borrow(self, ident: str) -> QWidget | None:
+        if self._lent is not None and self._lent[0] == ident:
+            return self._lent[1]
+        self.give_back_meter()
+        panel = self._lender.lend_panel(ident)
+        if panel is None:
+            return None
+        self.stack.addWidget(panel)
+        self._lent = (ident, panel)
+        return panel
+
+    def give_back_meter(self) -> None:
+        """Hand a borrowed ScopeMeter panel back to the Meters page. Its row stays selected, so Waveforms
+        opens it again the next time it shows."""
+        if self._lent is None:
+            return
+        _ident, panel = self._lent
+        self._lent = None
+        self.stack.removeWidget(panel)
+        self._lender.reclaim_panel()
+
+    def on_tab_entered(self) -> None:
+        """Waveforms is showing again: a ScopeMeter that was selected here is borrowed back."""
+        self._active = True
+        if self._lent is None and self._opens_here(self._selected):
+            self.select(self._selected)
+
+    def on_tab_left(self) -> None:
+        """Waveforms stopped showing: the Meters page has its panel back before anything else can show it."""
+        self._active = False
+        self.give_back_meter()
+
+    def _on_meter_closing(self, ident: str) -> None:
+        if self._lent is not None and self._lent[0] == ident:
+            self.give_back_meter()
+            if self._active:
+                self.select(HANTEK.id)
+
+    def set_meter_panels(self, meter_panels: dict[str, object] | None) -> None:
+        """Bind `MetersPage.panels` into the bench view so All instruments & Capture all include meters."""
+        self.bench_page.set_meter_panels(meter_panels)
+        self.sync_bench()
+
+    def sync_bench(self) -> None:
+        """Synchronize the sidebar, BenchView lanes, and status dots with the latest instrument list."""
+        items = self._wanted_instruments()
+        self._configs = {config.id: config for config in items}
+        self._bench_order = [HANTEK.id] + [c.id for c in items if c.id != HANTEK.id]
+        self.instrument_list.set_instruments(items)
+        self.instrument_list.select(self._selected)
+        self.bench_page.set_instruments(items)
+        self.instrument_list.set_status(self._service, self._me_pid)
+        self.bench_page.set_status(self._service, self._me_pid)
+        self.bench_page.refresh()
 
     def select(self, ident: str) -> None:
         page = self.bench_page if ident == BENCH else self.panels.get(ident)
+        if page is None and self._opens_here(ident):
+            if not self._active:                    # the Meters tab may be showing it: borrowed on coming back
+                self._selected = ident
+                self.instrument_list.select(ident)
+                self.selected.emit(ident)
+                return
+            page = self._borrow(ident)
         if page is None:                            # its instrument went away: the Hantek is always there
             ident, page = HANTEK.id, self.panels[HANTEK.id]
+        if self._lent is not None and self._lent[0] != ident:
+            self.give_back_meter()
         self._selected = ident
         self.stack.setCurrentWidget(page)
         self.instrument_list.select(ident)
@@ -246,6 +383,8 @@ class InstrumentsPage(QWidget):
 
     def visible_plot(self):
         """The plot the View menu's Fit and Scope view work on."""
+        if self._lent is not None and self._lent[0] == self._selected:
+            return self._lent[1].view
         page = self.panels.get(self._selected)
         return getattr(page, "view", None) or self.capture_tab.view
 
@@ -342,56 +481,34 @@ class InstrumentsPage(QWidget):
         if note:
             self.message.emit(note)
         self.reload()
+        self.instruments_changed.emit()
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
-        wanted = {config.id: config for config in items if config.id != HANTEK.id}
-        stale: set[str] = set()
-        for ident, panel in self.panels.items():
-            if ident == HANTEK.id:
-                continue
-            config = wanted.get(ident)
-            if (config is None or not self._is_meter(config.model)
-                    or (panel.config.model, panel.config.port) != (config.model, config.port)):
-                stale.add(ident)
-        for ident in sorted(stale):
-            self._close_panel(ident)
-        for ident, config in wanted.items():
-            if self._is_meter(config.model) and ident not in self.panels:
-                self._add_panel(config)
+        """Update the Waveforms sidebar (oscilloscopes only) and BenchView (all bench instruments).
+
+        Per ADR-001 Invariant #2, meter panels (`FlukePanel`, `OpenLcrPanel`) are never created inside
+        `InstrumentsPage`; they live exclusively in `MetersPage`.
+        """
         self._configs = {config.id: config for config in items}
+        self._bench_order = [HANTEK.id] + [c.id for c in items if c.id != HANTEK.id]
         self.instrument_list.set_instruments(items)
         self.instrument_list.select(self._selected)
         self.bench_page.set_instruments(items)
+        self.instrument_list.set_status(self._service, self._me_pid)
+        self.bench_page.set_status(self._service, self._me_pid)
         if self._selected in self.panels:
             self.stack.setCurrentWidget(self.panels[self._selected])
-            if self._selected in stale:
-                self.selected.emit(self._selected)
+        elif self._opens_here(self._selected):
+            if self._active and self._lent is None:
+                self.select(self._selected)
         elif self._selected != BENCH:
             self.select(HANTEK.id)
 
     @staticmethod
     def _is_meter(model: str) -> bool:
-        return MODELS[model].connection == "serial"
-
-    def _add_panel(self, config: InstrumentConfig) -> None:
-        worker = self._make_worker(config)
-        panel = FlukePanel(config, self.library, worker, logs_dir=self._logs_dir,
-                          device_math=self._device_math)
-        # a TrendPlot downloaded from this meter is a log like any other: whoever lists logs should hear
-        if hasattr(worker, "trend_log_saved"):
-            worker.trend_log_saved.connect(self.trend_log_saved)
-        panel.capture_saved.connect(self.capture_saved)
-        panel.record_changed.connect(self._on_record_changed)
-        panel.message.connect(self.message)
-        # a lane shows what its own panel shows, so it follows what that panel reads and saves
-        panel.capture_saved.connect(lambda _rec: self.refresh_bench())
-        panel.settings_changed.connect(self.refresh_bench)
-        # A panel built after the window painted itself starts where the others are: the theme in use, and
-        # what the service already said about its meter (else it sits there saying nothing is wrong).
-        panel.apply_theme(self._dark)
-        panel.set_status(((self._service or {}).get("instruments") or {}).get(config.id), self._me_pid)
-        self.panels[config.id] = panel
-        self.stack.addWidget(panel)
+        return model in PROFILES or model == "openlcr" or (
+            model in MODELS and MODELS[model].connection == "serial"
+        )
 
     def _on_record_changed(self, rec) -> None:
         self.refresh_bench()
@@ -501,7 +618,7 @@ class InstrumentsPage(QWidget):
         if not isinstance(instruments, dict):
             return False
         full_status = "usb" in status
-        for ident, panel in self.panels.items():
+        for ident, config in self._configs.items():
             if ident == HANTEK.id:
                 continue
             slot = instruments.get(ident)
@@ -514,10 +631,11 @@ class InstrumentsPage(QWidget):
             slot_port = slot.get("port")
             if isinstance(slot_port, str):
                 slot_port = normalize_port(slot_port)
-            if (panel.config.model, panel.config.port) != (slot.get("model"), slot_port):
+            if (config.model, config.port) != (slot.get("model"), slot_port):
                 return True
         for ident, slot in instruments.items():
-            if ident != HANTEK.id and isinstance(slot, dict) and not slot.get("retiring") and ident not in self.panels:
+            if (ident != HANTEK.id and isinstance(slot, dict)
+                    and not slot.get("retiring") and ident not in self._configs):
                 return True
         return False
 
@@ -584,6 +702,7 @@ class InstrumentsPage(QWidget):
         instruments still owe is answered by `shutdown`, once these threads have stopped and the captures
         they had already sent have been delivered."""
         self.bench_page.abort()                 # nothing of a Capture all is to be started any more
+        self.give_back_meter()                  # a borrowed ScopeMeter panel is the Meters page's to stop
         panels = [panel for ident, panel in sorted(self.panels.items()) if ident != HANTEK.id]
         panels += list(self._closing)
         results = [self._stop_worker(panel) for panel in panels]

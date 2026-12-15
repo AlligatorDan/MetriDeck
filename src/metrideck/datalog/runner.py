@@ -28,6 +28,7 @@ callbacks: a row that fails or is interrupted leaves nothing behind. Ctrl-C clos
 reason `interrupted` and is re-raised; a failed write ends the run with `write error: …`."""
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import time
@@ -37,7 +38,8 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from ..errors import Preempted, ScopeBusy, ServiceGone
-from .definition import LogDefinition, ReadingRef
+from ..instruments.models import MODELS
+from .definition import LogDefinition, ReadingRef, TriggerRule
 from .sources import Source
 from .writer import CsvLogWriter, LogWriteError
 
@@ -85,6 +87,45 @@ def _changed_keys(before: Mapping[str, str], after: Mapping[str, str]) -> list[s
     return keys
 
 
+def _saver_accepts_trigger(save_capture: WaveformSaver | None) -> bool:
+    """True when `save_capture` accepts a `trigger=` keyword argument without breaking 4-arg callbacks."""
+    if save_capture is None:
+        return False
+    try:
+        sig = inspect.signature(save_capture)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if name == "trigger" and param.kind is not inspect.Parameter.POSITIONAL_ONLY:
+            return True
+    return False
+
+
+def _source_is_capturable(source: Source) -> bool:
+    """Whether `source` can produce waveform captures according to its model table and interface."""
+    model = getattr(source, "model", "")
+    description = MODELS.get(model)
+    if description is not None and not description.captures:
+        return False
+    return callable(getattr(source, "capture", None))
+
+
+def _trigger_payload(hits: list[dict]) -> dict:
+    """Summarize one or more firing trigger rules for a correlated waveform event."""
+    first = hits[0]
+    payload: dict[str, object] = {
+        "reading": first["reading"],
+        "value": first["value"],
+        "rule": first["rule"],
+        "label": first["label"],
+    }
+    if len(hits) > 1:
+        payload["rules"] = [hit["rule"] for hit in hits]
+    return payload
+
+
 def header_units(definition: LogDefinition, sources: Mapping[str, Source]) -> dict[str, dict[str, str | None]]:
     """What to label a log's columns with, read from each source's own table.
 
@@ -106,20 +147,24 @@ class LogRunner:
     """One log's loop: the cadence, one bounded hold per instrument per row, a Stop from any thread."""
 
     def __init__(self, definition: LogDefinition, sources: dict[str, Source], writer: CsvLogWriter, *,
+                 capture_sources: Mapping[str, Source] | None = None,
                  save_capture: WaveformSaver | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  now: Callable[[], datetime] = pc_now,
                  on_row: Callable[[dict], None] | None = None,
                  on_notice: Callable[[str, dict], None] | None = None):
-        """`sources` is keyed by the instrument id the definition's readings name. `save_capture` saves
-        one waveform - capture, settings, instrument id, row - and returns the file it wrote, or a `Waveform`
-        saying what went wrong with the metadata beside it; it is called with every hold released.
+        """`sources` is keyed by the instrument id the definition's readings name. `capture_sources`
+        provides extra capturable instruments (such as an oscilloscope) that are not logged in the CSV
+        columns but can be triggered by `definition.triggers`. `save_capture` saves one waveform -
+        capture, settings, instrument id, row - and returns the file it wrote, or a `Waveform` saying
+        what went wrong with the metadata beside it; it is called with every hold released.
         `on_row(row)` and `on_notice(kind, event)` report what the last commit published.
 
         The writer is given this run's `clock`, so its once-a-second sidecar throttle follows the same
         time the rows do (ruling L6); the runner itself never forces a rewrite."""
         self.definition = definition
         self.sources = dict(sources)
+        self.capture_sources: dict[str, Source] = dict(capture_sources) if capture_sources is not None else {}
         self.writer = writer
         self.save_capture = save_capture
         self.clock = clock
@@ -129,6 +174,8 @@ class LogRunner:
         self.stop_event = threading.Event()
         self.row_wait_s = min(MAX_ROW_WAIT_S, definition.interval_s / 4)
         self.writer.clock = clock
+        self._saver_takes_trigger = _saver_accepts_trigger(save_capture)
+        self._last_trigger_row: dict[int, int] = {}
         # what each instrument last said, and whether the sidecar has it yet
         self._settings: dict[str, dict[str, str]] = {}
         self._described: set[str] = set()
@@ -240,10 +287,13 @@ class LogRunner:
                 due = due + interval_s
 
             values = self._read_row(rows)
+            fired_indices, triggered_captures = self._evaluate_triggers(rows, values)
             when = self.now()
             row_info = {"row": rows, "time": when.isoformat(timespec="milliseconds"),
                         "elapsed_s": started_at - first, "values": values, "events": list(self._events)}
             rows = self.writer.commit_row(when, started_at - first, values)
+            for idx in fired_indices:
+                self._last_trigger_row[idx] = rows - 1
             events, self._events = self._events, []
             self._publish_metadata()                  # what this row learned, now that it is committed
             if self.on_row is not None:
@@ -258,7 +308,7 @@ class LogRunner:
                 # an instrument whose connection to the service went: its row is in the files, and this is
                 # where the log ends. Asking the service again is the person's to decide, not the run's.
                 return self._lost_ending()
-            self._save_waveforms(rows - 1, rows)
+            self._save_waveforms(rows - 1, rows, triggered_captures)
             self._note_gone_sessions()              # ... or the waveform this row was due for
             if self._lost:
                 return self._lost_ending()
@@ -275,10 +325,11 @@ class LogRunner:
         log ends on the row that found it - or before its first row, when startup found it - rather than
         waiting for the next cadence to trip over the closed socket, or reaching its row limit first and
         calling that a finished log."""
-        for instrument in self._columns:
+        instruments = (*self._columns, *(inst for inst in self.capture_sources if inst not in self._columns))
+        for instrument in instruments:
             if instrument in self._lost:
                 continue
-            source = self.sources.get(instrument)
+            source = self.sources.get(instrument) or self.capture_sources.get(instrument)
             # a take-over the hold's release swallowed is latched on the connection (ruling F-b)
             taken = getattr(source, "taken_over", None)
             if taken:
@@ -469,52 +520,143 @@ class LogRunner:
             self._stage("slot_source", {"row": row, "instrument": instrument, "reading": reading,
                                         "source": source, "unit": unit})
 
-    # ---- waveforms ------------------------------------------------------------------------------------------
+    # ---- correlation triggers & waveforms -------------------------------------------------------------------
 
-    def _save_waveforms(self, row: int, committed: int) -> None:
-        """Every `waveform_every` committed rows: the capture under the hold of the first instrument in
-        the definition that has a source, the file written outside every hold (writing while holding an
-        instrument would keep it from everyone else). A failure is a note, never a stop, and so is a
-        waveform the saver kept without its metadata: the warning is journaled beside it."""
-        every = self.definition.waveform_every
-        if every is None or self.save_capture is None or committed % every or self.stop_event.is_set():
-            return
+    def _resolve_capture_instrument(self, preferred: str | None) -> str | None:
+        """Pick which instrument should handle a triggered waveform capture."""
+        if preferred is not None:
+            return preferred
+        for pool in (self.capture_sources, self.sources):
+            hantek = pool.get("hantek")
+            if hantek is not None and _source_is_capturable(hantek):
+                return "hantek"
+        for instrument, source in self.capture_sources.items():
+            if _source_is_capturable(source):
+                return instrument
         for instrument in self._columns:
             source = self.sources.get(instrument)
-            if source is None:
+            if source is not None and _source_is_capturable(source):
+                return instrument
+        for instrument, source in self.sources.items():
+            if _source_is_capturable(source):
+                return instrument
+        return None
+
+    def _evaluate_triggers(self, row: int,
+                           values: Mapping[ReadingRef, float | None]) -> tuple[list[int], dict[str, list[dict]]]:
+        """Evaluate every `TriggerRule` against `values`, staging bookmarks and queueing correlated captures."""
+        if not self.definition.triggers:
+            return [], {}
+        fired_indices: list[int] = []
+        captures: dict[str, list[dict]] = {}
+        for idx, rule in enumerate(self.definition.triggers):
+            last = self._last_trigger_row.get(idx)
+            if last is not None and (row - last) <= rule.cooldown_rows:
                 continue
-            try:
-                with source.hold(self.row_wait_s):
-                    # Stop may have arrived while this hold was being waited for: a hold granted to a run
-                    # that has ended is released, not used
-                    if self.stop_event.is_set():
-                        return
-                    capture, settings = source.capture()
-            except Exception as e:                    # noqa: BLE001 - a missed waveform says so and moves on
-                self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
-                if isinstance(e, ServiceGone):
-                    # one waveform lost is this row's; the connection going is the log's, and a scheduled
-                    # capture is as good a place as any to find out: nothing else in this row asked for it
-                    self._lost[instrument] = _why(e)
-                elif isinstance(e, Preempted):
-                    # taken over for good: no later row or waveform can reach it (ruling F-b)
-                    self._lost[instrument] = _why(e)
-                    self._taken_over.add(instrument)
-                return
-            try:
-                saved = self.save_capture(capture, settings, instrument, row)
-            except Exception as e:                    # noqa: BLE001 - saving the file is the caller's to fail
-                self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
-                return
-            waveform = saved if isinstance(saved, Waveform) else Waveform("" if saved is None else saved)
-            npz = waveform.path.name if isinstance(waveform.path, Path) else str(waveform.path)
-            self._notice("waveform", {"row": row, "instrument": instrument, "npz": npz})
-            if waveform.warning:
-                # beside the waveform it belongs to: the capture is on disk, and what it is missing has to be
-                # in the log next to it, not only in a message somebody was shown while it ran
-                self._notice("warning", {"row": row, "instrument": instrument, "npz": npz,
-                                         "reason": waveform.warning})
+            val = values.get(rule.reading)
+            if not rule.matches(val):
+                continue
+            fired_indices.append(idx)
+            wants_capture = rule.action in ("capture", "both")
+            target = self._resolve_capture_instrument(rule.capture_instrument) if wants_capture else None
+            if rule.action in ("bookmark", "both"):
+                event: dict[str, object] = {
+                    "row": row,
+                    "reading": str(rule.reading),
+                    "value": val,
+                    "rule": rule.describe(),
+                    "label": rule.label,
+                    "action": rule.action,
+                }
+                if rule.action == "both" and target is not None and self.save_capture is not None:
+                    event["triggered_capture"] = target
+                self._stage("bookmark", event)
+            if wants_capture:
+                hit = {
+                    "reading": str(rule.reading),
+                    "value": val,
+                    "rule": rule.describe(),
+                    "label": rule.label,
+                }
+                captures.setdefault(target if target is not None else "", []).append(hit)
+        return fired_indices, captures
+
+    def _save_waveforms(self, row: int, committed: int,
+                        triggered_captures: Mapping[str, list[dict]] | None = None) -> None:
+        """Every `waveform_every` committed rows and on any triggered correlated capture: the capture under
+        the instrument's hold, the file written outside every hold (writing while holding an instrument would
+        keep it from everyone else). A failure is a note, never a stop, and so is a waveform the saver kept
+        without its metadata: the warning is journaled beside it."""
+        if self.save_capture is None or self.stop_event.is_set():
             return
+        every = self.definition.waveform_every
+        periodic_instrument: str | None = None
+        if every is not None and committed % every == 0:
+            # the first column instrument that can capture a waveform at all: an LCR meter column first in
+            # the run would otherwise turn every scheduled waveform into an error note (review finding 12)
+            for instrument in self._columns:
+                source = self.sources.get(instrument)
+                if source is not None and _source_is_capturable(source):
+                    periodic_instrument = instrument
+                    break
+
+        triggered = dict(triggered_captures or {})
+        tasks: list[tuple[str, dict | None]] = []
+        if periodic_instrument is not None:
+            hits = triggered.pop(periodic_instrument, None)
+            tasks.append((periodic_instrument, _trigger_payload(hits) if hits else None))
+        for instrument, hits in triggered.items():
+            tasks.append((instrument, _trigger_payload(hits)))
+
+        for instrument, trigger_info in tasks:
+            if self.stop_event.is_set() or self._lost:
+                return
+            self._capture_one(row, instrument, trigger_info)
+
+    def _capture_one(self, row: int, instrument: str, trigger_info: dict | None) -> None:
+        """Capture and save one waveform for `instrument`, releasing the hold before calling `save_capture`."""
+        source = (self.sources.get(instrument) or self.capture_sources.get(instrument)) if instrument else None
+        if source is None:
+            reason = "no capturable instrument available" if not instrument else "this instrument is not in the run"
+            self._notice("error", {"row": row, "instrument": instrument or None, "reason": reason})
+            return
+        try:
+            with source.hold(self.row_wait_s):
+                # Stop may have arrived while this hold was being waited for: a hold granted to a run
+                # that has ended is released, not used
+                if self.stop_event.is_set():
+                    return
+                capture, settings = source.capture()
+        except Exception as e:                    # noqa: BLE001 - a missed waveform says so and moves on
+            self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
+            if isinstance(e, ServiceGone):
+                # one waveform lost is this row's; the connection going is the log's, and a scheduled
+                # capture is as good a place as any to find out: nothing else in this row asked for it
+                self._lost[instrument] = _why(e)
+            elif isinstance(e, Preempted):
+                # taken over for good: no later row or waveform can reach it (ruling F-b)
+                self._lost[instrument] = _why(e)
+                self._taken_over.add(instrument)
+            return
+        try:
+            if trigger_info is not None and self._saver_takes_trigger:
+                saved = self.save_capture(capture, settings, instrument, row, trigger=trigger_info)
+            else:
+                saved = self.save_capture(capture, settings, instrument, row)
+        except Exception as e:                    # noqa: BLE001 - saving the file is the caller's to fail
+            self._notice("error", {"row": row, "instrument": instrument, "reason": _why(e)})
+            return
+        waveform = saved if isinstance(saved, Waveform) else Waveform("" if saved is None else saved)
+        npz = waveform.path.name if isinstance(waveform.path, Path) else str(waveform.path)
+        event: dict[str, object] = {"row": row, "instrument": instrument, "npz": npz}
+        if trigger_info is not None:
+            event["trigger"] = trigger_info
+        self._notice("waveform", event)
+        if waveform.warning:
+            # beside the waveform it belongs to: the capture is on disk, and what it is missing has to be
+            # in the log next to it, not only in a message somebody was shown while it ran
+            self._notice("warning", {"row": row, "instrument": instrument, "npz": npz,
+                                     "reason": waveform.warning})
 
     # ---- events: staged for the row, or on their own ----------------------------------------------------------
 

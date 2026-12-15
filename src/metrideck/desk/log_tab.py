@@ -12,12 +12,15 @@ import logging
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
-                               QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
+                               QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout, QWidget)
 
-from ..datalog.definition import LogDefinition, ReadingRef
+from ..datalog.definition import LogDefinition, ReadingRef, TriggerRule, validate
+from ..datalog.parquet import export_log_parquet, parquet_available
 from ..instruments.models import MODELS
 from .config import DeskConfig
 from .library import Library
@@ -62,7 +65,8 @@ def _field_refusal(what: str, value: float | int, low: float, high: float, place
     return None
 
 
-def preset_refusals(definition: LogDefinition, connected: set[str]) -> list[str]:
+def preset_refusals(definition: LogDefinition, connected: set[str],
+                    models: dict[str, str] | None = None) -> list[str]:
     """Why the desk cannot log this preset as it stands, in words: every value its fields cannot hold, and
     every reading that names an instrument the service does not know. Empty means the desk can show all of it.
 
@@ -85,6 +89,14 @@ def preset_refusals(definition: LogDefinition, connected: set[str]) -> list[str]
     if missing:
         out.append("these readings name an instrument that is not connected: " + ", ".join(missing)
                    + " - connect it, or take it out of the preset")
+    if models is not None:
+        for rule in definition.triggers:
+            target = rule.capture_instrument
+            if target is not None and rule.action in ("capture", "both"):
+                model = models.get(target)
+                desc = MODELS.get(model) if model is not None else None
+                if desc is not None and not desc.captures:
+                    out.append(f"trigger capture target {target!r} ({desc.display_name}) does not support waveform captures")
     return out
 
 
@@ -104,6 +116,8 @@ class LogTab(QWidget):
         # is the instrument a mixed log takes its waveforms from, and it survives the picker being rebuilt
         self._reading_order: list[str] = []
         self._instruments: list[tuple[str, str]] = []
+        self._triggers: list[TriggerRule] = []
+        self._last_csv_path: Path | None = None
         self._rows = 0
         self._latest_row: int | None = None
         self._notices: list[str] = []
@@ -184,9 +198,58 @@ class LogTab(QWidget):
         controls.addWidget(self.start_button)
         controls.addWidget(self.stop_button)
 
+        # ---- cross-instrument correlation triggers (P2.4) ----------------------------------------------
+        self.triggers_box = QGroupBox("Correlation triggers (optional)")
+        self.trigger_reading_combo = QComboBox()
+        self.trigger_reading_combo.setToolTip("Reading to watch for threshold crossings")
+        self.trigger_op_combo = QComboBox()
+        for label, op in ((">", "gt"), ("<", "lt"), ("outside", "outside")):
+            self.trigger_op_combo.addItem(label, op)
+        self.trigger_op_combo.currentIndexChanged.connect(self._paint_trigger_fields)
+        self.trigger_threshold_edit = QLineEdit()
+        self.trigger_threshold_edit.setPlaceholderText("Threshold (e.g. 5.0)")
+        self.trigger_threshold_edit.setMaximumWidth(130)
+        self.trigger_high_edit = QLineEdit()
+        self.trigger_high_edit.setPlaceholderText("High bound")
+        self.trigger_high_edit.setMaximumWidth(110)
+        self.trigger_action_combo = QComboBox()
+        for label, act in (("Bookmark & capture", "both"), ("Bookmark only", "bookmark"),
+                           ("Capture only", "capture")):
+            self.trigger_action_combo.addItem(label, act)
+        self.trigger_action_combo.currentIndexChanged.connect(self._paint_trigger_fields)
+        self.trigger_target_combo = QComboBox()
+        self.trigger_target_combo.setToolTip("Waveform instrument to trigger when action includes capture")
+        self.add_trigger_button = QPushButton("Add trigger")
+        self.add_trigger_button.clicked.connect(self._on_add_trigger)
+        self.remove_trigger_button = QPushButton("Remove")
+        self.remove_trigger_button.clicked.connect(self._on_remove_trigger)
+        self.triggers_list = QListWidget()
+        self.triggers_list.setMaximumHeight(72)
+        self.triggers_list.currentRowChanged.connect(self._paint_trigger_fields)
+
+        trig_row = QHBoxLayout()
+        trig_row.addWidget(self.trigger_reading_combo, 2)
+        trig_row.addWidget(self.trigger_op_combo)
+        trig_row.addWidget(self.trigger_threshold_edit)
+        trig_row.addWidget(self.trigger_high_edit)
+        trig_row.addWidget(self.trigger_action_combo)
+        trig_row.addWidget(self.trigger_target_combo)
+        trig_row.addWidget(self.add_trigger_button)
+        trig_row.addWidget(self.remove_trigger_button)
+        trig_lay = QVBoxLayout(self.triggers_box)
+        trig_lay.setContentsMargins(6, 6, 6, 6)
+        trig_lay.setSpacing(4)
+        trig_lay.addLayout(trig_row)
+        trig_lay.addWidget(self.triggers_list)
+
         # ---- what the log says -------------------------------------------------------------------------
         self.rows_label = QLabel("0 rows")
         self.elapsed_label = QLabel("0.0 s")
+        self.export_parquet_button = QPushButton("Export Parquet…")
+        self.export_parquet_button.setToolTip(
+            "Export the finished log CSV and metadata sidecar to Apache Parquet (requires metrideck[parquet])"
+        )
+        self.export_parquet_button.clicked.connect(self._on_export_parquet)
         self.table = QTableWidget(0, 2)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -199,10 +262,12 @@ class LogTab(QWidget):
         status.addWidget(self.rows_label)
         status.addWidget(self.elapsed_label)
         status.addStretch(1)
+        status.addWidget(self.export_parquet_button)
 
         lay = QVBoxLayout(self)
         lay.addLayout(controls)
         lay.addWidget(self.picker_box)
+        lay.addWidget(self.triggers_box)
         lay.addLayout(status)
         lay.addWidget(self.table, 3)
         lay.addWidget(QLabel("Notices"))
@@ -254,7 +319,100 @@ class LogTab(QWidget):
                 self.reading_checks[key] = box
         self._reading_order = [key for key in self._reading_order if key in self.reading_checks] + [
             key for key in self.reading_checks if key not in self._reading_order]
+        self._refresh_trigger_combos()
         self._paint_picker()
+
+    def _refresh_trigger_combos(self) -> None:
+        """Keep the trigger reading and capture-target dropdowns aligned with offered instruments."""
+        prev_reading = self.trigger_reading_combo.currentData()
+        self.trigger_reading_combo.clear()
+        for key in self._reading_order:
+            self.trigger_reading_combo.addItem(key, key)
+        if prev_reading is not None:
+            idx = self.trigger_reading_combo.findData(prev_reading)
+            if idx >= 0:
+                self.trigger_reading_combo.setCurrentIndex(idx)
+
+        prev_target = self.trigger_target_combo.currentData()
+        self.trigger_target_combo.clear()
+        self.trigger_target_combo.addItem("Auto (scope)", None)
+        for ident, model in self._instruments:
+            desc = MODELS.get(model)
+            if desc is not None and desc.captures:
+                self.trigger_target_combo.addItem(f"{desc.display_name} ({ident})", ident)
+        if prev_target is not None:
+            idx = self.trigger_target_combo.findData(prev_target)
+            if idx >= 0:
+                self.trigger_target_combo.setCurrentIndex(idx)
+        self._paint_trigger_fields()
+
+    def trigger_rules(self) -> tuple[TriggerRule, ...]:
+        """Configured cross-instrument correlation trigger rules."""
+        return tuple(self._triggers)
+
+    def _paint_trigger_fields(self, *_a) -> None:
+        running = self.worker is not None and self.worker.is_logging()
+        op = self.trigger_op_combo.currentData()
+        action = self.trigger_action_combo.currentData()
+        self.trigger_high_edit.setVisible(op == "outside")
+        self.trigger_high_edit.setEnabled(not running and op == "outside")
+        self.trigger_target_combo.setEnabled(not running and action in ("capture", "both"))
+        self.add_trigger_button.setEnabled(not running and self.trigger_reading_combo.count() > 0)
+        self.remove_trigger_button.setEnabled(not running and self.triggers_list.currentRow() >= 0)
+
+    def _paint_triggers_list(self) -> None:
+        self.triggers_list.clear()
+        for rule in self._triggers:
+            item = QListWidgetItem(rule.describe())
+            item.setData(Qt.UserRole, rule)
+            self.triggers_list.addItem(item)
+        self._paint_trigger_fields()
+
+    def _on_add_trigger(self) -> None:
+        key = self.trigger_reading_combo.currentData()
+        if not key:
+            self._say("Trigger: no reading available")
+            return
+        op = str(self.trigger_op_combo.currentData() or "gt")
+        try:
+            threshold = float(self.trigger_threshold_edit.text().strip())
+        except ValueError:
+            self._say("Trigger: enter a numeric threshold (e.g. 5.0 or 1e-4)")
+            return
+        threshold_high = None
+        if op == "outside":
+            try:
+                threshold_high = float(self.trigger_high_edit.text().strip())
+            except ValueError:
+                self._say("Trigger: enter a numeric high bound for 'outside'")
+                return
+        action = str(self.trigger_action_combo.currentData() or "both")
+        target = self.trigger_target_combo.currentData() if action in ("capture", "both") else None
+        try:
+            rule = TriggerRule(
+                reading=ReadingRef.parse(str(key)),
+                op=op,
+                threshold=threshold,
+                threshold_high=threshold_high,
+                action=action,
+                capture_instrument=target,
+            )
+        except ValueError as e:
+            self._say(f"Trigger: {e}")
+            return
+        self._triggers.append(rule)
+        box = self.reading_checks.get(str(key))
+        if box is not None and not box.isChecked():
+            box.setChecked(True)
+        self._paint_triggers_list()
+        self.trigger_threshold_edit.clear()
+        self.trigger_high_edit.clear()
+
+    def _on_remove_trigger(self) -> None:
+        row = self.triggers_list.currentRow()
+        if 0 <= row < len(self._triggers):
+            self._triggers.pop(row)
+            self._paint_triggers_list()
 
     def selected_readings(self) -> list[ReadingRef]:
         """What is ticked, in the order the log's columns will be. That order is not cosmetic: a mixed
@@ -281,9 +439,16 @@ class LogTab(QWidget):
         duration_s = self.duration_spin.value() if choice in (STOP_DURATION, STOP_BOTH) else None
         max_rows = self.rows_spin.value() if choice in (STOP_ROWS, STOP_BOTH) else None
         every = self.waveform_spin.value() or None
-        return LogDefinition(name=self.name_edit.text().strip() or "log", readings=tuple(refs),
+        selected_keys = {str(r) for r in refs}
+        for rule in self._triggers:
+            if str(rule.reading) not in selected_keys:
+                raise ValueError(f"trigger reading {rule.reading} must be ticked in Readings")
+        defn = LogDefinition(name=self.name_edit.text().strip() or "log", readings=tuple(refs),
                              interval_s=self.interval_spin.value(), duration_s=duration_s,
-                             max_rows=max_rows, waveform_every=every)
+                             max_rows=max_rows, waveform_every=every, triggers=tuple(self._triggers))
+        if self._instruments:
+            validate(defn, models=dict(self._instruments))
+        return defn
 
     def _on_start(self) -> None:
         try:
@@ -300,6 +465,7 @@ class LogTab(QWidget):
         self._notices, self._notices_total = [], 0
         self.notice_view.clear()
         self._rows, self._latest_row = 0, None
+        self._last_csv_path = None
         self._fill_rows([])
         self._say(f"Logging to {folder}")
         self._paint_running()
@@ -309,21 +475,50 @@ class LogTab(QWidget):
 
     def _on_finished(self, reason: str) -> None:
         self.drain()
+        csv_path = getattr(self.worker, "csv_path", None)
+        if csv_path is not None:
+            self._last_csv_path = Path(csv_path)
         self._say(f"Log finished: {reason}")
         self._paint_running()
         # The log is on disk now, sidecar and all: whoever lists logs or captures should hear, whoever
         # their worker happens to be (a window that swapped its worker out still gets this).
         self.log_finished.emit(str(reason))
 
+    def _on_export_parquet(self) -> None:
+        csv_path = self._last_csv_path
+        if csv_path is None or not csv_path.is_file():
+            self._say("Parquet export: finish a log run first")
+            return
+        if not parquet_available():
+            self._say('Parquet export requires pyarrow: install with pip install "metrideck[parquet]"')
+            return
+        path, _f = QFileDialog.getSaveFileName(
+            self, "Export log to Parquet", str(csv_path.with_suffix(".parquet")), "Parquet file (*.parquet)"
+        )
+        if not path:
+            return
+        try:
+            out = export_log_parquet(csv_path, path)
+        except (OSError, RuntimeError, ValueError) as e:
+            self._say(f"Could not export Parquet: {e}")
+            return
+        self._say(f"Exported Parquet: {out}")
+
     def _paint_running(self) -> None:
         running = self.worker.is_logging()
         self.start_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
         for widget in (self.name_edit, self.interval_spin, self.stop_combo, self.duration_spin,
-                       self.rows_spin, self.waveform_spin, self.load_preset_button):
+                       self.rows_spin, self.waveform_spin, self.load_preset_button,
+                       self.trigger_reading_combo, self.trigger_op_combo,
+                       self.trigger_threshold_edit, self.trigger_action_combo):
             widget.setEnabled(not running)
+        self.export_parquet_button.setEnabled(
+            not running and self._last_csv_path is not None and self._last_csv_path.is_file()
+        )
         self._paint_picker()
         self._paint_stop_fields()
+        self._paint_trigger_fields()
 
     def _paint_picker(self) -> None:
         for box in self.reading_checks.values():
@@ -395,8 +590,24 @@ class LogTab(QWidget):
         self.table.insertRow(r)
         cells = [str(row["row"]), row["time"][11:], *[
             "" if value is None else f"{value:g}" for value in row["values"].values()]]
+        events: list[tuple[str, dict]] = []
+        for ev in (row.get("events") or ()):
+            if isinstance(ev, tuple) and len(ev) == 2 and isinstance(ev[1], dict):
+                events.append((str(ev[0]), ev[1]))
+            elif isinstance(ev, dict):
+                events.append((str(ev.get("kind") or ""), ev))
+        bookmarked = any(kind == "bookmark" or ev.get("trigger") for kind, ev in events)
+        tip = "; ".join(
+            str(ev.get("label") or ev.get("rule") or kind or "") for kind, ev in events if ev or kind
+        )
+        bg = QBrush(QColor(180, 120, 20, 48)) if bookmarked else None
         for c, text in enumerate(cells):
-            self.table.setItem(r, c, QTableWidgetItem(text))
+            item = QTableWidgetItem(text)
+            if bg is not None:
+                item.setBackground(bg)
+                if tip:
+                    item.setToolTip(tip)
+            self.table.setItem(r, c, item)
         if self.table.rowCount() > MAX_VIEW_ROWS:       # the CSV keeps every row; the view keeps the last
             self.table.removeRow(0)
 
@@ -468,7 +679,7 @@ class LogTab(QWidget):
         except (OSError, ValueError) as e:
             self._say(f"Could not load the preset: {e}")
             return
-        refusals = preset_refusals(definition, set(self.reading_checks))
+        refusals = preset_refusals(definition, set(self.reading_checks), models=dict(self._instruments))
         if refusals:
             # nothing is touched: a half-loaded preset is a log nobody wrote, and the tab would be showing
             # numbers that are not in the file the person just chose
@@ -492,6 +703,8 @@ class LogTab(QWidget):
             STOP_DURATION if definition.duration_s is not None else
             STOP_ROWS if definition.max_rows is not None else STOP_MANUAL)
         self.stop_combo.setCurrentIndex(choice)
+        self._triggers = list(definition.triggers)
+        self._paint_triggers_list()
         self._paint_stop_fields()
         self._say(f"Loaded preset {definition.name}")
 

@@ -43,6 +43,7 @@ class DeskConfig:
     report_sections: dict = field(default_factory=dict)   # empty = defaults
     window: dict = field(default_factory=dict)            # geometry etc.
     math: dict[str, list[dict]] = field(default_factory=dict)   # device id -> its math-channel definitions
+    meter_deck: dict = field(default_factory=dict)        # Meters tab configurable watch-deck layout
     path: Path | None = field(default=None, repr=False, compare=False)   # where save() writes; not stored
 
     @classmethod
@@ -66,6 +67,8 @@ class DeskConfig:
             cfg.window = raw["window"]
         if isinstance(raw.get("math"), dict):
             cfg.math = {str(k): v for k, v in raw["math"].items() if isinstance(v, list)}
+        if isinstance(raw.get("meter_deck"), dict):
+            cfg.meter_deck = dict(raw["meter_deck"])
         return cfg
 
     def save(self) -> None:
@@ -73,7 +76,7 @@ class DeskConfig:
         data = {"captures_dir": str(self.captures_dir), "reports_dir": str(self.reports_dir),
                 "logs_dir": str(self.logs_dir),
                 "theme": self.theme, "report_sections": self.report_sections, "window": self.window,
-                "math": self.math}
+                "math": self.math, "meter_deck": self.meter_deck}
         atomic_write_text(p, json.dumps(data, indent=2))
 
 

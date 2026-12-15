@@ -4,15 +4,33 @@ from __future__ import annotations
 import json
 import math
 import numbers
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from ..desk.config import atomic_write_text
 from ..instruments.models import MODELS
 from ..instruments.registry import load_instruments
 
 PRESET_FORMAT = 1
+
+_TRIGGER_NUM = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_TRIGGER_OUTSIDE_RE = re.compile(rf"^(?P<ref>.+?)\s+outside\s+(?P<low>{_TRIGGER_NUM})\s*\.\.\s*(?P<high>{_TRIGGER_NUM})$")
+_TRIGGER_CMP_RE = re.compile(rf"^(?P<ref>.+?)\s*(?P<op>[<>])\s*(?P<thresh>{_TRIGGER_NUM})$")
+_TRIGGER_ACTION_RE = re.compile(r"(?::|->)(bookmark|capture|both)(?::([a-z0-9][a-z0-9-]{0,31}))?$")
+_TRIGGER_OPS = ("gt", "lt", "outside")
+_TRIGGER_ACTIONS = ("bookmark", "capture", "both")
+
+
+def _finite_number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite number, not {value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number, not {value!r}")
+    return number
 
 
 @dataclass(frozen=True)
@@ -40,6 +58,137 @@ class ReadingRef:
 
 
 @dataclass(frozen=True)
+class TriggerRule:
+    """A threshold rule evaluated on each logged reading to emit a bookmark and/or waveform capture."""
+
+    reading: ReadingRef
+    op: Literal["gt", "lt", "outside"]
+    threshold: float
+    threshold_high: float | None = None
+    action: Literal["bookmark", "capture", "both"] = "both"
+    capture_instrument: str | None = None
+    cooldown_rows: int = 0
+    label: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reading, ReadingRef):
+            raise ValueError(f"reading must be a ReadingRef, not {self.reading!r}")
+        if self.op not in _TRIGGER_OPS:
+            raise ValueError(f"op must be one of {_TRIGGER_OPS}, not {self.op!r}")
+        threshold = _finite_number(self.threshold, "threshold")
+        if self.op == "outside":
+            if self.threshold_high is None:
+                raise ValueError("threshold_high is required when op is 'outside'")
+            threshold_high = _finite_number(self.threshold_high, "threshold_high")
+            if threshold_high <= threshold:
+                raise ValueError(f"threshold_high ({threshold_high}) must be greater than threshold ({threshold})")
+        else:
+            if self.threshold_high is not None:
+                raise ValueError("threshold_high must be None unless op is 'outside'")
+            threshold_high = None
+        if self.action not in _TRIGGER_ACTIONS:
+            raise ValueError(f"action must be one of {_TRIGGER_ACTIONS}, not {self.action!r}")
+        if self.capture_instrument is not None:
+            if not isinstance(self.capture_instrument, str) or not self.capture_instrument.strip():
+                raise ValueError(f"capture_instrument must be a non-empty string or None, not {self.capture_instrument!r}")
+        if isinstance(self.cooldown_rows, bool) or not isinstance(self.cooldown_rows, int) or self.cooldown_rows < 0:
+            raise ValueError(f"cooldown_rows must be an integer >= 0, not {self.cooldown_rows!r}")
+        if not isinstance(self.label, str):
+            raise ValueError(f"label must be a string, not {self.label!r}")
+        object.__setattr__(self, "threshold", threshold)
+        object.__setattr__(self, "threshold_high", threshold_high)
+
+    def matches(self, value: float | None) -> bool:
+        """Return True if a finite numeric `value` satisfies this rule; False for None or non-finite values."""
+        if value is None or isinstance(value, bool) or not isinstance(value, numbers.Real):
+            return False
+        number = float(value)
+        if not math.isfinite(number):
+            return False
+        if self.op == "gt":
+            return number > self.threshold
+        if self.op == "lt":
+            return number < self.threshold
+        return number < self.threshold or number > self.threshold_high  # type: ignore[operator]
+
+    def describe(self) -> str:
+        """Human-readable condition summary."""
+        if self.op == "gt":
+            return f"{self.reading} > {self.threshold:g}"
+        if self.op == "lt":
+            return f"{self.reading} < {self.threshold:g}"
+        return f"{self.reading} outside {self.threshold:g}..{self.threshold_high:g}"
+
+    def to_json(self) -> dict:
+        return {
+            "reading": str(self.reading),
+            "op": self.op,
+            "threshold": self.threshold,
+            "threshold_high": self.threshold_high,
+            "action": self.action,
+            "capture_instrument": self.capture_instrument,
+            "cooldown_rows": self.cooldown_rows,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict) -> "TriggerRule":
+        if not isinstance(data, dict):
+            raise ValueError("a trigger rule is a JSON object")
+        try:
+            reading = data["reading"] if isinstance(data["reading"], ReadingRef) else ReadingRef.parse(data["reading"])
+            label = data.get("label", "")
+            if label is None:
+                label = ""
+            return cls(
+                reading=reading,
+                op=data["op"],
+                threshold=data["threshold"],
+                threshold_high=data.get("threshold_high"),
+                action=data.get("action", "both"),
+                capture_instrument=data.get("capture_instrument"),
+                cooldown_rows=data.get("cooldown_rows", 0),
+                label=label,
+            )
+        except (KeyError, TypeError) as e:
+            raise ValueError(f"not a trigger rule: {e}") from e
+
+    @classmethod
+    def parse(cls, expr: str) -> "TriggerRule":
+        """Parse a CLI expression such as 'fluke123:A.main<3.1' or 'fluke123:A.main outside 3.1..3.5'."""
+        if not isinstance(expr, str):
+            raise ValueError(f"trigger expression must be a string, not {expr!r}")
+        text = expr.strip()
+        if not text:
+            raise ValueError("trigger expression cannot be empty")
+        action: Literal["bookmark", "capture", "both"] = "both"
+        capture_instrument: str | None = None
+        action_match = _TRIGGER_ACTION_RE.search(text)
+        if action_match:
+            action = action_match.group(1)  # type: ignore[assignment]
+            capture_instrument = action_match.group(2)
+            text = text[:action_match.start()].strip()
+
+        outside_match = _TRIGGER_OUTSIDE_RE.fullmatch(text)
+        if outside_match:
+            ref = ReadingRef.parse(outside_match.group("ref").strip())
+            low = float(outside_match.group("low"))
+            high = float(outside_match.group("high"))
+            return cls(reading=ref, op="outside", threshold=low, threshold_high=high, action=action,
+                       capture_instrument=capture_instrument)
+
+        cmp_match = _TRIGGER_CMP_RE.fullmatch(text)
+        if cmp_match:
+            ref = ReadingRef.parse(cmp_match.group("ref").strip())
+            op: Literal["gt", "lt"] = "gt" if cmp_match.group("op") == ">" else "lt"
+            thresh = float(cmp_match.group("thresh"))
+            return cls(reading=ref, op=op, threshold=thresh, action=action,
+                       capture_instrument=capture_instrument)
+
+        raise ValueError(f"invalid trigger expression: {expr!r}")
+
+
+@dataclass(frozen=True)
 class LogDefinition:
     """What to log, how often, and when to stop. With both `duration_s` and `max_rows` the log stops
     at whichever comes first. Every entry point (CLI, Log tab, presets) validates through the ctor."""
@@ -50,11 +199,19 @@ class LogDefinition:
     duration_s: float | None = None
     max_rows: int | None = None
     waveform_every: int | None = None
+    triggers: tuple[TriggerRule, ...] = ()
 
     def __post_init__(self) -> None:
         """The one rule, and the one normalisation: what an accepted definition holds is a float for the
         two cadences and a plain int for the two row counts, so the runner can do arithmetic with them
         as they are."""
+        if not isinstance(self.triggers, tuple):
+            if isinstance(self.triggers, (str, bytes, Mapping)):
+                raise ValueError(f"triggers must be a sequence of TriggerRule, not {self.triggers!r}")
+            try:
+                object.__setattr__(self, "triggers", tuple(self.triggers))
+            except TypeError as e:
+                raise ValueError(f"triggers must be a sequence of TriggerRule: {e}") from e
         interval_s, duration_s, max_rows, waveform_every = validate(self)
         object.__setattr__(self, "interval_s", interval_s)
         object.__setattr__(self, "duration_s", duration_s)
@@ -64,10 +221,13 @@ class LogDefinition:
     # ---- JSON (presets, the sidecar, the runner's messages) ------------------------------------------
 
     def to_json(self) -> dict:
-        return {"format": PRESET_FORMAT, "name": self.name,
+        data = {"format": PRESET_FORMAT, "name": self.name,
                 "readings": [str(ref) for ref in self.readings],
                 "interval_s": self.interval_s, "duration_s": self.duration_s,
                 "max_rows": self.max_rows, "waveform_every": self.waveform_every}
+        if self.triggers:
+            data["triggers"] = [rule.to_json() for rule in self.triggers]
+        return data
 
     @classmethod
     def from_json(cls, data: dict) -> "LogDefinition":
@@ -76,9 +236,17 @@ class LogDefinition:
         try:
             readings = tuple(ref if isinstance(ref, ReadingRef) else ReadingRef.parse(ref)
                              for ref in data["readings"])
+            triggers: tuple[TriggerRule, ...] = ()
+            if "triggers" in data:
+                raw_triggers = data["triggers"]
+                if isinstance(raw_triggers, (str, bytes, Mapping)):
+                    raise ValueError("triggers must be a list of trigger rules")
+                triggers = tuple(rule if isinstance(rule, TriggerRule) else TriggerRule.from_json(rule)
+                                 for rule in raw_triggers)
             return cls(name=str(data.get("name") or "log"), readings=readings,
                        interval_s=data["interval_s"], duration_s=data.get("duration_s"),
-                       max_rows=data.get("max_rows"), waveform_every=data.get("waveform_every"))
+                       max_rows=data.get("max_rows"), waveform_every=data.get("waveform_every"),
+                       triggers=triggers)
         except (KeyError, TypeError) as e:
             raise ValueError(f"not a log definition: {e}") from e
 
@@ -120,7 +288,38 @@ def validate(definition: LogDefinition,
             raise ValueError(f"reading {ref} is listed twice")
         seen.add(ref)
     _check_readings_against_models(definition.readings, models=models)
+    _check_triggers(definition.triggers, seen, models=models)
     return interval_s, duration_s, definition.max_rows, definition.waveform_every
+
+
+def _check_triggers(triggers: tuple[TriggerRule, ...], readings: set[ReadingRef], *,
+                    models: Mapping[str, str] | None = None) -> None:
+    """Validate every trigger rule against logged readings and capturable target instruments."""
+    for rule in triggers:
+        if not isinstance(rule, TriggerRule):
+            raise ValueError(f"triggers entries must be TriggerRule instances, not {rule!r}")
+        if rule.op not in _TRIGGER_OPS:
+            raise ValueError(f"op must be one of {_TRIGGER_OPS}, not {rule.op!r}")
+        threshold = _finite_number(rule.threshold, "threshold")
+        if rule.op == "outside":
+            if rule.threshold_high is None:
+                raise ValueError("threshold_high is required when op is 'outside'")
+            threshold_high = _finite_number(rule.threshold_high, "threshold_high")
+            if threshold_high <= threshold:
+                raise ValueError(f"threshold_high ({threshold_high}) must be greater than threshold ({threshold})")
+        elif rule.threshold_high is not None:
+            raise ValueError("threshold_high must be None unless op is 'outside'")
+        if rule.action not in _TRIGGER_ACTIONS:
+            raise ValueError(f"action must be one of {_TRIGGER_ACTIONS}, not {rule.action!r}")
+        if isinstance(rule.cooldown_rows, bool) or not isinstance(rule.cooldown_rows, int) or rule.cooldown_rows < 0:
+            raise ValueError(f"cooldown_rows must be an integer >= 0, not {rule.cooldown_rows!r}")
+        if rule.reading not in readings:
+            raise ValueError(f"trigger reading {rule.reading} is not among the logged readings")
+        if models is not None and rule.capture_instrument is not None and rule.capture_instrument in models:
+            model_id = models[rule.capture_instrument]
+            description = MODELS.get(model_id)
+            if description is not None and not description.captures:
+                raise ValueError(f"instrument {rule.capture_instrument!r} ({model_id}) cannot capture waveforms")
 
 
 def _seconds(value, name: str, rule: str, too_small) -> float:

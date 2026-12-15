@@ -24,7 +24,8 @@ import pytest
 
 from .errors import DsoError, Preempted
 from .instruments.fluke import Fluke123
-from .instruments.registry import HANTEK
+from .instruments.openlcr import OpenLCR
+from .instruments.registry import HANTEK, find_instrument
 from .scope import Scope
 
 
@@ -182,25 +183,38 @@ def scope(metrideck_session: Scope, request):
 @pytest.fixture(scope="session")
 def _metrideck_meters():
     """The meters this run has connected to, by id; all are closed when the run ends."""
-    meters: dict[str, Fluke123] = {}
+    meters: dict[str, Fluke123 | OpenLCR] = {}
     with ExitStack() as closing:
         yield meters, closing
 
 
 @pytest.fixture
 def instrument(request, _metrideck_meters):
-    """`instrument(id)`: "hantek" is the `scope` fixture; any other id is that Fluke meter."""
+    """`instrument(id)`: "hantek" is the `scope` fixture; OpenLCR ids return `OpenLCR`; others return `Fluke123`."""
     config = request.config
     meters, closing = _metrideck_meters
 
-    def factory(id: str) -> Fluke123 | Scope:  # noqa: A002
+    def _is_openlcr(ident: str) -> bool:
+        if ident == "openlcr":
+            return True
+        entry = find_instrument(ident)
+        return entry is not None and entry.model == "openlcr"
+
+    def factory(id: str) -> Fluke123 | OpenLCR | Scope:  # noqa: A002
         if id == HANTEK.id:
             return request.getfixturevalue("scope")     # only now: a meter-only test never opens the scope
         if id not in meters:
-            meters[id] = closing.enter_context(Fluke123.connect(
-                id, fake=config.getoption("--metrideck-fake"), name="pytest",
-                wait_s=config.getoption("--metrideck-wait-scope"),
-                on_wait=_waiting_notice(config, f"the meter ({id})")))
+            fake = config.getoption("--metrideck-fake")
+            if _is_openlcr(id):
+                meters[id] = closing.enter_context(OpenLCR.connect(
+                    id, fake=fake, name="pytest",
+                    wait_s=config.getoption("--metrideck-wait-scope"),
+                    on_wait=_waiting_notice(config, f"the LCR meter ({id})")))
+            else:
+                meters[id] = closing.enter_context(Fluke123.connect(
+                    id, fake=fake, name="pytest",
+                    wait_s=config.getoption("--metrideck-wait-scope"),
+                    on_wait=_waiting_notice(config, f"the meter ({id})")))
         return meters[id]
 
     yield factory

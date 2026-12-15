@@ -13,15 +13,15 @@ from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QBrush
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
-                               QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-                               QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
+from PySide6.QtGui import QAction, QBrush, QFont, QFontDatabase
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
+                               QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPlainTextEdit,
+                               QPushButton, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from ..instruments.fluke.scopemeter import HELD_MESSAGE, level_origin, writable_choices, writable_grid
 from ..instruments.fluke.profiles import PROFILES
-from ..instruments.fluke.setup_map_123 import active_channels
+from ..instruments.fluke.setup_map_123 import READING_UNITS_123, active_channels
 from ..instruments.fluke.units import _VOLT_UNITS, _eng
 from ..instruments.fluke.writable import format_divs, parse_unit_value
 from ..instruments.models import MODELS
@@ -42,6 +42,12 @@ READINGS = (("Main", "main"), ("Sub", "sub"), ("Maximum", "max"), ("Average", "a
 TIMED = {"max": "max_time", "avg": "avg_time", "min": "min_time"}
 CHANNELS = {"A": "A", "B": "B", "A+B": "AB"}
 REFRESH_AFTER = ("auto_set", "default_setup", "recall_setup", "load_setup", "reset")
+RECALL_CAPTURE_QUESTION = (
+    "Recall setup register {register} into the {display} and capture?\n\n"
+    "The setup the meter has now is replaced by register {register}'s. MetriDeck saves a backup of it first, "
+    "in this meter's setup backups folder.\n\n"
+    "The traces are captured live, as the meter acquires under the recalled setup: they are not a waveform "
+    "stored with the register.")
 CLOCK_OFF_S = 60                    # more than this off the PC's clock: offer to sync the meter
 BENCH_KEYS = ("Timebase", "A range", "B range", "C range", "D range", "Trigger source")   # a bench lane's settings
 SAVE_WAIT_MS = 60_000               # a save is compressing a record: as long as CaptureTab waits
@@ -67,9 +73,10 @@ def _number(value: float | None) -> str:
     return MISSING if value is None else f"{value:g}"
 
 
-def _reading(value: float | None, at: float | None) -> str:
-    """A reading, with the time the meter took it when it keeps one (TrendPlot max, avg and min)."""
-    text = reading_text(value, None)
+def _reading(value: float | None, at: float | None, unit: str | None = None) -> str:
+    """A reading, in its unit when known, with the time the meter took it when it keeps one (TrendPlot max, avg
+    and min)."""
+    text = reading_text(value, unit)
     return text if at is None or value is None else f"{text} (at {_number(at)} s)"
 
 
@@ -123,6 +130,8 @@ class FlukePanel(QWidget):
     capture_saved = Signal(object)          # CaptureRecord
     message = Signal(str)
     settings_changed = Signal()             # the panel re-read what its meter is set to: a lane re-reads it
+    setup_replaced = Signal()               # the person gave the meter another whole setup from here (a recall,
+                                            # a file, the default): an earlier refusal is about a setup it left
     bench_capture_done = Signal(object, object, object)   # Capture all: tag, CaptureRecord | None, reason
     saves_finished = Signal()               # no save tasks remain in flight on this panel
 
@@ -133,6 +142,8 @@ class FlukePanel(QWidget):
     _ask_action = Signal(str)
     _ask_store_setup = Signal(int)
     _ask_recall_setup = Signal(int)
+    _ask_list_memory = Signal()
+    _ask_recall_capture = Signal(int, str, bool, object)
     _ask_save_setup = Signal(str)
     _ask_load_setup = Signal(str)
     _ask_screenshot = Signal(str)
@@ -147,7 +158,8 @@ class FlukePanel(QWidget):
     _to_override = Signal()
 
     def __init__(self, config: InstrumentConfig, library: Library, worker,
-                 logs_dir: Path | str | None = None, parent: QWidget | None = None, device_math=None):
+                 logs_dir: Path | str | None = None, parent: QWidget | None = None, device_math=None,
+                 *, show_waveform: bool = False):
         super().__init__(parent)
         self.config = config
         self.library = library
@@ -197,6 +209,9 @@ class FlukePanel(QWidget):
         self._request = 0
         self._keypad_locked = False
         self._raw_dialog = None
+        self._memory_registers: list = []
+        self._can_list_memory = False
+        self._can_recall_capture = False
         self._can_download_recording = False    # this panel's worker can save a TrendPlot as a log
         # Whether the meter says its TrendPlot is recording, for a meter that decodes no setup to follow:
         # its worker probes the meter itself on each Refresh and answers here (review I1). None: not asked
@@ -333,6 +348,31 @@ class FlukePanel(QWidget):
         self.meter_button = QPushButton("Meter")
         self.meter_button.setMenu(self.meter_menu)
 
+        self.memory_box = QGroupBox("Saved memory")
+        self.memory_box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.memory_combo = QComboBox()
+        self.memory_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.memory_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.memory_combo.setMinimumContentsLength(8)
+        for reg in self._store_registers():
+            self.memory_combo.addItem(f"Register {reg}", reg)
+        self.list_memory_button = QPushButton("Scan")
+        self.list_memory_button.clicked.connect(self.list_memory_registers)
+        self.recall_capture_button = QPushButton("Recall & capture")
+        self.recall_capture_button.clicked.connect(self.recall_selected_memory)
+        mem_layout = QVBoxLayout(self.memory_box)
+        mem_layout.setContentsMargins(4, 4, 4, 4)
+        mem_layout.setSpacing(4)
+        mem_layout.addWidget(self.memory_combo)
+        mem_btns = QHBoxLayout()
+        mem_btns.setSpacing(4)
+        mem_btns.addWidget(self.list_memory_button)
+        mem_btns.addWidget(self.recall_capture_button)
+        mem_layout.addLayout(mem_btns)
+        self._supports_memory_list = (self._profile is None or self._profile.qs_registers is not None)
+        if not self._supports_memory_list:
+            self.memory_box.hide()
+
         self.sync_clock_button = self.clock_button      # one button: the clock's own, marked when the meter is off
 
         # ---- the layout ---------------------------------------------------------------------------
@@ -364,6 +404,7 @@ class FlukePanel(QWidget):
                                         self.save_setup_button, self.load_setup_button)):
             actions.addWidget(button, index // ACTION_COLUMNS, index % ACTION_COLUMNS)
         controls.addLayout(actions)
+        controls.addWidget(self.memory_box)
         if not self.model.decodable_setup:
             controls.addStretch(1)      # no settings table to fill the column: the spare room goes below the controls
         box = QWidget()
@@ -378,8 +419,21 @@ class FlukePanel(QWidget):
                                       self._math_failed, on_rewritten=self._on_math_rewritten)
         self.view.set_empty_text(f"{self.display} on {config.port}: capture {', '.join(self._inputs)} "
                                  f"or {self._combo_label}.")
-        # the right-hand column: the capture bar above the plot, as on the Hantek's Capture tab. The bar's rows
-        # belong to this column itself, so the buttons are its children, not a widget of their own.
+        self._waveform_visible = bool(show_waveform)
+        self.waveform_view_button = QPushButton("Meter view" if self._waveform_visible else "Waveform view")
+        self.waveform_view_button.setCheckable(True)
+        self.waveform_view_button.setChecked(self._waveform_visible)
+        self.waveform_view_button.setToolTip(
+            "Switch back to the digital Meter readout view"
+            if self._waveform_visible
+            else "Switch to the ScopeMeter waveform plot view"
+        )
+        self.waveform_view_button.toggled.connect(self.set_waveform_visible)
+
+        self.meter_view = self._build_meter_view()
+
+        # the right-hand column: the capture bar above the meter readout / optional waveform view. The bar's
+        # rows belong to this column itself, so the buttons are its children, not a widget of their own.
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
@@ -393,6 +447,7 @@ class FlukePanel(QWidget):
             if button is not self.primary_capture_button:
                 captures.addWidget(button)
         captures.addStretch(1)
+        captures.addWidget(self.waveform_view_button)
         rl.addLayout(captures)
         options = QHBoxLayout()
         options.addWidget(self.minmax_check)
@@ -401,7 +456,11 @@ class FlukePanel(QWidget):
         rl.addLayout(options)
         rl.addWidget(self.meta)
         rl.addWidget(self.status_row)
+        rl.addWidget(self.meter_view, 1)
         rl.addWidget(self.view, 1)
+        self.view.setVisible(self._waveform_visible)
+        self.meter_view.setVisible(not self._waveform_visible)
+        self._paint_meter_view()
         split = setup_form.split(scroll, right)
         self.splitter = split
         layout = QHBoxLayout(self)
@@ -438,6 +497,8 @@ class FlukePanel(QWidget):
             self.worker.write_blocked.connect(self._on_write_blocked)
         if hasattr(self.worker, "settings_written"):    # the read-back after a set, and the backup's path
             self.worker.settings_written.connect(self._on_settings_written)
+        if hasattr(self.worker, "auto_left"):           # a write took a 199C out of AUTO first: say how
+            self.worker.auto_left.connect(self._on_auto_left)
         if hasattr(self.worker, "writing"):             # a settings write is running (ruling R7-5): the form
             self.worker.writing.connect(self._on_writing)   # stays usable, the meter's other actions do not
         if hasattr(self.worker, "settings_write_failed"):   # a failed write's own terminal outcome (R7-7)
@@ -446,6 +507,14 @@ class FlukePanel(QWidget):
             self._ask_set_settings.connect(self.worker.set_settings)
         if hasattr(self.worker, "done"):
             self.worker.done.connect(self._on_worker_done)
+        if hasattr(self.worker, "memory_registers"):
+            self.worker.memory_registers.connect(self._on_memory_registers)
+        if hasattr(self.worker, "list_memory_registers"):
+            self._ask_list_memory.connect(self.worker.list_memory_registers)
+            self._can_list_memory = True
+        if hasattr(self.worker, "recall_and_capture"):
+            self._ask_recall_capture.connect(self.worker.recall_and_capture)
+            self._can_recall_capture = True
         # a TrendPlot download is a worker job like any other: its path and anything the meter's clock has
         # to say about its times come back here, and it asks through this panel's own worker
         if hasattr(self.worker, "save_trend_log"):
@@ -493,6 +562,178 @@ class FlukePanel(QWidget):
             hdr.setSectionResizeMode(col, QHeaderView.Stretch)
         hdr.setStretchLastSection(True)
         return table
+
+    def is_waveform_visible(self) -> bool:
+        """Whether the ScopeMeter waveform plot pane is currently shown."""
+        return self._waveform_visible
+
+    def set_waveform_visible(self, visible: bool) -> None:
+        """Toggle between the default Meter readout view and the ScopeMeter waveform plot."""
+        want = bool(visible)
+        self._waveform_visible = want
+        with QSignalBlocker(self.waveform_view_button):
+            self.waveform_view_button.setChecked(want)
+        self.waveform_view_button.setText("Meter view" if want else "Waveform view")
+        self.waveform_view_button.setToolTip(
+            "Switch back to the digital Meter readout view"
+            if want
+            else "Switch to the ScopeMeter waveform plot view"
+        )
+        self.view.setVisible(want)
+        self.meter_view.setVisible(not want)
+
+    def _build_meter_view(self) -> QWidget:
+        """High-visibility live digital readout pane shown by default in the Meters tab.
+
+        It scrolls rather than squashes: the Meters workbench can be dragged short (its stack ignores its
+        panels' minimum heights so the watch deck above can grow), and a plain layout then compresses the
+        readout cards below their contents, clipping the large values. In a scroll area the cards keep their
+        full height and the pane scrolls; with room to spare it still fills the column."""
+        container = QWidget()
+        container.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(0, 6, 0, 0)
+        outer.setSpacing(10)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(10)
+        self._meter_cards: dict[str, dict[str, object]] = {}
+
+        mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        mono.setBold(True)
+        mono.setPointSize(24)
+
+        sub_mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        sub_mono.setPointSize(12)
+
+        keys = [key for _lbl, key in self._reading_rows] if self._slot_readings else ["A", "B"]
+        for idx, key in enumerate(keys):
+            card = QFrame()
+            card.setFrameShape(QFrame.StyledPanel)
+            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 12, 14, 12)
+            cl.setSpacing(6)
+
+            hdr = QLabel(key if self._slot_readings else f"Channel {key}")
+            hdr.setTextFormat(Qt.PlainText)
+            hdr_font = QFont(hdr.font())
+            hdr_font.setBold(True)
+            hdr_font.setPointSize(11)
+            hdr.setFont(hdr_font)
+
+            val = QLabel(MISSING)
+            val.setTextFormat(Qt.PlainText)
+            val.setFont(mono)
+
+            sub = QLabel("")
+            sub.setTextFormat(Qt.PlainText)
+            sub.setFont(sub_mono)
+
+            stats = QLabel("")
+            stats.setTextFormat(Qt.PlainText)
+            stats.setWordWrap(True)
+            stats.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+            cl.addWidget(hdr)
+            cl.addWidget(val)
+            cl.addWidget(sub)
+            cl.addWidget(stats)
+            cl.addStretch(1)
+
+            accent = "ch1" if idx % 2 == 0 else "ch2"
+            self._meter_cards[key] = {"frame": card, "header": hdr, "value": val, "sub": sub,
+                                      "stats": stats, "accent": accent}
+            grid.addWidget(card, idx // 2, idx % 2)
+
+        outer.addLayout(grid)
+
+        self._meter_summary_label = QLabel()
+        self._meter_summary_label.setTextFormat(Qt.PlainText)
+        self._meter_summary_label.setWordWrap(True)
+        self._meter_summary_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        outer.addWidget(self._meter_summary_label)
+
+        self._meter_hint_label = QLabel(
+            "Meter mode active — press Refresh or Live All in the watch deck to stream readings. "
+            "Toggle Waveform view above (or Capture) whenever you want to inspect a trace."
+        )
+        self._meter_hint_label.setTextFormat(Qt.PlainText)
+        self._meter_hint_label.setWordWrap(True)
+        self._meter_hint_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        outer.addWidget(self._meter_hint_label)
+        outer.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setWidget(container)
+        return scroll
+
+    def _paint_meter_view(self) -> None:
+        if not hasattr(self, "_meter_cards"):
+            return
+        bg = "#252529" if self._dark else "#ffffff"
+        border = "#3d3d45" if self._dark else "#d2d4dc"
+        fg = "#f2f2f4" if self._dark else "#18181b"
+        muted = colours.muted(self._dark)
+
+        for key, parts in self._meter_cards.items():
+            frame: QFrame = parts["frame"]
+            hdr: QLabel = parts["header"]
+            val: QLabel = parts["value"]
+            sub: QLabel = parts["sub"]
+            stats: QLabel = parts["stats"]
+            accent_hex = colours.trace(str(parts["accent"]), self._dark)
+
+            frame.setStyleSheet(
+                f"QFrame {{ background: {bg}; border: 1px solid {border}; border-radius: 8px; }}"
+            )
+            hdr.setStyleSheet(f"color: {accent_hex}; background: transparent; border: none;")
+            val.setStyleSheet(f"color: {fg}; background: transparent; border: none;")
+            sub.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+            stats.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+
+            if self._slot_readings:
+                source, unit = self._reading_info.get(key, (None, None))
+                hdr.setText(self._slot_label(key))
+                val.setText(reading_text(self._readings.get(key), unit))
+                sub.setText(f"Source: {source}" if source else "")
+                sub.setVisible(bool(source))
+                stats.setText("")
+                stats.hide()
+            else:
+                unit = self._channel_unit(key)
+                function = self._settings.get(f"{key} reading", "")
+                shown_function = function if function and not function.startswith("unknown") else ""
+                hdr.setText(f"Channel {key} · {shown_function}" if shown_function else f"Channel {key}")
+                val.setText(_reading(self._readings.get(f"{key}.main"), None, unit))
+                sub_txt = _reading(self._readings.get(f"{key}.sub"), None)
+                sub.setText(f"Sub: {sub_txt}" if sub_txt != MISSING else "")
+                sub.setVisible(sub_txt != MISSING)
+                mn = _reading(self._readings.get(f"{key}.min"), self._readings.get(f"{key}.min_time"), unit)
+                av = _reading(self._readings.get(f"{key}.avg"), self._readings.get(f"{key}.avg_time"), unit)
+                mx = _reading(self._readings.get(f"{key}.max"), self._readings.get(f"{key}.max_time"), unit)
+                stats.setText(f"Min {mn}   ·   Avg {av}   ·   Max {mx}")
+                stats.show()
+
+        summary_bits = [self.identity_label.text()]
+        bench = self.bench_summary()
+        if bench:
+            summary_bits.append(bench)
+        self._meter_summary_label.setText("  ·  ".join(bit for bit in summary_bits if bit))
+        self._meter_summary_label.setStyleSheet(f"color: {fg};")
+        self._meter_hint_label.setStyleSheet(f"color: {muted};")
+
+    def _channel_unit(self, channel: str) -> str | None:
+        """The unit of a 123-style input's main reading (and its TrendPlot max/avg/min): the function its decoded
+        setup names (`A reading` / `B reading`). None until the setup has been read, for a function the bench
+        never decoded ("unknown (..)"), and for a unitless one (crest factor) - never a guess."""
+        if self._profile is None or self._profile.setup_map != "123":
+            return None
+        return READING_UNITS_123.get(self._settings.get(f"{channel} reading", "")) or None
 
     def _fit_readings_height(self) -> None:
         """Show the header and every reading row without a vertical scrollbar."""
@@ -775,6 +1016,8 @@ class FlukePanel(QWidget):
         if confirm is not None and not self._confirm(*confirm):
             return
         self._ask_action.emit(name)
+        if name == "default_setup":
+            self.setup_replaced.emit()
         if name in REFRESH_AFTER:
             self._ask_refresh.emit()
 
@@ -783,7 +1026,83 @@ class FlukePanel(QWidget):
 
     def recall_setup(self, register: int) -> None:
         self._ask_recall_setup.emit(int(register))
+        self.setup_replaced.emit()
         self._ask_refresh.emit()                    # the meter is a different setup now
+
+    def list_memory_registers(self) -> None:
+        """Ask the meter which stored memory registers are occupied."""
+        if not self._supports_memory_list or not self._can_list_memory:
+            return
+        self._ask_list_memory.emit()
+
+    def recall_selected_memory(self) -> None:
+        """Recall the selected saved memory register and capture its waveform traces into the Library."""
+        if not self._supports_memory_list or not self._can_recall_capture:
+            return
+        reg = self.memory_combo.currentData()
+        if reg is None:
+            self._tell(f"{self.display}: no saved memory register selected")
+            return
+        if not self._confirm("Recall & capture", RECALL_CAPTURE_QUESTION.format(register=int(reg),
+                                                                                display=self.display)):
+            return
+        self.recall_and_capture(int(reg))
+
+    def recall_and_capture(self, register: int, label: str | None = None) -> None:
+        """Recall stored register `register` and capture its traces under one hold. The worker backs up the
+        setup the meter had first; the panel reads the meter again after, since it has another setup now."""
+        if not self._can_recall_capture:
+            return
+        label = label or self._combo_label
+        self._request += 1
+        tag = self._request
+        name, notes = self.meta.take()
+        self._pending[tag] = (label, None, None, f"{name} (setup {int(register)})", notes)
+        self._ask_recall_capture.emit(
+            int(register), self._capture_channels[label], self.minmax_check.isChecked(), tag,
+        )
+        self.setup_replaced.emit()
+        self._ask_refresh.emit()                    # the meter is a different setup now
+        self._paint_controls()
+
+    @Slot(object)
+    def _on_memory_registers(self, registers: list) -> None:
+        """Populate the memory dropdown with the occupied registers returned by `list_memory_registers()`."""
+        self._memory_registers = list(registers or ())
+        self.memory_combo.clear()
+        if not self._memory_registers:
+            self.memory_combo.addItem("No saved memories found", None)
+            self._tell(f"{self.display}: no occupied saved memory registers found")
+            self._paint_controls()
+            return
+        unshown = 0
+        for entry in self._memory_registers:
+            reg = int(getattr(entry, "register", 0))
+            parts: list[str] = [f"Register {reg}"]
+            text = str(getattr(entry, "text", "") or "").strip()
+            settings = getattr(entry, "settings", None) or {}
+            if not getattr(entry, "readable", True):
+                unshown += 1
+                parts.append("not shown by the meter, may hold a setup")
+            elif text:
+                parts.append(text.splitlines()[0][:28])
+            elif settings.get("Timebase"):
+                tb = settings.get("Timebase", "")
+                ar = settings.get("A range", "")
+                summary = f"{tb}, A {ar}" if ar else tb
+                parts.append(summary)
+            else:
+                nodes = int(getattr(entry, "nodes", 0))
+                parts.append(f"{nodes} nodes")
+            self.memory_combo.addItem(" — ".join(parts), reg)
+        shown = len(self._memory_registers) - unshown
+        found = f"found {shown} occupied memory {'register' if shown == 1 else 'registers'}"
+        if unshown:
+            found += (f"; it would not show {unshown} more ({'it is' if unshown == 1 else 'they are'} listed: "
+                      f"{'it' if unshown == 1 else 'each'} may hold a setup, and Recall & capture can still "
+                      "recall it)")
+        self._tell(f"{self.display}: {found}")
+        self._paint_controls()
 
     def sync_clock(self) -> None:
         self._ask_sync_clock.emit()
@@ -817,6 +1136,7 @@ class FlukePanel(QWidget):
                              "Write this setup into the meter? The settings it has now are replaced."):
             return
         self._ask_load_setup.emit(path)
+        self.setup_replaced.emit()
         self._ask_refresh.emit()
 
     def _screenshot_to_file(self) -> None:
@@ -932,6 +1252,7 @@ class FlukePanel(QWidget):
         self._mark_read()
         self._settings = {str(key): str(value) for key, value in settings.items()}
         self._fill_settings_table()
+        self._paint_meter_view()
         self._paint_controls()
         self.settings_changed.emit()          # whatever shows these settings, the bench lane among them
 
@@ -956,6 +1277,7 @@ class FlukePanel(QWidget):
         if self._slot_readings:
             for row, (slot, _key) in enumerate(self._reading_rows):
                 self.readings_table.item(row, 0).setText(self._slot_label(slot))   # made with the table
+        self._paint_meter_view()
 
     def _slot_label(self, slot: str) -> str:
         """A display slot's row name: 'R1 · A' once the meter has said what the slot holds, else 'R1'."""
@@ -981,11 +1303,14 @@ class FlukePanel(QWidget):
             for row, (_label, key) in enumerate(self._reading_rows):
                 for column, channel in enumerate(("A", "B"), start=1):
                     name = f"{channel}.{key}"
-                    text = _reading(self._readings.get(name), self._readings.get(f"{channel}.{TIMED.get(key, '')}"))
+                    unit = self._channel_unit(channel) if key in ("main", "max", "avg", "min") else None
+                    text = _reading(self._readings.get(name), self._readings.get(f"{channel}.{TIMED.get(key, '')}"),
+                                    unit)
                     item = self.readings_table.item(row, column) or QTableWidgetItem()
                     item.setText(text)
                     self.readings_table.setItem(row, column, item)
         self._fit_readings_height()
+        self._paint_meter_view()
 
     @Slot(bool)
     def _on_held(self, held: bool) -> None:
@@ -1016,6 +1341,7 @@ class FlukePanel(QWidget):
                 item = self.readings_table.item(row, column)
                 if item is not None:
                     item.setText("")
+        self._paint_meter_view()
 
     @Slot(str)
     def _on_readings_stale(self, why: str) -> None:
@@ -1099,6 +1425,9 @@ class FlukePanel(QWidget):
         if captures_dir is not None:
             kwargs["captures_dir"] = captures_dir
         task = self._save(capture, kwargs)
+        skipped = settings.get("Fluke inputs not captured")
+        if skipped:                       # a Recall & capture of a setup with an input off: say what is missing
+            self._tell(f"{self.display}: input {skipped}, so it was not captured")
         if typed:
             self._meta_saves[task] = name  # the Name field counts up once this one is saved
         if tag == self._bench_tag:
@@ -1127,6 +1456,12 @@ class FlukePanel(QWidget):
         self.messages.append(text)
         del self.messages[:-50]
         self.message.emit(text)
+
+    @Slot(int)
+    def _on_auto_left(self, register: int) -> None:
+        self._tell(f"{self.display}: it was in AUTO, so MetriDeck recalled setup register {register} to turn AUTO "
+                   "off, then wrote the change with the ranges AUTO had chosen. Press AUTO on the meter to "
+                   "autorange again")
 
     @Slot()
     def _on_released(self) -> None:
@@ -1921,6 +2256,8 @@ class FlukePanel(QWidget):
             self._last_capture_settings = record.settings
             self.view.set_capture_info(record.name, capture, record.settings)
             self.view.show_capture(capture)
+            if counts_up:
+                self.set_waveform_visible(True)
             self.math_keeper.saved(task, record, capture, True)
             self.capture_saved.emit(record)
         self._paint_status()
@@ -2026,6 +2363,8 @@ class FlukePanel(QWidget):
             (self.raw_setup_button, "See the setup exactly as the meter sent it"),
             (self.meter_button, f"Default setup, the meter's {len(self._store_registers())} setup registers, "
                                 "power off and resets"),
+            (self.list_memory_button, "Scan the meter's saved memory registers for occupied slots"),
+            (self.recall_capture_button, "Recall the selected saved memory register and capture its waveform"),
         ]
 
     def _paint_controls(self) -> None:
@@ -2051,6 +2390,11 @@ class FlukePanel(QWidget):
             if why is not None:                 # a recording the meter is not making is not worth asking for
                 self.trend_log_button.setEnabled(False)
                 self.trend_log_button.setToolTip(why)
+            if not self._can_list_memory:
+                self.list_memory_button.setEnabled(False)
+            if not self._can_recall_capture or self.memory_combo.currentData() is None:
+                self.recall_capture_button.setEnabled(False)
+        self.memory_combo.setEnabled(free and self.memory_combo.count() > 0)
         if self.settings_form is not None:
             free_form = self._form_free()
             for name, widget in self.form_controls.items():
@@ -2088,6 +2432,7 @@ class FlukePanel(QWidget):
             setup_form.titled(box, box.title(), key, dark)
         self._paint_status()
         self._paint_clock()                 # the clock button's mark follows the theme too
+        self._paint_meter_view()
 
     def shutdown(self) -> bool:
         """Let the saves this panel started finish (the window calls this when it closes, after it has

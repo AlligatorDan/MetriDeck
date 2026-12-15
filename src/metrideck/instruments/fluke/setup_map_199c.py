@@ -45,7 +45,30 @@ _TRIGGER_MODES = {0x00: "free run", 0x01: "on trigger", 0x02: "single shot"}
 _TRIGGER_MODE_CODES = {"free run": 0x00, "on trigger": 0x01}
 
 _READING_1_NODE = 51
-_READING_1_KINDS = {0x03: "V rms", 0x04: "V peak-to-peak"}
+
+# Node 51 (R1) / node 52 (R2) payloads, as read off front-panel changes (`docs/hardware-notes.md` 199C-6, the
+# Reading 1 / 2 row): byte 0 = 0x80 (on), byte 1 = source (0x01 A, 0x02 B), byte 2 = kind, bytes 3-4 = sub-options.
+# Observed, not yet written from a PC on the bench: no PS of node 52, of source B, of Hz (sub-options 0a 08), or of
+# one slot on alone has been sent to the meter (the watch fixtures only show both slots' byte 0 changing together).
+# The 199C takes an invalid setup by falling into full AUTO, which `configure_reading` checks for after its PS.
+READING_SLOT_NODES_199C: dict[str, int] = {"R1": 51, "R2": 52}
+READING_SOURCES_199C: dict[str, int] = {"A": 0x01, "B": 0x02}
+_READING_SOURCE_NAMES_199C: dict[int, str] = {code: name for name, code in READING_SOURCES_199C.items()}
+READING_KINDS_199C: dict[str, tuple[int, int, int]] = {
+    "V rms": (0x03, 0x01, 0x01),
+    "V AC": (0x02, 0x01, 0x01),
+    "V AC PWM": (0x20, 0x01, 0x01),
+    "V peak-to-peak": (0x04, 0x01, 0x01),
+    "Hz": (0x0b, 0x0a, 0x08),
+}
+_READING_KIND_NAMES_199C: dict[int, str] = {code: name for name, (code, _, _) in READING_KINDS_199C.items()}
+READING_UNITS_199C: dict[str, str] = {
+    "V rms": "V",
+    "V AC": "V",
+    "V AC PWM": "V",
+    "V peak-to-peak": "V",
+    "Hz": "Hz",
+}
 
 _RANGE_1_TO_1_VALUES: tuple[str, ...] = (
     "2 mV/div", "5 mV/div", "10 mV/div", "20 mV/div", "50 mV/div", "100 mV/div",
@@ -69,6 +92,25 @@ AUTO_BLOCKER_MESSAGE = (
     "Turn AUTO off on the meter, or recall a setup you stored with AUTO off, to change settings from here"
 )
 DEPENDENT_NODES_199C = frozenset({81, 130, 140})
+
+# The way out of AUTO without touching the meter (`docs/hardware-notes.md` 199C-6, "Turning AUTO off remotely"):
+# `RS n` of a register that holds a setup stored with AUTO off turns AUTO off, and the meter then takes edited
+# setups again. Register 15 is the one the bench meter keeps its manual setup in; the desk recalls it, then
+# writes the setup AUTO had chosen with AUTO off (as the meter's MANUAL key leaves it) and the change asked for.
+AUTO_OFF_REGISTER_199C = 15
+AUTO_NODE_199C = _AUTO_NODE
+AUTO_OFF_199C = b"\x00"
+
+
+def auto_on_199c(nodes: dict[int, bytes]) -> bool:
+    """True unless node 115 (AUTO) is present and 0x00 (off)."""
+    return nodes.get(_AUTO_NODE) != AUTO_OFF_199C
+
+
+def auto_register_help_199c(register: int) -> str:
+    """How to give MetriDeck its way out of AUTO, in one sentence, for the end of a refusal."""
+    return (f"to let MetriDeck leave AUTO by itself, turn AUTO off on the meter once (MANUAL) and store that setup "
+            f"in register {register} (the Fluke panel's Meter menu: Store setup, {register})")
 
 
 def _nodes(raw: bytes) -> dict[int, bytes]:
@@ -218,7 +260,8 @@ def decode_settings(raw: bytes) -> dict[str, str]:
 
     if _READING_1_NODE in nodes:
         data = nodes[_READING_1_NODE]
-        kind = _READING_1_KINDS.get(data[2]) if len(data) == _NUMBER_LENGTH else None
+        # every kind the reading picker writes (Hz read back as "unknown" on the bench, 2026-12-14)
+        kind = _READING_KIND_NAMES_199C.get(data[2]) if len(data) == _NUMBER_LENGTH else None
         settings["Reading 1"] = kind or _unknown(data)
 
     return settings
@@ -293,9 +336,75 @@ def _encode_trigger_mode(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]
 
 def write_blocker_199c(nodes: dict[int, bytes]) -> str | None:
     """Refuse writes unless AUTO is known to be off (node 115 present and equal to 0x00)."""
-    if nodes.get(_AUTO_NODE) != b"\x00":
+    if auto_on_199c(nodes):
         return AUTO_BLOCKER_MESSAGE
     return None
+
+
+def parse_reading_spec_199c(measurement: str, source: str | None = None) -> tuple[str, str]:
+    """Parse a 199C reading specification (`"V rms"` + `source="A"`, or `"A · V rms"` / `"B: Hz"`)."""
+    text = str(measurement or "").strip()
+    src = None if source is None or not str(source).strip() else str(source).strip().upper()
+    kind = text
+    if src is None:
+        for sep in (" · ", "·", ":", " "):
+            head, found, tail = text.partition(sep)
+            if found and head.strip().upper() in READING_SOURCES_199C:
+                src = head.strip().upper()
+                kind = tail.strip()
+                break
+    if src not in READING_SOURCES_199C:
+        allowed_src = ", ".join(READING_SOURCES_199C)
+        raise ValueError(f"unknown 199C reading source {src!r}; choose from {allowed_src}")
+    if kind not in READING_KINDS_199C:
+        allowed_kinds = ", ".join(READING_KINDS_199C)
+        raise ValueError(f"unsupported 199C reading kind {kind!r}; verified kinds are: {allowed_kinds}")
+    return src, kind
+
+
+def decode_reading_slots_199c(raw: bytes) -> dict[str, tuple[str, str] | None]:
+    """Decode Display R1 (node 51) and Display R2 (node 52) into `(source, kind)` or `None` when off/unknown."""
+    nodes = _nodes(raw)
+    out: dict[str, tuple[str, str] | None] = {}
+    for slot, node_id in READING_SLOT_NODES_199C.items():
+        data = nodes.get(node_id)
+        if data is None or len(data) != _NUMBER_LENGTH or not (data[0] & 0x80):
+            out[slot] = None
+            continue
+        src = _READING_SOURCE_NAMES_199C.get(data[1])
+        kind = _READING_KIND_NAMES_199C.get(data[2])
+        out[slot] = (src, kind) if (src is not None and kind is not None) else None
+    return out
+
+
+def encode_reading_slot_199c(slot: str, source: str, kind: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    """Encode a Fluke 199C reading slot (R1 -> node 51, R2 -> node 52) in the front-panel-observed encoding.
+
+    Enables input B (node 20 bit 0x80) in the same setup when `source == "B"` and input B is currently off.
+    Refuses unknown slots, unmapped kinds, or missing/unexpectedly sized nodes rather than guessing bytes.
+    """
+    node_id = READING_SLOT_NODES_199C.get(slot)
+    if node_id is None:
+        raise ValueError(f"unknown 199C reading slot {slot!r}; choose from R1, R2")
+    src_code = READING_SOURCES_199C.get(source)
+    if src_code is None:
+        raise ValueError(f"unknown 199C reading source {source!r}; choose from A, B")
+    kind_spec = READING_KINDS_199C.get(kind)
+    if kind_spec is None:
+        allowed = ", ".join(READING_KINDS_199C)
+        raise ValueError(f"unsupported 199C reading kind {kind!r}; verified kinds are: {allowed}")
+    existing = nodes.get(node_id)
+    if existing is None or len(existing) != _NUMBER_LENGTH:
+        raise ValueError(f"cannot encode {slot}: node {node_id} is missing or not {_NUMBER_LENGTH} bytes")
+    kind_code, sub3, sub4 = kind_spec
+    edits: dict[int, bytes] = {node_id: bytes([0x80, src_code, kind_code, sub3, sub4])}
+    if source == "B":
+        node_20 = nodes.get(20)
+        if node_20 is None or len(node_20) < 1:
+            raise ValueError("cannot enable input B for reading: node 20 is missing")
+        if not (node_20[0] & 0x80):
+            edits.update(_encode_bit(20, 0x80, True, nodes))
+    return edits
 
 
 WRITABLE_199C: dict[str, WritableSetting] = {

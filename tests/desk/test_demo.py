@@ -46,7 +46,7 @@ def test_demo_has_its_own_instrument_list(tmp_path, monkeypatch):
     (tmp_path / "owner").mkdir()
     (tmp_path / "owner" / "instruments.json").write_text("{}", encoding="utf-8")
     with demo.session():
-        assert load_instruments() == [demo.HANTEK_ENTRY, demo.SIMULATED_METER]
+        assert load_instruments() == [demo.HANTEK_ENTRY, *demo.DEMO_METERS]
         assert Path(demo.registry_path()) == tmp_path / "demo" / "instruments.json"
     assert load_instruments() == [demo.HANTEK_ENTRY]
     assert (tmp_path / "owner" / "instruments.json").read_text(encoding="utf-8") == "{}"
@@ -97,10 +97,14 @@ def test_demo_captures_the_simulated_meter(tmp_path, monkeypatch, qtbot):
             win.show()
             qtbot.waitUntil(lambda: win.desk_status.color() == "green", timeout=10000)
             meter_id = demo.SIMULATED_METER.id
-            assert meter_id in win.instruments_page.panels
-            win.instruments_page.select(meter_id)
+            assert meter_id in win.meters_page.panels
+            assert demo.SIMULATED_199C.id in win.meters_page.panels
+            assert demo.SIMULATED_LCR.id in win.meters_page.panels
+            assert meter_id not in win.instruments_page.panels
+            win.tabs.setCurrentWidget(win.meters_page)
+            win.meters_page.select(meter_id)
             assert meter_id in win.desk_status.text() or win.desk_status.text() == "Free"
-            panel = win.instruments_page.panels[meter_id]
+            panel = win.meters_page.panels[meter_id]
             panel.capture_ab_button.click()
             # the file can be written before the panel hears its save finished: closing in between asks
             # "close during a capture?", which the test's dialog guard reports as a failure

@@ -55,7 +55,7 @@ def rig(qtbot, tmp_path):
 
 
 def test_tab_installed(rig):
-    assert rig.win.tabs.widget(2) is rig.tab and rig.win.tabs.tabText(2) == "Analyse"
+    assert rig.win.tabs.widget(3) is rig.tab and rig.win.tabs.tabText(3) == "Analyse"
 
 
 def test_run_measurements_fills_table(rig):

@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Callable
 
-from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import Q_ARG, QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
 
 from ..errors import DsoError, NoTrigger, Preempted, ScopeBusy, ScopeNotFound
 from ..scope import PANEL_KEYS, Scope
@@ -91,6 +91,7 @@ class ScopeWorker(QObject):
         self._pending_captures = 0          # capture requests queued on this thread, not started yet
         self._cancel_queued = False         # a cancel for a capture that is still queued
         self._live = False
+        self._meter_live = False
         self.live_session = 0
         self._live_error: str | None = None
         self._live_shown: tuple[bool, str] = (False, "")
@@ -131,7 +132,7 @@ class ScopeWorker(QObject):
         self._poll_timer.setInterval(self.POLL_INTERVAL_MS)
         self._poll_timer.timeout.connect(self._poll)
         self._poll_timer.start()
-        if self._live:
+        if self._live or self._meter_live:
             self._live_timer.start()
         self._poll()
 
@@ -196,6 +197,7 @@ class ScopeWorker(QObject):
             return
         self._cleaned = True
         self._live = False
+        self._meter_live = False
         if QThread.currentThread() is self.thread():
             for timer in (self._live_timer, self._override_timer, self._poll_timer):
                 if timer is not None:
@@ -572,9 +574,11 @@ class ScopeWorker(QObject):
             with scope.transport.hold():
                 check_cancel()
                 depth = scope._depth() if (live or view.settings_locked_by) else None
-                if live and depth != LIVE_POINTS:
+                if live and self._live and depth != LIVE_POINTS:
                     self._set_live_state(False, f"memory depth is {depth} points, Live needs {LIVE_POINTS}")
                     return False            # someone set another depth: Live waits
+                if live and not self._live and depth is not None and depth > 40_000:
+                    return False            # meter watch-deck polling never stalls on deep memory captures
                 if view.settings_locked_by:
                     points = depth          # settings are locked: capture at the current depth
                 # Keep the last panel readings for reference. A service hold prevents other clients from
@@ -593,9 +597,8 @@ class ScopeWorker(QObject):
             self._capturing = False
             if not live:
                 self._use_up_cancel(job)    # a cancel is used up by the capture it was meant for
-        if live:
+        if live and self._live:
             self._set_live_state(True, "")
-        if live:
             self.live_frame.emit(cap, settings, live_session)
         self.captured.emit(cap, settings, live)
         return True
@@ -641,20 +644,38 @@ class ScopeWorker(QObject):
 
     @Slot(bool)
     def set_live(self, on: bool) -> None:
+        was_streaming = self._live or self._meter_live
         self._live = bool(on)
         self._live_error = None
         self._probe_at = None
         if not self._live:
             self._set_live_state(False, "")
+        self._sync_live_timer(was_streaming)
+
+    @Slot(bool)
+    def set_meter_live(self, on: bool) -> None:
+        """Start/stop scope polling for Meters watch-deck Hantek tiles independently of Waveforms Live."""
+        if QThread.currentThread() is not self.thread():
+            QMetaObject.invokeMethod(self, "set_meter_live", Qt.QueuedConnection, Q_ARG(bool, bool(on)))
+            return
+        was_streaming = self._live or self._meter_live
+        self._meter_live = bool(on)
+        self._probe_at = None
+        self._sync_live_timer(was_streaming, immediate=True)
+
+    def _sync_live_timer(self, was_streaming: bool, *, immediate: bool = False) -> None:
+        streaming = self._live or self._meter_live
         if self._live_timer is not None:
-            if self._live:
+            if streaming:
                 self._live_timer.start()
+                if immediate and not was_streaming:
+                    QTimer.singleShot(0, self._live_tick)
             else:
                 self._live_timer.stop()
 
     @Slot()
     def _live_tick(self) -> None:
-        if not self._live or self._capturing or self._cleaned:
+        if not (self._live or self._meter_live) or self._capturing or self._cleaned:
             return
         if self._scope is None and self._outage is not None:
             # reported outage: the next user action (or the service coming back) ends it

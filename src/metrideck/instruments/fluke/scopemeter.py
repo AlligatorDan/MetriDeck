@@ -36,13 +36,16 @@ from .link import FlukeLink, Reply, SerialLink
 from .profiles import PROFILES, SERIES_II_READING_SOURCES, FlukeProfile
 from .setup_map_123 import WRITABLE_123, decode_positions, decode_scales, decode_settings
 from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
-                             decode_scales as decode_scales_199c, decode_settings as decode_settings_199c,
-                             write_blocker_199c)
+                             decode_reading_slots_199c, decode_scales as decode_scales_199c,
+                             decode_settings as decode_settings_199c, encode_reading_slot_199c,
+                             parse_reading_spec_199c, write_blocker_199c, AUTO_NODE_199C, AUTO_OFF_199C,
+                             auto_on_199c, auto_register_help_199c)
 from .writable import SetReadbackError, WritableSetting, choices, parse_value
 
 log = logging.getLogger(__name__)
 
 _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does not have in its present state
+_PARAMETER_COUNT = 32           # error word bit 32: "invalid number of parameters" (codec ERROR_BITS)
 
 # The phase of a settings write, attached as `.phase` to every exception that leaves `set_settings` after its
 # backup was written (final review finding 7, with the phase fix): the write ended before any PS was sent,
@@ -50,6 +53,7 @@ _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does no
 # a PS was acknowledged and its read-back has not verified it yet. A caller can tell an unsent write from
 # a sent setup that awaits verification - and from one whose fate is unknown - by this alone.
 PHASE_BEFORE_PS = "before PS"
+PHASE_RECALLED = "setup register recalled to leave AUTO, PS not sent"   # the meter changed; the backup has its setup
 PHASE_PS_UNCERTAIN = "PS sent or sending, outcome uncertain"
 PHASE_PS_SENT = "PS sent, not verified"
 
@@ -150,10 +154,12 @@ _SETUP_MAPS: dict[str | None, SetupMap] = {
 
 @dataclass(frozen=True)
 class SetResult:
-    """The decoded settings read back after `set_settings()`, and the backup file written before `PS`."""
+    """The decoded settings read back after `set_settings()`, and the backup file written before `PS`. A
+    `configure_reading` that found the meter already set as asked wrote and sent nothing: `backup` is None."""
 
     settings: dict[str, str]
-    backup: Path
+    backup: Path | None
+    left_auto: int | None = None      # the register recalled to turn a 199C's AUTO off first, when one was
 
 
 def writable_names(model_id: str) -> tuple[str, ...]:
@@ -269,6 +275,19 @@ class SetupBlock:
     raw: bytes                      # the whole QS reply: `#0`, the nodes, the final CR
     nodes: list[SetupNode]
     text: str                       # the readable words of the closing node
+
+
+@dataclass(frozen=True)
+class MemoryRegister:
+    """One occupied setup/memory register stored on the meter (`QS <n>`). `readable=False`: the meter would
+    not show it (`QS <n>` refused with "invalid number of parameters", or answered with the live setup on a
+    `qs_shows_live` model), so it may hold a setup, and its text, settings and node count are not known."""
+
+    register: int
+    text: str
+    settings: dict[str, str]
+    nodes: int
+    readable: bool = True
 
 
 def _id_model_field(field: str) -> str:
@@ -944,17 +963,36 @@ class FlukeScopeMeter:
 
     # ---- setups -----------------------------------------------------------------------------------
 
+    @staticmethod
+    def _is_empty_register_error(err: FlukeRejected) -> bool:
+        """True when `err` is the meter saying a stored setup register is empty: acknowledge 2 with error
+        word 0 (bench-verified on the Fluke 123, V02.04, `docs/hardware-notes.md`).
+
+        Error word 32 ("invalid number of parameters") is not "empty": the 199C refused `QS 1`-`QS 15` that way
+        on 2026-12-08, registers 1 and 15 included, which held setups (they answered on 2026-12-05 and `RS`
+        still recalled them). That is `_is_unshown_register_error`."""
+        return err.ack == _NOT_AVAILABLE and err.error_word == 0
+
+    @staticmethod
+    def _is_unshown_register_error(err: FlukeRejected) -> bool:
+        """True when the meter would not show a stored setup register and did not say it was empty:
+        acknowledge 2 with error word 32 ("invalid number of parameters"), as the 199C answered `QS 1`-`QS 15`
+        on 2026-12-08 whether they held a setup or not. What the register holds is not known."""
+        return err.ack == _NOT_AVAILABLE and err.error_word == _PARAMETER_COUNT
+
     def setup(self, register: int | None = None) -> SetupBlock:
         """The present setup, or the one stored in a register this model has."""
         command = "QS" if register is None else f"QS {self._register(register, self.profile.qs_registers)}"
         try:
             raw = self._query(command, Reply.SETUP, retry_rejected=True)
         except FlukeRejected as e:
-            # On the bench every empty register answered acknowledge 2 with error word 0. Any other word is a
-            # different refusal and keeps the meter's own explanation.
             if register is not None and e.ack == _NOT_AVAILABLE:
-                if e.error_word == 0:
-                    raise FlukeRejected(command, e.ack, 0, f"setup register {register} is empty") from e
+                if self._is_empty_register_error(e):
+                    raise FlukeRejected(command, e.ack, e.error_word, f"setup register {register} is empty") from e
+                if self._is_unshown_register_error(e):
+                    raise FlukeRejected(command, e.ack, e.error_word,
+                                        f"the meter would not show setup register {register} ({e.explanation}), "
+                                        "so whether it holds a setup is not known") from e
                 if e.error_word is None:
                     raise FlukeRejected(command, e.ack, None, f"setup register {register} may be empty (the "
                                         "meter's error word could not be read to say why it refused)") from e
@@ -1055,6 +1093,56 @@ class FlukeScopeMeter:
             nodes = {node.id: node.data for node in block.nodes}
         return setup_map.write_blocker(nodes)
 
+    def _auto_way_out(self, setup_map: SetupMap, pre_nodes: dict[int, bytes],
+                      auto_off_register: int | None) -> int | None:
+        """How a write meets the model's write blocker, decided before anything is written or sent. None: the
+        meter takes writes as it is. A register: a 199C in AUTO that `_leave_auto` takes out of AUTO by recalling
+        that register, because the caller named one. Otherwise a `FlukeError`: the blocker's own refusal.
+
+        The register is not read first: the bench 199C answers `QS n` with its live setup, not with what register
+        n holds (`docs/hardware-notes.md` 199C-6, 2026-12-14). `QS 15` showed AUTO on while register 15 held a
+        setup with AUTO off, so judging the register by it refused a way out that worked. (It refused `QS 1` to
+        `QS 14` outright, "invalid number of parameters", as on 2026-12-08.) The register is judged by what the
+        meter has after the recall instead: `_leave_auto` reports a recall that left AUTO on, naming the backup,
+        and an `RS` the meter refuses, as for an empty register, changes nothing."""
+        if setup_map.write_blocker is None:
+            return None
+        blocker = setup_map.write_blocker(pre_nodes)
+        if blocker is None:
+            return None
+        if auto_off_register is None or self.profile.setup_map != "199c" or AUTO_NODE_199C not in pre_nodes:
+            raise FlukeError(blocker)
+        return self._register(auto_off_register, self.profile.store_registers)
+
+    def _leave_auto(self, register: int, backup_path: Path,
+                    on_recalled: Callable[[], None] | None = None) -> dict[int, bytes]:
+        """Turn a 199C's AUTO off the bench-verified way (`docs/hardware-notes.md` 199C-6, "Turning AUTO off
+        remotely"): recall a register stored with AUTO off (`RS n`, then `AT`), and read the setup back to see
+        that AUTO went off. Returns the nodes the meter then has. `_auto_way_out` chose the register.
+
+        A recall the meter refuses changed nothing, and is a `FlukeRejected` in the meter's words. Once it has
+        recalled (`on_recalled` is called then), the meter has the register's setup, so a recall that left AUTO
+        on is a `SetReadbackError` of AUTO naming the backup of the setup the meter had."""
+        help_text = auto_register_help_199c(register)
+        try:
+            self.recall_setup(register)
+        except FlukeRejected as err:
+            raise FlukeRejected(err.command, err.ack, err.error_word,
+                                f"{err.explanation}: the meter would not recall setup register {register} to "
+                                f"leave AUTO, and was not changed; {help_text}") from err
+        if on_recalled is not None:
+            on_recalled()
+        self.arm()
+        now = {node.id: node.data for node in self.setup().nodes}
+        if auto_on_199c(now):
+            raise SetReadbackError(
+                "AUTO", AUTO_NODE_199C, backup_path,
+                message=(f"recalling setup register {register} did not turn AUTO off, so the change was not sent; "
+                         f"the meter now has that register's setup, and the one it had is in {backup_path}: "
+                         f"{help_text}"),
+                wanted="off", readback="on")
+        return now
+
     def _program_setup_guarded(self, raw: bytes, mark_sent: Callable[[], None] | None = None) -> None:
         """Send one user-initiated `PS` block (final review finding 1): on a model whose queries stop a
         TrendPlot recording, `IS` is read immediately before the block, so a recording that is active when
@@ -1076,8 +1164,14 @@ class FlukeScopeMeter:
             mark_sent()
         self._link.program_setup(raw)
 
-    def set_settings(self, changes: dict[str, str], backup_dir: Path) -> SetResult:
-        """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes."""
+    def set_settings(self, changes: dict[str, str], backup_dir: Path, *,
+                     auto_off_register: int | None = None) -> SetResult:
+        """Validate, back up, program (`PS`), and read back (`QS`) a set of setting changes.
+
+        A 199C in AUTO refuses an edited setup. With `auto_off_register` the write leaves AUTO first
+        (`_leave_auto`: recall that register, stored with AUTO off) and then sends the setup AUTO had chosen,
+        with AUTO off - as the meter's MANUAL key leaves it - and the changes; `SetResult.left_auto` says so.
+        Without it the write is refused, nothing sent, as it always was."""
         if backup_dir is None:
             raise FlukeError("a backup directory is required before writing settings")
         if not changes:
@@ -1095,11 +1189,7 @@ class FlukeScopeMeter:
                 self._check_not_recording("PS")
             pre_block = self.setup()
             pre_nodes = {node.id: node.data for node in pre_block.nodes}
-
-            if setup_map.write_blocker is not None:
-                blocker = setup_map.write_blocker(pre_nodes)
-                if blocker is not None:
-                    raise FlukeError(blocker)
+            way_out = self._auto_way_out(setup_map, pre_nodes, auto_off_register)
 
             # Order: probes first, then Timebase (with node 113 clamp), then the rest in table order.
             ordered_names = [
@@ -1122,6 +1212,9 @@ class FlukeScopeMeter:
                 edited_nodes.update(edits)
                 for node_id in edits:
                     node_to_setting[node_id] = name
+            if way_out is not None:
+                edited_nodes[AUTO_NODE_199C] = AUTO_OFF_199C
+                node_to_setting[AUTO_NODE_199C] = "AUTO"
 
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
             backup_path = self._write_backup(pre_block, backup_dir)
@@ -1129,6 +1222,7 @@ class FlukeScopeMeter:
             # from here on - including a KeyboardInterrupt or a Preempted - so a caller can tell an
             # unsent write from a sent setup that awaits verification.
             phase = PHASE_BEFORE_PS
+            present_nodes = pre_nodes              # what the meter has before the PS (a recalled setup, after AUTO)
 
             def _mark_sent() -> None:
                 # The phase fix: called between the guard's check and the block going out - from there the
@@ -1136,6 +1230,10 @@ class FlukeScopeMeter:
                 # link's post-ack settle), so the recorded phase turns uncertain before the send, not after.
                 nonlocal phase
                 phase = PHASE_PS_UNCERTAIN
+
+            def _mark_recalled() -> None:
+                nonlocal phase
+                phase = PHASE_RECALLED
 
             def _raise_ps_refusal(err: FlukeRejected) -> None:
                 explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
@@ -1161,6 +1259,13 @@ class FlukeScopeMeter:
                 raise err
 
             try:
+                if way_out is not None:
+                    try:
+                        present_nodes = self._leave_auto(way_out, backup_path, on_recalled=_mark_recalled)
+                    except (FlukeRejected, FlukeError):
+                        raise                       # the meter's answer, or the recall's read-back: definite
+                    except Exception as auto_err:
+                        _rethrow_or_wrap(auto_err, "leaving AUTO did not finish")
                 try:
                     self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
                     phase = PHASE_PS_SENT          # the meter acknowledged the block; verification is next
@@ -1171,7 +1276,7 @@ class FlukeScopeMeter:
                         except Exception as read_err:
                             _rethrow_or_wrap(read_err, "write outcome uncertain")
                         ignored = setup_map.dependent_nodes
-                        before_cmp = {k: v for k, v in pre_nodes.items() if k not in ignored}
+                        before_cmp = {k: v for k, v in present_nodes.items() if k not in ignored}
                         after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
                         if before_cmp == after_cmp:
                             try:
@@ -1228,11 +1333,174 @@ class FlukeScopeMeter:
                     wrapped.backup = backup_path  # type: ignore[attr-defined]   # R7-15: every exit after the backup carries it
                     raise wrapped from decode_err
 
-                return SetResult(settings=decoded_settings, backup=backup_path)
+                return SetResult(settings=decoded_settings, backup=backup_path, left_auto=way_out)
             except BaseException as err:
                 # F7: every exception that leaves the transaction from here - whatever its class, a
                 # KeyboardInterrupt or a Preempted included - carries the phase reached and the backup's
                 # path, and is re-raised as itself.
+                with contextlib.suppress(AttributeError):
+                    err.backup = backup_path  # type: ignore[attr-defined]
+                    err.phase = phase  # type: ignore[attr-defined]
+                raise
+
+    def reading_slots_from(self, block: SetupBlock) -> dict[str, tuple[str, str] | None]:
+        """Decode display reading slots `(source, kind)` from `block` for 199C-family meters (else `{}`)."""
+        if self.profile.setup_map == "199c":
+            return decode_reading_slots_199c(block.raw)
+        return {}
+
+    def configure_reading(
+        self,
+        slot: str,
+        measurement: str,
+        backup_dir: Path,
+        *,
+        source: str | None = None,
+        auto_off_register: int | None = None,
+    ) -> SetResult:
+        """Configure a ScopeMeter's primary reading slot from its mapped setup nodes.
+
+        - Fluke 120 family (`123`/`124`/`125`): `slot` is `"A"`/`"A.main"` or `"B"`/`"B.main"`, `measurement` is one
+          of `READING_FUNCTIONS_123`; delegates to `set_settings()` (turning input B on when configuring B).
+        - Fluke 190C family (`199c`/`192c`/`196c`/`215c`/`225c`): `slot` is `"R1"` (node 51) or `"R2"` (node 52),
+          with `source` (`"A"`/`"B"`) and `measurement` in `READING_KINDS_199C` (or combined `"A · V rms"`). Uses the
+          same recording guard, `AUTO` write blocker, pre-PS backup, 4-byte `PS`, and post-PS readback verification.
+          With `auto_off_register`, a 199C in AUTO is taken out of it first, as `set_settings` does. The node 51/52
+          encodings were read off front-panel changes; writing them from a PC has not been bench-run (see
+          `setup_map_199c`). The 199C takes an invalid setup by falling into full AUTO, so a write after which the
+          meter reads back in AUTO is a `SetReadbackError` of AUTO naming the backup.
+        - Unmapped models (e.g. Fluke 190 Series II) raise `FlukeError` clearly without sending anything.
+        """
+        if backup_dir is None:
+            raise FlukeError("a backup directory is required before configuring meter readings")
+        setup_key = self.profile.setup_map
+        if setup_key == "123":
+            slot_norm = str(slot or "").strip()
+            if slot_norm in ("A", "A.main"):
+                return self.set_settings({"A reading": str(measurement).strip()}, backup_dir)
+            if slot_norm in ("B", "B.main"):
+                return self.set_settings({"B": "on", "B reading": str(measurement).strip()}, backup_dir)
+            if slot_norm in ("A.sub", "B.sub"):
+                raise ValueError(
+                    f"{self.display_name}: {slot_norm} is controlled by the meter; "
+                    "select CH A (main) or CH B (main) to configure the measurement function"
+                )
+            raise ValueError(f"{self.display_name}: unknown reading slot {slot!r}; choose A.main or B.main")
+
+        if setup_key != "199c":
+            raise FlukeError(
+                f"Remote measurement configuration is not mapped for {self.display_name}; "
+                "select the measurement on the meter front panel."
+            )
+
+        slot_norm = str(slot or "").strip().upper()
+        src, kind = parse_reading_spec_199c(measurement, source)
+        setup_map = _SETUP_MAPS["199c"]
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("PS")
+            pre_block = self.setup()
+            pre_nodes = {node.id: node.data for node in pre_block.nodes}
+            way_out = self._auto_way_out(setup_map, pre_nodes, auto_off_register)
+
+            edited_nodes = encode_reading_slot_199c(slot_norm, src, kind, pre_nodes)
+            if way_out is not None:
+                edited_nodes[AUTO_NODE_199C] = AUTO_OFF_199C
+            edited_raw = edit_setup(pre_block.raw, edited_nodes)
+            if edited_raw == pre_block.raw:
+                # already set as asked (review finding 6): no backup to push an older one out, and no PS,
+                # which on a 199C is ten seconds of the meter's time
+                return SetResult(settings=setup_map.settings(pre_block.raw), backup=None)
+            backup_path = self._write_backup(pre_block, backup_dir)
+            phase = PHASE_BEFORE_PS
+            present_nodes = pre_nodes              # what the meter has before the PS (a recalled setup, after AUTO)
+
+            def _mark_sent() -> None:
+                nonlocal phase
+                phase = PHASE_PS_UNCERTAIN
+
+            def _mark_recalled() -> None:
+                nonlocal phase
+                phase = PHASE_RECALLED
+
+            def _raise_ps_refusal(err: FlukeRejected) -> None:
+                explanation = f"the meter refused the edited setup ({err.explanation}); backup: {backup_path}"
+                refused = FlukeRejected(err.command, err.ack, err.error_word, explanation)
+                refused.backup = backup_path  # type: ignore[attr-defined]
+                raise refused from err
+
+            def _rethrow_or_wrap(err: BaseException, context: str) -> None:
+                if isinstance(err, RecordingWouldStop):
+                    with contextlib.suppress(AttributeError):
+                        err.backup = backup_path  # type: ignore[attr-defined]
+                    raise err
+                meter_timeout = isinstance(err, ScopeTimeout) and self.service_lost is None
+                if isinstance(err, ProtocolError) or meter_timeout:
+                    wrapped = FlukeError(f"{context} ({err}); backup: {backup_path}")
+                    wrapped.backup = backup_path  # type: ignore[attr-defined]
+                    raise wrapped from err
+                with contextlib.suppress(AttributeError):
+                    err.backup = backup_path  # type: ignore[attr-defined]
+                raise err
+
+            try:
+                if way_out is not None:
+                    try:
+                        present_nodes = self._leave_auto(way_out, backup_path, on_recalled=_mark_recalled)
+                    except (FlukeRejected, FlukeError):
+                        raise                       # the meter's answer, or the recall's read-back: definite
+                    except Exception as auto_err:
+                        _rethrow_or_wrap(auto_err, "leaving AUTO did not finish")
+                try:
+                    self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
+                    phase = PHASE_PS_SENT
+                except FlukeRejected as first_err:
+                    if first_err.ack == _NOT_AVAILABLE:
+                        try:
+                            check_nodes = {n.id: n.data for n in self.setup().nodes}
+                        except Exception as read_err:
+                            _rethrow_or_wrap(read_err, "write outcome uncertain")
+                        ignored = setup_map.dependent_nodes
+                        before_cmp = {k: v for k, v in present_nodes.items() if k not in ignored}
+                        after_cmp = {k: v for k, v in check_nodes.items() if k not in ignored}
+                        if before_cmp == after_cmp:
+                            try:
+                                self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
+                                phase = PHASE_PS_SENT
+                            except FlukeRejected as second_err:
+                                _raise_ps_refusal(second_err)
+                            except Exception as link_err:
+                                _rethrow_or_wrap(link_err, "write outcome uncertain")
+                        else:
+                            _raise_ps_refusal(first_err)
+                    else:
+                        _raise_ps_refusal(first_err)
+                except Exception as link_err:
+                    _rethrow_or_wrap(link_err, "write outcome uncertain")
+
+                try:
+                    post_block = self.setup()
+                except Exception as read_err:
+                    _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
+
+                post_nodes = {node.id: node.data for node in post_block.nodes}
+                if AUTO_NODE_199C in post_nodes and auto_on_199c(post_nodes):
+                    # AUTO was off for the write (the blocker or the way out saw to it): the meter took the
+                    # setup as invalid, as it does an out-of-range one (hardware-notes 199C-6)
+                    raise SetReadbackError(
+                        "AUTO", AUTO_NODE_199C, backup_path,
+                        message=(f"the meter fell into full AUTO after the {slot_norm} ({src} · {kind}) write, so "
+                                 "it took that setup as invalid; this reading write has not been bench-run yet. "
+                                 f"The setup it had is in {backup_path}"),
+                        wanted="off", readback="on")
+                for node_id, expected in edited_nodes.items():
+                    if post_nodes.get(node_id) != expected:
+                        label = (f"{slot_norm} ({src} · {kind})" if node_id in (51, 52)
+                                 else "AUTO" if node_id == AUTO_NODE_199C else "B")
+                        raise SetReadbackError(label, node_id, backup_path, wanted=f"{src} · {kind}", readback=None)
+
+                return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path, left_auto=way_out)
+            except BaseException as err:
                 with contextlib.suppress(AttributeError):
                     err.backup = backup_path  # type: ignore[attr-defined]
                     err.phase = phase  # type: ignore[attr-defined]
@@ -1353,6 +1621,106 @@ class FlukeScopeMeter:
         (`recall_holds`: a Series II, 190 reference p. 48) the meter is left frozen on what came back with the
         setup, and this returns normally: `status().display_held` says so and `arm()` runs it again."""
         self._do(f"RS {self._register(register, self.profile.store_registers)}")
+
+    def list_memory_registers(self) -> list[MemoryRegister]:
+        """Inspect every readable setup/memory register (`QS <n>`) and return the occupied ones in order.
+
+        Empty registers (acknowledge 2 with error word 0, or with a word that could not be read) are skipped.
+        A register the meter would not show (acknowledge 2, error word 32: the 199C's refusal of 2026-12-08,
+        given for registers that held setups) is listed with `readable=False`, since it may hold one and `RS`
+        can still recall it. On a model whose `QS n` answers the live setup (`qs_shows_live`, the 199C) a register
+        that answers is listed with `readable=False` too: it may hold a setup, and the reply is not its contents.
+        Models whose profile has
+        no readable setup registers (`qs_registers is None`, such as the 190 Series II) are refused by name.
+        On models whose queries stop a TrendPlot recording (`queries_stop_recording`, the 190C family), an
+        active recording raises `RecordingWouldStop` before any `QS` is sent.
+        """
+        registers = self.profile.qs_registers
+        if registers is None:
+            raise self._not_supported("listing stored memory registers")
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        occupied: list[MemoryRegister] = []
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("QS")
+            for reg in registers:
+                try:
+                    block = self.setup(reg)
+                except FlukeRejected as e:
+                    if self._is_unshown_register_error(e):
+                        occupied.append(MemoryRegister(register=reg, text="", settings={}, nodes=0, readable=False))
+                        continue
+                    if self._is_empty_register_error(e) or (e.ack == _NOT_AVAILABLE and e.error_word is None):
+                        continue
+                    raise
+                if self.profile.qs_shows_live:
+                    occupied.append(MemoryRegister(register=reg, text="", settings={}, nodes=0, readable=False))
+                    continue
+                decoded = setup_map.settings(block.raw) if setup_map is not None else {}
+                occupied.append(MemoryRegister(register=reg, text=block.text, settings=decoded,
+                                               nodes=len(block.nodes)))
+        return occupied
+
+    def recall_and_capture(self, register: int, channels: str | None = None, *, minmax: bool = False,
+                           backup_dir: str | Path | None = None) -> tuple[Capture, dict[str, str]]:
+        """Recall stored register `register` (`RS <n>`) and capture traces under one hold.
+
+        Validates `register`, `channels`, and `minmax` before touching the meter. On models whose queries stop
+        a TrendPlot recording (`queries_stop_recording`), refuses with `RecordingWouldStop` before sending `RS`.
+
+        `RS` replaces the meter's present setup. With `backup_dir`, that setup is saved there first, as a
+        settings write saves it, and the settings name the file ("Fluke setup backup"). A recall that does not
+        hold the display (`recall_holds` False: the 199C, bench-checked on 2026-12-05, and the 123 as its profile
+        assumes) leaves the meter acquiring under the recalled setup, so the traces are what it acquires then,
+        not a waveform stored with the register; the settings say which ("Fluke capture"). Asked for more than
+        one input, it captures the ones the recalled setup has on (`_inputs_on`): the 199C refused `QW 20` after
+        recalling a setup with B off (2026-12-14), and the settings name an input left out ("Fluke inputs not
+        captured"). A capture that fails after the recall leaves the meter on the recalled setup: its exception
+        carries `recalled` (the register) and `backup` (the backup file, or None).
+        """
+        reg = self._register(register, self.profile.store_registers)
+        inputs = self.profile.inputs
+        if channels is None:
+            channels = "".join(inputs)
+        wanted = "".join(letter for letter in inputs if letter in channels)
+        if not channels or channels != wanted:
+            quoted = ", ".join(f'"{letter}"' for letter in inputs)
+            raise ValueError(f'channels must be {quoted} or "{"".join(inputs)}", not {channels!r}')
+        for letter in channels:
+            self._trace_number(letter, minmax)
+        backup: Path | None = None
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("RS")
+            if backup_dir is not None:
+                backup = self._write_backup(self.setup(), Path(backup_dir))
+            self.recall_setup(reg)
+            try:
+                taken = self._inputs_on(channels) if len(channels) > 1 else channels
+                captured, settings = self.capture(taken, minmax=minmax)
+            except BaseException as e:
+                with contextlib.suppress(AttributeError):
+                    e.recalled, e.backup = reg, backup
+                raise
+        settings["Fluke recalled register"] = str(reg)
+        settings["Fluke capture"] = (f"held by the recall of setup register {reg}" if self.profile.recall_holds
+                                     else f"live, under setup register {reg} as recalled")
+        skipped = [letter for letter in channels if letter not in taken]
+        if skipped:
+            settings["Fluke inputs not captured"] = f"{' and '.join(skipped)} (off in setup register {reg})"
+        if backup is not None:
+            settings["Fluke setup backup"] = str(backup)
+        return captured, settings
+
+    def _inputs_on(self, channels: str) -> str:
+        """`channels` without the inputs the meter's present setup has off (its decoded "A" / "B" on or off). An
+        input whose state is not decoded is kept, and so is every one when all are off: the capture then fails
+        in the meter's own words."""
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        if setup_map is None:
+            return channels
+        decoded = setup_map.settings(self.setup().raw)
+        return "".join(letter for letter in channels if decoded.get(letter) != "off") or channels
 
     @staticmethod
     def _register(register: int, allowed: range | None) -> int:

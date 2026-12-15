@@ -102,6 +102,9 @@ class FlukeProfile:
                                       # those numbers a meter sends is `id_match`'s standing assumption.
     setup_map: Literal["123", "199c"] | None            # which decoder reads this model's setup nodes into its
                                       # scales, positions and settings (`scopemeter._SETUP_MAPS`); None: none
+    qs_shows_live: bool = False       # does `QS n` answer the LIVE setup rather than what register n holds? Then
+                                      # a register's `QS` reply says nothing about its contents: the memory list
+                                      # shows no contents for it, and nothing is decided from it
 
 
 PROFILE_123 = FlukeProfile(
@@ -256,7 +259,10 @@ PROFILE_199C = FlukeProfile(
     transfer_baud=19200,                           # findings.md, 2026-12-05 13:51 command trial (as above)
 
     qs_registers=range(1, 16),                     # findings.md, 2026-12-05 14:05 setup registers: QS 1 and QS 15
-                                                   # answered a stored setup; QS 16 gave ack 2
+                                                   # answered a setup; QS 16 gave ack 2
+    qs_shows_live=True,                            # hardware-notes.md 199C-6, 2026-12-14: QS 15 answered the live
+                                                   # setup (AUTO on, and a reading just written to the live setup),
+                                                   # while RS 15 recalled the stored one (AUTO off, B off)
     store_registers=range(1, 16),                  # findings.md, 2026-12-05 14:05 setup registers: SS 1..15 accepted;
                                                    # SS 0, 16 and 17 gave ack 2
     recall_holds=False,                            # findings.md, 2026-12-05 14:05: IS showed no HOLD after RS 1
@@ -276,11 +282,57 @@ PROFILE_199C = FlukeProfile(
 )
 
 
+# Protocol-compatible siblings of the Fluke 123 (same 120-series optical serial protocol and framing;
+# not yet individually hardware-verified — `MODELS[id].tested_firmware` is None).
+PROFILE_124 = replace(
+    PROFILE_123,
+    model_id="fluke124",
+    display_name="Fluke 124",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 124"),
+)
+PROFILE_125 = replace(
+    PROFILE_123,
+    model_id="fluke125",
+    display_name="Fluke 125",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 125"),
+)
+
+# Protocol-compatible siblings of the Fluke 199C (same 190C/215C/225C optical serial protocol and
+# `queries_stop_recording` safety guard; not yet individually hardware-verified — `tested_firmware` is None).
+PROFILE_192C = replace(
+    PROFILE_199C,
+    model_id="fluke192c",
+    display_name="Fluke 192C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 192C"),
+)
+PROFILE_196C = replace(
+    PROFILE_199C,
+    model_id="fluke196c",
+    display_name="Fluke 196C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 196C"),
+)
+PROFILE_215C = replace(
+    PROFILE_199C,
+    model_id="fluke215c",
+    display_name="Fluke 215C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 215C"),
+)
+PROFILE_225C = replace(
+    PROFILE_199C,
+    model_id="fluke225c",
+    display_name="Fluke 225C",
+    id_match=lambda identity: _model_field_is(identity, "FLUKE 225C"),
+)
+
+
 # Every model this MetriDeck can drive, by the id the instrument list and a service hello reply use: adding a
 # profile here is enough for the service path to reach it (`remote.py` resolves a link's profile from this, and
 # the meter layer reads that profile), before any model-specific class exists for it.
-PROFILES: dict[str, FlukeProfile] = {profile.model_id: profile for profile in
-                                     (PROFILE_123, PROFILE_190_II, PROFILE_190_II_2CH, PROFILE_199C)}
+PROFILES: dict[str, FlukeProfile] = {profile.model_id: profile for profile in (
+    PROFILE_123, PROFILE_124, PROFILE_125,
+    PROFILE_190_II, PROFILE_190_II_2CH,
+    PROFILE_199C, PROFILE_192C, PROFILE_196C, PROFILE_215C, PROFILE_225C,
+)}
 
 
 def profile_for(model_id: str | None) -> FlukeProfile | None:

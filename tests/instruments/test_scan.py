@@ -210,22 +210,78 @@ def test_identify_only_is_bounded_by_its_timeout_on_a_port_that_never_falls_quie
 def test_scan_finds_fake_fluke():
     ports = Ports(COM3=silent_port(), COM6=FakeFluke123Port())
     assert ports.scan() == [Found("fluke123", "COM6", IDENTITY)]
-    assert ports.opened == ["COM3", "COM6"]
+    # Silent COM3 is probed for Fluke then OpenLCR; COM6 answers Fluke immediately and is opened once.
+    assert list(dict.fromkeys(ports.opened)) == ["COM3", "COM6"]
+    assert ports.opened.count("COM6") == 1
     assert not any(port.is_open for port in ports.ports.values())
     assert ports.ports["COM6"].log == ["ID"] and ports.ports["COM6"].meter_baud == 1200
     assert load_instruments() == [registry.HANTEK]      # a scan adds nothing
 
 
 def test_scan_ignores_other_replies_and_logs_errors_and_silence(caplog):
-    other, ninety = FakeFluke123Port(), FakeFluke123Port()
-    other.identity, ninety.identity = "ACME 9000;V1", "FLUKE 196C;V07.15"
-    ports = Ports(COM1=silent_port(), COM2=other, COM3=silent_port(), COM4=ninety, COM5=FakeFluke123Port())
+    other, unsupported_fluke = FakeFluke123Port(), FakeFluke123Port()
+    other.identity, unsupported_fluke.identity = "ACME 9000;V1", "FLUKE 192B;V01.00"
+    ports = Ports(COM1=silent_port(), COM2=other, COM3=silent_port(), COM4=unsupported_fluke, COM5=FakeFluke123Port())
     ports.failures["COM3"] = PermissionError(13, "Access is denied")
     with caplog.at_level(logging.INFO, logger="metrideck"):
         found = ports.scan()
     assert [f.port for f in found] == ["COM5"]
-    assert ports.opened == ["COM1", "COM2", "COM3", "COM4", "COM5"]
+    assert list(dict.fromkeys(ports.opened)) == ["COM1", "COM2", "COM3", "COM4", "COM5"]
+    assert ports.opened.count("COM3") == 1              # failed open is not retried for OpenLCR
     assert "COM1" in caplog.text and "ACME 9000" in caplog.text and "Access is denied" in caplog.text
+
+
+def test_scan_finds_fluke_family_siblings_and_openlcr():
+    class FakeOpenLcrProbePort:
+        def __init__(self):
+            self.is_open = False
+            self.baudrate = 115200
+            self.timeout = 1.0
+            self.write_timeout = 1.0
+            self.dtr = False
+            self.buf = bytearray()
+            self.rx = bytearray()
+
+        @property
+        def in_waiting(self) -> int:
+            return len(self.rx)
+
+        def reset_input_buffer(self):
+            self.rx.clear()
+
+        def write(self, data: bytes) -> int:
+            self.buf.extend(data)
+            while b"\n" in self.buf:
+                line, _, rest = self.buf.partition(b"\n")
+                self.buf = bytearray(rest)
+                cmd = line.decode("ascii", "replace").strip()
+                if cmd == "*IDN?":
+                    self.rx.extend(b"FNIRSI,LC1020E,0,OpenLCR v1.0.0\r\n")
+                elif cmd and cmd != "*CLS":
+                    self.rx.extend(b"ERR -113,Unknown command\r\n")
+            return len(data)
+
+        def read(self, size: int = 1) -> bytes:
+            out = bytes(self.rx[:size])
+            del self.rx[:size]
+            return out
+
+        def close(self):
+            self.is_open = False
+
+    f125 = FakeFluke123Port()
+    f125.identity = "FLUKE 125;V04.01;2005-01-01;English"
+    f196c = FakeFluke123Port()
+    f196c.identity = "FLUKE 196C;V07.15;2008-05-10"
+    lcr = FakeOpenLcrProbePort()
+    ports = Ports(COM4=f125, COM5=f196c, COM7=lcr)
+    found = ports.scan()
+    assert found == [
+        Found("fluke125", "COM4", f125.identity),
+        Found("fluke196c", "COM5", f196c.identity),
+        Found("openlcr", "COM7", "FNIRSI,LC1020E,0,OpenLCR v1.0.0"),
+    ]
+    assert lcr.dtr is True and lcr.is_open is False
 
 
 def test_scan_probes_each_port_once_under_its_normal_name():

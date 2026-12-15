@@ -322,8 +322,8 @@ class LibraryTab(QWidget):
         buttons.addStretch(1)
         for b in (self.open_button, self.folders_button):
             buttons.addWidget(b)
-        self.empty_label = QLabel("No captures yet. Every capture you take in the Capture tab is saved here "
-                                  "automatically, with its settings, notes and analyses.")
+        self.empty_label = QLabel("No captures yet. Every capture you take in the Waveforms or Meters tabs is "
+                                  "saved here automatically, with its settings, notes and analyses.")
         self.empty_label.setWordWrap(True)
         self.empty_label.hide()
         top = QHBoxLayout()

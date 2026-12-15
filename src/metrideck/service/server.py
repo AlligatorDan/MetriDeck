@@ -60,9 +60,14 @@ _MAX_TIMEOUT_S = 120
 _CLOSE_WAIT_S = 27.0
 
 
-def _open_serial_link(config: InstrumentConfig) -> FlukeLink:
-    """The link to a configured meter, driven by its model's profile: a 199C slot is opened, sped up and closed
-    as a 199C, and a 123 slot as it always was (`PROFILE_123`, the profile `SerialLink` defaults to)."""
+def _open_serial_link(config: InstrumentConfig):
+    """Open the serial link for a configured meter (Fluke ScopeMeter or OpenLCR)."""
+    if config.model == "openlcr":
+        from ..instruments.openlcr.driver import SerialOpenLcrLink
+
+        link = SerialOpenLcrLink(config.port)
+        link.open()
+        return link
     link = SerialLink(config.port, profile=PROFILES.get(config.model, PROFILE_123))
     link.open()
     return link
@@ -173,6 +178,8 @@ class ScopeService:
             "fluke_program_setup": self._op_fluke_program_setup,
             "fluke_settle_command": self._op_fluke_settle_command, "fluke_resync": self._op_fluke_resync,
             "fluke_power_off": self._op_fluke_power_off,
+            "lcr_identity": self._op_lcr_identity, "lcr_query": self._op_lcr_query,
+            "lcr_write": self._op_lcr_write, "lcr_screen": self._op_lcr_screen,
         }
 
     def _new_slot(self, config: InstrumentConfig,
@@ -1032,8 +1039,13 @@ class ScopeService:
     # Each checks its arguments before the slot sees it: a refused op neither queues nor opens the port.
     @staticmethod
     def _meter_only(conn: _Conn) -> None:
-        if conn.slot is None:
+        if conn.slot is None or conn.slot.config.model == "openlcr":
             raise DsoError("not a Fluke connection")
+
+    @staticmethod
+    def _lcr_only(conn: _Conn) -> None:
+        if conn.slot is None or conn.slot.config.model != "openlcr":
+            raise DsoError("not an OpenLCR connection")
 
     @staticmethod
     def _meter_op(conn: _Conn, fn: Callable[[FlukeLink], object], **options):
@@ -1094,6 +1106,55 @@ class ScopeService:
         self._meter_only(conn)
         self._meter_op(conn, lambda link: link.power_off(), powers_off=True)
         return _OK, b""
+
+    # ---- OpenLCR ops -----------------------------------------------------------------
+    @staticmethod
+    def _check_lcr_cmd(op: str, cmd: object) -> str:
+        if not isinstance(cmd, str) or not cmd.strip() or "\r" in cmd or "\n" in cmd:
+            raise DsoError(f"{op}: cmd must be a single non-empty ASCII line, not {cmd!r}")
+        return cmd.strip()
+
+    @staticmethod
+    def _check_lcr_timeout(op: str, timeout_s: object) -> float | None:
+        if timeout_s is None:
+            return None
+        if not (type(timeout_s) in (int, float) and 0 < timeout_s <= _MAX_TIMEOUT_S):
+            raise DsoError(f"{op}: timeout_s must be more than 0 and at most {_MAX_TIMEOUT_S}")
+        return float(timeout_s)
+
+    def _op_lcr_identity(self, conn: _Conn, h: dict, payload: bytes):
+        self._lcr_only(conn)
+        ident = self._meter_op(conn, lambda link: link.identity)
+        value = ident.to_dict() if hasattr(ident, "to_dict") else str(ident)
+        return {"ok": True, "identity": value}, b""
+
+    def _op_lcr_query(self, conn: _Conn, h: dict, payload: bytes):
+        self._lcr_only(conn)
+        cmd = self._check_lcr_cmd("lcr_query", h.get("cmd"))
+        timeout_s = self._check_lcr_timeout("lcr_query", h.get("timeout_s"))
+        if "begin_marker" in h or "end_marker" in h:
+            begin, end = h.get("begin_marker"), h.get("end_marker")
+            if not isinstance(begin, str) or not begin or not isinstance(end, str) or not end:
+                raise DsoError("lcr_query: begin_marker and end_marker must be non-empty strings")
+            lines = self._meter_op(
+                conn,
+                lambda link: link.read_framed_block(cmd, begin, end, timeout_s=timeout_s or 10.0),
+            )
+            return {"ok": True, "lines": lines}, b""
+        reply = self._meter_op(conn, lambda link: link.query(cmd, timeout_s=timeout_s))
+        return {"ok": True, "reply": reply}, b""
+
+    def _op_lcr_write(self, conn: _Conn, h: dict, payload: bytes):
+        self._lcr_only(conn)
+        cmd = self._check_lcr_cmd("lcr_write", h.get("cmd"))
+        self._meter_op(conn, lambda link: link.write(cmd))
+        return _OK, b""
+
+    def _op_lcr_screen(self, conn: _Conn, h: dict, payload: bytes):
+        self._lcr_only(conn)
+        timeout_s = self._check_lcr_timeout("lcr_screen", h.get("timeout_s"))
+        bmp = self._meter_op(conn, lambda link: link.read_screen_bmp(timeout_s=timeout_s or 10.0))
+        return _OK, bmp
 
     def _op_reload_instruments(self, conn: _Conn, h: dict, payload: bytes):
         if conn.protocol < PROTOCOL:
