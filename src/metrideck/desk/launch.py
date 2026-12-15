@@ -12,8 +12,16 @@ import threading
 from contextlib import nullcontext
 from pathlib import Path
 
-ICON = Path(__file__).with_name("metrideck.ico")
+ICON = Path(__file__).with_name("metrideck.ico")     # packaged with the wheel, the sdist and the Windows bundle
 log = logging.getLogger(__name__)
+
+
+def apply_app_icon(app) -> None:
+    """Give every window of `app` the MetriDeck icon (all its sizes, 16 to 256 px): the desktop app's windows and
+    the scope service's tray dialogs. Missing (a broken install): Qt's default icon stays."""
+    if ICON.exists():
+        from PySide6.QtGui import QIcon
+        app.setWindowIcon(QIcon(str(ICON)))
 
 
 def _start_service() -> None:
@@ -46,15 +54,13 @@ def main(argv=None) -> int:
 
 
 def _show_window(config, *, is_demo: bool) -> int:
-    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
     from ..qt_gc import collect_garbage_on_gui_thread
     from .window import MainWindow
     app = QApplication([sys.argv[0]])
     app._gc_timer = collect_garbage_on_gui_thread(app)
-    if ICON.exists():
-        app.setWindowIcon(QIcon(str(ICON)))
+    apply_app_icon(app)
     win = MainWindow(config)
     if is_demo:
         from . import demo

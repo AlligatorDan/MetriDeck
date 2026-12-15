@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
+from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase, QKeySequence, QPainter,
                            QPixmap)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QDialog, QDialogButtonBox,
                                QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
@@ -1111,9 +1111,8 @@ class MainWindow(QMainWindow):
 def main(argv=None) -> int:
     app = QApplication(list(sys.argv if argv is None else argv))
     app._gc_timer = collect_garbage_on_gui_thread(app)
-    icon = Path(__file__).with_name("metrideck.ico")
-    if icon.exists():
-        app.setWindowIcon(QIcon(str(icon)))
+    from .launch import apply_app_icon
+    apply_app_icon(app)
     config = DeskConfig.load()
     win = MainWindow(config)
     win.fit_to_screen()

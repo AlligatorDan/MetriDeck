@@ -50,6 +50,20 @@ def test_dark_palette_applied(qtbot):
     assert app.style().objectName().lower() == "fusion"
 
 
+def test_the_tray_gives_its_dialogs_the_metrideck_icon(qtbot, fake_service):
+    """The tray icon is the status dot; the service's own windows (Show clients, Stop service) carry MetriDeck's
+    icon, as the desktop app's do."""
+    from PySide6.QtGui import QIcon
+    service, fake, ep = fake_service
+    app = QApplication.instance()
+    app.setWindowIcon(QIcon())
+    tray = ServiceTray(service, app)
+    try:
+        assert sorted(s.width() for s in app.windowIcon().availableSizes()) == [16, 24, 32, 48, 64, 128, 256]
+    finally:
+        tray.close()
+
+
 def test_tray_tooltip_follows_status(qtbot, fake_service):
     service, fake, ep = fake_service
     tray = ServiceTray(service, QApplication.instance())

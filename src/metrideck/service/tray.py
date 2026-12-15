@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+from ..desk.launch import apply_app_icon
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK
 from .server import ScopeService
@@ -75,7 +76,8 @@ class ServiceTray(QObject):
         self._emit_lock = threading.Lock()      # emits from service threads never race close()
         self._status: dict = {}
         apply_dark(app)
-        self._tray = QSystemTrayIcon(_icon("green"))
+        apply_app_icon(app)                     # its dialogs (Show clients, Stop service) are MetriDeck's; the tray
+        self._tray = QSystemTrayIcon(_icon("green"))    # icon itself is the status dot
         menu = QMenu()
         self._desk = QAction("Open MetriDeck", menu)
         self._desk.triggered.connect(self.open_desk)
