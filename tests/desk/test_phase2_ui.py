@@ -593,6 +593,98 @@ def test_hantek_watch_deck_tiles_live_all_and_saved_layouts(qtbot, tmp_path):
         page.shutdown()
 
 
+NO_TRIGGER = "no waveform (test): the scope waits for a trigger"
+
+
+def test_a_failed_hantek_poll_is_a_deck_notice_until_the_next_good_frame(qtbot, tmp_path):
+    """The Meters tab says a failed poll for its Hantek tiles, named as the Hantek's; a good frame or the end of
+    polling clears it, and a poll that ends after polling stopped says nothing."""
+    from metrideck.desk.meter_deck import MeterTileConfig
+    from metrideck.desk.meters_page import MetersPage
+    from .test_fluke_panel import StubFlukeWorker
+
+    cfg = DeskConfig(path=tmp_path / "metrideck.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    page = MetersPage(
+        Library(cfg.captures_dir),
+        cfg,
+        lambda c: StubFlukeWorker(c.id),
+        lambda c: OpenLcrWorker(c, connect_fn=lambda: OpenLCR(FakeLCRLink())).start(),
+        logs_dir=cfg.logs_dir,
+    )
+    qtbot.addWidget(page)
+    try:
+        page.set_instruments([])
+        page.deck.set_preset("custom")
+        page.deck.add_tile(MeterTileConfig(HANTEK.id, "ch1.vrms"))
+        messages: list[str] = []
+        page.message.connect(messages.append)
+        said = f"Hantek DSO2D15: {NO_TRIGGER}"
+
+        page.on_hantek_poll_failed(NO_TRIGGER)           # not polling: a late answer nobody asked for
+        assert page.deck.notice_label.text() == "" and messages == []
+
+        page.start_live_all()
+        page.on_hantek_poll_failed(NO_TRIGGER)
+        assert said in page.deck.notice_label.text()
+        assert messages == [said]
+
+        t = np.arange(4000) / 1e6
+        sq = np.where((t * 1000.0) % 1.0 < 0.25, 4.0, 0.0)
+        page.update_hantek_capture(Capture({1: Trace(1, sq, 1e6, 2.0, 0.0)}, triggered=True),
+                                   {":TIMebase:SCALe": "500e-6"})
+        assert page.deck.notice_label.text() == ""     # the scope answers again
+
+        page.on_hantek_poll_failed(NO_TRIGGER)
+        assert said in page.deck.notice_label.text()
+        page.stop_live_all()                             # leaving the tab, or Pause
+        assert page.deck.notice_label.text() == ""
+    finally:
+        page.shutdown()
+
+
+def test_a_failed_hantek_poll_is_said_in_meters_not_taken_as_the_waveforms_read(qtbot, tmp_path, monkeypatch):
+    """The window routes the scope worker's `meter_failed` to the Meters deck and the status bar, named as the
+    Hantek's. A Waveforms settings read waiting for its answer keeps waiting: the failure is not the read's."""
+    from PySide6.QtCore import Slot
+    from metrideck.desk.capture_tab import READING
+    from metrideck.desk.meter_deck import MeterTileConfig
+    from metrideck.desk.window import MainWindow
+    from .test_fluke_panel import StubFlukeWorker
+    from .test_window import StubOpenLcrWorker, StubWorker
+
+    class PollingWorker(StubWorker):
+        meter_failed = Signal(str)
+
+        @Slot(bool)
+        def set_meter_live(self, on):
+            self.calls.append(("set_meter_live", on))
+
+    reg_path = tmp_path / "instruments.json"
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(reg_path))
+    reg_path.write_text(json.dumps({"format": 1, "instruments": []}), encoding="utf-8")
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    worker = PollingWorker()
+    win = MainWindow(cfg, worker, make_fluke_worker=StubFlukeWorker, make_openlcr_worker=StubOpenLcrWorker)
+    qtbot.addWidget(win)
+    try:
+        mp = win.meters_page
+        mp.deck.set_preset("custom")
+        mp.deck.add_tile(MeterTileConfig(HANTEK.id, "ch1.vrms"))
+        win.tabs.setCurrentWidget(mp)                    # Live All starts, and with it the Hantek tiles' polling
+        assert ("set_meter_live", True) in worker.calls
+        win.capture_tab.begin_read()                     # e.g. the first settings read, still waiting
+
+        worker.meter_failed.emit(NO_TRIGGER)
+        said = f"Hantek DSO2D15: {NO_TRIGGER}"
+        assert said in mp.deck.notice_label.text()
+        assert win.statusBar().currentMessage() == said
+        assert win.capture_tab.settings_state.text() == READING
+    finally:
+        win.close()
+
+
 def test_fluke_and_openlcr_poll_readings_start_immediately_in_parallel(qtbot):
     """Live All fires initial reads immediately on each worker's own thread (no 1.0s/0.5s stagger)."""
     fluke_cfg = InstrumentConfig("fluke199c", "fluke199c", "COM6")

@@ -66,6 +66,7 @@ Phase 2 of the [roadmap](metrideck-strategic-roadmap.md) (P2.1–P2.4), built on
   - It no longer fails when the recalled setup has an input off: the meter refused that input's trace and nothing was saved.
   - A capture that fails after the recall now says that the meter has the recalled setup, and where the backup of the old one is.
 - A meter's refusal notice clears when its panel gives it another setup (Recall setup, Recall & capture, Load setup, Default setup).
+- A failed scope poll for the Meters tab's Hantek tiles is now said in the deck's notice and the status bar, named as the Hantek's. It used to show in the status bar as a bare scope error, could be taken as a failed Waveforms settings read, and wasn't said again after Live All was paused and resumed.
 - OpenLCR:
   - After an exchange that failed partway, the link resyncs with `*IDN?`, so a late reply is no longer read as the next answer.
   - `lcr set` and `lcr sweep` hold the meter for the whole command.

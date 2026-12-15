@@ -322,6 +322,8 @@ class MainWindow(QMainWindow):
         self.meters_page.scope_selected.connect(self._show_hantek)
         if hasattr(worker, "set_meter_live"):
             self.meters_page.scope_live_requested.connect(worker.set_meter_live)
+        if hasattr(worker, "meter_failed"):          # a failed poll for the Hantek tiles: said in Meters, not Waveforms
+            worker.meter_failed.connect(self.meters_page.on_hantek_poll_failed)
         if hasattr(worker, "captured"):
             worker.captured.connect(self._on_hantek_captured)
         self.meters_page.settings_changed.connect(self.instruments_page.refresh_bench)

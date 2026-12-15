@@ -1330,10 +1330,13 @@ class MeterWatchDeck(QWidget):
     def set_runtime_notice(self, key: str, message: str | None) -> None:
         """Show or clear a hardware/configuration notice (e.g. 199C AUTO mode refusal) in the deck banner."""
         clean = str(message or "").strip()
+        key = str(key)
+        if self._runtime_notices.get(key) == (clean or None):
+            return                          # unchanged (every Hantek frame clears its notice): no repaint
         if clean:
-            self._runtime_notices[str(key)] = clean
+            self._runtime_notices[key] = clean
         else:
-            self._runtime_notices.pop(str(key), None)
+            self._runtime_notices.pop(key, None)
         self._paint_notice_banner()
 
     def clear_runtime_notices(self) -> None:

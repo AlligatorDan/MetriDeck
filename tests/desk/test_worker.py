@@ -45,6 +45,7 @@ class Recorder(QObject):
         self.views, self.settings, self.progress, self.captured = [], [], [], []
         self.live_flags = []
         self.failed, self.busy, self.released = [], [], []
+        self.meter_failed = []
         self.release_asked = []
         self.finished, self.live_states = [], []
         self.service_statuses = []
@@ -59,6 +60,8 @@ class Recorder(QObject):
         w.progress.connect(self.on_progress)
         w.captured.connect(self.on_captured)
         w.failed.connect(self.on_failed)
+        if hasattr(w, "meter_failed"):
+            w.meter_failed.connect(self.on_meter_failed)
         w.busy.connect(self.on_busy)
         w.released.connect(self.on_released)
 
@@ -94,6 +97,10 @@ class Recorder(QObject):
     @Slot(str)
     def on_failed(self, msg):
         self.failed.append(msg)
+
+    @Slot(str)
+    def on_meter_failed(self, msg):
+        self.meter_failed.append(msg)
 
     @Slot(bool)
     def on_busy(self, on):
@@ -1000,6 +1007,64 @@ def test_reconnect_probe_lost_connection_is_a_service_outage(qtbot, desk, monkey
     until(qtbot, lambda: "Scope service not running" in [v.text for v in rec.views[n_views:]])
     until(qtbot, lambda: "scope service not running" in [r for _, r in rec.live_states])
     assert starts == []
+
+
+NO_TRIGGER = "no waveform (test): the scope waits for a trigger"
+
+
+def _no_trigger(monkeypatch, fail: dict) -> list:
+    """Scope.capture fails with NoTrigger while fail["on"] (Normal sweep, no signal). Returns its call log."""
+    from metrideck.errors import NoTrigger
+    real, calls = Scope.capture, []
+
+    def capture(self, *a, **k):
+        calls.append(fail["on"])
+        if fail["on"]:
+            raise NoTrigger(NO_TRIGGER)
+        return real(self, *a, **k)
+    monkeypatch.setattr(Scope, "capture", capture)
+    return calls
+
+
+def test_a_failed_meters_poll_is_said_to_the_meters_tab_once(qtbot, desk, monkeypatch):
+    """The Meters tab polls the scope for its Hantek tiles. A failed poll is `meter_failed`, once per problem, not
+    `failed` (the status bar's, and a Waveforms settings read waiting for its answer takes it as its own); the
+    problem is said again when polling starts again. A capture's failure is still `failed`."""
+    w, drv, rec, fake, ep, service = desk
+    fail = {"on": False}
+    calls = _no_trigger(monkeypatch, fail)
+    w.set_meter_live(True)
+    until(qtbot, lambda: rec.captured, timeout=10000)
+    fail["on"] = True
+    until(qtbot, lambda: rec.meter_failed, timeout=5000)
+    n = sum(calls)
+    until(qtbot, lambda: sum(calls) >= n + 3, timeout=5000)      # more failing polls, each one finished
+    qtbot.wait(100)
+    assert rec.meter_failed == [NO_TRIGGER]
+    assert rec.failed == []
+    assert rec.live_states == []                                 # Waveforms Live is not on: nothing says it is
+
+    w.set_meter_live(False)                                      # Live All paused, then resumed
+    w.set_meter_live(True)
+    until(qtbot, lambda: len(rec.meter_failed) == 2, timeout=5000)
+    assert rec.meter_failed == [NO_TRIGGER, NO_TRIGGER]
+
+    drv.capture.emit(None)                                       # the Waveforms Capture button, while Meters polls
+    until(qtbot, lambda: rec.failed, timeout=10000)
+    w.set_meter_live(False)
+    assert rec.failed == [NO_TRIGGER]
+    assert len(rec.meter_failed) == 2
+
+
+def test_a_failed_waveforms_live_frame_is_still_failed(qtbot, desk, monkeypatch):
+    w, drv, rec, fake, ep, service = desk
+    _no_trigger(monkeypatch, {"on": True})
+    drv.set_live.emit(True)
+    until(qtbot, lambda: rec.failed, timeout=10000)
+    until(qtbot, lambda: (False, NO_TRIGGER) in rec.live_states)
+    drv.set_live.emit(False)
+    assert rec.failed == [NO_TRIGGER]
+    assert rec.meter_failed == []
 
 
 def test_startup_settings_read_is_small(qtbot, desk, monkeypatch):

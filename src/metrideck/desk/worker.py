@@ -53,6 +53,7 @@ class ScopeWorker(QObject):
     live_frame = Signal(object, dict, int)
     captured = Signal(object, dict, bool)  # Capture, the settings at capture time (same hold), is it a Live frame
     failed = Signal(str)
+    meter_failed = Signal(str)             # a frame for the Meters tab's Hantek tiles failed (not sent as `failed`)
     settings_failed = Signal(str)          # a settings change was refused (not a capture or Live failure)
     release_asked = Signal(bool)           # ask_release(): was a handler of the holder notified?
     busy = Signal(bool)
@@ -380,7 +381,8 @@ class ScopeWorker(QObject):
     # ---- running a job ---------------------------------------------------------------
     def _run(self, fn: Callable[[], object], *, busy: bool = True, live: bool = False, quiet: bool = False,
              kind: str = "job"):
-        """Run `fn` on this thread, turning every error into `failed`. Returns its result (None on error)."""
+        """Run `fn` on this thread, turning every error into `failed` (`meter_failed` for a Meters poll). Returns
+        its result (None on error)."""
         if self._cleaned or self._stopping.is_set():
             return None
         with self._job_lock:
@@ -442,7 +444,12 @@ class ScopeWorker(QObject):
                     "trigger" if isinstance(e, NoTrigger) else
                     "busy" if isinstance(e, ScopeBusy) else "other")
         self.diagnostic_error.emit(category)
-        self.failed.emit(msg)
+        if live and self._meter_live:
+            # the Meters tab polls the scope for its Hantek tiles (only while it is shown): it says so there, named
+            # as the Hantek's, and a Waveforms settings read waiting behind this poll does not take it as its own
+            self.meter_failed.emit(msg)
+        else:
+            self.failed.emit(msg)
 
     @Slot(int)
     def _clear_cancel(self, job: int) -> None:
@@ -659,6 +666,8 @@ class ScopeWorker(QObject):
             QMetaObject.invokeMethod(self, "set_meter_live", Qt.QueuedConnection, Q_ARG(bool, bool(on)))
             return
         was_streaming = self._live or self._meter_live
+        if on and not self._meter_live:
+            self._live_error = None         # Meters polling starts again: a problem still there is said again
         self._meter_live = bool(on)
         self._probe_at = None
         self._sync_live_timer(was_streaming, immediate=True)

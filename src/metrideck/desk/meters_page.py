@@ -323,8 +323,26 @@ class MetersPage(QWidget):
     def update_hantek_capture(self, capture: object, settings: dict | None = None) -> None:
         """Feed a Hantek oscilloscope capture into any Hantek scalar watch-deck tiles and the Hantek view."""
         self._last_hantek = (capture, dict(settings) if isinstance(settings, dict) else settings)
+        if capture is not None:
+            self.deck.set_runtime_notice(HANTEK.id, None)   # the scope answers again: a failed poll's notice goes
         self.deck.update_hantek_capture(capture, settings)
         self.hantek_panel.update_capture(capture, settings)
+
+    @Slot(str)
+    def on_hantek_poll_failed(self, message: str) -> None:
+        """A frame for the Hantek tiles failed (the scope worker says each problem once): the deck's notice says
+        so, named as the Hantek's, until the next good frame or until this tab stops polling the scope. The tiles
+        keep the last good frame's values."""
+        if not self._polling_scope:
+            return                          # a poll that was running when polling stopped: nobody asked for it
+        text = f"{MODELS[HANTEK.model].display_name}: {message}"
+        self.deck.set_runtime_notice(HANTEK.id, text)
+        self.message.emit(text)
+
+    def _stop_scope_polling(self) -> None:
+        self._polling_scope = False
+        self.scope_live_requested.emit(False)
+        self.deck.set_runtime_notice(HANTEK.id, None)   # about polling that stopped (a restart says it again)
 
     def hantek_on_deck(self) -> bool:
         """Whether any watch tile reads the Hantek: then it has a view (and a pill) in this tab's workbench."""
@@ -889,8 +907,7 @@ class MetersPage(QWidget):
         self._polling_fluke.clear()
         self._polling_openlcr.clear()
         if self._polling_scope:
-            self._polling_scope = False
-            self.scope_live_requested.emit(False)
+            self._stop_scope_polling()
         self.hantek_panel.set_live(False)
 
     def _on_live_all_toggled(self, checked: bool) -> None:
@@ -916,8 +933,7 @@ class MetersPage(QWidget):
             self._polling_scope = True
             self.scope_live_requested.emit(True)
         elif not want_scope and self._polling_scope:
-            self._polling_scope = False
-            self.scope_live_requested.emit(False)
+            self._stop_scope_polling()
         self.hantek_panel.set_live(self._polling_scope)
         for ident, panel in self.panels.items():
             cfg = self._configs.get(ident)
