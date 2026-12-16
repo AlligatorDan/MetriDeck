@@ -64,7 +64,7 @@ SENDING_SETUP = "Sending the setup to the meter…"     # the status row while a
 A_ALWAYS_ON_TIP = "Input A is always on"              # R4-7: A on/off is not offered, but the box is laid out
 SLOPE_ITEMS = ("rise", "fall")                        # the Hantek page's words (R7-1)
 SWEEP_ITEMS = ("auto", "normal")                      # the fallback for a table that names no Trigger mode
-SLOPE_WORDS = {"rise": "rising", "fall": "falling"}   # form word -> the driver's canonical text
+SLOPE_WORDS = {"rise": "rising", "fall": "falling", "dual": "dual"}   # form word -> the driver's canonical text
 SWEEP_WORDS = {"auto": "free run", "normal": "on trigger", "single": "single shot"}
 DIV_GRID = Decimal("0.04")                            # the meter's division grid, for typed values
 
@@ -1637,6 +1637,15 @@ class FlukePanel(QWidget):
             lvl_low, lvl_high, _ = self._div_grid("Trigger level")
             level.set_values([float(v) for d in self._div_picks("Trigger level", lvl_low, lvl_high)
                               if (v := self._level_volts(Decimal(d), volts, src)) is not None])
+        slope = self.form_controls.get("Trigger slope")
+        if slope is not None:
+            self._drop_display_only(slope)
+            slope_items = self._slope_items()
+            if [slope.itemText(i) for i in range(slope.count())] != slope_items:
+                shown = slope.currentText()
+                slope.clear()
+                slope.addItems(slope_items)
+                slope.setCurrentIndex(max(slope.findText(shown), 0) if shown else -1)
         sweep = self.form_controls.get("Trigger mode")
         if sweep is not None:
             self._drop_display_only(sweep)
@@ -1650,6 +1659,14 @@ class FlukePanel(QWidget):
     def _range_choices(self, letter: str) -> tuple[str, ...]:
         """The V/div choices for one input: the driver's, already scaled by the probe it sent."""
         return self._writable.get(f"{letter} range", ())
+
+    def _slope_items(self) -> list[str]:
+        """The Slope combo's items: the model's verified Trigger slope choices (`rise`/`fall`, plus `dual` on 190-2ch)."""
+        slopes = self._writable.get("Trigger slope")
+        if not slopes:
+            return list(SLOPE_ITEMS)
+        words = {canonical: word for word, canonical in SLOPE_WORDS.items()}
+        return [words.get(slope, slope) for slope in slopes]
 
     def _sweep_items(self) -> list[str]:
         """The Sweep combo's items: the model's verified Trigger mode choices in the Hantek's words (I2) -

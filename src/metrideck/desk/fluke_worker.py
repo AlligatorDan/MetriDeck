@@ -1093,8 +1093,11 @@ class FlukeWorker(QObject):
             self._emit(self.settings, result.settings)
             backup = "" if result.backup is None else str(result.backup)      # "": nothing needed writing
             self._emit(self.reading_configured, slot_s, label, result.settings, backup)
-            if src_s and slot_s in ("R1", "R2"):
-                self._emit(self.reading_slots, {slot_s: (src_s, meas_s)})
+            if slot_s in ("R1", "R2", "R3", "R4"):
+                if meas_s.lower() == "off":
+                    self._emit(self.reading_slots, {slot_s: None})
+                elif src_s:
+                    self._emit(self.reading_slots, {slot_s: (src_s, meas_s)})
             self._say_left_auto(result)
             try:
                 self._read_numbers(meter)

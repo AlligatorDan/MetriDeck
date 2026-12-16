@@ -64,8 +64,13 @@ def test_the_123_and_190_profiles_state_the_new_fields_as_tabled():
     assert PROFILE_123.reading_sources == SERIES_II_SOURCES
     assert PROFILE_123.setup_map == "123"
 
-    for profile in (PROFILE_190_II, PROFILE_190_II_2CH):
-        assert profile.trend_stamp == "unknown"
-        assert profile.queries_stop_recording is False
-        assert profile.reading_sources == SERIES_II_SOURCES
-        assert profile.setup_map is None
+    assert PROFILE_190_II.trend_stamp == "unknown"
+    assert PROFILE_190_II.queries_stop_recording is False
+    assert PROFILE_190_II.reading_sources == SERIES_II_SOURCES
+    assert PROFILE_190_II.setup_map is None
+
+    # Bench-verified on a real Fluke 190-202 (`V11.46`)
+    assert PROFILE_190_II_2CH.trend_stamp == "start"
+    assert PROFILE_190_II_2CH.queries_stop_recording is True
+    assert PROFILE_190_II_2CH.reading_sources == SERIES_II_SOURCES
+    assert PROFILE_190_II_2CH.setup_map == "190-2ch"

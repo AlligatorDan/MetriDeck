@@ -779,3 +779,73 @@ The desktop app's own code on the 199C on COM6, driven by a script through the r
 | Trigger position | 113 | 5-byte number, seconds; negative moves the trigger point right (more pre-trigger) | At 50 µs/div: −12 div (−600 µs) … +1000 div (+50 ms), *screen*. −13 div and +10000 div are invalid. **The limit is in divisions of the present timebase:** −44 µs at 2 µs/div (−22 div) is invalid. A timebase change has to bring 113 into range in the same setup. |
 | Reading 1 / 2 | 51 / 52 | byte 0 bit 0x80 = on; byte 1 source (01 A, 02 B); byte 2 kind; bytes 3–4 sub-options | Front panel: kinds 03 V AC+DC rms, 02 V AC, 20 V AC PWM, 04 V peak-to-peak, 0b Hz (sub-options 0a 08; the others 01 01). Rise time is a cursor reading: node 55 = 01 turns cursors on, node 70 changes, and the readings turn off. Other kinds not mapped. **Written from a PC: R1 A · Hz only** (2026-12-14; see "Reading writes, mostly not yet bench-run" above). |
 | AUTO | 115 | 00 off, 1f full AUTO, 1b and 18 seen in AUTO | Not written on its own: the desktop app writes 00 only after an `RS 15` that turned AUTO off (see above). `IS` bit 8 (AutoRanging) follows it: 14536 with 115 = `1b`, 14528 after `RS 15` set it to `00` (2026-12-14). |
+
+# Fluke 190-202 ScopeMeter (190 Series II, 2 channels)
+
+Observed on one Fluke 190-202 with firmware `V11.46` (`ID`: `FLUKE 190-202;V11.46;2017-07-25;ENGLISH,FRENCH,SPANISH,PORTUGUESE,JAPANESE,KOREAN,CHINESE`) on 2026-12-15, over its isolated USB port (`USB\VID_0F7E&PID_9006`, bound to Windows 11 FTDI VCP `2.12.36.20` on `COM3`). Recorded replies are in [`tests/fluke/fixtures/190-202`](../tests/fluke/fixtures/190-202/) (also shipped in `sim_data/190-2ch/`). Other 2-channel 190 Series II models (`190-062`, `190-102`, `190-502`) share `PROFILE_190_II_2CH` (`fluke190-2ch`) as protocol-compatible; 4-channel models (`fluke190`) remain simulator-only (`addable=False`) until hardware-verified.
+
+## 190-202-1. Windows 11 USB driver, link and speed
+
+- **USB hardware ID:** `USB\VID_0F7E&PID_9006&REV_0400` (internal FTDI USB-to-serial chip with Fluke's custom VID/PID).
+- **Windows 11 Memory Integrity (HVCI):** The legacy 2011 Microsoft Update Catalog Fluke driver (`2.08.14`) ships non-HVCI `ftdibus.sys`/`ftser2k.sys` (`NX_COMPAT=False`, RWX `INIT` section) and is blocked when Core Isolation / Memory Integrity is on. Binding the already-signed modern Windows 11 FTDI VCP driver (`2.12.36.20`, `ftdibus.inf` → **USB Serial Converter**, then `ftdiport.inf` → **USB Serial Port**) exposes a clean `COM` port with Memory Integrity enabled.
+- **Fixed baud:** The USB VCP port ignores host baud rate (answered identically at `1200` and `115200` baud with no `PC` command; `open()` takes ~0.8 s, `capture("AB")` ~3.0 s).
+- **`CV` answers `1993.0`**, contradicting the 2012 reference's omission of `CV` for the Series II.
+- **`IS` words seen:** `30952` (on, reset occurred, triggered, replay buffer full, cal necessary, power adapter, battery, auto-ranging), `14568` (normal scope mode), `12524` (**TrendPlot recording**, bit 4), and `12776` (**in HOLD**, bit 8, after `QM` stopped the recording).
+
+## 190-202-2. Waveforms, readings and full-color screenshots
+
+- **Scope traces (`QW 10`, `QW 20`):** `#0 80 00 2f` (47-byte 190 admin block) + `#0 90 <4B len>` sample block:
+  - Glitch Detect ON (`node 35 = 0x80`): **300** unsigned 8-bit min/max pairs (`0x41`, markers `247, 9, 0`, `669 B`, ~0.11 s/ch).
+  - Glitch Detect OFF (`node 35 = 0x00` / `0x40`): **3,000** signed 16-bit samples (`0x82`) in front-panel `Normal`, or **10,000** signed 16-bit samples (`20,072 B`, ~1.23 s/ch) in front-panel `Full` (the `Fast/Normal/Full` preference lives outside the 84-node `QS` block and persists across `PS` edits).
+  - **ScopeRecord mode (`QW 10`, `QW 20`):** **30,000** unsigned 8-bit min/max pairs per channel (`60,000` values, `60,069 B`, ~5.2 s for 1 ch, ~13.7 s for `AB` via `FlukeScopeMeter.capture("AB")`; format `0x41`, `trend=False`, e.g. `dx = 160 µs` = `6.25 kSa/s` across `4.8 s` total). `QS` differs from Scope mode by `n84 = 0x81`, `n114 = 0x80`, `n115 = 0x00`, `n51/52/56/57` readings off, and `n111 >= 400 ms/div`; switching Scope ↔ ScopeRecord via `PS` works in both directions, **noting that ScopeRecord enters/returns in the `STOPPED` (`HOLD`, `n114 = 0x80`) state and `AT` does not resume a stopped ScopeRecord** (unlike Scope HOLD).
+  - While TrendPlot is off, `QW 11,S` returns ack 2; while TrendPlot is active/stopped, `QW 10,S` and `QW 20,S` return ack 2.
+- **Four reading slots (`QM 11`, `QM 21`, `QM 31`, `QM 41`):** All four slots exist and answer on the 2-channel 190-202 (`QM 11,21,31,41` also answers in one query). Verified with `R1` = A V rms (`3.51 V`), `R2` = B V rms (`0.402 V`), `R3` = B V AC PWM (`0.008 V`), `R4` = A Vpp (`5.2 V`). When readings are turned off on the front panel, `QM` lists all four with `valid=0` and `QM 11..41` return ack 2.
+- **Full-color `FBRLE2D` screenshots (`QP 0,12,B` and `QP 0,0`):** Both `QP 0,12,B` and `QP 0,0` on the 190-202 use the `#0` block-transfer protocol (`<total_bytes>,`, then host sends `0<CR>` per block until header bit `0x80` is set; 7 blocks, ~8 KB, ~2 s total) rather than monochrome Epson streaming. The reassembled payload is Fluke's 320×240 color `FBRLE2D` format:
+  - Bytes `0..8`: `FBRLE2D\0` magic; bytes `8..15`: timestamp (`YYYY` BE16, `MM`, `DD`, `HH`, `MM`, `SS`); bytes `15..591`: `192 × 3` RGB palette (block 1 is always 591 bytes).
+  - Bytes `591..`: 2D RLE stream (`< 0x80`: 1 literal pixel; `0xFF n`: copy `n + 2` pixels from 1 row above; `0xFE n`: copy `n + 2` pixels from 2 rows above; `0x80..0xFD n`: repeat color `op & 0x7F` for `n + 2` pixels).
+
+## 190-202-3. TrendPlot and recording guard
+
+- **Recording stops on `QM`/`QW` (`queries_stop_recording=True`):** Starting from `IS = 12524` (`Recording` bit 4 set), `IS` and `RT` left the recording running, whereas `QM` immediately moved `IS` to `12776` (`Recording` cleared, `Instrument in HOLD` set). MetriDeck therefore applies the same `RecordingWouldStop` guard and `trend_probe="is_recording"` as on the 199C.
+- **TrendPlot traces (`QW 11`, `QW 21`, `QW 51`, `QW 61`):** All four reading slots record in TrendPlot as 139 signed 16-bit min/avg/max triplets (`0xE2`, `0.2 s/step`, markers `32767, -32767, -32768`): `QW 11` = `R1` (`0.01 V/count`), `QW 21` = `R2` (`0.001 V/count`), `QW 51` = `R3` (`0.001 V/count`), `QW 61` = `R4` (`0.1 V/count`). Contrary to the 2012 reference table (p. 41), `QW 31` and `QW 41` return ack 2 — the 190-202 uses `51` and `61` (matching scope traces `10/20/50/60` + 1).
+- **First-step timestamp (`trend_stamp="start"`):** The admin stamp read `23:41:49`, and `23:41:49 + 139 × 0.2 s = 23:42:16.8`, matching `RT` (`23:42:16`) at the instant `QM` stopped the recording.
+
+## 190-202-4. Setup (`QS`/`PS`) and remote control (verified on the bench, 2026-12-15)
+
+- **`QS` / `QS 0`:** Returns a 643-byte, 84-node setup block; `QS 1`, `QS 15`, `QS 16`, `QS 30`, `QS 31` all return ack 2 (`qs_registers=None`). Inactive C/D nodes (`210..229`) are present in the block with channels off.
+- **Fast whole-block USB `PS` (`fast_ps=True`):** Unlike the 199C's 19200-baud optical cable (which requires 4-byte paced chunks taking ~10 s), the 190-202's USB VCP port accepts the entire 643-byte `PS` block in a single write in ~0.58 s (>200 consecutive live writes with 0 link errors).
+- **Direct AUTO exit (major difference from 199C):** AUTO (`node 115 = 0x73` in Scope, `0x33` in TrendPlot) does **not** block `PS`. Writing **`node 115 = 0x00`** in the edited setup switches `AUTO` → `MANUAL` directly in one `PS` block (no stored-register recall hack needed). Invalid or out-of-range edits are still acknowledged (`ack 0`) and cause the meter to fall back into full AUTO (`0x73`), which post-write readback detects immediately.
+- **Dependent nodes:** `81`, `130` (timestamp string `Active\0MM/DD/YYYY\0HH:MM:SS\0`), and `140` change spontaneously across edits and are ignored on restore verification (`DEPENDENT_NODES_190`).
+- **Remote commands verified live:**
+  - `HO` (freezes display, sets `IS` bit 8 HOLD and `node 114 = 0x80`) and `AT` (releases HOLD / exits Replay back to live).
+  - `GR` (locks keypad, sets `IS` bit 4? bit 16 Remote) and `GL` (unlocks keypad).
+  - `AS` (Auto Set, restores `node 115 = 0x73`), `TA` (Trigger Acquisition, ack 0).
+  - **`RP` (100-frame Replay buffer):** `RP` returns `<frames>,<index>` (e.g. `13,0` live); `RP <index>` (`-1`..`-99`) returns ack 0 only, enters Replay HOLD (`IS` bit 8), and selects that historical frame so `QW 10`/`QW 20`/`QP` download it; `AT` resumes live acquisition (`index 0`).
+- **Hardware test results (2026-12-15, `COM3`):**
+  - `tests/hardware/test_hw_190_202.py`: `test_hw_190_202_session` and `test_hw_190_202_remote_control_and_restore` both **PASSED** (verifying direct AUTO exit, 3000-sample 16-bit normal capture, 20 MHz BWL, dots display, 1-2-4 timebase, dual trigger slope, vertical cursors + live `QM 61..76` readouts, 4-slot `R1`–`R4` reading configuration including `off`, `RP` replay frame capture + `AT`, and byte-exact node-by-node restore).
+  - `tests/hardware/test_hw_fluke_set.py` (`METRIDECK_HW_190_PORT=COM3`): **22 passed, 1 expected skip (`B` off refused while `R2`/`R3` use input B), 0 failed** across all writable settings in `WRITABLE_190` (`A/B coupling`, `A/B bandwidth`, `A/B probe`, `A/B range`, `A/B position`, `Timebase`, `Acquisition`, `Display`, `Trigger position`, `Trigger type`, `Trigger source`, `Trigger level`, `Trigger slope`, `Trigger mode`, `Cursors`, `Cursor source`, `Cursor readout`).
+
+### Verified 190-202 setup nodes (`setup_map_190.py`)
+
+| Setting | Node | Encoding | Bench notes |
+| --- | --- | --- | --- |
+| Input on / coupling | `10` (A), `20` (B), byte 0 | `0x80` = on, `0x40` = AC (clear = DC) | `B` off refused when any enabled reading `R1`–`R4` uses B. `A` off is invalid (falls to AUTO). |
+| Bandwidth limit | `10` (A), `20` (B), byte 1 | `0x00` Full, `0x01` `10 kHz`, `0x02` `20 MHz` | Verified on color screenshot (`BWL 10kHz`, `BWL 20MHz`). |
+| Probe | `11` (A), `21` (B) | `02` 1:1, `03` 10:1, `10` 20:1, `04` 100:1, `11` 200:1, `05` 1000:1 | Same 16 voltage/current/temp codes as 199C. |
+| Range | `14` (A), `24` (B) | 5-byte `0.8 × V/div` @ 10:1 | 15 1-2-5 steps (`20 mV/div`..`1 kV/div` @ 10:1). |
+| Position | `13` (A), `23` (B) | 2-byte signed, 250 counts/div | `-1000..+1000` (`±4.00 div`). |
+| Timebase | `111` | 5-byte `12 × s/div` | **1-2-4 ladder** (30 steps: `2 ns`..`4 s/div`; 1-2-5 values like `500 µs`, `50 ms`, `500 ms` are rejected/AUTO). Slow timebases `>= 40 ms/div` require `node 113 = 0`. |
+| Acquisition | `35` | `0x80` glitch detect, `0x00` normal, `0x40` smooth | `0x80` gives 300 8-bit min/max pairs in `QW 10`; **`0x00` and `0x40` unlock full 16-bit samples: `3,000` pts/ch in front-panel `Normal` or `10,000` pts/ch (`20,072 B`, ~1.2 s/ch) in front-panel `Full`!** Note: the `Fast / Normal / Full` record-length preference is stored outside the 84-node `QS`/`PS` block, so setting `Full` once on the front panel persists across remote `PS` edits. |
+| Display | `48` | `0x01` normal, `0x00` dots, `0x02..0x05` persistence (short/med/long/inf) | Visually verified (`dots`, `persistence`). |
+| Trigger type | `100` | `0x00` edge, `0x01` video, `0x02` pulse width | Visually verified (`PAL / Trig: Line20`, `Trig: ⨅ >80.0µs`). |
+| Trigger source | `102` | `0x00` A, `0x01` B, **`0x04` Ext** | Differs from 199C (`0x02`); `0x02`/`0x03` are C/D on 4-ch models. |
+| Trigger level | `103` | 2-byte signed, 250 counts/div | `-1000..+1000` (`±4.00 div`); unavailable while source is `Ext`. |
+| Trigger slope | `109` | `0x80` rising, `0x00` falling, **`0x40` dual** | Dual slope visually verified (`Trig: A ✕`). |
+| Trigger mode | `105`, byte 0 | `0x00` free run, `0x01` on trigger (`0x02` single shot) | Preserves byte 1. |
+| Trigger position | `113` | 5-byte signed seconds | `-12 div .. +1000 div`; clamped automatically on timebase edits. |
+| Cursors | `70` (7 bytes), `71..74` | `b0 & 0x80` on, `b2` source (`00` A/`01` B), `b3` type (`01` vert/`02` horiz/`03` rise/`04` fall), `b5` readout (`00` T/`01` 1/T); `71..74` X/Y coords (`25 px/div`) | Exposes live cursor measurements on `QM 61, 62, 71..76` (`cursor_readings()`). |
+| Reading 1–4 | `51, 52, 56, 57` | `80 <src> <kind> <sub3> <sub4>` (`b0 = 00` disables slot) | All 4 slots writable (`R1`–`R4`), 18 verified kinds: `V DC` (`01`), `V AC` (`02`), `V rms` (`03`), `V peak-to-peak` (`04`), `V peak max` (`05`), `V peak min` (`06`), `Duty cycle +` (`09`), `Duty cycle -` (`0a`), `Hz` (`0b`), `Pulse width +` (`0c`), `Pulse width -` (`0d`), `Phase` (`0e`), `VAR` (`11`), `VA` (`12`), `Watt` (`13`), `Power factor` (`18`), `V AC PWM` (`20`), `dB` (`21`). |
+| View (read-only) | `40`, `43` | `40=01,43=00` Scope; `40=01,43=01` Meter (4-ch); `40=02` DMM | Decoded read-only: switching to `Meter (4-ch)` via `PS` mutates `R3`/`R4` to `V rms` in firmware, and `DMM` leaves Scope mode. |
+| Dedicated DMM input | `40=02`, `60`, `63`, `64`, `66`, `67` | `n60`: `0x40` auto-range, `0x80` relative (`QM 19`); `n63`: meter probe (`02` 1:1, `0b` 1 V/A, `0e` °C, `0f` °F); `n64`: range (`00000005ff` for V/A/Temp, `00000c35ff` for Ω/Cont/Diode); `n66`: scale (`00 00 00` + `n67[3:5]`, must match `n67` or firmware falls back to AUTO); `n67`: 3-byte function prefix + 2-byte live auto-range scale; `n70` bit `0x80` (cursors) must be clear | All 11 DMM functions wired (`set_dmm()` / `dmm_reading()` / `exit_dmm()` and `fluke dmm functions\|set\|read\|exit`) and bench-verified live (`QM 11` source 5 = External, `QM 19` = Relative): `V DC` (`01010110ff`), `V AC` (`02010110ff`), `V AC+DC` (`03010110ff`), `A DC` (`01020210ff`), `A AC` (`02020210ff`), `A AC+DC` (`03020210ff`), `Temp C` (`010c0610ff`), `Temp F` (`010d0610ff`), `Ohms` (`0103030103`), `Continuity` (`1003030103`), `Diode` (`0f01010103`). Capacitance is not supported (`0000010103`). |
+| AUTO | `115` | `0x00` MANUAL, `0x73` Scope AUTO, `0x33` TrendPlot AUTO | Cleared automatically to `0x00` on `set_settings` / `configure_reading`. |
+| Not yet sent | — | `SS`/`RS`, `DS`, `RI`, `GD`/`SO`, `CM` | `CM` stays blocked (`has_clear_memory=False`). |

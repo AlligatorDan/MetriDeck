@@ -75,13 +75,18 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         # the 123's commands, and `freeze` for the meter's own HOLD; a Series II answers no `CV`
         actions=frozenset({"capture", "measure", "watch", "fluke", "log", "freeze"}),
         has_generator=False, decodable_setup=False, addable=False),
+    # Two-channel Fluke 190 Series II: hardware-tested on a Fluke 190-202 (`FLUKE 190-202;V11.46;2017-07-25`,
+    # USB VCP), with 4 configurable reading slots (`R1`..`R4`, 18 kinds), TrendPlot on `QW 11/21/51/61` with the
+    # `RecordingWouldStop` guard, full-color `FBRLE2D` screenshots (`QP 0,12,B`), `RP` replay, and full remote
+    # setup read/write (`setup_map_190`).
     ModelDescription(
         id="fluke190-2ch", display_name="Fluke 190 Series II (2 channels)", connection="serial",
         channels=("A", "B"),
         captures=frozenset({"normal", "trend"}),
-        readings=("R1", "R2", "R3", "R4"),                 # four displays whatever its number of inputs (p. 29)
+        readings=("R1", "R2", "R3", "R4"),                 # all 4 slots verified live on Fluke 190-202
         actions=frozenset({"capture", "measure", "watch", "fluke", "log", "freeze"}),
-        has_generator=False, decodable_setup=False, addable=False),
+        has_generator=False, decodable_setup=True, addable=True,
+        tested_firmware="V11.46"),
     # Fluke 190C / 215C / 225C ScopeMeter family: 199C is hardware-tested (`FLUKE 199C;V08.04;2009-11-05`),
     # with TrendPlot records on QW 11/21 and the `RecordingWouldStop` guard on QM/QW. 192C, 196C, 215C, and
     # 225C share the 190C protocol and are explicitly marked protocol-compatible (`tested_firmware=None`).

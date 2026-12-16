@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..instruments.fluke.profiles import PROFILES
+from ..instruments.fluke.setup_map_190 import parse_reading_spec_190
 from ..instruments.fluke.setup_map_199c import parse_reading_spec_199c
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
@@ -822,21 +823,29 @@ class MetersPage(QWidget):
                     continue
                 if self._ask_configure(ident, slot, meas, ""):
                     self._invoke_configure_reading(panel, slot, meas, "")
-            elif profile.setup_map == "199c":
-                if slot not in ("R1", "R2"):
+            elif profile.setup_map in ("199c", "190-2ch"):
+                allowed_slots = ("R1", "R2") if profile.setup_map == "199c" else ("R1", "R2", "R3", "R4")
+                if slot not in allowed_slots:
                     continue
+                parser = parse_reading_spec_199c if profile.setup_map == "199c" else parse_reading_spec_190
                 try:
-                    src, kind = parse_reading_spec_199c(meas)
+                    src, kind = parser(meas)
                 except ValueError as exc:
                     self._on_fluke_reading_config_failed(ident, slot, str(exc))
                     continue
                 cur_slot = (self._fluke_slots.get(ident) or {}).get(slot)
                 cur_settings = self._fluke_settings.get(ident) or {}
+                if kind == "off":
+                    if cur_slot is None:
+                        continue
+                    if self._ask_configure(ident, slot, "off", ""):
+                        self._invoke_configure_reading(panel, slot, "off", "")
+                    continue
                 b_ok = src != "B" or cur_settings.get("B") == "on"
                 if cur_slot == (src, kind) and b_ok:
                     continue
-                if self._ask_configure(ident, slot, kind, src):
-                    self._invoke_configure_reading(panel, slot, kind, src)
+                if self._ask_configure(ident, slot, kind, src or ""):
+                    self._invoke_configure_reading(panel, slot, kind, src or "")
 
     def _ask_configure(self, ident: str, slot: str, measurement: str, source: str) -> bool:
         """Whether to send this reading change: not when the same one is already on its way (a tile pick, a

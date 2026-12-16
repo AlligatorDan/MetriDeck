@@ -37,6 +37,7 @@ _SPEEDS_SEARCHED = 3           # open, resync and the recovery of 1200 baud each
 _IDS_PER_SPEED = 2             # ... and a recovery asks a silent one twice at each
 _STATUS_PAUSE_S = 0.3         # before asking ST why a command was rejected
 _SETTLE_S = 2.0                # after a setup block, DS and RI: the meter must not hear anything meanwhile
+_FAST_PS_SETTLE_S = 0.6         # post-PS settle on USB VCP meters (`profile.fast_ps`), bench-verified on 190-202
 _SETTLING_COMMANDS = ("DS", "RI")
 _RETRIED_ACKS = (1, 3, 4)      # a 123 that is busy re-acquiring refuses a good query, sometimes twice
 _RETRY_PAUSES_S = (0.3, 0.6, 1.2)
@@ -451,40 +452,48 @@ class SerialLink:
             # control is on for the block and its acknowledge only: every reply that could contain
             # 0x11 or 0x13 is read with it off.
             write_timeout = self._port.write_timeout
+            settle_s = _FAST_PS_SETTLE_S if self.profile.fast_ps else _SETTLE_S
             try:
                 self._port.xonxoff = True
                 try:
-                    for offset in range(0, len(raw), _PS_CHUNK):
-                        if offset:
-                            if deadline - time.monotonic() <= 0:
-                                raise self._silent()
-                            time.sleep(_CHAR_GAP_S)
+                    if self.profile.fast_ps:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise self._silent()
                         self._port.write_timeout = remaining
-                        self._port.write(raw[offset:offset + _PS_CHUNK])
+                        self._port.write(raw)
+                    else:
+                        for offset in range(0, len(raw), _PS_CHUNK):
+                            if offset:
+                                if deadline - time.monotonic() <= 0:
+                                    raise self._silent()
+                                time.sleep(_CHAR_GAP_S)
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise self._silent()
+                            self._port.write_timeout = remaining
+                            self._port.write(raw[offset:offset + _PS_CHUNK])
                 finally:
                     # The meter may act on the block as soon as it has it, so from the end of the write,
                     # whatever happens, it hears nothing for the settle time. A write that failed part-way
                     # may have been heard in part: the settle then counts from the failure.
-                    self._settle_end = time.monotonic() + _SETTLE_S
+                    self._settle_end = time.monotonic() + settle_s
                 ack = self._read_ack(deadline, skip=_XON_XOFF)
             finally:
                 self._port.xonxoff, self._port.write_timeout = False, write_timeout
             if ack:
                 self._settle_end = None             # refused: nothing was taken
                 self._reject("PS", ack)
-            self._settle()
+            self._settle(settle_s)
         except BaseException as e:
             self._after_failed_action(e)
             raise
 
-    def _settle(self) -> None:
+    def _settle(self, settle_s: float = _SETTLE_S) -> None:
         """Wait out the settle time after an action the meter accepted (counted from its acknowledge)."""
         if self._settle_end is not None:
-            self._settle_end = time.monotonic() + _SETTLE_S
-            time.sleep(_SETTLE_S)
+            self._settle_end = time.monotonic() + settle_s
+            time.sleep(settle_s)
             self._settle_end = None
 
     def _hold_settle(self) -> KeyboardInterrupt | None:
@@ -797,7 +806,10 @@ class SerialLink:
         return payload
 
     def _read_screen(self, deadline: float) -> bytes:
-        """The end is found by walking the commands: raster bytes may look exactly like the footer."""
+        """Read a `QP` reply according to `profile.screen_encoding`: block-transferred FBRLE2D (`0\\r` per `#0`
+        block, 190 reference p. 38) or Epson raster graphics (walked command by command)."""
+        if self.profile.screen_encoding == "fbrle2d":
+            return self._read_screen_blocks(deadline)
         out = bytearray()
 
         def take(size: int, limit_s: float | None = None) -> bytes:
@@ -838,6 +850,67 @@ class SerialLink:
                         take(columns)
                     continue
             raise ProtocolError(f"Fluke screen reply has unexpected bytes before byte {len(out)}")
+
+    def _read_screen_blocks(self, deadline: float) -> bytes:
+        """Read a block-transferred `QP 0,<fmt>,B` screen dump (190 reference pp. 36-38, bench-verified on a
+        Fluke 190-202 `V11.46`): `<total_bytes>,`, then request each `#0` block with `0\\r` until the last
+        block (header bit 7 set), verifying every block checksum and total length."""
+        prefix = bytearray()
+        prefix_error = "Fluke screen reply does not start with its length and a comma"
+        try:
+            byte = self._read(1, deadline, _SCREEN_FIRST_BYTE_S)
+            while byte != b",":
+                if not byte.isdigit() or len(prefix) >= 10:
+                    raise ProtocolError(prefix_error)
+                prefix.extend(byte)
+                byte = self._read(1, deadline)
+        except ScopeTimeout as e:
+            raise ProtocolError(f"{self._who}: screen transfer incomplete "
+                                f"({len(prefix)} bytes arrived)") from e
+        if not prefix:
+            raise ProtocolError(prefix_error)
+        expected_total = int(prefix.decode("ascii"))
+        if expected_total <= 0 or expected_total > MAX_SAMPLE_BLOCK_BYTES:
+            raise ProtocolError(f"{self._who} announced an invalid screen transfer length ({expected_total} bytes)")
+
+        payload = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProtocolError(f"{self._who}: screen transfer incomplete ({len(payload)} bytes arrived)")
+            self._port.write_timeout = min(1.0, remaining)
+            self._port.write(b"0\r")
+            try:
+                ack = self._read_ack(deadline)
+                if ack:
+                    raise ProtocolError(f"{self._who} rejected screen block request (acknowledge {ack})")
+                head = self._read(5, deadline)
+            except ScopeTimeout as e:
+                raise ProtocolError(f"{self._who}: screen transfer incomplete "
+                                    f"({len(payload)} bytes arrived)") from e
+            if head[:2] != b"#0":
+                raise ProtocolError("Fluke returned an invalid screen block header")
+            last = bool(head[2] & 0x80)
+            block_len = int.from_bytes(head[3:5], "big")
+            if len(payload) + block_len > expected_total:
+                raise ProtocolError(f"{self._who} sent more screen bytes than announced ({expected_total})")
+            try:
+                tail = self._read(block_len + 2, deadline)
+            except ScopeTimeout as e:
+                raise ProtocolError(f"{self._who}: screen transfer incomplete "
+                                    f"({len(payload)} bytes arrived)") from e
+            body = tail[:block_len]
+            if (sum(body) & 0xFF) != tail[block_len]:
+                raise ProtocolError("Fluke screen block checksum mismatch")
+            if tail[block_len + 1:] != b"\r":
+                raise ProtocolError("Fluke screen block is missing its CR terminator")
+            payload.extend(body)
+            if last:
+                break
+        if len(payload) != expected_total:
+            raise ProtocolError(f"{self._who}: screen transfer length mismatch "
+                                f"({len(payload)} bytes arrived, expected {expected_total})")
+        return bytes(payload)
 
     # ---- baud rate --------------------------------------------------------------------------------
 

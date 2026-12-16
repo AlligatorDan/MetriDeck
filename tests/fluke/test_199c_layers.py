@@ -43,9 +43,8 @@ def test_the_registry_accepts_a_199c_and_still_refuses_a_190(tmp_path):
     added = add_instrument("fluke199c", "COM9", path=path)
     assert added == InstrumentConfig("fluke199c", "fluke199c", "COM9")
     assert load_instruments(path) == [HANTEK, added]
-    for model in ("fluke190", "fluke190-2ch"):
-        with pytest.raises(ValueError, match="choose from fluke123,.*fluke199c"):
-            add_instrument(model, "COM10", path=path)
+    with pytest.raises(ValueError, match="choose from fluke123,.*fluke199c"):
+        add_instrument("fluke190", "COM10", path=path)
     assert load_instruments(path) == [HANTEK, added]
 
 

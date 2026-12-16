@@ -100,11 +100,15 @@ class FlukeProfile:
                                       # whose members differ from each other - a 190 Series II, whose profile
                                       # name covers them all while its type numbers do not. Which spelling of
                                       # those numbers a meter sends is `id_match`'s standing assumption.
-    setup_map: Literal["123", "199c"] | None            # which decoder reads this model's setup nodes into its
+    setup_map: Literal["123", "199c", "190-2ch"] | None   # which decoder reads this model's setup nodes into its
                                       # scales, positions and settings (`scopemeter._SETUP_MAPS`); None: none
     qs_shows_live: bool = False       # does `QS n` answer the LIVE setup rather than what register n holds? Then
                                       # a register's `QS` reply says nothing about its contents: the memory list
                                       # shows no contents for it, and nothing is decided from it
+    screen_encoding: Literal["epson", "fbrle2d"] = "epson"  # how `QP` sends the screen: Epson raster stream
+                                      # (`QP <fmt>,0`), or block-transferred FBRLE2D color (`QP 0,<fmt>,B`)
+    fast_ps: bool = False             # send PS setup block whole on USB VCP links (bench-verified on 190-202)
+    has_replay: bool = False          # supports `RP` replay buffer queries and frame selection (190-202)
 
 
 PROFILE_123 = FlukeProfile(
@@ -203,15 +207,16 @@ PROFILE_190_II = FlukeProfile(
 )
 
 
-# The same Series II with two inputs: the same framing, the same readings, the same rules, and two fewer
-# traces to ask for. Kept by `dataclasses.replace` so that a rule changed for one is changed for both, and the
-# difference between them is the difference on the front panel.
+# Two-channel Fluke 190 Series II, bench-verified on a Fluke 190-202 (`FLUKE 190-202;V11.46;2017-07-25`,
+# `tests/fluke/fixtures/190-202/` and `docs/hardware-notes.md` section "Fluke 190-202 ScopeMeter").
 #
-# Its four display slots are kept from the four-channel meter: a Series II has four reading displays whatever
-# its number of inputs, and the 2012 reference's own table (p. 29) marks measurements 1-4 as available in
-# scope, meter and TrendPlot modes without saying that a two-channel model has fewer. Whether a `Fluke-190-502`
-# really answers `QM 31` and `QM 41`, and which input it puts in those two slots, is left for the bench to say
-# (ruling R5); the simulator answers all four, with slots 3 and 4 reading A and B.
+# Key differences verified on the 190-202 relative to the 2012 programming reference's four-channel baseline:
+# - All four reading slots (`R1`..`R4`, `QM 11/21/31/41`) work in scope mode.
+# - TrendPlot records live on `QW 11`, `QW 21`, `QW 51` and `QW 61` (`R1`..`R4`; `QW 31`/`41` return ack 2,
+#   contrary to p. 41's table), with `IS` bit 4 ("Recording"), first-step timestamps (`trend_stamp="start"`),
+#   and the same recording-stop guard as the 199C (`queries_stop_recording=True`).
+# - `QP 0,12,B` (and `QP 0,0`) transfers a 320x240 full-color `FBRLE2D` image via `0\r` `#0` block transfer.
+# - `CV` answers `1993.0`, and `QS` nodes match `setup_map_199c` plus reading slots 3 and 4 (`setup_map="190-2ch"`).
 PROFILE_190_II_2CH = replace(
     PROFILE_190_II,
     model_id="fluke190-2ch",
@@ -219,7 +224,16 @@ PROFILE_190_II_2CH = replace(
     id_match=lambda identity: _series_190_ii_is(identity, "2"),
     inputs=("A", "B"),
     normal_trace={"A": 10, "B": 20},
-    trend_trace={"A": 11, "B": 21},
+    trend_trace={"R1": 11, "R2": 21, "R3": 51, "R4": 61},
+    trend_stamp="start",
+    queries_stop_recording=True,
+    trend_probe="is_recording",
+    screen=(12, 320, 240),
+    screen_encoding="fbrle2d",
+    has_cv=True,
+    setup_map="190-2ch",
+    fast_ps=True,
+    has_replay=True,
 )
 
 

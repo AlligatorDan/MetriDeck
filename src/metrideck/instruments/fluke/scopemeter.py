@@ -30,11 +30,16 @@ import numpy as np
 from ...errors import DisplayChanged, DsoError, FlukeError, FlukeRejected, ProtocolError, RecordingWouldStop, ScopeTimeout
 from ...waveform import Capture, Trace
 from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
-                    decode_epson, decode_samples, edit_setup, explain_error, parse_reading, parse_reading_table,
-                    parse_setup, png_bytes, sample_mask, setup_text, split_waveform, status_flags)
+                    decode_epson, decode_fbrle2d, decode_samples, edit_setup, explain_error, parse_reading,
+                    parse_reading_table, parse_setup, png_bytes, sample_mask, setup_text, split_waveform, status_flags)
 from .link import FlukeLink, Reply, SerialLink
 from .profiles import PROFILES, SERIES_II_READING_SOURCES, FlukeProfile
 from .setup_map_123 import WRITABLE_123, decode_positions, decode_scales, decode_settings
+from .setup_map_190 import (AUTO_NODE_190, AUTO_OFF_190, DEPENDENT_NODES_190, READING_SLOT_MAP_190, WRITABLE_190,
+                            auto_on_190, decode_positions as decode_positions_190, decode_reading_slots_190,
+                            decode_scales as decode_scales_190, decode_settings as decode_settings_190,
+                            encode_dmm_190, encode_reading_slot_190, encode_scope_view_190,
+                            parse_dmm_function_190, parse_reading_spec_190)
 from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
                              decode_reading_slots_199c, decode_scales as decode_scales_199c,
                              decode_settings as decode_settings_199c, encode_reading_slot_199c,
@@ -148,6 +153,13 @@ _SETUP_MAPS: dict[str | None, SetupMap] = {
         writable=WRITABLE_199C,
         write_blocker=write_blocker_199c,
         dependent_nodes=DEPENDENT_NODES_199C,
+    ),
+    "190-2ch": SetupMap(
+        decode_scales_190,
+        decode_positions_190,
+        decode_settings_190,
+        writable=WRITABLE_190,
+        dependent_nodes=DEPENDENT_NODES_190,
     ),
 }
 
@@ -686,6 +698,126 @@ class FlukeScopeMeter:
         return Reading(name, value, self.profile.reading_sources.get(info.source, f"source {info.source}"), info.unit,
                        info.valid and value is not None)
 
+    def cursor_readings(self) -> dict[int, Reading]:
+        """Active cursor readings (`QM` slots `>= 60`, e.g. `61, 62, 71..76` on a Fluke 190 Series II).
+
+        Returns `{}` when cursors are off or the meter reports no valid cursor slots."""
+        with self.hold():
+            table = self._slot_sources()
+            out: dict[int, Reading] = {}
+            for number in sorted(n for n in table if n >= 60):
+                info = table[number]
+                if not info.valid:
+                    continue
+                try:
+                    val = parse_reading(self._line(f"QM {number}", retry_rejected=True))
+                except FlukeRejected as e:
+                    if e.ack != _NOT_AVAILABLE:
+                        raise
+                    val = None
+                source = self.profile.reading_sources.get(info.source, f"source {info.source}")
+                out[number] = Reading(f"C{number}", val, source, info.unit, val is not None)
+            return out
+
+    def dmm_reading(self) -> dict[str, Reading]:
+        """Read the dedicated 4 mm DMM / multimeter input (`QM 11` absolute, `QM 19` relative when active).
+
+        Requires the meter to be in dedicated DMM mode (source 5 = External on 190-2ch); use `set_dmm()` first."""
+        if self.profile.setup_map != "190-2ch":
+            raise self._not_supported("dedicated DMM input readings")
+        with self.hold():
+            table = self._slot_sources()
+            info11 = table.get(11)
+            if info11 is None or info11.source != 5:
+                raise FlukeError(
+                    f"{self.display_name} is not in dedicated DMM mode (call set_dmm() or `fluke dmm set` first)"
+                )
+            out: dict[str, Reading] = {}
+            for key, num in (("absolute", 11), ("relative", 19)):
+                info = table.get(num)
+                if info is None:
+                    continue
+                if not info.valid:
+                    if key == "absolute":
+                        out[key] = Reading(key, None, "External", info.unit, False)
+                    continue
+                try:
+                    val = parse_reading(self._line(f"QM {num}", retry_rejected=True))
+                except FlukeRejected as e:
+                    if e.ack != _NOT_AVAILABLE:
+                        raise
+                    val = None
+                out[key] = Reading(key, val, "External", info.unit, val is not None)
+            return out
+
+    def set_dmm(
+        self,
+        function: str,
+        backup_dir: Path,
+        *,
+        relative: bool = False,
+        probe: str | None = None,
+    ) -> SetResult:
+        """Switch a Fluke 190-2ch into dedicated 4 mm DMM mode with `function` (backed up and verified)."""
+        if backup_dir is None:
+            raise FlukeError("a backup directory is required before configuring DMM mode")
+        if self.profile.setup_map != "190-2ch":
+            raise self._not_supported("dedicated DMM input configuration")
+        canonical = parse_dmm_function_190(function)
+        setup_map = _SETUP_MAPS["190-2ch"]
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("PS")
+            pre_block = self.setup()
+            pre_nodes = {node.id: node.data for node in pre_block.nodes}
+            edits = encode_dmm_190(canonical, pre_nodes, relative=relative, probe=probe)
+            already_configured = (
+                pre_nodes.get(40) == b"\x02"
+                and pre_nodes.get(67, b"")[:3] == edits[67][:3]
+                and pre_nodes.get(60) == edits[60]
+                and pre_nodes.get(63) == edits[63]
+                and 84 not in edits
+                and 115 not in edits
+            )
+            if already_configured:
+                return SetResult(settings=setup_map.settings(pre_block.raw), backup=None)
+            edited_raw = edit_setup(pre_block.raw, edits)
+            backup_path = self._write_backup(pre_block, backup_dir)
+            self._program_setup_guarded(edited_raw)
+            post_block = self.setup()
+            post_nodes = {node.id: node.data for node in post_block.nodes}
+            if post_nodes.get(40) != b"\x02" or post_nodes.get(67, b"")[:3] != edits[67][:3]:
+                raise SetReadbackError(
+                    f"DMM ({canonical})", 67, backup_path,
+                    wanted=canonical, readback=setup_map.settings(post_block.raw).get("DMM function"),
+                )
+            return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
+
+    def exit_dmm(self, backup_dir: Path) -> SetResult:
+        """Switch a Fluke 190-2ch out of dedicated DMM mode back to Scope mode (backed up and verified)."""
+        if backup_dir is None:
+            raise FlukeError("a backup directory is required before switching modes")
+        if self.profile.setup_map != "190-2ch":
+            raise self._not_supported("dedicated DMM mode exit")
+        setup_map = _SETUP_MAPS["190-2ch"]
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("PS")
+            pre_block = self.setup()
+            pre_nodes = {node.id: node.data for node in pre_block.nodes}
+            edits = encode_scope_view_190(pre_nodes)
+            edited_raw = edit_setup(pre_block.raw, edits)
+            if edited_raw == pre_block.raw:
+                return SetResult(settings=setup_map.settings(pre_block.raw), backup=None)
+            backup_path = self._write_backup(pre_block, backup_dir)
+            self._program_setup_guarded(edited_raw)
+            post_block = self.setup()
+            post_nodes = {node.id: node.data for node in post_block.nodes}
+            if post_nodes.get(40) != b"\x01":
+                raise SetReadbackError("View", 40, backup_path, wanted="Scope",
+                                       readback=setup_map.settings(post_block.raw).get("View"))
+            return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
+
     def _reading_value(self, name: str) -> float | None:
         """A reading's value, None when the meter has none - which includes refusing it as not available, the
         answer `readings()` turns into None as well."""
@@ -706,7 +838,12 @@ class FlukeScopeMeter:
         function made has its TrendPlot flag set (p. 67). "is_recording" - the 199C - reads IS bit 4."""
         probe = self.profile.trend_probe
         if probe == "qw_admin":
-            return self._admin_block(self.profile.trend_trace[self.profile.inputs[0]]).is_trend
+            try:
+                return self._admin_block(self.profile.trend_trace[self.profile.inputs[0]]).is_trend
+            except FlukeRejected as e:
+                if e.ack != _NOT_AVAILABLE:
+                    raise
+                return False
         if probe == "is_recording":
             # The 199C says it outright in its status word (IS bit 4), and that is all this asks: a `QW` header probe
             # would end a recording a meter is making, and a stopped record is found by the download itself, which
@@ -945,9 +1082,11 @@ class FlukeScopeMeter:
     # ---- screen -----------------------------------------------------------------------------------
 
     def screenshot(self) -> np.ndarray:
-        """The meter's screen as a (height x width) bool image, True = ink, its size from the profile.
-        The transfer takes about 20 s."""
+        """The meter's screen as a `(height, width)` bool image (Epson) or `(height, width, 3)` uint8 RGB
+        image (FBRLE2D), sized from the profile."""
         fmt, width, height = self.profile.screen
+        if self.profile.screen_encoding == "fbrle2d":
+            return decode_fbrle2d(self._query(f"QP 0,{fmt},B", Reply.SCREEN, retry_rejected=True), width, height)
         return decode_epson(self._query(f"QP {fmt},0", Reply.SCREEN, retry_rejected=True), width, height)
 
     def save_screenshot(self, path: str | Path) -> Path:
@@ -1215,6 +1354,12 @@ class FlukeScopeMeter:
             if way_out is not None:
                 edited_nodes[AUTO_NODE_199C] = AUTO_OFF_199C
                 node_to_setting[AUTO_NODE_199C] = "AUTO"
+            elif (self.profile.setup_map == "190-2ch" and AUTO_NODE_190 in pre_nodes
+                  and auto_on_190(pre_nodes)):
+                # Bench-verified on 190-202: clearing node 115 -> 0x00 leaves AUTO directly in one PS block,
+                # so manual edits take effect without a stored-register recall.
+                edited_nodes[AUTO_NODE_190] = AUTO_OFF_190
+                node_to_setting[AUTO_NODE_190] = "AUTO"
 
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
             backup_path = self._write_backup(pre_block, backup_dir)
@@ -1270,7 +1415,7 @@ class FlukeScopeMeter:
                     self._program_setup_guarded(edited_raw, mark_sent=_mark_sent)
                     phase = PHASE_PS_SENT          # the meter acknowledged the block; verification is next
                 except FlukeRejected as first_err:
-                    if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map == "199c":
+                    if first_err.ack == _NOT_AVAILABLE and self.profile.setup_map in ("199c", "190-2ch"):
                         try:
                             check_nodes = {n.id: n.data for n in self.setup().nodes}
                         except Exception as read_err:
@@ -1299,6 +1444,15 @@ class FlukeScopeMeter:
                     _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
 
                 post_nodes = {node.id: node.data for node in post_block.nodes}
+
+                if (self.profile.setup_map == "190-2ch" and AUTO_NODE_190 in post_nodes
+                        and auto_on_190(post_nodes)):
+                    raise SetReadbackError(
+                        "AUTO", AUTO_NODE_190, backup_path,
+                        message=(f"the meter fell into full AUTO after PS, so it rejected the edited setup; "
+                                 f"backup: {backup_path}"),
+                        wanted="off", readback="on",
+                    )
 
                 def _mismatch(node_id: int) -> SetReadbackError:
                     # Finding 6: the error carries what was asked for and what the meter actually has,
@@ -1344,9 +1498,11 @@ class FlukeScopeMeter:
                 raise
 
     def reading_slots_from(self, block: SetupBlock) -> dict[str, tuple[str, str] | None]:
-        """Decode display reading slots `(source, kind)` from `block` for 199C-family meters (else `{}`)."""
+        """Decode display reading slots `(source, kind)` from `block` for 199C/190-2ch meters (else `{}`)."""
         if self.profile.setup_map == "199c":
             return decode_reading_slots_199c(block.raw)
+        if self.profile.setup_map == "190-2ch":
+            return decode_reading_slots_190(block.raw)
         return {}
 
     def configure_reading(
@@ -1387,15 +1543,27 @@ class FlukeScopeMeter:
                 )
             raise ValueError(f"{self.display_name}: unknown reading slot {slot!r}; choose A.main or B.main")
 
-        if setup_key != "199c":
+        if setup_key not in ("199c", "190-2ch"):
             raise FlukeError(
                 f"Remote measurement configuration is not mapped for {self.display_name}; "
                 "select the measurement on the meter front panel."
             )
 
         slot_norm = str(slot or "").strip().upper()
-        src, kind = parse_reading_spec_199c(measurement, source)
-        setup_map = _SETUP_MAPS["199c"]
+        if setup_key == "190-2ch":
+            src, kind = parse_reading_spec_190(measurement, source)
+            setup_map = _SETUP_MAPS["190-2ch"]
+            auto_node = AUTO_NODE_190
+            auto_off = AUTO_OFF_190
+            auto_is_on = auto_on_190
+            slot_node_ids = tuple(READING_SLOT_MAP_190.values())
+        else:
+            src, kind = parse_reading_spec_199c(measurement, source)
+            setup_map = _SETUP_MAPS["199c"]
+            auto_node = AUTO_NODE_199C
+            auto_off = AUTO_OFF_199C
+            auto_is_on = auto_on_199c
+            slot_node_ids = (51, 52)
         with self.hold():
             if self.profile.queries_stop_recording:
                 self._check_not_recording("PS")
@@ -1403,9 +1571,15 @@ class FlukeScopeMeter:
             pre_nodes = {node.id: node.data for node in pre_block.nodes}
             way_out = self._auto_way_out(setup_map, pre_nodes, auto_off_register)
 
-            edited_nodes = encode_reading_slot_199c(slot_norm, src, kind, pre_nodes)
-            if way_out is not None:
-                edited_nodes[AUTO_NODE_199C] = AUTO_OFF_199C
+            if setup_key == "190-2ch":
+                edited_nodes = encode_reading_slot_190(slot_norm, src, kind, pre_nodes)
+                if auto_node in pre_nodes and auto_is_on(pre_nodes):
+                    edited_nodes[auto_node] = auto_off
+            else:
+                assert src is not None
+                edited_nodes = encode_reading_slot_199c(slot_norm, src, kind, pre_nodes)
+                if way_out is not None:
+                    edited_nodes[auto_node] = auto_off
             edited_raw = edit_setup(pre_block.raw, edited_nodes)
             if edited_raw == pre_block.raw:
                 # already set as asked (review finding 6): no backup to push an older one out, and no PS,
@@ -1484,20 +1658,21 @@ class FlukeScopeMeter:
                     _rethrow_or_wrap(read_err, "the setup was sent, but not verified")
 
                 post_nodes = {node.id: node.data for node in post_block.nodes}
-                if AUTO_NODE_199C in post_nodes and auto_on_199c(post_nodes):
-                    # AUTO was off for the write (the blocker or the way out saw to it): the meter took the
-                    # setup as invalid, as it does an out-of-range one (hardware-notes 199C-6)
+                desc = "off" if kind == "off" else f"{src} · {kind}"
+                if auto_node in post_nodes and auto_is_on(post_nodes):
+                    # AUTO was off for the write: the meter took the setup as invalid, as it does an
+                    # out-of-range one, and fell back to full AUTO.
+                    note = (" this reading write has not been bench-run yet." if setup_key == "199c" else "")
                     raise SetReadbackError(
-                        "AUTO", AUTO_NODE_199C, backup_path,
-                        message=(f"the meter fell into full AUTO after the {slot_norm} ({src} · {kind}) write, so "
-                                 "it took that setup as invalid; this reading write has not been bench-run yet. "
-                                 f"The setup it had is in {backup_path}"),
+                        "AUTO", auto_node, backup_path,
+                        message=(f"the meter fell into full AUTO after the {slot_norm} ({desc}) write, so "
+                                 f"it took that setup as invalid;{note} The setup it had is in {backup_path}"),
                         wanted="off", readback="on")
                 for node_id, expected in edited_nodes.items():
                     if post_nodes.get(node_id) != expected:
-                        label = (f"{slot_norm} ({src} · {kind})" if node_id in (51, 52)
-                                 else "AUTO" if node_id == AUTO_NODE_199C else "B")
-                        raise SetReadbackError(label, node_id, backup_path, wanted=f"{src} · {kind}", readback=None)
+                        label = (f"{slot_norm} ({desc})" if node_id in slot_node_ids
+                                 else "AUTO" if node_id == auto_node else "B")
+                        raise SetReadbackError(label, node_id, backup_path, wanted=desc, readback=None)
 
                 return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path, left_auto=way_out)
             except BaseException as err:
@@ -1591,6 +1766,37 @@ class FlukeScopeMeter:
 
     def force_trigger(self) -> None:
         self._do("TA")
+
+    def replay_status(self) -> tuple[int, int]:
+        """Replay buffer state (`RP`): `(frames_available, current_index)`, where `0` is live/newest and
+        negative indices (`-1`, `-2`, ...) are earlier frames in the 100-frame ring buffer."""
+        if not self.profile.has_replay:
+            raise self._not_supported("replay")
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("RP")
+            text = self._line("RP").strip()
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) != 2:
+            raise ProtocolError(f"Fluke returned an unreadable RP reply {text!r}")
+        try:
+            return int(parts[0]), int(parts[1])
+        except ValueError as e:
+            raise ProtocolError(f"Fluke returned an unreadable RP reply {text!r}") from e
+
+    def replay(self, index: int) -> None:
+        """Select a frame in the 100-frame replay buffer (`RP <index>`), entering Replay HOLD.
+
+        `index` is `0` (newest) or negative (`-1` .. `-99`). Call `arm()` (`AT`) to exit Replay and resume live
+        acquisition."""
+        if not self.profile.has_replay:
+            raise self._not_supported("replay")
+        if isinstance(index, bool) or not isinstance(index, int) or index > 0 or index < -99:
+            raise ValueError(f"replay frame index must be between -99 and 0, not {index!r}")
+        with self.hold():
+            if self.profile.queries_stop_recording:
+                self._check_not_recording("RP")
+            self._do(f"RP {index}")
 
     def clear_memory(self) -> None:
         """Clear all the meter's memories (`CM`), on a model that has that command.

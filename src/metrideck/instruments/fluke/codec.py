@@ -537,15 +537,78 @@ def decode_epson(payload: bytes, width: int = 240, height: int = 240) -> np.ndar
     return image[:height, :width].copy()
 
 
+def decode_fbrle2d(payload: bytes, width: int = 320, height: int = 240) -> np.ndarray:
+    """An assembled `QP 0,12,B` (or 190-II `QP 0,0`) FBRLE2D color screen dump as a `(height, width, 3)` uint8
+    RGB image.
+
+    Layout verified on a real Fluke 190-202 (`V11.46`, `tests/fluke/fixtures/190-202/qp_fbrle2d.bin`):
+      - bytes 0..8:   magic `b"FBRLE2D\\x00"`
+      - bytes 8..15:  timestamp (2-byte BE year, month, day, hour, minute, second)
+      - bytes 15..591: 192 x 3-byte RGB palette (first 96 color entries, next 96 greyscale/spare)
+      - bytes 591..:  2D run-length stream for `width * height` pixels:
+          * `op < 0x80`: one literal pixel of palette index `op`
+          * `op == 0xFF`, `n`: copy `n + 2` pixels from one row above (`-width`)
+          * `op == 0xFE`, `n`: copy `n + 2` pixels from two rows above (`-2 * width`)
+          * `0x80 <= op <= 0xFD`, `n`: repeat palette index `op & 0x7F` for `n + 2` pixels
+    """
+    header_len = 8 + 7 + 192 * 3
+    if len(payload) < header_len or payload[:8] != b"FBRLE2D\x00":
+        raise ProtocolError("Fluke FBRLE2D screen reply has an invalid header")
+    palette = np.frombuffer(payload, dtype=np.uint8, offset=15, count=192 * 3).reshape(192, 3)
+    stream = payload[header_len:]
+    expected = width * height
+    out = bytearray()
+    i = 0
+    end = len(stream)
+    while i < end:
+        op = stream[i]
+        i += 1
+        if op < 0x80:
+            out.append(op)
+            continue
+        if i >= end:
+            raise ProtocolError("Fluke FBRLE2D screen reply is truncated in a run length")
+        count = stream[i] + 2
+        i += 1
+        if op == 0xFF:
+            if len(out) < width:
+                raise ProtocolError("Fluke FBRLE2D screen reply references a row above the first row")
+            for _ in range(count):
+                out.append(out[-width])
+        elif op == 0xFE:
+            if len(out) < 2 * width:
+                raise ProtocolError("Fluke FBRLE2D screen reply references two rows above the top")
+            for _ in range(count):
+                out.append(out[-2 * width])
+        else:
+            out.extend(bytes([op & 0x7F]) * count)
+        if len(out) > expected:
+            raise ProtocolError(f"Fluke FBRLE2D screen reply overflowed {width} x {height} pixels")
+    if len(out) != expected:
+        raise ProtocolError(f"Fluke FBRLE2D screen reply decoded {len(out)} pixels, expected {expected}")
+    indices = np.frombuffer(out, dtype=np.uint8).reshape(height, width)
+    return palette[indices].copy()
+
+
 def png_bytes(image: np.ndarray) -> bytes:
-    """A bool image (True = ink) as a 1-bit grayscale PNG, black on white."""
-    height, width = image.shape
-    rows = np.packbits(~np.asarray(image, bool), axis=1)             # in PNG grayscale, 1 is white
-    scanlines = b"".join(b"\x00" + row.tobytes() for row in rows)    # 0: no filter
+    """Encode a screen image as PNG: 2D bool `(H, W)` as 1-bit grayscale (black on white), or 3D uint8
+    `(H, W, 3)` as 8-bit truecolor RGB."""
+    arr = np.asarray(image)
 
     def chunk(kind: bytes, body: bytes) -> bytes:
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        height, width, _ = arr.shape
+        rgb = np.ascontiguousarray(arr, dtype=np.uint8)
+        scanlines = b"".join(b"\x00" + rgb[y].tobytes() for y in range(height))
+        header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)   # 8 bit, RGB truecolor
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(scanlines))
+                + chunk(b"IEND", b""))
+
+    height, width = arr.shape
+    rows = np.packbits(~np.asarray(arr, bool), axis=1)               # in PNG grayscale, 1 is white
+    scanlines = b"".join(b"\x00" + row.tobytes() for row in rows)    # 0: no filter
     header = struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 0)   # 1 bit, grayscale
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(scanlines))
             + chunk(b"IEND", b""))

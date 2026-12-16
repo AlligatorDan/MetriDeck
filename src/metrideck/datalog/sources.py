@@ -268,8 +268,9 @@ class FlukeSource:
         block = self._meter.setup()
         if not _decodable_setup(self.model):
             return {"setup sha256": hashlib.sha256(block.raw).hexdigest()}
-        snap = dict(decode_settings(block.raw))
-        snap["setup text"] = block.text
+        snap = dict(self._meter.settings_from(block))
+        if self._meter.profile.screen_text_in_setup:
+            snap["setup text"] = block.text
         for node in block.nodes:
             snap[f"setup node {node.id}"] = node.data.hex()
         return snap

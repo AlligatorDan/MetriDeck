@@ -33,11 +33,12 @@ import pytest
 from metrideck.errors import FlukeRejected
 from metrideck.instruments.fluke import Fluke123
 from metrideck.instruments.fluke.codec import parse_setup
-from metrideck.instruments.fluke.profiles import PROFILE_199C
+from metrideck.instruments.fluke.profiles import PROFILE_190_II_2CH, PROFILE_199C
 from metrideck.instruments.fluke.scopemeter import (
     FlukeScopeMeter, writable_choices, writable_names,
 )
 from metrideck.instruments.fluke.setup_map_123 import WRITABLE_123
+from metrideck.instruments.fluke.setup_map_190 import DEPENDENT_NODES_190, WRITABLE_190
 from metrideck.instruments.fluke.setup_map_199c import (
     DEPENDENT_NODES_199C, WRITABLE_199C, decode_settings,
 )
@@ -53,9 +54,17 @@ class _Fluke199C(FlukeScopeMeter):
     MODEL = PROFILE_199C.display_name
 
 
+class _Fluke190_2Ch(FlukeScopeMeter):
+    """The 2-channel 190 Series II open path (`Fluke 190-202`)."""
+
+    PROFILE = PROFILE_190_II_2CH
+    MODEL = PROFILE_190_II_2CH.display_name
+
+
 # model id: (meter class, the env var naming its bench port, its writable table, its dependent nodes)
 MODELS = {
     "fluke199c": (_Fluke199C, "METRIDECK_HW_199C_PORT", WRITABLE_199C, DEPENDENT_NODES_199C),
+    "fluke190-2ch": (_Fluke190_2Ch, "METRIDECK_HW_190_PORT", WRITABLE_190, DEPENDENT_NODES_190),
     "fluke123": (Fluke123, "METRIDECK_FLUKE_PORT", WRITABLE_123, frozenset({17, 27})),
 }
 
@@ -334,7 +343,10 @@ def run_case(session: Session, name: str, state: CaseState | None = None) -> Cas
         put_back = True
         after = meter.set_settings(moved, session.backup_dir).settings
     differing = {other: (after.get(other), session.baseline.get(other))
-                 for other in session.baseline if after.get(other) != session.baseline[other]}
+                 for other in session.baseline
+                 if after.get(other) != session.baseline[other]
+                 and not (session.model_id == "fluke190-2ch" and other == "AUTO"
+                          and session.baseline.get("AUTO") == "on" and after.get("AUTO") == "off")}
     assert not differing, f"the meter's settings are not as found after {name}: {differing}"
     return CaseResult(setting=name, target=target, restored=current, put_back=put_back)
 

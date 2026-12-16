@@ -14,17 +14,37 @@ is off, and the node numbers of a setup block.
 from __future__ import annotations
 
 from datetime import datetime
+from importlib import resources
 from typing import Any
 
+from .codec import parse_setup
 from .link import SerialLink
 from .profiles import PROFILE_190_II, PROFILE_190_II_2CH, FlukeProfile
 from .sim123 import FakeFluke123Port, _BAD_FORMAT, _ILLEGAL, _OUT_OF_RANGE, _number, _Rejected
 
-# IS bits, as the 190 reference names them (p. 23). Bit 8 is the one a Series II is left in by RS (p. 48).
+# IS bits, as the 190 reference names them (p. 23). Bit 2 is Recording (bench-verified on 190-202),
+# bit 8 is HOLD (left set by RS, or when QM/QW stops a live TrendPlot recording).
+_RECORDING = 4
 _HOLD = 256
 _BASE_STATUS = 8 + 32 + 64 + 4096 + 8192      # auto-ranging, battery, power adapter, triggered, on
 
-# The two shapes of Series II: the same meter to this program but for its inputs (ruling R5).
+
+def _sim_2ch_bytes(name: str) -> bytes:
+    return (resources.files("metrideck.instruments.fluke") / "sim_data/190-2ch" / name).read_bytes()
+
+
+def _fbrle2d_chunks(raw: bytes, chunk_size: int = 1800) -> list[bytes]:
+    """Split an FBRLE2D screen dump into `#0` block-transfer segments (block 1 = 591-byte header, then chunks)."""
+    parts = [raw[:591]] + [raw[i:i + chunk_size] for i in range(591, len(raw), chunk_size)]
+    blocks: list[bytes] = []
+    for idx, body in enumerate(parts):
+        hdr = 0x80 if idx == len(parts) - 1 else 0x00
+        blocks.append(b"#0" + bytes([hdr]) + len(body).to_bytes(2, "big") + body + bytes([sum(body) & 0xFF]) + b"\r")
+    return blocks
+
+
+# The two shapes of Series II: the 4-channel baseline from the 2012 reference, and the 2-channel shape
+# bench-verified on a real Fluke 190-202 (`V11.46`).
 _SHAPES: dict[str, dict[str, Any]] = {
     "fluke190": {
         "profile": PROFILE_190_II,
@@ -35,12 +55,10 @@ _SHAPES: dict[str, dict[str, Any]] = {
     },
     "fluke190-2ch": {
         "profile": PROFILE_190_II_2CH,
-        "identity": "Fluke-190-502;V01.02;2016-05-01;English",
-        "traces": (10, 20, 11, 21),
-        "trend_traces": (11, 21),
-        "sources": (1, 2, 1, 2),                           # a bench assumption (ruling R5): the reference's
-        # table (p. 29) marks measurements 1-4 available without saying a two-channel model has fewer, so
-        # whether a Fluke-190-502 answers QM 31 and QM 41 at all, and with which input, is for the bench.
+        "identity": "FLUKE 190-202;V11.46;2017-07-25;ENGLISH,FRENCH,SPANISH,PORTUGUESE,JAPANESE,KOREAN,CHINESE",
+        "traces": (10, 20, 11, 21, 51, 61),
+        "trend_traces": (11, 21, 51, 61),
+        "sources": (1, 2, 1, 2),                           # default 2-ch slot sources (any slot can read A or B)
     },
 }
 
@@ -178,24 +196,56 @@ class FakeFluke190Port(FakeFluke123Port):
         self.table_changes = table_changes    # how many times its display slots move while it is read
         self._table_queries = 0                 # `QM` table queries it has answered so far
         self.identity = identity or shape["identity"]       # a caller can name it something else: the profile
-        self.setup = _setup_block()                         # checks that, and a 199C is not a Series II
+        self.setup = _sim_2ch_bytes("qs_scope.bin") if channels == 2 else _setup_block()
         self.traces: tuple[int, ...] = shape["traces"]
         self.trend_traces: tuple[int, ...] = shape["trend_traces"]
         self.sources: tuple[int, ...] = shape["sources"]
+        self.recording = channels == 2 and mode == "trend"  # IS bit 4: bench-verified on Fluke 190-202
+        self.stopped_by: str | None = None                  # first QM/QW that stopped a live recording
         self.in_hold = False                    # IS bit 8: RS and HO set it, AT clears it
         self.clock = _CLOCK                     # in place of the 123 fake's recorded one
         self.baud_requests: list[int] = []      # every PC this meter was sent, and ignored
+        self._screen_chunks: list[bytes] | None = None
+        self.replay_count = 10                  # frames in the 100-frame replay ring buffer (190-202)
+        self.replay_index = 0                   # 0 = live/newest, -1..-99 = historical frame in HOLD
 
     # ---- inside the meter --------------------------------------------------------------------------
 
     def _status_word(self) -> int:
-        return _BASE_STATUS | (_HOLD if self.in_hold else 0)
+        return _BASE_STATUS | (_RECORDING if self.recording else 0) | (_HOLD if self.in_hold else 0)
+
+    def _stop(self) -> None:
+        self._screen_chunks = None
+        super()._stop()
+
+    def _command(self, line: str) -> None:
+        if self._screen_chunks is not None:
+            cmd = line.strip()
+            if cmd == "0":
+                block = self._screen_chunks.pop(0)
+                if not self._screen_chunks:
+                    self._screen_chunks = None
+                self._acknowledge(0)
+                self._output += block
+                return
+            if cmd == "2":
+                self._screen_chunks = None
+                self._acknowledge(0)
+                return
+            self._screen_chunks = None
+        super()._command(line)
 
     def _change_baud(self, baud: int) -> None:
         """`PC` is answered and does nothing: a Series II has one speed (p. 25). The acknowledge goes out as
         for any other command, so a link that asks by mistake hears that it was obeyed."""
         self._acknowledge(0)
         self.baud_requests.append(baud)
+
+    def _note_query_during_recording(self, command: str) -> None:
+        if self.recording:
+            self.recording = False
+            self.in_hold = True
+            self.stopped_by = command
 
     def _execute(self, name: str, argument: str) -> bytes:
         """The 190 Series II's own command table; the return value is what follows the acknowledge.
@@ -211,15 +261,23 @@ class FakeFluke190Port(FakeFluke123Port):
         if name == "ST":
             word, self._error_word = self._error_word, 0
             return f"{word}\r".encode("ascii")
+        if name == "CV" and self.channels == 2:
+            return b"1993.0\r"
         if name == "QM":
+            self._note_query_during_recording(f"QM {argument}".strip())
             return self._reading_table() if not argument else self._reading(argument)
         if name == "QW":
+            self._note_query_during_recording(f"QW {argument}".strip())
             return self._waveform(argument)
         if name == "QS":
-            if argument:                        # p. 40: QS answers the active setup; a stored one comes back
-                raise _Rejected(1, _ILLEGAL)    # from RS, which is why `qs_registers` is None
+            if argument and not (self.channels == 2 and argument == "0"):
+                raise _Rejected(1, _ILLEGAL)    # p. 40: QS answers the active setup (or QS 0 on 190-202)
             return self.setup
         if name == "QP":
+            if self.channels == 2 and argument.upper() in ("0,12,B", "0,0", "0"):
+                raw = _sim_2ch_bytes("qp_fbrle2d.bin")
+                self._screen_chunks = _fbrle2d_chunks(raw)
+                return f"{len(raw)},".encode("ascii")
             if argument not in ("0", "0,0"):
                 raise _Rejected(1, _OUT_OF_RANGE)
             return _screen(320, 240)
@@ -234,6 +292,20 @@ class FakeFluke190Port(FakeFluke123Port):
             self.in_hold = True
         elif name == "AT":
             self.in_hold = False
+            self.replay_index = 0
+        elif name == "TA" and self.channels == 2:
+            pass
+        elif name == "RP" and self.channels == 2:
+            if not argument:
+                return f"{self.replay_count},{self.replay_index}\r".encode("ascii")
+            try:
+                idx = int(argument)
+            except ValueError as e:
+                raise _Rejected(1, _BAD_FORMAT) from e
+            if idx > 0 or idx < -99:
+                raise _Rejected(1, _OUT_OF_RANGE)
+            self.replay_index = idx
+            self.in_hold = True
         elif name in ("AS", "DS", "RI"):
             self.in_hold = False                # not stated for a Series II; its display runs again after them
         elif name in ("GR", "GL"):
@@ -261,6 +333,13 @@ class FakeFluke190Port(FakeFluke123Port):
         `table_changes` rotates the sources for every table query after the first, up to that many times, so a
         meter that changes its displays in the middle of an acquisition can be answered inconsistently on
         purpose."""
+        if self.channels == 2 and self._in_dmm_mode():
+            unit_code, type_code, rel_on = self._dmm_info()
+            rel_valid = 1 if rel_on else 0
+            return (
+                f"11,1,5,{unit_code},{type_code},0,1.0E-3,"
+                f"19,{rel_valid},5,{unit_code},{type_code},1,1.0E-3\r"
+            ).encode("ascii")
         rotations = min(self._table_queries, self.table_changes)
         self._table_queries += 1
         sources = self.sources
@@ -268,18 +347,73 @@ class FakeFluke190Port(FakeFluke123Port):
             sources = sources[1:] + sources[:1]
         fields = [f"{number},{0 if number in self.unavailable else 1},{source},1,2,0,1.0E-3"
                   for number, source in zip(_READINGS, sources)]   # volt, rms, absolute, 1 mV
+        if self.channels == 2 and self._cursors_enabled():
+            src = self._cursor_source()
+            fields.append(f"62,1,{src},1,0,1,80.00E-03")
+            fields.append(f"72,1,{src},7,0,1,16.00E-06")
         return ",".join(fields).encode("ascii") + b"\r"
+
+    def _in_dmm_mode(self) -> bool:
+        try:
+            nodes = {n.id: n.data for n in parse_setup(self.setup)}
+        except Exception:
+            return False
+        return nodes.get(40) == b"\x02"
+
+    def _dmm_info(self) -> tuple[int, int, bool]:
+        try:
+            nodes = {n.id: n.data for n in parse_setup(self.setup)}
+            n67 = nodes.get(67, b"\x01\x03\x03\x01\x03")
+            n60 = nodes.get(60, b"\x40")
+            type_code = n67[0] if len(n67) >= 1 else 1
+            unit_code = n67[1] if len(n67) >= 2 else 3
+            rel_on = bool(n60 and (n60[0] & 0x80))
+            return unit_code, type_code, rel_on
+        except Exception:
+            return 3, 1, False
+
+    def _cursors_enabled(self) -> bool:
+        try:
+            nodes = {n.id: n.data for n in parse_setup(self.setup)}
+        except Exception:
+            return False
+        data = nodes.get(70)
+        return bool(data and (data[0] & 0x80))
+
+    def _cursor_source(self) -> int:
+        try:
+            nodes = {n.id: n.data for n in parse_setup(self.setup)}
+            data = nodes.get(70)
+            if data and len(data) >= 3:
+                return 2 if data[2] == 0x01 else 1
+        except Exception:
+            pass
+        return 1
 
     def _reading(self, argument: str) -> bytes:
         """`QM <no>` (Syntax 2, p. 30): the value of one reading. A number the Series II's table does not have
         is refused as an illegal command - 13, which is where the 123's TrendPlot statistics live, among them
         - and so is a number that is not a number at all. A display slot the meter has and does not fill is
         refused as not available, which is acknowledge 2, the answer MetriDeck reads as "no value here"."""
-        if not argument.isdigit() or int(argument) not in _READINGS:
+        if not argument.isdigit():
             raise _Rejected(1, _ILLEGAL)
-        if int(argument) in self.unavailable:
+        num = int(argument)
+        if self.channels == 2 and self._in_dmm_mode():
+            _, _, rel_on = self._dmm_info()
+            if num == 11:
+                return b"10.5E+00\r"
+            if num == 19:
+                if not rel_on:
+                    raise _Rejected(2, 0)
+                return b"0.5E+00\r"
             raise _Rejected(2, 0)
-        value = float(_READINGS.index(int(argument)) + 1)
+        if self.channels == 2 and num in (62, 72) and self._cursors_enabled():
+            return b"-2.60E+00\r" if num == 62 else b"2.400E-03\r"
+        if num not in _READINGS:
+            raise _Rejected(1, _ILLEGAL)
+        if num in self.unavailable:
+            raise _Rejected(2, 0)
+        value = float(_READINGS.index(num) + 1)
         return f"{value:.1f}E+00\r".encode("ascii")
 
     def _waveform(self, argument: str) -> bytes:
@@ -294,7 +428,13 @@ class FakeFluke190Port(FakeFluke123Port):
         if not number.isdigit() or int(number) not in self.traces or modifier not in ("", "S", "s", "V", "v"):
             raise _Rejected(1, _ILLEGAL)
         trace, only = int(number), modifier.upper()
-        trend = trace in self.trend_traces and self.mode == "trend"
+        in_trend = self.mode in ("trend", "trend_stopped")
+        if self.channels == 2:
+            if trace in self.trend_traces and not in_trend:
+                raise _Rejected(2, 0)           # bench-verified on 190-202: QW 11/21 refused in scope mode
+            if trace not in self.trend_traces and in_trend:
+                raise _Rejected(2, 0)           # bench-verified on 190-202: QW 10/20 refused in TrendPlot
+        trend = trace in self.trend_traces and in_trend
         admin = _admin(2 if trend else 1, (10, -5), (-2, -4))         # 200 us between samples
         if only == "S":
             return _block(144, admin, 2) + b"\r"

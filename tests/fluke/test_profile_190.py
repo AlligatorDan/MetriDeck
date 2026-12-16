@@ -118,18 +118,27 @@ def test_profile_190_ii_four_channel_numbers():
 
 
 def test_profile_190_ii_two_channel_numbers():
-    """The owner's meter (ruling R5): the same framing and rules, two inputs, and a 2 in the type number."""
+    """The two-channel Series II profile, bench-verified on a real Fluke 190-202 (`V11.46`)."""
     profile = PROFILE_190_II_2CH
     assert (profile.model_id, profile.display_name) == ("fluke190-2ch", "Fluke 190 Series II (2 channels)")
     assert profile.inputs == ("A", "B")
     assert profile.normal_trace == {"A": 10, "B": 20}
-    assert profile.trend_trace == {"A": 11, "B": 21}
+    assert profile.trend_trace == {"R1": 11, "R2": 21, "R3": 51, "R4": 61}
     assert profile.minmax_trace == {}
     assert list(profile.reading_fields.items()) == [("R1", 11), ("R2", 21), ("R3", 31), ("R4", 41)]
+    assert (profile.trend_stamp, profile.queries_stop_recording, profile.trend_probe) == (
+        "start", True, "is_recording")
+    assert (profile.screen, profile.screen_encoding, profile.has_cv, profile.setup_map) == (
+        (12, 320, 240), "fbrle2d", True, "190-2ch")
     changed = {name for name in profile.__dataclass_fields__
                if getattr(profile, name) != getattr(PROFILE_190_II, name)}
-    assert changed == {"model_id", "display_name", "id_match", "inputs", "normal_trace", "trend_trace"}
+    assert changed == {
+        "model_id", "display_name", "id_match", "inputs", "normal_trace", "trend_trace",
+        "trend_stamp", "queries_stop_recording", "trend_probe", "screen", "screen_encoding",
+        "has_cv", "setup_map", "fast_ps", "has_replay",
+    }
 
+    assert profile.id_match("FLUKE 190-202;V11.46;2017-07-25;ENGLISH")
     assert profile.id_match("Fluke-190-502;V01.02;2016-05-01;English")
     assert not profile.id_match("Fluke-190-504;V01.02;2016-05-01;English")
 
@@ -924,7 +933,7 @@ def test_2ch_capture_of_a_third_input_is_refused_before_anything_is_sent():
     with meter_for("fluke190-2ch") as meter:
         with pytest.raises(ValueError, match='channels must be "A", "B" or "AB", not \'C\''):
             meter.capture("C")
-        with pytest.raises(ValueError, match='channel must be "A" or "B", not \'C\''):
+        with pytest.raises(ValueError, match='channel must be "R1" or "R2" or "R3" or "R4", not \'C\''):
             meter.trend("C")
     assert port_of(meter).log == ["ID"]                          # nothing but the identification
 
@@ -939,7 +948,7 @@ def test_2ch_fake_refuses_the_four_channel_traces(command):
 
 def test_the_two_channel_fake_answers_a_two_channel_identity_and_the_four_channel_one_a_four_channel():
     with meter_for("fluke190-2ch") as two:
-        assert two.identity == "Fluke-190-502;V01.02;2016-05-01;English"
+        assert two.identity.startswith("FLUKE 190-202;V11.46;")
         assert two.display_name == "Fluke 190 Series II (2 channels)"
     with meter_for("fluke190") as four:
         assert four.identity == "Fluke-190-504;V01.02;2016-05-01;English"

@@ -72,7 +72,7 @@ metrideck = "metrideck.pytest_plugin"
 
 [tool.setuptools.package-data]
 "metrideck.desk" = ["*.ico", "*.html"]
-"metrideck.instruments.fluke" = ["sim_data/123/*", "sim_data/199c/*"]
+"metrideck.instruments.fluke" = ["sim_data/123/*", "sim_data/199c/*", "sim_data/190-2ch/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

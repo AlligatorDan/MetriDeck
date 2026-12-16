@@ -36,10 +36,14 @@ from PySide6.QtWidgets import (
 
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import READING_FUNCTIONS_123, READING_UNITS_123
+from ..instruments.fluke.setup_map_190 import (
+    READING_KINDS_190,
+    READING_SOURCES_190,
+    parse_reading_spec_190,
+)
 from ..instruments.fluke.setup_map_199c import (
     READING_KINDS_199C,
     READING_SOURCES_199C,
-    READING_UNITS_199C,
     parse_reading_spec_199c,
 )
 from ..instruments.models import MODELS
@@ -260,27 +264,28 @@ def validate_deck_tiles(
                         f"{meter_name}: Channel {ch} can only measure one function at a time "
                         f"(requested: {', '.join(distinct)}). Match both tiles or move one to Channel {other}."
                     )
-        elif profile.setup_map == "199c":
+        elif profile.setup_map in ("199c", "190-2ch"):
+            slots_tuple = SLOTS_199C if profile.setup_map == "199c" else SLOTS_190_2CH
+            parser = parse_reading_spec_199c if profile.setup_map == "199c" else parse_reading_spec_190
             by_slot: dict[str, list[tuple[int, str]]] = {}
             all_requested: list[tuple[int, str]] = []
             for idx, tile in items:
                 if not tile.measurement:
                     continue
                 try:
-                    src, kind = parse_reading_spec_199c(tile.measurement)
-                    spec = f"{src} · {kind}"
+                    src, kind = parser(tile.measurement)
+                    spec = "off" if kind == "off" else f"{src} · {kind}"
                 except ValueError:
                     spec = tile.measurement
                 by_slot.setdefault(tile.reading, []).append((idx, spec))
                 all_requested.append((idx, spec))
             all_distinct = list(dict.fromkeys(spec for _i, spec in all_requested))
-            if len(all_distinct) > 2:
-                # Too many readings: say that alone. A slot clash here is a symptom, and moving tiles between
-                # R1 and R2 cannot fix it; only dropping a reading can.
+            if len(all_distinct) > len(slots_tuple):
                 for i, _s in all_requested:
                     conflicts.add(i)
+                slot_list = " and ".join(slots_tuple) if len(slots_tuple) == 2 else ", ".join(slots_tuple)
                 messages.append(
-                    f"{meter_name} can show at most 2 different readings at once (Display R1 and R2), "
+                    f"{meter_name} can show at most {len(slots_tuple)} different readings at once (Display {slot_list}), "
                     f"but its tiles ask for {len(all_distinct)}: {', '.join(all_distinct)}. "
                     "Remove a tile or switch it to a reading another tile already shows; "
                     "the meter is left as it is until then."
@@ -289,7 +294,7 @@ def validate_deck_tiles(
             for slot, entries in by_slot.items():
                 distinct = list(dict.fromkeys(spec for _i, spec in entries))
                 if len(distinct) > 1:
-                    other = "R2" if slot == "R1" else "R1"
+                    other = next((s for s in slots_tuple if s != slot), slots_tuple[0])
                     for i, _s in entries:
                         conflicts.add(i)
                     messages.append(
@@ -318,6 +323,7 @@ def _clear_menu(menu: QMenu) -> None:
 
 
 SLOTS_199C: tuple[str, str] = ("R1", "R2")
+SLOTS_190_2CH: tuple[str, str, str, str] = ("R1", "R2", "R3", "R4")
 
 
 def spec_199c(measurement: str) -> str:
@@ -326,20 +332,30 @@ def spec_199c(measurement: str) -> str:
     return f"{src} · {kind}"
 
 
+def _spec_for_setup_map(setup_map: str | None, measurement: str) -> str:
+    if setup_map == "190-2ch":
+        src, kind = parse_reading_spec_190(measurement)
+        return "off" if kind == "off" else f"{src} · {kind}"
+    return spec_199c(measurement)
+
+
 def plan_slots_199c(
     tiles: Sequence[MeterTileConfig],
     instrument_id: str,
     live_slots: Mapping[str, tuple[str, str] | None] | None = None,
+    *,
+    slots: tuple[str, ...] = SLOTS_199C,
+    setup_map: str = "199c",
 ) -> dict[str, str] | None:
-    """Choose the 199C display slot (R1 or R2) that shows each reading `instrument_id`'s tiles ask for.
+    """Choose the display slot (`R1`/`R2` on 199C, `R1`..`R4` on 190-2ch) for each reading `instrument_id`'s
+    tiles ask for.
 
-    The 199C shows two readings at once, one in each display slot, so a tile names only the reading it wants
-    and the slot follows from this plan. Tiles asking for the same reading share its slot. Of the possible
-    plans the cheapest wins: a slot that already shows a reading keeps it (no meter write), a slot watched
-    by an "as configured" tile is left alone where it can be, and a tile keeps its slot where it can.
+    Tiles asking for the same reading share its slot. Of the possible plans the cheapest wins: a slot that
+    already shows a reading keeps it (no meter write), a slot watched by an "as configured" tile is left
+    alone where it can be, and a tile keeps its slot where it can.
 
-    Returns `{spec: slot}` (`{}` when no tile asks for a reading), or None when the tiles ask for more than
-    two different readings, which the meter cannot show at once.
+    Returns `{spec: slot}` (`{}` when no tile asks for a reading), or None when the tiles ask for more
+    different readings than the meter has displays.
     """
     requested: list[tuple[str, str]] = []
     watchers: Counter[str] = Counter()
@@ -348,13 +364,13 @@ def plan_slots_199c(
             continue
         if tile.measurement:
             try:
-                requested.append((spec_199c(tile.measurement), tile.reading))
+                requested.append((_spec_for_setup_map(setup_map, tile.measurement), tile.reading))
             except ValueError:
                 continue  # validate_deck_tiles reports it; it takes no slot
-        elif tile.reading in SLOTS_199C:
+        elif tile.reading in slots:
             watchers[tile.reading] += 1
     specs = list(dict.fromkeys(spec for spec, _slot in requested))
-    if len(specs) > len(SLOTS_199C):
+    if len(specs) > len(slots):
         return None
     live = {slot: f"{pair[0]} · {pair[1]}" for slot, pair in (live_slots or {}).items() if pair}
 
@@ -365,7 +381,7 @@ def plan_slots_199c(
                 total += 10 + 3 * watchers[slot]  # a meter write, which also changes what watchers show
         return total + sum(1 for spec, slot in requested if plan[spec] != slot)
 
-    plans = (dict(zip(specs, order)) for order in itertools.permutations(SLOTS_199C, len(specs)))
+    plans = (dict(zip(specs, order)) for order in itertools.permutations(slots, len(specs)))
     return min(plans, key=cost)
 
 
@@ -1285,9 +1301,12 @@ class MeterWatchDeck(QWidget):
     def conflict_messages(self) -> list[str]:
         return list(self._conflict_messages)
 
-    def _is_199c(self, instrument_id: str) -> bool:
+    def _setup_map_of(self, instrument_id: str) -> str | None:
         cfg = self._configs.get(instrument_id)
-        return cfg is not None and cfg.model in PROFILES and PROFILES[cfg.model].setup_map == "199c"
+        return PROFILES[cfg.model].setup_map if (cfg is not None and cfg.model in PROFILES) else None
+
+    def _is_199c(self, instrument_id: str) -> bool:
+        return self._setup_map_of(instrument_id) in ("199c", "190-2ch")
 
     def has_conflict_for(self, instrument_id: str) -> bool:
         return any(
@@ -1581,15 +1600,19 @@ class MeterWatchDeck(QWidget):
         if idx is None:
             return None
         current = self._tiles[idx]
-        slot = current.reading if current.reading in SLOTS_199C else SLOTS_199C[0]
+        smap = self._setup_map_of(current.instrument) or "199c"
+        slots = SLOTS_190_2CH if smap == "190-2ch" else SLOTS_199C
+        slot = current.reading if current.reading in slots else slots[0]
         proposed = list(self._tiles)
-        proposed[idx] = replace(current, reading=slot, measurement=spec_199c(spec), label=None)
+        proposed[idx] = replace(current, reading=slot, measurement=_spec_for_setup_map(smap, spec), label=None)
         snapshots = {i: w.snapshot_live_state() for i, w in enumerate(self._tile_widgets) if i != idx}
         return self._commit_199c(proposed, idx, snapshots)
 
     def add_reading_tile_199c(self, instrument_id: str, spec: str) -> MeterTileConfig:
-        """Add a Fluke 199C tile showing reading `spec`, with its display slot chosen as `choose_reading_199c` does."""
-        proposed = [*self._tiles, MeterTileConfig(instrument_id, SLOTS_199C[0], measurement=spec_199c(spec))]
+        """Add a slot-based Fluke tile showing reading `spec`, with its display slot chosen automatically."""
+        smap = self._setup_map_of(instrument_id) or "199c"
+        slots = SLOTS_190_2CH if smap == "190-2ch" else SLOTS_199C
+        proposed = [*self._tiles, MeterTileConfig(instrument_id, slots[0], measurement=_spec_for_setup_map(smap, spec))]
         snapshots = {i: w.snapshot_live_state() for i, w in enumerate(self._tile_widgets)}
         return self._commit_199c(proposed, len(proposed) - 1, snapshots)
 
@@ -1603,7 +1626,9 @@ class MeterWatchDeck(QWidget):
 
     def _plan_199c(self, tiles: list[MeterTileConfig], instrument_id: str) -> list[MeterTileConfig] | None:
         """`tiles` with `instrument_id`'s reading tiles moved to their planned slots, or None if over the limit."""
-        plan = plan_slots_199c(tiles, instrument_id, self._fluke_slots.get(instrument_id))
+        smap = self._setup_map_of(instrument_id) or "199c"
+        slots = SLOTS_190_2CH if smap == "190-2ch" else SLOTS_199C
+        plan = plan_slots_199c(tiles, instrument_id, self._fluke_slots.get(instrument_id), slots=slots, setup_map=smap)
         if plan is None:
             return None
         placed = list(tiles)
@@ -1611,7 +1636,7 @@ class MeterWatchDeck(QWidget):
             if tile.instrument != instrument_id or not tile.measurement:
                 continue
             try:
-                slot = plan[spec_199c(tile.measurement)]
+                slot = plan[_spec_for_setup_map(smap, tile.measurement)]
             except (KeyError, ValueError):
                 continue
             if slot != tile.reading:
@@ -1934,15 +1959,17 @@ class MeterWatchDeck(QWidget):
             if tile_cfg.reading == "B.main":
                 return settings.get("B reading")
             return None
-        if profile.setup_map == "199c":
+        if profile.setup_map in ("199c", "190-2ch"):
             slots = self._fluke_slots.get(tile_cfg.instrument) or {}
             slot_pair = slots.get(tile_cfg.reading)
             if slot_pair is not None:
                 return f"{slot_pair[0]} · {slot_pair[1]}"
-            if tile_cfg.reading == "R1":
-                r1 = (self._fluke_settings.get(tile_cfg.instrument) or {}).get("Reading 1")
-                if r1 and not r1.startswith("unknown"):
-                    return r1
+            slot_labels = {"R1": "Reading 1", "R2": "Reading 2", "R3": "Reading 3", "R4": "Reading 4"}
+            label = slot_labels.get(tile_cfg.reading)
+            if label:
+                val = (self._fluke_settings.get(tile_cfg.instrument) or {}).get(label)
+                if val and val != "off" and not val.startswith("unknown"):
+                    return val
         return None
 
     def update_fluke_settings(
@@ -2295,7 +2322,7 @@ class MeterWatchDeck(QWidget):
                 )
             return
 
-        if profile.setup_map == "199c":
+        if profile.setup_map in ("199c", "190-2ch"):
             self._fill_199c_menu(menu, tile_cfg.instrument, tile_cfg)
             return
 
@@ -2312,16 +2339,20 @@ class MeterWatchDeck(QWidget):
         note.setEnabled(False)
 
     def _fill_199c_menu(self, menu: QMenu, instrument_id: str, tile_cfg: MeterTileConfig | None = None) -> None:
-        """Fluke 199C reading choices: any reading on either input, set up on the meter when picked.
+        """Slot-based Fluke (199C / 190-2ch) reading choices: any verified reading on either input.
 
         With `tile_cfg` the choices retarget that tile; without it (the "+ Add tile" menu) each adds a tile.
-        The meter shows two readings at once, so the menu says what it shows now and warns when the other
-        tiles already hold both displays.
         """
+        smap = self._setup_map_of(instrument_id) or "199c"
+        is_190 = smap == "190-2ch"
+        slots = SLOTS_190_2CH if is_190 else SLOTS_199C
+        sources = READING_SOURCES_190 if is_190 else READING_SOURCES_199C
+        kinds = READING_KINDS_190 if is_190 else READING_KINDS_199C
+
         live = {
             slot: f"{pair[0]} · {pair[1]}"
             for slot, pair in (self._fluke_slots.get(instrument_id) or {}).items()
-            if slot in SLOTS_199C and pair
+            if slot in slots and pair
         }
         idx = None if tile_cfg is None else self._find_tile_index(tile_cfg)
         claimed: list[str] = []
@@ -2329,29 +2360,30 @@ class MeterWatchDeck(QWidget):
             if i == idx or tile.instrument != instrument_id or not tile.measurement:
                 continue
             try:
-                claimed.append(spec_199c(tile.measurement))
+                claimed.append(_spec_for_setup_map(smap, tile.measurement))
             except ValueError:
                 continue
         claimed = list(dict.fromkeys(claimed))
 
         if live:
-            shown = "   ".join(f"{slot} {live[slot]}" for slot in SLOTS_199C if slot in live)
+            shown = "   ".join(f"{slot} {live[slot]}" for slot in slots if slot in live)
             menu.addAction(f"On the meter: {shown}").setEnabled(False)
-        if len(claimed) >= len(SLOTS_199C):
+        if len(claimed) >= len(slots):
+            all_word = "Both" if len(slots) == 2 else f"All {len(slots)}"
             menu.addAction(
-                f"Both displays are in use ({', '.join(claimed)}): pick one of those, or remove a tile first"
+                f"{all_word} displays are in use ({', '.join(claimed)}): pick one of those, or remove a tile first"
             ).setEnabled(False)
-        if live or len(claimed) >= len(SLOTS_199C):
+        if live or len(claimed) >= len(slots):
             menu.addSeparator()
 
         active = None
         if tile_cfg is not None:
             active = tile_cfg.measurement or self._live_measurement_for(tile_cfg)
-        for src in READING_SOURCES_199C:
+        for src in sources:
             sub = menu.addMenu(f"Input {src}")
-            for kind in READING_KINDS_199C:
+            for kind in kinds:
                 spec = f"{src} · {kind}"
-                on = [slot for slot in SLOTS_199C if live.get(slot) == spec]
+                on = [slot for slot in slots if live.get(slot) == spec]
                 act = sub.addAction(f"{kind}   (on {on[0]})" if on else kind)
                 if tile_cfg is not None:
                     act.setCheckable(True)
@@ -2364,7 +2396,7 @@ class MeterWatchDeck(QWidget):
                         lambda _=False, ident=instrument_id, sp=spec: self.add_reading_tile_199c(ident, sp)
                     )
         menu.addSeparator()
-        for slot in SLOTS_199C:
+        for slot in slots:
             act = menu.addAction(f"Display {slot} (as configured on meter)")
             if tile_cfg is not None:
                 act.setCheckable(True)

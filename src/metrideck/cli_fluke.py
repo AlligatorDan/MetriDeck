@@ -36,6 +36,7 @@ from .instruments.fluke.link import SerialLink
 from .instruments.fluke.profiles import PROFILE_123, PROFILES, FlukeProfile
 from .instruments.fluke.remote import refuse_port_held_by_service
 from .instruments.fluke.scopemeter import HELD_MESSAGE, FlukeScopeMeter, writable_names
+from .instruments.fluke.setup_map_190 import DMM_CURRENT_PROBES_190, DMM_FUNCTIONS_190
 from .instruments.models import MODELS
 from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 from .units import format_eng
@@ -1313,9 +1314,137 @@ def _action(name: str, method: str, done: str, help_text: str) -> None:
 
 _action("auto", "auto_set", "auto set done", "Auto set, as the AUTO key does.")
 _action("default", "default_setup", "default setup restored", "Restore the default setup.")
-_action("arm", "arm", "trigger armed for a single shot", "Arm the trigger for a single shot.")
-_action("trigger", "force_trigger", "trigger forced", "Force a trigger.")
+_action("arm", "arm", "trigger armed / display running", "Arm the trigger or release HOLD / Replay.")
+_action("freeze", "freeze", "display frozen (HOLD)", "Freeze the meter's display (HO).")
+_action("trigger", "force_trigger", "trigger forced", "Force a trigger (TA).")
 _action("reset", "reset", "meter reset", "Reset the meter.")
+
+
+@fluke.command()
+@click.argument("slot")
+@click.argument("measurement")
+@click.option("--source", default=None, help="Input source (A or B) when not prefixed in MEASUREMENT.")
+@_meter_command
+def reading(ctx, meter: FlukeScopeMeter, slot, measurement, source):
+    """Configure a display reading slot (e.g. `fluke reading R1 Hz --source A` or `fluke reading R4 off`)."""
+    backup_dir = _settings_backup_dir(ctx)
+    result = meter.configure_reading(slot, measurement, backup_dir, source=source)
+    lines = [f"{name} = {value}" for name, value in result.settings.items()]
+    if result.backup is not None:
+        lines.append(f"backup: {result.backup}")
+    _emit(
+        ctx,
+        {"command": "reading", "slot": slot, "settings": result.settings,
+         "backup": None if result.backup is None else str(result.backup)},
+        "\n".join(lines),
+    )
+
+
+@fluke.command()
+@click.option("--frame", "-f", type=int, default=None,
+              help="Jump to replay frame index (0 = newest, -1..-99 = earlier frames; enters HOLD).")
+@_meter_command
+def replay(ctx, meter: FlukeScopeMeter, frame):
+    """Query the 100-frame replay buffer or select a historical frame (`RP`)."""
+    if frame is not None:
+        meter.replay(frame)
+    count, current = meter.replay_status()
+    _emit(ctx, {"command": "replay", "frames": count, "index": current},
+          f"replay buffer: {count} frame(s), current index {current}")
+
+
+@fluke.command()
+@_meter_command
+def cursors(ctx, meter: FlukeScopeMeter):
+    """Read active cursor measurements (`QM 61..76`) when cursors are enabled."""
+    found = meter.cursor_readings()
+    payload = {
+        f"C{num}": {"number": num, "value": r.value, "source": r.source, "unit": r.unit, "valid": r.valid}
+        for num, r in found.items()
+    }
+    if not found:
+        _emit(ctx, {"command": "cursors", "readings": payload}, "cursors are off (no active cursor readings)")
+        return
+    lines = [
+        f"C{num} ({r.source}): {r.value:g} {r.unit or ''}".rstrip() if r.value is not None
+        else f"C{num} ({r.source}): --"
+        for num, r in found.items()
+    ]
+    _emit(ctx, {"command": "cursors", "readings": payload}, "\n".join(lines))
+
+
+@fluke.group()
+def dmm():
+    """Dedicated 4 mm multimeter (DMM) input on Fluke 190 Series II (2-channel)."""
+
+
+@dmm.command(name="functions")
+@click.pass_context
+def dmm_functions(ctx):
+    """List supported dedicated DMM functions and current clamp probe ratios."""
+    funcs = {name: spec[3] for name, spec in DMM_FUNCTIONS_190.items()}
+    probes = list(DMM_CURRENT_PROBES_190)
+    lines = ["Functions: " + ", ".join(funcs), "Current probes (--probe): " + ", ".join(probes)]
+    _emit(ctx, {"command": "dmm functions", "functions": funcs, "current_probes": probes}, "\n".join(lines))
+
+
+@dmm.command(name="set")
+@click.argument("function")
+@click.option("--relative", is_flag=True, help="Enable DMM relative mode (also exposes QM 19).")
+@click.option("--probe", default=None, help="Current clamp ratio for A DC/AC/AC+DC (e.g. '1 V/A', '100 mV/A').")
+@_meter_command
+def dmm_set(ctx, meter: FlukeScopeMeter, function, relative, probe):
+    """Switch to the dedicated DMM input with FUNCTION (e.g. 'V DC', 'Ohms', 'Continuity', 'Diode', 'Temp C')."""
+    backup_dir = _settings_backup_dir(ctx)
+    result = meter.set_dmm(function, backup_dir, relative=relative, probe=probe)
+    lines = [f"{name} = {value}" for name, value in result.settings.items() if name.startswith("DMM") or name == "View"]
+    if result.backup is not None:
+        lines.append(f"backup: {result.backup}")
+    _emit(
+        ctx,
+        {"command": "dmm set", "settings": result.settings,
+         "backup": None if result.backup is None else str(result.backup)},
+        "\n".join(lines),
+    )
+
+
+@dmm.command(name="read")
+@click.option("--function", "-f", default=None, help="Configure this DMM function before reading.")
+@click.option("--relative", is_flag=True, help="Enable DMM relative mode when configuring --function.")
+@click.option("--probe", default=None, help="Current clamp ratio when configuring a current --function.")
+@_meter_command
+def dmm_read(ctx, meter: FlukeScopeMeter, function, relative, probe):
+    """Read the dedicated DMM input (`QM 11` absolute, `QM 19` relative when enabled)."""
+    if function is not None:
+        meter.set_dmm(function, _settings_backup_dir(ctx), relative=relative, probe=probe)
+        time.sleep(0.35)
+    found = meter.dmm_reading()
+    payload = {
+        k: {"value": r.value, "source": r.source, "unit": r.unit, "valid": r.valid}
+        for k, r in found.items()
+    }
+    lines = [
+        f"{k}: {r.value:g} {r.unit or ''}".rstrip() if r.value is not None else f"{k}: --"
+        for k, r in found.items()
+    ]
+    _emit(ctx, {"command": "dmm read", "readings": payload}, "\n".join(lines))
+
+
+@dmm.command(name="exit")
+@_meter_command
+def dmm_exit(ctx, meter: FlukeScopeMeter):
+    """Exit dedicated DMM mode back to Scope view."""
+    backup_dir = _settings_backup_dir(ctx)
+    result = meter.exit_dmm(backup_dir)
+    lines = [f"View = {result.settings.get('View', 'Scope')}"]
+    if result.backup is not None:
+        lines.append(f"backup: {result.backup}")
+    _emit(
+        ctx,
+        {"command": "dmm exit", "settings": result.settings,
+         "backup": None if result.backup is None else str(result.backup)},
+        "\n".join(lines),
+    )
 
 
 @fluke.command()

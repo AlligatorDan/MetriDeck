@@ -251,7 +251,8 @@ def test_a_123_in_trendplot_sends_no_status_query_before_its_qm():
 
 
 def test_a_190_in_trendplot_sends_no_status_query_before_its_qm():
-    link = sim190.fake_link(model="fluke190-2ch", mode="trend")
+    # 4-ch Series II simulator has `queries_stop_recording=False` (not yet bench-verified)
+    link = sim190.fake_link(model="fluke190", mode="trend")
     port = link._port
     meter = FlukeScopeMeter(link)
     port.log.clear()

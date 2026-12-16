@@ -120,7 +120,8 @@ def test_profile_123_matches_plan_1_values():
         "reading_fields", "reading_units", "reading_sources", "framing", "trend_tuple", "trend_stamp",
         "queries_stop_recording", "screen", "baud", "transfer_baud", "qs_registers", "store_registers",
         "recall_holds", "has_hold", "trend_probe", "b_off_fallback", "has_cv", "has_clear_memory",
-        "screen_text_in_setup", "id_model_in_setup", "setup_map", "qs_shows_live"}
+        "screen_text_in_setup", "id_model_in_setup", "setup_map", "qs_shows_live", "screen_encoding",
+        "fast_ps", "has_replay"}
     assert profiles.PROFILES[PROFILE_123.model_id] is PROFILE_123
     assert PROFILE_123.qs_shows_live is False             # the 123's QS n is its stored register (bench: empties)
 

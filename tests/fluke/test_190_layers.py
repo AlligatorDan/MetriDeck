@@ -91,9 +91,10 @@ def test_models_describe_both_series_ii_shapes():
     assert (two.id, two.display_name, two.connection) == ("fluke190-2ch", "Fluke 190 Series II (2 channels)",
                                                           "serial")
     assert two.channels == ("A", "B")
-    assert two.readings == ("R1", "R2", "R3", "R4")                # four slots, whatever the inputs (R5)
+    assert two.readings == ("R1", "R2", "R3", "R4")                # all four slots verified live on Fluke 190-202
     assert two.captures == frozenset({"normal", "trend"})
-    assert (two.has_generator, two.decodable_setup, two.addable) == (False, False, False)
+    assert (two.has_generator, two.decodable_setup, two.addable) == (False, True, True)
+    assert two.tested_firmware == "V11.46"
 
 
 @pytest.mark.parametrize("model_id, profile", [("fluke190", PROFILE_190_II),
@@ -119,31 +120,40 @@ def test_both_series_ii_profiles_have_a_hold_and_name_their_meter(profile):
     assert (profile.has_hold, profile.id_model_in_setup) == (True, True)
     assert profile.recall_holds is True                     # RS leaves it held (p. 48)
     assert profile.qs_registers is None                     # and a stored setup comes back only through RS
-    assert profile.trend_stamp == "unknown"                 # review I4: the reference (p. 67) never says where
-                                                            # a TrendPlot record's stamp sits on its sample grid
+    expected_stamp = "start" if profile is PROFILE_190_II_2CH else "unknown"
+    assert profile.trend_stamp == expected_stamp
 
 
 def test_190_cannot_be_added_to_the_instrument_registry(tmp_path):
-    """It is reached through a service slot or a named port, never added: its identity is not one the scan
-    or the adder offers, so a 190 on a COM port stays as it is."""
+    """The untested 4-channel Series II stays non-addable; the bench-verified 2-channel Series II is addable."""
     path = tmp_path / "instruments.json"
-    for model in ("fluke190", "fluke190-2ch"):
-        with pytest.raises(ValueError, match="choose from fluke123"):
-            add_instrument(model, "COM9", path=path)
+    with pytest.raises(ValueError, match="choose from fluke123"):
+        add_instrument("fluke190", "COM9", path=path)
     assert load_instruments(path) == [HANTEK]
+    added = add_instrument("fluke190-2ch", "COM9", path=path)
+    assert added == InstrumentConfig("fluke190-2ch", "fluke190-2ch", "COM9")
+    assert load_instruments(path) == [HANTEK, added]
 
 
 def test_a_scan_that_finds_a_190_reports_nothing():
-    """A 190 answering a scanned port is logged, not added: `MODELS[...].addable` is False for it, and the
-    scan only ever reports what it could add."""
-    port = FakeFluke190Port(channels=2)
+    """An untested 4-ch 190 answering a scanned port is left alone, while a bench-verified 2-ch 190-202 is found."""
+    four = FakeFluke190Port(channels=4)
 
-    def open_port(name, baud, *, timeout, write_timeout):
-        port.is_open, port.baudrate, port.timeout, port.write_timeout = True, baud, timeout, write_timeout
-        return port
+    def open_four(name, baud, *, timeout, write_timeout):
+        four.is_open, four.baudrate, four.timeout, four.write_timeout = True, baud, timeout, write_timeout
+        return four
 
-    assert scan(list_ports=lambda: ["COM9"], open_port=open_port) == []
-    assert port.log[0] == "ID"                                  # it was asked, and recognised as a 190
+    assert scan(list_ports=lambda: ["COM9"], open_port=open_four) == []
+    assert four.log[0] == "ID"
+
+    two = FakeFluke190Port(channels=2)
+
+    def open_two(name, baud, *, timeout, write_timeout):
+        two.is_open, two.baudrate, two.timeout, two.write_timeout = True, baud, timeout, write_timeout
+        return two
+
+    found = scan(list_ports=lambda: ["COM9"], open_port=open_two)
+    assert len(found) == 1 and found[0].model == "fluke190-2ch" and found[0].port == "COM9"
 
 
 # ---- every public method on a 190 ----------------------------------------------------------------------
@@ -160,6 +170,7 @@ def _public_calls(meter: FlukeScopeMeter, tmp_path: Path) -> list[tuple[str, obj
     `power_off`: GD switches the simulated meter off, so nothing after it could be read. It runs last, on a
     meter of its own, below."""
     inputs = "".join(meter.profile.inputs)
+    first_trend = next(iter(meter.profile.trend_trace))
     return [
         ("interface_version", meter.interface_version),
         ("status", meter.status),
@@ -170,7 +181,7 @@ def _public_calls(meter: FlukeScopeMeter, tmp_path: Path) -> list[tuple[str, obj
         ("readings_with_sources", meter.readings_with_sources),
         ("trend_active", meter.trend_active),
         ("capture", lambda: meter.capture(inputs)),
-        ("trend", lambda: meter.trend("A")),
+        ("trend", lambda: meter.trend(first_trend)),
         ("screenshot", meter.screenshot),
         ("save_screenshot", lambda: meter.save_screenshot(tmp_path / "screen")),
         ("setup", meter.setup),
@@ -224,17 +235,26 @@ def test_every_method_runs_on_190_profile(model, tmp_path, sim_time):
     _refusals_of(model, [("power_off", meter_for(model).power_off)], refused)
     # The refusals the profile itself decides, each naming what is missing rather than an index.
     assert "reads only its present setup" in refused["setup of a register"]
-    assert "not yet supported" in refused["settings"]
-    assert "TrendPlot is not on" in refused["trend"]
+    if model == "fluke190":
+        assert "not yet supported" in refused["settings"]
+        assert "TrendPlot is not on" in refused["trend"]
+    else:
+        assert "settings" not in refused                    # 2-ch 190-202 decodes its setup (setup_map_190)
+        assert refused["trend"].startswith("Fluke")         # QW 11 refused with ack 2 while TrendPlot is off
     # `TA` and `GD` are the meter's own refusals, not ours: the 190 reference documents both for the family
     # (pp. 18, 55) and the simulator has them on none of its table, so the bench may well answer them.
     # Either way they answer or refuse in words. `CM` is refused by this program, not the meter: Plan 5
     # excludes clear-memory for a Series II (review I3), so it never reaches the wire at all.
-    for name in ("force_trigger", "power_off"):
+    expected_meter_refusals = ("force_trigger", "power_off") if model == "fluke190" else ("power_off",)
+    for name in expected_meter_refusals:
         assert refused[name].startswith("Fluke"), f"{name}: {refused[name]}"
+    if model == "fluke190-2ch":
+        assert "force_trigger" not in refused               # TA verified on Fluke 190-202
     assert "clear-memory" in refused["clear_memory"]
-    assert set(refused) == {"setup of a register", "settings", "trend", "force_trigger", "clear_memory",
-                            "power_off"}
+    expected = {"setup of a register", "trend", "clear_memory", "power_off"}
+    if model == "fluke190":
+        expected |= {"settings", "force_trigger"}
+    assert set(refused) == expected
 
 
 # ---- the acquisition HOLD ------------------------------------------------------------------------------
@@ -394,8 +414,11 @@ def test_190_capture_takes_every_input_the_profile_has(sim_time):
 def test_190_readings_default_to_every_display_slot(sim_time):
     """A 190's slots all hold a reading, so `readings()` asks for all of them and never for a 123
     statistic that a Series II has none of."""
-    for model, fields in (("fluke190", PROFILE_190_II), ("fluke190-2ch", PROFILE_190_II_2CH)):
-        for mode in ("scope", "trend"):
+    for model, fields, modes in (
+        ("fluke190", PROFILE_190_II, ("scope", "trend")),
+        ("fluke190-2ch", PROFILE_190_II_2CH, ("scope", "trend_stopped")),
+    ):
+        for mode in modes:
             with meter_for(model, mode=mode) as meter:
                 assert set(meter.readings()) == set(fields.reading_fields)
                 assert "QS" not in port_of(meter).log    # no TrendPlot probe needed for a 190's readings
@@ -1223,7 +1246,8 @@ def test_190_log_snapshot_detects_setup_change(sim_time):
 
     with meter_for("fluke190-2ch") as meter:
         snap = FlukeSource(meter, "fluke190-2ch").snapshot()
-        assert list(snap) == ["setup sha256"] and "setup text" not in snap
+        assert snap["A range"] == "2 V/div" and snap["B range"] == "200 mV/div"
+        assert "setup sha256" not in snap and "setup text" not in snap
 
     with Fluke123(sim123.fake_link()) as meter:
         snap = FlukeSource(meter, "fluke123").snapshot()
@@ -1252,11 +1276,11 @@ def test_190_trend_export_columns(tmp_path):
     assert meta["stats"] == {}                                  # no statistic this profile provides
 
     two_ch = tmp_path / "2ch"
-    with meter_for("fluke190-2ch", mode="trend") as meter:
-        path = save_trend_log(meter, "AB", two_ch)
-        assert csv_rows(path)[0] == trend_header_190("AB", instrument="fluke190-2ch")
-        with pytest.raises(ValueError, match='channels must be "A", "B" or "AB", not'):
-            save_trend_log(meter, "ABC", two_ch)                # no input C to download
+    with meter_for("fluke190-2ch", mode="trend_stopped") as meter:
+        path = save_trend_log(meter, "R1R2R3R4", two_ch)
+        assert csv_rows(path)[0] == trend_header_190(("R1", "R2", "R3", "R4"), instrument="fluke190-2ch")
+        with pytest.raises(ValueError, match='channels must be "R1", "R2", "R3", "R4" or "R1R2R3R4", not'):
+            save_trend_log(meter, "ABC", two_ch)                # only R1-R4 trend records on 2-ch 190-II
 
     with meter_for("fluke190", mode="trend") as meter:
         subset = tmp_path / "ac"

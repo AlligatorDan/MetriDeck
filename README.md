@@ -2,7 +2,7 @@
 
 **Open-source Python bench automation suite for electronics test instrumentation** — unify bench oscilloscopes, **Fluke ScopeMeters (120 & 190C families)**, **OpenLCR impedance bridges (FNIRSI LC1020E)**, synchronized multi-instrument logging with cross-instrument correlation, waveform analysis, `pytest` board verification, and Excel reporting under one headless-first architecture (`GUI` + `CLI` + `Python API` + `pytest` + `--demo` / `--fake` simulator).
 
-- **Modern Windows 11 & Linux Fluke ScopeMeter control:** Drive **Fluke 123** and **Fluke 199C** ScopeMeters (plus protocol-compatible 124/125 and 192C/196C/215C/225C siblings) over optical serial without legacy Windows XP/7 FlukeView Forms — live readings, saved memory recall, TrendPlot downloads, screenshots, verified settings with automatic setup backups, and multi-instrument logging.
+- **Modern Windows 11 & Linux Fluke ScopeMeter control:** Drive **Fluke 123**, **Fluke 199C**, and **Fluke 190-202 (Series II)** ScopeMeters (plus protocol-compatible 124/125, 192C/196C/215C/225C, and 2-channel 190 Series II siblings) without legacy Windows XP/7 FlukeView Forms — live readings, saved memory recall, TrendPlot downloads, monochrome & full-color `FBRLE2D` screenshots, decoded settings, and multi-instrument logging.
 - **OpenLCR (FNIRSI LC1020E) automation:** Live digital readouts, automated 100 Hz–100 kHz impedance frequency sweeps with log-frequency charts, component batch PASS/FAIL logging, BMP screen dumps, and cross-instrument correlation triggers.
 - **Budget-scope automation & reporting:** Automate captures, deep-memory glitch/spectrum/jitter analysis, `pytest` pass/fail checks, optional Apache Parquet log export (`metrideck[parquet]`), and formatted `.xlsx` + CSV engineering reports instead of one-off vendor panels.
 - **Headless-first & cross-platform:** Zero-`PySide6` core (`metrideck` CLI, Python API, `pytest` plugin, Excel reports) with `platformdirs`, `send2trash`, and POSIX/Windows service locking — tested on Windows 11 and Linux CI.
@@ -16,10 +16,11 @@
 | **Hantek DSO2D15** (USB) | **Tested Hardware** | Firmware `3.0.0(230831.00)` (other DSO2000 models and firmware versions are untested) |
 | **Fluke 123** (Optical Serial) | **Tested Hardware** | Firmware `V02.04` (see [Fluke 123 ScopeMeter](#fluke-123-scopemeter)) |
 | **Fluke 199C** (Optical Serial) | **Tested Hardware** | Firmware `V08.04` (see [Fluke 199C](docs/hardware-notes.md#fluke-199c-scopemeter)) |
+| **Fluke 190-202** (`fluke190-2ch`, USB VCP) | **Tested Hardware** | Firmware `V11.46` — 2-ch waveforms (300 min/max, 3,000/10,000 16-bit normal/Full, 30,000 ScopeRecord), 4 configurable reading slots (`R1`–`R4`, 18 kinds), dedicated 4 mm DMM input (11 functions), 23 writable setup controls (direct AUTO exit, fast USB `PS`, BWL, 1-2-4 timebase, cursors), `RP` 100-frame replay, TrendPlot + recording guard, full-color `FBRLE2D` screenshots (see [Fluke 190-202](docs/hardware-notes.md#fluke-190-202-scopemeter-190-series-ii-2-channels)) |
 | **FNIRSI LC1020E (OpenLCR)** (USB-CDC) | **Tested Hardware** | Firmware `OpenLCR v1.0.0` (`115200 8N1 DTR=True`; sweeps, component batching, BMP screen capture) |
 | **Fluke 124 / 125** | **Protocol-Compatible / Untested** | Shares Fluke 120 serial protocol; explicitly marked protocol-compatible (not hardware-verified) |
 | **Fluke 192C / 196C / 215C / 225C** | **Protocol-Compatible / Untested** | Shares Fluke 190C serial protocol & TrendPlot guard; explicitly marked protocol-compatible (not hardware-verified) |
-| **Fluke 190 Series II** | **Protocol-Compatible / Untested** | Protocol support / `--fake` simulator only — unverified on physical hardware; excluded from physical instrument list (see [A simulated Fluke 190](#a-simulated-fluke-190)) |
+| **Fluke 190 Series II (4-ch `fluke190`)** | **Protocol-Compatible / Untested** | 4-channel protocol support / `--fake` simulator only — unverified on physical 4-channel hardware; excluded from physical instrument list (see [A simulated Fluke 190](#a-simulated-fluke-190)) |
 
 - **Platforms:** Python 3.10+ on Windows 11 (x64) and Linux (automated `--fake` CI across Windows and Linux runners).
 - **Status:** `v0.2.0` beta release · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [ADR 001: Meter Workspace Boundary](docs/adr/001-meter-workspace.md)
