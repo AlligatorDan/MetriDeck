@@ -677,7 +677,8 @@ class MainWindow(QMainWindow):
         dark = theme != "light"
         (apply_dark if dark else apply_light)(QApplication.instance())
         self.setStyleSheet(desk_stylesheet(dark))
-        for w in (self.capture_tab, self.analyse_tab, self.library_tab, self.desk_status):
+        for w in (self.capture_tab, self.log_tab, self.analyse_tab, self.report_tab,
+                  self.library_tab, self.desk_status):
             w.apply_theme(dark)
         self.instruments_page.apply_theme(dark)
         self.meters_page.apply_theme(dark)

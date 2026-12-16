@@ -990,6 +990,7 @@ class WaveformView(QWidget):
         self._style_readout_headers()
         self._compact_readout.setStyleSheet(f"color: {self._fg};")
         self._update_quick_stats()
+        self._sync_readout_height()
 
     def _style_channel_buttons(self) -> None:
         for ch, btn in self.channel_buttons.items():
@@ -1665,11 +1666,26 @@ class WaveformView(QWidget):
     def _sync_readout_height(self, *_a) -> None:
         if not self._readout_rows:
             return
-        h = self.readout.sizeHint().height()
+        self.readout.ensurePolished()
+        self._readout_grid.invalidate()
+        self._readout_grid.activate()
+        row_h = max(self.readout.fontMetrics().height(), QFontMetrics(self._readout_value_font).height())
+        sum_rows = sum(
+            max((w.sizeHint().height() for w in row if w is not None), default=row_h)
+            for row in self._readout_rows
+        )
+        n_rows = len(self._readout_rows)
+        min_rows_h = max(sum_rows, n_rows * row_h) + max(n_rows - 1, 0) * max(self._readout_grid.verticalSpacing(), 0)
+        h = max(self.readout.sizeHint().height(), min_rows_h) + 4
         hbar = self._readout_scroll.horizontalScrollBar()
         if hbar.maximum() > 0:
             h += hbar.sizeHint().height()
-        self._readout_scroll.setFixedHeight(h)
+        if h != self._readout_scroll.minimumHeight():
+            self._readout_scroll.setFixedHeight(h)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_readout_height()
 
     def _style_readout_headers(self) -> None:
         for ch, lbl in self._readout_headers.items():
@@ -1781,3 +1797,5 @@ class WaveformView(QWidget):
             dt_part = f"Δt {dt_s}" + (f" ({freq_s})" if freq_s != "–" else "")
             self._compact_readout.setText(f"{a_part}   {b_part}   {dt_part}")
             self._compact_readout.setToolTip(self.readout_text())
+        else:
+            self._sync_readout_height()

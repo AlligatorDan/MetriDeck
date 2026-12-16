@@ -24,6 +24,7 @@ from ..datalog.parquet import export_log_parquet, parquet_available
 from ..instruments.models import MODELS
 from .config import DeskConfig
 from .library import Library
+from .capture_tab import capture_style
 from .log_worker import LogWorker
 from .quantities import reading_label
 
@@ -165,20 +166,9 @@ class LogTab(QWidget):
         self.waveform_spin.setSpecialValueText(NO_WAVEFORM)
         self.waveform_spin.setToolTip("Capture a waveform every N rows, into the Library")
 
-        cadence = QGridLayout()
-        cadence.addWidget(QLabel("Every"), 0, 0)
-        cadence.addWidget(self.interval_spin, 0, 1)
-        cadence.addWidget(QLabel("Stop"), 1, 0)
-        cadence.addWidget(self.stop_combo, 1, 1)
-        cadence.addWidget(QLabel("for"), 2, 0)
-        cadence.addWidget(self.duration_spin, 2, 1)
-        cadence.addWidget(QLabel("or after"), 3, 0)
-        cadence.addWidget(self.rows_spin, 3, 1)
-        cadence.addWidget(QLabel("Waveforms"), 4, 0)
-        cadence.addWidget(self.waveform_spin, 4, 1)
-        cadence.setColumnStretch(1, 1)
-
         self.start_button = QPushButton("Start")
+        self.start_button.setMinimumWidth(84)
+        self.start_button.setStyleSheet(capture_style(True))
         self.start_button.clicked.connect(self._on_start)
         self.stop_button = QPushButton("Stop")
         self.stop_button.clicked.connect(self._on_stop)
@@ -189,14 +179,33 @@ class LogTab(QWidget):
         self.load_preset_button.clicked.connect(self._load_preset)
         self.stop_combo.currentIndexChanged.connect(self._paint_stop_fields)
 
-        controls = QHBoxLayout()
-        controls.addWidget(QLabel("Name"))
-        controls.addWidget(self.name_edit, 1)
-        controls.addWidget(self.save_preset_button)
-        controls.addWidget(self.load_preset_button)
-        controls.addLayout(cadence)
-        controls.addWidget(self.start_button)
-        controls.addWidget(self.stop_button)
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(6)
+        top_bar.addWidget(QLabel("Name"))
+        top_bar.addWidget(self.name_edit, 1)
+        top_bar.addWidget(self.save_preset_button)
+        top_bar.addWidget(self.load_preset_button)
+        top_bar.addWidget(self.start_button)
+        top_bar.addWidget(self.stop_button)
+
+        schedule_row = QHBoxLayout()
+        schedule_row.setSpacing(8)
+        schedule_row.addWidget(QLabel("Every"))
+        schedule_row.addWidget(self.interval_spin)
+        schedule_row.addWidget(QLabel("Stop"))
+        schedule_row.addWidget(self.stop_combo)
+        schedule_row.addWidget(QLabel("for"))
+        schedule_row.addWidget(self.duration_spin)
+        schedule_row.addWidget(QLabel("or after"))
+        schedule_row.addWidget(self.rows_spin)
+        schedule_row.addWidget(QLabel("Waveforms"))
+        schedule_row.addWidget(self.waveform_spin)
+        schedule_row.addStretch(1)
+
+        controls = QVBoxLayout()
+        controls.setSpacing(6)
+        controls.addLayout(top_bar)
+        controls.addLayout(schedule_row)
 
         # ---- cross-instrument correlation triggers (P2.4) ----------------------------------------------
         self.triggers_box = QGroupBox("Correlation triggers (optional)")
@@ -251,6 +260,9 @@ class LogTab(QWidget):
         )
         self.export_parquet_button.clicked.connect(self._on_export_parquet)
         self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(("Time", "Readings"))
+        self.table.setShowGrid(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -265,6 +277,8 @@ class LogTab(QWidget):
         status.addWidget(self.export_parquet_button)
 
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
         lay.addLayout(controls)
         lay.addWidget(self.picker_box)
         lay.addWidget(self.triggers_box)
@@ -275,6 +289,9 @@ class LogTab(QWidget):
         self.use_worker(worker)                       # before any painting: that asks if a log is running
         self._paint_stop_fields()
         self._paint_running()
+
+    def apply_theme(self, dark: bool) -> None:
+        self.start_button.setStyleSheet(capture_style(dark))
 
     def use_worker(self, worker) -> None:
         """Listen to a log worker - this one, or another one in its place. Connections are made here and

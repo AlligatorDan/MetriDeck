@@ -34,6 +34,21 @@ Phase 2 of the [roadmap](metrideck-strategic-roadmap.md) (P2.1–P2.4), built on
   - In the panel: **Scan** and **Recall & capture**. It asks first and backs up the meter's setup. It captures live under the recalled setup, and only the inputs that setup has on.
 - `metrideck --demo` adds a simulated Fluke 199C and OpenLCR beside the Hantek and the Fluke 123.
 
+**Fluke 190-202 (2-channel Series II, hardware-verified on `V11.46`)**
+
+- Full remote setup decode and control (`setup_map_190.py`) covering channel A/B ranges, position, coupling, bandwidth, probe, timebase, trigger type/position/source/level/slope/mode, acquisition depth, display mode, and cursors.
+- Sample-size / acquisition depth switcher (**Depth** dropdown in the panel and `metrideck fluke samples` on the CLI): `300 pts (Glitch detect)`, `3k / 10k pts (Normal 16-bit)`, and `3k / 10k pts (Smooth 16-bit)`.
+- Continuous **Live** waveform streaming (`L` shortcut) with **Save current frame** and cached `QS` setup reuse (~1.8 s/frame dual-channel on `COM3`).
+- Dedicated 4 mm **DMM** input plumbed into the Meters watch deck, `MetersPage`, and `FlukePanel` Meter view (all 11 functions, Relative mode, and current clamp probes), with automatic return to Scope mode when selecting `R1`–`R4`.
+- Scope replay and cursor control via CLI and Python API.
+
+**Waveforms redesign (Scope-First Canvas)**
+
+- Replaced the Waveforms left sidebar with a compact horizontal top instrument pill strip (`All instruments`, live status dots per scope, cross-tab meter jumps `↗`, and `+ Add instrument…`).
+- Moved scope controls into a collapsible right-hand inspector (**Hide controls** / **Show controls**) with elevated channel-accent cards (`CH1`–`CH4`, `Generator`) and a modern dark/light theme stylesheet (`desk_stylesheet`).
+- Added a colored per-channel quick-stats bar (`Vpp · V rms · Freq`) and elevated rounded footer card to `WaveformView`, plus rounded lane cards and a compact **Capture all** header in `BenchView`.
+- Unified Fluke 190-202 controls with Hantek's channel/trigger card layout (`A`, `B` with `Bandwidth`, and `Timebase and trigger` with `Trigger mode` shown immediately at startup) and replaced spreadsheet-style readings/settings tables with borderless option-pill cards.
+
 **OpenLCR (FNIRSI LC1020E)**
 
 - A USB-CDC driver reached through the MetriDeck service, and a simulated `FakeLCR`.
@@ -81,6 +96,8 @@ Phase 2 of the [roadmap](metrideck-strategic-roadmap.md) (P2.1–P2.4), built on
 
 ### Verified on the bench
 
+The Fluke 190-202 (firmware `V11.46`, COM3) was verified on hardware across capture, remote setup writes, depth switching, Live streaming, replay/cursors, and dedicated 4 mm DMM readings.
+
 The Fluke 199C (firmware `V08.04`, COM6) was checked through the desktop app on 2026-12-14. Details are in the [hardware notes](hardware-notes.md#bench-run-2026-12-14-desktop-app).
 
 - **Reading change with AUTO off:** R1 to A · Hz. It was written, read back and shown.
@@ -101,7 +118,7 @@ The Fluke 199C (firmware `V08.04`, COM6) was checked through the desktop app on 
 - **Not yet in this release:** a keypress or footswitch trigger for component batches. Use **Record Part**, **Auto-Stab** or `lcr batch --manual`.
 - **Untested models:**
   - The Fluke 124/125 and 192C/196C/215C/225C are protocol-compatible only.
-  - The Fluke 190 Series II runs on the simulator only.
+  - The 4-channel Fluke 190 Series II (`fluke190`) runs on the simulator only; the 2-channel `fluke190-2ch` (`190-202`, `V11.46`) is hardware-verified.
   - The Fluke 123's setup recall (`RS`) has no hardware test.
 
 For releases up to `v0.2.0`, see the GitHub release pages. [`beta-release-notes.md`](beta-release-notes.md) is the FreeScope 0.1.0 Windows beta draft.

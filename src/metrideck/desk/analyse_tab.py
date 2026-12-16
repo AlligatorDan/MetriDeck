@@ -19,6 +19,7 @@ import copy
 
 from . import analyses, colours, math_channels as mc
 from . import quantities as qty
+from .capture_tab import capture_style
 from .library import CaptureRecord, Library, MathChangedError, reload, reload_verified, sidecar_absent, sidecar_current
 from .listing import CaptureLister
 from .math_keeper import ask_remove, confirm_removal, stored_count
@@ -156,6 +157,8 @@ class AnalyseTab(QWidget):
         measurements = QLabel("Frequency, period, peak-to-peak, minimum, maximum, mean, RMS, duty cycle and "
                               "rise time of the channel, from the captured samples.")
         measurements.setWordWrap(True)
+        measurements.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        measurements.setContentsMargins(8, 10, 8, 8)
         pages = {"measurements": (measurements, "Measurements"), "stats": (self._stats_page(), "Statistics"),
                  "events": (self._events_page(), "Find events"), "spectrum": (self._spectrum_page(), "Spectrum")}
         for tool in TAB_TOOLS:
@@ -178,6 +181,8 @@ class AnalyseTab(QWidget):
         self.table = QTableWidget()
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setShowGrid(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
         self.table.verticalHeader().hide()
         self.table.cellClicked.connect(self._on_cell)
         self.table.currentCellChanged.connect(lambda row, col, _old_row, _old_col: self._on_cell(row, col))
@@ -976,6 +981,7 @@ class AnalyseTab(QWidget):
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
         self.view.apply_theme(dark)
+        self.run_button.setStyleSheet(capture_style(dark))
         self.message_label.setStyleSheet(colours.style("red", dark))
         for i in range(self.channel_combo.count()):
             self.channel_combo.setItemIcon(i, self._icon(self.channel_combo.itemData(i)))

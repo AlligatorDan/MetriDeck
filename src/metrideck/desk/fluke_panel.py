@@ -738,7 +738,7 @@ class FlukePanel(QWidget):
         container = QWidget()
         container.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         outer = QVBoxLayout(container)
-        outer.setContentsMargins(0, 6, 0, 0)
+        outer.setContentsMargins(2, 6, 2, 10)
         outer.setSpacing(10)
 
         self._dmm_bar: QWidget | None = None

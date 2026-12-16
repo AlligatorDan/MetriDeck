@@ -11,9 +11,10 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-                               QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
+from . import colours
 from .config import DeskConfig
 from .library import CaptureRecord, Library, display_group, group_mark, is_log_group
 from .listing import CaptureLister
@@ -267,6 +268,9 @@ class LibraryTab(QWidget):
         self.captures_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.captures_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.captures_table.setEditTriggers(QAbstractItemView.EditKeyPressed)          # F2 renames
+        self.captures_table.setShowGrid(False)
+        self.captures_table.setMinimumHeight(100)
+        self.captures_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.captures_table.horizontalHeader().setStretchLastSection(True)
         self.captures_table.verticalHeader().hide()
         self.captures_table.setSortingEnabled(True)
@@ -281,6 +285,9 @@ class LibraryTab(QWidget):
         self.reports_table.setHorizontalHeaderLabels(("Time", "Name"))
         self.reports_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.reports_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.reports_table.setShowGrid(False)
+        self.reports_table.setMinimumHeight(70)
+        self.reports_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.reports_table.horizontalHeader().setStretchLastSection(True)
         self.reports_table.verticalHeader().hide()
         self.reports_table.cellDoubleClicked.connect(self._open_report)
@@ -291,6 +298,9 @@ class LibraryTab(QWidget):
         self.logs_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.logs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.logs_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.logs_table.setShowGrid(False)
+        self.logs_table.setMinimumHeight(70)
+        self.logs_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.logs_table.horizontalHeader().setStretchLastSection(True)
         self.logs_table.verticalHeader().hide()
         self.logs_table.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -315,6 +325,8 @@ class LibraryTab(QWidget):
         self.folders_button.clicked.connect(self._on_folders)
         self.folders_label = QLabel()
         self.folders_label.setWordWrap(True)
+        self.folders_label.setMinimumHeight(20)
+        self.folders_label.setStyleSheet(f"color: {colours.muted(self._dark)}; font-size: 8.5pt;")
 
         buttons = QHBoxLayout()
         for b in (self.analyse_button, self.report_button, self.show_button, self.delete_button):
@@ -330,6 +342,8 @@ class LibraryTab(QWidget):
         top.addWidget(QLabel("Captures (double-click to analyse, F2 to rename, right-click for more)"), 1)
         top.addWidget(self.filter_edit)
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
         lay.addLayout(top)
         lay.addWidget(self.empty_label)
         lay.addWidget(self.captures_table, 3)
@@ -354,6 +368,7 @@ class LibraryTab(QWidget):
     def apply_theme(self, dark: bool) -> None:
         """The channel swatches in the theme's trace colours."""
         self._dark = dark
+        self.folders_label.setStyleSheet(f"color: {colours.muted(dark)}; font-size: 8.5pt;")
         t = self.captures_table
         for r in range(t.rowCount()):
             it = t.item(r, CHANNELS_COL)

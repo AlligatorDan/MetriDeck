@@ -167,23 +167,60 @@ QPushButton:disabled {{
     background-color: {recessed};
     border-color: {border_subtle};
 }}
-QLineEdit, QComboBox {{
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     background-color: {recessed};
     color: {fg};
     border: 1px solid {border};
     border-radius: 4px;
     padding: 3px 5px;
 }}
-QLineEdit:focus, QComboBox:focus {{
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
     border-color: {accent};
 }}
 QComboBox::drop-down {{
     border: none;
     width: 18px;
 }}
+QTableWidget, QTableView, QListWidget, QPlainTextEdit {{
+    background-color: {recessed};
+    color: {fg};
+    border: 1px solid {border};
+    border-radius: 6px;
+    gridline-color: {border_subtle};
+    outline: none;
+}}
+QTableWidget::item, QTableView::item {{
+    padding: 3px 6px;
+    border-bottom: 1px solid {border_subtle};
+}}
+QTableWidget::item:selected, QTableView::item:selected, QListWidget::item:selected {{
+    background-color: {btn_hover};
+    color: {fg};
+}}
+QListWidget::item {{
+    padding: 3px 6px;
+    border-radius: 3px;
+}}
+QHeaderView {{
+    background-color: {surface};
+}}
+QHeaderView::section {{
+    background-color: {surface};
+    color: {muted};
+    border: none;
+    border-bottom: 1px solid {border};
+    border-right: 1px solid {border_subtle};
+    padding: 4px 8px;
+    font-weight: 600;
+    font-size: 8.5pt;
+}}
+QHeaderView::section:last {{
+    border-right: none;
+}}
 QTableWidget#flukeKVTable {{
     background: transparent;
     border: none;
+    border-radius: 0px;
     gridline-color: transparent;
     outline: none;
 }}

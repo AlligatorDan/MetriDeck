@@ -1,8 +1,8 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
-> **Purpose:** Authoritative product scope, rename plan, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck` (renaming from `AlligatorDan/FreeScope`).
-> **Current Baseline:** `v0.1.0` (MIT, Python 3.10+, optional PySide6 `[gui]` and `[plot]` extras, background service, CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
-> **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`) on Windows 11 (x64).
+> **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
+> **Current Baseline:** `v0.2.0` + Phase 2 complete on `main` (ready to tag `v0.2.1`; MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, and `[parquet]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR`) on Windows 11 (x64).
 
 ---
 
@@ -40,10 +40,11 @@ Every PR or feature implementation must enforce these nine rules:
    * Python API (`Scope` / `Instrument` / `WorkflowRunner`, with `preserved()` rollback where applicable)
    * `pytest` plugin (`pytest11` entry point)
    * Deterministic `--fake` / `--demo` simulator
-2. **No UI Tab Duplication (Decision Gate Required):** MetriDeck currently exposes Fluke 123/199C inside **Capture** and **Log**. Before coding a **Meter** tab, resolve the UI boundary in `docs/adr/001-meter-workspace.md` using one of two models:
-   * *Option A (Device-Adaptive Capture):* **Capture** dynamically adapts its view to the selected instrument (Scope view vs. Meter/LCR sweep view).
-   * *Option B (Data-Model Split):* Split top-level acquisition into **Waveforms** (scopes) and **Meters** (DMMs, ScopeMeters, LCR sweeps), both feeding one shared **Log**, **Library**, and **Report** pipeline.
-   * *Forbidden:* Duplicating Fluke controls across both a **Capture** tab and a **Meter** tab.
+2. **No UI Tab Duplication (Locked by ADR 001):** Resolved in [`docs/adr/001-meter-workspace.md`](adr/001-meter-workspace.md) as **Option B (Data-Model Split)**:
+   * **Waveforms** holds bench oscilloscopes (and borrows a ScopeMeter's single live panel on demand for waveform captures) using the Scope-First Canvas layout (top instrument pill strip, wide waveform canvas, collapsible right-hand inspector).
+   * **Meters** holds the live watch deck, Fluke ScopeMeters (including dedicated 4 mm DMM mode on `190-2ch`), and OpenLCR sweeps/batches.
+   * Both feed one shared **Log**, **Analyse**, **Library**, and **Report** pipeline.
+   * *Forbidden:* Duplicating a meter's panel or worker across both tabs.
 3. **5-Archetype Hardware Contract:** Validate the driver layer across five distinct hardware archetypes before accepting broad community profiles:
    1. USB / LAN Bench Oscilloscope (Hantek DSO2D15 -> Siglent HD / Rigol DHO LAN SCPI)
    2. Optical-Serial Handheld ScopeMeter (Fluke 120 / 190C series)
@@ -72,9 +73,9 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-## 3. Precursor — Phase 0: Atomic Rename Plan (`FreeScope` -> `MetriDeck`)
+## 3. Precursor — Phase 0: Atomic Rename Plan (`FreeScope` -> `MetriDeck`) — ✅ Completed
 
-**Objective:** Complete the entire repository, Python package, CLI, runtime path, and PyPI claim in **one dedicated branch/PR** before Phase 1/2 work begins.
+**Status:** Complete on `main` (tagged `v0.2.0`). Retained below as a record of rename invariants (including never reusing the `FreeScope` repo name on GitHub and maintaining zero legacy compatibility shims).
 
 ### Hard Guardrails for Phase 0
 * **PyPI Pre-Flight Check (Human/Maintainer):** Verify `https://pypi.org/simple/metrideck/` returns `404 Not Found` before starting.
@@ -120,8 +121,8 @@ Every PR or feature implementation must enforce these nine rules:
 
 ## 4. Phased Execution Roadmap
 
-### Phase 1: Beta Readiness, Packaging & Positioning (`v0.2.0`)
-**Objective:** Drop "time to first demo" under 30 seconds, complete cross-platform cleanup, and lock down the Meter UI boundary.
+### Phase 1: Beta Readiness, Packaging & Positioning (`v0.2.0`) — ✅ Completed
+**Status:** Complete and tagged `v0.2.0` (Windows + Linux CI, release pipeline, README + demo GIF, `send2trash`/POSIX locking cleanup, and `docs/adr/001-meter-workspace.md` merged).
 
 * **[P1.1] README & Positioning Rewrite**
   * Replace the single-model Hantek opening with unified multi-instrument bench automation + modern Windows 11 Fluke ScopeMeter alternative framing.
@@ -139,8 +140,8 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 2: Unified Meter Workspace, Fluke Expansion & OpenLCR (`v0.2.x`)
-**Objective:** Differentiate MetriDeck from pure scope viewers by shipping workflow-specific meter logging, Fluke family coverage, and LCR sweep/batch workflows.
+### Phase 2: Unified Meter Workspace, Fluke Expansion & OpenLCR (`v0.2.x`) — ✅ Completed (Ready to Tag `v0.2.1`)
+**Status:** Complete on `main` (`56f766c`, `19b8586`, `d96336e`, `48fce02`), including full hardware-verified **Fluke 190-202 (`V11.46`)** integration (remote setup, Live streaming, Depth switcher, Replay, Cursors, dedicated 4 mm DMM input in Meters) and the **Scope-First Waveforms redesign** with Hantek-matched option-pill controls. See [`docs/release-notes.md`](release-notes.md) for full details.
 
 * **[P2.1] Meter Workspace & Synchronized Logging**
   * Live high-visibility digital readout panel with native units, range/mode indicators, and live min/max/avg trend strips.
@@ -160,7 +161,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 3A: Multi-Vendor SCPI Drivers, Storage & Importers (`v0.3.0`)
+### Phase 3A: Multi-Vendor SCPI Drivers, Storage & Importers (`v0.3.0`) — 🔜 Next Up
 **Objective:** Eliminate single-scope + Zadig WinUSB lock-in, extend the existing multi-instrument service (`service/slots.py`) to mainstream SCPI instruments, and unlock large captures and external waveform evaluation.
 
 * **[P3.1] Plugin & Declarative Profile Driver Layer**

@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
 from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
+from .capture_tab import capture_style
 from .config import DeskConfig
 from .library import LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark, safe_name
 from .listing import CaptureLister
@@ -104,6 +105,7 @@ class ReportTab(QWidget):
         self.name_edit.textChanged.connect(self._name_edited)     # my own changes are signal-blocked
         self.name_edit.textChanged.connect(self._update_buttons)
         self.export_button = QPushButton("Export")
+        self.export_button.setStyleSheet(capture_style(True))
         self.export_button.setToolTip("Write the report folder (Ctrl+E)")
         self.export_button.clicked.connect(self._on_export)
         self.open_button = QPushButton("Open in Excel")
@@ -146,11 +148,16 @@ class ReportTab(QWidget):
         right.addWidget(self.status_label)
         right.addStretch(1)
         lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(10)
         lay.addLayout(left, 3)
         lay.addLayout(right, 2)
         self._set_files(None)
         self._update_buttons()
         self.refresh()
+
+    def apply_theme(self, dark: bool) -> None:
+        self.export_button.setStyleSheet(capture_style(dark))
 
     # ---- captures ------------------------------------------------------------------------------
     def refresh(self, precheck=None) -> None:
