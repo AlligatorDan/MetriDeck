@@ -45,6 +45,7 @@ dependencies = [
     "platformdirs",
     "send2trash",
     "xlsxwriter",
+    "PyYAML>=6.0",
 ]
 
 [project.urls]
@@ -72,6 +73,7 @@ metrideck = "metrideck.pytest_plugin"
 
 [tool.setuptools.package-data]
 "metrideck.desk" = ["*.ico", "*.html"]
+"metrideck.drivers" = ["profiles/*.yaml"]
 "metrideck.instruments.fluke" = ["sim_data/123/*", "sim_data/199c/*", "sim_data/190-2ch/*"]
 
 [tool.setuptools.packages.find]

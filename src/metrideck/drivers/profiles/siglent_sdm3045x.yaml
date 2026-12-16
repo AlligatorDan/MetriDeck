@@ -1,0 +1,57 @@
+format: 1
+id: siglent-sdm3045x
+display_name: Siglent SDM3045X (DMM)
+archetype: scalar_meter
+connection: tcp
+default_port: 5025
+idn_match: "(?i)Siglent.*SDM30(45|55|65)"
+tested_firmware: null
+pacing_ms: 30
+readings: ["primary"]
+notes: >
+  LAN SCPI bench multimeter (dialect compatible with SDM3045X, SDM3055, and SDM3065X).
+  Protocol-compatible (not yet hardware-verified). Defaults to reading the active measurement
+  (READ?) so polling/logging never cycles meter relays across functions.
+
+functions:
+  VDC: "CONF:VOLT:DC"
+  VAC: "CONF:VOLT:AC"
+  IDC: "CONF:CURR:DC"
+  RES: "CONF:RES"
+  FREQ: "CONF:FREQ"
+
+commands:
+  identify:
+    query: "*IDN?"
+  set_function:
+    write: "{cmd}"
+    settle_ms: 100
+  read_primary:
+    query: "READ?"
+    unit: ""
+    overload_pattern: "^\\s*(?:OL|OVLD)"
+  read_vdc:
+    query: "MEAS:VOLT:DC?"
+    unit: "V"
+    mode: "V DC"
+    overload_pattern: "^\\s*(?:OL|OVLD)"
+  read_vac:
+    query: "MEAS:VOLT:AC?"
+    unit: "V"
+    mode: "V AC"
+    overload_pattern: "^\\s*(?:OL|OVLD)"
+  read_idc:
+    query: "MEAS:CURR:DC?"
+    unit: "A"
+    mode: "A DC"
+    overload_pattern: "^\\s*(?:OL|OVLD)"
+  read_res:
+    query: "MEAS:RES?"
+    unit: "Ω"
+    mode: "Ohms"
+    overload_pattern: "^\\s*(?:OL|OVLD)"
+  read_freq:
+    query: "MEAS:FREQ?"
+    unit: "Hz"
+    mode: "Hz"
+    overload_pattern: "^\\s*(?:OL|OVLD)"

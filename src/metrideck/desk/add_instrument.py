@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QGridLayout, QHBoxLayout, QLa
 
 from ..errors import DsoError
 from ..instruments import registry
-from ..instruments.models import MODELS
+from ..instruments.models import all_models, get_model
 from ..instruments.registry import HANTEK, Found, InstrumentConfig, load_instruments
 from ..service import launch
 from ..service.client import RemoteTransport
@@ -109,12 +109,14 @@ class AddInstrumentDialog(QDialog):
         # that wait (a job can hold the list's lock for a minute) would be the GUI freezing. See the top.
 
         self.model_combo = QComboBox()
-        for model in MODELS.values():
+        for model in all_models().values():
             if model.addable:
                 self.model_combo.addItem(model.display_name, model.id)
+        self._port_label = QLabel("Port")
         self.port_combo = QComboBox()
         self.port_combo.setEditable(True)
         self.port_combo.setToolTip("A COM port that no other instrument is using")
+        self.model_combo.currentIndexChanged.connect(self._on_model_changed)
 
         self.scan_button = QPushButton("Scan")
         self.scan_button.clicked.connect(self._on_scan)
@@ -138,7 +140,7 @@ class AddInstrumentDialog(QDialog):
         form = QGridLayout()
         form.addWidget(QLabel("Model"), 0, 0)
         form.addWidget(self.model_combo, 0, 1)
-        form.addWidget(QLabel("Port"), 1, 0)
+        form.addWidget(self._port_label, 1, 0)
         form.addWidget(self.port_combo, 1, 1)
         buttons = QHBoxLayout()
         buttons.addWidget(self.add_button)
@@ -160,6 +162,7 @@ class AddInstrumentDialog(QDialog):
         self.setMinimumWidth(460)
 
         self.set_demo(demo)
+        self._on_model_changed()
         self.refresh()
 
     # ---- what may be asked ----------------------------------------------------------------------------
@@ -206,6 +209,28 @@ class AddInstrumentDialog(QDialog):
         return None if item is None else item.data(Qt.UserRole)
 
     # ---- filling the form ------------------------------------------------------------------------------
+    @Slot()
+    def _on_model_changed(self) -> None:
+        model_id = self.model_combo.currentData()
+        desc = get_model(model_id) if isinstance(model_id, str) else None
+        conn = desc.connection if desc is not None else "serial"
+        le = self.port_combo.lineEdit()
+        if conn == "tcp":
+            self._port_label.setText("Address")
+            self.port_combo.setToolTip("TCP/IP address (e.g. tcp://192.168.1.50:5025 or 192.168.1.50:5025)")
+            if le is not None:
+                le.setPlaceholderText("tcp://192.168.1.50:5025")
+        elif conn == "visa":
+            self._port_label.setText("Resource")
+            self.port_combo.setToolTip("VISA resource string (e.g. TCPIP0::192.168.1.50::INSTR)")
+            if le is not None:
+                le.setPlaceholderText("TCPIP0::192.168.1.50::INSTR")
+        else:
+            self._port_label.setText("Port")
+            self.port_combo.setToolTip("A COM port that no other instrument is using")
+            if le is not None:
+                le.setPlaceholderText("COM6")
+
     def _fill_ports(self, configured: list[InstrumentConfig]) -> None:
         taken = {registry.normalize_port(c.port) for c in configured if c.port}
         ports = list(dict.fromkeys(registry.normalize_port(port)
@@ -230,8 +255,10 @@ class AddInstrumentDialog(QDialog):
         self.configured_list.blockSignals(True)
         self.configured_list.clear()
         for config in configured:
-            name = MODELS[config.model].display_name
-            item = QListWidgetItem(f"{name} (built in)" if config.id == HANTEK.id else f"{name} · {config.port}")
+            desc = get_model(config.model)
+            name = desc.display_name if desc is not None else config.model
+            ep = config.endpoint
+            item = QListWidgetItem(f"{name} (built in)" if config.id == HANTEK.id else f"{name} · {ep}")
             item.setData(Qt.UserRole, config.id)
             self.configured_list.addItem(item)
         self.configured_list.blockSignals(False)
@@ -247,8 +274,9 @@ class AddInstrumentDialog(QDialog):
         if row >= 0:
             self.model_combo.setCurrentIndex(row)
         self.port_combo.setCurrentText(found.port)
-        self.result_label.setText(f"{MODELS[found.model].display_name} on {found.port}: "
-                                  "press Add to use it, or Scan again")
+        desc = get_model(found.model)
+        name = desc.display_name if desc is not None else found.model
+        self.result_label.setText(f"{name} on {found.port}: press Add to use it, or Scan again")
 
     # ---- the jobs, off the GUI thread -------------------------------------------------------------------
     @Slot()
@@ -272,7 +300,9 @@ class AddInstrumentDialog(QDialog):
             self.scan_status.setText("Nothing else answered. Nothing was changed.")
         else:
             for item in found:
-                row = QListWidgetItem(f"{MODELS[item.model].display_name} on {item.port} — {item.identity}")
+                desc = get_model(item.model)
+                name = desc.display_name if desc is not None else item.model
+                row = QListWidgetItem(f"{name} on {item.port} — {item.identity}")
                 row.setData(Qt.UserRole, item)
                 self.results.addItem(row)
             self.scan_status.setText(f"Found {len(found)}. Double-click one to fill the form, then Add.")
@@ -282,20 +312,28 @@ class AddInstrumentDialog(QDialog):
     def _on_add(self) -> None:
         if self._busy:
             return
-        model, port = self.model_combo.currentData(), self.port_combo.currentText().strip()
-        if not port:
-            self._refuse("Not added: choose or type the COM port the meter is on.")
+        model, target = self.model_combo.currentData(), self.port_combo.currentText().strip()
+        desc = get_model(model) if isinstance(model, str) else None
+        if not target:
+            if desc is not None and desc.connection in ("tcp", "visa"):
+                self._refuse("Not added: type the network or VISA address for the instrument.")
+            else:
+                self._refuse("Not added: choose or type the COM port the meter is on.")
             return
-        task = _ChangeTask(lambda: AddInstrumentDialog._added(model, port))   # pins no dialog in _IN_FLIGHT
+        task = _ChangeTask(lambda: AddInstrumentDialog._added(model, target))   # pins no dialog in _IN_FLIGHT
         task.reports.done.connect(self._on_change_done)
         self._change = task
         self._start(task)
 
     @staticmethod
-    def _added(model: str, port: str) -> str:
-        config = registry.add_instrument(model, port)   # waits for the list's lock, which a scan holds
-        name = MODELS[config.model].display_name
-        return f"Added {name} on {config.port}. {tell_service()}"
+    def _added(model: str, target: str) -> str:
+        desc = get_model(model)
+        if desc is not None and desc.connection in ("tcp", "visa"):
+            config = registry.add_instrument(model, address=target)
+        else:
+            config = registry.add_instrument(model, target)   # waits for the list's lock, which a scan holds
+        name = desc.display_name if desc is not None else config.model
+        return f"Added {name} on {config.endpoint}. {tell_service()}"
 
     @Slot()
     def _on_remove(self) -> None:
@@ -311,7 +349,8 @@ class AddInstrumentDialog(QDialog):
     def _removed(ident: str) -> str:
         config = next((c for c in load_instruments() if c.id == ident), None)
         registry.remove_instrument(ident)
-        name = MODELS[config.model].display_name if config is not None else ident
+        desc = get_model(config.model) if config is not None else None
+        name = desc.display_name if desc is not None else ident
         return f"Removed {name}. {tell_service()}"
 
     def _start(self, task: QRunnable) -> None:

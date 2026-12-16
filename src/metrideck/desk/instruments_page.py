@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..instruments.fluke.profiles import PROFILES
-from ..instruments.models import MODELS
+from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
 from . import colours
 from .add_instrument import AddInstrumentDialog
@@ -148,9 +148,10 @@ class InstrumentList(QFrame):
         scope_meter_ids: set[str] = set()
         for config in items:
             if config.id != HANTEK.id:
-                desc = MODELS.get(config.model)
+                desc = get_model(config.model)
                 label = desc.display_name if desc is not None else config.model
-                wanted[config.id] = f"{label} · {config.port}" if config.port else label
+                ep = config.endpoint
+                wanted[config.id] = f"{label} · {ep}" if ep else label
                 if InstrumentsPage._is_meter(config.model):
                     meter_ids.add(config.id)
                     if config.model in PROFILES:
@@ -530,7 +531,10 @@ class InstrumentsPage(QWidget):
     def display_name(self, ident: str) -> str:
         """What an instrument is called in a sentence: "Fluke 123", not its id or its port."""
         config = self._configs.get(ident)
-        return MODELS[config.model].display_name if config is not None else ident
+        if config is None:
+            return ident
+        desc = get_model(config.model)
+        return desc.display_name if desc is not None else config.model
 
     def capture_in_progress(self) -> bool:
         """A meter is mid-transfer or mid-save: the window asks before it closes."""
@@ -571,10 +575,14 @@ class InstrumentsPage(QWidget):
             if ident == HANTEK.id or not isinstance(slot, dict) or slot.get("retiring"):
                 continue
             model = slot.get("model")
-            if not isinstance(model, str) or model not in MODELS or not self._is_meter(model):
+            desc = get_model(model) if isinstance(model, str) else None
+            if not isinstance(model, str) or desc is None or not self._is_meter(model):
                 continue
             port = slot.get("port")
-            found.append(InstrumentConfig(ident, model, normalize_port(port) if isinstance(port, str) else None))
+            if desc.connection in ("tcp", "visa"):
+                found.append(InstrumentConfig(ident, model, port=None, address=port if isinstance(port, str) else None))
+            else:
+                found.append(InstrumentConfig(ident, model, normalize_port(port) if isinstance(port, str) else None))
         return found
 
     def set_demo(self, demo: bool) -> None:
@@ -642,8 +650,13 @@ class InstrumentsPage(QWidget):
 
     @staticmethod
     def _is_meter(model: str) -> bool:
-        return model in PROFILES or model == "openlcr" or (
-            model in MODELS and MODELS[model].connection == "serial"
+        if model in PROFILES or model == "openlcr":
+            return True
+        desc = get_model(model)
+        if desc is None:
+            return False
+        return desc.connection == "serial" or bool(
+            desc.capabilities & {"scalar_meter", "power_stimulus", "electronic_load"}
         )
 
     def _on_record_changed(self, rec) -> None:
@@ -765,9 +778,10 @@ class InstrumentsPage(QWidget):
             if not isinstance(slot, dict) or slot.get("retiring"):
                 return True
             slot_port = slot.get("port")
-            if isinstance(slot_port, str):
+            desc = get_model(config.model)
+            if isinstance(slot_port, str) and (desc is None or desc.connection == "serial"):
                 slot_port = normalize_port(slot_port)
-            if (config.model, config.port) != (slot.get("model"), slot_port):
+            if (config.model, config.endpoint) != (slot.get("model"), slot_port):
                 return True
         for ident, slot in instruments.items():
             if (ident != HANTEK.id and isinstance(slot, dict)

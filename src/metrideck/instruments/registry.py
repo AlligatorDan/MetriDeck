@@ -9,7 +9,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +17,9 @@ import platformdirs
 
 from ..errors import DsoError
 from ..service.endpoint import file_lock, instance_lock, process_alive, read_endpoint, service_dir
+from ..transport import format_tcp_address, parse_tcp_address
 from .fluke.profiles import PROFILES
-from .models import MODELS
+from .models import MODELS, all_models
 
 log = logging.getLogger(__name__)
 
@@ -49,11 +50,37 @@ class RegistryLocked(DsoError):
     """The registry's lock stayed taken for as long as the caller would wait."""
 
 
+def _freeze_option(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_freeze_option(v) for v in value)
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), _freeze_option(v)) for k, v in value.items()))
+    return value
+
+
+def _thaw_option(value: Any) -> Any:
+    if isinstance(value, tuple):
+        if value and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in value):
+            return {k: _thaw_option(v) for k, v in value}
+        return [_thaw_option(v) for v in value]
+    return value
+
+
 @dataclass(frozen=True)
 class InstrumentConfig:
     id: str
     model: str
-    port: str | None
+    port: str | None = None
+    address: str | None = None
+    options: tuple[tuple[str, Any], ...] = ()
+
+    @property
+    def endpoint(self) -> str:
+        return self.port or self.address or "usb"
+
+    @property
+    def options_dict(self) -> dict[str, Any]:
+        return {k: _thaw_option(v) for k, v in self.options}
 
 
 HANTEK = InstrumentConfig("hantek", "dso2d15", None)     # always there, and never in the file
@@ -82,27 +109,65 @@ def instruments_path() -> Path:
     return (path / "instruments.json").absolute()
 
 
+def _normalize_address(address: str, *, connection: str, default_port: int | None = None) -> str:
+    raw = str(address or "").strip()
+    if connection == "tcp":
+        host, port = parse_tcp_address(raw, default_port=default_port or 5025)
+        return format_tcp_address(host, port)
+    if connection == "visa":
+        if not raw or "::" not in raw:
+            raise ValueError(f"invalid VISA resource {address!r}; expected e.g. USB0::0x...::INSTR")
+        return raw
+    raise ValueError(f"unsupported address connection {connection!r}")
+
+
 def _validate(entry: object, others: list[InstrumentConfig]) -> InstrumentConfig:
     """The one rule for an entry, loaded or about to be added. `others` are the entries already accepted."""
     if not isinstance(entry, dict):
         raise ValueError("not an object")
-    model, port, ident = entry.get("model"), entry.get("port"), entry.get("id")
-    if not isinstance(model, str) or model not in MODELS or not MODELS[model].addable:
-        addable = ", ".join(m.id for m in MODELS.values() if m.addable)
+    known_models = all_models()
+    model, port, address, ident = entry.get("model"), entry.get("port"), entry.get("address"), entry.get("id")
+    if not isinstance(model, str) or model not in known_models or not known_models[model].addable:
+        addable = ", ".join(m.id for m in known_models.values() if m.addable)
         raise ValueError(f"unknown model {model!r}; choose from {addable}")
-    if not isinstance(port, str) or not _valid_port(normalize_port(port)):
-        raise ValueError(f"invalid port {port!r}; expected a serial port such as COM6 or /dev/ttyACM0")
-    port = normalize_port(port)
+    desc = known_models[model]
+    norm_port: str | None = None
+    norm_addr: str | None = None
+    if desc.connection == "serial":
+        if not isinstance(port, str) or not _valid_port(normalize_port(port)):
+            raise ValueError(f"invalid port {port!r}; expected a serial port such as COM6 or /dev/ttyACM0")
+        norm_port = normalize_port(port)
+    elif desc.connection in ("tcp", "visa"):
+        raw_addr = address if address is not None else port
+        if not isinstance(raw_addr, str) or not raw_addr.strip():
+            expected = "tcp://192.168.1.50:5025" if desc.connection == "tcp" else "USB0::...::INSTR"
+            raise ValueError(f"invalid address {raw_addr!r}; expected {expected}")
+        from ..drivers.loader import REGISTRY
+
+        reg = REGISTRY.get(model)
+        default_port = reg.profile.default_port if (reg is not None and reg.profile is not None) else None
+        norm_addr = _normalize_address(raw_addr, connection=desc.connection, default_port=default_port)
+    else:
+        raise ValueError(f"model {model!r} uses unsupported connection {desc.connection!r}")
+
     if not isinstance(ident, str) or not _ID.fullmatch(ident):
         raise ValueError(f"invalid id {ident!r}; use up to 32 of a-z, 0-9 and '-', not starting with '-'")
     if ident == HANTEK.id:
         raise ValueError(f"the id {ident!r} is reserved")
+    raw_opts = entry.get("options")
+    opts_tuple: tuple[tuple[str, Any], ...] = ()
+    if raw_opts is not None:
+        if not isinstance(raw_opts, dict):
+            raise ValueError("options must be an object")
+        opts_tuple = tuple(sorted((str(k), _freeze_option(v)) for k, v in raw_opts.items()))
     for other in others:
         if other.id == ident:
             raise ValueError(f"the id {ident!r} is already used")
-        if other.port == port:
-            raise ValueError(f"port {port} is already used by {other.id!r}")
-    return InstrumentConfig(ident, model, port)
+        if norm_port is not None and other.port == norm_port:
+            raise ValueError(f"port {norm_port} is already used by {other.id!r}")
+        if norm_addr is not None and other.address == norm_addr:
+            raise ValueError(f"address {norm_addr} is already used by {other.id!r}")
+    return InstrumentConfig(ident, model, norm_port, norm_addr, opts_tuple)
 
 
 def load_instruments(path: Path | None = None, *, strict: bool = False) -> list[InstrumentConfig]:
@@ -203,8 +268,19 @@ def registry_lock(path: Path | None = None, *, wait_s: float) -> contextlib.Abst
     return _locked(Path(path) if path is not None else instruments_path(), wait_s)
 
 
+def _serialize_config(c: InstrumentConfig) -> dict[str, Any]:
+    out: dict[str, Any] = {"id": c.id, "model": c.model}
+    if c.port is not None:
+        out["port"] = c.port
+    if c.address is not None:
+        out["address"] = c.address
+    if c.options:
+        out["options"] = dict(c.options)
+    return out
+
+
 def _save(path: Path, configured: list[InstrumentConfig]) -> None:
-    data = {"format": _FORMAT, "instruments": [asdict(c) for c in configured]}
+    data = {"format": _FORMAT, "instruments": [_serialize_config(c) for c in configured]}
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")       # only the lock holder writes
     try:
         tmp.write_bytes(json.dumps(data, indent=2).encode("utf-8"))
@@ -213,7 +289,8 @@ def _save(path: Path, configured: list[InstrumentConfig]) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def add_instrument(model: str, port: str, *, id: str | None = None,  # noqa: A002
+def add_instrument(model: str, port: str | None = None, *, id: str | None = None,  # noqa: A002
+                   address: str | None = None, options: dict[str, Any] | None = None,
                    path: Path | None = None) -> InstrumentConfig:
     """Add an instrument. The default id is the model id, then `<model>-2`, `<model>-3`, ...
     Raises ValueError, and changes nothing, if the new entry or the present file is invalid."""
@@ -225,7 +302,14 @@ def add_instrument(model: str, port: str, *, id: str | None = None,  # noqa: A00
             id, number = model, 2  # noqa: A001
             while id in taken:
                 id, number = f"{model}-{number}", number + 1  # noqa: A001
-        new = _validate({"id": id, "model": model, "port": port}, configs[1:])
+        raw: dict[str, Any] = {"id": id, "model": model}
+        if port is not None:
+            raw["port"] = port
+        if address is not None:
+            raw["address"] = address
+        if options:
+            raw["options"] = dict(options)
+        new = _validate(raw, configs[1:])
         _save(path, [*configs[1:], new])
     return new
 

@@ -1,12 +1,81 @@
-"""MetriDeck: open-source Python bench automation suite for oscilloscopes, Fluke ScopeMeters, LCR meters, and bench instrumentation."""
-from .datalog import TriggerRule, export_log_parquet
+"""MetriDeck: open-source Python bench automation suite for oscilloscopes, Fluke ScopeMeters, LCR meters, SCPI instrumentation, and bench fixtures."""
+from __future__ import annotations
+
+from typing import Any
+
+from .datalog import ScpiProfileSource, TriggerRule, export_log_parquet
+from .drivers import (
+    REGISTRY as DRIVER_REGISTRY,
+    DriverRegistration,
+    ElectronicLoad,
+    LcrSweeper,
+    LoadReading,
+    Measurement,
+    PowerReading,
+    PowerStimulus,
+    ScalarMeter,
+    ScpiProfile,
+    ScpiProfileDriver,
+    SignalGenerator,
+    WaveformSource,
+)
 from .errors import (CheckFailed, DsoError, InvalidMeasurement, NoTrigger, Preempted, ProtocolError,
                      ScopeBusy, ScopeNotFound, ScopeTimeout, SettingMismatch)
+from .instruments import registry as _registry
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
 from .scope import Identity, Scope
+from .service.client import RemoteScpiTransport
+from .transport import FakeScpiTransport, SerialScpiTransport, TcpSocketTransport, Transport, VisaTransport
 from .waveform import Capture, Trace
 
-__all__ = ["Scope", "Identity", "Capture", "Trace", "OpenLCR", "FakeLCR", "SweepResult", "BatchSpec",
-           "BatchSession", "BatchResult", "TriggerRule", "export_log_parquet", "DsoError", "ScopeNotFound",
-           "ScopeTimeout", "ProtocolError", "NoTrigger", "InvalidMeasurement", "SettingMismatch",
-           "CheckFailed", "ScopeBusy", "Preempted"]
+
+def open_instrument(
+    target: str | _registry.InstrumentConfig,
+    *,
+    address: str | None = None,
+    fake: bool = False,
+    timeout_ms: int = 3000,
+    options: dict[str, Any] | None = None,
+):
+    """Open any registered SCPI profile, driver plugin, or configured instrument by id/model."""
+    inst_id: str | None = None
+    if isinstance(target, _registry.InstrumentConfig):
+        inst_id = target.id
+        model_id = target.model
+        endpoint = address or target.address or target.port
+        merged_opts = {**target.options_dict, **(options or {})}
+    else:
+        cfg = _registry.find_instrument(target)
+        if cfg is not None:
+            inst_id = cfg.id
+            model_id = cfg.model
+            endpoint = address or cfg.address or cfg.port
+            merged_opts = {**cfg.options_dict, **(options or {})}
+        else:
+            model_id = target
+            endpoint = address
+            merged_opts = dict(options or {})
+    if model_id == "dso2d15":
+        return Scope.connect(fake=fake)
+    if model_id == "openlcr":
+        return OpenLCR.connect(fake=fake, port=endpoint)
+    return DRIVER_REGISTRY.open_driver(
+        model_id,
+        endpoint,
+        fake=fake,
+        timeout_ms=timeout_ms,
+        options=merged_opts,
+        instrument_id=inst_id if address is None else None,
+    )
+
+
+__all__ = [
+    "BatchResult", "BatchSession", "BatchSpec", "Capture", "CheckFailed", "DRIVER_REGISTRY",
+    "DriverRegistration", "DsoError", "ElectronicLoad", "FakeLCR", "FakeScpiTransport", "Identity",
+    "InvalidMeasurement", "LcrSweeper", "LoadReading", "Measurement", "NoTrigger", "OpenLCR",
+    "PowerReading", "PowerStimulus", "Preempted", "ProtocolError", "RemoteScpiTransport", "ScalarMeter", "Scope",
+    "ScopeBusy", "ScopeNotFound", "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver",
+    "ScpiProfileSource", "SerialScpiTransport", "SettingMismatch", "SignalGenerator", "SweepResult",
+    "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "VisaTransport", "WaveformSource",
+    "export_log_parquet", "open_instrument",
+]

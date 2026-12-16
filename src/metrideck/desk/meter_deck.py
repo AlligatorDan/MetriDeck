@@ -48,7 +48,7 @@ from ..instruments.fluke.setup_map_199c import (
     READING_SOURCES_199C,
     parse_reading_spec_199c,
 )
-from ..instruments.models import MODELS
+from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig
 from ..units import format_eng
 from . import colours
@@ -138,7 +138,12 @@ _MISSING = "–"
 
 
 def _is_meter_model(model: str) -> bool:
-    return model in PROFILES or model == "openlcr"
+    if model in PROFILES or model == "openlcr":
+        return True
+    desc = get_model(model)
+    if desc is None:
+        return False
+    return bool(desc.capabilities & {"scalar_meter", "power_stimulus", "electronic_load"})
 
 
 def _is_tile_source_model(model: str) -> bool:
@@ -242,7 +247,8 @@ def validate_deck_tiles(
         if cfg is None or cfg.model not in PROFILES:
             continue
         profile = PROFILES[cfg.model]
-        meter_name = MODELS[cfg.model].display_name if cfg.model in MODELS else ident
+        desc = get_model(cfg.model)
+        meter_name = desc.display_name if desc is not None else ident
 
         if profile.setup_map == "123":
             by_channel: dict[str, list[tuple[int, str]]] = {}
@@ -449,7 +455,7 @@ def _selector_label(
 
 def available_readings_for(config: InstrumentConfig) -> list[tuple[str, str]]:
     """Return `(reading_key, human_label)` choices for a meter or Hantek oscilloscope tile source."""
-    desc = MODELS.get(config.model)
+    desc = get_model(config.model)
     if desc is None or not _is_tile_source_model(config.model):
         return []
     if config.model == HANTEK.model:
@@ -472,7 +478,7 @@ def default_tiles_for(configs: list[InstrumentConfig], preset: str) -> list[Mete
     tiles: list[MeterTileConfig] = []
     expanded = preset == "all_channels"
     for config in configs:
-        desc = MODELS.get(config.model)
+        desc = get_model(config.model)
         if desc is None or not _is_meter_model(config.model):
             continue
         if config.model == "openlcr":
@@ -494,8 +500,9 @@ def _tile_title(tile_cfg: MeterTileConfig, configs: Mapping[str, InstrumentConfi
     config = configs.get(tile_cfg.instrument)
     if config is None and tile_cfg.instrument == HANTEK.id:
         config = HANTEK
-    if config is not None and config.model in MODELS:
-        meter_name = MODELS[config.model].display_name
+    desc = get_model(config.model) if config is not None else None
+    if desc is not None:
+        meter_name = desc.display_name
     else:
         meter_name = tile_cfg.instrument
     short = _SHORT_TITLES.get(tile_cfg.reading, tile_cfg.reading)
@@ -1523,7 +1530,7 @@ class MeterWatchDeck(QWidget):
         self._parked_tiles = [(i, t) for i, t in enumerate(tiles) if t.instrument not in known]
 
     def set_instruments(self, configs: list[InstrumentConfig]) -> None:
-        meters = [c for c in configs if c.model in MODELS and _is_meter_model(c.model)]
+        meters = [c for c in configs if get_model(c.model) is not None and _is_meter_model(c.model)]
         everything = self._all_tiles()
         self._configs_list = list(meters)
         self._configs = {c.id: c for c in meters}
@@ -2156,6 +2163,21 @@ class MeterWatchDeck(QWidget):
             elif key == "theta":
                 widget.update_reading(theta_deg, unit="°", badge=badge, secondary="Phase θ")
 
+    def update_scpi_readings(
+        self,
+        instrument_id: str,
+        values: Mapping[str, tuple[float | None, str | None]],
+    ) -> None:
+        """Push scalar readings from a generic SCPI driver panel into matching watch tiles."""
+        for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
+            if tile_cfg.instrument != instrument_id:
+                continue
+            entry = values.get(tile_cfg.reading)
+            if entry is None:
+                continue
+            val, unit = entry
+            widget.update_reading(val, unit=unit, badge="SCPI")
+
     def update_hantek_capture(
         self,
         capture: object,
@@ -2279,7 +2301,8 @@ class MeterWatchDeck(QWidget):
                         self._tiles[idx].instrument in m.lower()
                         or (
                             self._tiles[idx].instrument in self._configs
-                            and MODELS[self._configs[self._tiles[idx].instrument].model].display_name in m
+                            and (get_model(self._configs[self._tiles[idx].instrument].model) is not None)
+                            and get_model(self._configs[self._tiles[idx].instrument].model).display_name in m
                         )
                     )
                 ]
@@ -2531,9 +2554,10 @@ class MeterWatchDeck(QWidget):
     def _rebuild_add_tile_menu(self) -> None:
         _clear_menu(self._add_tile_menu)
         for config in self._configs_list:
-            desc = MODELS.get(config.model)
+            desc = get_model(config.model)
             name = desc.display_name if desc is not None else config.id
-            title = f"{name} · {config.port}" if config.port else name
+            ep = config.endpoint
+            title = f"{name} · {ep}" if ep else name
             sub = self._add_tile_menu.addMenu(title)
             if self._is_199c(config.id):
                 self._fill_199c_menu(sub, config.id)

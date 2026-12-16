@@ -12,7 +12,7 @@ from .fluke.f123 import READING_FIELDS
 class ModelDescription:
     id: str
     display_name: str
-    connection: Literal["usb", "serial"]
+    connection: Literal["usb", "serial", "tcp", "visa"]
     channels: tuple[str, ...]
     captures: frozenset[str]
     readings: tuple[str, ...]
@@ -21,6 +21,7 @@ class ModelDescription:
     decodable_setup: bool
     addable: bool                   # may be added to the instrument registry
     tested_firmware: str | None = None   # None: protocol-compatible sibling, not hardware-verified
+    capabilities: frozenset[str] = frozenset()
 
 
 _FLUKE_120_ACTIONS = frozenset({"capture", "measure", "watch", "fluke", "log"})
@@ -53,9 +54,9 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         captures=frozenset({"normal"}),
         readings=tuple(f"ch{c}.{i}" for c in (1, 2) for i in hw.MEASURE_ITEMS),
         # listed here, not read from `cli.main`: importing the CLI from this module would invite a cycle
-        actions=frozenset({"acquire", "arb", "burst", "capture", "check", "find", "fluke", "gen", "get",
-                           "info", "instruments", "lcr", "log", "measure", "mod", "raw", "service", "set",
-                           "spectrum", "stats", "status", "trigger", "watch"}),
+        actions=frozenset({"acquire", "arb", "burst", "capture", "check", "drivers", "find", "fluke", "gen", "get",
+                           "info", "instruments", "lcr", "log", "measure", "meter", "mod", "psu", "raw", "service",
+                           "set", "spectrum", "stats", "status", "trigger", "watch"}),
         has_generator=True, decodable_setup=False, addable=False,
         tested_firmware="3.0.0(230831.00)"),
     # Fluke 120 ScopeMeter family: 123 is hardware-tested (V02.04); 124 and 125 are protocol-compatible siblings
@@ -103,5 +104,38 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         readings=("primary", "secondary", "z", "theta"),
         actions=frozenset({"lcr", "log"}),
         has_generator=False, decodable_setup=False, addable=True,
-        tested_firmware="OpenLCR v1.0.0"),
+        tested_firmware="OpenLCR v1.0.0",
+        capabilities=frozenset({"lcr_sweeper", "scalar_meter"})),
 )}
+
+
+_ALL_MODELS_CACHE: tuple[int, dict[str, ModelDescription]] | None = None
+
+
+def all_models() -> dict[str, ModelDescription]:
+    """Built-in models merged with bundled/user YAML SCPI profiles and `metrideck.drivers` plugins.
+
+    Built-in `MODELS` entries always take precedence over dynamic registrations. Cached by
+    `REGISTRY.generation` so Desk paint/refresh loops avoid rebuilding on every frame.
+    """
+    global _ALL_MODELS_CACHE
+    from ..drivers.loader import REGISTRY
+
+    REGISTRY.ensure_loaded()
+    gen = REGISTRY.generation
+    cached = _ALL_MODELS_CACHE
+    if cached is not None and cached[0] == gen:
+        return dict(cached[1])
+    merged: dict[str, ModelDescription] = dict(MODELS)
+    for model_id, reg in REGISTRY.all().items():
+        if model_id not in MODELS:
+            merged[model_id] = reg.model
+    _ALL_MODELS_CACHE = (gen, merged)
+    return dict(merged)
+
+
+def get_model(model_id: str) -> ModelDescription | None:
+    """Resolve a model description across built-ins, YAML profiles, and driver plugins."""
+    if model_id in MODELS:
+        return MODELS[model_id]
+    return all_models().get(model_id)

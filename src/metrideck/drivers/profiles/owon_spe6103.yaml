@@ -1,0 +1,47 @@
+format: 1
+id: owon-spe6103
+display_name: OWON SPE6103 (PSU)
+archetype: power_stimulus
+connection: serial
+baudrate: 115200
+idn_match: "(?i)OWON.*SPE(6103|3103|6102|3102)"
+tested_firmware: null
+pacing_ms: 40
+channels: ["CH1"]
+notes: >
+  Budget USB-serial programmable DC power supply (60 V / 10 A, 300 W). Protocol-compatible
+  (not yet hardware-verified).
+
+limits:
+  CH1:
+    v_max: 60.0
+    i_max: 10.0
+
+commands:
+  identify:
+    query: "*IDN?"
+  set_voltage:
+    write: "VOLTage {value:.3f}"
+    query: "VOLTage?"
+    unit: "V"
+    settle_ms: 80
+    readback_verify: true
+  set_current:
+    write: "CURRent {value:.3f}"
+    query: "CURRent?"
+    unit: "A"
+    settle_ms: 80
+    readback_verify: true
+  set_output:
+    write: "OUTPut {on_off}"
+    query: "OUTPut?"
+    settle_ms: 150
+  read_voltage:
+    query: "MEASure:VOLTage?"
+    unit: "V"
+  read_current:
+    query: "MEASure:CURRent?"
+    unit: "A"
+
+safe_state:
+  outputs: off

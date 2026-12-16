@@ -389,3 +389,61 @@ class OpenLcrSource:
     @property
     def taken_over(self) -> str | None:
         return self._meter.service_taken_over
+
+
+class ScpiProfileSource:
+    """Any declarative YAML SCPI `ScalarMeter` / `PowerStimulus` / `ElectronicLoad` as a log source."""
+
+    def __init__(self, driver, id: str | None = None) -> None:  # noqa: A002
+        self._driver = driver
+        self.model = driver.profile.id
+        self.id = id or self.model
+
+    def identity(self) -> str:
+        return self._driver.identify()
+
+    def hold(self, wait_s: float | None) -> contextlib.AbstractContextManager[None]:
+        hold_fn = getattr(self._driver.transport, "hold", None)
+        if callable(hold_fn):
+            return hold_fn(wait_s=wait_s)
+        return contextlib.nullcontext()
+
+    def units(self, readings: list[str]) -> dict[str, str | None]:
+        out: dict[str, str | None] = {}
+        cmds = self._driver.profile.commands
+        for name in readings:
+            if name.endswith(".voltage") or name == "voltage":
+                out[name] = "V"
+            elif name.endswith(".current") or name == "current":
+                out[name] = "A"
+            elif name == "power":
+                out[name] = "W"
+            else:
+                spec = cmds.get(f"read_{name}") or cmds.get(name)
+                out[name] = (spec.unit or None) if spec is not None else None
+        return out
+
+    def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
+        meas_map = self._driver.read_measurements(readings)
+        out: dict[str, tuple[float | None, str | None]] = {}
+        for name in readings:
+            m = meas_map.get(name)
+            if m is None:
+                out[name] = (None, f"unknown reading {name!r} for {self.model}")
+            elif m.overload:
+                out[name] = (None, "overload")
+            elif m.value is None:
+                out[name] = (None, "no reading")
+            else:
+                out[name] = (m.value, None)
+        return out
+
+    def snapshot(self) -> dict[str, str]:
+        return self._driver.snapshot()
+
+    def capture(self) -> tuple[Capture, dict[str, str]]:
+        raise ProtocolError(f"{self._driver.profile.display_name} has no waveform capture")
+
+    @property
+    def lost(self) -> str | None:
+        return "connection lost" if getattr(self._driver.transport, "lost", False) else None

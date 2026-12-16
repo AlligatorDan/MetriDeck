@@ -1,0 +1,56 @@
+format: 1
+id: siglent-spd3303x
+display_name: Siglent SPD3303X-E (PSU)
+archetype: power_stimulus
+connection: tcp
+default_port: 5025
+idn_match: "(?i)Siglent.*SPD3303"
+tested_firmware: null
+pacing_ms: 50
+channels: ["CH1", "CH2"]
+notes: >
+  LAN SCPI programmable DC power supply (SPD3303X / SPD3303X-E). Protocol-compatible
+  (not yet hardware-verified). Enforces a 300 ms settling delay after SCPI OUTPut toggles to match
+  Siglent SPD relay/firmware behavior, and reads output state from the SYSTem:STATus? hex bitfield
+  (bit 4 = CH1, bit 5 = CH2).
+
+limits:
+  CH1:
+    v_max: 32.0
+    i_max: 3.2
+  CH2:
+    v_max: 32.0
+    i_max: 3.2
+
+commands:
+  identify:
+    query: "*IDN?"
+  set_voltage:
+    write: "{ch}:VOLTage {value:.4f}"
+    query: "{ch}:VOLTage?"
+    unit: "V"
+    settle_ms: 100
+    readback_verify: true
+  set_current:
+    write: "{ch}:CURRent {value:.4f}"
+    query: "{ch}:CURRent?"
+    unit: "A"
+    settle_ms: 100
+    readback_verify: true
+  set_output:
+    write: "OUTPut {ch},{on_off}"
+    settle_ms: 300
+  read_output_state:
+    query: "SYSTem:STATus?"
+    bitmask:
+      CH1: 4
+      CH2: 5
+  read_voltage:
+    query: "MEASure:VOLTage? {ch}"
+    unit: "V"
+  read_current:
+    query: "MEASure:CURRent? {ch}"
+    unit: "A"
+
+safe_state:
+  outputs: off

@@ -456,3 +456,88 @@ class RemoteTransport:
 
         self._subs.append(unsubscribe)
         return unsubscribe
+
+
+class RemoteScpiTransport:
+    """Service-backed SCPI transport routing `write`/`query`/`query_binary` through a ScopeService slot.
+
+    Uses protocol-2 `scpi_write`, `scpi_query`, and `scpi_query_binary` ops so CLI, Desk, and Datalog
+    clients share a single hardware connection cleanly under the slot's broker lock.
+    """
+
+    def __init__(self, remote: RemoteTransport, *, instrument_id: str, timeout_ms: int = 3000) -> None:
+        self._remote = remote
+        self.instrument_id = instrument_id
+        self.resource_name = f"service://{instrument_id}"
+        self._timeout_ms = int(timeout_ms)
+        self.lost = False
+        self.identity: str | None = None
+
+    @classmethod
+    def connect(
+        cls,
+        endpoint: Endpoint,
+        instrument_id: str,
+        *,
+        kind: str = "client",
+        share: bool = True,
+        name: str = "MetriDeck",
+        timeout_ms: int = 3000,
+        wait_s: float | None = None,
+        on_wait: Callable[[dict], None] | None = None,
+    ) -> "RemoteScpiTransport":
+        remote = RemoteTransport.connect(
+            endpoint,
+            kind=kind,
+            share=share,
+            protocol=2,
+            instrument=instrument_id,
+            name=name,
+            wait_s=wait_s,
+            on_wait=on_wait,
+            timeout_ms=timeout_ms,
+        )
+        return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms)
+
+    @property
+    def timeout_ms(self) -> int:
+        return self._timeout_ms
+
+    @timeout_ms.setter
+    def timeout_ms(self, value: int) -> None:
+        self._timeout_ms = int(value)
+
+    def _deadline_s(self) -> float:
+        return max(5.0, (self._timeout_ms / 1000.0) + 5.0)
+
+    def write(self, cmd: str) -> None:
+        self._remote._request(
+            {"op": "scpi_write", "cmd": cmd.strip()},
+            deadline_s=self._deadline_s(),
+        )
+
+    def write_raw(self, data: bytes) -> None:
+        self.write(data.decode("ascii", errors="replace"))
+
+    def read_raw(self) -> bytes:
+        raise DsoError("RemoteScpiTransport does not support standalone read_raw(); use query() or query_binary()")
+
+    def query(self, cmd: str) -> str:
+        reply, _ = self._remote._request(
+            {"op": "scpi_query", "cmd": cmd.strip(), "timeout_s": self._timeout_ms / 1000.0},
+            deadline_s=self._deadline_s(),
+        )
+        return str(reply["reply"])
+
+    def query_binary(self, cmd: str) -> bytes:
+        _, payload = self._remote._request(
+            {"op": "scpi_query_binary", "cmd": cmd.strip(), "timeout_s": self._timeout_ms / 1000.0},
+            deadline_s=self._deadline_s(),
+        )
+        return payload
+
+    def hold(self, wait_s: float | None = None):
+        return self._remote.hold(wait_s=wait_s)
+
+    def close(self) -> None:
+        self._remote.close()

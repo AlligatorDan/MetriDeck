@@ -31,12 +31,13 @@ from PySide6.QtCore import QObject, QMetaObject, QThread, Qt, Signal, Slot
 
 from ..datalog.definition import LogDefinition
 from ..datalog.runner import LogRunner, Waveform, header_units, pc_now
-from ..datalog.sources import FlukeSource, HantekSource, OpenLcrSource
+from ..datalog.sources import FlukeSource, HantekSource, OpenLcrSource, ScpiProfileSource
 from ..datalog.writer import CsvLogWriter
+from ..drivers.loader import REGISTRY
 from ..errors import DsoError
 from ..instruments.fluke.f123 import Fluke123
 from ..instruments.fluke.profiles import PROFILES
-from ..instruments.models import MODELS
+from ..instruments.models import get_model
 from ..instruments.openlcr import OpenLCR
 from ..instruments.registry import HANTEK, find_instrument, load_instruments
 from ..scope import Scope
@@ -392,17 +393,20 @@ class LogWorker(QObject):
                 continue
             config = configured.get(ident) or find_instrument(ident, configs=list(configured.values()))
             if config is None:
-                model = ident if ident in MODELS and MODELS[ident].addable else "<model>"
+                desc = get_model(ident)
+                model = ident if desc is not None and desc.addable else "<model>"
                 raise DsoError(f"no instrument named {ident!r} "
                                f"(configured: {', '.join(configured) or 'none'}); "
                                f"metrideck instruments add {model} COMx")
             if self._connector(config.model) is None:
-                shown = MODELS[config.model].display_name if config.model in MODELS else config.model
+                desc = get_model(config.model)
+                shown = desc.display_name if desc is not None else config.model
                 raise DsoError(f"the log cannot read {ident} ({shown}): only the Hantek and a Fluke ScopeMeter")
-            if not config.port:
-                raise DsoError(f"{ident} has no serial port in the instrument list: metrideck "
+            ep = config.endpoint
+            if not ep:
+                raise DsoError(f"{ident} has no serial port or address in the instrument list: metrideck "
                                f"instruments add {config.model} COMx")
-            wanted[ident] = (config.model, config.port)
+            wanted[ident] = (config.model, ep)
         return wanted
 
     def _capture_instruments(self, definition: LogDefinition,
@@ -416,7 +420,8 @@ class LogWorker(QObject):
             log.warning("log: the instrument list could not be read: %s", e)
             configured = {}
         has_capturable = any(
-            bool(MODELS[model].captures) for model, _port in reading_instruments.values() if model in MODELS
+            bool((d := get_model(model)) is not None and d.captures)
+            for model, _port in reading_instruments.values()
         )
         extra: dict[str, tuple[str, str | None]] = {}
         for rule in definition.triggers:
@@ -434,26 +439,48 @@ class LogWorker(QObject):
                 continue
             config = configured.get(target) or find_instrument(target, configs=list(configured.values()))
             if config is None:
-                model = target if target in MODELS and MODELS[target].addable else "<model>"
+                desc = get_model(target)
+                model = target if desc is not None and desc.addable else "<model>"
                 raise DsoError(f"no instrument named {target!r} "
                                f"(configured: {', '.join(configured) or 'none'}); "
                                f"metrideck instruments add {model} COMx")
-            model_desc = MODELS.get(config.model)
+            model_desc = get_model(config.model)
             if self._connector(config.model) is None or (model_desc is not None and not model_desc.captures):
                 shown = model_desc.display_name if model_desc is not None else config.model
                 raise DsoError(f"the log cannot capture from {target} ({shown})")
-            if not config.port:
-                raise DsoError(f"{target} has no serial port in the instrument list")
-            extra[target] = (config.model, config.port)
+            ep = config.endpoint
+            if not ep:
+                raise DsoError(f"{target} has no serial port or address in the instrument list")
+            extra[target] = (config.model, ep)
         return extra
 
     def _connector(self, model: str) -> Callable | None:
         """How this log opens that instrument. Every Fluke ScopeMeter shares the Fluke connector; OpenLCR
-        uses its own connector."""
+        uses its own connector; YAML/plugin SCPI profiles use ScpiProfileSource."""
         if model in self._connect:
             return self._connect[model]
         if model in PROFILES:
             return self._connect["fluke123"]
+        if REGISTRY.get(model) is not None:
+            @contextlib.contextmanager
+            def _open_scpi(*, ident: str, port: str | None, kind: str, share: bool, name: str,
+                           cancel: threading.Event | None, on_socket: Callable[[socket.socket], None] | None):
+                del kind, share, name, cancel, on_socket
+                cfg = next((c for c in load_instruments() if c.id == ident), None)
+                opts = cfg.options_dict if cfg is not None else {}
+                use_fake = bool(getattr(self, "demo", False))
+                driver = REGISTRY.open_driver(
+                    model,
+                    port,
+                    fake=use_fake,
+                    options=opts,
+                    instrument_id=ident,
+                )
+                try:
+                    yield ScpiProfileSource(driver, ident)
+                finally:
+                    driver.close()
+            return _open_scpi
         return None
 
     # ---- what the log says, and how it reaches the view ----------------------------------------------------

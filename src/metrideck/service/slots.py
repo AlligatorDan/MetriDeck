@@ -129,12 +129,12 @@ class InstrumentSlot:
                 failure = e
         if failure is None:
             self._set_state("open", identity=identity, unrestored=None)
-            log.info("%s open (%s) for %s (PID %s)", self.config.port, self.config.id, c.name, c.pid)
+            log.info("%s open (%s) for %s (PID %s)", self.config.endpoint, self.config.id, c.name, c.pid)
             return
         self._set_state("error", str(failure))
         if isinstance(failure, DsoError):
             raise failure
-        raise DsoError(f"could not open {self.config.port}: {failure}") from failure
+        raise DsoError(f"could not open {self.config.endpoint}: {failure}") from failure
 
     def _transaction(self, fn: Callable[[FlukeLink], T], powers_off: bool) -> T:
         """With `_in_use` held and the link open.
@@ -156,8 +156,8 @@ class InstrumentSlot:
                 unrestored, closed = self._close_link(), True
         if isinstance(failure, OSError):
             self._set_state("error", _joined(str(failure), unrestored), unrestored=unrestored)
-            kind = "OpenLCR" if self.config.model == "openlcr" else "Fluke"
-            raise DsoError(f"lost the {kind} on {self.config.port}: {failure}") from failure
+            kind = "OpenLCR" if self.config.model == "openlcr" else self.config.model
+            raise DsoError(f"lost the {kind} on {self.config.endpoint}: {failure}") from failure
         if closed:
             if lost:
                 why = failure if failure is not None else "lost track of the meter's speed"
@@ -294,7 +294,7 @@ class InstrumentSlot:
     def public(self) -> dict:
         holder, since, waiting = self.broker.holder, self.broker.since, self.broker.waiting
         with self.state_lock:
-            return {"id": self.config.id, "model": self.config.model, "port": self.config.port,
+            return {"id": self.config.id, "model": self.config.model, "port": self.config.port or self.config.address,
                     "state": self.state, "error": self.error, "identity": self.identity,
                     "holder": None if holder is None else holder.public(), "since": since,
                     "waiting": [w.public() for w in waiting], "retiring": self.retiring}

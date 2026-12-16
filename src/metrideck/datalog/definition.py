@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..desk.config import atomic_write_text
-from ..instruments.models import MODELS
+from ..instruments.models import MODELS, all_models
 from ..instruments.registry import load_instruments
 
 PRESET_FORMAT = 1
@@ -317,7 +317,7 @@ def _check_triggers(triggers: tuple[TriggerRule, ...], readings: set[ReadingRef]
             raise ValueError(f"trigger reading {rule.reading} is not among the logged readings")
         if models is not None and rule.capture_instrument is not None and rule.capture_instrument in models:
             model_id = models[rule.capture_instrument]
-            description = MODELS.get(model_id)
+            description = MODELS.get(model_id) or all_models().get(model_id)
             if description is not None and not description.captures:
                 raise ValueError(f"instrument {rule.capture_instrument!r} ({model_id}) cannot capture waveforms")
 
@@ -344,6 +344,7 @@ def _check_readings_against_models(readings: tuple[ReadingRef, ...],
     Without it, the registry is read here, and an instrument the registry does not name is checked against the
     model its own id happens to spell - a guess, right for `fluke123:A.main` and wrong for an id that only the
     service knows. That is why an entry point that can resolve its instruments passes `models`."""
+    known_models = {**all_models(), **MODELS}
     registry: dict[str, str] | None = None
     for ref in readings:
         model = None if models is None else models.get(ref.instrument)
@@ -353,10 +354,10 @@ def _check_readings_against_models(readings: tuple[ReadingRef, ...],
                     registry = {config.id: config.model for config in load_instruments()}
                 except Exception:             # noqa: BLE001 - an unreadable registry checks no one
                     registry = {}
-            model = registry.get(ref.instrument) or (ref.instrument if ref.instrument in MODELS else None)
-        if model is None or model not in MODELS:
+            model = registry.get(ref.instrument) or (ref.instrument if ref.instrument in known_models else None)
+        if model is None or model not in known_models:
             continue                              # nothing known about this instrument: nothing to check
-        if ref.reading not in MODELS[model].readings:
+        if ref.reading not in known_models[model].readings:
             raise ValueError(f"{ref.reading!r} is not a reading of {model} "
-                             f"({MODELS[model].display_name}); its readings are: "
-                             f"{', '.join(MODELS[model].readings)}")
+                             f"({known_models[model].display_name}); its readings are: "
+                             f"{', '.join(known_models[model].readings)}")

@@ -21,7 +21,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
-from ..instruments.models import MODELS
+from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig
 from . import colours
 from .capture_tab import capture_style
@@ -40,7 +40,10 @@ def display_name(ident: str, config: InstrumentConfig | None) -> str:
     """What an instrument is called in a sentence and on its lane: "Fluke 123"."""
     if ident == HANTEK.id:
         return MODELS[HANTEK.model].display_name
-    return MODELS[config.model].display_name if config is not None else ident
+    if config is None:
+        return ident
+    desc = get_model(config.model)
+    return desc.display_name if desc is not None else config.model
 
 
 class _Dot(QLabel):
@@ -262,7 +265,7 @@ class BenchView(QWidget):
         all_panels = self._all_panels()
         for position, config in enumerate(wanted):
             lane = self.lanes.get(config.id)
-            desc = MODELS.get(config.model)
+            desc = get_model(config.model)
             if lane is None:
                 lane = Lane(config.id, display_name(config.id, config), self._dark)
                 if config.id != HANTEK.id and desc is not None:
@@ -413,7 +416,7 @@ class BenchView(QWidget):
                 ident = self._seq.pop(0)
                 tag = (str(self.group["id"]), ident)
                 cfg = self._configs.get(ident)
-                desc = MODELS.get(cfg.model) if cfg is not None else None
+                desc = get_model(cfg.model) if cfg is not None else None
                 if desc is not None and not desc.captures:
                     self._resolve(ident, tag, None, "scalar meter (no waveform capture)")
                     continue

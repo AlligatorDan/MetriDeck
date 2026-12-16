@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
 
 from ..datalog.definition import LogDefinition, ReadingRef, TriggerRule, validate
 from ..datalog.parquet import export_log_parquet, parquet_available
-from ..instruments.models import MODELS
+from ..instruments.models import get_model
 from .config import DeskConfig
 from .library import Library
 from .capture_tab import capture_style
@@ -95,7 +95,7 @@ def preset_refusals(definition: LogDefinition, connected: set[str],
             target = rule.capture_instrument
             if target is not None and rule.action in ("capture", "both"):
                 model = models.get(target)
-                desc = MODELS.get(model) if model is not None else None
+                desc = get_model(model) if model is not None else None
                 if desc is not None and not desc.captures:
                     out.append(f"trigger capture target {target!r} ({desc.display_name}) does not support waveform captures")
     return out
@@ -318,7 +318,7 @@ class LogTab(QWidget):
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.reading_checks = {}
-        described = [(ident, MODELS.get(model)) for ident, model in self._instruments]
+        described = [(ident, get_model(model)) for ident, model in self._instruments]
         names = [description.display_name for _ident, description in described if description is not None]
         for column, (ident, description) in enumerate(described):
             if description is None:
@@ -354,7 +354,7 @@ class LogTab(QWidget):
         self.trigger_target_combo.clear()
         self.trigger_target_combo.addItem("Auto (scope)", None)
         for ident, model in self._instruments:
-            desc = MODELS.get(model)
+            desc = get_model(model)
             if desc is not None and desc.captures:
                 self.trigger_target_combo.addItem(f"{desc.display_name} ({ident})", ident)
         if prev_target is not None:

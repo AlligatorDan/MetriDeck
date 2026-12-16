@@ -61,7 +61,12 @@ _CLOSE_WAIT_S = 27.0
 
 
 def _open_serial_link(config: InstrumentConfig):
-    """Open the serial link for a configured meter (Fluke ScopeMeter or OpenLCR)."""
+    """Open the transport link for a configured instrument (YAML/plugin SCPI, OpenLCR, or Fluke)."""
+    from ..drivers.loader import REGISTRY
+
+    plugin_link = REGISTRY.open_link(config)
+    if plugin_link is not None:
+        return plugin_link
     if config.model == "openlcr":
         from ..instruments.openlcr.driver import SerialOpenLcrLink
 
@@ -180,6 +185,8 @@ class ScopeService:
             "fluke_power_off": self._op_fluke_power_off,
             "lcr_identity": self._op_lcr_identity, "lcr_query": self._op_lcr_query,
             "lcr_write": self._op_lcr_write, "lcr_screen": self._op_lcr_screen,
+            "scpi_write": self._op_scpi_write, "scpi_query": self._op_scpi_query,
+            "scpi_query_binary": self._op_scpi_query_binary,
         }
 
     def _new_slot(self, config: InstrumentConfig,
@@ -362,8 +369,8 @@ class ScopeService:
             instruments[ident] = slot.public()
         # for a scan: the port of every slot (a retiring one until it has closed and gone) and of every meter
         # still waiting for its slot
-        reserved = {slot.config.port for slot in self._slots.values()}
-        reserved.update(config.port for config in self._wanted.values())
+        reserved = {slot.config.port for slot in self._slots.values() if slot.config.port}
+        reserved.update(config.port for config in self._wanted.values() if config.port)
         return {"protocol": PROTOCOL, **v1, "clients": clients, "instruments": instruments,
                 "reserved_ports": sorted(reserved)}
 
@@ -1155,6 +1162,65 @@ class ScopeService:
         timeout_s = self._check_lcr_timeout("lcr_screen", h.get("timeout_s"))
         bmp = self._meter_op(conn, lambda link: link.read_screen_bmp(timeout_s=timeout_s or 10.0))
         return _OK, bmp
+
+    # ---- generic SCPI slot ops (Phase 3A YAML profiles & plugin drivers) --------------
+    @staticmethod
+    def _scpi_slot_only(conn: _Conn) -> None:
+        if conn.protocol < PROTOCOL:
+            raise DsoError(f"SCPI slot op needs protocol {PROTOCOL}")
+        if conn.slot is None:
+            raise DsoError("SCPI slot op requires a configured instrument slot")
+        from ..drivers.loader import REGISTRY
+
+        if REGISTRY.get(conn.slot.config.model) is None:
+            raise DsoError(
+                f"SCPI slot op is only valid on SCPI profile/plugin slots, not {conn.slot.config.model!r}"
+            )
+
+    def _op_scpi_write(self, conn: _Conn, h: dict, payload: bytes):
+        self._scpi_slot_only(conn)
+        cmd = self._check_lcr_cmd("scpi_write", h.get("cmd"))
+        self._meter_op(conn, lambda link: link.write(cmd))
+        return _OK, b""
+
+    def _op_scpi_query(self, conn: _Conn, h: dict, payload: bytes):
+        self._scpi_slot_only(conn)
+        cmd = self._check_lcr_cmd("scpi_query", h.get("cmd"))
+        timeout_s = self._check_lcr_timeout("scpi_query", h.get("timeout_s"))
+
+        def _do(link):
+            prev = getattr(link, "timeout_ms", None)
+            if timeout_s is not None and prev is not None:
+                link.timeout_ms = int(timeout_s * 1000)
+            try:
+                return link.query(cmd)
+            finally:
+                if timeout_s is not None and prev is not None:
+                    link.timeout_ms = prev
+
+        reply = self._meter_op(conn, _do)
+        return {"ok": True, "reply": reply}, b""
+
+    def _op_scpi_query_binary(self, conn: _Conn, h: dict, payload: bytes):
+        self._scpi_slot_only(conn)
+        cmd = self._check_lcr_cmd("scpi_query_binary", h.get("cmd"))
+        timeout_s = self._check_lcr_timeout("scpi_query_binary", h.get("timeout_s"))
+
+        def _do(link):
+            prev = getattr(link, "timeout_ms", None)
+            if timeout_s is not None and prev is not None:
+                link.timeout_ms = int(timeout_s * 1000)
+            try:
+                if hasattr(link, "query_binary"):
+                    return link.query_binary(cmd)
+                link.write(cmd)
+                return link.read_raw()
+            finally:
+                if timeout_s is not None and prev is not None:
+                    link.timeout_ms = prev
+
+        raw = self._meter_op(conn, _do)
+        return _OK, raw
 
     def _op_reload_instruments(self, conn: _Conn, h: dict, payload: bytes):
         if conn.protocol < PROTOCOL:

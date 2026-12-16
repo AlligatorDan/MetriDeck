@@ -1,0 +1,79 @@
+format: 1
+id: siglent-sdl1020x
+display_name: Siglent SDL1020X-E (Load)
+archetype: electronic_load
+connection: tcp
+default_port: 5025
+idn_match: "(?i)Siglent.*SDL10(20|30)"
+tested_firmware: null
+pacing_ms: 50
+readings: ["voltage", "current", "power"]
+notes: >
+  LAN SCPI programmable DC electronic load (SDL1020X-E / SDL1030X-E). Protocol-compatible
+  (not yet hardware-verified). Maps CC/CV/CR/CP modes to full SCPI function words and routes
+  level writes/readbacks to the matching per-mode SCPI subsystem with readback verification.
+
+modes:
+  CC: "CURRent"
+  CV: "VOLTage"
+  CR: "RESistance"
+  CP: "POWer"
+
+limits:
+  CC:
+    max: 30.0
+  CV:
+    max: 150.0
+  CR:
+    max: 7500.0
+  CP:
+    max: 200.0
+
+commands:
+  identify:
+    query: "*IDN?"
+  set_mode:
+    write: ":SOURce:FUNCtion {mode}"
+    query: ":SOURce:FUNCtion?"
+    settle_ms: 100
+    readback_verify: true
+  set_level_cc:
+    write: ":SOURce:CURRent:LEVel:IMMediate {value:.4f}"
+    query: ":SOURce:CURRent:LEVel:IMMediate?"
+    unit: "A"
+    settle_ms: 80
+    readback_verify: true
+  set_level_cv:
+    write: ":SOURce:VOLTage:LEVel:IMMediate {value:.4f}"
+    query: ":SOURce:VOLTage:LEVel:IMMediate?"
+    unit: "V"
+    settle_ms: 80
+    readback_verify: true
+  set_level_cr:
+    write: ":SOURce:RESistance:LEVel:IMMediate {value:.4f}"
+    query: ":SOURce:RESistance:LEVel:IMMediate?"
+    unit: "Ω"
+    settle_ms: 80
+    readback_verify: true
+  set_level_cp:
+    write: ":SOURce:POWer:LEVel:IMMediate {value:.4f}"
+    query: ":SOURce:POWer:LEVel:IMMediate?"
+    unit: "W"
+    settle_ms: 80
+    readback_verify: true
+  set_input:
+    write: ":SOURce:INPut:STATe {on_10}"
+    query: ":SOURce:INPut:STATe?"
+    settle_ms: 150
+  read_voltage:
+    query: ":MEASure:VOLTage:DC?"
+    unit: "V"
+  read_current:
+    query: ":MEASure:CURRent:DC?"
+    unit: "A"
+  read_power:
+    query: ":MEASure:POWer:DC?"
+    unit: "W"
+
+safe_state:
+  input: off

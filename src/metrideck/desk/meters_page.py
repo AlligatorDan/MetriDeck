@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_190 import parse_dmm_function_190, parse_reading_spec_190
 from ..instruments.fluke.setup_map_199c import parse_reading_spec_199c
-from ..instruments.models import MODELS
+from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
 from . import colours
 from .add_instrument import AddInstrumentDialog
@@ -36,6 +36,7 @@ from .fluke_panel import FlukePanel
 from .hantek_meter_panel import HantekMeterPanel
 from .library import Library
 from .meter_deck import MeterTileConfig, MeterWatchDeck
+from .scpi_panel import ScpiInstrumentPanel
 from .status import StatusView, instrument_view, is_me, view as scope_status_view
 
 # A reading change asked of a ScopeMeter and not yet answered is not asked again (review finding 6): its settings
@@ -187,6 +188,7 @@ class MetersPage(QWidget):
         self._tab_active = False
         self._polling_fluke: set[str] = set()
         self._polling_openlcr: set[str] = set()
+        self._polling_scpi: set[str] = set()
         self._polling_scope = False
 
         self._refresh_pending = False
@@ -277,7 +279,14 @@ class MetersPage(QWidget):
     # ---- queries & selection ---------------------------------------------------------------------
     @staticmethod
     def _is_meter(model: object) -> bool:
-        return isinstance(model, str) and (model in PROFILES or model == "openlcr")
+        if not isinstance(model, str):
+            return False
+        if model in PROFILES or model == "openlcr":
+            return True
+        desc = get_model(model)
+        if desc is None:
+            return False
+        return bool(desc.capabilities & {"scalar_meter", "power_stimulus", "electronic_load"})
 
     def current(self) -> str | None:
         return self._selected
@@ -298,8 +307,10 @@ class MetersPage(QWidget):
 
     def display_name(self, ident: str) -> str:
         config = self._configs.get(ident)
-        if config is not None and config.model in MODELS:
-            return MODELS[config.model].display_name
+        if config is not None:
+            desc = get_model(config.model)
+            if desc is not None:
+                return desc.display_name
         return ident
 
     def visible_plot(self):
@@ -440,16 +451,20 @@ class MetersPage(QWidget):
             if ident == HANTEK.id or not isinstance(slot, dict) or slot.get("retiring"):
                 continue
             model = slot.get("model")
-            if not isinstance(model, str) or model not in MODELS or not self._is_meter(model):
+            desc = get_model(model) if isinstance(model, str) else None
+            if not isinstance(model, str) or desc is None or not self._is_meter(model):
                 continue
             port = slot.get("port")
-            found.append(InstrumentConfig(ident, model, normalize_port(port) if isinstance(port, str) else None))
+            if desc.connection in ("tcp", "visa"):
+                found.append(InstrumentConfig(ident, model, port=None, address=port if isinstance(port, str) else None))
+            else:
+                found.append(InstrumentConfig(ident, model, normalize_port(port) if isinstance(port, str) else None))
         return found
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
         meters = [
             config for config in items
-            if config.id != HANTEK.id and config.model in MODELS and self._is_meter(config.model)
+            if config.id != HANTEK.id and get_model(config.model) is not None and self._is_meter(config.model)
         ]
         wanted = {config.id: config for config in meters}
 
@@ -460,7 +475,7 @@ class MetersPage(QWidget):
             if (
                 config is None
                 or panel_cfg is None
-                or (panel_cfg.model, panel_cfg.port) != (config.model, config.port)
+                or (panel_cfg.model, panel_cfg.endpoint) != (config.model, config.endpoint)
             ):
                 stale.add(ident)
 
@@ -509,7 +524,7 @@ class MetersPage(QWidget):
             worker = self._build_openlcr_worker(config)
             panel = self._build_openlcr_panel(config, worker)
             self._wire_openlcr_panel(ident, panel, worker)
-        else:
+        elif config.model in PROFILES:
             worker = self._make_fluke_worker(config)
             panel = FlukePanel(
                 config,
@@ -520,6 +535,10 @@ class MetersPage(QWidget):
                 show_waveform=False,
             )
             self._wire_fluke_panel(ident, panel, worker)
+        else:
+            panel = ScpiInstrumentPanel(config, fake=self.demo)
+            panel.readings_updated.connect(lambda vals, i=ident: self.deck.update_scpi_readings(i, vals))
+            panel.message.connect(self.message)
 
         if hasattr(panel, "apply_theme"):
             panel.apply_theme(self._dark)
@@ -954,6 +973,7 @@ class MetersPage(QWidget):
             self._stop_panel_polling(panel, ident)
         self._polling_fluke.clear()
         self._polling_openlcr.clear()
+        self._polling_scpi.clear()
         if self._polling_scope:
             self._stop_scope_polling()
         self.hantek_panel.set_live(False)
@@ -993,6 +1013,13 @@ class MetersPage(QWidget):
                         self._polling_openlcr.add(ident)
                 elif ident in self._polling_openlcr:
                     self._stop_panel_polling(panel, ident)
+            elif isinstance(panel, ScpiInstrumentPanel):
+                if should_poll:
+                    if ident not in self._polling_scpi:
+                        panel.start_polling(FLUKE_POLL_INTERVAL_S)
+                        self._polling_scpi.add(ident)
+                elif ident in self._polling_scpi:
+                    self._stop_panel_polling(panel, ident)
             elif should_poll:
                 if ident not in self._polling_fluke:
                     self._start_fluke_polling(panel, FLUKE_POLL_INTERVAL_S)
@@ -1019,6 +1046,7 @@ class MetersPage(QWidget):
         if ident is not None:
             self._polling_fluke.discard(ident)
             self._polling_openlcr.discard(ident)
+            self._polling_scpi.discard(ident)
         if hasattr(panel, "stop_polling"):
             panel.stop_polling()
         worker = getattr(panel, "worker", None)
@@ -1043,8 +1071,10 @@ class MetersPage(QWidget):
         pills: list[tuple[str, str]] = []
         for ident in self._ordered:
             config = self._configs[ident]
-            desc = MODELS[config.model]
-            pills.append((ident, f"{desc.display_name} · {config.port}" if config.port else desc.display_name))
+            desc = get_model(config.model)
+            name = desc.display_name if desc is not None else config.model
+            ep = config.endpoint
+            pills.append((ident, f"{name} · {ep}" if ep else name))
         if self.hantek_on_deck():
             pills.append((HANTEK.id, f"{MODELS[HANTEK.model].display_name} · USB"))
         for pos, (ident, text) in enumerate(pills):
@@ -1066,7 +1096,7 @@ class MetersPage(QWidget):
     def _paint_meter_bar(self) -> None:
         for ident, btn in self._meter_buttons.items():
             config = HANTEK if ident == HANTEK.id else self._configs.get(ident)
-            desc = MODELS.get(config.model) if config is not None else None
+            desc = get_model(config.model) if config is not None else None
             sv = scope_status_view(self._service, self._me_pid) if ident == HANTEK.id else self._views.get(ident)
             color = sv.color if sv is not None else ("green" if self._service is None else "red")
             btn.setIcon(QIcon(_dot_pixmap(color, self._dark)))
@@ -1242,10 +1272,11 @@ class MetersPage(QWidget):
             if not self._is_meter(model):
                 return True
             slot_port = slot.get("port")
-            if isinstance(slot_port, str):
+            desc = get_model(model) if isinstance(model, str) else None
+            if isinstance(slot_port, str) and (desc is None or desc.connection == "serial"):
                 slot_port = normalize_port(slot_port)
             panel_cfg = getattr(panel, "config", None)
-            if panel_cfg is None or (panel_cfg.model, panel_cfg.port) != (model, slot_port):
+            if panel_cfg is None or (panel_cfg.model, panel_cfg.endpoint) != (model, slot_port):
                 return True
         for ident, slot in instruments.items():
             if (

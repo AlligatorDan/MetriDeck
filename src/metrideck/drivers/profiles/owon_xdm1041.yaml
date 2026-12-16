@@ -1,0 +1,62 @@
+format: 1
+id: owon-xdm1041
+display_name: OWON XDM1041 (DMM)
+archetype: scalar_meter
+connection: serial
+baudrate: 115200
+idn_match: "(?i)OWON.*XDM1041"
+tested_firmware: null
+pacing_ms: 40
+readings: ["primary"]
+notes: >
+  Budget 4.5-digit USB-serial SCPI bench multimeter. Protocol-compatible (not yet hardware-verified).
+  Defaults to querying the active display reading (MEAS1?) so polling and logging never cycle
+  meter relays across measurement functions; use set_function() / --function to switch modes via
+  CONF:*. Applies the known OWON XDM1041 V3.0-V3.8 FREQ 1000x scaling quirk conditionally via IDN.
+
+functions:
+  VDC: "CONF:VOLT:DC"
+  VAC: "CONF:VOLT:AC"
+  IDC: "CONF:CURR:DC"
+  RES: "CONF:RES"
+  FREQ: "CONF:FREQ"
+
+commands:
+  identify:
+    query: "*IDN?"
+  set_function:
+    write: "{cmd}"
+    settle_ms: 120
+  read_primary:
+    query: "MEAS1?"
+    unit: ""
+    overload_pattern: "^\\s*(?:OL|NON)"
+  read_vdc:
+    query: "MEAS:VOLT:DC?"
+    unit: "V"
+    mode: "V DC"
+    overload_pattern: "^\\s*(?:OL|NON)"
+  read_vac:
+    query: "MEAS:VOLT:AC?"
+    unit: "V"
+    mode: "V AC"
+    overload_pattern: "^\\s*(?:OL|NON)"
+  read_idc:
+    query: "MEAS:CURR:DC?"
+    unit: "A"
+    mode: "A DC"
+    overload_pattern: "^\\s*(?:OL|NON)"
+  read_res:
+    query: "MEAS:RES?"
+    unit: "Ω"
+    mode: "Ohms"
+    overload_pattern: "^\\s*(?:OL|NON)"
+  read_freq:
+    query: "MEAS:FREQ?"
+    unit: "Hz"
+    mode: "Hz"
+    scale: 1.0
+    quirks:
+      - idn_match: "(?i)OWON.*XDM1041.*V3\\.[0-8](?:\\.|$|[^0-9])"
+        scale: 0.001
+    overload_pattern: "^\\s*(?:OL|NON)"

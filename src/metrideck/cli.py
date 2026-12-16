@@ -13,7 +13,6 @@ Exit codes: 0 ok/pass, 1 check failed (including no signal), 2 error (scope/USB/
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import functools
 import json
 import logging
@@ -28,8 +27,11 @@ from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
 from .cli_lcr import lcr
+from .cli_scpi import drivers, meter, psu
 from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, OpenLcrSource,
-                      ReadingRef, TriggerRule, Waveform, export_log_parquet, header_units, parquet_available)
+                      ReadingRef, ScpiProfileSource, TriggerRule, Waveform, export_log_parquet, header_units,
+                      parquet_available)
+from .drivers.loader import REGISTRY as DRIVER_REGISTRY
 from .datalog.definition import validate as validate_log_definition
 from .datalog.runner import pc_now
 from .errors import CheckFailed, DsoError, NoTrigger
@@ -37,7 +39,7 @@ from .instruments.fluke import Fluke123
 from .instruments.fluke.profiles import PROFILES
 from .instruments.openlcr import OpenLCR
 from .instruments import registry
-from .instruments.models import MODELS
+from .instruments.models import MODELS, all_models
 from .instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, remove_instrument
 from .scope import COMPUTED_ITEMS, Scope
 from .service import launch
@@ -989,7 +991,7 @@ def _log_check_instruments(ctx: click.Context, definition: LogDefinition,
     if not ctx.obj["fake"]:
         return
     for ident, config in all_instruments.items():
-        if ident == HANTEK.id or config.model in _FAKE_LOG_METERS:
+        if ident == HANTEK.id or config.model in _FAKE_LOG_METERS or DRIVER_REGISTRY.get(config.model) is not None:
             continue
         shown = MODELS[config.model].display_name if config.model in MODELS else config.model
         raise click.UsageError(f"--fake logs from this program's own simulated Fluke 123, which has no reading "
@@ -1021,6 +1023,19 @@ def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
             yield OpenLcrSource(lcr_meter, ident)
         finally:
             lcr_meter.close()
+        return
+    if DRIVER_REGISTRY.get(config.model) is not None:
+        scpi_drv = DRIVER_REGISTRY.open_driver(
+            config.model,
+            config.address or config.port,
+            fake=bool(o["fake"]),
+            options=config.options_dict,
+            instrument_id=ident,
+        )
+        try:
+            yield ScpiProfileSource(scpi_drv, ident)
+        finally:
+            scpi_drv.close()
         return
     if o["fake"]:
         # `--fake` is this program's own simulated meter, and it simulates a Fluke 123: a simulated 190 is a
@@ -1268,7 +1283,9 @@ def _tell_service() -> None:
 
 
 def _added(config: InstrumentConfig) -> str:
-    return f"added {config.id}: {MODELS[config.model].display_name} on {config.port}"
+    models = all_models()
+    name = models[config.model].display_name if config.model in models else config.model
+    return f"added {config.id}: {name} on {config.endpoint}"
 
 
 def _live_state(config: InstrumentConfig, live: dict) -> str:
@@ -1279,7 +1296,8 @@ def _live_state(config: InstrumentConfig, live: dict) -> str:
         return "unknown"
     if config.id == HANTEK.id:
         return entry["usb"]
-    return entry["state"] if (entry["model"], entry["port"]) == (config.model, config.port) else "unknown"
+    expected = config.port or config.address
+    return entry["state"] if (entry["model"], entry["port"]) == (config.model, expected) else "unknown"
 
 
 @main.command()
@@ -1317,6 +1335,15 @@ def instruments():
     """The instruments MetriDeck knows: the Hantek, and the meters added here."""
 
 
+def _instrument_json(config: InstrumentConfig) -> dict:
+    row: dict = {"id": config.id, "model": config.model, "port": config.port}
+    if config.address is not None:
+        row["address"] = config.address
+    if config.options:
+        row["options"] = dict(config.options)
+    return row
+
+
 @instruments.command(name="list")
 @click.pass_context
 def instruments_list(ctx: click.Context):
@@ -1324,21 +1351,44 @@ def instruments_list(ctx: click.Context):
     with _exit_codes(ctx):
         configs = load_instruments()
         live = (_service_status() or {}).get("instruments", {})
-        rows = [{**dataclasses.asdict(config), "state": _live_state(config, live)} for config in configs]
-        _emit(ctx, rows, "\n".join(f"{row['id']:<12} {row['model']:<9} {row['port'] or '-':<6} {row['state']}"
-                                    for row in rows))
+        rows = [{**_instrument_json(config), "state": _live_state(config, live)} for config in configs]
+        _emit(ctx, rows, "\n".join(
+            f"{row['id']:<12} {row['model']:<16} {(row['port'] or row.get('address') or '-'):<22} {row['state']}"
+            for row in rows
+        ))
 
 
 @instruments.command(name="add")
 @click.argument("model")
-@click.argument("port")
+@click.argument("port", required=False, default=None)
+@click.option("--address", default=None, metavar="ADDR", help="TCP/VISA address (e.g. tcp://192.168.1.50:5025).")
+@click.option("--option", "raw_options", multiple=True, metavar="KEY=VAL", help="Driver option (repeatable).")
 @click.option("--id", "ident", metavar="ID", help="Its name for -i (default: the model, then model-2, ...).")
 @click.pass_context
-def instruments_add(ctx: click.Context, model, port, ident):
-    """Add an instrument: metrideck instruments add fluke123 COM6"""
+def instruments_add(ctx: click.Context, model, port, address, raw_options, ident):
+    """Add an instrument: metrideck instruments add fluke123 COM6 (or --address tcp://host:5025)"""
     with _exit_codes(ctx):
-        new = add_instrument(model, port, id=ident)
-        _emit(ctx, dataclasses.asdict(new), _added(new))
+        if port is None and address is None:
+            raise click.UsageError("specify a COM port argument or --address", ctx)
+        opts: dict[str, object] = {}
+        for item in raw_options:
+            if "=" not in item:
+                raise click.UsageError(f"invalid --option {item!r} (expected KEY=VAL)", ctx)
+            k, v = item.split("=", 1)
+            k = k.strip()
+            v_str = v.strip()
+            if v_str.lower() in ("true", "false"):
+                opts[k] = v_str.lower() == "true"
+            else:
+                try:
+                    opts[k] = int(v_str)
+                except ValueError:
+                    try:
+                        opts[k] = float(v_str)
+                    except ValueError:
+                        opts[k] = v_str
+        new = add_instrument(model, port, id=ident, address=address, options=opts or None)
+        _emit(ctx, _instrument_json(new), _added(new))
         _tell_service()
 
 
@@ -1382,6 +1432,9 @@ def instruments_scan(ctx: click.Context, add_found):
 
 main.add_command(fluke)                          # Fluke ScopeMeters: metrideck fluke ...
 main.add_command(lcr)                            # FNIRSI LC1020E (OpenLCR): metrideck lcr ...
+main.add_command(drivers)                        # YAML profiles & metrideck.drivers plugins
+main.add_command(meter)                          # Generic SCPI ScalarMeter CLI
+main.add_command(psu)                            # Generic SCPI PowerStimulus CLI
 
 
 if __name__ == "__main__":
