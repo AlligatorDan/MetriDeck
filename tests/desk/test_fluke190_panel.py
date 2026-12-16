@@ -560,9 +560,9 @@ def test_190_settings_note_wraps_and_does_not_widen_the_controls(qtbot, library,
     panel_190.resize(1280, 800)
     panel_190.show()
     qtbot.waitExposed(panel_190)
-    qtbot.waitUntil(lambda: panel_190.splitter.sizes()[0] > 0, timeout=5000)
+    qtbot.waitUntil(lambda: panel_190.splitter.sizes()[1] > 0, timeout=5000)
     QApplication.processEvents()
-    assert 0 < panel_190.splitter.sizes()[0] <= 360, panel_190.splitter.sizes()
+    assert 0 < panel_190.splitter.sizes()[1] <= 360, panel_190.splitter.sizes()
 
 
 def test_190_capture_bar_fits_a_1280_window_without_scrolling(qtbot, library, panel_190):
@@ -772,3 +772,39 @@ def test_190_2ch_dmm_plumbed_into_panel_and_meter_deck(qtbot, library, tmp_path)
     finally:
         assert worker.shutdown(5.0) is True
         panel.shutdown()
+
+
+def test_190_2ch_hantek_style_controls_and_option_pill_readings(qtbot, library):
+    """Fluke 190-2ch shows Hantek-style channel/trigger option cards right away (disabled until first read)
+    and uses borderless option-pill styling for readings and remaining settings (no spreadsheet grid)."""
+    from PySide6.QtWidgets import QFrame
+
+    panel, worker = build_panel(qtbot, library, FLUKE190_2CH)
+    assert panel.settings_form is not None
+    assert [b.title() for b in panel.form_boxes] == ["A", "B", "Timebase and trigger"]
+    for key in ("A range", "A coupling", "A bandwidth", "A probe", "B", "B bandwidth", "Timebase", "Trigger type"):
+        assert key in panel.form_controls
+    # Controls stay disabled until the first settings read arrives (matching Hantek CaptureTab).
+    assert not panel.form_controls["A coupling"].isEnabled()
+
+    # Readings and settings use option-pill styling inside rounded cards without spreadsheet gridlines.
+    for table in (panel.readings_table, panel.settings_table):
+        assert not table.showGrid()
+        assert table.frameShape() == QFrame.NoFrame
+        assert table.objectName() == "flukeKVTable"
+    assert panel.readings_table.horizontalHeader().isHidden()
+    assert panel.readings_box.title() == "Readings"
+    assert panel.controls_box.title() == "Meter controls"
+
+    worker.settings.emit({
+        "A": "on", "A range": "1 V/div", "A coupling": "DC", "A bandwidth": "Full", "A probe": "1:1",
+        "A position": "0.00 div", "B": "on", "B range": "1 V/div", "B coupling": "DC", "B bandwidth": "20 MHz",
+        "B probe": "1:1", "B position": "-1.00 div", "Timebase": "500 us/div",
+        "Trigger position": "0.00 div", "Trigger type": "edge", "Trigger source": "A",
+        "Trigger level": "0.00 div", "Trigger slope": "rising", "Trigger mode": "on trigger",
+        "Acquisition": "glitch detect",
+    })
+    assert panel.form_controls["A coupling"].isEnabled()
+    assert panel.form_controls["A bandwidth"].currentText() == "Full"
+    assert panel.form_controls["B bandwidth"].currentText() == "20 MHz"
+    assert panel.form_controls["Trigger type"].currentText() == "edge"

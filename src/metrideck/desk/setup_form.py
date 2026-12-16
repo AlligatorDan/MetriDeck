@@ -7,7 +7,7 @@ from decimal import Decimal, DecimalException, ROUND_HALF_UP
 import re
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import (QComboBox, QFormLayout, QGroupBox, QLineEdit, QScrollArea,
+from PySide6.QtWidgets import (QComboBox, QFormLayout, QGroupBox, QLineEdit, QPushButton, QScrollArea,
                                QSizePolicy, QSplitter, QWidget)
 
 from . import colours
@@ -101,15 +101,55 @@ def scroll_column(widget: QWidget, *, object_name: str = "") -> QScrollArea:
     return scroll
 
 
-def split(left: QWidget, right: QWidget) -> QSplitter:
-    """Horizontal splitter with the shared setup-column width on the left (I1)."""
+def split(controls: QWidget, canvas: QWidget, *, controls_on_right: bool = True) -> QSplitter:
+    """Horizontal splitter with the shared setup-column width (I1).
+
+    In Option B (Scope-First Canvas, default `controls_on_right=True`), the waveform canvas sits on the left
+    (`index 0`, stretch `1`) and the collapsible controls inspector docks on the right (`index 1`, width
+    `SETUP_COLUMN_W`). Pass `controls_on_right=False` for legacy left-controls placement."""
     s = QSplitter(Qt.Horizontal)
-    s.addWidget(left)
-    s.addWidget(right)
-    s.setStretchFactor(0, 0)
-    s.setStretchFactor(1, 1)
-    s.setSizes([SETUP_COLUMN_W, 880])
+    if controls_on_right:
+        s.addWidget(canvas)
+        s.addWidget(controls)
+        s.setStretchFactor(0, 1)
+        s.setStretchFactor(1, 0)
+        s.setCollapsible(0, False)
+        s.setCollapsible(1, True)
+        s.setSizes([880, SETUP_COLUMN_W])
+    else:
+        s.addWidget(controls)
+        s.addWidget(canvas)
+        s.setStretchFactor(0, 0)
+        s.setStretchFactor(1, 1)
+        s.setSizes([SETUP_COLUMN_W, 880])
     return s
+
+
+def make_controls_toggle(controls: QWidget, splitter: QSplitter) -> QPushButton:
+    """Shared 'Hide controls' / 'Show controls' toggle button for any scope workspace (Hantek, Fluke, plugins)."""
+    btn = QPushButton("Hide controls")
+    btn.setCheckable(True)
+    btn.setChecked(True)
+    btn.setToolTip("Show or collapse the right-hand instrument controls inspector")
+    saved_width = [SETUP_COLUMN_W]
+
+    def _toggle(show: bool) -> None:
+        if show:
+            controls.show()
+            btn.setText("Hide controls")
+            total = max(sum(splitter.sizes()), 880 + SETUP_COLUMN_W)
+            w = max(240, min(saved_width[0], max(240, total - 400)))
+            idx = splitter.indexOf(controls)
+            splitter.setSizes([w, total - w] if idx == 0 else [total - w, w])
+        else:
+            idx = splitter.indexOf(controls)
+            if 0 <= idx < len(splitter.sizes()) and splitter.sizes()[idx] > 0:
+                saved_width[0] = splitter.sizes()[idx]
+            controls.hide()
+            btn.setText("Show controls")
+
+    btn.toggled.connect(_toggle)
+    return btn
 
 
 def show(value: float, unit: str) -> str:
@@ -191,9 +231,14 @@ def flash(widget, ok: bool, tip: str = "") -> None:
 
 
 def titled(box: QGroupBox, title: str, key: str, dark: bool = True) -> None:
-    """A group box whose title is in the colour of `key` ('ch1', 'ch2', 'gen'); `apply_theme` re-colours it."""
+    """A group box whose title (and left accent border via dynamic property) uses `key` ('ch1', 'ch2', 'gen')."""
     box.setTitle(title)
+    box.setProperty("accent", key)
     box.setStyleSheet(f"QGroupBox::title {{ color: {colours.text(key, dark)}; }}")
+    style = box.style()
+    if style is not None:
+        style.unpolish(box)
+        style.polish(box)
 
 
 def tone_label(label, key: str | None, dark: bool) -> None:

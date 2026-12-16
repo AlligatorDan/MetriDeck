@@ -863,11 +863,21 @@ class WaveformView(QWidget):
             b.setCheckable(True)
             self._mode.addButton(b)
         self.reset_button.setChecked(True)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(self.plot, 1)
-        lay.addWidget(self._readout_scroll)
-        lay.addWidget(self._compact_readout)
+        self._stats_label = QLabel()
+        self._stats_label.setTextFormat(Qt.RichText)
+        self._stats_label.setFont(self._readout_value_font)
+        self._stats_label.setWordWrap(True)
+        self._stats_label.hide()
+        self._footer_frame = QFrame()
+        self._footer_frame.setObjectName("waveformFooter")
+        self._footer_frame.setFrameShape(QFrame.NoFrame)
+        footer_lay = QVBoxLayout(self._footer_frame)
+        footer_lay.setContentsMargins(0 if self._compact else 10, 0 if self._compact else 7,
+                                      0 if self._compact else 10, 0 if self._compact else 7)
+        footer_lay.setSpacing(5)
+        footer_lay.addWidget(self._stats_label)
+        footer_lay.addWidget(self._readout_scroll)
+        footer_lay.addWidget(self._compact_readout)
         show_group = QHBoxLayout()
         show_group.setContentsMargins(0, 0, 0, 0)
         show_group.setSpacing(4)
@@ -891,7 +901,12 @@ class WaveformView(QWidget):
         bottom.addGroup(show_group)
         bottom.addGroup(math_group)
         bottom.addGroup(toggle)
-        lay.addLayout(bottom)
+        footer_lay.addLayout(bottom)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        lay.addWidget(self.plot, 1)
+        lay.addWidget(self._footer_frame)
         self.apply_theme(True)
         self._sync_channel_buttons()
         self._label_axes()
@@ -929,12 +944,23 @@ class WaveformView(QWidget):
         self.reset_button.setEnabled(not empty)
         if empty:
             self._clear_readout()
+            self._stats_label.hide()
 
     # ---- appearance ---------------------------------------------------------------------------
     def apply_theme(self, dark: bool) -> None:
         bg, fg = _THEMES[bool(dark)]
         self._dark, self._bg, self._fg = bool(dark), bg, fg
         self.plot.setBackground(bg)
+        frame_border = "#2d323e" if self._dark else "#cfd5df"
+        self.plot.setStyleSheet(f"PlotWidget {{ border: 1px solid {frame_border}; border-radius: 6px; }}")
+        if self._compact:
+            self._footer_frame.setStyleSheet("")
+        else:
+            foot_bg = "#20232b" if self._dark else "#ffffff"
+            self._footer_frame.setStyleSheet(
+                f"#waveformFooter {{ background-color: {foot_bg}; border: 1px solid {frame_border}; border-radius: 6px; }}"
+                f"#waveformFooter QScrollArea, #waveformFooter QScrollArea > QWidget > QWidget {{ background: transparent; }}"
+            )
         for name in ("left", "bottom", "right"):
             ax = self.plot.getAxis(name)
             ax.setPen(fg)
@@ -963,6 +989,7 @@ class WaveformView(QWidget):
         self._place_level_marker()
         self._style_readout_headers()
         self._compact_readout.setStyleSheet(f"color: {self._fg};")
+        self._update_quick_stats()
 
     def _style_channel_buttons(self) -> None:
         for ch, btn in self.channel_buttons.items():
@@ -1447,6 +1474,52 @@ class WaveformView(QWidget):
         self._place_level_marker()
         self._show_empty()
         self._update_readout()
+        self._update_quick_stats()
+
+    def _update_quick_stats(self) -> None:
+        """Compact per-channel summary badges (Vpp, Vrms, Freq) shown in the non-compact plot footer."""
+        if self._compact or not self._traces:
+            self._stats_label.hide()
+            return
+        chips: list[str] = []
+        muted = colours.muted(self._dark)
+        val_fg = "#e6e9ef" if self._dark else "#181c24"
+        for ch in sorted(self._traces):
+            if not self.channel_visible(ch):
+                continue
+            tr = self._traces[ch]
+            label = self._channel_name(ch, tr.unit)
+            accent = colours.text(ch, self._dark)
+            bits: list[str] = []
+            try:
+                vpp = tr.vpp()
+                if vpp is not None and np.isfinite(vpp):
+                    bits.append(f"{_fmt_cursor(float(vpp), tr.unit, 3)}pp")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                rms = tr.rms()
+                if rms is not None and np.isfinite(rms):
+                    bits.append(f"{_fmt_cursor(float(rms), tr.unit, 3)} rms")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                freq = tr.freq()
+                if freq is not None and np.isfinite(freq) and freq > 0:
+                    bits.append(_fmt_cursor(float(freq), "Hz", 4))
+            except Exception:  # noqa: BLE001
+                pass
+            if bits:
+                chips.append(
+                    f"<span style='color:{accent};font-weight:600'>{label}</span> "
+                    f"<span style='color:{val_fg}'>{' · '.join(bits)}</span>"
+                )
+        if not chips:
+            self._stats_label.hide()
+            return
+        sep = f" &nbsp;<span style='color:{muted}'>|</span>&nbsp; "
+        self._stats_label.setText(sep.join(chips))
+        self._stats_label.show()
 
     def _fit_envelope(self, ch: int, tr: Trace | None) -> tuple[float, float] | None:
         env = self._envelope.get(ch)

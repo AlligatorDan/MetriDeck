@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication,
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, load_instruments
 from ..qt_gc import collect_garbage_on_gui_thread  # noqa: F401 - re-exported (moved to metrideck.qt_gc)
-from ..service.theme import apply_dark, apply_light
+from ..service.theme import apply_dark, apply_light, desk_stylesheet
 from . import colours
 from . import status as st
 from .analyse_tab import AnalyseTab
@@ -676,6 +676,7 @@ class MainWindow(QMainWindow):
         """The app palette and every tab's own colours (at startup and on a switch)."""
         dark = theme != "light"
         (apply_dark if dark else apply_light)(QApplication.instance())
+        self.setStyleSheet(desk_stylesheet(dark))
         for w in (self.capture_tab, self.analyse_tab, self.library_tab, self.desk_status):
             w.apply_theme(dark)
         self.instruments_page.apply_theme(dark)

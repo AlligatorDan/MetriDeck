@@ -16,7 +16,16 @@ from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QSplitter, QStackedWidget, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.models import MODELS
@@ -48,8 +57,29 @@ def _dot_pixmap(colour: str, dark: bool) -> QPixmap:
     return pm
 
 
-class InstrumentList(QListWidget):
-    """The rows: "All instruments", one per configured instrument, and "+ Add instrument…"."""
+class _StripItemShim:
+    """Lightweight item wrapper preserving `QListWidgetItem`-style `.text()`, `.data()`, `.toolTip()`, `.icon()`."""
+
+    def __init__(self, button: QPushButton, ident: str | None, label: str) -> None:
+        self._btn = button
+        self._ident = ident
+        self._label = label
+
+    def text(self) -> str:
+        return self._label
+
+    def data(self, role: int = Qt.UserRole) -> str | None:
+        return self._ident if role == Qt.UserRole else None
+
+    def toolTip(self) -> str:  # noqa: N802 - Qt naming parity
+        return self._btn.toolTip()
+
+    def icon(self) -> QIcon:
+        return self._btn.icon()
+
+
+class InstrumentList(QFrame):
+    """Option B horizontal top instrument switcher strip: All instruments, each configured instrument, and + Add."""
 
     add_requested = Signal()
     selected = Signal(str)
@@ -57,33 +87,63 @@ class InstrumentList(QListWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("instrumentStrip")
+        self.setFrameShape(QFrame.NoFrame)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._views: dict[str, StatusView] = {}
-        self._meter_ids: set[str] = set()           # every meter row
-        self._scope_meter_ids: set[str] = set()     # the ScopeMeters among them, which can open here
-        self._opens_here = False                    # whether they do (the page has a lender)
+        self._meter_ids: set[str] = set()
+        self._scope_meter_ids: set[str] = set()
+        self._opens_here = False
         self._dark = True
-        self._ident = HANTEK.id           # what is showing, so "Add instrument" can put it back
-        self.currentRowChanged.connect(self._on_current_row)
+        self._ident = HANTEK.id
+        self._entries: list[tuple[str | None, str, QPushButton, _StripItemShim]] = []
+        self._current_row = -1
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._scroll.setFixedHeight(42)
+
+        self._inner = QWidget()
+        self._row_layout = QHBoxLayout(self._inner)
+        self._row_layout.setContentsMargins(10, 5, 10, 5)
+        self._row_layout.setSpacing(6)
+        self._row_layout.addStretch(1)
+        self._scroll.setWidget(self._inner)
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self._scroll)
+        self._apply_strip_style()
+
+    def count(self) -> int:
+        return len(self._entries)
+
+    def item(self, row: int) -> _StripItemShim:
+        return self._entries[row][3]
+
+    def currentRow(self) -> int:  # noqa: N802 - Qt naming parity
+        return self._current_row
+
+    def setCurrentRow(self, row: int) -> None:  # noqa: N802 - Qt naming parity
+        if 0 <= row < len(self._entries):
+            self._activate_row(row)
 
     def labels(self) -> list[str]:
-        return [self.item(row).text() for row in range(self.count())]
+        return [label for _ident, label, _btn, _shim in self._entries]
 
     def ids(self) -> list[str | None]:
-        """What each row is: an instrument id, `BENCH`, or None for the "Add instrument" row."""
-        return [self.item(row).data(Qt.UserRole) for row in range(self.count())]
+        """What each chip is: an instrument id, `BENCH`, or None for the 'Add instrument' button."""
+        return [ident for ident, _label, _btn, _shim in self._entries]
 
     def current_id(self) -> str | None:
-        row = self.currentRow()
-        return None if row < 0 else self.ids()[row]
+        return None if not (0 <= self._current_row < len(self._entries)) else self._entries[self._current_row][0]
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
-        """Rebuild the Waveforms sidebar rows: "All instruments", every configured instrument, and
-        "+ Add instrument…".
-
-        Meter rows (Fluke ScopeMeters, OpenLCR) act purely as status-bearing navigation links into the
-        Meters tab: no meter panel is ever instantiated inside Waveforms (ADR-001 Invariant #2).
-        """
-        wanted = {BENCH: BENCH_LABEL, HANTEK.id: MODELS[HANTEK.model].display_name}
+        """Rebuild the Waveforms top strip chips: 'All instruments', every configured instrument, and '+ Add instrument…'."""
+        wanted: dict[str, str] = {BENCH: BENCH_LABEL, HANTEK.id: MODELS[HANTEK.model].display_name}
         meter_ids: set[str] = set()
         scope_meter_ids: set[str] = set()
         for config in items:
@@ -97,37 +157,54 @@ class InstrumentList(QListWidget):
                         scope_meter_ids.add(config.id)
         self._meter_ids = meter_ids
         self._scope_meter_ids = scope_meter_ids
-        meter_ids = {ident for ident in meter_ids if self._jumps(ident)}
+        jumping_ids = {ident for ident in meter_ids if self._jumps(ident)}
         was = self._ident
-        self.blockSignals(True)
-        self.clear()
-        for ident, label in wanted.items():
-            item = QListWidgetItem(label)
-            item.setData(Qt.UserRole, ident)
-            self.addItem(item)
-        add = QListWidgetItem(ADD_LABEL)
-        self.addItem(add)
-        self.blockSignals(False)
-        target = was if (was in wanted and was not in meter_ids) else HANTEK.id
-        self._select_row(target)
+
+        while self._row_layout.count():
+            child = self._row_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+        self._entries.clear()
+
+        entries_spec: list[tuple[str | None, str]] = list(wanted.items()) + [(None, ADD_LABEL)]
+        for row_idx, (ident, label) in enumerate(entries_spec):
+            if ident == HANTEK.id and self._row_layout.count() > 0:
+                sep = QFrame()
+                sep.setObjectName("stripSep")
+                sep.setFixedSize(1, 20)
+                self._row_layout.addWidget(sep)
+            btn = QPushButton(label)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setCheckable(ident is not None and not self._jumps(ident))
+            btn.setFocusPolicy(Qt.StrongFocus)
+            btn.clicked.connect(lambda _=False, r=row_idx: self._activate_row(r))
+            self._row_layout.addWidget(btn)
+            shim = _StripItemShim(btn, ident, label)
+            self._entries.append((ident, label, btn, shim))
+        self._row_layout.addStretch(1)
+
+        target = was if (was in wanted and was not in jumping_ids) else HANTEK.id
+        self._select_row(target, emit=False)
         self._repaint_rows()
 
     def select(self, ident: str) -> None:
-        """Show `ident` (the same thing a click on its row does)."""
-        self._select_row(ident)
+        """Show `ident` (the same thing a click on its chip does)."""
+        self._select_row(ident, emit=True)
 
     def set_opens_here(self, opens_here: bool) -> None:
-        """Whether a ScopeMeter row opens its meter on this page (True) or jumps to the Meters tab."""
+        """Whether a ScopeMeter chip opens its meter on this page (True) or jumps to the Meters tab."""
         self._opens_here = bool(opens_here)
+        for ident, _label, btn, _shim in self._entries:
+            btn.setCheckable(ident is not None and not self._jumps(ident))
         self._repaint_rows()
 
     def _jumps(self, ident: str | None) -> bool:
-        """A row that is a shortcut to the Meters tab: an OpenLCR, or any meter when nothing can open it here."""
+        """A chip that jumps to the Meters tab: an OpenLCR, or any meter when nothing can open it here."""
         return ident in self._meter_ids and not (self._opens_here and ident in self._scope_meter_ids)
 
     def set_status(self, status: dict | None, me_pid: int) -> None:
-        """The dots and tooltips: the Hantek from `view`, every meter from its own slot in the service's
-        protocol-2 status."""
+        """The dots and tooltips: the Hantek from `view`, every meter from its own slot in the service status."""
         self._views = {HANTEK.id: view(status, me_pid)}
         instruments = (status or {}).get("instruments") or {}
         for ident in self.ids():
@@ -136,7 +213,7 @@ class InstrumentList(QListWidget):
         self._repaint_rows()
 
     def ids_in_order(self) -> list[str]:
-        """The instrument ids top to bottom: the Hantek first, then the rest in the list's order."""
+        """The instrument ids left to right: the Hantek first, then the rest in the strip's order."""
         ids = [ident for ident in self.ids() if ident not in (BENCH, None)]
         return [HANTEK.id] + [ident for ident in ids if ident != HANTEK.id]
 
@@ -147,51 +224,116 @@ class InstrumentList(QListWidget):
         return self._views[ident].text if ident in self._views else ""
 
     def apply_theme(self, dark: bool) -> None:
-        self._dark = dark
+        self._dark = bool(dark)
+        self._apply_strip_style()
         self._repaint_rows()
 
     # ---- internals ---------------------------------------------------------------------------------
+    def _apply_strip_style(self) -> None:
+        if self._dark:
+            strip_bg = "#15171c"
+            border = "#282c36"
+            sep_bg = "#323744"
+        else:
+            strip_bg = "#e6e9ef"
+            border = "#cfd5df"
+            sep_bg = "#c2c9d6"
+        self.setStyleSheet(
+            f"#instrumentStrip {{ background-color: {strip_bg}; border-bottom: 1px solid {border}; }}"
+            f"#instrumentStrip QScrollArea, #instrumentStrip QScrollArea > QWidget > QWidget {{ background: transparent; }}"
+            f"#stripSep {{ background-color: {sep_bg}; }}"
+        )
+
+    def _chip_style(self, ident: str | None, active: bool) -> str:
+        if self._dark:
+            if ident is None:
+                return (
+                    "QPushButton { background: transparent; color: #949cab; border: 1px dashed #3d4352; "
+                    "border-radius: 6px; padding: 4px 10px; font-weight: 500; }"
+                    "QPushButton:hover { background: #232730; color: #e6e9ef; }"
+                )
+            if active:
+                return (
+                    "QPushButton { background: #242d3e; color: #ffffff; border: 1px solid #3b82f6; "
+                    "border-radius: 6px; padding: 4px 11px; font-weight: 600; }"
+                )
+            return (
+                "QPushButton { background: #1e2128; color: #c4cad6; border: 1px solid #2e3340; "
+                "border-radius: 6px; padding: 4px 11px; font-weight: 500; }"
+                "QPushButton:hover { background: #262b35; color: #ffffff; }"
+            )
+        if ident is None:
+            return (
+                "QPushButton { background: transparent; color: #5c6474; border: 1px dashed #aeb6c4; "
+                "border-radius: 6px; padding: 4px 10px; font-weight: 500; }"
+                "QPushButton:hover { background: #ffffff; color: #181c24; }"
+            )
+        if active:
+            return (
+                "QPushButton { background: #e8f1fc; color: #0f3d7a; border: 1px solid #1f6fbf; "
+                "border-radius: 6px; padding: 4px 11px; font-weight: 600; }"
+            )
+        return (
+            "QPushButton { background: #ffffff; color: #2b3240; border: 1px solid #cfd5df; "
+            "border-radius: 6px; padding: 4px 11px; font-weight: 500; }"
+            "QPushButton:hover { background: #f4f6fa; color: #11151d; }"
+        )
+
     def _repaint_rows(self) -> None:
-        for row, ident in enumerate(self.ids()):
-            item = self.item(row)
-            if ident is None:                       # "Add instrument…": no instrument, no dot
-                item.setIcon(QIcon())
-                item.setToolTip("Add a meter to the instrument list")
+        for row, (ident, label, btn, _shim) in enumerate(self._entries):
+            active = row == self._current_row and ident is not None and not self._jumps(ident)
+            btn.setChecked(active)
+            btn.setStyleSheet(self._chip_style(ident, active))
+            if ident is None:
+                btn.setIcon(QIcon())
+                btn.setText(label)
+                btn.setToolTip("Add a meter to the instrument list")
                 continue
             if ident == BENCH:
-                item.setIcon(QIcon())
-                item.setToolTip("Every instrument at once")
+                btn.setIcon(QIcon())
+                btn.setText(label)
+                btn.setToolTip("Every instrument at once")
                 continue
             shown = self._views.get(ident)
-            suffix = " (Meters tab)" if self._jumps(ident) else ""
+            jumps = self._jumps(ident)
+            btn.setText(f"{label} ↗" if jumps else label)
+            suffix = " (Meters tab)" if jumps else ""
             if shown is None:
-                item.setIcon(QIcon(_dot_pixmap("green", self._dark)))
-                item.setToolTip(f"{item.text()}{suffix}")         # the full name, even before a status says more
+                btn.setIcon(QIcon(_dot_pixmap("green", self._dark)))
+                btn.setToolTip(f"{label}{suffix}")
                 continue
-            item.setIcon(QIcon(_dot_pixmap(shown.color, self._dark)))
-            item.setToolTip(f"{item.text()}{suffix}: {shown.text}")
+            btn.setIcon(QIcon(_dot_pixmap(shown.color, self._dark)))
+            btn.setToolTip(f"{label}{suffix}: {shown.text}")
 
-    def _select_row(self, ident: str) -> None:
-        for row, row_ident in enumerate(self.ids()):
+    def _select_row(self, ident: str, *, emit: bool = False) -> None:
+        for row, (row_ident, _label, _btn, _shim) in enumerate(self._entries):
             if row_ident == ident:
-                self.setCurrentRow(row)
+                if emit:
+                    self._activate_row(row)
+                else:
+                    self._current_row = row
+                    self._ident = ident
+                    self._repaint_rows()
                 return
 
-    def _on_current_row(self, row: int) -> None:
-        ident = self.current_id()
-        if ident is None:                           # "Add instrument…": ask, and put the page back
-            self.blockSignals(True)
-            self._select_row(self._ident)
-            self.blockSignals(False)
+    def _activate_row(self, row: int) -> None:
+        if not (0 <= row < len(self._entries)):
+            return
+        ident = self._entries[row][0]
+        if ident is None:
+            self._repaint_rows()
             self.add_requested.emit()
             return
-        if self._jumps(ident):                      # meter shortcut: keep Waveforms where it is, jump to Meters
-            self.blockSignals(True)
-            self._select_row(self._ident)
-            self.blockSignals(False)
+        if self._jumps(ident):
+            self._repaint_rows()
             self.meter_selected.emit(ident)
             return
+        if row == self._current_row and ident == self._ident:
+            self._repaint_rows()
+            return
+        self._current_row = row
         self._ident = ident
+        self._repaint_rows()
         self.selected.emit(ident)
 
 
@@ -240,22 +382,16 @@ class InstrumentsPage(QWidget):
         self._active = True                         # Waveforms is the tab showing (the window says when not)
 
         self.instrument_list = InstrumentList()
-        self.instrument_list.setMinimumWidth(LIST_MIN_WIDTH)
         self.stack = QStackedWidget()
         self.bench_page = BenchView(library, self.panels, meter_panels=meter_panels)
         self.stack.addWidget(self.bench_page)
         self.stack.addWidget(capture_tab)
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(self.instrument_list)
-        split.addWidget(self.stack)
-        split.setCollapsible(0, False)
-        split.setCollapsible(1, False)
-        split.setStretchFactor(0, 0)
-        split.setStretchFactor(1, 1)
-        split.setSizes([LIST_WIDTH, 1000])
-        self.splitter = split
-        layout = QHBoxLayout(self)
-        layout.addWidget(split)
+        self.splitter = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.instrument_list)
+        layout.addWidget(self.stack, 1)
 
         self.instrument_list.selected.connect(self.select)
         self.instrument_list.meter_selected.connect(self.meter_selected)

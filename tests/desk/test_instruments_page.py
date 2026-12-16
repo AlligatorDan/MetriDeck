@@ -384,23 +384,18 @@ def test_a_meter_that_appears_later_gets_the_theme_and_the_status(make_page, reg
     assert panel.status_label.styleSheet() == colours.style("red", False)   # light, like the rest
 
 
-def test_instrument_list_is_resizable_in_a_splitter_with_narrow_default(qtbot, make_page):
-    from PySide6.QtWidgets import QSplitter
-
+def test_instrument_list_is_top_strip_giving_stack_full_width(qtbot, make_page):
+    """Option B (Scope-First Canvas): the instrument switcher is a compact horizontal strip above the stack,
+    giving the active scope canvas the full window width."""
     page = make_page(FLUKE, OTHER)
     w = page.widget
     w.resize(1280, 800)
     w.show()
     qtbot.wait(50)
-    splitter = w.findChild(QSplitter)
-    assert splitter is not None
-    assert splitter.indexOf(w.instrument_list) == 0 and splitter.indexOf(w.stack) == 1
-    assert 110 <= w.instrument_list.minimumWidth() <= 140
-    assert w.instrument_list.maximumWidth() > 200          # not fixed at 200 px
-    assert 195 <= w.instrument_list.width() <= 215         # default around 205 px
-    splitter.setSizes([240, 1040])
-    qtbot.wait(20)
-    assert w.instrument_list.width() >= 220                # user can drag it wider
+    assert w.instrument_list.height() <= 48
+    assert w.stack.y() >= w.instrument_list.height()
+    assert w.stack.width() >= 1260
+    assert w.instrument_list.width() >= 1260
 
 
 # ---- F1 & F6: reassignment port filing and panel/worker disposal -------------------------------------

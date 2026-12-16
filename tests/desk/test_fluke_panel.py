@@ -570,9 +570,9 @@ def test_controls_column_starts_at_most_360_px(qtbot, library, config):
     panel.resize(1280, 800)
     panel.show()
     qtbot.waitExposed(panel)
-    qtbot.waitUntil(lambda: panel.splitter.sizes()[0] > 0, timeout=5000)
+    qtbot.waitUntil(lambda: panel.splitter.sizes()[1] > 0, timeout=5000)
     QApplication.processEvents()
-    assert 0 < panel.splitter.sizes()[0] <= CONTROLS_MAX_W, (config.id, panel.splitter.sizes())
+    assert 0 < panel.splitter.sizes()[1] <= CONTROLS_MAX_W, (config.id, panel.splitter.sizes())
 
 
 # ---- a 123's readings: the value, the time the meter keeps for it, and the dash for none ---------------
@@ -1055,7 +1055,7 @@ def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtb
     panel = win.meters_page.panels["fluke123"]
     QApplication.processEvents()
 
-    empty_left_w = panel.splitter.sizes()[0]
+    empty_ctrl_w = panel.splitter.sizes()[1]
     hbar = panel.scroll.horizontalScrollBar()
     assert hbar.maximum() == 0
 
@@ -1064,14 +1064,14 @@ def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtb
     until(qtbot, lambda: len(panel.view.curves) == 2)
     QApplication.processEvents()
     assert hbar.maximum() == 0
-    assert panel.splitter.sizes()[0] >= empty_left_w
+    assert panel.splitter.sizes()[1] >= empty_ctrl_w
 
     # Turn a math channel (A - B) on
     panel.view.set_math([{"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}])
     QApplication.processEvents()
     assert panel.view._math_curves["M1"].isVisible()
     assert hbar.maximum() == 0
-    assert panel.splitter.sizes()[0] >= empty_left_w
+    assert panel.splitter.sizes()[1] >= empty_ctrl_w
 
     # Cursor readout columns still keep identical geometry when dragging cursors
     panel.view.set_cursors(-0.0002, 0.0002)
@@ -2078,7 +2078,7 @@ def test_the_two_forms_size_their_fields_alike(qtbot, library, tmp_path):
 
         hantek_splitter = hantek.findChild(QSplitter)
         assert hantek_splitter is not None
-        assert hantek_splitter.sizes()[0] == panel.splitter.sizes()[0] == sf.SETUP_COLUMN_W
+        assert hantek_splitter.sizes()[1] == panel.splitter.sizes()[1] == sf.SETUP_COLUMN_W
         assert hantek.settings_box.width() == panel.settings_form.width()
         assert hantek.vdiv_edits[1].width() == panel.form_controls["A range"].width()
     finally:

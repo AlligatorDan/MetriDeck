@@ -12,12 +12,12 @@ from datetime import datetime
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QBrush, QFont, QFontDatabase
+from PySide6.QtCore import QObject, QRectF, QRunnable, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QBrush, QColor, QFont, QFontDatabase, QPainter, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPlainTextEdit,
-                               QPushButton, QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QSizePolicy, QStyledItemDelegate, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..instruments.fluke.scopemeter import HELD_MESSAGE, level_origin, writable_choices, writable_grid
 from ..instruments.fluke.profiles import PROFILES
@@ -128,6 +128,59 @@ def _capture_label(capture, settings: dict, fallback: str, inputs: tuple[str, ..
             return fallback
         letters.append(label)
     return "+".join(letters) if letters else fallback
+
+
+class _OptionPillDelegate(QStyledItemDelegate):
+    """Paints key-value table rows in the visual style of option selections: muted form label in column 0
+    and rounded recessed value pills in columns 1+ (no spreadsheet gridlines or harsh cell borders)."""
+
+    def __init__(self, dark: bool, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._dark = dark
+
+    def set_dark(self, dark: bool) -> None:
+        self._dark = dark
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setFont(option.font)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        fm = option.fontMetrics
+        if index.column() == 0:
+            color = QColor("#9aa3b2" if self._dark else "#5a6372")
+            painter.setPen(color)
+            r = option.rect.adjusted(2, 0, -6, 0)
+            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(0, r.width()))
+            painter.drawText(r, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        else:
+            pill = QRectF(option.rect.adjusted(2, 2, -2, -2))
+            bg = QColor("#171a21" if self._dark else "#f4f6fa")
+            border = QColor("#353b4a" if self._dark else "#cfd5df")
+            painter.setBrush(bg)
+            painter.setPen(QPen(border, 1.0))
+            painter.drawRoundedRect(pill, 4.0, 4.0)
+
+            fg_role = index.data(Qt.ItemDataRole.ForegroundRole)
+            if isinstance(fg_role, QBrush):
+                fg = fg_role.color()
+            elif isinstance(fg_role, QColor):
+                fg = fg_role
+            elif not text or text == MISSING:
+                fg = QColor("#6b7385" if self._dark else "#8e97a8")
+            else:
+                fg = QColor("#e6e9ef" if self._dark else "#181c24")
+            painter.setPen(fg)
+            inner = option.rect.adjusted(9, 0, -9, 0)
+            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(0, inner.width()))
+            painter.drawText(inner, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        painter.restore()
+
+    def sizeHint(self, option, index) -> QSize:
+        base = super().sizeHint(option, index)
+        h = max(base.height() + 4, 24)
+        w = base.width() + (10 if index.column() == 0 else 18)
+        return QSize(w, h)
 
 
 class FlukePanel(QWidget):
@@ -293,23 +346,38 @@ class FlukePanel(QWidget):
         self.settings_paused_label.setWordWrap(True)
         self.settings_paused_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.settings_paused_label.hide()
+        self._kv_delegate = _OptionPillDelegate(self._dark, self)
         self.settings_heading = QLabel("Settings")
         self.settings_heading.setTextFormat(Qt.PlainText)
         self.settings_heading.setWordWrap(True)     # the 190's note is long: it wraps, and does not widen the pane
         self.settings_heading.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.settings_table = self._table(0, ("Setting", "Value"))
+        self.settings_table = self._table(0, ("Setting", "Value"), hide_header=True)
+        self.settings_box = QGroupBox("Settings")
+        sb_lay = QVBoxLayout(self.settings_box)
+        sb_lay.setContentsMargins(0, 2, 0, 2)
+        sb_lay.setSpacing(2)
+        sb_lay.addWidget(self.settings_table)
         if not self.model.decodable_setup:
             # no decoded setup to show, so no empty table: the heading says why, and Raw setup shows the bytes
             self.settings_heading.setText(
                 "Settings: not decoded for this meter (Raw setup… shows the meter's own bytes)")
             self.settings_table.hide()
+            self.settings_box.hide()
+        else:
+            self.settings_heading.hide()
         reading_columns = ("Reading", "Value") if self._slot_readings else ("Reading", "A", "B")
-        self.readings_table = self._table(len(self._reading_rows), reading_columns)
+        self.readings_table = self._table(len(self._reading_rows), reading_columns, hide_header=self._slot_readings)
         self.readings_table.verticalHeader().setVisible(False)
         self.readings_table.setWordWrap(False)
         for row, (label, _key) in enumerate(self._reading_rows):
             self.readings_table.setItem(row, 0, QTableWidgetItem(label))
         self._fit_readings_height()
+        self.readings_box = QGroupBox("Readings")
+        rb_lay = QVBoxLayout(self.readings_box)
+        rb_lay.setContentsMargins(0, 2, 0, 2)
+        rb_lay.setSpacing(4)
+        rb_lay.addWidget(self.paused_label)
+        rb_lay.addWidget(self.readings_table)
         self.clock_label = QLabel()
         self.clock_label.setTextFormat(Qt.PlainText)
         self.clock_label.setWordWrap(True)
@@ -349,7 +417,7 @@ class FlukePanel(QWidget):
         self.live_label.setTextFormat(Qt.PlainText)
         self.live_label.setWordWrap(True)
         self.live_label.hide()
-        self.samples_label = QLabel("Samples")
+        self.samples_label = QLabel("Depth")
         self.samples_combo = QComboBox()
         for label_txt, canonical in SAMPLES_190_ITEMS:
             self.samples_combo.addItem(label_txt, canonical)
@@ -401,7 +469,7 @@ class FlukePanel(QWidget):
         self.recall_capture_button = QPushButton("Recall & capture")
         self.recall_capture_button.clicked.connect(self.recall_selected_memory)
         mem_layout = QVBoxLayout(self.memory_box)
-        mem_layout.setContentsMargins(4, 4, 4, 4)
+        mem_layout.setContentsMargins(0, 2, 0, 2)
         mem_layout.setSpacing(4)
         mem_layout.addWidget(self.memory_combo)
         mem_btns = QHBoxLayout()
@@ -417,11 +485,11 @@ class FlukePanel(QWidget):
 
         # ---- the layout ---------------------------------------------------------------------------
         controls = QVBoxLayout()
-        controls.setContentsMargins(6, 6, 6, 6)     # the column's own margins count in its width (CONTROLS_MAX_W)
+        controls.setContentsMargins(3, 6, 3, 6)     # the column's own margins count in its width (CONTROLS_MAX_W)
+        controls.setSpacing(6)
         controls.addWidget(self.identity_label)
         controls.addWidget(self.status_label)
         controls.addWidget(self.held_label)
-        controls.addWidget(self.paused_label)
         controls.addWidget(self.settings_paused_label)
         row = QHBoxLayout()
         row.addWidget(self.read_at_label, 1)
@@ -430,23 +498,27 @@ class FlukePanel(QWidget):
         controls.addLayout(row)
         controls.addWidget(self.settings_heading)
         self._form_row = controls.count()      # the settings form, when it is built, goes in above the table
-        controls.addWidget(self.settings_table, 1)
-        controls.addWidget(QLabel("Readings"))
-        controls.addWidget(self.readings_table)
+        controls.addWidget(self.settings_box)
+        controls.addWidget(self.readings_box)
+        self.controls_box = QGroupBox("Meter controls")
+        cb_lay = QVBoxLayout(self.controls_box)
+        cb_lay.setContentsMargins(0, 2, 0, 2)
+        cb_lay.setSpacing(4)
         clock_row = QHBoxLayout()
         clock_row.addWidget(self.clock_label, 1)
         clock_row.addWidget(self.clock_button)
-        controls.addLayout(clock_row)
+        cb_lay.addLayout(clock_row)
         actions = QGridLayout()             # two to a row: three columns would make the controls column ~490 px
-        actions.setHorizontalSpacing(4)
+        actions.setHorizontalSpacing(3)
+        actions.setVerticalSpacing(4)
         for index, button in enumerate((self.auto_set_button, self.arm_button, self.force_trigger_button,
                                         self.screenshot_button, self.keypad_button, self.meter_button,
                                         self.save_setup_button, self.load_setup_button)):
             actions.addWidget(button, index // ACTION_COLUMNS, index % ACTION_COLUMNS)
-        controls.addLayout(actions)
+        cb_lay.addLayout(actions)
+        controls.addWidget(self.controls_box)
         controls.addWidget(self.memory_box)
-        if not self.model.decodable_setup:
-            controls.addStretch(1)      # no settings table to fill the column: the spare room goes below the controls
+        controls.addStretch(1)
         box = QWidget()
         box.setLayout(controls)
         scroll = setup_form.scroll_column(box)
@@ -472,16 +544,17 @@ class FlukePanel(QWidget):
 
         self.meter_view = self._build_meter_view()
 
-        # the right-hand column: the capture bar above the meter readout / optional waveform view. The bar's
-        # rows belong to this column itself, so the buttons are its children, not a widget of their own.
+        # the main canvas column (left side in Option B): capture bar above the meter readout / waveform view.
         right = QWidget()
         rl = QVBoxLayout(right)
-        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setContentsMargins(10, 8, 10, 6)
+        rl.setSpacing(6)
         self.primary_capture_button.setMinimumWidth(110)
         self.primary_capture_button.setStyleSheet(capture_style(self._dark))
         # two rows of options, not one: a four-input meter's six capture buttons plus Min/Max and Download
         # recording would need ~970 px, and that width would squeeze the controls column out of a 1280 px window
         captures = QHBoxLayout()
+        captures.setSpacing(6)
         captures.addWidget(self.primary_capture_button)
         for button in self.capture_buttons.values():
             if button is not self.primary_capture_button:
@@ -490,6 +563,7 @@ class FlukePanel(QWidget):
         captures.addWidget(self.waveform_view_button)
         rl.addLayout(captures)
         options = QHBoxLayout()
+        options.setSpacing(6)
         options.addWidget(self.live_button)
         options.addWidget(self.save_frame_button)
         options.addWidget(self.samples_label)
@@ -508,6 +582,8 @@ class FlukePanel(QWidget):
         self._paint_meter_view()
         split = setup_form.split(scroll, right)
         self.splitter = split
+        self.controls_toggle = setup_form.make_controls_toggle(scroll, split)
+        options.addWidget(self.controls_toggle)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(split)
@@ -603,22 +679,34 @@ class FlukePanel(QWidget):
         self._ask_keypad.connect(self.worker.set_keypad)
         self._to_ask_release.connect(self.worker.ask_release)
         self._to_override.connect(self.worker.override)
+        # Fluke 190-2ch shows the Hantek-style channel & trigger cards right away (disabled until first read).
+        if self._is_190_2ch:
+            self._writable = writable_choices(self.config.model, {})
+            if self._writable:
+                self._build_settings_form()
+        self._fit_settings_height()
         self._paint_status()
         self._paint_clock()
         self._paint_controls()
 
     # ---- building the panel ----------------------------------------------------------------------
-    def _table(self, rows: int, headers: tuple[str, ...]) -> QTableWidget:
+    def _table(self, rows: int, headers: tuple[str, ...], *, hide_header: bool = False) -> QTableWidget:
         table = QTableWidget(rows, len(headers))
+        table.setObjectName("flukeKVTable")
         table.setHorizontalHeaderLabels(headers)
         table.setEditTriggers(QTableWidget.NoEditTriggers)
-        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setSelectionMode(QTableWidget.NoSelection)
+        table.setFocusPolicy(Qt.NoFocus)
+        table.setShowGrid(False)
+        table.setFrameShape(QFrame.NoFrame)
         table.verticalHeader().setVisible(False)
+        table.setItemDelegate(self._kv_delegate)
         hdr = table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         for col in range(1, len(headers)):
             hdr.setSectionResizeMode(col, QHeaderView.Stretch)
         hdr.setStretchLastSection(True)
+        hdr.setVisible(not hide_header)
         return table
 
     def is_waveform_visible(self) -> bool:
@@ -915,11 +1003,34 @@ class FlukePanel(QWidget):
         return READING_UNITS_123.get(self._settings.get(f"{channel} reading", "")) or None
 
     def _fit_readings_height(self) -> None:
-        """Show the header and every reading row without a vertical scrollbar."""
+        """Show the header (when visible) and every reading row without a vertical scrollbar."""
         self.readings_table.resizeRowsToContents()
-        hdr_h = self.readings_table.horizontalHeader().sizeHint().height()
+        hdr = self.readings_table.horizontalHeader()
+        hdr_h = hdr.sizeHint().height() if not hdr.isHidden() else 0
         rows_h = sum(self.readings_table.rowHeight(r) for r in range(self.readings_table.rowCount()))
         self.readings_table.setFixedHeight(hdr_h + rows_h + 2 * self.readings_table.frameWidth())
+
+    def _fit_settings_height(self) -> None:
+        """Size the read-only settings card cleanly to its rows, hiding it when empty under a settings form."""
+        if not self.model.decodable_setup:
+            self.settings_box.hide()
+            return
+        rows = self.settings_table.rowCount()
+        if self.settings_form is not None:
+            self.settings_heading.hide()
+            self.settings_box.setTitle("Other settings")
+            if rows == 0:
+                self.settings_box.hide()
+                return
+            self.settings_box.show()
+        else:
+            self.settings_heading.hide()
+            self.settings_box.setTitle("Settings")
+            self.settings_box.show()
+        self.settings_table.resizeRowsToContents()
+        rows_h = sum(self.settings_table.rowHeight(r) for r in range(rows))
+        cap = 220 if self.settings_form is not None else 135
+        self.settings_table.setFixedHeight(min(max(rows_h, 28 if rows == 0 else rows_h), cap))
 
     def _capture_button(self, label: str) -> QPushButton:
         button = QPushButton(f"Capture {label}")
@@ -1569,6 +1680,7 @@ class FlukePanel(QWidget):
         for row, (name, value) in enumerate(rows):
             self.settings_table.setItem(row, 0, QTableWidgetItem(name))
             self.settings_table.setItem(row, 1, QTableWidgetItem(value))
+        self._fit_settings_height()
 
     @Slot(dict)
     def _on_reading_info(self, info: dict) -> None:
@@ -1865,6 +1977,10 @@ class FlukePanel(QWidget):
         c = setup_form.combo(fl, "Coupling", self._writable.get(f"{letter} coupling", ()),
                              pick=lambda c: self._pick(f"{letter} coupling", c.currentText(), c, picked=True))
         self.form_controls[f"{letter} coupling"] = c
+        if f"{letter} bandwidth" in self._writable:
+            c = setup_form.combo(fl, "Bandwidth", self._writable.get(f"{letter} bandwidth", ()),
+                                 pick=lambda c: self._pick(f"{letter} bandwidth", c.currentText(), c, picked=True))
+            self.form_controls[f"{letter} bandwidth"] = c
         probes = self._writable.get(f"{letter} probe", ())
         c = setup_form.combo(fl, "Probe", [v.split(":")[0] for v in probes],
                              pick=lambda c: self._pick(f"{letter} probe", c.currentText(), c, picked=True))
@@ -1889,6 +2005,10 @@ class FlukePanel(QWidget):
             # the layout, disabled with the reason, through every repaint (_form_disabled in _paint_controls).
             self._form_disabled["Trigger position"] = "The meter's trigger position is not settable from here"
             e.setToolTip(self._form_disabled["Trigger position"])
+        if "Trigger type" in self._writable:
+            c = setup_form.combo(fl, "Trigger mode", self._writable.get("Trigger type", ()),
+                                 pick=lambda c: self._pick("Trigger type", c.currentText(), c, picked=True))
+            self.form_controls["Trigger type"] = c
         c = setup_form.combo(fl, "Source", self._writable.get("Trigger source", ()),
                              pick=lambda c: (self._pick("Trigger source", c.currentText(), c, picked=True),
                                              self._paint_controls()))     # Level waits while the source is Ext
@@ -1903,7 +2023,7 @@ class FlukePanel(QWidget):
                             commit=self._commit_level)
         e.setToolTip("The trigger level in volts, at the source input's current V/div")
         self.form_controls["Trigger level"] = e
-        c = setup_form.combo(fl, "Slope", SLOPE_ITEMS,
+        c = setup_form.combo(fl, "Slope", self._slope_items(),
                              pick=lambda c: self._pick("Trigger slope", c.currentText(), c, picked=True))
         c.setToolTip("The meter's own words are rising and falling")
         self.form_controls["Trigger slope"] = c
@@ -2112,7 +2232,8 @@ class FlukePanel(QWidget):
                 effective[name] = canonical
                 changes[name] = canonical
                 widgets[name] = widget
-        for name in ("B", "A coupling", "B coupling", "Acquisition", "A bandwidth", "B bandwidth", "Display"):
+        for name in ("B", "A coupling", "B coupling", "Acquisition", "A bandwidth", "B bandwidth", "Display",
+                     "Trigger type"):
             if name in pending:
                 intent, widget, _picked = pending[name]
                 effective[name] = intent
@@ -2412,7 +2533,7 @@ class FlukePanel(QWidget):
             self._missing_fields.discard(name)
             value = settings[name]
             try:
-                if name in ("A coupling", "B coupling", "Trigger source"):
+                if name in ("A coupling", "B coupling", "A bandwidth", "B bandwidth", "Trigger type", "Trigger source"):
                     self._set_combo(widget, value)
                 elif name in ("A probe", "B probe"):
                     self._set_combo(widget, value.split(":")[0])
@@ -2735,7 +2856,7 @@ class FlukePanel(QWidget):
                 if self.dmm_probe_combo is not None:
                     self.dmm_probe_combo.setEnabled(dmm_ok)
         if self.settings_form is not None:
-            free_form = self._form_free()
+            free_form = self._form_free() and bool(self._settings)
             for name, widget in self.form_controls.items():
                 if name == "A":
                     continue                       # shown, never writable (R4-7): its own tip stays
@@ -2764,6 +2885,9 @@ class FlukePanel(QWidget):
     # ---- theme and closing -------------------------------------------------------------------------
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
+        self._kv_delegate.set_dark(dark)
+        self.settings_table.viewport().update()
+        self.readings_table.viewport().update()
         self.view.apply_theme(dark)
         self.primary_capture_button.setStyleSheet(capture_style(dark))
         self.status_row.apply_theme(dark)

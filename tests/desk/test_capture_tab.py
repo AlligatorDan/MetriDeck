@@ -909,3 +909,34 @@ def test_math_edit_with_nothing_shown_does_not_follow_a_save_that_ends_off_scree
     rec, = tab.library.list_captures()
     assert rec.math == []                                           # never shown: the edit only changed the setup
     assert win.device_math.get("hantek") == [MUL]
+
+
+def test_controls_toggle_collapses_and_restores_right_inspector(rig, qtbot):
+    rig.win.resize(1280, 800)
+    rig.win.show()
+    qtbot.waitExposed(rig.win)
+    tab = rig.tab
+    # Option B: waveform canvas on left (index 0), controls inspector on right (index 1).
+    assert tab.splitter.widget(0).isAncestorOf(tab.view)
+    assert tab.controls_toggle.text() == "Hide controls"
+    assert not tab.splitter.widget(1).isHidden()
+
+    tab.controls_toggle.click()
+    assert tab.controls_toggle.text() == "Show controls"
+    assert tab.splitter.widget(1).isHidden()
+
+    tab.controls_toggle.click()
+    assert tab.controls_toggle.text() == "Hide controls"
+    assert not tab.splitter.widget(1).isHidden()
+
+
+def test_waveform_view_quick_stats_shows_measurements_and_hides_on_clear(rig):
+    view = rig.tab.view
+    assert view._stats_label.isHidden()
+    cap = make_capture(freq=1000)
+    view.show_capture(cap)
+    assert not view._stats_label.isHidden()
+    text = view._stats_label.text()
+    assert "CH1" in text and "Vpp" in text and "rms" in text
+    view.clear()
+    assert view._stats_label.isHidden()

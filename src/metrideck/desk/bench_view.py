@@ -19,11 +19,12 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig
 from . import colours
+from .capture_tab import capture_style
 from .library import capture_fingerprint
 from .plot import WaveformView
 from .status import StatusView, instrument_view, view
@@ -57,13 +58,15 @@ class _Dot(QLabel):
         self.setStyleSheet(f"background: {colours.trace(shown.color, dark)}; border-radius: 7px;")
 
 
-class Lane(QWidget):
+class Lane(QFrame):
     """One instrument: its name (click it to go to its panel), status, key settings and last capture."""
 
     selected = Signal(str)              # its name was clicked: show this instrument
 
     def __init__(self, ident: str, title: str, dark: bool) -> None:
         super().__init__()
+        self.setObjectName("benchLaneCard")
+        self.setFrameShape(QFrame.NoFrame)
         self.ident = ident
         self._dark = dark
         self.shown: object = None       # the capture its plot is showing, so it is never drawn twice
@@ -78,17 +81,21 @@ class Lane(QWidget):
         self.status = QLabel("")
         self.settings_label = QLabel(NOT_READ)
         self.outcome = QLabel("")
+        self.outcome.hide()
         self.plot = WaveformView(compact=True)
         self.plot.set_empty_text("no capture yet")
         self.plot.set_math_editable(False)      # a lane is compact: math is edited on the instrument's own page
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
         top.addWidget(self.state)
         top.addWidget(self.name)
-        top.addWidget(self.status, 1)
+        top.addWidget(self.status)
+        top.addStretch(1)
         body = QVBoxLayout(self)
-        body.setContentsMargins(6, 4, 6, 4)
+        body.setContentsMargins(10, 6, 10, 6)
+        body.setSpacing(2)
         body.addLayout(top)
         body.addWidget(self.settings_label)
         body.addWidget(self.outcome)
@@ -133,10 +140,23 @@ class Lane(QWidget):
 
     def say(self, text: str, colour: str | None) -> None:
         self.outcome.setText(text)
+        self.outcome.setVisible(bool(text))
         self.outcome.setStyleSheet("" if colour is None else f"color: {colours.trace(colour, self._dark)};")
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
+        bg = "#232730" if dark else "#ffffff"
+        border = "#323744" if dark else "#cfd5df"
+        fg = "#e6e9ef" if dark else "#181c24"
+        self.setStyleSheet(
+            f"#benchLaneCard {{ background-color: {bg}; border: 1px solid {border}; border-radius: 7px; }}"
+        )
+        self.name.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; padding: 1px 2px; "
+            f"font-weight: 600; font-size: 10.5pt; color: {fg}; }}"
+            f"QPushButton:hover {{ text-decoration: underline; }}"
+        )
+        self.settings_label.setStyleSheet(f"color: {colours.muted(dark)};")
         self.plot.apply_theme(dark)
 
 
@@ -174,20 +194,30 @@ class BenchView(QWidget):
         self._aborted = self._advancing = self._finished = False
 
         self.capture_button = QPushButton(CAPTURE_ALL)
+        self.capture_button.setMinimumWidth(130)
+        self.capture_button.setStyleSheet(capture_style(self._dark))
         self.capture_button.setToolTip(
             "Capture every instrument in parallel. An instrument another program is using "
             f"is waited for for {BENCH_WAIT_S:g} s and then skipped.")
         self.note = QLabel("")
         self.note.setWordWrap(True)
         self._scroll = QScrollArea()
+        self._scroll.setFrameShape(QFrame.NoFrame)
         self._scroll.setWidgetResizable(True)
         self._lane_box = QWidget()
         self._lane_layout = QVBoxLayout(self._lane_box)
-        self._lane_layout.setContentsMargins(0, 0, 0, 0)
+        self._lane_layout.setContentsMargins(0, 0, 4, 0)
+        self._lane_layout.setSpacing(8)
         self._scroll.setWidget(self._lane_box)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(10)
+        header.addWidget(self.capture_button)
+        header.addWidget(self.note, 1)
         layout = QVBoxLayout(self)
-        layout.addWidget(self.capture_button)
-        layout.addWidget(self.note)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(6)
+        layout.addLayout(header)
         layout.addWidget(self._scroll, 1)
         self.capture_button.clicked.connect(self.capture)
 
@@ -283,6 +313,7 @@ class BenchView(QWidget):
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = dark
+        self.capture_button.setStyleSheet(capture_style(dark))
         for lane in self.lanes.values():
             lane.apply_theme(dark)
         self._paint()
