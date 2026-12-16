@@ -33,6 +33,9 @@ from .worker import Cancelled, ScopeWorker, is_outage
 log = logging.getLogger("metrideck.desk")
 
 POLL_MIN_MS = 50                     # a readings poll may not spin
+LIVE_INTERVAL_MS = 150               # delay after a live waveform frame before requesting the next one
+LIVE_RETRY_MS = 1500                 # retry delay while live waveform streaming is paused or errored
+LIVE_SETUP_REFRESH_S = 5.0           # how often Live re-reads QS (~2.4 s on 190-202) instead of reusing cached setup
 # While a readings poll runs, how often a meter whose readings carry no unit of their own re-reads the setup that
 # names them (a 123: `QM <no>` is a bare number, and the function - V DC, Hz, duty... - is node 12 / 22 of its
 # setup). The first tick of every poll reads it for any model with a decoded setup, so the watch deck knows the
@@ -276,6 +279,8 @@ class FlukeWorker(QObject):
     held = Signal(bool)                      # the meter's own display HOLD, as its status word says it
     clock = Signal(object)                   # the meter's own clock, as a datetime
     captured = Signal(object, dict, object)  # Capture, the settings at that moment, the caller's tag
+    live_frame = Signal(object, dict, int)   # Capture, settings, session id (continuous Live waveform stream)
+    live_state = Signal(bool, str)           # (running, pause/error reason) for the Live button
     capture_skipped = Signal(object, str)    # the tag, and why the meter was not free in time
     capture_failed = Signal(object, str)     # the tag, and what the meter said when it refused the capture
     trend = Signal(bool)                     # whether the meter says its TrendPlot is recording: a model
@@ -372,6 +377,15 @@ class FlukeWorker(QObject):
         self._poll_timer: QTimer | None = None
         self._polling = False
         self._poll_interval_ms = POLL_MIN_MS
+        self._live_timer: QTimer | None = None
+        self._live = False
+        self._live_raw_setup = None
+        self._live_session = 0
+        self._live_shown: tuple[bool, str] = (False, "")
+        self._live_error: str | None = None
+        self._live_raw_setup: bytes | None = None
+        self._live_settings: dict[str, str] = {}
+        self._live_setup_at = 0.0
         # when the next poll tick also reads the setup (monotonic seconds; None: never during this poll)
         self._poll_settings_next: float | None = None
         self._poll_identity_due = False      # the first tick of a poll says what meter it is (cached: no traffic)
@@ -399,6 +413,9 @@ class FlukeWorker(QObject):
         self._poll_timer = QTimer(self)
         self._poll_timer.setSingleShot(True)
         self._poll_timer.timeout.connect(self._poll_tick)
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.timeout.connect(self._live_tick)
 
     def _init_ctrl_timers(self, parent: QObject) -> None:
         self._override_timer = QTimer(parent)
@@ -470,6 +487,10 @@ class FlukeWorker(QObject):
         if QThread.currentThread() is self.thread():
             if self._poll_timer is not None:
                 self._poll_timer.stop()
+            if self._live_timer is not None:
+                self._live_timer.stop()
+        self._live = False
+        self._live_raw_setup = None
         with self._state_lock:
             meter, self._meter = self._meter, None
             if meter is not None and meter is self._override_meter:
@@ -868,8 +889,32 @@ class FlukeWorker(QObject):
             if meter.reads_slots:
                 # a slot meter says what each slot holds, and its unit, with the values (one acquisition)
                 found = meter.readings_with_sources()
-                self._emit(self.reading_info, {name: (r.source, r.unit) for name, r in found.items()})
+                info = {name: (r.source, r.unit) for name, r in found.items()}
                 readings = {name: r.value for name, r in found.items()}
+                r1 = found.get("R1")
+                if (
+                    self._profile is not None
+                    and self._profile.setup_map == "190-2ch"
+                    and r1 is not None
+                    and r1.source == "External"
+                ):
+                    # Meter is in dedicated 4 mm DMM mode (`QM 11` source 5 = External, optional `QM 19` relative).
+                    try:
+                        dmm = meter.dmm_reading()
+                    except Exception:  # noqa: BLE001 - fall back to the QM 11 reading already fetched
+                        dmm = {}
+                    abs_r = dmm.get("absolute")
+                    if abs_r is not None:
+                        readings["DMM"] = abs_r.value
+                        info["DMM"] = ("External", abs_r.unit)
+                    else:
+                        readings["DMM"] = r1.value
+                        info["DMM"] = ("External", r1.unit)
+                    rel_r = dmm.get("relative")
+                    if rel_r is not None:
+                        readings["DMM.rel"] = rel_r.value
+                        info["DMM.rel"] = ("External (Rel)", rel_r.unit)
+                self._emit(self.reading_info, info)
             else:
                 readings = meter.readings()
         except RecordingWouldStop:
@@ -1056,6 +1101,7 @@ class FlukeWorker(QObject):
             backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
             meter = self._ensure()
             result = meter.set_settings(dict(changes), backup_dir, **_way_out(meter))
+            self._live_raw_setup = None
             self.settings_written.emit(result.settings, str(result.backup), write_id)
             self._emit(self.settings, result.settings)
             self._say_left_auto(result)
@@ -1106,6 +1152,175 @@ class FlukeWorker(QObject):
 
         # busy, as the meter's other actions are: the panel holds them for the ~10 s this setup write takes
         self._run(act, name="configure_reading")
+
+    @Slot(str, bool, str)
+    def set_dmm(self, function: str, relative: bool = False, probe: str = "") -> None:
+        """Switch a Fluke 190-2ch into dedicated 4 mm DMM mode with backup, readback, and immediate reading."""
+        fn_s = str(function or "").strip()
+        probe_s = str(probe or "").strip()
+        if self._cleaned or self._stopping.is_set():
+            self.reading_config_failed.emit("DMM", "the meter worker is closing")
+            return
+
+        def act() -> None:
+            try:
+                if self._captures_dir is None:
+                    raise DsoError("no captures folder is configured, and a setup backup is required "
+                                   "before configuring DMM mode")
+                backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
+                meter = self._ensure()
+                result = meter.set_dmm(fn_s, backup_dir, relative=bool(relative), probe=probe_s or None)
+                self._live_raw_setup = None
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, Cancelled) or self._stopping.is_set():
+                    raise
+                self._emit(self.reading_config_failed, "DMM", _write_outcome(exc))
+                if isinstance(exc, Preempted) or is_outage(exc) or str(exc).startswith(SLOT_STOPPING):
+                    raise
+                return
+            canonical = result.settings.get("DMM function") or fn_s
+            self._emit(self.settings, result.settings)
+            backup = "" if result.backup is None else str(result.backup)
+            self._emit(self.reading_configured, "DMM", f"DMM · {canonical}", result.settings, backup)
+            try:
+                self._read_numbers(meter)
+            except Exception:  # noqa: BLE001 - next poll will refresh readings
+                pass
+
+        self._run(act, name="set_dmm")
+
+    @Slot()
+    def exit_dmm(self) -> None:
+        """Return a Fluke 190-2ch from dedicated 4 mm DMM mode back to Scope mode."""
+        if self._cleaned or self._stopping.is_set():
+            self.reading_config_failed.emit("DMM", "the meter worker is closing")
+            return
+
+        def act() -> None:
+            try:
+                if self._captures_dir is None:
+                    raise DsoError("no captures folder is configured, and a setup backup is required "
+                                   "before switching modes")
+                backup_dir = setup_backup_dir(self._captures_dir, self.instrument_id)
+                meter = self._ensure()
+                result = meter.exit_dmm(backup_dir)
+                self._live_raw_setup = None
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, Cancelled) or self._stopping.is_set():
+                    raise
+                self._emit(self.reading_config_failed, "DMM", _write_outcome(exc))
+                if isinstance(exc, Preempted) or is_outage(exc) or str(exc).startswith(SLOT_STOPPING):
+                    raise
+                return
+            self._emit(self.settings, result.settings)
+            backup = "" if result.backup is None else str(result.backup)
+            self._emit(self.reading_configured, "View", "Scope", result.settings, backup)
+            try:
+                self._read_numbers(meter)
+            except Exception:  # noqa: BLE001
+                pass
+
+        self._run(act, name="exit_dmm")
+
+    def _set_live_state(self, running: bool, reason: str) -> None:
+        state = (running, "" if running else reason) if self._live else (False, "")
+        if state != self._live_shown:
+            self._live_shown = state
+            self._emit(self.live_state, *state)
+
+    @Slot(bool, int)
+    def set_live_session(self, on: bool, session: int) -> None:
+        self._live_session = int(session)
+        self.set_live(on)
+
+    @Slot(bool)
+    def set_live(self, on: bool) -> None:
+        was_live = self._live
+        self._live = bool(on)
+        self._live_error = None
+        self._live_raw_setup = None
+        if not self._live:
+            self._set_live_state(False, "")
+            if self._live_timer is not None:
+                self._live_timer.stop()
+            return
+        if self._live_timer is not None:
+            if not was_live:
+                self._live_timer.stop()
+                QTimer.singleShot(0, self._live_tick)
+            elif not self._live_timer.isActive():
+                self._live_timer.start(LIVE_INTERVAL_MS)
+
+    @Slot()
+    def _live_tick(self) -> None:
+        if not self._live or self._stopping.is_set() or self._cleaned:
+            return
+        session = self._live_session
+        ok = False
+        try:
+            meter = self._ensure()
+            if self._stops_recording and _recording_now(meter):
+                self._set_live_state(False, "TrendPlot is recording")
+                return
+            with meter.hold(wait_s=0.5):
+                cached_raw: bytes | None = None
+                if not self.model.decodable_setup:
+                    selected = "".join(self.model.channels)
+                else:
+                    now = time.monotonic()
+                    need_setup = (
+                        self._live_raw_setup is None
+                        or (now - self._live_setup_at) >= LIVE_SETUP_REFRESH_S
+                    )
+                    if need_setup:
+                        block = meter.setup()
+                        self._live_raw_setup = block.raw
+                        self._live_setup_at = now
+                        self._live_settings = meter.settings_from(block)
+                        panel_live = _panel_settings(self._live_settings)
+                        if panel_live:
+                            self._emit(self.settings, panel_live)
+                    live_settings = self._live_settings
+                    cached_raw = self._live_raw_setup
+                    if live_settings.get("View") == "DMM":
+                        self._set_live_state(False, "meter is in DMM mode — switch to Scope for Live")
+                        return
+                    selected = active_channels(live_settings)
+                    if not selected:
+                        self._set_live_state(False, "inputs A and B are off on the meter")
+                        return
+                try:
+                    capture, settings = meter.capture(selected, minmax=False, raw_setup=cached_raw)
+                except TypeError:
+                    capture, settings = meter.capture(selected, minmax=False)
+            self._outage = None
+            self._live_error = None
+            if self._live and session == self._live_session:
+                self._set_live_state(True, "")
+                self._emit(self.live_frame, capture, settings, session)
+                panel_settings = _panel_settings(settings)
+                if panel_settings:
+                    self._emit(self.settings, panel_settings)
+            ok = True
+        except Cancelled:
+            return
+        except ScopeBusy:
+            self._set_live_state(False, "waiting for the meter")
+        except RecordingWouldStop:
+            self._set_live_state(False, "TrendPlot is recording")
+        except Exception as e:  # noqa: BLE001 - Live pauses gracefully without crashing worker
+            if self._stopping.is_set():
+                return
+            if isinstance(e, Preempted) or is_outage(e) or str(e).startswith(SLOT_STOPPING):
+                self._drop()
+            msg = _explain(e) if isinstance(e, (DsoError, ValueError, TypeError)) else f"{type(e).__name__}: {e}"
+            self._set_live_state(False, msg)
+            if msg != self._live_error:
+                self._live_error = msg
+                self._emit(self.failed, msg)
+        finally:
+            if self._live and not self._stopping.is_set() and not self._cleaned and self._live_timer is not None:
+                self._live_timer.start(LIVE_INTERVAL_MS if ok else LIVE_RETRY_MS)
 
     def _say_left_auto(self, result) -> None:
         register = getattr(result, "left_auto", None)

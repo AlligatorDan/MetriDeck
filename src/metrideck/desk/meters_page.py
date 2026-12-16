@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..instruments.fluke.profiles import PROFILES
-from ..instruments.fluke.setup_map_190 import parse_reading_spec_190
+from ..instruments.fluke.setup_map_190 import parse_dmm_function_190, parse_reading_spec_190
 from ..instruments.fluke.setup_map_199c import parse_reading_spec_199c
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
@@ -824,6 +824,23 @@ class MetersPage(QWidget):
                 if self._ask_configure(ident, slot, meas, ""):
                     self._invoke_configure_reading(panel, slot, meas, "")
             elif profile.setup_map in ("199c", "190-2ch"):
+                if profile.setup_map == "190-2ch" and slot == "DMM":
+                    tail = meas
+                    for prefix in ("DMM · ", "DMM·", "DMM:", "DMM "):
+                        if tail.upper().startswith(prefix.upper()):
+                            tail = tail[len(prefix):].strip()
+                            break
+                    try:
+                        fn = parse_dmm_function_190(tail)
+                    except ValueError as exc:
+                        self._on_fluke_reading_config_failed(ident, "DMM", str(exc))
+                        continue
+                    cur_settings = self._fluke_settings.get(ident) or {}
+                    if cur_settings.get("View") == "DMM" and cur_settings.get("DMM function") == fn:
+                        continue
+                    if self._ask_configure(ident, "DMM", fn, ""):
+                        self._invoke_set_dmm(panel, fn)
+                    continue
                 allowed_slots = ("R1", "R2") if profile.setup_map == "199c" else ("R1", "R2", "R3", "R4")
                 if slot not in allowed_slots:
                     continue
@@ -835,14 +852,15 @@ class MetersPage(QWidget):
                     continue
                 cur_slot = (self._fluke_slots.get(ident) or {}).get(slot)
                 cur_settings = self._fluke_settings.get(ident) or {}
+                in_dmm = profile.setup_map == "190-2ch" and cur_settings.get("View") == "DMM"
                 if kind == "off":
-                    if cur_slot is None:
+                    if cur_slot is None and not in_dmm:
                         continue
                     if self._ask_configure(ident, slot, "off", ""):
                         self._invoke_configure_reading(panel, slot, "off", "")
                     continue
                 b_ok = src != "B" or cur_settings.get("B") == "on"
-                if cur_slot == (src, kind) and b_ok:
+                if cur_slot == (src, kind) and b_ok and not in_dmm:
                     continue
                 if self._ask_configure(ident, slot, kind, src or ""):
                     self._invoke_configure_reading(panel, slot, kind, src or "")
@@ -878,6 +896,27 @@ class MetersPage(QWidget):
             )
         else:
             worker.configure_reading(slot, measurement, source)
+
+    @staticmethod
+    def _invoke_set_dmm(panel: QWidget, function: str, relative: bool = False, probe: str = "") -> None:
+        worker = getattr(panel, "worker", None)
+        if worker is None or not hasattr(worker, "set_dmm"):
+            return
+        if (
+            isinstance(worker, QObject)
+            and getattr(worker, "qthread", None) is not None
+            and worker.thread() is not QThread.currentThread()
+        ):
+            QMetaObject.invokeMethod(
+                worker,
+                "set_dmm",
+                Qt.QueuedConnection,
+                Q_ARG(str, function),
+                Q_ARG(bool, bool(relative)),
+                Q_ARG(str, probe),
+            )
+        else:
+            worker.set_dmm(function, bool(relative), probe)
 
     def is_live_all(self) -> bool:
         return self._live_all

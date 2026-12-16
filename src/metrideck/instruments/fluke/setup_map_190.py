@@ -581,6 +581,10 @@ def encode_reading_slot_190(slot: str, source: str | None, kind: str,
         raise ValueError(f"unsupported 190 reading kind {kind!r}; verified kinds are: {allowed}")
     kind_code, sub3, sub4 = kind_spec
     edits: dict[int, bytes] = {node_id: bytes([0x80, src_code, kind_code, sub3, sub4])}
+    if nodes.get(_VIEW_MODE_NODE) == b"\x02":
+        edits[_VIEW_MODE_NODE] = b"\x01"
+        if _METER_VIEW_NODE in nodes:
+            edits[_METER_VIEW_NODE] = b"\x00"
     if source == "B":
         node_20 = nodes.get(20)
         if node_20 is None or len(node_20) < 1:

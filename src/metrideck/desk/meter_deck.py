@@ -37,8 +37,10 @@ from PySide6.QtWidgets import (
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import READING_FUNCTIONS_123, READING_UNITS_123
 from ..instruments.fluke.setup_map_190 import (
+    DMM_FUNCTIONS_190,
     READING_KINDS_190,
     READING_SOURCES_190,
+    parse_dmm_function_190,
     parse_reading_spec_190,
 )
 from ..instruments.fluke.setup_map_199c import (
@@ -116,6 +118,8 @@ _SHORT_TITLES: dict[str, str] = {
     "A.sub": "CH A (sub)",
     "B.main": "CH B",
     "B.sub": "CH B (sub)",
+    "DMM": "DMM",
+    "DMM.rel": "DMM (Rel)",
     "primary": "Primary",
     "secondary": "Secondary",
     "z": "|Z|",
@@ -269,7 +273,12 @@ def validate_deck_tiles(
             parser = parse_reading_spec_199c if profile.setup_map == "199c" else parse_reading_spec_190
             by_slot: dict[str, list[tuple[int, str]]] = {}
             all_requested: list[tuple[int, str]] = []
+            dmm_tiles: list[tuple[int, str | None]] = []
             for idx, tile in items:
+                dmm_fn = _parse_dmm_tile_spec(tile.measurement) if profile.setup_map == "190-2ch" else None
+                if tile.reading == "DMM" or dmm_fn is not None:
+                    dmm_tiles.append((idx, dmm_fn))
+                    continue
                 if not tile.measurement:
                     continue
                 try:
@@ -279,6 +288,26 @@ def validate_deck_tiles(
                     spec = tile.measurement
                 by_slot.setdefault(tile.reading, []).append((idx, spec))
                 all_requested.append((idx, spec))
+            if dmm_tiles:
+                if all_requested:
+                    for i, _fn in dmm_tiles:
+                        conflicts.add(i)
+                    for i, _s in all_requested:
+                        conflicts.add(i)
+                    messages.append(
+                        f"{meter_name}: dedicated 4 mm DMM mode and Scope readings (R1–R4) are mutually "
+                        "exclusive on the meter. Use either DMM or Scope tiles for this meter."
+                    )
+                    continue
+                distinct_dmm = list(dict.fromkeys(fn for _i, fn in dmm_tiles if fn is not None))
+                if len(distinct_dmm) > 1:
+                    for i, _fn in dmm_tiles:
+                        conflicts.add(i)
+                    messages.append(
+                        f"{meter_name}: dedicated 4 mm DMM can only measure one function at a time "
+                        f"(requested: {', '.join(distinct_dmm)})."
+                    )
+                    continue
             all_distinct = list(dict.fromkeys(spec for _i, spec in all_requested))
             if len(all_distinct) > len(slots_tuple):
                 for i, _s in all_requested:
@@ -326,6 +355,19 @@ SLOTS_199C: tuple[str, str] = ("R1", "R2")
 SLOTS_190_2CH: tuple[str, str, str, str] = ("R1", "R2", "R3", "R4")
 
 
+def _parse_dmm_tile_spec(measurement: str | None) -> str | None:
+    """Parse a 190-2ch tile DMM spec (`"DMM · Ohms"`, `"DMM:Diode"`, etc.) into canonical function name, or None."""
+    if not measurement:
+        return None
+    text = str(measurement).strip()
+    for prefix in ("DMM · ", "DMM·", "DMM:", "DMM "):
+        if text.upper().startswith(prefix.upper()):
+            tail = text[len(prefix):].strip()
+            if tail:
+                return parse_dmm_function_190(tail)
+    return None
+
+
 def spec_199c(measurement: str) -> str:
     """Normalise a 199C reading request to its `"A · V rms"` form; raises ValueError if it names no known reading."""
     src, kind = parse_reading_spec_199c(measurement)
@@ -362,6 +404,8 @@ def plan_slots_199c(
     for tile in tiles:
         if tile.instrument != instrument_id:
             continue
+        if tile.reading == "DMM" or (setup_map == "190-2ch" and _parse_dmm_tile_spec(tile.measurement) is not None):
+            continue
         if tile.measurement:
             try:
                 requested.append((_spec_for_setup_map(setup_map, tile.measurement), tile.reading))
@@ -397,6 +441,8 @@ def _selector_label(
     if cfg is not None and cfg.model in PROFILES:
         meas = tile_cfg.measurement or live_measurement
         if meas:
+            if tile_cfg.reading == "DMM" and meas.upper().startswith("DMM"):
+                return meas
             return f"{base} · {meas}"
     return base
 
@@ -413,7 +459,11 @@ def available_readings_for(config: InstrumentConfig) -> list[tuple[str, str]]:
     if "A.main" in desc.readings:
         return list(_FLUKE_120_READINGS)
     if "R1" in desc.readings:
-        return [(slot, f"Display {slot}") for slot in desc.readings]
+        choices = [(slot, f"Display {slot}") for slot in desc.readings]
+        profile = PROFILES.get(config.model)
+        if profile is not None and profile.setup_map == "190-2ch":
+            choices.append(("DMM", "Multimeter (4 mm DMM)"))
+        return choices
     return [(reading, reading) for reading in desc.readings]
 
 
@@ -1960,6 +2010,13 @@ class MeterWatchDeck(QWidget):
                 return settings.get("B reading")
             return None
         if profile.setup_map in ("199c", "190-2ch"):
+            if profile.setup_map == "190-2ch" and tile_cfg.reading == "DMM":
+                settings = self._fluke_settings.get(tile_cfg.instrument) or {}
+                if settings.get("View") == "DMM":
+                    fn = settings.get("DMM function", "")
+                    if fn and not fn.startswith("unknown"):
+                        return f"DMM · {fn}"
+                return None
             slots = self._fluke_slots.get(tile_cfg.instrument) or {}
             slot_pair = slots.get(tile_cfg.reading)
             if slot_pair is not None:
@@ -2009,6 +2066,37 @@ class MeterWatchDeck(QWidget):
             if tile_cfg.instrument != instrument_id:
                 continue
             key = tile_cfg.reading
+            if key == "DMM":
+                in_dmm_now = "DMM" in values
+                val = values.get("DMM") if in_dmm_now else None
+                unit = None
+                if info and "DMM" in info:
+                    entry = info["DMM"]
+                    if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                        unit = None if entry[1] is None else str(entry[1])
+                if unit is None:
+                    fn = fsettings.get("DMM function", "")
+                    if fn in DMM_FUNCTIONS_190:
+                        unit = DMM_FUNCTIONS_190[fn][3]
+                if not in_dmm_now and fsettings.get("View") != "DMM":
+                    badge = "Scope mode"
+                elif held:
+                    badge = "4 mm DMM · HELD"
+                else:
+                    badge = "4 mm DMM"
+                secondary = ""
+                if in_dmm_now and "DMM.rel" in values:
+                    rel_unit = unit
+                    if info and "DMM.rel" in info:
+                        rentry = info["DMM.rel"]
+                        if isinstance(rentry, (tuple, list)) and len(rentry) >= 2 and rentry[1] is not None:
+                            rel_unit = str(rentry[1])
+                    secondary = f"Rel {format_reading_value(values.get('DMM.rel'), rel_unit)}"
+                widget.update_reading(val, unit=unit, badge=badge, secondary=secondary)
+                continue
+            if key in SLOTS_190_2CH and "DMM" in values:
+                widget.update_reading(None, unit=None, badge="DMM mode")
+                continue
             val = values.get(key)
             unit: str | None = None
             source: str | None = None
@@ -2395,6 +2483,25 @@ class MeterWatchDeck(QWidget):
                     act.triggered.connect(
                         lambda _=False, ident=instrument_id, sp=spec: self.add_reading_tile_199c(ident, sp)
                     )
+        if is_190:
+            cur_settings = self._fluke_settings.get(instrument_id) or {}
+            live_dmm = cur_settings.get("DMM function") if cur_settings.get("View") == "DMM" else None
+            dmm_sub = menu.addMenu("Multimeter (4 mm DMM)")
+            for fn_name in DMM_FUNCTIONS_190:
+                spec = f"DMM · {fn_name}"
+                act = dmm_sub.addAction(f"{fn_name}   (active)" if live_dmm == fn_name else fn_name)
+                if tile_cfg is not None:
+                    act.setCheckable(True)
+                    act.setChecked(tile_cfg.reading == "DMM" and active == spec)
+                    act.triggered.connect(
+                        lambda _=False, old=tile_cfg, sp=spec: self.update_tile(old, reading="DMM", measurement=sp)
+                    )
+                else:
+                    act.triggered.connect(
+                        lambda _=False, ident=instrument_id, sp=spec: self.add_tile(
+                            MeterTileConfig(ident, "DMM", measurement=sp)
+                        )
+                    )
         menu.addSeparator()
         for slot in slots:
             act = menu.addAction(f"Display {slot} (as configured on meter)")
@@ -2407,6 +2514,18 @@ class MeterWatchDeck(QWidget):
             else:
                 act.triggered.connect(
                     lambda _=False, ident=instrument_id, sl=slot: self.add_tile(MeterTileConfig(ident, sl))
+                )
+        if is_190:
+            act_dmm = menu.addAction("Multimeter (4 mm DMM, as configured on meter)")
+            if tile_cfg is not None:
+                act_dmm.setCheckable(True)
+                act_dmm.setChecked(tile_cfg.reading == "DMM" and tile_cfg.measurement is None)
+                act_dmm.triggered.connect(
+                    lambda _=False, old=tile_cfg: self.update_tile(old, reading="DMM", measurement=None)
+                )
+            else:
+                act_dmm.triggered.connect(
+                    lambda _=False, ident=instrument_id: self.add_tile(MeterTileConfig(ident, "DMM"))
                 )
 
     def _rebuild_add_tile_menu(self) -> None:

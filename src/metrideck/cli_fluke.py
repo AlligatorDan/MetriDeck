@@ -1458,6 +1458,51 @@ def keypad(ctx, meter: Fluke123, state):
           "keypad locked (F4 stays live)" if locked else "keypad unlocked")
 
 
+_SAMPLES_190_ALIASES: dict[str, str] = {
+    "fast": "glitch detect",
+    "300": "glitch detect",
+    "glitch": "glitch detect",
+    "normal": "normal",
+    "full": "normal",
+    "smooth": "smooth",
+}
+
+
+@fluke.command()
+@click.argument(
+    "mode",
+    required=False,
+    type=click.Choice(["fast", "300", "glitch", "normal", "full", "smooth"], case_sensitive=False),
+)
+@_meter_command()
+def samples(ctx, meter: FlukeScopeMeter, mode):
+    """Show or switch Fluke 190-2ch waveform capture sample depth (`fast`/300, `normal`/`full`, `smooth`)."""
+    if meter.profile.setup_map != "190-2ch":
+        raise click.UsageError(f"samples is not available on {meter.display_name}", ctx)
+    if mode is None:
+        settings = meter.settings()
+        acq = settings.get("Acquisition", "unknown")
+        desc = (
+            "300 pts/ch (Glitch detect min/max)" if acq == "glitch detect"
+            else "3,000 / 10,000 pts/ch (16-bit Normal/Full)" if acq in ("normal", "smooth")
+            else acq
+        )
+        _emit(ctx, {"command": "samples", "acquisition": acq}, f"Acquisition = {acq} ({desc})")
+        return
+    acq = _SAMPLES_190_ALIASES[mode.lower()]
+    result = meter.set_settings({"Acquisition": acq}, _settings_backup_dir(ctx))
+    got = result.settings.get("Acquisition", acq)
+    lines = [f"Acquisition = {got}"]
+    if result.backup is not None:
+        lines.append(f"backup: {result.backup}")
+    _emit(
+        ctx,
+        {"command": "samples", "acquisition": got,
+         "backup": None if result.backup is None else str(result.backup)},
+        "\n".join(lines),
+    )
+
+
 @fluke.command()
 @click.argument("state", type=click.Choice(("on", "off"), case_sensitive=False), metavar="on|off")
 @click.pass_context

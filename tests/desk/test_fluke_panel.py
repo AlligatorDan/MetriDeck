@@ -61,6 +61,8 @@ class StubFlukeWorker(QObject):
     readings = Signal(dict)
     clock = Signal(object)
     captured = Signal(object, dict, object)
+    live_frame = Signal(object, dict, int)
+    live_state = Signal(bool, str)
     capture_skipped = Signal(object, str)
     capture_failed = Signal(object, str)
     screenshot_saved = Signal(str)
@@ -108,6 +110,11 @@ class StubFlukeWorker(QObject):
             return
         self.readings.emit(dict(self.readings_values))
         self.clock.emit(self.clock_value)           # a refresh reads the meter's clock too
+
+    @Slot(bool, int)
+    def set_live_session(self, on: bool, session: int) -> None:
+        self.calls.append(f"live:{on}:{session}")
+        self.live_state.emit(bool(on), "")
 
     @Slot()
     def read_setup(self) -> None:

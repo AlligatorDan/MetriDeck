@@ -447,12 +447,12 @@ class MainWindow(QMainWindow):
         self._act(file, "&Quit", self.close, "Ctrl+Q")
         cap = bar.addMenu("&Capture")
         ct = self.capture_tab
-        # Capture and Read settings act on the instrument page that is showing (the Hantek's or a meter's), never
-        # on the bench view or another outer tab. Live is the Hantek's only.
+        # Capture, Live, and Read settings act on the instrument page that is showing (Hantek or a meter), never
+        # on the bench view or another outer tab.
         self.capture_action = self._act(cap, "&Capture", self._capture_shown, "Space",
                                         "Take one capture of the instrument shown")
-        self.live_action = self._act(cap, "&Live on/off", lambda: ct.live_button.isEnabled() and ct.live_button.toggle(),
-                                     "L", "Show the signal continuously (Hantek page only)")
+        self.live_action = self._act(cap, "&Live on/off", self._toggle_live_shown,
+                                     "L", "Show the signal continuously on the instrument shown")
         # Ctrl+Shift+R reads the shown instrument again: the Hantek's settings (about 25 s of the scope's time)
         # or a meter panel's Refresh, which is that panel's own read on its own button
         self.read_action = self._act(cap, "&Read settings", self._read_shown, "Ctrl+Shift+R",
@@ -508,17 +508,30 @@ class MainWindow(QMainWindow):
         self.show_message("Diagnostics copied to clipboard.")
 
     def _update_instrument_actions(self) -> None:
-        """Capture and Read settings work while the Hantek's page (Waveforms) or a meter's page (Meters) is
-        showing; Live is the Hantek's only. The bench view and the other tabs take no instrument key."""
+        """Capture, Live, and Read settings work while the Hantek's page (Waveforms) or a meter's page (Meters)
+        is showing. The bench view and the other tabs take no instrument key."""
         if not hasattr(self, "capture_action"):
             return
         meter = self._meter_panel()
         hantek = self._hantek_visible()
         can_capture = hantek or (meter is not None and hasattr(meter, "primary_capture_button"))
         can_read = hantek or (meter is not None and hasattr(meter, "refresh_button"))
+        can_live = hantek or (meter is not None and bool(getattr(meter, "_can_live", False)))
         self.capture_action.setEnabled(can_capture)
         self.read_action.setEnabled(can_read)
-        self.live_action.setEnabled(hantek)
+        self.live_action.setEnabled(can_live)
+
+    def _toggle_live_shown(self) -> None:
+        """L: toggle Live waveform streaming on the Hantek or Fluke ScopeMeter page that is showing."""
+        if self._hantek_visible():
+            button = self.capture_tab.live_button
+        else:
+            panel = self._meter_panel()
+            if panel is None or not getattr(panel, "_can_live", False):
+                return
+            button = panel.live_button
+        if button.isEnabled():
+            button.toggle()
 
     def _capture_shown(self) -> None:
         """Space: one capture of the instrument page that is showing. A meter's capture is its own panel's
@@ -606,7 +619,7 @@ class MainWindow(QMainWindow):
         box.setReadOnly(True)
         box.setPlainText("\n".join(self.shortcut_lines() + [
             "", "Library: double-click = Analyse, F2 = rename, Delete = delete.",
-            "Space and Ctrl+Shift+R act on the instrument page that is showing; L (Live) is the Hantek's only. "
+            "Space, L (Live), and Ctrl+Shift+R act on the instrument page that is showing. "
             "Nothing starts from the All instruments page.",
             "Space ticks a focused check box.",
             "Space, L and F type into a focused text field, list or table instead."]))

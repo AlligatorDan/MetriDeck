@@ -831,7 +831,7 @@ def test_fit_and_scope_view_act_on_the_visible_plot(made, monkeypatch):
 
 
 def test_instrument_actions_follow_the_page_shown(made):
-    """Capture and Read settings act on the Hantek's page or a meter's page; Live is the Hantek's only; nothing
+    """Capture, Live, and Read settings act on the Hantek's page or a meter's page; nothing
     starts from the bench view or from another outer tab."""
     win, worker, _ = made
     add_meters(win, FLUKE)
@@ -842,7 +842,7 @@ def test_instrument_actions_follow_the_page_shown(made):
     win.tabs.setCurrentWidget(win.meters_page)
     win.meters_page.select(FLUKE.id)
     assert win.capture_action.isEnabled() and win.read_action.isEnabled()
-    assert not win.live_action.isEnabled()
+    assert win.live_action.isEnabled()
     win.tabs.setCurrentWidget(win.instruments_page)
     win.instruments_page.select(BENCH)                  # the bench view: no instrument keys at all
     assert not any(a.isEnabled() for a in actions)
@@ -918,15 +918,19 @@ def test_ctrl_shift_r_refreshes_the_meter_shown(made):
     assert worker.calls.count("read_settings") == scope_before
 
 
-def test_l_stays_hantek_only(made):
+def test_l_toggles_live_on_the_meter_page(made):
     win, worker, _ = made
     add_meters(win, FLUKE)
     worker.status_changed.emit(GREEN)
     win.tabs.setCurrentWidget(win.meters_page)
     win.meters_page.select(FLUKE.id)
-    assert not win.live_action.isEnabled()
+    panel = win.meters_page.panels[FLUKE.id]
+    assert win.live_action.isEnabled()
     win.live_action.trigger()
+    assert panel.live_button.isChecked()
     assert not win.capture_tab.live_button.isChecked()
+    win.live_action.trigger()
+    assert not panel.live_button.isChecked()
 
 
 def test_shortcut_dialog_says_which_page_the_keys_act_on(made, qtbot):
@@ -934,7 +938,7 @@ def test_shortcut_dialog_says_which_page_the_keys_act_on(made, qtbot):
     dlg = win.show_shortcuts()
     qtbot.addWidget(dlg)
     text = dlg.findChild(QPlainTextEdit).toPlainText()
-    assert ("Space and Ctrl+Shift+R act on the instrument page that is showing; L (Live) is the Hantek's only. "
+    assert ("Space, L (Live), and Ctrl+Shift+R act on the instrument page that is showing. "
             "Nothing starts from the All instruments page.") in text
 
 

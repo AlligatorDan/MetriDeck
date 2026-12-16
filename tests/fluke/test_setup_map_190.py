@@ -262,7 +262,13 @@ def test_190_2ch_dmm_api_and_cli(tmp_path):
         with pytest.raises(ValueError, match="only used with current functions"):
             meter.set_dmm("V DC", tmp_path, probe="1 V/A")
 
-        # Exit DMM back to Scope
+        # Configuring a Scope reading while in DMM mode automatically exits DMM back to Scope
+        res_scope_r1 = meter.configure_reading("R1", "V rms", tmp_path, source="A")
+        assert res_scope_r1.settings["View"] == "Scope"
+        assert res_scope_r1.settings["Reading 1"] == "A · V rms"
+
+        # Re-enter DMM, then exit_dmm back to Scope
+        meter.set_dmm("Ohms", tmp_path)
         res_out = meter.exit_dmm(tmp_path)
         assert res_out.settings["View"] == "Scope"
         assert meter.exit_dmm(tmp_path).backup is None  # no-op when already in Scope

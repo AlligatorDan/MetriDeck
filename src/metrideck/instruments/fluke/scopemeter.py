@@ -872,7 +872,13 @@ class FlukeScopeMeter:
 
     # ---- captures ---------------------------------------------------------------------------------
 
-    def capture(self, channels: str = "A", *, minmax: bool = False) -> tuple[Capture, dict[str, str]]:
+    def capture(
+        self,
+        channels: str = "A",
+        *,
+        minmax: bool = False,
+        raw_setup: bytes | None = None,
+    ) -> tuple[Capture, dict[str, str]]:
         """The present trace of one input, or of several at once by joining their letters in the profile's
         order ("AB" for a 123, "AC" for the outer pair of a 190 Series II): the profile's inputs in order, so
         A is channel 1 and B channel 2, and the settings to store with them. With `minmax` each trace carries
@@ -924,7 +930,8 @@ class FlukeScopeMeter:
                 settings.setdefault("Fluke first sample (s from trigger)", f"{admin.x_zero:g}")
                 settings.setdefault("Fluke waveform clock",
                                     f"{admin.stamp:%Y%m%d %H%M%S}" if admin.stamp else "unreadable")
-            raw_setup = self.setup().raw
+            if raw_setup is None:
+                raw_setup = self.setup().raw
         if len({(len(trace.volts), trace.srate, trace.trigger_index) for trace in traces.values()}) > 1:
             joined = " and ".join(inputs)
             raise ProtocolError(f"Fluke inputs {joined} came back with different timebases (was the meter's "

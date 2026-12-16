@@ -626,3 +626,149 @@ def test_190_panel_names_its_inputs_on_the_plot(qtbot, library):
                                      3: Trace(3, np.ones(8), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")},
                                     True, NOW, fresh=None))
     assert [panel.view.channel_buttons[ch].text() for ch in (1, 3)] == ["A", "C"]
+
+
+def test_190_2ch_samples_switcher_and_live_streaming_with_save(qtbot, library, tmp_path):
+    """Fluke 190-2ch panel offers an easy sample-size switcher (Acquisition) and a Live button + Save frame
+    mirroring the Hantek CaptureTab."""
+    from metrideck.instruments.fluke import sim190
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    meter = FlukeScopeMeter(sim190.fake_link(model="fluke190-2ch", mode="scope"))
+    worker = FlukeWorker(
+        FLUKE190_2CH,
+        captures_dir=tmp_path / "captures",
+        connect=lambda *a, **kw: meter,
+    ).start()
+    panel = FlukePanel(FLUKE190_2CH, library, worker)
+    qtbot.addWidget(panel)
+    try:
+        assert not panel.samples_combo.isHidden()
+        assert not panel.live_button.isHidden()
+        assert panel.live_button.isCheckable()
+
+        # Refresh so settings & writable choices populate
+        with qtbot.waitSignal(worker.done, timeout=15000):
+            panel.refresh_button.click()
+        qtbot.waitUntil(lambda: panel.samples_combo.isEnabled(), timeout=5000)
+
+        # Switch sample size to Normal 16-bit via samples_combo
+        normal_idx = panel.samples_combo.findData("normal")
+        assert normal_idx >= 0
+        panel.samples_combo.setCurrentIndex(normal_idx)
+        panel.samples_combo.activated.emit(normal_idx)
+        qtbot.waitUntil(lambda: panel._settings.get("Acquisition") == "normal", timeout=10000)
+
+        # Toggle Live ON: switches to Waveform view, streams frames, enables Save current frame
+        assert not panel.is_waveform_visible()
+        saved_records = []
+        panel.capture_saved.connect(saved_records.append)
+        panel.live_button.setChecked(True)
+        assert panel.is_waveform_visible()
+        qtbot.waitUntil(lambda: panel.save_frame_button.isEnabled() and panel._live_running, timeout=15000)
+
+        # Save current live frame to the Library
+        panel.save_frame_button.click()
+        qtbot.waitUntil(lambda: len(saved_records) == 1, timeout=10000)
+
+        # Toggle Live OFF
+        panel.live_button.setChecked(False)
+        assert not panel._live_running
+    finally:
+        panel.stop_live()
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_190_2ch_dmm_plumbed_into_panel_and_meter_deck(qtbot, library, tmp_path):
+    """Dedicated 4 mm DMM input on Fluke 190-2ch is wired into FlukePanel's Meter view, FlukeWorker polling,
+    and MeterWatchDeck tile menus & conflict checks."""
+    from metrideck.desk.meter_deck import (
+        MeterTileConfig,
+        MeterWatchDeck,
+        available_readings_for,
+        validate_deck_tiles,
+    )
+    from metrideck.instruments.fluke import sim190
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    # 1. Watch deck reading choices & conflict rules
+    choices = dict(available_readings_for(FLUKE190_2CH))
+    assert "DMM" in choices and "R1" in choices
+    cfgs = {FLUKE190_2CH.id: FLUKE190_2CH}
+
+    # Single DMM tile is valid
+    msgs, conflicts = validate_deck_tiles(
+        [MeterTileConfig(FLUKE190_2CH.id, "DMM", measurement="DMM · Ohms")], cfgs
+    )
+    assert msgs == [] and conflicts == set()
+
+    # Mixing DMM + Scope measurement is flagged as mutually exclusive
+    msgs_mix, conflicts_mix = validate_deck_tiles(
+        [
+            MeterTileConfig(FLUKE190_2CH.id, "DMM", measurement="DMM · Ohms"),
+            MeterTileConfig(FLUKE190_2CH.id, "R1", measurement="A · V rms"),
+        ],
+        cfgs,
+    )
+    assert len(msgs_mix) == 1 and "mutually exclusive" in msgs_mix[0]
+    assert conflicts_mix == {0, 1}
+
+    # Two different DMM functions at once are flagged
+    msgs_dup, conflicts_dup = validate_deck_tiles(
+        [
+            MeterTileConfig(FLUKE190_2CH.id, "DMM", measurement="DMM · Ohms"),
+            MeterTileConfig(FLUKE190_2CH.id, "DMM", measurement="DMM · V DC"),
+        ],
+        cfgs,
+    )
+    assert len(msgs_dup) == 1 and "one function at a time" in msgs_dup[0]
+    assert conflicts_dup == {0, 1}
+
+    # Watch deck updates DMM & Scope badges cleanly
+    deck = MeterWatchDeck()
+    qtbot.addWidget(deck)
+    deck.set_instruments([FLUKE190_2CH])
+    deck.update_tile(deck.tiles()[0], reading="DMM", measurement="DMM · Ohms")
+    deck.update_fluke_settings(FLUKE190_2CH.id, {"View": "DMM", "DMM function": "Ohms"})
+    deck.update_fluke_readings(
+        FLUKE190_2CH.id,
+        {"DMM": 10.5, "DMM.rel": 0.5},
+        {"DMM": ("External", "Ω"), "DMM.rel": ("External (Rel)", "Ω")},
+    )
+    tile_w = deck._tile_widgets[0]
+    assert "10.5" in tile_w.value_label.text() and "Ω" in tile_w.value_label.text()
+    assert "4 mm DMM" in tile_w.badge_label.text()
+
+    # 2. Live round-trip through FlukePanel + FlukeWorker + sim190
+    meter = FlukeScopeMeter(sim190.fake_link(model="fluke190-2ch", mode="scope"))
+    worker = FlukeWorker(
+        FLUKE190_2CH,
+        captures_dir=tmp_path / "captures",
+        connect=lambda *a, **kw: meter,
+    ).start()
+    panel = FlukePanel(FLUKE190_2CH, library, worker)
+    qtbot.addWidget(panel)
+    try:
+        assert panel.dmm_mode_combo is not None
+        ohms_idx = panel.dmm_mode_combo.findData("Ohms")
+        assert ohms_idx >= 0
+        panel.dmm_mode_combo.setCurrentIndex(ohms_idx)
+        panel.dmm_mode_combo.activated.emit(ohms_idx)
+        qtbot.waitUntil(
+            lambda: panel._settings.get("View") == "DMM" and panel._settings.get("DMM function") == "Ohms",
+            timeout=10000,
+        )
+        qtbot.waitUntil(lambda: "DMM" in panel._readings, timeout=10000)
+        assert panel._readings["DMM"] == pytest.approx(10.5)
+        assert panel._dmm_card is not None and not panel._dmm_card["frame"].isHidden()
+
+        # Switch back to Scope readings (R1-R4)
+        scope_idx = panel.dmm_mode_combo.findData("")
+        panel.dmm_mode_combo.setCurrentIndex(scope_idx)
+        panel.dmm_mode_combo.activated.emit(scope_idx)
+        qtbot.waitUntil(lambda: panel._settings.get("View") == "Scope", timeout=10000)
+        assert panel._dmm_card["frame"].isHidden()
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()

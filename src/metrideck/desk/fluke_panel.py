@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QForm
 from ..instruments.fluke.scopemeter import HELD_MESSAGE, level_origin, writable_choices, writable_grid
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.fluke.setup_map_123 import READING_UNITS_123, active_channels
+from ..instruments.fluke.setup_map_190 import DMM_CURRENT_PROBES_190, DMM_FUNCTIONS_190
 from ..instruments.fluke.units import _VOLT_UNITS, _eng
 from ..instruments.fluke.writable import format_divs, parse_unit_value
 from ..instruments.models import MODELS
@@ -30,7 +31,7 @@ from . import colours
 from . import setup_form
 from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an instrument it does not hold
 from .capture_bar import CaptureMeta, StatusRow
-from .capture_tab import capture_style
+from .capture_tab import capture_style, live_style
 from .library import Library
 from .math_keeper import MathKeeper
 from .plot import WaveformView
@@ -67,6 +68,11 @@ SWEEP_ITEMS = ("auto", "normal")                      # the fallback for a table
 SLOPE_WORDS = {"rise": "rising", "fall": "falling", "dual": "dual"}   # form word -> the driver's canonical text
 SWEEP_WORDS = {"auto": "free run", "normal": "on trigger", "single": "single shot"}
 DIV_GRID = Decimal("0.04")                            # the meter's division grid, for typed values
+SAMPLES_190_ITEMS: tuple[tuple[str, str], ...] = (
+    ("300 pts (Glitch detect)", "glitch detect"),
+    ("3k / 10k pts (Normal 16-bit)", "normal"),
+    ("3k / 10k pts (Smooth 16-bit)", "smooth"),
+)
 
 
 def _number(value: float | None) -> str:
@@ -154,6 +160,9 @@ class FlukePanel(QWidget):
     _ask_keypad = Signal(bool)
     _ask_set_settings = Signal(dict, int)   # one set of setting changes and its write id (R7-8) to the
                                             # worker's `set_settings`
+    _ask_live_session = Signal(bool, int)   # continuous Live waveform streaming (on, session id)
+    _ask_set_dmm = Signal(str, bool, str)   # Fluke 190-2ch dedicated DMM: function, relative, probe
+    _ask_exit_dmm = Signal()                # Fluke 190-2ch: return from DMM to Scope mode
     _to_ask_release = Signal()
     _to_override = Signal()
 
@@ -178,6 +187,7 @@ class FlukePanel(QWidget):
         # it has `CM` at all, are the profile's, not this panel's (review I2, I3). A meter with no profile is
         # driven as the Fluke 123 it always was.
         self._profile = PROFILES.get(config.model)
+        self._is_190_2ch = bool(self._profile is not None and self._profile.setup_map == "190-2ch")
         # A 199C's TrendPlot is stopped by any QM or QW, and its recording's channels are its trend channels (R1,
         # R2), not its inputs. Whether a download may end a recording is the worker's to ask at download time.
         self._stops_recording = bool(self._profile is not None and self._profile.queries_stop_recording)
@@ -213,6 +223,12 @@ class FlukePanel(QWidget):
         self._can_list_memory = False
         self._can_recall_capture = False
         self._can_download_recording = False    # this panel's worker can save a TrendPlot as a log
+        self._can_live = False                  # this panel's worker supports Live waveform streaming
+        self._can_dmm = False                   # this panel's worker supports 190-2ch dedicated DMM mode
+        self._live_session = 0
+        self._live_running = False
+        self._live_paused = ""
+        self._current_live = None               # (Capture, settings) of the latest Live frame
         # Whether the meter says its TrendPlot is recording, for a meter that decodes no setup to follow:
         # its worker probes the meter itself on each Refresh and answers here (review I1). None: not asked
         # or not answered yet.
@@ -321,6 +337,30 @@ class FlukePanel(QWidget):
         self._name_123_buttons()
         self.primary_capture_button = self.capture_buttons[self._combo_label]   # A+B / A+B+C+D, the bar's first
         self.meta = CaptureMeta(f"{self.display} 1")
+        self.live_button = QPushButton("Live")
+        self.live_button.setCheckable(True)
+        self.live_button.setToolTip("Show the signal continuously; frames are not saved (L)")
+        self.live_button.toggled.connect(self._on_live)
+        self.save_frame_button = QPushButton("Save current frame")
+        self.save_frame_button.setEnabled(False)
+        self.save_frame_button.setToolTip("Save the latest Live frame to the library")
+        self.save_frame_button.clicked.connect(self._save_live_frame)
+        self.live_label = QLabel()
+        self.live_label.setTextFormat(Qt.PlainText)
+        self.live_label.setWordWrap(True)
+        self.live_label.hide()
+        self.samples_label = QLabel("Samples")
+        self.samples_combo = QComboBox()
+        for label_txt, canonical in SAMPLES_190_ITEMS:
+            self.samples_combo.addItem(label_txt, canonical)
+        self.samples_combo.setToolTip(
+            "Waveform capture sample size (Acquisition mode): Glitch detect = 300 fast min/max pairs/ch (~0.1 s/ch); "
+            "Normal / Smooth = 3,000 pts/ch (meter Normal) or 10,000 pts/ch (meter Full, set once in Scope Options)."
+        )
+        self.samples_combo.activated.connect(self._on_samples_picked)
+        if not self._is_190_2ch:
+            self.samples_label.hide()
+            self.samples_combo.hide()
         self.minmax_check = QCheckBox("Min/Max (deep)")
         self.minmax_check.setToolTip("Ask for the min/max record as well, the meter's deepest capture")
         if "minmax" not in self.model.captures:     # a meter with no min/max record has nothing to ask for
@@ -450,12 +490,17 @@ class FlukePanel(QWidget):
         captures.addWidget(self.waveform_view_button)
         rl.addLayout(captures)
         options = QHBoxLayout()
+        options.addWidget(self.live_button)
+        options.addWidget(self.save_frame_button)
+        options.addWidget(self.samples_label)
+        options.addWidget(self.samples_combo)
         options.addWidget(self.minmax_check)
         options.addStretch(1)
         options.addWidget(self.trend_log_button)
         rl.addLayout(options)
         rl.addWidget(self.meta)
         rl.addWidget(self.status_row)
+        rl.addWidget(self.live_label)
         rl.addWidget(self.meter_view, 1)
         rl.addWidget(self.view, 1)
         self.view.setVisible(self._waveform_visible)
@@ -532,6 +577,19 @@ class FlukePanel(QWidget):
         # a worker with `capture_failed` answers a Capture all request itself, by its tag: a bare `failed`
         # is then something else the meter was doing, and never that request's answer
         self._tagged_failures = hasattr(self.worker, "capture_failed")
+        if hasattr(self.worker, "set_live_session") and hasattr(self.worker, "live_frame"):
+            self._can_live = True
+            self._ask_live_session.connect(self.worker.set_live_session)
+            self.worker.live_frame.connect(self._on_live_frame)
+            if hasattr(self.worker, "live_state"):
+                self.worker.live_state.connect(self._on_live_state)
+        else:
+            self.live_button.hide()
+            self.save_frame_button.hide()
+        if self._is_190_2ch and hasattr(self.worker, "set_dmm") and hasattr(self.worker, "exit_dmm"):
+            self._can_dmm = True
+            self._ask_set_dmm.connect(self.worker.set_dmm)
+            self._ask_exit_dmm.connect(self.worker.exit_dmm)
         self._ask_refresh.connect(self.worker.refresh)
         self._ask_read_setup.connect(self.worker.read_setup)
         self._ask_capture.connect(self.worker.capture)
@@ -594,6 +652,82 @@ class FlukePanel(QWidget):
         outer = QVBoxLayout(container)
         outer.setContentsMargins(0, 6, 0, 0)
         outer.setSpacing(10)
+
+        self._dmm_bar: QWidget | None = None
+        self.dmm_mode_combo: QComboBox | None = None
+        self.dmm_rel_check: QCheckBox | None = None
+        self.dmm_probe_combo: QComboBox | None = None
+        self._dmm_card: dict[str, object] | None = None
+        if self._is_190_2ch:
+            dmm_bar = QWidget()
+            dl = QHBoxLayout(dmm_bar)
+            dl.setContentsMargins(0, 0, 0, 0)
+            dl.setSpacing(6)
+            dl.addWidget(QLabel("Meter input:"))
+            self.dmm_mode_combo = QComboBox()
+            self.dmm_mode_combo.addItem("Scope readings (R1–R4)", "")
+            for fn_name in DMM_FUNCTIONS_190:
+                self.dmm_mode_combo.addItem(f"4 mm DMM · {fn_name}", fn_name)
+            self.dmm_mode_combo.setToolTip(
+                "Switch between Scope display readings (R1–R4) and the dedicated 4 mm banana-jack DMM input"
+            )
+            self.dmm_mode_combo.activated.connect(self._on_dmm_controls_changed)
+            dl.addWidget(self.dmm_mode_combo)
+            self.dmm_rel_check = QCheckBox("Rel")
+            self.dmm_rel_check.setToolTip("Enable DMM relative (Δ) measurement (QM 19)")
+            self.dmm_rel_check.toggled.connect(self._on_dmm_controls_changed)
+            self.dmm_rel_check.hide()
+            dl.addWidget(self.dmm_rel_check)
+            self.dmm_probe_combo = QComboBox()
+            for probe_label in DMM_CURRENT_PROBES_190:
+                self.dmm_probe_combo.addItem(probe_label, probe_label)
+            self.dmm_probe_combo.setCurrentText("1 V/A")
+            self.dmm_probe_combo.setToolTip("Current clamp probe ratio for 4 mm DMM current measurements")
+            self.dmm_probe_combo.activated.connect(self._on_dmm_controls_changed)
+            self.dmm_probe_combo.hide()
+            dl.addWidget(self.dmm_probe_combo)
+            dl.addStretch(1)
+            self._dmm_bar = dmm_bar
+            outer.addWidget(dmm_bar)
+
+            dmm_frame = QFrame()
+            dmm_frame.setFrameShape(QFrame.StyledPanel)
+            dmm_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            dcl = QVBoxLayout(dmm_frame)
+            dcl.setContentsMargins(16, 14, 16, 14)
+            dcl.setSpacing(6)
+            dmm_hdr = QLabel("Multimeter (4 mm DMM)")
+            dmm_hdr.setTextFormat(Qt.PlainText)
+            dmm_hdr_font = QFont(dmm_hdr.font())
+            dmm_hdr_font.setBold(True)
+            dmm_hdr_font.setPointSize(12)
+            dmm_hdr.setFont(dmm_hdr_font)
+            dmm_val = QLabel(MISSING)
+            dmm_val.setTextFormat(Qt.PlainText)
+            dmm_mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+            dmm_mono.setBold(True)
+            dmm_mono.setPointSize(28)
+            dmm_val.setFont(dmm_mono)
+            dmm_sub = QLabel("")
+            dmm_sub.setTextFormat(Qt.PlainText)
+            dmm_sub_mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+            dmm_sub_mono.setPointSize(13)
+            dmm_sub.setFont(dmm_sub_mono)
+            dmm_meta = QLabel("")
+            dmm_meta.setTextFormat(Qt.PlainText)
+            dcl.addWidget(dmm_hdr)
+            dcl.addWidget(dmm_val)
+            dcl.addWidget(dmm_sub)
+            dcl.addWidget(dmm_meta)
+            dmm_frame.hide()
+            self._dmm_card = {
+                "frame": dmm_frame,
+                "header": dmm_hdr,
+                "value": dmm_val,
+                "sub": dmm_sub,
+                "meta": dmm_meta,
+            }
+            outer.addWidget(dmm_frame)
 
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
@@ -680,8 +814,53 @@ class FlukePanel(QWidget):
         fg = "#f2f2f4" if self._dark else "#18181b"
         muted = colours.muted(self._dark)
 
+        view_mode = self._settings.get("View")
+        in_dmm = (
+            self._is_190_2ch
+            and (view_mode == "DMM" if view_mode else ("DMM" in self._readings))
+        )
+        if self._dmm_card is not None:
+            dmm_frame: QFrame = self._dmm_card["frame"]
+            dmm_hdr: QLabel = self._dmm_card["header"]
+            dmm_val: QLabel = self._dmm_card["value"]
+            dmm_sub: QLabel = self._dmm_card["sub"]
+            dmm_meta: QLabel = self._dmm_card["meta"]
+            dmm_accent = colours.trace("ch1", self._dark)
+            dmm_frame.setStyleSheet(
+                f"QFrame {{ background: {bg}; border: 1px solid {border}; border-radius: 8px; }}"
+            )
+            dmm_hdr.setStyleSheet(f"color: {dmm_accent}; background: transparent; border: none;")
+            dmm_val.setStyleSheet(f"color: {fg}; background: transparent; border: none;")
+            dmm_sub.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+            dmm_meta.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+            if in_dmm:
+                fn_label = self._settings.get("DMM function", "")
+                dmm_hdr.setText(f"Multimeter (4 mm DMM) · {fn_label}" if fn_label else "Multimeter (4 mm DMM)")
+                dmm_unit = self._reading_info.get("DMM", (None, None))[1]
+                if dmm_unit is None:
+                    dmm_unit = self._reading_info.get("R1", (None, None))[1]
+                dmm_raw = self._readings.get("DMM", self._readings.get("R1"))
+                dmm_val.setText(reading_text(dmm_raw, dmm_unit))
+                if "DMM.rel" in self._readings:
+                    rel_unit = self._reading_info.get("DMM.rel", (None, dmm_unit))[1]
+                    dmm_sub.setText(f"Relative (Δ): {reading_text(self._readings.get('DMM.rel'), rel_unit)}")
+                    dmm_sub.show()
+                else:
+                    dmm_sub.setText("")
+                    dmm_sub.hide()
+                meta_bits = ["Source: External 4 mm"]
+                if self._settings.get("DMM auto-range"):
+                    meta_bits.append(f"Auto-range: {self._settings['DMM auto-range']}")
+                if self._settings.get("DMM probe"):
+                    meta_bits.append(f"Probe: {self._settings['DMM probe']}")
+                dmm_meta.setText("   ·   ".join(meta_bits))
+                dmm_frame.show()
+            else:
+                dmm_frame.hide()
+
         for key, parts in self._meter_cards.items():
             frame: QFrame = parts["frame"]
+            frame.setVisible(not in_dmm)
             hdr: QLabel = parts["header"]
             val: QLabel = parts["value"]
             sub: QLabel = parts["sub"]
@@ -1245,12 +1424,135 @@ class FlukePanel(QWidget):
         else:
             self._show_form_values(self._settings)
 
+    def _on_samples_picked(self, _index: int = -1) -> None:
+        canonical = self.samples_combo.currentData()
+        if not canonical or not self._is_190_2ch:
+            return
+        self._pick("Acquisition", str(canonical), self.samples_combo, picked=True)
+
+    def _sync_samples_combo(self) -> None:
+        if not self._is_190_2ch:
+            return
+        acq = self._settings.get("Acquisition", "")
+        if not acq:
+            return
+        with QSignalBlocker(self.samples_combo):
+            for idx in range(self.samples_combo.count()):
+                if self.samples_combo.itemData(idx) == acq:
+                    self.samples_combo.setCurrentIndex(idx)
+                    break
+
+    def _on_dmm_controls_changed(self, *_args) -> None:
+        if not self._can_dmm or self.dmm_mode_combo is None:
+            return
+        fn = str(self.dmm_mode_combo.currentData() or "")
+        is_current = fn.startswith("A ")
+        if self.dmm_rel_check is not None:
+            self.dmm_rel_check.setVisible(bool(fn))
+        if self.dmm_probe_combo is not None:
+            self.dmm_probe_combo.setVisible(is_current)
+        if not fn:
+            self._ask_exit_dmm.emit()
+            return
+        rel = bool(self.dmm_rel_check.isChecked()) if self.dmm_rel_check is not None else False
+        probe = (
+            str(self.dmm_probe_combo.currentData() or "")
+            if is_current and self.dmm_probe_combo is not None
+            else ""
+        )
+        self._ask_set_dmm.emit(fn, rel, probe)
+
+    def _sync_dmm_controls(self) -> None:
+        if not self._is_190_2ch or self.dmm_mode_combo is None:
+            return
+        in_dmm = self._settings.get("View") == "DMM"
+        fn = self._settings.get("DMM function", "") if in_dmm else ""
+        with QSignalBlocker(self.dmm_mode_combo):
+            target = fn if in_dmm else ""
+            idx = self.dmm_mode_combo.findData(target)
+            if idx >= 0:
+                self.dmm_mode_combo.setCurrentIndex(idx)
+        if self.dmm_rel_check is not None:
+            with QSignalBlocker(self.dmm_rel_check):
+                self.dmm_rel_check.setChecked(self._settings.get("DMM relative") == "on")
+            self.dmm_rel_check.setVisible(in_dmm)
+        if self.dmm_probe_combo is not None:
+            is_current = in_dmm and fn.startswith("A ")
+            probe = self._settings.get("DMM probe", "")
+            if probe:
+                with QSignalBlocker(self.dmm_probe_combo):
+                    pidx = self.dmm_probe_combo.findData(probe)
+                    if pidx >= 0:
+                        self.dmm_probe_combo.setCurrentIndex(pidx)
+            self.dmm_probe_combo.setVisible(is_current)
+
+    def stop_live(self) -> None:
+        """Stop Live waveform streaming cleanly if it is currently active."""
+        if self.live_button.isChecked():
+            self.live_button.setChecked(False)
+
+    def _on_live(self, on: bool) -> None:
+        self._live_running = False
+        self._live_paused = ""
+        self._live_session += 1
+        self._current_live = None
+        self.save_frame_button.setEnabled(False)
+        if on:
+            self.set_waveform_visible(True)
+        if self._can_live:
+            self._ask_live_session.emit(bool(on), self._live_session)
+        self._show_live_state()
+        title = self.view.title()
+        if not on and title.startswith("Live (not saved)"):
+            self.view.set_title(title.replace("Live (not saved)", "Last Live frame (not saved)", 1))
+
+    @Slot(bool, str)
+    def _on_live_state(self, running: bool, reason: str) -> None:
+        self._live_paused = "" if running else reason
+        self._live_running = bool(running)
+        self._show_live_state()
+
+    def _show_live_state(self) -> None:
+        paused = self.live_button.isChecked() and bool(self._live_paused)
+        self.live_label.setText(f"Live paused ({self._live_paused})" if paused else "")
+        self.live_label.setStyleSheet(colours.style("amber", self._dark) if paused else "")
+        self.live_label.setVisible(paused)
+        running = self.live_button.isChecked() and self._live_running and not self._live_paused
+        self.live_button.setStyleSheet(live_style(self._dark) if running else "")
+
+    @Slot(object, dict, int)
+    def _on_live_frame(self, cap, settings: dict, session: int) -> None:
+        if not self.live_button.isChecked() or session != self._live_session:
+            return
+        self._current_live = (cap, settings)
+        self.math_keeper.show(cap)
+        self.view.set_capture_info(None, cap, settings, live=True)
+        self.view.show_capture(cap)
+        self.save_frame_button.setEnabled(True)
+
+    def _save_live_frame(self) -> None:
+        if self._current_live is None:
+            return
+        cap, settings = self._current_live
+        name, notes = self.meta.take()
+        saved = dict(settings, **({"Serial port": self.config.port} if self.config.port else {}))
+        self._last_capture = cap
+        self._last_capture_record = None
+        self._last_capture_name = name
+        self._last_capture_settings = saved
+        kwargs = dict(name=name, notes=notes, settings=saved, client=self.display, math=self.view.math())
+        task = self._save(cap, kwargs)
+        self._meta_saves[task] = name
+        self._paint_controls()
+
     def _apply_settings(self, settings: dict) -> None:
         """The decoded settings: all of them are kept here for the bench summary and the other consumers, and
         the table below the form shows only what the form does not (R7-6: on a panel with a form the 199C's
         table is left with `Reading 1`; a panel without one - a 123 - keeps the full table)."""
         self._mark_read()
         self._settings = {str(key): str(value) for key, value in settings.items()}
+        self._sync_samples_combo()
+        self._sync_dmm_controls()
         self._fill_settings_table()
         self._paint_meter_view()
         self._paint_controls()
@@ -1810,7 +2112,7 @@ class FlukePanel(QWidget):
                 effective[name] = canonical
                 changes[name] = canonical
                 widgets[name] = widget
-        for name in ("B", "A coupling", "B coupling"):
+        for name in ("B", "A coupling", "B coupling", "Acquisition", "A bandwidth", "B bandwidth", "Display"):
             if name in pending:
                 intent, widget, _picked = pending[name]
                 effective[name] = intent
@@ -2006,6 +2308,14 @@ class FlukePanel(QWidget):
         sent, widgets = self._sent_settings, self._sent_widgets
         self._sent_settings, self._sent_widgets = {}, {}
         self._show_form_values(self._settings, sent, widgets)
+        if "Acquisition" in sent and self._is_190_2ch:
+            got_acq = self._settings.get("Acquisition", "")
+            ok = got_acq == sent["Acquisition"]
+            self._flash_widget(
+                self.samples_combo,
+                ok,
+                "" if ok else f"The meter chose {got_acq} (you asked for {sent['Acquisition']})",
+            )
         pending = self._pending_settings
         self._pending_settings = {}
         if pending:
@@ -2412,6 +2722,18 @@ class FlukePanel(QWidget):
             if not self._can_recall_capture or self.memory_combo.currentData() is None:
                 self.recall_capture_button.setEnabled(False)
         self.memory_combo.setEnabled(free and self.memory_combo.count() > 0)
+        if self._can_live:
+            self.live_button.setEnabled(self.live_button.isChecked() or not self._blocked())
+            self.save_frame_button.setEnabled(self._current_live is not None and not self._meta_saves)
+        if self._is_190_2ch:
+            self.samples_combo.setEnabled(self._form_free())
+            if self.dmm_mode_combo is not None:
+                dmm_ok = free and self._can_dmm
+                self.dmm_mode_combo.setEnabled(dmm_ok)
+                if self.dmm_rel_check is not None:
+                    self.dmm_rel_check.setEnabled(dmm_ok)
+                if self.dmm_probe_combo is not None:
+                    self.dmm_probe_combo.setEnabled(dmm_ok)
         if self.settings_form is not None:
             free_form = self._form_free()
             for name, widget in self.form_controls.items():
@@ -2445,6 +2767,7 @@ class FlukePanel(QWidget):
         self.view.apply_theme(dark)
         self.primary_capture_button.setStyleSheet(capture_style(dark))
         self.status_row.apply_theme(dark)
+        self._show_live_state()
         for box, key in self._form_titled:          # the form's box titles follow the theme, as the Hantek's do
             setup_form.titled(box, box.title(), key, dark)
         self._paint_status()
@@ -2456,6 +2779,7 @@ class FlukePanel(QWidget):
         stopped the worker, so no capture can arrive afterwards). False: a save is still on its way, and the
         panel must stay alive until it reports - the record belongs in the library, and in the note for the
         Capture all it was part of."""
+        self.stop_live()
         done = self._save_pool.waitForDone(SAVE_WAIT_MS)
         if self._bench_tag is not None and self._bench_saving is None:
             self._end_bench(None, "cancelled")   # nothing will answer this request now the meter is closed
