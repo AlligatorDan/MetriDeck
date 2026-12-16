@@ -1,7 +1,7 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
-> **Current Baseline:** `v0.2.0` + Phase 2 complete on `main` (ready to tag `v0.2.1`; MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, and `[parquet]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Current Baseline:** `v0.2.1` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, and `[parquet]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
 > **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR`) on Windows 11 (x64).
 
 ---
@@ -140,7 +140,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 2: Unified Meter Workspace, Fluke Expansion & OpenLCR (`v0.2.x`) — ✅ Completed (Ready to Tag `v0.2.1`)
+### Phase 2: Unified Meter Workspace, Fluke Expansion & OpenLCR (`v0.2.1`) — ✅ Completed
 **Status:** Complete on `main` (`56f766c`, `19b8586`, `d96336e`, `48fce02`), including full hardware-verified **Fluke 190-202 (`V11.46`)** integration (remote setup, Live streaming, Depth switcher, Replay, Cursors, dedicated 4 mm DMM input in Meters) and the **Scope-First Waveforms redesign** with Hantek-matched option-pill controls. See [`docs/release-notes.md`](release-notes.md) for full details.
 
 * **[P2.1] Meter Workspace & Synchronized Logging**

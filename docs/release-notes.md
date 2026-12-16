@@ -1,8 +1,8 @@
 # MetriDeck release notes
 
-## Phase 2: Meter workspace, Fluke expansion and OpenLCR (unreleased, planned `v0.2.x`)
+## v0.2.1 — Meter workspace, Fluke 190-202, OpenLCR & Waveforms redesign
 
-Phase 2 of the [roadmap](metrideck-strategic-roadmap.md) (P2.1–P2.4), built on `v0.2.0`. The package version stays `0.2.0` until the release is tagged. The layout follows [ADR 001](adr/001-meter-workspace.md): **Waveforms** holds the bench oscilloscopes, **Meters** holds the Fluke ScopeMeters and the OpenLCR, and both feed the shared Log, Analyse, Library and Report tabs.
+Phase 2 of the [roadmap](metrideck-strategic-roadmap.md) (P2.1–P2.4), built on `v0.2.0`, plus full hardware-verified Fluke 190-202 (`V11.46`) integration and the Scope-First Canvas Waveforms redesign. The layout follows [ADR 001](adr/001-meter-workspace.md): **Waveforms** holds the bench oscilloscopes, **Meters** holds the Fluke ScopeMeters and the OpenLCR, and both feed the shared Log, Analyse, Library and Report tabs.
 
 ### New
 
