@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import cached_property
@@ -39,12 +39,13 @@ from .setup_map_190 import (AUTO_NODE_190, AUTO_OFF_190, DEPENDENT_NODES_190, RE
                             auto_on_190, decode_positions as decode_positions_190, decode_reading_slots_190,
                             decode_scales as decode_scales_190, decode_settings as decode_settings_190,
                             encode_dmm_190, encode_reading_slot_190, encode_scope_view_190,
-                            parse_dmm_function_190, parse_reading_spec_190)
+                            parse_dmm_function_190, parse_reading_spec_190, screen_seconds_190)
 from .setup_map_199c import (DEPENDENT_NODES_199C, WRITABLE_199C, decode_positions as decode_positions_199c,
                              decode_reading_slots_199c, decode_scales as decode_scales_199c,
                              decode_settings as decode_settings_199c, encode_reading_slot_199c,
                              parse_reading_spec_199c, write_blocker_199c, AUTO_NODE_199C, AUTO_OFF_199C,
-                             auto_on_199c, auto_register_help_199c)
+                             auto_on_199c, auto_register_help_199c, screen_seconds_199c)
+from .units import _TIME_UNITS, _eng
 from .writable import SetReadbackError, WritableSetting, choices, parse_value
 
 log = logging.getLogger(__name__)
@@ -112,6 +113,44 @@ def _table_change(before: dict[int, ReadingInfo], after: dict[int, ReadingInfo],
                      for number in sorted(set(before) | set(after)) if before.get(number) != after.get(number))
 
 
+DIFFERENT_SWEEPS = ("at this timebase the meter sends the sweep it is drawing, and inputs A and B came from "
+                    "different sweeps: capture one input, or Freeze the meter and capture again")
+
+
+def _one_sweep(traces: dict[int, Trace], screen_s: float, *, held: bool) -> tuple[dict[int, Trace], str | None]:
+    """The traces of one capture checked against the screen they should fill (hardware-notes 199C-7), and the
+    `Fluke partial sweep` words when they fall short. From about 100 ms/div the meter sends only what the sweep
+    in progress has drawn, so inputs downloaded one after the other can differ in length. When they do on the
+    same clock: a held display froze one sweep, and the traces are cut to the shorter one; a running display
+    gave different sweeps, which is refused. Inputs on different clocks are left to the caller's check."""
+    expected = {channel: round(screen_s * trace.srate) for channel, trace in traces.items()}
+    shortest = min(len(trace.volts) for trace in traces.values())
+    lengths_differ = len({len(trace.volts) for trace in traces.values()}) > 1
+    one_clock = len({(trace.srate, trace.trigger_index) for trace in traces.values()}) == 1
+    if lengths_differ and one_clock and any(shortest < steps for steps in expected.values()):
+        if not held:
+            raise ProtocolError(DIFFERENT_SWEEPS)
+        traces = {channel: _cut(trace, shortest) for channel, trace in traces.items()}
+    for channel, trace in traces.items():
+        steps = len(trace.volts)
+        if steps < expected[channel]:
+            drawn = _eng(_decimal_s(steps / trace.srate), _TIME_UNITS)
+            screen = _eng(_decimal_s(screen_s), _TIME_UNITS)
+            return traces, f"{steps} of {expected[channel]} samples ({drawn} of {screen})"
+    return traces, None
+
+
+def _cut(trace: Trace, steps: int) -> Trace:
+    """The first `steps` steps of a trace, its min/max envelope cut with it."""
+    envelope = None if trace.envelope is None else (trace.envelope[0][:steps], trace.envelope[1][:steps])
+    return replace(trace, volts=trace.volts[:steps], envelope=envelope)
+
+
+def _decimal_s(seconds: float) -> Decimal:
+    """A time in seconds as the Decimal `_eng` shows, without the float's last-digit noise (0.4065, not 0.40650001)."""
+    return Decimal(f"{seconds:.6g}")
+
+
 _wall_time = time.time      # module-level so tests can inject a fake clock
 _sleep = time.sleep
 _CLOCK_LEAD_S = 0.9         # sync_clock sends WT this long before the second it carries
@@ -132,6 +171,10 @@ class SetupMap:
     # - the source trace's own zero, the 199C - or "screen_centre" - screen centre, the 123, whose level
     # counts run from the middle of the screen with the source's position between it and the trace zero.
     level_origin: str = "source_zero"
+    # The time one screen spans, read from a setup (seconds; None when unreadable). A family that has it gets the
+    # partial-sweep rule in `capture()` (hardware-notes 199C-7): from about 100 ms/div a 199C sends the sweep it is
+    # drawing, so a trace with fewer steps than the screen holds is labelled, and two such inputs are checked.
+    screen_seconds: Callable[[bytes], float | None] | None = None
 
 
 # Which map reads a model's setup nodes, by the name `FlukeProfile.setup_map` gives it (None, a model with no map,
@@ -153,6 +196,7 @@ _SETUP_MAPS: dict[str | None, SetupMap] = {
         writable=WRITABLE_199C,
         write_blocker=write_blocker_199c,
         dependent_nodes=DEPENDENT_NODES_199C,
+        screen_seconds=screen_seconds_199c,
     ),
     "190-2ch": SetupMap(
         decode_scales_190,
@@ -160,6 +204,8 @@ _SETUP_MAPS: dict[str | None, SetupMap] = {
         decode_settings_190,
         writable=WRITABLE_190,
         dependent_nodes=DEPENDENT_NODES_190,
+        # its recorded scope trace (sim_data/190-2ch) fills the screen node 111 gives: the 199C's rule fits it
+        screen_seconds=screen_seconds_190,
     ),
 }
 
@@ -900,7 +946,8 @@ class FlukeScopeMeter:
             raise ValueError(f'channels must be {quoted} or "{"".join(inputs)}", not {channels!r}')
         traces: dict[int, Trace] = {}
         with self.hold():                       # the status and both traces, with nothing in between
-            triggered = self.status().triggered
+            status = self.status()
+            triggered = status.triggered
             settings = {"Instrument": self.display_name, "Fluke identity": self.identity}
             for letter in channels:
                 admin, block = self._waveform(self._trace_number(letter, minmax))
@@ -932,13 +979,17 @@ class FlukeScopeMeter:
                                     f"{admin.stamp:%Y%m%d %H%M%S}" if admin.stamp else "unreadable")
             if raw_setup is None:
                 raw_setup = self.setup().raw
+        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
+        partial = None
+        screen_s = setup_map.screen_seconds(raw_setup) if setup_map and setup_map.screen_seconds else None
+        if screen_s is not None:
+            traces, partial = _one_sweep(traces, screen_s, held=status.display_held)
         if len({(len(trace.volts), trace.srate, trace.trigger_index) for trace in traces.values()}) > 1:
             joined = " and ".join(inputs)
             raise ProtocolError(f"Fluke inputs {joined} came back with different timebases (was the meter's "
                                 "setup changed during the transfer?). Try again.")
         # The scales, positions and settings kept with a capture come from the map of the model's family; a
         # family with no map here keeps its capture without them rather than with the 123's words.
-        setup_map = _SETUP_MAPS.get(self.profile.setup_map)
         if setup_map is not None:
             scales = setup_map.scales(raw_setup)
             positions = setup_map.positions(raw_setup)
@@ -948,6 +999,8 @@ class FlukeScopeMeter:
                 if channel in positions:
                     settings[f":CHANnel{channel}:POSition"] = f"{positions[channel]:g}"
             settings.update(setup_map.settings(raw_setup))
+        if partial is not None:
+            settings["Fluke partial sweep"] = partial
         return Capture(traces, triggered, fresh=None), settings
 
     def _trace_number(self, letter: str, minmax: bool) -> int:

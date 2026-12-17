@@ -199,6 +199,14 @@ def decode_positions(raw: bytes) -> dict[int, float]:
     return positions
 
 
+def screen_seconds_199c(raw: bytes) -> float | None:
+    """The time one screen spans (node 111: 12 divisions of the timebase), in seconds; None when the node is
+    missing, unreadable or not positive. A trace with fewer steps than this time holds is a partial sweep."""
+    data = _nodes(raw).get(_TIMEBASE_NODE)
+    seconds = _number(data) if data is not None else None
+    return float(seconds) if seconds is not None and seconds > 0 else None
+
+
 def decode_settings(raw: bytes) -> dict[str, str]:
     """The settings in a whole `QS` reply, by name, in a fixed order."""
     nodes = _nodes(raw)

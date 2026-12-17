@@ -807,7 +807,8 @@ def test_refresh_of_a_199c_says_what_it_can_write(qtbot, workers, tmp_path):
     assert rec.args("failed") == []
     (choices,), = rec.args("writable")
     # a dict crossing a signal arrives as a sorted QVariantMap, so compare the names, not their order
-    assert sorted(choices) == ["A coupling", "A position", "A probe", "A range", "B", "B coupling", "B position",
+    assert sorted(choices) == ["A coupling", "A position", "A probe", "A range", "Acquisition", "B", "B coupling",
+                               "B position",
                                "B probe", "B range", "Timebase", "Trigger level", "Trigger mode",
                                "Trigger position", "Trigger slope", "Trigger source"]
     assert tuple(choices["A probe"]) == ("1:1", "10:1", "20:1", "100:1", "200:1", "1000:1")
