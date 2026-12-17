@@ -571,7 +571,7 @@ def test_cli_log_waveforms_join_the_library(service, tmp_path, monkeypatch):
 
 
 def test_a_waveform_of_a_log_written_elsewhere_says_where_that_log_is(service, tmp_path, monkeypatch):
-    """`--out D:\logs` is the log's folder; the captures folder is still where the Library keeps captures.
+    r"""`--out D:\logs` is the log's folder; the captures folder is still where the Library keeps captures.
     A row in the Library says which log a waveform came from, so it has to carry that log's own path: two
     runs that started in the same second, one from the CLI to its own folder and one from the desk to the
     configured one, share a stem and are not the same log."""

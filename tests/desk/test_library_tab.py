@@ -548,7 +548,7 @@ def test_one_impossible_date_does_not_take_the_log_listing_down(rig, monkeypatch
 
 
 def test_a_logged_waveform_names_the_folder_its_log_is_really_in(rig):
-    """`metrideck log --out D:\logs` writes the log where it was told, while the waveforms it saved still
+    r"""`metrideck log --out D:\logs` writes the log where it was told, while the waveforms it saved still
     land in the captures folder: the row's tooltip has to name the folder that log is actually in, not the
     folder this desk happens to be configured with. The log's own path is saved with the capture, so the row
     still says where its log is on a machine that has no idea where the CLI put it."""
@@ -600,7 +600,7 @@ def test_a_logged_waveform_whose_log_was_named_relative_is_still_read(rig):
 
 
 def test_two_logs_that_share_a_stem_in_two_folders_are_not_one_group():
-    """A log's group id is its file stem, and two runs - the CLI writing to `D:\logs`, the desk writing to
+    r"""A log's group id is its file stem, and two runs - the CLI writing to `D:\logs`, the desk writing to
     its own folder - can claim the same stem for logs that started in the same second. Their waveforms are
     not one run's, and the listing that keeps a group's rows together must not interleave them. A record
     written before the log's path was kept still groups by its stem, as it always did."""

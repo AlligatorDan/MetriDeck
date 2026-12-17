@@ -699,3 +699,27 @@ def test_inferred_group_is_never_written_to_a_sidecar(tmp_path):
     rec = lib.rename(rec, "b")
     assert rec.group is None
     assert "group" not in json.loads(rec.sidecar.read_text(encoding="utf-8"))
+
+
+def test_atomic_write_text_retries_windows_sharing_violation(tmp_path, monkeypatch):
+    """Transient WinError 5/32 during os.replace (e.g. concurrent CaptureLister read) is retried cleanly."""
+    from metrideck.desk import config as desk_config
+
+    target = tmp_path / "sidecar.json"
+    real_replace = os.replace
+    calls = 0
+
+    def flaky_replace(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            err = PermissionError("sharing violation")
+            err.winerror = 5
+            raise err
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(desk_config.os, "replace", flaky_replace)
+    monkeypatch.setattr(desk_config.time, "sleep", lambda _s: None)
+    desk_config.atomic_write_text(target, '{"ok": true}')
+    assert calls == 3
+    assert target.read_text(encoding="utf-8") == '{"ok": true}'

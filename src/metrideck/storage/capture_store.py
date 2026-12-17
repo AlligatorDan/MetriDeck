@@ -445,7 +445,17 @@ def _write_atomic(cap: Capture, target: Path, fmt: str) -> None:
             _save_hdf5(cap, tmp)
         else:
             raise ValueError(f"unsupported storage format {fmt!r}")
-        os.replace(tmp, target)
+        delay = 0.02
+        for attempt in range(5):
+            try:
+                os.replace(tmp, target)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 4:
+                    raise
+            import time
+            time.sleep(delay)
+            delay *= 2
     except BaseException:
         try:
             os.unlink(tmp)

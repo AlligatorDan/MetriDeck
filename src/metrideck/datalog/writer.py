@@ -384,7 +384,7 @@ class CsvLogWriter:
             write_json_atomic(self.sidecar_path, self._sidecar_dict())
         except OSError as e:
             raise LogWriteError(f"writing the sidecar {self.sidecar_path}: {e}") from e
-        self._last_sidecar_s = now
+        self._last_sidecar_s = self.clock()
 
     # ---- closing -------------------------------------------------------------------------------------------
 

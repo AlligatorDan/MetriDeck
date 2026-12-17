@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -98,14 +99,33 @@ class DeviceMath:
             log.warning("could not save the math channels for %s: %s", device_id, e)
 
 
+_REPLACE_TRIES = 5
+_REPLACE_WAIT_S = 0.02
+
+
+def _replace_with_retry(src: str | Path, dst: Path) -> None:
+    """`os.replace`, retrying briefly on Windows sharing violations (`WinError 5`/`32`) when a
+    concurrent background reader (e.g. `CaptureLister`) holds a transient read handle on `dst`."""
+    delay = _REPLACE_WAIT_S
+    for attempt in range(_REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == _REPLACE_TRIES - 1:
+                raise
+        time.sleep(delay)
+        delay *= 2
+
+
 def atomic_write_text(path: Path, text: str) -> None:
-    """UTF-8 bytes to a temp file beside `path`, then os.replace."""
+    """UTF-8 bytes to a temp file beside `path`, then os.replace (with Windows sharing-violation retry)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(text.encode("utf-8"))
-        os.replace(tmp, path)
+        _replace_with_retry(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
