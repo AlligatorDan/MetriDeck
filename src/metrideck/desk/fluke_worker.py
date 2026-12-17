@@ -277,6 +277,7 @@ class FlukeWorker(QObject):
     readings = Signal(dict)
     reading_info = Signal(dict)              # for a meter that names its readings by slot: {name: (source, unit)}
     held = Signal(bool)                      # the meter's own display HOLD, as its status word says it
+    replay_state = Signal(int, int)          # a Replay meter's buffer: the screens it holds, the one shown (0 live)
     clock = Signal(object)                   # the meter's own clock, as a datetime
     captured = Signal(object, dict, object)  # Capture, the settings at that moment, the caller's tag
     live_frame = Signal(object, dict, int)   # Capture, settings, session id (continuous Live waveform stream)
@@ -829,6 +830,7 @@ class FlukeWorker(QObject):
             else:
                 self._emit(self.trend, _trend_recording(meter))
             self._read_numbers(meter)
+            self._read_replay(meter)
             self._emit(self.clock, meter.clock())
             self._note_held(meter)
         self._run(act, name="refresh")
@@ -931,6 +933,33 @@ class FlukeWorker(QObject):
             raise
         self._emit(self.readings, readings)
 
+    def _read_replay(self, meter) -> None:
+        """A Replay meter's buffer (`RP`: the screens it holds, and the one shown), for the panel's Replay row.
+        A meter without Replay is asked nothing. A recording TrendPlot that `RP` would end is left alone, and a
+        meter that refuses `RP` (only scope mode was benched, hardware-notes 199C-7) leaves the row as it was:
+        neither takes the rest of a Refresh down with it."""
+        if not getattr(getattr(meter, "profile", None), "has_replay", False):
+            return
+        try:
+            screens, index = meter.replay_status()
+        except RecordingWouldStop:
+            return
+        except FlukeRejected as e:
+            log.info("fluke replay buffer not read: %s", e)
+            return
+        self._emit(self.replay_state, int(screens), int(index))
+
+    def _auto_inputs(self, meter) -> str:
+        """The inputs a capture with no inputs named takes: those the meter's setup has on (`""` when none is), or
+        every input of a model whose setup is not decoded. The live settings read for it go to the panel too."""
+        if not self.model.decodable_setup:
+            return "".join(self.model.channels)     # no setup to read the inputs from: all of this meter's own
+        live_settings = meter.settings()
+        panel_live = _panel_settings(live_settings)
+        if panel_live:
+            self._emit(self.settings, panel_live)
+        return active_channels(live_settings)
+
     def _note_held(self, meter) -> None:
         """Say what this meter says about its own display HOLD - and only for a meter that has a HOLD at all,
         which a 123 does not, so a 123's Refresh and Arm send nothing it did not send before.
@@ -966,18 +995,10 @@ class FlukeWorker(QObject):
                 with meter.hold(wait_s=wait_s):
                     selected = channels
                     if not selected or selected == "auto":
-                        if not self.model.decodable_setup:
-                            # no setup to read the inputs from: this meter's own inputs, all of them
-                            selected = "".join(self.model.channels)
-                        else:
-                            live_settings = meter.settings()
-                            panel_live = _panel_settings(live_settings)
-                            if panel_live:
-                                self._emit(self.settings, panel_live)
-                            selected = active_channels(live_settings)
-                            if not selected:
-                                self._emit(self.capture_skipped, tag, "inputs A and B are off on the meter")
-                                return
+                        selected = self._auto_inputs(meter)
+                        if not selected:
+                            self._emit(self.capture_skipped, tag, "inputs A and B are off on the meter")
+                            return
                     capture, settings = meter.capture(selected, minmax=bool(minmax))
             except ScopeBusy as e:
                 self._emit(self.capture_skipped, tag, _explain(e))
@@ -992,6 +1013,42 @@ class FlukeWorker(QObject):
             panel_settings = _panel_settings(settings)
             if panel_settings:
                 self._emit(self.settings, panel_settings)    # decoded meter settings from the same hold
+        self._run(act, name="capture")
+
+    @Slot(int, object)
+    def capture_replay(self, index: int, tag: object = None) -> None:
+        """A past screen of the meter's replay buffer, captured: `RP <index>` shows it (the meter holds it and
+        stays in Replay until Arm), then the inputs that are on are downloaded, all in one hold. The inputs are
+        read first, so a meter with both off is left as it was. The capture's settings say which screen it was
+        and how many the buffer held. A past screen is 300 min/max pairs on a 199C (hardware-notes 199C-7)."""
+        def act() -> None:
+            try:
+                meter = self._ensure()
+                with meter.hold():
+                    selected = self._auto_inputs(meter)
+                    if not selected:
+                        self._emit(self.capture_skipped, tag, "inputs A and B are off on the meter")
+                        return
+                    meter.replay(int(index))
+                    screens, shown = meter.replay_status()
+                    capture, settings = meter.capture(selected)
+            except ScopeBusy as e:
+                self._emit(self.capture_skipped, tag, _explain(e))
+                return
+            except Cancelled:
+                raise                          # the worker is closing: its panel already knows
+            except Exception as e:             # the meter refused (a recording RP would end included)
+                if tag is not None:
+                    self._emit(self.capture_failed, tag, _explain(e))
+                raise
+            settings["Fluke replay frame"] = str(shown)
+            settings["Fluke replay screens"] = str(screens)
+            self._emit(self.captured, capture, settings, tag)
+            self._emit(self.replay_state, int(screens), int(shown))
+            self._note_held(meter)
+            panel_settings = _panel_settings(settings)
+            if panel_settings:
+                self._emit(self.settings, panel_settings)
         self._run(act, name="capture")
 
     @Slot(str)
@@ -1010,6 +1067,7 @@ class FlukeWorker(QObject):
                 # Arm (`AT`) is what ends the meter's own HOLD. The panel's HOLD message follows the meter,
                 # so the person who armed it does not have to press Refresh to be told the truth.
                 self._note_held(meter)
+                self._read_replay(meter)            # Arm also leaves Replay: the row shows live again
         self._run(act, name=name)
 
     @Slot(bool)

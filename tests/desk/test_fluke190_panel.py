@@ -808,3 +808,21 @@ def test_190_2ch_hantek_style_controls_and_option_pill_readings(qtbot, library):
     assert panel.form_controls["A bandwidth"].currentText() == "Full"
     assert panel.form_controls["B bandwidth"].currentText() == "20 MHz"
     assert panel.form_controls["Trigger type"].currentText() == "edge"
+
+
+def test_190_2ch_capture_replay_keeps_its_frame_index(qtbot, tmp_path):
+    """Capture frame on a 190-2ch: the past screen it selected, and the screens its replay buffer holds."""
+    from metrideck.instruments.fluke import sim190
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    link = sim190.fake_link(model="fluke190-2ch", mode="scope")
+    meter = FlukeScopeMeter(link)
+    worker = FlukeWorker(FLUKE190_2CH, captures_dir=tmp_path / "captures", connect=lambda *a, **kw: meter).start()
+    try:
+        with qtbot.waitSignal(worker.captured, timeout=20000) as got:
+            worker.capture_replay(-2, "t")
+        capture, settings, tag = got.args
+        assert tag == "t" and link._port.replay_index == -2
+        assert (settings["Fluke replay frame"], settings["Fluke replay screens"]) == ("-2", "10")
+    finally:
+        assert worker.shutdown(5.0) is True

@@ -838,3 +838,42 @@ def test_a_readings_preflight_timeout_marks_the_readings_stale(qtbot, rig, monke
     item = panel.readings_table.item(0, 1)
     assert item.data(Qt.ForegroundRole) is not None                    # marked stale
     assert f"{good_time:%H:%M:%S}" in panel.read_at_label.text() and "failed" in panel.read_at_label.text()
+
+
+# ---- the replay buffer and Capture frame (bench 2026-12-17, hardware-notes 199C-7) ----------------------------
+
+def test_refresh_reports_the_replay_buffer(qtbot, rig):
+    panel, port, worker = rig("scope")
+    with qtbot.waitSignal(worker.replay_state, timeout=20000) as got:
+        panel.refresh_button.click()
+    assert got.args == [22, 0]
+
+
+def test_capture_replay_selects_the_frame_and_keeps_its_index(qtbot, rig):
+    panel, port, worker = rig("scope")
+    with qtbot.waitSignal(worker.captured, timeout=20000) as got:
+        worker.capture_replay(-3, "t")
+    capture, settings, tag = got.args
+    assert tag == "t" and port.replay_index == -3 and port.in_hold
+    assert (settings["Fluke replay frame"], settings["Fluke replay screens"]) == ("-3", "22")
+    assert all(len(trace.volts) == 300 for trace in capture.traces.values())
+    with qtbot.waitSignal(worker.replay_state, timeout=20000) as state:
+        worker.run_action("arm")
+    assert state.args == [22, 0] and not port.in_hold
+
+
+def test_capture_replay_while_recording_sends_nothing_that_ends_it(qtbot, rig):     # Review Focus 2
+    panel, port, worker = rig("trend")
+    with qtbot.waitSignal(worker.capture_failed, timeout=20000):
+        worker.capture_replay(-1, "t")
+    assert port.recording and port.stopped_by is None
+    assert not [line for line in port.log if line.split(" ")[0] in ("RP", "QW")]
+
+
+def test_capture_replay_with_b_off_captures_a_alone(qtbot, rig):                     # Review Focus 3
+    from metrideck.instruments.fluke.codec import edit_setup
+    panel, port, worker = rig("scope")
+    port.setup = edit_setup(port.setup, {20: b"\x00\x00"})
+    with qtbot.waitSignal(worker.captured, timeout=20000) as got:
+        worker.capture_replay(-1, "t")
+    assert list(got.args[0].traces) == [1]
