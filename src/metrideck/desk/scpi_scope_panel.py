@@ -1,0 +1,820 @@
+"""Shared Option B Scope-First Desk panel for LAN/TCP SCPI oscilloscopes (Siglent HD & Rigol DHO).
+
+Follows `docs/design-system.md` identically to `CaptureTab`:
+- Left full-bleed `WaveformView` canvas (`index 0`, stretch `1`) with top action bar (primary blue
+  Capture CTA, Live toggle, Save current frame, Depth, Run/Stop/Single/Auto, Hide controls toggle)
+- Right collapsible controls inspector (`index 1`, `SETUP_COLUMN_W = 360px`) with channel-accented
+  `QGroupBox` cards (`CH1`..`CH4`) via `setup_form.titled()`, plus `Timebase` and `Trigger` cards
+- All SCPI socket/service I/O runs off the GUI thread on `QThreadPool.globalInstance()`, guarded
+  by a per-panel lock, with non-blocking `shutdown()` and `@Slot` queued completion delivery.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..drivers.loader import REGISTRY
+from ..errors import DsoError
+from ..instruments.models import get_model
+from ..instruments.registry import InstrumentConfig
+from ..instruments.scpi_scopes import ScpiScopeBase
+from ..instruments.scpi_scopes.rigol_dho import RIGOL_DEPTHS
+from ..instruments.scpi_scopes.siglent_hd import SIGLENT_DEPTHS, SIGLENT_TIMEBASES, SIGLENT_VDIVS
+from ..units import format_eng, parse_eng
+from ..waveform import Capture
+from . import colours, setup_form
+from .capture_bar import CaptureMeta
+from .capture_tab import capture_style, live_style
+from .library import Library
+from .plot import WaveformView
+from .status import instrument_view
+
+log = logging.getLogger(__name__)
+
+_IN_FLIGHT: set[QRunnable] = set()
+_DEPTH_CHOICES: tuple[tuple[str, int | None], ...] = (
+    ("Full record", None),
+    ("4k (fast)", 4_000),
+    ("10k", 10_000),
+    ("100k", 100_000),
+    ("1M", 1_000_000),
+)
+_LIVE_INTERVAL_MS = 450
+
+
+class _ScopeTask(QRunnable):
+    """Execute one scope SCPI/save operation off the GUI thread."""
+
+    class Reports(QObject):
+        done = Signal(object, object, str)
+
+    def __init__(self, token: object, fn: Callable[[], Any]) -> None:
+        super().__init__()
+        self._token = token
+        self._fn = fn
+        self.reports = self.Reports()
+        self.setAutoDelete(False)
+
+    def run(self) -> None:
+        try:
+            res, err = self._fn(), ""
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SCPI scope operation failed: %s", exc)
+            res, err = None, str(exc)
+        self.reports.done.emit(self._token, res, err)
+
+
+class ScpiScopePanel(QWidget):
+    """Waveforms workspace panel for any `ScpiScopeBase` LAN oscilloscope (Siglent HD / Rigol DHO)."""
+
+    capture_saved = Signal(object)                           # CaptureRecord
+    record_changed = Signal(object)                          # CaptureRecord
+    controls_changed = Signal()
+    message = Signal(str)
+    bench_capture_done = Signal(object, object, object)      # (tag, CaptureRecord | None, reason)
+    saves_finished = Signal()
+
+    def __init__(
+        self,
+        config: InstrumentConfig,
+        library: Library,
+        parent: QWidget | None = None,
+        *,
+        fake: bool = False,
+        driver: ScpiScopeBase | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.config = config
+        self.instrument_id = config.id
+        self.library = library
+        self.worker = None  # no dedicated QThread; uses QThreadPool + saves_pending()/saves_finished
+        self._can_live = True
+        self.last_failure: str | None = None
+        self._fake = bool(fake)
+        self._driver: ScpiScopeBase | None = driver
+        self._owns_driver = driver is None
+        self._driver_lock = threading.Lock()
+        self._dark = True
+        self._busy = False
+        self._capturing = False
+        self._in_flight_count = 0
+        self._closed = False
+        self._live = False
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(_LIVE_INTERVAL_MS)
+        self._live_timer.timeout.connect(self._on_live_tick)
+
+        self._op_queue: deque[tuple[str, Callable[[], Any], Callable[[Any, str], None]]] = deque()
+        self._active_callbacks: dict[object, tuple[str, _ScopeTask, Callable[[Any, str], None]]] = {}
+
+        # Latest capture metadata exposed to BenchView
+        self._last_capture: Capture | None = None
+        self._last_capture_name: str | None = None
+        self._last_capture_settings: dict[str, str] | None = None
+        self._last_capture_record: object = None
+        self._last_capture_math: list[dict] = []
+        self._last_summary = "settings not read"
+        self._bench_saving: object = None
+        self._abandoned_tags: set[object] = set()
+
+        desc = get_model(config.model)
+        self._display_name = desc.display_name if desc is not None else config.model
+        self._channel_names: tuple[str, ...] = (
+            desc.channels if (desc is not None and desc.channels) else ("CH1", "CH2", "CH3", "CH4")
+        )
+        self._channel_count = len(self._channel_names)
+        self._untested = desc is None or desc.tested_firmware is None
+        self._titled: list[tuple[QGroupBox, str]] = []
+
+        # Control widget maps
+        self.ch_boxes: dict[int, QCheckBox] = {}
+        self.vdiv_edits: dict[int, setup_form.StepCombo] = {}
+        self.offset_edits: dict[int, QLineEdit] = {}
+        self.coupling_combos: dict[int, QComboBox] = {}
+        self.probe_combos: dict[int, QComboBox] = {}
+
+        self._build_ui()
+        self.primary_capture_button = self.capture_button
+        self.capture_buttons = {"normal": self.capture_button}
+        self.refresh_button = self.read_button
+        self.apply_theme(True)
+
+    # ---- BenchView properties --------------------------------------------------------------------
+    @property
+    def last_capture(self) -> Capture | None:
+        return self._last_capture
+
+    @property
+    def last_capture_name(self) -> str | None:
+        return self._last_capture_name
+
+    @property
+    def last_capture_settings(self) -> dict[str, str] | None:
+        return self._last_capture_settings
+
+    @property
+    def last_capture_math(self) -> list[dict]:
+        return list(self._last_capture_math)
+
+    # ---- UI construction (Option B: Scope-First Canvas) ------------------------------------------
+    def _build_ui(self) -> None:
+        # Left canvas pane
+        canvas = QWidget()
+        canvas_layout = QVBoxLayout(canvas)
+        canvas_layout.setContentsMargins(6, 6, 6, 6)
+        canvas_layout.setSpacing(6)
+
+        # Action bar
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.capture_button = QPushButton("Capture")
+        self.capture_button.setMinimumWidth(96)
+        self.capture_button.setCursor(Qt.PointingHandCursor)
+        self.capture_button.clicked.connect(self.request_capture)
+
+        self.live_button = QPushButton("Live")
+        self.live_button.setCheckable(True)
+        self.live_button.setCursor(Qt.PointingHandCursor)
+        self.live_button.toggled.connect(self._on_live_toggled)
+
+        self.save_frame_button = QPushButton("Save current frame")
+        self.save_frame_button.setEnabled(False)
+        self.save_frame_button.clicked.connect(self.request_save_current_frame)
+
+        self.depth_combo = setup_form.NoWheelCombo()
+        for label, pts in _DEPTH_CHOICES:
+            self.depth_combo.addItem(label, pts)
+        self.depth_combo.setToolTip("Points per channel to transfer on Capture")
+
+        self.run_button = QPushButton("Run")
+        self.run_button.clicked.connect(lambda: self._send_simple_cmd("Run", lambda d: d.run()))
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.clicked.connect(lambda: self._send_simple_cmd("Stop", lambda d: d.stop()))
+        self.single_button = QPushButton("Single")
+        self.single_button.clicked.connect(lambda: self._send_simple_cmd("Single", lambda d: d.single()))
+        self.auto_button = QPushButton("Auto")
+        self.auto_button.clicked.connect(lambda: self._send_simple_cmd("Auto", lambda d: d.auto()))
+
+        bar.addWidget(self.capture_button)
+        bar.addWidget(self.live_button)
+        bar.addWidget(self.save_frame_button)
+        bar.addWidget(QLabel("Depth"))
+        bar.addWidget(self.depth_combo)
+        bar.addSpacing(6)
+        bar.addWidget(self.run_button)
+        bar.addWidget(self.stop_button)
+        bar.addWidget(self.single_button)
+        bar.addWidget(self.auto_button)
+        bar.addStretch(1)
+
+        # Right collapsible controls inspector
+        controls_inner = QWidget()
+        controls_layout = QVBoxLayout(controls_inner)
+        controls_layout.setContentsMargins(6, 6, 6, 6)
+        controls_layout.setSpacing(8)
+
+        # Header inside inspector
+        insp_hdr = QHBoxLayout()
+        self.read_button = QPushButton("Read settings")
+        self.read_button.setCursor(Qt.PointingHandCursor)
+        self.read_button.clicked.connect(self.request_read_settings)
+        self.settings_state = QLabel("Simulated" if self._fake else (self.config.endpoint or "LAN"))
+        self.settings_state.setWordWrap(True)
+        insp_hdr.addWidget(self.read_button)
+        insp_hdr.addWidget(self.settings_state, 1)
+        controls_layout.addLayout(insp_hdr)
+
+        if self._untested:
+            self._untested_badge = QLabel("Protocol-compatible (not yet hardware-verified)")
+            self._untested_badge.setWordWrap(True)
+            controls_layout.addWidget(self._untested_badge)
+        else:
+            self._untested_badge = None
+
+        # Channel cards (CH1..CH2 or CH1..CH4)
+        for ch in range(1, self._channel_count + 1):
+            box = QGroupBox()
+            setup_form.titled(box, f"CH{ch}", f"ch{ch}", self._dark)
+            self._titled.append((box, f"ch{ch}"))
+            form = QFormLayout(box)
+            form.setContentsMargins(8, 8, 8, 8)
+            form.setSpacing(5)
+
+            en = QCheckBox("Enabled")
+            en.setChecked(ch <= 2)
+            en.toggled.connect(lambda checked, c=ch: self._apply_channel(c, enabled=checked))
+            form.addRow("", en)
+            self.ch_boxes[ch] = en
+
+            vdiv = setup_form.edit(
+                form, "V/div", "V", SIGLENT_VDIVS,
+                commit=lambda w, c=ch: self._commit_vdiv(c, w),
+            )
+            vdiv.setText(setup_form.show(1.0, "V"))
+            self.vdiv_edits[ch] = vdiv
+
+            offs = setup_form.edit(
+                form, "Offset", "V",
+                commit=lambda w, c=ch: self._commit_offset(c, w),
+            )
+            offs.setText("0 V")
+            self.offset_edits[ch] = offs
+
+            coup = setup_form.combo(
+                form, "Coupling", ("DC", "AC", "GND"),
+                pick=lambda w, c=ch: self._apply_channel(c, coupling=w.currentText()),
+            )
+            coup.setCurrentText("DC")
+            self.coupling_combos[ch] = coup
+
+            probe = setup_form.combo(
+                form, "Probe", ("1x", "10x", "100x"),
+                pick=lambda w, c=ch: self._apply_channel(c, probe=float(w.currentText().rstrip("x"))),
+            )
+            probe.setCurrentText("1x")
+            self.probe_combos[ch] = probe
+
+            controls_layout.addWidget(box)
+
+        # Timebase card
+        tb_box = QGroupBox("Timebase")
+        tb_form = QFormLayout(tb_box)
+        tb_form.setContentsMargins(8, 8, 8, 8)
+        tb_form.setSpacing(5)
+        self.timebase_edit = setup_form.edit(
+            tb_form, "Scale", "s", SIGLENT_TIMEBASES,
+            commit=self._commit_timebase,
+        )
+        self.timebase_edit.setText(setup_form.show(500e-6, "s"))
+        depth_choices = RIGOL_DEPTHS if self.config.model.startswith("rigol-") else SIGLENT_DEPTHS
+        self.mdepth_combo = setup_form.combo(
+            tb_form, "Memory", depth_choices,
+            pick=lambda w: self._send_simple_cmd(f"Memory {w.currentText()}", lambda d, v=w.currentText(): d.set_memory_depth(v)),
+        )
+        self.mdepth_combo.setCurrentText("10k")
+        controls_layout.addWidget(tb_box)
+
+        # Edge Trigger card
+        trig_box = QGroupBox("Trigger")
+        trig_form = QFormLayout(trig_box)
+        trig_form.setContentsMargins(8, 8, 8, 8)
+        trig_form.setSpacing(5)
+        self.trig_source = setup_form.combo(
+            trig_form, "Source", list(self._channel_names),
+            pick=lambda w: self._send_simple_cmd(f"Trigger {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(source=v)),
+        )
+        self.trig_source.setCurrentText("CH1")
+        self.trig_slope = setup_form.combo(
+            trig_form, "Slope", ("Rising", "Falling"),
+            pick=lambda w: self._send_simple_cmd(f"Slope {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(slope=v)),
+        )
+        self.trig_slope.setCurrentText("Rising")
+        self.trig_level = setup_form.edit(
+            trig_form, "Level", "V",
+            commit=self._commit_trig_level,
+        )
+        self.trig_level.setText("0 V")
+        self.trig_mode = setup_form.combo(
+            trig_form, "Mode", ("Auto", "Normal", "Single"),
+            pick=lambda w: self._send_simple_cmd(f"Mode {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(mode=v)),
+        )
+        self.trig_mode.setCurrentText("Auto")
+        controls_layout.addWidget(trig_box)
+        controls_layout.addStretch(1)
+
+        self._controls_scroll = setup_form.scroll_column(controls_inner, object_name="scpiScopeControls")
+
+        # Main waveform view
+        self.view = WaveformView()
+        self.view.set_empty_text(f"{self._display_name} — click Capture or Live to acquire waveforms")
+        self.meta = CaptureMeta(self._display_name)
+        self._status_label = QLabel("Ready")
+
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.addWidget(self.meta, 1)
+        meta_row.addWidget(self._status_label)
+
+        canvas_layout.addLayout(bar)
+        canvas_layout.addLayout(meta_row)
+        canvas_layout.addWidget(self.view, 1)
+
+        self.splitter = setup_form.split(self._controls_scroll, canvas, controls_on_right=True)
+        self.controls_toggle = setup_form.make_controls_toggle(self._controls_scroll, self.splitter)
+        bar.addWidget(self.controls_toggle)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.splitter)
+
+    # ---- Driver & thread-safe background queue ---------------------------------------------------
+    def _ensure_driver_locked(self) -> ScpiScopeBase:
+        if self._closed:
+            raise RuntimeError(f"{self._display_name}: panel is closed")
+        if self._driver is not None:
+            return self._driver
+        inst = REGISTRY.open_driver(
+            self.config.model,
+            self.config.endpoint,
+            fake=self._fake,
+            options=self.config.options_dict,
+            instrument_id=None if self._fake else self.config.id,
+        )
+        if not isinstance(inst, ScpiScopeBase):
+            raise RuntimeError(f"expected ScpiScopeBase for {self.config.model!r}")
+        if self._closed:
+            try:
+                inst.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise RuntimeError(f"{self._display_name}: panel closed during connect")
+        self._driver = inst
+        return self._driver
+
+    def _close_driver_locked(self) -> None:
+        if self._driver is not None and self._owns_driver:
+            drv, self._driver = self._driver, None
+            try:
+                drv.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _run_with_driver(self, op: Callable[[ScpiScopeBase], Any]) -> Any:
+        with self._driver_lock:
+            drv = self._ensure_driver_locked()
+            try:
+                return op(drv)
+            except (DsoError, OSError):
+                # Drop broken/disconnected transport so the next operation re-discovers or reconnects (M3).
+                self._close_driver_locked()
+                raise
+            finally:
+                if self._closed:
+                    self._close_driver_locked()
+
+    def _enqueue(
+        self,
+        kind: str,
+        op: Callable[[ScpiScopeBase], Any],
+        on_done: Callable[[Any, str], None],
+        *,
+        needs_driver: bool = True,
+    ) -> None:
+        if self._closed:
+            return
+        if kind == "live":
+            if self._busy or any(k == "live" for k, _, _ in self._op_queue):
+                return
+        runner = (lambda: self._run_with_driver(op)) if needs_driver else (lambda: op(None))  # type: ignore[arg-type]
+        self._op_queue.append((kind, runner, on_done))
+        self._pump_queue()
+
+    def _pump_queue(self) -> None:
+        if self._busy or self._closed or not self._op_queue:
+            return
+        kind, fn, on_done = self._op_queue.popleft()
+        self._busy = True
+        self._in_flight_count += 1
+        self._status_label.setText("Working…")
+        token = object()
+        task = _ScopeTask(token, fn)
+        _IN_FLIGHT.add(task)
+        self._active_callbacks[token] = (kind, task, on_done)
+        task.reports.done.connect(self._on_task_finished, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(object, object, str)
+    def _on_task_finished(self, token: object, result: Any, error: str) -> None:
+        entry = self._active_callbacks.pop(token, None)
+        if entry is not None:
+            kind, task, on_done = entry
+            _IN_FLIGHT.discard(task)
+        else:
+            kind, on_done = "", None
+        self._busy = False
+        self._in_flight_count = max(0, self._in_flight_count - 1)
+
+        if self._closed:
+            if kind == "bench" and on_done is not None:
+                # Deliver already-saved Capture-all answer even while panel is closing (M4).
+                on_done(result, error)
+            if self._driver_lock.acquire(blocking=False):
+                try:
+                    self._close_driver_locked()
+                finally:
+                    self._driver_lock.release()
+            if self._in_flight_count == 0:
+                self.saves_finished.emit()
+            return
+
+        if error:
+            self.last_failure = error
+            self._status_label.setText("Error")
+            self.message.emit(f"{self._display_name}: {error}")
+        else:
+            self.last_failure = None
+            self._status_label.setText("Simulated" if self._fake else "Connected")
+
+        if on_done is not None:
+            on_done(result, error)
+
+        if self._in_flight_count == 0 and not self._op_queue:
+            self.saves_finished.emit()
+        self._pump_queue()
+
+    # ---- Capture, Live & Save --------------------------------------------------------------------
+    def _selected_depth(self) -> int | None:
+        val = self.depth_combo.currentData()
+        return int(val) if isinstance(val, int) and val > 0 else None
+
+    @Slot()
+    def request_capture(self) -> None:
+        """Capture waveforms, display on canvas, and save to Library."""
+        self.stop_live()
+        depth = self._selected_depth()
+        name, notes = self.meta.take()
+        self._capturing = True
+        self.capture_button.setEnabled(False)
+
+        def _do(drv: ScpiScopeBase):
+            cap = drv.capture(depth=depth)
+            st = drv.settings()
+            rec = self.library.save_capture(
+                cap,
+                name=name,
+                notes=notes,
+                settings=st,
+            )
+            return cap, st, rec
+
+        def _done(result: Any, error: str) -> None:
+            self._capturing = False
+            self.capture_button.setEnabled(True)
+            if error or not isinstance(result, tuple):
+                return
+            cap, st, rec = result
+            self._present_capture(cap, st, rec=rec)
+            self.meta.advance(rec.name)
+            self.capture_saved.emit(rec)
+            self.controls_changed.emit()
+
+        self._enqueue("capture", _do, _done)
+
+    @Slot(bool)
+    def _on_live_toggled(self, checked: bool) -> None:
+        self._live = bool(checked)
+        self.live_button.setStyleSheet(live_style(self._dark) if self._live else "")
+        if self._live:
+            self._live_timer.start()
+            self._on_live_tick()
+        else:
+            self._live_timer.stop()
+
+    @Slot()
+    def _on_live_tick(self) -> None:
+        if not self._live or self._closed:
+            return
+        cached_st = dict(self._last_capture_settings) if self._last_capture_settings else None
+
+        def _do(drv: ScpiScopeBase):
+            cap = drv.capture(depth=4000)
+            st = cached_st if cached_st is not None else drv.settings()
+            return cap, st
+
+        def _done(result: Any, error: str) -> None:
+            if error or not isinstance(result, tuple):
+                # Stop Live immediately on error instead of spamming every tick (M5).
+                self.stop_live()
+                return
+            cap, st = result
+            self._present_capture(cap, st, rec=None)
+            self.save_frame_button.setEnabled(True)
+
+        self._enqueue("live", _do, _done)
+
+    @Slot()
+    def request_save_current_frame(self) -> None:
+        if self._last_capture is None:
+            return
+        cap = self._last_capture
+        st = dict(self._last_capture_settings or {})
+        name, notes = self.meta.take()
+
+        def _save(_drv: Any):
+            return self.library.save_capture(cap, name=name, notes=notes, settings=st)
+
+        def _done(rec: Any, error: str) -> None:
+            if error or rec is None:
+                return
+            self._last_capture_record = rec
+            self._last_capture_name = rec.name
+            self.meta.advance(rec.name)
+            self.capture_saved.emit(rec)
+            self.message.emit(f"{self._display_name}: saved frame {rec.name}")
+
+        self._enqueue("save", _save, _done, needs_driver=False)
+
+    def _present_capture(self, cap: Capture, st: dict[str, str], *, rec: object | None) -> None:
+        self._last_capture = cap
+        self._last_capture_settings = dict(st)
+        self._last_capture_record = rec
+        self._last_capture_name = getattr(rec, "name", None) or self._display_name
+        self._update_summary(st)
+        self.view.set_capture_info(self._last_capture_name, cap, st)
+        self.view.show_capture(cap)
+
+    def _update_summary(self, st: dict[str, str]) -> None:
+        parts: list[str] = []
+        tb = st.get(":TIMebase:SCALe")
+        if tb:
+            try:
+                parts.append(f"{format_eng(float(tb), 's')}/div")
+            except ValueError:
+                pass
+        for ch in range(1, self._channel_count + 1):
+            if st.get(f":CHANnel{ch}:DISPlay", "").upper() == "ON":
+                vd = st.get(f":CHANnel{ch}:SCALe")
+                if vd:
+                    try:
+                        parts.append(f"CH{ch} {format_eng(float(vd), 'V')}/div")
+                    except ValueError:
+                        pass
+        self._last_summary = " · ".join(parts) if parts else self._display_name
+
+    # ---- BenchView Capture All protocol ----------------------------------------------------------
+    def request_bench_capture(self, tag: object, group: dict, *, captures_dir: Path | None = None) -> None:
+        self._bench_saving = tag
+        depth = self._selected_depth()
+
+        def _do(drv: ScpiScopeBase):
+            cap = drv.capture(depth=depth)
+            st = drv.settings()
+            rec = self.library.save_capture(
+                cap,
+                name=self._display_name,
+                settings=st,
+                group=group,
+                captures_dir=captures_dir,
+            )
+            return cap, st, rec
+
+        def _done(result: Any, error: str) -> None:
+            if self._bench_saving == tag:
+                self._bench_saving = None
+            if tag in self._abandoned_tags:
+                self._abandoned_tags.discard(tag)
+                return
+            if error or not isinstance(result, tuple):
+                self.bench_capture_done.emit(tag, None, error or "capture failed")
+                return
+            cap, st, rec = result
+            if not self._closed:
+                self._present_capture(cap, st, rec=rec)
+            self.capture_saved.emit(rec)
+            self.bench_capture_done.emit(tag, rec, None)
+
+        self._enqueue("bench", _do, _done)
+
+    def bench_capture_abandoned(self, tag: object) -> None:
+        self._abandoned_tags.add(tag)
+
+    def bench_saving(self) -> object:
+        return self._bench_saving
+
+    def bench_summary(self) -> str:
+        return self._last_summary
+
+    # ---- Settings read & write -------------------------------------------------------------------
+    @Slot()
+    def request_read_settings(self) -> None:
+        self._enqueue("user", lambda drv: drv.settings(), self._on_settings_read)
+
+    def _on_settings_read(self, result: Any, error: str) -> None:
+        if error or not isinstance(result, dict):
+            return
+        self._update_summary(result)
+        tb = result.get(":TIMebase:SCALe")
+        if tb:
+            try:
+                self.timebase_edit.setText(setup_form.show(float(tb), "s"))
+            except ValueError:
+                pass
+        md = result.get(":ACQuire:MDEPth")
+        if md and self.mdepth_combo.findText(md) >= 0:
+            with QSignalBlocker(self.mdepth_combo):
+                self.mdepth_combo.setCurrentText(md)
+        for ch in range(1, self._channel_count + 1):
+            disp = result.get(f":CHANnel{ch}:DISPlay")
+            if disp is not None:
+                with QSignalBlocker(self.ch_boxes[ch]):
+                    self.ch_boxes[ch].setChecked(disp.upper() == "ON")
+            vd = result.get(f":CHANnel{ch}:SCALe")
+            if vd:
+                try:
+                    self.vdiv_edits[ch].setText(setup_form.show(float(vd), "V"))
+                except ValueError:
+                    pass
+            off = result.get(f":CHANnel{ch}:OFFSet")
+            if off:
+                try:
+                    self.offset_edits[ch].setText(setup_form.show(float(off), "V"))
+                except ValueError:
+                    pass
+            coup = result.get(f":CHANnel{ch}:COUPling")
+            if coup and self.coupling_combos[ch].findText(coup.upper()) >= 0:
+                with QSignalBlocker(self.coupling_combos[ch]):
+                    self.coupling_combos[ch].setCurrentText(coup.upper())
+            probe = result.get(f":CHANnel{ch}:PROBe")
+            if probe:
+                try:
+                    pval = float(probe)
+                    ptxt = f"{int(round(pval))}x" if abs(pval - round(pval)) < 1e-6 else f"{pval:g}x"
+                    if self.probe_combos[ch].findText(ptxt) >= 0:
+                        with QSignalBlocker(self.probe_combos[ch]):
+                            self.probe_combos[ch].setCurrentText(ptxt)
+                except ValueError:
+                    pass
+        tsrc = result.get(":TRIGger:EDGE:SOURce")
+        if tsrc:
+            norm_src = tsrc.strip().upper().replace("CHAN", "CH")
+            if norm_src.startswith("C") and norm_src[1:].isdigit():
+                norm_src = f"CH{norm_src[1:]}"
+            if self.trig_source.findText(norm_src) >= 0:
+                with QSignalBlocker(self.trig_source):
+                    self.trig_source.setCurrentText(norm_src)
+        tslope = result.get(":TRIGger:EDGE:SLOPe")
+        if tslope:
+            su = tslope.strip().upper()
+            mapped_s = "Falling" if su.startswith(("FALL", "NEG")) else "Rising"
+            if self.trig_slope.findText(mapped_s) >= 0:
+                with QSignalBlocker(self.trig_slope):
+                    self.trig_slope.setCurrentText(mapped_s)
+        tlev = result.get(":TRIGger:EDGE:LEVel")
+        if tlev:
+            try:
+                self.trig_level.setText(setup_form.show(float(tlev), "V"))
+            except ValueError:
+                pass
+        tmode = result.get(":TRIGger:MODE")
+        if tmode:
+            mu = tmode.strip().upper()
+            mapped_m = "Normal" if mu.startswith("NORM") else ("Single" if mu.startswith("SING") else "Auto")
+            if self.trig_mode.findText(mapped_m) >= 0:
+                with QSignalBlocker(self.trig_mode):
+                    self.trig_mode.setCurrentText(mapped_m)
+        self.settings_state.setText("Settings synced")
+        self.controls_changed.emit()
+
+    def _send_simple_cmd(self, label: str, fn: Callable[[ScpiScopeBase], Any]) -> None:
+        self._enqueue(
+            "user",
+            fn,
+            lambda _res, err, lbl=label: self.controls_changed.emit() if not err else None,
+        )
+
+    def _apply_channel(self, ch: int, **kwargs: Any) -> None:
+        self._enqueue(
+            "user",
+            lambda drv, c=ch, kw=kwargs: drv.set_channel(c, **kw),
+            lambda _res, err: self.controls_changed.emit() if not err else None,
+        )
+
+    def _commit_vdiv(self, ch: int, widget: setup_form.StepCombo) -> None:
+        try:
+            val = parse_eng(widget.value_text())
+        except ValueError as exc:
+            self.message.emit(f"CH{ch} V/div: {exc}")
+            return
+        self._apply_channel(ch, vdiv=val)
+
+    def _commit_offset(self, ch: int, widget: QLineEdit) -> None:
+        try:
+            val = parse_eng(widget.text().strip().rstrip("Vv"))
+        except ValueError as exc:
+            self.message.emit(f"CH{ch} Offset: {exc}")
+            return
+        self._apply_channel(ch, offset=val)
+
+    def _commit_timebase(self, widget: setup_form.StepCombo) -> None:
+        try:
+            val = parse_eng(widget.value_text())
+        except ValueError as exc:
+            self.message.emit(f"Timebase: {exc}")
+            return
+        self._send_simple_cmd("Timebase", lambda drv, v=val: drv.set_timebase(v))
+
+    def _commit_trig_level(self, widget: QLineEdit) -> None:
+        try:
+            val = parse_eng(widget.text().strip().rstrip("Vv"))
+        except ValueError as exc:
+            self.message.emit(f"Trigger level: {exc}")
+            return
+        self._send_simple_cmd("Trigger level", lambda drv, v=val: drv.set_trigger(level=v))
+
+    # ---- Lifecycle & theme -----------------------------------------------------------------------
+    def stop_live(self) -> None:
+        self._live_timer.stop()
+        if self._live:
+            self._live = False
+            self.live_button.blockSignals(True)
+            self.live_button.setChecked(False)
+            self.live_button.blockSignals(False)
+            self.live_button.setStyleSheet("")
+
+    def capture_in_progress(self) -> bool:
+        return self._capturing
+
+    def saves_pending(self) -> bool:
+        return self._in_flight_count > 0
+
+    def set_status(self, public: dict | None, me_pid: int) -> None:
+        if public is None:
+            return
+        sv = instrument_view(public, me_pid)
+        if not self._busy and self.last_failure is None:
+            self._status_label.setText(sv.text or "Ready")
+
+    def shutdown(self) -> bool:
+        self.stop_live()
+        self._closed = True
+        self._op_queue.clear()
+        if self._driver_lock.acquire(blocking=False):
+            try:
+                self._close_driver_locked()
+            finally:
+                self._driver_lock.release()
+        return self._in_flight_count == 0
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        self.capture_button.setStyleSheet(capture_style(dark))
+        self.live_button.setStyleSheet(live_style(dark) if self._live else "")
+        self.view.apply_theme(dark)
+        self._status_label.setStyleSheet(colours.style("muted", dark))
+        self.settings_state.setStyleSheet(colours.style("muted", dark))
+        if self._untested_badge is not None:
+            warn_fg = colours.trace("amber", dark)
+            warn_bg = "#3c311e" if dark else "#fef4e0"
+            self._untested_badge.setStyleSheet(
+                f"background: {warn_bg}; color: {warn_fg}; border-radius: 4px; padding: 3px 6px; font-size: 8.5pt;"
+            )
+        for box, key in self._titled:
+            setup_form.titled(box, box.title(), key, dark)

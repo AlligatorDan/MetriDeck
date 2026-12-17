@@ -479,6 +479,14 @@ class Capture:
     def ch2(self) -> Trace:
         return self._get(2)
 
+    @property
+    def ch3(self) -> Trace:
+        return self._get(3)
+
+    @property
+    def ch4(self) -> Trace:
+        return self._get(4)
+
     def channel(self, n: int) -> Trace:
         return self._get(n)
 

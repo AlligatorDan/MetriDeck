@@ -12,7 +12,7 @@ from typing import Callable, Iterator
 
 from ..errors import DsoError, Preempted, ScopeTimeout, ServiceGone
 from .endpoint import Endpoint
-from .protocol import check_cancel, raise_for, recv_msg, register_socket, send_msg
+from .protocol import MAX_PAYLOAD, check_cancel, raise_for, recv_msg, register_socket, send_msg
 
 log = logging.getLogger("metrideck")
 
@@ -236,6 +236,8 @@ class RemoteTransport:
 
     def query(self, cmd: str) -> str:
         return self._request({"op": "query", "cmd": cmd})[0]["reply"]
+
+    max_payload_bytes: int = MAX_PAYLOAD - 64
 
     @property
     def timeout_ms(self) -> int:
@@ -498,6 +500,8 @@ class RemoteScpiTransport:
             timeout_ms=timeout_ms,
         )
         return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms)
+
+    max_payload_bytes: int = MAX_PAYLOAD - 64
 
     @property
     def timeout_ms(self) -> int:

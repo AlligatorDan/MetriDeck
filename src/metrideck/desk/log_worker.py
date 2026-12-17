@@ -31,7 +31,7 @@ from PySide6.QtCore import QObject, QMetaObject, QThread, Qt, Signal, Slot
 
 from ..datalog.definition import LogDefinition
 from ..datalog.runner import LogRunner, Waveform, header_units, pc_now
-from ..datalog.sources import FlukeSource, HantekSource, OpenLcrSource, ScpiProfileSource
+from ..datalog.sources import FlukeSource, HantekSource, OpenLcrSource, ScpiProfileSource, ScpiScopeSource
 from ..datalog.writer import CsvLogWriter
 from ..drivers.loader import REGISTRY
 from ..errors import DsoError
@@ -40,6 +40,7 @@ from ..instruments.fluke.profiles import PROFILES
 from ..instruments.models import get_model
 from ..instruments.openlcr import OpenLCR
 from ..instruments.registry import HANTEK, find_instrument, load_instruments
+from ..instruments.scpi_scopes import ScpiScopeBase
 from ..scope import Scope
 from ..service.protocol import is_cancelled
 from .library import Library
@@ -477,7 +478,7 @@ class LogWorker(QObject):
                     instrument_id=ident,
                 )
                 try:
-                    yield ScpiProfileSource(driver, ident)
+                    yield ScpiScopeSource(driver, ident) if isinstance(driver, ScpiScopeBase) else ScpiProfileSource(driver, ident)
                 finally:
                     driver.close()
             return _open_scpi

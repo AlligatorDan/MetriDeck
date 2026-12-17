@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .datalog import ScpiProfileSource, TriggerRule, export_log_parquet
+from .datalog import ScpiProfileSource, ScpiScopeSource, TriggerRule, export_log_parquet
 from .drivers import (
     REGISTRY as DRIVER_REGISTRY,
     DriverRegistration,
@@ -23,6 +23,7 @@ from .errors import (CheckFailed, DsoError, InvalidMeasurement, NoTrigger, Preem
                      ScopeBusy, ScopeNotFound, ScopeTimeout, SettingMismatch)
 from .instruments import registry as _registry
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
+from .instruments.scpi_scopes import FakeRigolDHO, FakeSiglentHD, RigolDHO, ScpiScopeBase, SiglentHD
 from .scope import Identity, Scope
 from .service.client import RemoteScpiTransport
 from .transport import FakeScpiTransport, SerialScpiTransport, TcpSocketTransport, Transport, VisaTransport
@@ -71,11 +72,12 @@ def open_instrument(
 
 __all__ = [
     "BatchResult", "BatchSession", "BatchSpec", "Capture", "CheckFailed", "DRIVER_REGISTRY",
-    "DriverRegistration", "DsoError", "ElectronicLoad", "FakeLCR", "FakeScpiTransport", "Identity",
-    "InvalidMeasurement", "LcrSweeper", "LoadReading", "Measurement", "NoTrigger", "OpenLCR",
-    "PowerReading", "PowerStimulus", "Preempted", "ProtocolError", "RemoteScpiTransport", "ScalarMeter", "Scope",
-    "ScopeBusy", "ScopeNotFound", "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver",
-    "ScpiProfileSource", "SerialScpiTransport", "SettingMismatch", "SignalGenerator", "SweepResult",
-    "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "VisaTransport", "WaveformSource",
-    "export_log_parquet", "open_instrument",
+    "DriverRegistration", "DsoError", "ElectronicLoad", "FakeLCR", "FakeRigolDHO", "FakeScpiTransport",
+    "FakeSiglentHD", "Identity", "InvalidMeasurement", "LcrSweeper", "LoadReading", "Measurement",
+    "NoTrigger", "OpenLCR", "PowerReading", "PowerStimulus", "Preempted", "ProtocolError",
+    "RemoteScpiTransport", "RigolDHO", "ScalarMeter", "Scope", "ScopeBusy", "ScopeNotFound",
+    "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver", "ScpiProfileSource", "ScpiScopeBase",
+    "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",
+    "SweepResult", "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "VisaTransport",
+    "WaveformSource", "export_log_parquet", "open_instrument",
 ]

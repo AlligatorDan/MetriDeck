@@ -35,6 +35,7 @@ class DriverRegistration:
     fake_factory: Callable[[], Any] | None = None
     profile: ScpiProfile | None = None
     source: str = "builtin"
+    default_port: int | None = None
 
 
 def user_profiles_dir() -> Path:
@@ -114,6 +115,7 @@ def registration_from_profile(profile: ScpiProfile, *, source: str = "yaml") -> 
         fake_factory=lambda: make_fake_profile_driver(profile),
         profile=profile,
         source=source,
+        default_port=profile.default_port,
     )
 
 
@@ -193,6 +195,10 @@ class DriverRegistry:
             self._reloading = True
             try:
                 self._registrations.clear()
+                from ..instruments.scpi_scopes import scpi_scope_registrations
+
+                for scope_reg in scpi_scope_registrations():
+                    self.register(scope_reg)
                 self.load_profile_dir(_BUNDLED_PROFILES_DIR, source="bundled-yaml")
                 for directory in extra_profile_dirs:
                     self.load_profile_dir(directory, source=f"yaml:{directory}")

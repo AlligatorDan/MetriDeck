@@ -531,12 +531,12 @@ class ScopeService:
 
     def _add_wanted_slots_locked(self) -> None:
         """Create each wanted meter that has no slot, unless a slot, a retiring one included, still has its id
-        or its port: that one is created when the retiring slot has closed."""
-        ports = {slot.config.port for slot in self._slots.values()}
+        or its endpoint: that one is created when the retiring slot has closed."""
+        endpoints = {slot.config.endpoint for slot in self._slots.values()}
         for ident, config in self._wanted.items():
-            if ident not in self._slots and config.port not in ports:
+            if ident not in self._slots and config.endpoint not in endpoints:
                 self._slots[ident] = self._new_slot(config, self._open_fluke_link)
-                ports.add(config.port)
+                endpoints.add(config.endpoint)
 
     def _finish_retiring(self, slot: InstrumentSlot) -> None:
         """On its own thread: once the retired slot is free and its port closed, forget it and create what was

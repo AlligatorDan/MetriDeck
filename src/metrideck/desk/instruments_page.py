@@ -33,6 +33,7 @@ from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, n
 from . import colours
 from .add_instrument import AddInstrumentDialog
 from .bench_view import BenchView
+from .scpi_scope_panel import ScpiScopePanel
 from .status import StatusView, instrument_view, view
 
 BENCH = "*bench*"                 # the selection that means "show every instrument"; no registry id has a *
@@ -526,7 +527,11 @@ class InstrumentsPage(QWidget):
         return getattr(page, "view", None) or self.capture_tab.view
 
     def workers(self) -> list[object]:
-        return [panel.worker for ident, panel in self.panels.items() if ident != HANTEK.id]
+        return [
+            panel.worker
+            for ident, panel in self.panels.items()
+            if ident != HANTEK.id and getattr(panel, "worker", None) is not None
+        ]
 
     def display_name(self, ident: str) -> str:
         """What an instrument is called in a sentence: "Fluke 123", not its id or its port."""
@@ -576,7 +581,7 @@ class InstrumentsPage(QWidget):
                 continue
             model = slot.get("model")
             desc = get_model(model) if isinstance(model, str) else None
-            if not isinstance(model, str) or desc is None or not self._is_meter(model):
+            if not isinstance(model, str) or desc is None or not (self._is_meter(model) or self._is_lan_scope(model)):
                 continue
             port = slot.get("port")
             if desc.connection in ("tcp", "visa"):
@@ -587,9 +592,16 @@ class InstrumentsPage(QWidget):
 
     def set_demo(self, demo: bool) -> None:
         """`metrideck --demo` has meters of its own, so the Add dialog must not go looking for real ones."""
+        changed = self.demo != bool(demo)
         self.demo = bool(demo)
         if self.add_dialog is not None:
             self.add_dialog.set_demo(self.demo)
+        if changed:
+            for ident, panel in list(self.panels.items()):
+                if ident != HANTEK.id and isinstance(panel, ScpiScopePanel):
+                    self._close_panel(ident)
+            if self._configs:
+                self.set_instruments(list(self._configs.values()))
 
     def open_add_dialog(self) -> None:
         """The "+ Add instrument…" row. One dialog at a time: it changes the instrument list itself (off the
@@ -628,11 +640,48 @@ class InstrumentsPage(QWidget):
         self.instruments_changed.emit()
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
-        """Update the Waveforms sidebar (oscilloscopes only) and BenchView (all bench instruments).
+        """Update the Waveforms sidebar (oscilloscopes only), reconcile LAN scope panels, and refresh BenchView.
 
-        Per ADR-001 Invariant #2, meter panels (`FlukePanel`, `OpenLcrPanel`) are never created inside
-        `InstrumentsPage`; they live exclusively in `MetersPage`.
+        Per ADR-001 Invariant #2, meter panels (`FlukePanel`, `OpenLcrPanel`, `ScpiInstrumentPanel`) are never
+        created inside `InstrumentsPage`; they live exclusively in `MetersPage`. LAN oscilloscopes
+        (`ScpiScopePanel`) live exclusively here.
         """
+        lan_scopes = [
+            config for config in items
+            if config.id != HANTEK.id and self._is_lan_scope(config.model)
+        ]
+        wanted_scopes = {config.id: config for config in lan_scopes}
+
+        stale: list[str] = []
+        for ident, panel in list(self.panels.items()):
+            if ident == HANTEK.id:
+                continue
+            cfg = wanted_scopes.get(ident)
+            panel_cfg = getattr(panel, "config", None)
+            if (
+                cfg is None
+                or panel_cfg is None
+                or (panel_cfg.model, panel_cfg.endpoint, panel_cfg.options_dict)
+                != (cfg.model, cfg.endpoint, cfg.options_dict)
+            ):
+                stale.append(ident)
+        for ident in sorted(stale):
+            self._close_panel(ident)
+
+        instruments_status = (self._service or {}).get("instruments") or {}
+        for config in lan_scopes:
+            if config.id not in self.panels:
+                panel = ScpiScopePanel(config, self.library, fake=self.demo)
+                panel.capture_saved.connect(lambda _rec: self.refresh_bench())
+                panel.capture_saved.connect(self.capture_saved)
+                panel.controls_changed.connect(self.refresh_bench)
+                panel.record_changed.connect(self._on_record_changed)
+                panel.message.connect(self.message)
+                panel.apply_theme(self._dark)
+                panel.set_status(instruments_status.get(config.id), self._me_pid)
+                self.panels[config.id] = panel
+                self.stack.addWidget(panel)
+
         self._configs = {config.id: config for config in items}
         self._bench_order = [HANTEK.id] + [c.id for c in items if c.id != HANTEK.id]
         self.instrument_list.set_instruments(items)
@@ -649,11 +698,18 @@ class InstrumentsPage(QWidget):
             self.select(HANTEK.id)
 
     @staticmethod
+    def _is_lan_scope(model: str) -> bool:
+        if model == HANTEK.model or model in PROFILES:
+            return False
+        desc = get_model(model)
+        return desc is not None and "waveform_source" in desc.capabilities
+
+    @staticmethod
     def _is_meter(model: str) -> bool:
         if model in PROFILES or model == "openlcr":
             return True
         desc = get_model(model)
-        if desc is None:
+        if desc is None or "waveform_source" in desc.capabilities:
             return False
         return desc.connection == "serial" or bool(
             desc.capabilities & {"scalar_meter", "power_stimulus", "electronic_load"}
@@ -688,7 +744,8 @@ class InstrumentsPage(QWidget):
             panel.hide()
             panel.setParent(None)
             self._closing.append(panel)
-            for thread in (getattr(panel.worker, "qthread", None), getattr(panel.worker, "_ctrl_thread", None)):
+            worker = getattr(panel, "worker", None)
+            for thread in (getattr(worker, "qthread", None), getattr(worker, "_ctrl_thread", None)):
                 if thread is not None and hasattr(thread, "finished"):
                     thread.finished.connect(self._on_closing_changed, Qt.QueuedConnection)
             if hasattr(panel, "saves_finished"):
@@ -727,10 +784,12 @@ class InstrumentsPage(QWidget):
         panel.deleteLater()
 
     def _stop_worker(self, panel) -> bool:
-        """Stop one meter's thread. Its own `shutdown` cuts any call it is waiting on short, so this returns
-        quickly even mid-transfer; a worker is only ever stopped once, and what says so is the worker itself
-        (`id()` would let a worker made after a reload inherit one that is already stopped)."""
-        worker = panel.worker
+        """Stop one instrument's thread (or live timer for pool-backed LAN scope panels)."""
+        worker = getattr(panel, "worker", None)
+        if worker is None:
+            if hasattr(panel, "stop_live"):
+                panel.stop_live()
+            return True
         if worker in self._stopped:
             return True
         for _ in range(WORKER_TRIES):

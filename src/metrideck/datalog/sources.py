@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import re
-from typing import Protocol
+from typing import Any, Protocol
 
 from .. import hardware as hw
 from ..errors import Preempted, ProtocolError, ServiceGone
@@ -443,6 +443,89 @@ class ScpiProfileSource:
 
     def capture(self) -> tuple[Capture, dict[str, str]]:
         raise ProtocolError(f"{self._driver.profile.display_name} has no waveform capture")
+
+    @property
+    def lost(self) -> str | None:
+        return "connection lost" if getattr(self._driver.transport, "lost", False) else None
+
+
+_SCPI_SCOPE_UNITS: dict[str, str] = {
+    "vpp": "V",
+    "vrms": "V",
+    "rms": "V",
+    "vavg": "V",
+    "mean": "V",
+    "vmax": "V",
+    "vmin": "V",
+    "freq": "Hz",
+    "period": "s",
+    "duty": "%",
+    "rise": "s",
+    "fall": "s",
+}
+
+
+class ScpiScopeSource:
+    """Datalog `Source` backed by any `ScpiScopeBase` LAN oscilloscope (Siglent HD / Rigol DHO)."""
+
+    def __init__(self, driver: Any, id: str | None = None, *, depth: int | None = 4000) -> None:  # noqa: A002 - Source protocol uses `id`
+        self._driver = driver
+        self.model = getattr(driver, "model_id", "scpi-scope")
+        self.id = id or self.model
+        self._depth = depth
+
+    def identity(self) -> str:
+        return self._driver.identify()
+
+    def hold(self, wait_s: float | None) -> contextlib.AbstractContextManager[None]:
+        hold_fn = getattr(self._driver.transport, "hold", None)
+        if callable(hold_fn):
+            return hold_fn(wait_s=wait_s)
+        return contextlib.nullcontext()
+
+    def units(self, readings: list[str]) -> dict[str, str | None]:
+        out: dict[str, str | None] = {}
+        for name in readings:
+            _ch, _dot, metric = name.partition(".")
+            out[name] = _SCPI_SCOPE_UNITS.get(metric.lower())
+        return out
+
+    def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
+        max_ch = int(getattr(self._driver, "channel_count", 4))
+        wanted_chs: list[int] = []
+        bad_reasons: dict[str, str] = {}
+        for name in readings:
+            ch_part, dot, _metric = name.partition(".")
+            if not (dot and ch_part.lower().startswith("ch") and ch_part[2:].isdigit()):
+                bad_reasons[name] = f"invalid scope reading {name!r}"
+                continue
+            ch_num = int(ch_part[2:])
+            if not (1 <= ch_num <= max_ch):
+                bad_reasons[name] = f"channel CH{ch_num} out of range (1..{max_ch})"
+                continue
+            if ch_num not in wanted_chs:
+                wanted_chs.append(ch_num)
+
+        cap = self._driver.capture(channels=wanted_chs, depth=self._depth) if wanted_chs else None
+        out: dict[str, tuple[float | None, str | None]] = {}
+        for name in readings:
+            if name in bad_reasons:
+                out[name] = (None, bad_reasons[name])
+                continue
+            ch_part, _dot, metric = name.partition(".")
+            ch_num = int(ch_part[2:])
+            try:
+                val = self._driver.measure(ch_num, metric, capture_obj=cap)
+                out[name] = (val, None if val is not None else "no reading")
+            except Exception as exc:  # noqa: BLE001
+                out[name] = (None, str(exc))
+        return out
+
+    def snapshot(self) -> dict[str, str]:
+        return self._driver.settings()
+
+    def capture(self) -> tuple[Capture, dict[str, str]]:
+        return self._driver.capture(depth=self._depth), self._driver.settings()
 
     @property
     def lost(self) -> str | None:

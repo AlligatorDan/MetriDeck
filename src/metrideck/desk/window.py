@@ -508,25 +508,25 @@ class MainWindow(QMainWindow):
         self.show_message("Diagnostics copied to clipboard.")
 
     def _update_instrument_actions(self) -> None:
-        """Capture, Live, and Read settings work while the Hantek's page (Waveforms) or a meter's page (Meters)
+        """Capture, Live, and Read settings work while the Hantek's page, a LAN scope page, or a meter's page
         is showing. The bench view and the other tabs take no instrument key."""
         if not hasattr(self, "capture_action"):
             return
-        meter = self._meter_panel()
+        panel = self._meter_panel() or self._scope_panel()
         hantek = self._hantek_visible()
-        can_capture = hantek or (meter is not None and hasattr(meter, "primary_capture_button"))
-        can_read = hantek or (meter is not None and hasattr(meter, "refresh_button"))
-        can_live = hantek or (meter is not None and bool(getattr(meter, "_can_live", False)))
+        can_capture = hantek or (panel is not None and hasattr(panel, "primary_capture_button"))
+        can_read = hantek or (panel is not None and hasattr(panel, "refresh_button"))
+        can_live = hantek or (panel is not None and bool(getattr(panel, "_can_live", False)))
         self.capture_action.setEnabled(can_capture)
         self.read_action.setEnabled(can_read)
         self.live_action.setEnabled(can_live)
 
     def _toggle_live_shown(self) -> None:
-        """L: toggle Live waveform streaming on the Hantek or Fluke ScopeMeter page that is showing."""
+        """L: toggle Live waveform streaming on the Hantek, LAN scope, or Fluke ScopeMeter page that is showing."""
         if self._hantek_visible():
             button = self.capture_tab.live_button
         else:
-            panel = self._meter_panel()
+            panel = self._meter_panel() or self._scope_panel()
             if panel is None or not getattr(panel, "_can_live", False):
                 return
             button = panel.live_button
@@ -539,7 +539,7 @@ class MainWindow(QMainWindow):
         if self._hantek_visible():
             button = self.capture_tab.capture_button
         else:
-            panel = self._meter_panel()
+            panel = self._meter_panel() or self._scope_panel()
             if panel is None or not hasattr(panel, "primary_capture_button"):
                 return
             button = panel.primary_capture_button
@@ -553,11 +553,11 @@ class MainWindow(QMainWindow):
             button.click()
 
     def _read_shown(self) -> None:
-        """Ctrl+Shift+R: the Hantek's settings read, or a meter panel's Refresh (the panel's own read)."""
+        """Ctrl+Shift+R: the Hantek's settings read, a LAN scope's Read settings, or a meter panel's Refresh."""
         if self._hantek_visible():
             button = self.capture_tab.read_button
         else:
-            panel = self._meter_panel()
+            panel = self._meter_panel() or self._scope_panel()
             if panel is None or not hasattr(panel, "refresh_button"):
                 return
             button = panel.refresh_button
@@ -786,6 +786,15 @@ class MainWindow(QMainWindow):
         ident = self._shown_meter()
         return None if ident is None else self.meters_page.panels.get(ident)
 
+    def _scope_panel(self):
+        """A non-Hantek oscilloscope panel currently shown in the Waveforms tab, or None."""
+        if self.tabs.currentWidget() is not self.instruments_page:
+            return None
+        ident = self.instruments_page.current()
+        if ident in (HANTEK.id, BENCH):
+            return None
+        return self.instruments_page.panels.get(ident)
+
     def _shown_status(self) -> StatusView:
         """What the status bar shows: the selected instrument's state, or every instrument's at the bench."""
         if self.tabs.currentWidget() is self.meters_page or self._shown_meter() is not None:
@@ -798,6 +807,11 @@ class MainWindow(QMainWindow):
                     "red", panel.last_failure, view.holder, view.can_use_scope, view.reason, None)
             return self._view or st.view(self._service_status, self._me_pid)
         ident = self.instruments_page.current()
+        if ident not in (HANTEK.id, BENCH) and ident in self.instruments_page.panels:
+            panel = self.instruments_page.panels[ident]
+            view = self._meter_view(ident)
+            return view if getattr(panel, "last_failure", None) is None else StatusView(
+                "red", panel.last_failure, view.holder, view.can_use_scope, view.reason, None)
         if ident == BENCH:
             instruments = (self._service_status or {}).get("instruments") or {}
             shown = [(MODELS[HANTEK.model].display_name, self._view or st.view(self._service_status, self._me_pid))]

@@ -141,7 +141,7 @@ def _is_meter_model(model: str) -> bool:
     if model in PROFILES or model == "openlcr":
         return True
     desc = get_model(model)
-    if desc is None:
+    if desc is None or "waveform_source" in desc.capabilities:
         return False
     return bool(desc.capabilities & {"scalar_meter", "power_stimulus", "electronic_load"})
 

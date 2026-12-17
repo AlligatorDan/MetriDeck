@@ -73,11 +73,16 @@ def drivers_list(ctx: click.Context):
         for ident, reg in sorted(REGISTRY.all().items()):
             m = reg.model
             status = f"tested ({m.tested_firmware})" if m.tested_firmware else "protocol-compatible (untested)"
+            archetype = (
+                reg.profile.archetype
+                if reg.profile
+                else ("oscilloscope" if "waveform_source" in m.capabilities else "plugin")
+            )
             rows.append({
                 "id": ident,
                 "display_name": m.display_name,
                 "connection": m.connection,
-                "archetype": reg.profile.archetype if reg.profile else "plugin",
+                "archetype": archetype,
                 "capabilities": sorted(m.capabilities),
                 "tested_firmware": m.tested_firmware,
                 "source": reg.source,
@@ -266,6 +271,86 @@ def psu_off(ctx: click.Context, target, address, fake):
             _emit(ctx, {"instrument": target, "safe_state": True}, f"{target}: safe state applied (outputs OFF)")
         finally:
             drv.close()
+
+
+# ---- `-i <lan-scope>` command variants (`capture`, `measure`) ------------------------------------
+
+def _open_lan_scope(ctx: click.Context, instrument: registry.InstrumentConfig):
+    o = ctx.obj
+    return REGISTRY.open_driver(
+        instrument.model,
+        instrument.address or instrument.port,
+        fake=bool(o["fake"]),
+        timeout_ms=int(o["timeout"] * 1000),
+        options=instrument.options_dict,
+        instrument_id=None if o["direct"] else instrument.id,
+    )
+
+
+def _scope_capture_variant(
+    ctx: click.Context,
+    instrument: registry.InstrumentConfig,
+    *,
+    csv_path=None,
+    npz_path=None,
+    plot_path=None,
+    wait=5.0,
+    points=None,
+    **_extra,
+):
+    del wait
+    drv = _open_lan_scope(ctx, instrument)
+    try:
+        cap = drv.capture(depth=points)
+    finally:
+        drv.close()
+    if csv_path:
+        cap.to_csv(csv_path)
+    if npz_path:
+        cap.save(npz_path)
+    if plot_path:
+        cap.plot(plot_path)
+    summary = {
+        "instrument": instrument.id,
+        "model": instrument.model,
+        "channels": sorted(cap.traces),
+        "points": cap.points,
+        "srate": next(iter(cap.traces.values())).srate if cap.traces else 0.0,
+    }
+    ch_txt = ", ".join(f"CH{c}" for c in summary["channels"])
+    _emit(ctx, summary, f"captured {instrument.id} ({ch_txt}): {cap.points} pts @ {format_eng(summary['srate'], 'Sa/s')}")
+
+
+def _scope_measure_variant(
+    ctx: click.Context,
+    instrument: registry.InstrumentConfig,
+    channel,
+    items,
+    *,
+    computed=False,
+    enable=False,
+    **_extra,
+):
+    del computed
+    drv = _open_lan_scope(ctx, instrument)
+    try:
+        if enable:
+            drv.set_channel(channel, enabled=True)
+        cap = drv.capture(channels=[channel])
+        try:
+            results = {item: drv.measure(channel, item, capture_obj=cap) for item in items}
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    finally:
+        drv.close()
+    lines = [f"CH{channel} {k} = {'--' if v is None else f'{v:g}'}" for k, v in results.items()]
+    _emit(ctx, results, "\n".join(lines))
+
+
+SCPI_SCOPE_VARIANTS = {
+    "capture": _scope_capture_variant,
+    "measure": _scope_measure_variant,
+}
 
 
 __all__ = ["all_models", "drivers", "meter", "psu"]

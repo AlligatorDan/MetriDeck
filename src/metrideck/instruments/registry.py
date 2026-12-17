@@ -145,7 +145,11 @@ def _validate(entry: object, others: list[InstrumentConfig]) -> InstrumentConfig
         from ..drivers.loader import REGISTRY
 
         reg = REGISTRY.get(model)
-        default_port = reg.profile.default_port if (reg is not None and reg.profile is not None) else None
+        default_port = (
+            reg.default_port
+            if (reg is not None and reg.default_port is not None)
+            else (reg.profile.default_port if (reg is not None and reg.profile is not None) else None)
+        )
         norm_addr = _normalize_address(raw_addr, connection=desc.connection, default_port=default_port)
     else:
         raise ValueError(f"model {model!r} uses unsupported connection {desc.connection!r}")

@@ -27,10 +27,10 @@ from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
 from .cli_lcr import lcr
-from .cli_scpi import drivers, meter, psu
+from .cli_scpi import SCPI_SCOPE_VARIANTS, drivers, meter, psu
 from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, OpenLcrSource,
-                      ReadingRef, ScpiProfileSource, TriggerRule, Waveform, export_log_parquet, header_units,
-                      parquet_available)
+                      ReadingRef, ScpiProfileSource, ScpiScopeSource, TriggerRule, Waveform, export_log_parquet,
+                      header_units, parquet_available)
 from .drivers.loader import REGISTRY as DRIVER_REGISTRY
 from .datalog.definition import validate as validate_log_definition
 from .datalog.runner import pc_now
@@ -39,8 +39,9 @@ from .instruments.fluke import Fluke123
 from .instruments.fluke.profiles import PROFILES
 from .instruments.openlcr import OpenLCR
 from .instruments import registry
-from .instruments.models import MODELS, all_models
+from .instruments.models import MODELS, all_models, get_model
 from .instruments.registry import HANTEK, InstrumentConfig, add_instrument, load_instruments, remove_instrument
+from .instruments.scpi_scopes import ScpiScopeBase
 from .scope import COMPUTED_ITEMS, Scope
 from .service import launch
 from .service.client import RemoteTransport
@@ -64,10 +65,18 @@ def _channel(value: str) -> int:
 
 
 def _channel_arg(ctx: click.Context, param: click.Parameter, value: str) -> int | str:
-    """A CHANNEL argument as the instrument `-i` named takes it: 1 or 2 for the Hantek, a Fluke input
+    """A CHANNEL argument as the instrument `-i` named takes it: 1..N for oscilloscopes, a Fluke input
     letter (or its number) for a Fluke."""
     instrument = (ctx.obj or {}).get("instrument", HANTEK)
-    return _channel(value) if instrument.model == HANTEK.model else fluke_channel(ctx, value)
+    if instrument.model == HANTEK.model:
+        return _channel(value)
+    desc = get_model(instrument.model)
+    if desc is not None and "waveform_source" in desc.capabilities:
+        s = value.strip().lower().removeprefix("ch")
+        if s.isdigit() and 1 <= int(s) <= max(1, len(desc.channels)):
+            return int(s)
+        raise click.BadParameter(f"expected ch1..ch{len(desc.channels)}, got {value!r}")
+    return fluke_channel(ctx, value)
 
 
 def _instrument(ctx: click.Context, name: str | None) -> InstrumentConfig:
@@ -76,6 +85,10 @@ def _instrument(ctx: click.Context, name: str | None) -> InstrumentConfig:
     configs = load_instruments()
     config = registry.find_instrument(name, configs=configs)
     if config is None:
+        if (ctx.obj or {}).get("fake"):
+            reg = DRIVER_REGISTRY.get(name)
+            if reg is not None and "waveform_source" in reg.model.capabilities:
+                return InstrumentConfig(name, name, port=None, address=None)
         raise click.UsageError(f"no instrument named {name!r} (configured: {', '.join(c.id for c in configs)})",
                                ctx)
     return config
@@ -83,7 +96,12 @@ def _instrument(ctx: click.Context, name: str | None) -> InstrumentConfig:
 
 def _run_variant(ctx: click.Context, instrument: InstrumentConfig, args: tuple, kwargs: dict):
     """The command as an instrument other than the Hantek does it, if it can."""
-    model, name = MODELS[instrument.model], ctx.command.name
+    model = get_model(instrument.model)
+    name = ctx.command.name
+    if model is None:
+        raise DsoError(f"unknown instrument model {instrument.model!r}")
+    if "waveform_source" in model.capabilities and name in SCPI_SCOPE_VARIANTS:
+        return SCPI_SCOPE_VARIANTS[name](ctx, instrument, *args, **kwargs)
     if name not in model.actions or name not in FLUKE_VARIANTS:
         available = ", ".join(action for action in _ACTION_ORDER if action in model.actions)
         raise DsoError(f"{name} is not available on {model.display_name} (available: {available})")
@@ -1033,7 +1051,7 @@ def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
             instrument_id=ident,
         )
         try:
-            yield ScpiProfileSource(scpi_drv, ident)
+            yield ScpiScopeSource(scpi_drv, ident) if isinstance(scpi_drv, ScpiScopeBase) else ScpiProfileSource(scpi_drv, ident)
         finally:
             scpi_drv.close()
         return

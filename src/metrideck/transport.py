@@ -421,10 +421,8 @@ class TcpSocketTransport:
         self._recv_more(total)
         out = bytes(self._buf[:total])
         del self._buf[:total]
-        # Consume optional trailing line terminator sent after definite-length blocks.
-        if self._buf[:1] == b"\r":
-            del self._buf[:1]
-        if self._buf[:1] == b"\n":
+        # Consume optional trailing line terminators (e.g. \r\n or Siglent's \n\n) after definite-length blocks.
+        while self._buf[:1] in (b"\r", b"\n"):
             del self._buf[:1]
         return out
 
@@ -437,6 +435,8 @@ class TcpSocketTransport:
         # Scan until '#' so prefixed binary headers (e.g. Siglent `C1:WF DAT2,#9...`) are not
         # truncated by an embedded 0x0A byte inside the binary payload.
         while True:
+            while self._buf[:1] in (b"\r", b"\n"):
+                del self._buf[:1]
             hash_pos = self._buf.find(b"#")
             if hash_pos >= 0:
                 raw = self._read_ieee_block_raw(hash_pos)
@@ -446,6 +446,8 @@ class TcpSocketTransport:
                 end = eol_pos + len(self._eol)
                 raw = bytes(self._buf[:end])
                 del self._buf[:end]
+                if not raw.strip():
+                    continue
                 return raw
             if len(self._buf) >= _MAX_LINE_BYTES:
                 self._drop_socket()
