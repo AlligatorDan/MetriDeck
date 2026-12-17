@@ -877,3 +877,90 @@ def test_capture_replay_with_b_off_captures_a_alone(qtbot, rig):                
     with qtbot.waitSignal(worker.captured, timeout=20000) as got:
         worker.capture_replay(-1, "t")
     assert list(got.args[0].traces) == [1]
+
+
+# ---- the panel: Depth on the 199C, the Replay row, the partial-sweep notice ------------------------------------
+
+def _recorded(name: str) -> bytes:
+    return (Path(__file__).parents[1] / "fluke" / "fixtures" / "199c" / name).read_bytes()
+
+
+def test_the_199c_panel_offers_depth_with_its_own_items(qtbot, rig):
+    panel, port, worker = rig("scope")
+    assert not panel.samples_combo.isHidden()
+    assert [panel.samples_combo.itemText(i) for i in range(panel.samples_combo.count())] == [
+        "300 pts (Glitch detect)", "Up to 3,000 pts (Normal)", "Up to 3,000 pts (Smooth)"]
+    assert "AUTO switches glitch detect back on" in panel.samples_combo.toolTip()
+
+
+def test_depth_normal_on_a_199c_in_auto_writes_node_35_by_the_way_out(qtbot, library, tmp_path):
+    from metrideck.instruments.fluke.codec import parse_setup
+    link = sim199c.fake_link(mode="scope", manual_register=15, auto_refuses_writes=True)
+    meter = FlukeScopeMeter(link)
+    worker = FlukeWorker(FLUKE199C, captures_dir=tmp_path / "captures", connect=lambda *a, **kw: meter).start()
+    panel = FlukePanel(FLUKE199C, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    try:
+        refresh(qtbot, panel, worker)
+        qtbot.waitUntil(lambda: panel.samples_combo.isEnabled(), timeout=5000)
+        normal = panel.samples_combo.findData("normal")
+        panel.samples_combo.setCurrentIndex(normal)
+        panel.samples_combo.activated.emit(normal)
+        qtbot.waitUntil(lambda: panel._settings.get("Acquisition") == "normal", timeout=20000)
+        nodes = {node.id: node.data for node in parse_setup(link._port.setup)}
+        assert (nodes[35], nodes[115]) == (b"\x00", b"\x00")
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_depth_follows_the_meter_back_to_glitch_detect_after_auto(qtbot, rig):     # Review Focus 1
+    from metrideck.instruments.fluke.codec import edit_setup
+    panel, port, worker = rig("scope")
+    port.setup = edit_setup(port.setup, {35: b"\x00"})
+    refresh(qtbot, panel, worker)
+    assert panel.samples_combo.currentData() == "normal"
+    port.setup = edit_setup(port.setup, {35: b"\x80"})                  # AUTO on the meter sets glitch detect
+    refresh(qtbot, panel, worker)
+    assert panel.samples_combo.currentData() == "glitch detect"
+
+
+def test_the_replay_row_shows_on_the_199c_and_not_on_a_123(qtbot, library, rig):
+    panel, port, worker = rig("scope")
+    assert not panel.replay_capture_button.isHidden() and not panel.replay_spin.isHidden()
+    assert panel.replay_count_label.text() == "of – screens"
+    stub = StubFlukeWorker("fluke123")
+    panel_123 = FlukePanel(InstrumentConfig("fluke123", "fluke123", "COM8"), library, stub)
+    qtbot.addWidget(panel_123)
+    assert panel_123.replay_capture_button.isHidden() and panel_123.replay_spin.isHidden()
+
+
+def test_capture_frame_saves_the_past_screen_and_back_to_live_leaves_replay(qtbot, rig):
+    panel, port, worker = rig("scope")
+    refresh(qtbot, panel, worker)
+    assert panel.replay_count_label.text() == "of 22 screens"
+    panel.replay_spin.setValue(-2)
+    with qtbot.waitSignal(panel.capture_saved, timeout=20000) as saved:
+        panel.replay_capture_button.click()
+    assert saved.args[0].settings["Fluke replay frame"] == "-2" and port.in_hold
+    with qtbot.waitSignal(worker.done, timeout=20000):
+        panel.replay_live_button.click()
+    assert port.replay_index == 0 and not port.in_hold
+
+
+def test_the_frame_picker_stops_at_the_oldest_screen_the_meter_holds(qtbot, rig):     # Review Focus 5
+    panel, port, worker = rig("scope")
+    assert panel.replay_spin.minimum() == -99
+    refresh(qtbot, panel, worker)
+    assert panel.replay_spin.minimum() == -21
+    panel.replay_spin.setValue(-50)
+    assert panel.replay_spin.value() == -21
+
+
+def test_a_partial_sweep_capture_tells_the_person(qtbot, rig):
+    panel, port, worker = rig("scope")
+    port.setup, port.traces = _recorded("qs_normal_100ms.bin"), {10: _recorded("qw10_partial_100ms.bin")}
+    refresh(qtbot, panel, worker)
+    with qtbot.waitSignal(panel.capture_saved, timeout=20000):
+        panel.capture("A")
+    assert any("partial sweep, 813 of 2400 samples (406.5 ms of 1.2 s)" in m for m in panel.messages)
