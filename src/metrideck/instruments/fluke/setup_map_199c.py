@@ -30,6 +30,11 @@ _PROBE_199C: dict[int, tuple[str, int]] = {
 _PROBE_CODES: dict[str, int] = {label: code for code, (label, _) in _PROBE_199C.items()}
 
 _TIMEBASE_NODE = 111
+_ACQUISITION_NODE = 35
+# The acquisition mode, in the 190 map's words (hardware-notes 199C-7, bench 2026-12-17): glitch detect sends
+# 300 min/max pairs per input; normal and smooth send up to 3,000 signed 16-bit samples, by timebase.
+ACQUISITION_199C: dict[int, str] = {0x80: "glitch detect", 0x00: "normal", 0x40: "smooth"}
+_ACQUISITION_CODES: dict[str, int] = {word: code for code, word in ACQUISITION_199C.items()}
 _TRIGGER_SOURCE_NODE = 102
 _TRIGGER_LEVEL_NODE = 103
 _TRIGGER_SLOPE_NODE = 109
@@ -229,6 +234,11 @@ def decode_settings(raw: bytes) -> dict[str, str]:
             settings["Timebase"] = _eng(tb_s, _TIME_UNITS) + "/div"
         else:
             settings["Timebase"] = _unknown(data)
+
+    if _ACQUISITION_NODE in nodes:
+        data = nodes[_ACQUISITION_NODE]
+        acquisition = ACQUISITION_199C.get(data[0]) if len(data) == 1 else None
+        settings["Acquisition"] = acquisition or _unknown(data)
 
     if _TRIGGER_POS_NODE in nodes:
         data = nodes[_TRIGGER_POS_NODE]
@@ -451,6 +461,10 @@ WRITABLE_199C: dict[str, WritableSetting] = {
     "Timebase": WritableSetting(
         "Timebase", "step", _TIMEBASE_VALUES,
         _encode_timebase,
+    ),
+    "Acquisition": WritableSetting(
+        "Acquisition", "choice", tuple(_ACQUISITION_CODES),
+        lambda text, nodes: {_ACQUISITION_NODE: bytes([_ACQUISITION_CODES[text]])},
     ),
     "Trigger position": WritableSetting(
         "Trigger position", "step", _TRIG_POS_PICKS,
