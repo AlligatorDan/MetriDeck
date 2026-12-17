@@ -24,6 +24,26 @@ Bench: input A on a 1 kHz, 2 V sine; input B on a 5 V, 1 kHz square; the meter i
 | `qp_scope.bin` | `QP 0,0` | the scope-mode screen: Epson graphics, 352-dot bands, a 320 x 240 picture |
 | `01_Aprobe00_backup.fluke-setup.json` | `QS` | scope mode, AUTO off, 1:1 probes, 50 µs/div (copied from `tests/fluke/setup_map/199c/write-probe/`) |
 
+## Depth and replay bench, 2026-12-17
+
+Recorded through the MetriDeck service by the depth bench probe (`docs/hardware-notes.md` 199C-7). Bench: input A
+on a ~60 Hz sine (about 8 V p-p), input B on a 0-5 V, 1 kHz square; A and B at 2 V/div with 10:1 probes; AUTO
+off (node 115 = `00`). Each `QS` here is the setup read back after the step's `PS`.
+
+| file | command | meter state |
+|---|---|---|
+| `qs_normal_200us.bin` | `QS` | 200 µs/div, acquisition normal (node 35 = `00`), free run |
+| `qw10_normal_200us.bin`, `qw20_normal_200us.bin` | `QW 10`, `QW 20` | as above: 2,400 signed 16-bit samples each, format 0x82, 1 µs apart |
+| `qw10_smooth_200us.bin` | `QW 10` | 200 µs/div, acquisition smooth (node 35 = `40`): 2,400 samples, format 0x82 |
+| `qw10_normal_100ns.bin` | `QW 10` | 100 ns/div, normal: 3,000 samples, 0.4 ns apart |
+| `qw10_normal_200ns.bin` | `QW 10` | 200 ns/div, normal: 1,200 samples, 2 ns apart |
+| `qw10_normal_10us.bin` | `QW 10` | 10 µs/div, normal: 2,400 samples, 50 ns apart |
+| `qs_normal_100ms.bin` | `QS` | 100 ms/div (screen 1.2 s), normal, free run |
+| `qw10_partial_100ms.bin` | `QW 10` | as above, running: the sweep in progress, 813 of 2,400 samples (0.5 ms apart) |
+| `qs_ontrigger_100ms.bin` | `QS` | 100 ms/div, normal, on trigger (single shot was written; the meter read back on trigger) |
+| `qw10_held_100ms.bin`, `qw20_held_100ms.bin` | `QW 10`, `QW 20` | 100 ms/div, normal, after `HO`: the frozen partial sweep, 645 (A) and 652 (B) samples from the same hold |
+| `qw10_replay_100ms.bin` | `QW 10` | 100 ms/div, normal, after `RP -1` (`RP` had answered `22,0`): the whole past screen as 300 min/max pairs, format 0x41, 4 ms apart |
+
 Status words seen (`IS`, framing "190"): 12360 normal; 12364 = TrendPlot **recording** (bit 4); 12616 = in
 HOLD (bit 256), not recording; 12488 = normal with bit 128 "Calibration necessary" (set once the clock was
 set past the meter's calibration due date).

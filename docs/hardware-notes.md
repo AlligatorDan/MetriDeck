@@ -780,6 +780,47 @@ The desktop app's own code on the 199C on COM6, driven by a script through the r
 | Reading 1 / 2 | 51 / 52 | byte 0 bit 0x80 = on; byte 1 source (01 A, 02 B); byte 2 kind; bytes 3–4 sub-options | Front panel: kinds 03 V AC+DC rms, 02 V AC, 20 V AC PWM, 04 V peak-to-peak, 0b Hz (sub-options 0a 08; the others 01 01). Rise time is a cursor reading: node 55 = 01 turns cursors on, node 70 changes, and the readings turn off. Other kinds not mapped. **Written from a PC: R1 A · Hz only** (2026-12-14; see "Reading writes, mostly not yet bench-run" above). |
 | AUTO | 115 | 00 off, 1f full AUTO, 1b and 18 seen in AUTO | Not written on its own: the desktop app writes 00 only after an `RS 15` that turned AUTO off (see above). `IS` bit 8 (AutoRanging) follows it: 14536 with 115 = `1b`, 14528 after `RS 15` set it to `00` (2026-12-14). |
 
+## 199C-7. Capture depth and Replay (bench 2026-12-17)
+
+Same meter, COM6, through the MetriDeck service. A carried a ~60 Hz sine (about 8 V p-p), B the 0-5 V 1 kHz square, both 2 V/div at 10:1. AUTO was left each time by the desktop app's way out (`RS 15` + `AT`, then `PS` with node 115 = `00`), and the as-found setup was loaded back at the end. Recorded replies: `tests/fluke/fixtures/199c/` (the 2026-12-17 rows of its README), also in `sim_data/199c/`.
+
+**Acquisition (node 35)** sets what `QW 10` / `QW 20` send:
+
+| node 35 | front panel | `QW 10` / `QW 20` |
+|---|---|---|
+| `80` | glitch detect (as found; full AUTO sets it) | 300 unsigned 8-bit min/max pairs, format `0x41` |
+| `00` | normal | signed 16-bit single samples, format `0x82`, markers 15232 / -15232 / -32767 |
+| `40` | smooth | the same format and count as `00`; the admin `process` byte stayed 1 |
+
+`PS` accepted `00` and `40` and both read back. `y_resolution` is 0.625 mV per count at 2 V/div (3,200 counts per division), against 80 mV with glitch detect; the steps the meter really takes are at least 4x finer than the 8-bit pairs.
+
+**Samples per screen with glitch detect off** (12 divisions, free run):
+
+| timebase | samples | spacing |
+|---|---|---|
+| 5 ns/div | 300 | 0.2 ns |
+| 20 ns/div | 600 | 0.4 ns |
+| 50 ns/div | 1,500 | 0.4 ns |
+| 100 ns/div | 3,000 | 0.4 ns |
+| 200 ns/div | 1,200 | 2 ns (three reads, both inputs) |
+| 500 ns/div - 5 µs/div | 3,000 | 2 - 20 ns |
+| 10 µs/div - 20 ms/div | 2,400 | 50 ns - 100 µs |
+| 100 ms/div and slower | up to 2,400, usually fewer | 0.5 ms at 100 ms/div |
+
+Not run: 10 ns, 20 µs, 100 µs, 2 ms, 10 ms, 50 ms/div. One input downloads in 0.5 s (300 pairs) to 3.4 s (3,000 samples, 6,072 B), about 1.8 kB/s, inside the link's 10 s reply deadline.
+
+**Slow timebases send the sweep in progress.** At 100 ms/div three reads gave 813, 1,235 and 405 samples: `QW` returns only what the current sweep has drawn. At 500 ms, 1 s and 2 s/div the reads held about 4.5 s of their 6, 12 and 24 s screens. `HO` freezes the partial sweep: 645 samples on A and 652 on B from the same hold, stable on re-read; the held screen also shows the previous sweep beyond the sweep gap, which `QW` does not return. In "on trigger" mode `QW 20` once came back whole (2,400 samples, 1.2 s) while the sweep waited for a trigger. Single shot (node 105 = `02 00`) written by `PS` read back `01 00` (on trigger).
+
+**Replay (`RP`).** `RP` answered `22,0` (screens held, index). `RP -1` and `RP -2` were acknowledged and set HOLD (`IS` bit 256); `QW 10` then sent the whole past screen (1.2 s at 100 ms/div, earlier stamps) as 300 8-bit pairs, **even with glitch detect off**. `AT` returned to live. Replay works as on the 190-202 but adds no points.
+
+**ScopeRecord (node 84 = `81`).** Not used by MetriDeck; recorded here as found.
+- `PS` with node 84 = `81` was accepted at 1 s/div and 500 ms/div (readings off, node 113 = 0). At 200 ns, 100 ms and 200 ms/div the meter fell into full AUTO instead.
+- It enters STOPPED (node 114 → `80`, `IS` HOLD bit). `AT` starts it, and **any** command stops it, `IS` included (unlike TrendPlot on this meter).
+- The record is 30,000 8-bit min/max pairs (`0x41`) covering 12 divisions however long it ran (0.4 ms per pair at 1 s/div), and it rolls. Glitch detect off does not change it. `QW 10` and `QW 20` each send 30,000 pairs.
+- Download: 60,069 B in 31.4 s per input, beyond the link's 10 s default (the service allows up to 120 s).
+
+**Not available:** `QW 12`, `13`, `22`, `23` (envelope, reference) and `QW 30` (math) are acknowledge 2 in plain scope mode; `RS 1001` (the old reference's "Long Record/Replay memory") is acknowledge 2.
+
 # Fluke 190-202 ScopeMeter (190 Series II, 2 channels)
 
 Observed on one Fluke 190-202 with firmware `V11.46` (`ID`: `FLUKE 190-202;V11.46;2017-07-25;ENGLISH,FRENCH,SPANISH,PORTUGUESE,JAPANESE,KOREAN,CHINESE`) on 2026-12-15, over its isolated USB port (`USB\VID_0F7E&PID_9006`, bound to Windows 11 FTDI VCP `2.12.36.20` on `COM3`). Recorded replies are in [`tests/fluke/fixtures/190-202`](../tests/fluke/fixtures/190-202/) (also shipped in `sim_data/190-2ch/`). Other 2-channel 190 Series II models (`190-062`, `190-102`, `190-502`) share `PROFILE_190_II_2CH` (`fluke190-2ch`) as protocol-compatible; 4-channel models (`fluke190`) remain simulator-only (`addable=False`) until hardware-verified.
