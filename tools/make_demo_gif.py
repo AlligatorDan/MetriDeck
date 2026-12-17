@@ -1,18 +1,21 @@
-"""Generate MetriDeck's ~20-second demo walkthrough GIF into docs/images, offscreen from demo mode.
+"""Generate MetriDeck's ~25-second overview walkthrough GIF into docs/images, offscreen from demo mode.
 
     set QT_QPA_PLATFORM=offscreen
-    python tools/make_demo_gif.py
+    python tools/make_demo_gif.py [--dump-frames path/to/dir]
 
 Uses the real `MainWindow` with `metrideck.desk.demo.session()` and `demo.install_controls(win)`
 pointed at a temporary `METRIDECK_DEMO_DIR`, leaving user folders untouched.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,15 +23,16 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 OUT_PATH = ROOT / "docs" / "images" / "metrideck-demo-walkthrough.gif"
-WIN_W, WIN_H = 1160, 720
-SCALE_W, SCALE_H = 1000, 620
-BANNER_H = 42
+WIN_W, WIN_H = 1280, 800
+SCALE_W, SCALE_H = 1040, 650
+BANNER_H = 44
 
 STEPS = (
     "1. Waveforms",
     "2. Meters & OpenLCR",
-    "3. Find 10 us Glitch",
-    "4. Export Excel",
+    "3. Import & Library",
+    "4. Find 10 us Glitch",
+    "5. Excel Report",
 )
 
 
@@ -64,7 +68,7 @@ def _load_pil_font(size: int, *, bold: bool = False):
     return ImageFont.load_default()
 
 
-def _wait(app, fn, what: str, timeout_s: float = 30.0) -> None:
+def _wait(app, fn, what: str, timeout_s: float = 45.0) -> None:
     deadline = time.monotonic() + timeout_s
     while not fn():
         app.processEvents()
@@ -114,7 +118,7 @@ def _compose_frame(widget, step_idx: int, caption: str):
     draw.line([(0, SCALE_H), (SCALE_W, SCALE_H)], fill=(48, 54, 68), width=1)
 
     font_step = _load_pil_font(12, bold=True)
-    font_cap = _load_pil_font(13, bold=False)
+    font_cap = _load_pil_font(12, bold=False)
 
     x = 12
     pill_y0 = SCALE_H + 8
@@ -123,7 +127,7 @@ def _compose_frame(widget, step_idx: int, caption: str):
         bbox = draw.textbbox((0, 0), label, font=font_step)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
-        pw = tw + 18
+        pw = tw + 16
         if idx == step_idx:
             fill, outline, txt_col = (37, 99, 235), (96, 165, 250), (255, 255, 255)
         elif idx < step_idx:
@@ -132,8 +136,8 @@ def _compose_frame(widget, step_idx: int, caption: str):
             fill, outline, txt_col = (31, 36, 48), (58, 66, 84), (148, 163, 184)
         draw.rounded_rectangle([x, pill_y0, x + pw, pill_y1], radius=6, fill=fill, outline=outline, width=1)
         ty = pill_y0 + (pill_y1 - pill_y0 - th) // 2 - 1
-        draw.text((x + 9, ty), label, font=font_step, fill=txt_col)
-        x += pw + 8
+        draw.text((x + 8, ty), label, font=font_step, fill=txt_col)
+        x += pw + 6
 
     cap_bbox = draw.textbbox((0, 0), caption, font=font_cap)
     cap_w = cap_bbox[2] - cap_bbox[0]
@@ -145,25 +149,34 @@ def _compose_frame(widget, step_idx: int, caption: str):
     return canvas
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Render MetriDeck v0.3.0 overview walkthrough GIF.")
+    parser.add_argument("--dump-frames", type=Path, default=None, help="Optional folder to save individual PNG frames.")
+    args = parser.parse_args(argv)
+
     from PIL import Image
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QPushButton
 
     from metrideck.desk import demo
-    from metrideck.desk.bench_view import NOT_READ
     from metrideck.desk.instruments_page import BENCH
     from metrideck.desk.window import MainWindow
+    from metrideck.importers import build_tek_wfm003
 
     frames: list[Image.Image] = []
     durations_ms: list[int] = []
 
     def snap(widget, step_idx: int, caption: str, duration_ms: int) -> None:
-        frames.append(_compose_frame(widget, step_idx, caption))
+        frame = _compose_frame(widget, step_idx, caption)
+        frames.append(frame)
         durations_ms.append(duration_ms)
+        if args.dump_frames is not None:
+            args.dump_frames.mkdir(parents=True, exist_ok=True)
+            frame.save(args.dump_frames / f"frame_{len(frames):02d}.png")
 
     with tempfile.TemporaryDirectory(prefix="metrideck-gif-") as temp:
-        root = Path(temp) / "demo"
+        temp_path = Path(temp)
+        root = temp_path / "demo"
         prev_demo_dir = os.environ.get("METRIDECK_DEMO_DIR")
         os.environ["METRIDECK_DEMO_DIR"] = str(root)
         try:
@@ -184,22 +197,37 @@ def main() -> int:
                 )
                 _pump(app)
 
-                # Scene 1 (~3.5s): Capture tab ready -> click Capture -> CH1 1 kHz square wave plotted
-                snap(win, 0, "Simulated bench connected (Free)", 1100)
+                # ---- Scene 1: Waveforms (Scope-First Canvas + All instruments Capture all) ----
+                win.capture_tab.view.edit_math([{"id": "M1", "expr": {"op": "neg", "args": [{"ch": 1}]}}])
                 win.capture_tab.capture_button.click()
                 _wait(
                     app,
                     lambda: (
                         not win.capture_tab.capture_in_progress()
                         and bool(win.capture_tab.view.curves)
+                        and "M1" in win.capture_tab.view.math_traces()
                         and bool(win.library.list_captures())
                     ),
-                    "scope capture plotted and saved",
+                    "scope capture plotted with M1 math",
                 )
                 _pump(app)
-                snap(win, 0, "CH1 1 kHz square wave captured & saved", 2400)
+                snap(win, 0, "Scope-First Canvas: CH1 + M1 math & quick stats", 2400)
 
-                # Scene 2 (~4.2s): Meters tab (watch deck + Fluke 123 capture + OpenLCR sweep)
+                page = win.instruments_page
+                page.select(BENCH)
+                bench = page.bench_page
+                bench.capture_button.click()
+                _wait(app, lambda: not bench.running() and bench.manifest is not None, "Capture all to finish", timeout_s=90.0)
+                capturable = [ident for ident in bench.lanes if ident != demo.SIMULATED_LCR.id]
+                _wait(
+                    app,
+                    lambda: all(bench.lanes[ident].shown is not None for ident in capturable),
+                    "all bench lanes populated",
+                )
+                _pump(app)
+                snap(win, 0, "All instruments: parallel Capture all", 2300)
+
+                # ---- Scene 2: Meters watch deck + Fluke 123 + OpenLCR sweep ----
                 meters = win.meters_page
                 win.tabs.setCurrentWidget(meters)
                 meter_id = demo.SIMULATED_METER.id
@@ -207,26 +235,59 @@ def main() -> int:
                 panel = meters.panels[meter_id]
                 panel.refresh()
                 _wait(app, lambda: _panel_answered(panel), "Fluke 123 panel to answer")
-                panel.capture_ab_button.click()
-                _wait(
-                    app,
-                    lambda: panel.last_capture is not None and not panel.capture_in_progress() and bool(panel.view.curves),
-                    "Fluke 123 A+B capture",
-                )
-                _pump(app)
-                snap(win, 1, "Meters watch deck + Fluke 123 ScopeMeter", 1900)
-
+                if panel.waveform_view_button.text() == "Meter view":
+                    panel.waveform_view_button.click()
+                if demo.SIMULATED_199C.id in meters.panels:
+                    f199 = meters.panels[demo.SIMULATED_199C.id]
+                    f199.refresh()
+                    _wait(app, lambda: any(f199.reading_values().values()), "Fluke 199C tile reading")
                 lcr_id = demo.SIMULATED_LCR.id
-                meters.select(lcr_id)
                 lcr_panel = meters.panels[lcr_id]
                 lcr_panel.refresh_button.click()
                 _wait(app, lambda: lcr_panel._last_reading is not None, "OpenLCR live reading")
+                _pump(app)
+                snap(win, 1, "Watch deck + Fluke 123 ScopeMeter", 2300)
+
+                meters.select(lcr_id)
                 lcr_panel.run_sweep_button.click()
                 _wait(app, lambda: lcr_panel._last_sweep is not None, "OpenLCR frequency sweep")
                 _pump(app)
-                snap(win, 1, "OpenLCR live readout & 100 Hz-100 kHz sweep", 2100)
+                snap(win, 1, "OpenLCR 100 Hz - 100 kHz sweep", 2300)
 
-                # Scene 3 (~2.5s): Click "Open glitch sample" -> Analyse tab showing Demo glitch
+                # ---- Scene 3: External Tektronix WFM#003 import into Library ----
+                tek_file = temp_path / "Tek_3V3_Rail.wfm"
+                t = np.arange(2000, dtype=np.float64) / 500_000.0
+                v_rail = 3.3 + 0.18 * np.sin(2.0 * np.pi * 2500.0 * t) + 0.04 * np.sin(2.0 * np.pi * 15000.0 * t)
+                tek_file.write_bytes(build_tek_wfm003(v_rail, srate=500_000.0, label="CH1"))
+
+                win.tabs.setCurrentWidget(win.library_tab)
+                before_count = len(win.library.list_captures())
+                win.library_tab.import_path(tek_file)
+                _wait(
+                    app,
+                    lambda: (
+                        win.library_tab.import_button.isEnabled()
+                        and len(win.library.list_captures()) > before_count
+                    ),
+                    "Tektronix WFM import into Library",
+                )
+                # Show the imported capture in Library (with Import... & Open capture... controls)
+                win.tabs.setCurrentWidget(win.library_tab)
+                win.library_tab.refresh()
+                win.lister.wait()
+                _pump(app, rounds=10)
+                if win.library_tab.captures_table.rowCount() > 0:
+                    win.library_tab.captures_table.selectRow(0)
+                # Redact local temp/username path before capturing public README frame
+                win.library_tab.folders_label.setText(
+                    "Captures: Documents\\MetriDeck\\captures    "
+                    "Logs: Documents\\MetriDeck\\logs    "
+                    "Reports: Documents\\MetriDeck\\reports"
+                )
+                _pump(app)
+                snap(win, 2, "Imported Tektronix .wfm into Library", 2400)
+
+                # ---- Scene 4: Open glitch sample -> Analyse -> Find 10 us pulse -> Zoom ----
                 glitch_btn = next(
                     (b for b in win.findChildren(QPushButton) if b.text() == "Open glitch sample"),
                     None,
@@ -244,18 +305,14 @@ def main() -> int:
                     "Demo glitch loaded in Analyse",
                 )
                 _pump(app)
-                snap(win, 2, "Demo glitch opened in Analyse", 2500)
+                snap(win, 3, "Demo glitch loaded in Analyse", 1800)
 
-                # Scene 4 (~5.6s): Find events -> Pulses, Narrower than 20u -> Run -> click 10 us event row
                 analyse = win.analyse_tab
                 analyse.select_tool("events")
                 pulses_idx = analyse.kind_combo.findData("pulses")
                 assert pulses_idx >= 0, "pulses event kind not found"
                 analyse.kind_combo.setCurrentIndex(pulses_idx)
                 analyse.fields["pulses"]["width_lt"].setText("20u")
-                _pump(app)
-                snap(win, 2, "Find events: Pulses narrower than 20 us", 1600)
-
                 analyse.run_button.click()
                 _wait(
                     app,
@@ -263,14 +320,14 @@ def main() -> int:
                     "10 us pulse event detection",
                 )
                 _pump(app)
-                snap(win, 2, "Detected 10.0 us glitch pulse", 1800)
+                snap(win, 3, "Found 10.0 us pulse glitch", 1700)
 
                 analyse.table.selectRow(0)
                 analyse._on_cell(0, 0)
                 _pump(app, rounds=12)
-                snap(win, 2, "Click event row to zoom onto 10 us pulse", 2200)
+                snap(win, 3, "Click event row -> zoom to 10 us pulse", 2200)
 
-                # Scene 5 (~5.0s): Switch to Report tab, tick Demo glitch, click Export -> .xlsx saved
+                # ---- Scene 5: Report tab -> Export Excel workbook ----
                 win.tabs.setCurrentWidget(win.report_tab)
                 report = win.report_tab
                 report.activated()
@@ -286,7 +343,7 @@ def main() -> int:
                 assert found_glitch, "Demo glitch record not found in Report capture list"
                 _wait(app, lambda: report.export_button.isEnabled(), "Report Export button enabled")
                 _pump(app)
-                snap(win, 3, "Select Demo glitch for Excel report", 2000)
+                snap(win, 4, "Select captures & sweeps for Report", 1700)
 
                 report.export_button.click()
                 _wait(
@@ -299,12 +356,11 @@ def main() -> int:
                     "Excel report export completion",
                     timeout_s=60.0,
                 )
-                # Redact local workstation username/temp path before capturing the public README frame
                 if report._folder is not None:
                     shown_path = f"Documents\\MetriDeck\\reports\\{report._folder.name}"
                     report.status_label.setText(f'Report saved to <a href="#">{shown_path}</a>')
                 _pump(app)
-                snap(win, 3, "Excel .xlsx workbook & CSVs exported", 3000)
+                snap(win, 4, "Excel .xlsx workbook & CSVs exported", 2800)
 
                 win.close()
         finally:

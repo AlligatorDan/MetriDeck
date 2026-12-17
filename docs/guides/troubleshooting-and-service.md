@@ -1,0 +1,87 @@
+# Background Service, Hardware Setup & Troubleshooting
+
+## 1. Sharing instruments through `metrideck service`
+
+Because USB and serial instruments allow one owner at a time, `Scope.open()`, `metrideck`, the Desk app, and `pytest` coordinate automatically through the background **scope service** (`metrideck service`).
+
+- Starts automatically on first use and exits 10 minutes after the last client disconnects.
+- Shows a tray icon when `[gui]` is installed (green = free, amber = in use, red = last open failed); runs headless without PySide6 or with `--no-tray`.
+- Each registered instrument has its own independent lock, so one script can hold a scope while another polls a meter or PSU.
+
+```python
+from metrideck import Scope
+
+s = Scope.open()                # queues FIFO if another client holds the scope
+Scope.open(wait_s=30)           # raise ScopeBusy after 30 s (default: wait forever)
+Scope.open(direct=True)         # bypass the service (refused while service has clients)
+Scope.open(share=True)          # hold only per call, or inside `with scope.transport.hold():`
+```
+
+- **Polite release:** `scope.on_release_request(fn)` invokes `fn(requester)` on a background thread when another client clicks **Ask to release** in the Desk status bar. **Override** pre-empts the holder (`Preempted` on its next call).
+- **CLI flags & commands:** `metrideck --direct ...`, `metrideck --wait-scope S ...`, `metrideck status`, `metrideck service --status`, `metrideck service --stop [--force]`, `metrideck service --fake --no-tray`.
+- **Paths (override via environment variables):**
+  - Service logs: Windows `%LOCALAPPDATA%\MetriDeck\service\service.log` · Linux `~/.local/share/MetriDeck/service/service.log` (`METRIDECK_SERVICE_DIR`)
+  - Instrument registry: Windows `%APPDATA%\MetriDeck\instruments.json` · Linux `~/.config/MetriDeck/instruments.json` (`METRIDECK_INSTRUMENTS`)
+  - Desk settings: Windows `%APPDATA%\MetriDeck\metrideck.json` · Linux `~/.config/MetriDeck/metrideck.json` (`METRIDECK_DESK_CONFIG`)
+  - Demo sandbox: Windows `%LOCALAPPDATA%\MetriDeck Demo` · Linux `~/.local/share/MetriDeck Demo` (`METRIDECK_DEMO_DIR`)
+- **Cloud sync note:** Edit Library captures from one machine at a time and let both the data file (`.npz`/`.parquet`/`.h5`) and `.json` sidecar finish syncing before editing on another PC.
+
+---
+
+## 2. Hantek DSO2D15 WinUSB setup & rollback (Windows)
+
+Zero-driver LAN scopes (Siglent HD, Rigol DHO) and serial meters (Fluke, OpenLCR, OWON) need **no Zadig driver swap**. Only Hantek USB scopes on Windows require WinUSB:
+
+### Install WinUSB
+1. **Cable:** Plug the scope's rear USB port **directly into the PC** (USB 2.0 hubs frequently fail enumeration with Windows Code 43).
+2. **Driver:** Run [Zadig](https://zadig.akeo.ie) → **Options → List All Devices** → select **DSO2D15** → install **WinUSB**.
+3. **Verify:** Run `metrideck info`.
+
+### Roll back to Hantek's stock USB driver
+1. Connect and power on the **DSO2D15**.
+2. Open **Device Manager** (`devmgmt.msc`) → expand **Universal Serial Bus devices**.
+3. Right-click **DSO2D15** → **Uninstall device** → tick **Attempt to remove the driver for this device** (if shown) → confirm.
+4. Unplug and reconnect USB (or reinstall Hantek's stock DSO2000 driver if you want Hantek's official desktop utility again).
+
+---
+
+## 3. Common failure recovery
+
+- **Scope not found / Windows Code 43:** Plug the Hantek rear USB port directly into the PC (avoid hubs) and confirm **WinUSB** is installed for **DSO2D15** in Zadig.
+- **Scope service unavailable:** Run `metrideck service --status`, inspect `service.log`, or press **Capture** in the Desk app to restart the service.
+- **Instrument busy:** Check holders with `metrideck status` or the Desk status bar. Prefer **Ask to release**; use **Override** or `metrideck service --stop --force` only to interrupt a stuck client.
+- **Missed trigger (`NoTrigger`):** Switch Trigger Sweep from `normal` to `auto`, or verify trigger source and level match the signal.
+- **Interrupted Hantek deep capture twice (double Ctrl-C):** One Ctrl-C waits for the transfer to finish cleanly. A second Ctrl-C leaves deep memory depth set; run one capture at that depth (e.g. `metrideck capture --points 400k --npz recover.npz`) to drain and restore the scope. Reopening USB alone is not reliable.
+- **Filing a bug report:** Click **Help → Copy diagnostics** in MetriDeck (serial numbers, local paths, and service tokens are automatically redacted) and attach it to a [GitHub issue](https://github.com/AlligatorDan/MetriDeck/issues).
+
+---
+
+## 4. Uninstall
+
+1. Stop any running background service:
+
+   ```powershell
+   metrideck service --stop --force
+   ```
+
+2. Uninstall the package:
+
+   ```powershell
+   python -m pip uninstall metrideck
+   ```
+
+3. Optionally remove local config, logs, demo sandbox, and saved data:
+   - `%APPDATA%\MetriDeck` / `~/.config/MetriDeck`
+   - `%LOCALAPPDATA%\MetriDeck` / `~/.local/share/MetriDeck`
+   - `%LOCALAPPDATA%\MetriDeck Demo` / `~/.local/share/MetriDeck Demo`
+   - `Documents\MetriDeck` *(back up your captures, logs, and reports first)*
+
+---
+
+## 5. Known limitations & Hantek firmware quirks
+
+Detailed bench evidence lives in [`docs/hardware-notes.md`](../hardware-notes.md). Key Hantek DSO2D15 (`fw 3.0.0(230831.00)`) notes:
+
+- **Unsupported on firmware `3.0.0`:** `WINdow` trigger, `HRESolution` acquisition type, and LIN trigger level are omitted. Horizontal position shifts only the front-panel display, not downloaded samples.
+- **Commands that hang Hantek USB until power-cycled:** Uploading an ARB table that is not exactly 4096 points, writing `:SETUp:ALL?` replies back via `:SETUp:ALL`, `*RST`, or `:CALibrate:*`. Avoid these with `metrideck raw` (`upload_arb()` / `metrideck arb` always resample to 4096 valid points).
+- **Built-in workarounds:** Waveform download uses `PRIVate:WAVeform:DATA:ALL?` (the documented command duplicates CH1); run/stop uses `:RUNning ON|OFF`; sample rate is taken from capture headers because `:ACQuire:SRATe?` is stale; dropped writes are handled via read-back and retry.

@@ -1,0 +1,231 @@
+# CLI, Python API & `pytest` Reference
+
+Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json` before the subcommand for machine-readable output (e.g. `metrideck --json info`), and `--fake` to run against the built-in simulator.
+
+**Exit codes:** `0` ok/pass · `1` check failed (including no signal or clipped signal) · `2` error (instrument not found, comms/timeout, bad arguments, format/parse error, scope stopped) · `130` interrupted with Ctrl-C (except `watch`, which exits `0`).
+
+---
+
+## Command-line reference
+
+### Bench oscilloscopes (Hantek default, or `-i <scope>` for LAN Siglent HD / Rigol DHO)
+
+| Command | What it does |
+| --- | --- |
+| `metrideck info` | Identity + all settings |
+| `metrideck get ch1` (`ch2`, `timebase`, `trigger`, `gen`, `acquire`) | Show one settings group |
+| `metrideck set ch1 scale=2 offset=0 coupling=dc` | Change settings (accepts `500u`, `1k`, `2M`) |
+| `metrideck set ch1 bwlimit=on invert=off` | Bandwidth limit and invert |
+| `metrideck set timebase scale=500u` | Timebase scale |
+| `metrideck set trigger source=ch1 level=2.5 slope=rise sweep=auto` | Edge trigger (`holdoff=10u` also supported) |
+| `metrideck trigger pulse when=greater width=400u level=2.5` | Trigger modes: `edge pulse slope timeout interval runt video pattern uart lin can i2c spi`; bus data as `data=0x12,0x34` |
+| `metrideck trigger force` | Force one acquisition |
+| `metrideck acquire type=average count=16` | Acquisition type (`normal`/`average`/`peak`) and averages |
+| `metrideck gen sine 1k 2 [--offset 0] [--duty 25] [--on/--off]` | Signal generator (`metrideck gen off` turns it off) |
+| `metrideck arb 1 wave.csv` | Upload one period (`-1..1`, `.csv`/`.txt`/`.npy`) into ARB slot 1–4, then `metrideck gen arb1 1k 2` |
+| `metrideck mod am freq=200 depth=100` / `fm ...` / `off` | Generator modulation |
+| `metrideck burst 3` / `infinite` / `fire` / `off` | Generator burst |
+| `metrideck measure ch1 freq vpp duty [--computed] [--enable]` | Scope or computed measurements (works with `-i <lan-scope>`) |
+| `metrideck capture --out rec --format auto\|npz\|parquet\|hdf5` | Capture enabled channels into pluggable storage (`--npz`, `--csv`, `--plot` also supported; `--points 4k\|40k\|400k\|4M\|8M` for deep reads) |
+| `metrideck find ch1 pulses width_lt=400u [--points 400k] [--captures 10]` | Event search (exit `0` none, `1` found): `pulses`, `gaps`, `runts`, `outside`, `period_outliers` |
+| `metrideck spectrum ch1 [--window flattop] [--unit dBV] [--peaks 5] [--csv spec.csv]` | Amplitude spectrum, strongest peaks, and THD |
+| `metrideck stats ch1 [periods\|widths\|duty\|histogram]` | Cycle statistics (period jitter) or sample histogram |
+| `... --from rec.npz` (or `.parquet` / `.h5`) | Run `find`, `spectrum`, or `stats` on a saved capture without opening a scope |
+| `metrideck check ch1 freq 990..1010 [--computed] [--enable]` | Pass/fail check |
+| `metrideck watch ch1 freq vpp --every 0.5` | Live readout (Ctrl-C to stop) |
+| `metrideck raw ":TIMebase:SCALe?"` | Send any raw SCPI command (see [Troubleshooting & firmware quirks](troubleshooting-and-service.md#known-limitations-and-firmware-quirks)) |
+
+`--enable` turns a channel on for that one command and restores it afterwards. `set` and `gen` leave their changes in place; `measure`, `capture`, and `check` do not alter scope settings.
+
+### Multi-vendor SCPI drivers, bench DMMs, power supplies & importers
+
+| Command | What it does |
+| --- | --- |
+| `metrideck drivers list` | List built-in, YAML-profile, LAN-scope, and entry-point drivers with hardware-tested vs. protocol-compatible status |
+| `metrideck instruments add <model> <address-or-port> [--id NAME]` | Register a LAN scope (`192.168.1.50:5025`), SCPI meter/PSU, Fluke ScopeMeter (`COM6`), or OpenLCR |
+| `metrideck instruments list` / `remove ID` / `scan [--add]` | Manage registered bench instruments |
+| `metrideck status` | Show who holds each registered instrument (starts no service) |
+| `metrideck meter read <target> [--function VDC] [--field primary] [--fake]` | Take one reading from a configured SCPI DMM or profile |
+| `metrideck meter watch <target> [--interval 1.0] [--count N] [--fake]` | Stream live SCPI meter readings |
+| `metrideck psu status <target> [--fake]` | Read all channel voltages, currents, setpoints, and output states |
+| `metrideck psu set <target> --channel CH1 --voltage 5.0 --current 0.5 [--on/--off] [--fake]` | Set voltage/current limits (enforcing profile bounds & readback verification) |
+| `metrideck psu on\|off\|safe <target> [--channel CH1] [--fake]` | Toggle outputs or immediately apply fail-safe `safe_state` |
+| `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
+| `metrideck log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m` | Synchronized multi-instrument logging (see [Logging, Storage & Importers](logging-storage-and-importers.md)) |
+
+For Fluke ScopeMeter (`metrideck fluke ...`) and OpenLCR (`metrideck lcr ...`) commands, see the [Fluke & OpenLCR Guide](fluke-and-openlcr.md).
+
+---
+
+## Python API reference
+
+### Hantek oscilloscope (`Scope`)
+
+```python
+from metrideck import Scope, CheckFailed
+
+with Scope.open() as scope:                      # Scope.open(fake=True) = simulator
+    print(scope.identity)
+
+    with scope.preserved():                      # restores everything changed in this block
+        scope.ch1.set(enabled=True, scale=2, offset=0, coupling="DC")
+        scope.timebase.scale = 500e-6
+        scope.trigger.edge(source=1, level=2.5, slope="rise")
+
+        scope.ch2.set(enabled=True, scale=0.5, offset=0)
+        scope.gen.set("sine", freq=3e3, amplitude=2.0)
+        scope.gen.enabled = True
+
+        print(scope.measure(1, "freq", "vpp", "duty"))            # scope's own measurements
+        print(scope.measure(2, "freq", "vrms", computed=True))    # computed from a capture
+
+        cap = scope.capture()                    # fresh acquisition, both channels, same moment
+        cap.ch1.time, cap.ch1.volts              # numpy arrays
+        cap.ch2.freq(), cap.ch2.vpp(), cap.ch2.duty()
+        cap.to_csv("run.csv"); cap.save("run.npz"); cap.plot("run.png")
+
+        scope.check(1, "freq", 990, 1010)        # raises CheckFailed if out of limits or no signal
+
+        # Arbitrary waveform: one period, values -1..1 (resampled to 4096 pts for ARB slot 1-4)
+        scope.gen.upload_arb(1, [1.0] * 25 + [-1.0] * 75)
+        scope.gen.set("arb1", freq=1e3, amplitude=2.0)
+```
+
+`preserved()` restores the generator shape, while uploaded ARB tables remain in their slot.
+
+### Triggers, acquisition, modulation & burst
+
+```python
+with Scope.open() as scope, scope.preserved():
+    t = scope.trigger
+    t.pulse(source=1, when="greater", width=400e-6, level=2.5)
+    t.interval(source=1, edge="rising", when="greater", time=1.1e-3)
+    t.timeout(source=1, polarity="positive", time=2e-3)
+    t.slope_time(source=1, when="greater", time=20e-6, high=4, low=1)
+    t.runt(source=1, polarity="positive", when="greater", time=1e-6, high=3, low=1)
+    t.uart(source=2, condition="data", baud=9600, data=0x31, level=1.6)
+    t.i2c(scl=1, sda=2, condition="data", address=0x50, data=[0x12])
+    t.spi(clk=1, data_source=2, width=8, data=0xA5, mask=0xFF)
+    t.can(source=1, condition="data_id", baud=500_000, id=0x123, data=[0xAB])
+    t.lin(source=1, condition="id", baud=19200, id=33)
+    t.video(source=1, standard="pal", sync="line", line=100)
+    t.pattern(ch1="high", ch2="low")
+    t.edge(source=1, level=2.5)
+    t.holdoff = 1e-6
+    t.sweep = "normal"                           # capture() raises NoTrigger if nothing matches
+    cap = scope.capture(timeout_s=2)
+
+    scope.acquire.set(type="average", count=16)  # normal | average | peak
+    scope.ch1.set(bwlimit=True, invert=False)
+
+    scope.gen.set("sine", 2e3, 2.0); scope.gen.enabled = True
+    scope.gen.modulate("am", 200, depth=80)      # or ("fm", 100, deviation=500); wave="square"
+    scope.gen.modulate_off()
+    scope.gen.burst(3); scope.gen.fire_burst()   # burst(None) = infinite; burst_off()
+```
+
+All arguments are validated before sending; omitted arguments keep current scope values, and `preserved()` restores everything.
+
+### LAN oscilloscopes, pluggable storage & external importers
+
+```python
+import metrideck
+from metrideck.instruments.scpi_scopes import SiglentHD, RigolDHO
+
+# Zero-driver LAN scopes (fake=True uses TCP loopback simulator)
+with SiglentHD.open("192.168.1.50:5025") as scope:
+    cap = scope.capture(channels=[1, 2])
+
+# Pluggable storage (NPZ / Parquet / HDF5) with slice-on-read
+path, fmt, notice = metrideck.save_capture_data(cap, "deep_run", fmt="auto")
+window = metrideck.load_capture_data(path, start=100_000, stop=110_000)
+
+# External capture import (CSV, Rigol RG01 .bin, Tektronix :WFM#003, Siglent WAVEDESC)
+imported = metrideck.import_capture("bench_dump.wfm")
+print(imported.format, imported.capture.ch1.vpp(), imported.settings)
+```
+
+### Deep capture & analysis
+
+`capture(points=N)` reads a deeper record from Hantek memory and always restores the prior depth on return, error, or Ctrl-C (except a double Ctrl-C; see [Troubleshooting](troubleshooting-and-service.md)).
+
+| Points per channel | Channels | Sample rate at 500 µs/div | Record | Transfer |
+| --- | --- | --- | --- | --- |
+| 4 000 (default) | 1 or 2 | 0.5 MSa/s | 8 ms | < 0.5 s |
+| 40 000 | 1 / 2 | 5 MSa/s | 8 ms | 1.3 s / 2.7 s |
+| 400 000 | 1 / 2 | 50 MSa/s | 8 ms | 15 s / 30 s |
+| 4 000 000 | 1 / 2 | 250 / 125 MSa/s (cap) | 16 / 32 ms | 2.5 min / 5 min |
+| 8 000 000 | 1 only | 250 MSa/s (cap) | 32 ms | 5 min |
+
+Sample rate = `points / (16 × timebase)`, capped at 250 MSa/s (1 ch) or 125 MSa/s (2 ch); budget ~40 s per million samples per channel over Hantek USB (~26 kB/s).
+
+```python
+cap = scope.capture(points=400_000, progress=lambda done, total: print(f"{100 * done // total}%"))
+tr = cap.ch1
+
+for ev in tr.find.pulses(width_lt=400e-6, polarity="either"):
+    print(ev.time, ev.width)
+tr.find.gaps(longer_than=2e-3)
+tr.find.runts(low=1.0, high=4.0)
+tr.find.outside(lo=-0.5, hi=5.5)
+tr.find.period_outliers(tol=0.02)
+zoom = tr.window(ev, before=50e-6, after=50e-6)
+
+tr.stats.periods()                               # Stats(count, mean, std, min, max, pk_pk)
+tr.stats.widths("positive"), tr.stats.duty(), tr.stats.histogram()
+sp = tr.spectrum(window="flattop", unit="dBV")   # rect hann hamming blackman flattop; dBV Vrms V
+sp.peaks(5), sp.thd(harmonics=5)
+
+scope.check_no_events(1, "pulses", width_lt=400e-6, points=400_000, captures=5)
+```
+
+The same functions work on any NumPy array (`metrideck.analysis.pulses`, `cycles`, `describe`, `histogram`, `spectrum`). An edge needs at least 3 ADC counts; otherwise finders raise `UnusableSignal` (`ValueError`), never "no events".
+
+- **Scope measurement items:** `vmax vmin vpp vtop vbase vamp vavg vmid overshoot preshoot period freq rise fall duty nduty pwidth nwidth`.
+- **Computed items (`computed=True`):** `vmax vmin vpp vavg vrms period freq duty rise`. (`vrms` is computed-only on Hantek because firmware returns a placeholder.)
+
+### Error hierarchy (all derive from `DsoError`)
+
+| Error | Meaning |
+| --- | --- |
+| `ScopeNotFound` | No scope found on USB / endpoint |
+| `ScopeTimeout` | Instrument did not answer in time |
+| `ProtocolError` | Malformed instrument response |
+| `NoTrigger` | No waveform arrived (Normal sweep, no signal) |
+| `InvalidMeasurement` | Instrument could not measure (no signal) |
+| `SettingMismatch` | `strict=True`: instrument kept a different value |
+| `CheckFailed` | Measurement out of limits or no signal (`value is None`) |
+| `ImportFormatError` | Unsupported, truncated, or corrupt external capture file (`ValueError`) |
+
+**Data integrity checks:**
+- **Clipped signals:** Signals beyond ADC range fail voltage items (`vmax`, `vpp`, …) with `"signal clipped"` while time items (`freq`, `duty`) still work.
+- **Stale frames:** Capture metadata is checked against current scope settings; stale frames are retried once and rejected.
+- **Stopped scope:** Checks on a stopped scope error; `capture()` returns the frozen frame with `capture.fresh == False`. Saved captures preserve `fresh` (`None` on legacy NPZ files).
+- **Read-back & retry:** Settings that a scope clamps or drops are read back, retried, and logged (`Scope.open(strict=True)` raises `SettingMismatch`).
+
+---
+
+## Board tests with `pytest`
+
+Installing `metrideck` registers the `pytest11` plugin providing `scope` and `instrument(id)`:
+
+```python
+def test_clock_and_rail(scope, instrument):
+    scope.ch1.set(scale=2)
+    scope.timebase.scale = 500e-6
+    scope.check(1, "freq", 990, 1010)
+    scope.check(1, "vpp", 4.5, 5.5)
+
+    meter = instrument("fluke123")
+    assert meter.readings(["A.main"])["A.main"] is not None
+```
+
+```powershell
+python -m pytest path/to/test_board.py -v                   # real hardware
+python -m pytest path/to/test_board.py -v --metrideck-fake  # built-in simulator
+```
+
+- **Plugin flags:** `--metrideck-fake`, `--metrideck-resource <visa>`, `--metrideck-artifacts DIR`, `--metrideck-direct`, `--metrideck-wait-scope S`.
+- On failure, the last (or fresh) capture is saved to `metrideck-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed).
+- `scope` restores every setting changed during a test; `instrument("fluke123")` does **not** restore meter settings. See [`examples/test_example_board.py`](../../examples/test_example_board.py).
+- **Speed tip (Hantek USB):** Group related checks in one test and compute multiple items from a single `capture()` rather than taking separate live acquisitions per assertion (~1.5 s per acquisition + ~0.9 s per scope measurement).

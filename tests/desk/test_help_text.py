@@ -17,6 +17,8 @@ import pytest
 from metrideck.desk.window import help_html
 
 README = Path(__file__).resolve().parents[2] / "README.md"
+LOGGING_GUIDE = Path(__file__).resolve().parents[2] / "docs" / "guides" / "logging-storage-and-importers.md"
+FLUKE_GUIDE = Path(__file__).resolve().parents[2] / "docs" / "guides" / "fluke-and-openlcr.md"
 
 
 @pytest.fixture(autouse=True)
@@ -87,9 +89,9 @@ def test_the_readme_says_which_instrument_a_logged_waveform_comes_from():
     """A log of a scope and a meter captures one instrument per waveform: the first one its readings name.
     The option's own line has to say that, and what happens when that instrument cannot be had, or nobody
     can tell afterwards which file is whose."""
-    rows = [line for line in README.read_text(encoding="utf-8").splitlines()
+    rows = [line for line in LOGGING_GUIDE.read_text(encoding="utf-8").splitlines()
             if line.startswith("| `--waveform-every")]
-    assert rows, "the README's option table has no --waveform-every row"
+    assert rows, "the logging guide's option table has no --waveform-every row"
     lowered = rows[0].lower()
     assert re.search(r"first instrument", lowered), rows[0]
     assert "reading" in lowered, rows[0]
@@ -124,12 +126,12 @@ def test_help_describes_both_fluke_settings_forms():
 
 
 def test_readme_describes_both_fluke_settings_forms():
-    """Final review 8: the README's changing-settings paragraph describes the settings form on both
+    """Final review 8: the Fluke guide's changing-settings paragraph describes the settings form on both
     bench-verified meters - the 123 and the 199C - and their gates: the 199C refuses every write while
     AUTO is on, and the 123's trigger level needs MANUAL on the meter."""
-    text = README.read_text(encoding="utf-8")
+    text = FLUKE_GUIDE.read_text(encoding="utf-8")
     para = next((line for line in text.splitlines() if line.startswith("**Changing settings:**")), None)
-    assert para is not None, "the README has no changing-settings paragraph"
+    assert para is not None, "the Fluke guide has no changing-settings paragraph"
     assert "Fluke 123 and the Fluke 199C" in para, para
     assert "AUTO" in para and "MANUAL" in para, para
     assert "123's writable table is still empty" not in para, para
