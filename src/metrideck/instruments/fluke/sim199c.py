@@ -63,7 +63,8 @@ class FakeFluke199CPort(FakeFluke123Port):
 
     def __init__(self, *, mode: str = "scope", table_changes: int = 0, auto_refuses_writes: bool = False,
                  manual_register: int | None = None, qs_registers_refused: bool = False,
-                 qs_shows_live: bool = False, **port_kwargs: Any):
+                 qs_shows_live: bool = False, traces: dict[int, bytes] | None = None, replay_count: int = 22,
+                 **port_kwargs: Any):
         if mode not in ("scope", "meter", "trend", "trend_stopped"):
             raise ValueError(f"a simulated 199C is in 'scope', 'meter', 'trend' or 'trend_stopped', not {mode!r}")
         # the 123's constructor reads its own setup for `mode`: start it as a scope and set the 199C's own state
@@ -80,6 +81,9 @@ class FakeFluke199CPort(FakeFluke123Port):
         self.auto_refuses_writes = auto_refuses_writes
         self.qs_registers_refused = qs_registers_refused
         self.qs_shows_live = qs_shows_live
+        self.traces = traces                    # QW 10 / QW 20 answered from these when given (a test's own trace)
+        self.replay_count = replay_count        # RP: the screens in the replay buffer (22 on the bench, 2026-12-17)
+        self.replay_index = 0                   # 0 = live; RP -n selects a past screen and holds the display
         if manual_register is not None:
             self.stored[_number_or_refused(str(manual_register))] = edit_setup(self.setup, {AUTO_NODE_199C: b"\x00"})
 
@@ -107,7 +111,10 @@ class FakeFluke199CPort(FakeFluke123Port):
             return b""
         if name == "AT":
             self.in_hold = False
+            self.replay_index = 0
             return b""
+        if name == "RP":
+            return self._replay(argument)
         if name == "QM":
             return self._reading(argument)
         if name == "QW":
@@ -179,6 +186,15 @@ class FakeFluke199CPort(FakeFluke123Port):
                 raise _Rejected(2, 0)           # 11 and 21 are TrendPlot records only
             if trace == 20 and not _b_on(self.setup):
                 raise _Rejected(2, 0)           # input B off: the bench meter refused QW 20 (2026-12-14)
+            if self.replay_index:
+                return _recorded(f"qw{trace}_scope.bin")    # a past screen is 300 pairs, whatever node 35 says
+            if self.traces is not None and trace in self.traces:
+                return self.traces[trace]
+            acquisition = _acquisition(self.setup)
+            if acquisition == 0x00:             # normal: 2,400 signed 16-bit samples at 200 us/div
+                return _recorded(f"qw{trace}_normal_200us.bin")
+            if acquisition == 0x40:             # smooth: only A was recorded smooth; B answers its normal trace
+                return _recorded("qw10_smooth_200us.bin" if trace == 10 else "qw20_normal_200us.bin")
             return _recorded(f"qw{trace}_scope.bin")
         if trace not in (11, 21):               # a trend mode: only the TrendPlot records answer
             raise _Rejected(2, 0)
@@ -187,6 +203,21 @@ class FakeFluke199CPort(FakeFluke123Port):
                 return _recorded("qw11_s_trend.bin")
             return _admin_block(_recorded("qw21_trend.bin"))
         return _recorded(f"qw{trace}_trend.bin")
+
+    def _replay(self, argument: str) -> bytes:
+        """`RP`: the screens held and the selected one; `RP -n`: select a past screen, which holds the display.
+        The 190 simulator's rule (-99 to 0); the bench sent RP in scope mode only (hardware-notes 199C-7)."""
+        if not argument:
+            return f"{self.replay_count},{self.replay_index}\r".encode("ascii")
+        try:
+            index = int(argument)
+        except ValueError as e:
+            raise _Rejected(1, _BAD_FORMAT) from e
+        if index > 0 or index < -99:
+            raise _Rejected(1, _OUT_OF_RANGE)
+        self.replay_index = index
+        self.in_hold = True
+        return b""
 
     def _receive_block(self, data: bytes) -> None:
         """The AUTO rule of the real meter (`docs/hardware-notes.md` 199C-6): while AUTO is on (node 115 not 0x00),
@@ -212,6 +243,15 @@ class FakeFluke199CPort(FakeFluke123Port):
         if number not in self.stored:
             raise _Rejected(2, 0)
         return self.stored[number]
+
+
+def _acquisition(setup: bytes) -> int | None:
+    """Node 35, the acquisition mode (80 glitch detect, 00 normal, 40 smooth); None when it cannot be read."""
+    try:
+        data = {node.id: node.data for node in parse_setup(setup)}.get(35)
+    except ProtocolError:
+        return None
+    return data[0] if data is not None and len(data) == 1 else None
 
 
 def _b_on(setup: bytes) -> bool:
