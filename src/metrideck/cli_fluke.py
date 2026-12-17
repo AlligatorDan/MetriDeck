@@ -1476,17 +1476,30 @@ _SAMPLES_190_ALIASES: dict[str, str] = {
 )
 @_meter_command()
 def samples(ctx, meter: FlukeScopeMeter, mode):
-    """Show or switch Fluke 190-2ch waveform capture sample depth (`fast`/300, `normal`/`full`, `smooth`)."""
-    if meter.profile.setup_map != "190-2ch":
+    """Show or switch the waveform capture depth of a Fluke 190-2ch or 199C (`fast`/300, `normal`, `smooth`;
+    `full` on a 190-2ch only). A 199C in AUTO is refused, as `fluke set` is: turn AUTO off on the meter first."""
+    family = meter.profile.setup_map
+    if family not in ("190-2ch", "199c"):
         raise click.UsageError(f"samples is not available on {meter.display_name}", ctx)
+    if family == "199c" and mode is not None and mode.lower() == "full":
+        # hardware-notes 199C-7: node 35 is the 199C's only depth choice; it has no record-length node
+        raise click.UsageError("the 199C has no Full record length: use normal (up to 3,000 samples per input)",
+                               ctx)
     if mode is None:
         settings = meter.settings()
         acq = settings.get("Acquisition", "unknown")
-        desc = (
-            "300 pts/ch (Glitch detect min/max)" if acq == "glitch detect"
-            else "3,000 / 10,000 pts/ch (16-bit Normal/Full)" if acq in ("normal", "smooth")
-            else acq
-        )
+        if family == "199c":
+            desc = (
+                "300 min/max pairs per input" if acq == "glitch detect"
+                else "up to 3,000 16-bit samples per input, depending on the timebase" if acq in ("normal", "smooth")
+                else acq
+            )
+        else:
+            desc = (
+                "300 pts/ch (Glitch detect min/max)" if acq == "glitch detect"
+                else "3,000 / 10,000 pts/ch (16-bit Normal/Full)" if acq in ("normal", "smooth")
+                else acq
+            )
         _emit(ctx, {"command": "samples", "acquisition": acq}, f"Acquisition = {acq} ({desc})")
         return
     acq = _SAMPLES_190_ALIASES[mode.lower()]
