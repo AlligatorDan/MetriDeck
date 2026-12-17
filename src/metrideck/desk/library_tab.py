@@ -8,7 +8,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget,
@@ -50,7 +50,33 @@ class _OpenTask(QRunnable):
         try:
             record = self.library.open_external(self.path)
         except Exception as e:  # noqa: BLE001
-            error = str(e)
+            error = f"{type(e).__name__}: {e}"
+        self.signals.done.emit(record, error, self)
+
+
+class _ImportTask(QRunnable):
+    """Import an external oscilloscope capture (.csv, .wfm, .bin) into the Library off the GUI thread."""
+
+    def __init__(self, library: Library, path: Path) -> None:
+        super().__init__()
+        self.library, self.path = library, path
+        self.signals = _Opened()
+
+    def run(self) -> None:
+        from ..importers import import_capture
+
+        record = error = None
+        try:
+            imported = import_capture(self.path)
+            record = self.library.save_capture(
+                imported.capture,
+                name=self.path.stem,
+                notes="",
+                settings=imported.settings,
+                client="MetriDeck Import",
+            )
+        except Exception as e:  # noqa: BLE001
+            error = f"{type(e).__name__}: {e}"
         self.signals.done.emit(record, error, self)
 
 
@@ -312,8 +338,10 @@ class LibraryTab(QWidget):
         self.report_button = QPushButton("Add to report")
         self.report_button.setToolTip("Tick the selected capture in the Report tab")
         self.show_button = QPushButton("Show in folder")
-        self.open_button = QPushButton("Open .npz…")
-        self.open_button.setToolTip("Open a capture file from anywhere (Ctrl+O)")
+        self.open_button = QPushButton("Open capture…")
+        self.open_button.setToolTip("Open a capture file (.npz, .parquet, .h5) from anywhere (Ctrl+O)")
+        self.import_button = QPushButton("Import…")
+        self.import_button.setToolTip("Import an oscilloscope capture (.csv, .wfm, .bin) into the Library (Ctrl+I)")
         self.delete_button = QPushButton("Delete")
         self.delete_button.setToolTip("Move the selected capture to the Recycle Bin (Delete)")
         self.folders_button = QPushButton("Folders…")
@@ -321,6 +349,7 @@ class LibraryTab(QWidget):
         self.report_button.clicked.connect(self._on_report)
         self.show_button.clicked.connect(self._on_show)
         self.open_button.clicked.connect(self._on_open)
+        self.import_button.clicked.connect(self._on_import)
         self.delete_button.clicked.connect(self._on_delete)
         self.folders_button.clicked.connect(self._on_folders)
         self.folders_label = QLabel()
@@ -332,7 +361,7 @@ class LibraryTab(QWidget):
         for b in (self.analyse_button, self.report_button, self.show_button, self.delete_button):
             buttons.addWidget(b)
         buttons.addStretch(1)
-        for b in (self.open_button, self.folders_button):
+        for b in (self.import_button, self.open_button, self.folders_button):
             buttons.addWidget(b)
         self.empty_label = QLabel("No captures yet. Every capture you take in the Waveforms or Meters tabs is "
                                   "saved here automatically, with its settings, notes and analyses.")
@@ -653,23 +682,60 @@ class LibraryTab(QWidget):
 
     # ---- buttons -------------------------------------------------------------------------------
     def _on_open(self) -> None:
-        path, _f = QFileDialog.getOpenFileName(self, "Open capture", str(self.library.dir),
-                                               "Captures (*.npz);;All files (*)")
+        path, _f = QFileDialog.getOpenFileName(
+            self,
+            "Open capture",
+            str(self.library.dir),
+            "Captures (*.npz *.parquet *.pq *.h5 *.hdf5);;All files (*)",
+        )
         if not path:
             return
         # the file is decompressed in full: not on the GUI thread (it would freeze the window)
         self.open_button.setEnabled(False)
         task = _OpenTask(self.library, Path(path))
         self._open_tasks.add(task)
-        task.signals.done.connect(self._on_open_done)
+        task.signals.done.connect(self._on_open_done, Qt.QueuedConnection)
         self._open_pool.start(task)
 
+    @Slot(object, object, object)
     def _on_open_done(self, record, error, task) -> None:
         self._open_tasks.discard(task)
         self.open_button.setEnabled(True)
         if error is not None:
             self.message.emit(f"Could not open the capture: {error}")
             return
+        self.open_requested.emit(record)
+
+    def _on_import(self) -> None:
+        if not self.import_button.isEnabled():
+            return
+        path, _f = QFileDialog.getOpenFileName(
+            self,
+            "Import oscilloscope capture",
+            str(self.library.dir),
+            "Oscilloscope Captures (*.csv *.wfm *.bin *.trc);;CSV (*.csv);;Tektronix WFM (*.wfm);;Rigol RG01 / Siglent Binary (*.bin *.trc);;All files (*)",
+        )
+        if not path:
+            return
+        self.import_path(Path(path))
+
+    def import_path(self, path: Path) -> None:
+        """Import `path` into the Library off the GUI thread and open it for analysis."""
+        self.import_button.setEnabled(False)
+        task = _ImportTask(self.library, Path(path))
+        self._open_tasks.add(task)
+        task.signals.done.connect(self._on_import_done, Qt.QueuedConnection)
+        self._open_pool.start(task)
+
+    @Slot(object, object, object)
+    def _on_import_done(self, record, error, task) -> None:
+        self._open_tasks.discard(task)
+        self.import_button.setEnabled(True)
+        if error is not None:
+            self.message.emit(f"Could not import capture: {error}")
+            return
+        self.refresh()
+        self.message.emit(f"Imported {record.name} ({record.storage_format})")
         self.open_requested.emit(record)
 
     def shutdown(self) -> None:

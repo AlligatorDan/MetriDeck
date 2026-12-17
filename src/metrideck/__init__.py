@@ -21,11 +21,13 @@ from .drivers import (
 )
 from .errors import (CheckFailed, DsoError, InvalidMeasurement, NoTrigger, Preempted, ProtocolError,
                      ScopeBusy, ScopeNotFound, ScopeTimeout, SettingMismatch)
+from .importers import ImportFormatError, ImportedCapture, import_capture
 from .instruments import registry as _registry
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
 from .instruments.scpi_scopes import FakeRigolDHO, FakeSiglentHD, RigolDHO, ScpiScopeBase, SiglentHD
 from .scope import Identity, Scope
 from .service.client import RemoteScpiTransport
+from .storage import CaptureStore, load_capture_data, save_capture_data
 from .transport import FakeScpiTransport, SerialScpiTransport, TcpSocketTransport, Transport, VisaTransport
 from .waveform import Capture, Trace
 
@@ -71,13 +73,14 @@ def open_instrument(
 
 
 __all__ = [
-    "BatchResult", "BatchSession", "BatchSpec", "Capture", "CheckFailed", "DRIVER_REGISTRY",
+    "BatchResult", "BatchSession", "BatchSpec", "Capture", "CaptureStore", "CheckFailed", "DRIVER_REGISTRY",
     "DriverRegistration", "DsoError", "ElectronicLoad", "FakeLCR", "FakeRigolDHO", "FakeScpiTransport",
-    "FakeSiglentHD", "Identity", "InvalidMeasurement", "LcrSweeper", "LoadReading", "Measurement",
-    "NoTrigger", "OpenLCR", "PowerReading", "PowerStimulus", "Preempted", "ProtocolError",
-    "RemoteScpiTransport", "RigolDHO", "ScalarMeter", "Scope", "ScopeBusy", "ScopeNotFound",
+    "FakeSiglentHD", "Identity", "ImportFormatError", "ImportedCapture", "InvalidMeasurement", "LcrSweeper",
+    "LoadReading", "Measurement", "NoTrigger", "OpenLCR", "PowerReading", "PowerStimulus", "Preempted",
+    "ProtocolError", "RemoteScpiTransport", "RigolDHO", "ScalarMeter", "Scope", "ScopeBusy", "ScopeNotFound",
     "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver", "ScpiProfileSource", "ScpiScopeBase",
     "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",
     "SweepResult", "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "VisaTransport",
-    "WaveformSource", "export_log_parquet", "open_instrument",
+    "WaveformSource", "export_log_parquet", "import_capture", "load_capture_data", "open_instrument",
+    "save_capture_data",
 ]

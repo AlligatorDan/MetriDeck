@@ -15,6 +15,16 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..storage import (
+    CAPTURE_SUFFIXES,
+    TMP_PREFIX,
+    detect_storage_format,
+    format_extension,
+    inspect_capture_metadata,
+    load_capture_data,
+    resolve_storage_format,
+    save_capture_data,
+)
 from ..waveform import Capture
 from . import trash
 from ._record_lock import record_lock
@@ -26,8 +36,6 @@ if TYPE_CHECKING:
 
 READ_TRIES, READ_DELAY = 5, 0.1
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-# a capture being written: it ends in .npz (numpy insists), but it is never a capture of its own
-TMP_PREFIX = ".capture-tmp-"
 # one Capture all (a Capture across every instrument): its folder, and what an id of one may look like
 GROUPS_DIR = "groups"
 LCR_SWEEPS_DIR = "lcr_sweeps"
@@ -164,10 +172,15 @@ class CaptureRecord:
     hint_group: dict | None = field(default=None, repr=False, compare=False)
     warning: str | None = None
     math: list[dict] = field(default_factory=list)   # the math-channel definitions, raw JSON form
+    storage_format: str = "npz"                      # "npz" | "parquet" | "hdf5"
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
     # (mtime_ns, size) of the sidecar as it was when this record's sidecar data was read; None when
     # the record was read from the .npz alone - no proof of what the sidecar holds (math F1)
     _sidecar_version: tuple[int, int] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def data_file(self) -> Path:
+        return self.npz
 
     @property
     def sidecar(self) -> Path:
@@ -186,8 +199,8 @@ class CaptureRecord:
             # Windows cannot convert some legacy dates outside its local timestamp range.
             return self.created.replace(tzinfo=timezone.utc).timestamp()
 
-    def load_capture(self) -> Capture:
-        return Capture.load(self.npz)
+    def load_capture(self, *, start: int | None = None, stop: int | None = None) -> Capture:
+        return load_capture_data(self.npz, fmt=self.storage_format, start=start, stop=stop)
 
 
 def _parse_iso_datetime(value: str | None, fallback_path: Path) -> datetime:
@@ -279,7 +292,6 @@ class LcrBatchRecord:
 
 
 def _write_csv_rows_atomic(path: Path, rows: list[list]) -> None:
-    lines: list[str] = []
     import io
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
@@ -315,30 +327,63 @@ def _write_sidecar(rec: CaptureRecord) -> None:
         data["group"] = rec.group
     if rec.math:
         data["math"] = rec.math
+    if rec.storage_format and rec.storage_format != "npz":
+        data["storage_format"] = rec.storage_format
+        data["data_file"] = rec.npz.name
     atomic_write_text(rec.sidecar, json.dumps(data, indent=2))
 
 
 def _from_npz(npz: Path) -> CaptureRecord:
+    fmt = detect_storage_format(npz)
     try:
-        cap = Capture.load(npz)
-        return CaptureRecord(npz, npz.stem, "", cap.timestamp, cap.points, sorted(cap.traces), {}, "", [])
-    except Exception as e:      # corrupt, truncated, not an npz...
+        created, pts, chans = inspect_capture_metadata(npz, fmt=fmt)
+        return CaptureRecord(
+            npz, npz.stem, "", created, pts, chans, {}, "", [], storage_format=fmt
+        )
+    except Exception as e:      # corrupt, truncated, missing optional backend...
         try:
             created = datetime.fromtimestamp(npz.stat().st_mtime)
         except OSError:
             created = datetime.fromtimestamp(0)
-        return CaptureRecord(npz, npz.stem, "", created, 0, [], {}, "", [], error=f"{type(e).__name__}: {e}")
+        return CaptureRecord(
+            npz, npz.stem, "", created, 0, [], {}, "", [], error=f"{type(e).__name__}: {e}", storage_format=fmt
+        )
+
+
+def _sidecar_matches_file(d: dict, npz: Path) -> bool:
+    """Return True if sidecar dict `d` belongs to `npz` (L-1: legacy sidecars without data_file belong only to .npz)."""
+    data_file = d.get("data_file")
+    if isinstance(data_file, str) and data_file.strip():
+        return data_file.strip() == npz.name
+    return npz.suffix.lower() == ".npz"
+
+
+def _sidecar_belongs_to(sidecar: Path, npz: Path) -> bool:
+    """Return True when `sidecar` on disk belongs to `npz` (safe to delete alongside `npz`)."""
+    try:
+        d = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return npz.suffix.lower() == ".npz"
+    if not isinstance(d, dict):
+        return npz.suffix.lower() == ".npz"
+    return _sidecar_matches_file(d, npz)
 
 
 def _parse_sidecar(npz: Path, raw: bytes) -> CaptureRecord:
     d = json.loads(raw.decode("utf-8"))
+    # H1 / L-1: never attach a sidecar that belongs to a different data file sharing the same stem
+    if not isinstance(d, dict) or not _sidecar_matches_file(d, npz):
+        raise ValueError(f"sidecar data_file {d.get('data_file')!r} does not match {npz.name!r}")
+    # Always derive storage format from the actual data file suffix so a mismatched sidecar cannot break loads
+    fmt = detect_storage_format(npz)
     return CaptureRecord(
         npz, str(d.get("name") or npz.stem), str(d.get("notes", "")), datetime.fromisoformat(d["created"]),
         int(d["points"]), [int(c) for c in d["channels"]],
         {str(k): str(v) for k, v in dict(d.get("settings", {})).items()}, str(d.get("client", "")),
         list(d.get("analyses", [])),
         group=dict(d["group"]) if isinstance(d.get("group"), dict) else None,
-        math=to_json(parse_defs(d.get("math", []))))
+        math=to_json(parse_defs(d.get("math", []))),
+        storage_format=fmt)
 
 
 def _file_version(npz: Path) -> tuple[int, int, int, int]:
@@ -456,36 +501,40 @@ def _reserved(npz: Path) -> bool:
         return False
 
 
-def _write_capture(cap: Capture, npz: Path) -> None:
+def _write_capture(cap: Capture, npz: Path, *, storage_format: str = "npz") -> None:
     """The capture data, written atomically: a temp file in the same folder, then os.replace into place.
 
     `Capture.save` truncates and rewrites the file it is given, so a crash (or a full disk) while it
-    writes would leave a half-written .npz in the library: it would be listed as a capture that cannot
+    writes would leave a half-written capture in the library: it would be listed as a capture that cannot
     be read, and the user's capture would be gone. The temp file is in the same folder (os.replace is
     only atomic there) and never looks like a capture."""
-    tmp = npz.with_name(f"{TMP_PREFIX}{uuid.uuid4().hex}.npz")
-    try:
-        cap.save(tmp)
-        os.replace(tmp, npz)
-    except BaseException:
+    if storage_format == "npz":
+        tmp = npz.with_name(f"{TMP_PREFIX}{uuid.uuid4().hex}.npz")
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            cap.save(tmp)
+            os.replace(tmp, npz)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    else:
+        save_capture_data(cap, npz, fmt=storage_format)
 
 
 class Library:
     def __init__(self, captures_dir: Path):
         self.dir = Path(captures_dir)
         self._lock = threading.RLock()
-        self._saving: set[Path] = set()         # npz files this library is writing: not listed yet
-        self._bare: dict[Path, tuple] = {}      # npz without sidecar -> (file version, record)
+        self._saving: set[Path] = set()         # capture data files this library is writing: not listed yet
+        self._bare: dict[Path, tuple] = {}      # data file without sidecar -> (file version, record)
 
     def save_capture(self, cap: Capture, *, name: str, notes: str = "", settings: dict[str, str],
                      client: str = "MetriDeck", group: dict | None = None,
                      math: list[dict] | None = None,
-                     captures_dir: Path | None = None) -> CaptureRecord:
+                     captures_dir: Path | None = None,
+                     storage_format: str = "auto") -> CaptureRecord:
         """Writes the record, with `group` if it is one instrument's part of a Capture all: the id of the
         bench run, when it started and which instruments were in it. A log groups the waveforms it saved the
         same way, and adds the CSV it wrote them beside, so the Library can say which log a capture came from
@@ -493,28 +542,38 @@ class Library:
         record is never rewritten to say what happened to the others."""
         target_dir = self.dir if captures_dir is None else Path(captures_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
+        equal_lengths = len({len(tr.volts) for tr in cap.traces.values()}) <= 1
+        actual_fmt, fmt_notice = resolve_storage_format(
+            storage_format, cap.points, equal_lengths=equal_lengths
+        )
+        ext = format_extension(actual_fmt)
         stem = f"{cap.timestamp:%Y-%m-%d_%H%M%S}_{safe_name(name)}"
-        npz, n = target_dir / f"{stem}.npz", 1
-        while True:                         # reserve the name atomically: concurrent saves never overwrite
-            if not npz.with_suffix(".json").exists():
+        npz, n = target_dir / f"{stem}{ext}", 1
+        while True:                         # reserve the stem atomically: no sibling data file or sidecar may share it (H1)
+            siblings_free = not npz.with_suffix(".json").exists() and not any(
+                npz.with_suffix(sfx).exists() for sfx in CAPTURE_SUFFIXES if sfx != ext
+            )
+            if siblings_free:
                 try:
                     with open(npz, "xb"):
                         break
                 except FileExistsError:
                     pass
             n += 1
-            npz = target_dir / f"{stem}_{n}.npz"
+            npz = target_dir / f"{stem}_{n}{ext}"
         with self._lock:
             self._saving.add(npz)
         published = False
         try:
             with record_lock(npz.with_suffix(".json")):
-                _write_capture(cap, npz)       # the data first: a failed sidecar leaves a listable capture
+                _write_capture(cap, npz, storage_format=actual_fmt)  # data first: failed sidecar stays listable
                 published = True
                 rec = CaptureRecord(npz, name, notes, cap.timestamp, cap.points, sorted(cap.traces),
                                     dict(settings), client, [],
                                     group=dict(group) if group is not None else None,
+                                    warning=fmt_notice,
                                     math=to_json(parse_defs(math or [])),
+                                    storage_format=actual_fmt,
                                     _file_version=_file_version(npz))
                 try:
                     _write_sidecar(rec)
@@ -600,9 +659,11 @@ class Library:
             return []
         with self._lock:
             saving = set(self._saving)
-        recs = [_record_for(p, self._bare) for p in self.dir.glob("*.npz")
-                if p not in saving and p.is_file() and not _reserved(p)
-                and not p.name.startswith(TMP_PREFIX)]
+        candidates = [
+            p for suffix in CAPTURE_SUFFIXES for p in self.dir.glob(f"*{suffix}")
+            if p not in saving and p.is_file() and not _reserved(p) and not p.name.startswith(TMP_PREFIX)
+        ]
+        recs = [_record_for(p, self._bare) for p in candidates]
         recs.sort(key=lambda r: (r.created_epoch_seconds, r.npz.name), reverse=True)
         return recs
 
@@ -730,7 +791,9 @@ class Library:
             _check_current(rec)
             if _reserved(rec.npz):
                 raise OSError(f"{rec.npz.name} is an empty capture. If it is still saving, wait and try again.")
-            paths = [rec.npz] + ([rec.sidecar] if rec.sidecar.exists() else [])
+            paths = [rec.npz]
+            if rec.sidecar.exists() and _sidecar_belongs_to(rec.sidecar, rec.npz):
+                paths.append(rec.sidecar)
             trash.to_recycle_bin(paths)
 
     # ---- OpenLCR sweeps, batches, screenshots, and group queries ----------------------------------

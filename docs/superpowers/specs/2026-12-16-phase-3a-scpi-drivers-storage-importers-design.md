@@ -191,9 +191,9 @@ Pure-Python parsers returning a standard `Capture` + extracted `settings` dict (
 | Format | Module | Supported Dialects |
 | --- | --- | --- |
 | **CSV** (`csv`) | `csv_import.py` | Auto-detects **Rigol** (`X,CH1,CH2,Start,Increment`), **Siglent** (`Second,Volt` + header block), **Tektronix** (`Record Length` / `Sample Interval` / `Horizontal Units` preamble), and generic `time_s,volts` (including MetriDeck's own CSV exports). |
-| **Rigol `.wfm`** (`rigol-wfm`) | `rigol_wfm.py` | Pure-Python binary struct reader for Rigol `DS1000Z` (`.wfm` v1) and `DHO800/900` binary captures. |
-| **Tektronix `.wfm`** (`tek-wfm`) | `tek_wfm.py` | Pure-Python reader for Tektronix `WFM#003` (MSO/DPO/TBS/2/3/4/5/6 series) static + curve buffer headers. |
-| **Siglent `.bin`** (`siglent-bin`) | `siglent_bin.py` | Pure-Python reader for Siglent binary waveform exports (v1.0 / v2.0 / v4.0 header layout). |
+| **Rigol `RG01` `.bin`** (`rigol-wfm`) | `rigol_wfm.py` | Pure-Python binary struct reader for Rigol `RG01` `.bin` captures (`DHO800/900/1000/4000`, `MSO5000`). Rigol `DS1000Z` `.wfm` (`01 FF FF FF`) is explicitly rejected and deferred pending hardware-exported fixtures. |
+| **Tektronix `.wfm`** (`tek-wfm`) | `tek_wfm.py` | Pure-Python reader for Tektronix `WFM#003` (MSO/DPO/TBS/2/3/4/5/6 series) static + curve buffer headers. Legacy `:WFM#001`/`:WFM#002` files are explicitly rejected. |
+| **Siglent `WAVEDESC`** (`siglent-bin`) | `siglent_bin.py` | Pure-Python reader for Siglent raw `WAVEDESC` (`.bin` / `.trc`) waveform captures. Siglent USB `.bin` v1.0 / v2.0 / v4.0 container formats are explicitly rejected and deferred pending hardware-exported fixtures. |
 
 - **Unified Entry Points:**
   - **Python API:** `metrideck.import_capture(path, *, format="auto") -> ImportedCapture(capture, settings, format)`

@@ -293,21 +293,41 @@ def _scope_capture_variant(
     *,
     csv_path=None,
     npz_path=None,
+    out_path=None,
+    storage_format="auto",
     plot_path=None,
     wait=5.0,
     points=None,
     **_extra,
 ):
+    from .storage import resolve_storage_format, save_capture_data
+
     del wait
+    data_target = out_path or npz_path
+    use_fmt = "npz" if (npz_path and not out_path and storage_format == "auto") else storage_format
+    # Pre-flight format validation BEFORE opening/capturing from scope (M2)
+    if data_target:
+        try:
+            resolve_storage_format(use_fmt, points or 0, path_hint=data_target)
+        except (ImportError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
     drv = _open_lan_scope(ctx, instrument)
     try:
         cap = drv.capture(depth=points)
     finally:
         drv.close()
+    saved_path: str | None = None
+    actual_fmt: str | None = None
+    notice: str | None = None
+    if data_target:
+        try:
+            saved_p, actual_fmt, notice = save_capture_data(cap, data_target, fmt=use_fmt)
+        except (ImportError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        saved_path = str(saved_p)
     if csv_path:
         cap.to_csv(csv_path)
-    if npz_path:
-        cap.save(npz_path)
     if plot_path:
         cap.plot(plot_path)
     summary = {
@@ -317,8 +337,18 @@ def _scope_capture_variant(
         "points": cap.points,
         "srate": next(iter(cap.traces.values())).srate if cap.traces else 0.0,
     }
+    if saved_path:
+        summary["saved"] = saved_path
+        summary["storage_format"] = actual_fmt
+    if notice:
+        summary["notice"] = notice
     ch_txt = ", ".join(f"CH{c}" for c in summary["channels"])
-    _emit(ctx, summary, f"captured {instrument.id} ({ch_txt}): {cap.points} pts @ {format_eng(summary['srate'], 'Sa/s')}")
+    text = f"captured {instrument.id} ({ch_txt}): {cap.points} pts @ {format_eng(summary['srate'], 'Sa/s')}"
+    if saved_path:
+        text += f"\n  saved {saved_path} ({actual_fmt})"
+    if notice:
+        text += f"\n  note: {notice}"
+    _emit(ctx, summary, text)
 
 
 def _scope_measure_variant(
@@ -353,4 +383,96 @@ SCPI_SCOPE_VARIANTS = {
 }
 
 
-__all__ = ["all_models", "drivers", "meter", "psu"]
+@click.command("import")
+@click.argument("file", type=click.Path(exists=True, dir_okay=False))
+@click.option("--name", default=None, help="Capture name in the Library (defaults to file stem).")
+@click.option("--notes", default="", help="Notes saved to the Library sidecar.")
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["auto", "csv", "rigol-wfm", "tek-wfm", "siglent-bin"], case_sensitive=False),
+    default="auto",
+    show_default=True,
+    help="Input waveform format (auto-detected from magic bytes / extension).",
+)
+@click.option(
+    "--storage",
+    "storage_format",
+    type=click.Choice(["auto", "npz", "parquet", "hdf5"], case_sensitive=False),
+    default="auto",
+    show_default=True,
+    help="Storage backend used when saving into the Library.",
+)
+@click.option(
+    "--captures-dir",
+    type=click.Path(file_okay=False),
+    default=None,
+    help="Override the Library captures folder.",
+)
+@click.pass_context
+def import_cmd(
+    ctx: click.Context,
+    file: str,
+    name: str | None,
+    notes: str,
+    fmt: str,
+    storage_format: str,
+    captures_dir: str | None,
+) -> None:
+    """Import an external oscilloscope capture (.csv, .wfm, .bin) into the MetriDeck Library."""
+    from pathlib import Path
+
+    from .desk.config import DeskConfig
+    from .desk.library import Library
+    from .importers import ImportFormatError, import_capture
+
+    src = Path(file)
+    try:
+        imported = import_capture(src, format=fmt)
+    except (ImportFormatError, OSError, ValueError) as exc:
+        click.echo(f"error: {exc}", err=True)
+        ctx.exit(2)
+        return
+
+    lib_dir = Path(captures_dir) if captures_dir else Path(DeskConfig.load().captures_dir)
+    lib = Library(lib_dir)
+    try:
+        rec = lib.save_capture(
+            imported.capture,
+            name=name or src.stem,
+            notes=notes,
+            settings=imported.settings,
+            client="metrideck import",
+            storage_format=storage_format,
+        )
+    except (ImportError, ValueError, OSError) as exc:
+        click.echo(f"error: {exc}", err=True)
+        ctx.exit(2)
+        return
+
+    first_tr = next(iter(imported.capture.traces.values()), None)
+    srate = first_tr.srate if first_tr is not None else 0.0
+    payload = {
+        "saved": str(rec.data_file),
+        "sidecar": str(rec.sidecar),
+        "name": rec.name,
+        "format": imported.format,
+        "storage_format": rec.storage_format,
+        "channels": rec.channels,
+        "points": rec.points,
+        "srate": srate,
+        "settings": imported.settings,
+    }
+    if rec.warning:
+        payload["warning"] = rec.warning
+    ch_txt = ", ".join(f"CH{c}" for c in rec.channels)
+    lines = [
+        f"imported {src.name} ({imported.format}) -> {rec.data_file}",
+        f"  {ch_txt}: {rec.points} pts @ {format_eng(srate, 'Sa/s')} [{rec.storage_format}]",
+    ]
+    if rec.warning:
+        lines.append(f"  warning: {rec.warning}")
+    _emit(ctx, payload, "\n".join(lines))
+
+
+__all__ = ["SCPI_SCOPE_VARIANTS", "all_models", "drivers", "import_cmd", "meter", "psu"]

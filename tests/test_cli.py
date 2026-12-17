@@ -206,6 +206,7 @@ EXPECTED_ROOT_COMMANDS = (
     "fluke",
     "gen",
     "get",
+    "import",
     "info",
     "instruments",
     "lcr",

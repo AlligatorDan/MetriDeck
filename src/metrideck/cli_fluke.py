@@ -1666,18 +1666,45 @@ def _capture_inputs(meter: Fluke123) -> Capture:
 
 
 @fluke_variant("capture")
-def _instrument_capture(ctx: click.Context, config: InstrumentConfig, csv_path, npz_path, plot_path, wait, points):
+def _instrument_capture(
+    ctx: click.Context,
+    config: InstrumentConfig,
+    csv_path,
+    npz_path,
+    plot_path,
+    wait,
+    points,
+    out_path=None,
+    storage_format="auto",
+):
+    from .storage import resolve_storage_format, save_capture_data
+
     defaults = {param.name: param.get_default(ctx) for param in ctx.command.params}
     _refuse_options(ctx, {"--points": points != defaults["points"], "--wait": wait != defaults["wait"]})
-    _check_capture_outputs({"npz_path": npz_path, "csv_path": csv_path})
+    data_target = out_path or npz_path
+    use_fmt = "npz" if (npz_path and not out_path and storage_format == "auto") else storage_format
+    _check_capture_outputs({"npz_path": data_target, "csv_path": csv_path})
+    # Pre-flight format validation BEFORE opening the meter (M2)
+    if data_target:
+        try:
+            resolve_storage_format(use_fmt, 0, path_hint=data_target)
+        except (ImportError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
     with _open_instrument(ctx, config) as meter:
         _note_held(meter)
         captured = _capture_inputs(meter)
     saved = {}
-    if npz_path:
-        npz_path = _npz_name(npz_path)
-        captured.save(npz_path)                     # the npz first: it is never lost to a later error
-        saved["npz"] = npz_path
+    if data_target:
+        if npz_path and not out_path and storage_format == "auto":
+            npz_path = _npz_name(npz_path)
+            captured.save(npz_path)                     # the npz first: it is never lost to a later error
+            saved["npz"] = npz_path
+        else:
+            try:
+                saved_p, _fmt, _notice = save_capture_data(captured, data_target, fmt=use_fmt)
+            except (ImportError, ValueError) as exc:
+                raise click.ClickException(str(exc)) from exc
+            saved["npz" if (npz_path and _fmt == "npz") else "saved"] = str(saved_p)
     if plot_path:
         captured.plot(plot_path)
         saved["plot"] = plot_path

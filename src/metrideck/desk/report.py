@@ -39,6 +39,7 @@ SECTIONS: dict[str, tuple[str, bool]] = {
 }
 
 _CHUNK = 100_000
+DEEP_CSV_LIMIT = 500_000        # omit huge raw CSV dumps for deep (>500k pt) captures; link full-res file instead
 _CHART_ROWS = 13                # 13 rows of 15 pt = a 260 px chart
 # The Summary sheet prints at a fixed 90 % (Excel ignores manual page breaks under "fit to page") with every row
 # 15 pt high (set, not left to the printer: 13.5 pt printed). An A4 landscape page then holds 37 rows below the
@@ -615,10 +616,12 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             row += 1
         row += 1
     csv_names: list[str] = []
-    for ch in keys:
-        name = f"{stem}_{_tag(ch)}.csv"
-        write_trace_csv(folder / name, traces[ch])
-        csv_names.append(name)
+    omitted_deep_csv = rec.points > DEEP_CSV_LIMIT
+    if not omitted_deep_csv:
+        for ch in keys:
+            name = f"{stem}_{_tag(ch)}.csv"
+            write_trace_csv(folder / name, traces[ch])
+            csv_names.append(name)
     x_title = f"Time ({t_unit}, 0 = trigger)"
     thinned = {ch: thin_minmax(tr.time_from_trigger, tr.volts) for ch, tr in traces.items()}
     if sections["waveform_chart"]:
@@ -736,9 +739,17 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             row += 1
     if sections["links"]:
         names = csv_names + [rec.npz.name]
-        book.keep(row, 2 + len(names))
+        book.keep(row, 2 + len(names) + (1 if omitted_deep_csv else 0))
         ws.write(row, 0, "Data files", book.h)
         row += 1
+        if omitted_deep_csv:
+            ws.write_string(
+                row,
+                0,
+                f"Raw CSV omitted ({qty.points(rec.points)} points > {qty.points(DEEP_CSV_LIMIT)}); "
+                "full-resolution data is linked below.",
+            )
+            row += 1
         for name in names:
             _link(book, row, name)
             row += 1

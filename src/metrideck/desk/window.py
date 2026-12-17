@@ -442,6 +442,7 @@ class MainWindow(QMainWindow):
         bar = self.menuBar()
         file = bar.addMenu("&File")
         self._act(file, "&Open capture…", self.library_tab._on_open, "Ctrl+O")
+        self._act(file, "&Import capture…", self.library_tab._on_import, "Ctrl+I")
         self._act(file, "&Export report", self._export, "Ctrl+E")
         file.addSeparator()
         self._act(file, "&Quit", self.close, "Ctrl+Q")

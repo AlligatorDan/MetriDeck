@@ -16,6 +16,7 @@ import contextlib
 import functools
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -27,7 +28,7 @@ from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
 from .cli_lcr import lcr
-from .cli_scpi import SCPI_SCOPE_VARIANTS, drivers, meter, psu
+from .cli_scpi import SCPI_SCOPE_VARIANTS, drivers, import_cmd, meter, psu
 from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, OpenLcrSource,
                       ReadingRef, ScpiProfileSource, ScpiScopeSource, TriggerRule, Waveform, export_log_parquet,
                       header_units, parquet_available)
@@ -157,13 +158,40 @@ def _open(ctx: click.Context) -> Scope:
 
 
 def _refuse_big_csv(fn):
-    """Refuse --csv for captures over Capture.CSV_MAX_ROWS before the scope is opened."""
+    """Validate capture output flags (--csv limit, --out/--npz conflict, --format pre-flight, same-file collision)
+    before opening any hardware."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        from .storage import CAPTURE_SUFFIXES, format_extension, resolve_storage_format
+
         pts = kwargs.get("points")
-        if kwargs.get("csv_path") and pts and pts > Capture.CSV_MAX_ROWS:
+        csv_path = kwargs.get("csv_path")
+        npz_path = kwargs.get("npz_path")
+        out_path = kwargs.get("out_path")
+        storage_format = kwargs.get("storage_format", "auto")
+
+        if out_path and npz_path:
+            raise click.UsageError("pass either --out or --npz, not both")
+        if csv_path and pts and pts > Capture.CSV_MAX_ROWS:
             raise click.BadParameter(f"{pts} rows is too many for a CSV (limit {Capture.CSV_MAX_ROWS}); "
-                                     "save the capture with --npz instead", param_hint="--csv")
+                                     "save the capture with --out / --npz instead", param_hint="--csv")
+        data_target = out_path or npz_path
+        if data_target:
+            use_fmt = "npz" if (npz_path and not out_path and storage_format == "auto") else storage_format
+            try:
+                actual_fmt, _ = resolve_storage_format(use_fmt, pts or 0, path_hint=data_target)
+            except (ImportError, ValueError) as exc:
+                raise click.ClickException(str(exc)) from exc
+            if csv_path:
+                target = Path(data_target)
+                want_ext = format_extension(actual_fmt)
+                if target.suffix.lower() != want_ext:
+                    if target.suffix.lower() in CAPTURE_SUFFIXES or not target.suffix:
+                        target = target.with_suffix(want_ext)
+                    else:
+                        target = target.with_name(target.name + want_ext)
+                if os.path.normcase(os.path.abspath(str(target))) == os.path.normcase(os.path.abspath(str(csv_path))):
+                    raise click.UsageError(f"--out/--npz and --csv name the same file ({target})")
         return fn(*args, **kwargs)
     return wrapper
 
@@ -594,18 +622,45 @@ measure.help = (measure.help or "") + "\n\n" + _ITEM_HELP
 
 @main.command()
 @click.option("--csv", "csv_path", type=click.Path(dir_okay=False), help="Save samples as CSV.")
-@click.option("--npz", "npz_path", type=click.Path(dir_okay=False), help="Save capture as NumPy .npz.")
+@click.option("--npz", "npz_path", type=click.Path(dir_okay=False), help="Save capture as NumPy .npz (or --format).")
+@click.option("--out", "out_path", type=click.Path(dir_okay=False), help="Save capture using --format (auto/npz/parquet/hdf5).")
+@click.option(
+    "--format",
+    "storage_format",
+    type=click.Choice(["auto", "npz", "parquet", "hdf5"], case_sensitive=False),
+    default="auto",
+    show_default=True,
+    help="Storage format for --out / --npz (auto uses .npz <= 1M pts, parquet/hdf5 above).",
+)
 @click.option("--plot", "plot_path", type=click.Path(dir_okay=False), help="Save a PNG plot (needs matplotlib).")
 @click.option("--wait", default=5.0, show_default=True, help="Seconds to wait for a trigger.")
 @click.option("--points", default=None, callback=lambda c, p, v: _points(v),
               help="Samples per channel: 4k (default), 40k, 400k, 4M, 8M (one channel). Deep reads are slow.")
 @_refuse_big_csv
 @command
-def capture(ctx, scope: Scope, csv_path, npz_path, plot_path, wait, points):
+def capture(ctx, scope: Scope, csv_path, npz_path, out_path, storage_format, plot_path, wait, points):
     """Capture all enabled channels, or read the frozen frame if stopped."""
+    from .storage import resolve_storage_format, save_capture_data
+
+    data_target = out_path or npz_path
+    use_fmt = "npz" if (npz_path and not out_path and storage_format == "auto") else storage_format
+    # Pre-flight format validation BEFORE running a slow deep capture (M2)
+    if data_target:
+        try:
+            resolve_storage_format(use_fmt, points or 0, path_hint=data_target)
+        except (ImportError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
     cap = _live_capture(ctx, scope, points, wait)
-    if npz_path:
-        cap.save(npz_path)                      # the npz first: a slow deep read is never lost to a CSV error
+    saved_data_path: str | None = None
+    saved_fmt: str | None = None
+    fmt_notice: str | None = None
+    if data_target:
+        try:
+            saved_p, saved_fmt, fmt_notice = save_capture_data(cap, data_target, fmt=use_fmt)
+        except (ImportError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        saved_data_path = str(saved_p)
     if plot_path:
         cap.plot(plot_path)
     if csv_path:
@@ -623,7 +678,14 @@ def capture(ctx, scope: Scope, csv_path, npz_path, plot_path, wait, points):
         data["channels"][f"ch{ch}"] = info
         lines.append(f"  CH{ch}: freq {_fmt_value('freq', info['freq'])}, vpp {format_eng(info['vpp'], 'V')}, "
                      f"{info['points']} pts @ {format_eng(tr.srate, 'Sa/s')}")
-    for label, p in (("csv", csv_path), ("npz", npz_path), ("plot", plot_path)):
+    if saved_data_path:
+        data["npz" if (npz_path and saved_fmt == "npz") else "saved"] = saved_data_path
+        data["storage_format"] = saved_fmt
+        lines.append(f"  saved {saved_data_path}")
+    if fmt_notice:
+        data["notice"] = fmt_notice
+        lines.append(f"  note: {fmt_notice}")
+    for label, p in (("csv", csv_path), ("plot", plot_path)):
         if p:
             data[label] = p
             lines.append(f"  saved {p}")
@@ -675,7 +737,7 @@ def _source_options(fn):
     """--points / --from / --wait for the analysis commands."""
     fn = click.option("--wait", default=5.0, show_default=True, help="Seconds to wait for a trigger.")(fn)
     fn = click.option("--from", "from_path", type=click.Path(dir_okay=False),
-                      help="Analyse a saved capture (.npz) instead of capturing; the scope is not opened.")(fn)
+                      help="Analyse a saved capture (.npz, .parquet, .h5) instead of capturing; the scope is not opened.")(fn)
     fn = click.option("--points", default=None, callback=lambda c, p, v: _points(v),
                       help="Samples per channel to capture: 4k (default), 40k, 400k, 4M, 8M.")(fn)
     return fn
@@ -685,7 +747,9 @@ def _trace(ctx, get_scope, channel, points, from_path, wait):
     if from_path:
         if points is not None:
             raise ValueError("--points and --from don't go together")
-        return Capture.load(from_path).channel(channel)
+        from .storage import load_capture_data
+
+        return load_capture_data(from_path).channel(channel)
     scope = get_scope()
     if not scope._is_live():
         raise DsoError("scope is stopped (Run/Stop): analysis needs live data - start it with "
@@ -1453,6 +1517,7 @@ main.add_command(lcr)                            # FNIRSI LC1020E (OpenLCR): met
 main.add_command(drivers)                        # YAML profiles & metrideck.drivers plugins
 main.add_command(meter)                          # Generic SCPI ScalarMeter CLI
 main.add_command(psu)                            # Generic SCPI PowerStimulus CLI
+main.add_command(import_cmd, name="import")      # External waveform importer (.csv/.wfm/.bin)
 
 
 if __name__ == "__main__":
