@@ -140,6 +140,7 @@ def test_resolve_storage_format_auto_and_missing_optional_fallbacks(monkeypatch)
 
 def test_auto_unequal_lengths_fallback_explicit_suffix_and_stem_collision_h1_m1_l1(tmp_path, monkeypatch):
     """H1, M1, L1: stem collision prevention, sidecar data_file check, unequal-length fallback, explicit suffix."""
+    pytest.importorskip("pyarrow")
     # M1: >1M pts with unequal channel lengths must fall back from Parquet to npz (when h5py absent) instead of crashing
     monkeypatch.setattr("metrideck.storage.capture_store.has_parquet", lambda: True)
     monkeypatch.setattr("metrideck.storage.capture_store.has_hdf5", lambda: False)
@@ -243,6 +244,8 @@ def test_real_h5py_roundtrip_if_installed(tmp_path):
 
 @pytest.mark.parametrize("fmt", ["npz", "parquet"])
 def test_capture_store_roundtrip_4ch_envelope_and_slice(tmp_path, fmt):
+    if fmt == "parquet":
+        pytest.importorskip("pyarrow")
     cap = _sample_capture(n=4000, channels=(1, 2, 3, 4), with_envelope=True)
     store = CaptureStore()
     saved, actual, notice = store.save(cap, tmp_path / "demo", fmt=fmt)
@@ -290,6 +293,7 @@ def test_capture_store_hdf5_roundtrip_and_slice_on_read(tmp_path, monkeypatch):
 
 def test_parquet_8m_point_deep_capture_slice_and_fingerprint(tmp_path):
     """Spec §6 exit criterion: 8M-point Parquet capture round-trips cleanly with fast slice-on-read & fingerprint."""
+    pytest.importorskip("pyarrow")
     n = 8_000_000
     # float32 keeps test RAM small (~32 MB) while exercising 32 row groups (250k rows each)
     volts = np.linspace(-2.0, 2.0, n, dtype=np.float32)
@@ -314,6 +318,7 @@ def test_parquet_8m_point_deep_capture_slice_and_fingerprint(tmp_path):
 # ---- Library + Deep-Capture Report integration ---------------------------------------------------
 
 def test_library_parquet_and_hdf5_listing_sidecar_fingerprint_and_deep_report(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
     _install_fake_h5py(monkeypatch)
     lib = Library(tmp_path / "lib")
 

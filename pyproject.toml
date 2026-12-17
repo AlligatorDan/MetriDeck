@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metrideck"
-version = "0.2.1"
+version = "0.3.0"
 description = "Open-source Python bench automation suite for oscilloscopes, Fluke ScopeMeters, LCR meters, SCPI instrumentation, auxiliary fixture I/O, and automated hardware test workflows."
 readme = "README.md"
 license = "MIT"

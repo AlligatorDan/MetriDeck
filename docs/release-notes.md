@@ -1,5 +1,46 @@
 # MetriDeck release notes
 
+## v0.3.0 — Multi-vendor SCPI drivers, LAN oscilloscopes, pluggable storage & external capture importers
+
+Phase 3A of the [roadmap](metrideck-strategic-roadmap.md) (P3.1–P3.3), built on `v0.2.1`. All new instrument drivers, storage backends, and waveform importers are headless-first (zero `PySide6` imports) and work across the CLI, Python API, `pytest`, `--fake` simulators, and Desk UI.
+
+### New
+
+**SCPI driver foundation & declarative YAML profiles (`P3.1`)**
+
+- Added pure-Python `TcpSocketTransport` (port 5025 / LXI raw sockets), `SerialScpiTransport`, and optional NI-VISA backend fallback alongside `pyvisa-py`.
+- Added formal capability protocols (`WaveformSource`, `ScalarMeter`, `LcrSweeper`, `SignalGenerator`, `PowerStimulus`, `ElectronicLoad`) and `metrideck.drivers` entry-point plugin discovery integrated into `service/slots.py` and `instruments/registry.py`.
+- Added declarative YAML SCPI profile loader (`scpi_profile.py`) supporting command settling/pacing delays, response regex/unit parsing, quirk scale transforms, and safe-state `preserved()` rollbacks.
+- Bundled 5 SCPI profiles (labelled protocol-compatible with `--fake` simulators):
+  - **Bench DMMs:** OWON XDM1041 (USB-serial + `FREQ` quirk scale transform) and Siglent SDM3045X (LAN).
+  - **Programmable DC Supplies:** OWON SPE6103 (USB-serial) and Siglent SPD3303X-E (LAN + 300 ms command settling delay).
+  - **Electronic Load:** Siglent SDL1020X-E (LAN).
+- New headless CLI groups: `metrideck drivers list`, `metrideck meter read|watch`, and `metrideck psu status|set|on|off|safe`.
+- Integrated SCPI meters into the Desk **Meters** watch deck and **+ Add instrument…** dialog (LAN `host:port` and serial endpoints).
+
+**Zero-driver LAN/TCP oscilloscopes (`P3.2`)**
+
+- Added pure-TCP SCPI oscilloscope drivers for **Siglent HD** (`SDS802X HD` / `SDS804X HD`, sharing SCPI dialect across `SDS1000X HD` / `SDS3000X HD` / `SDS7000A`, using `WAVEDESC` + chunked `:WAV:DATA?` + `:WAV:INT` thinning) and **Rigol DHO** (`DHO802` / `DHO804` / `DHO900`, IEEE 488.2 block reads with STOP-and-restore full-record capture), plus deterministic TCP loopback simulators (`FakeSiglentHD`, `FakeRigolDHO`).
+- Added shared `ScpiScopePanel` in **Waveforms** and integrated LAN scopes into **All instruments** (`BenchView`), **Capture all**, and `metrideck -i <scope> capture|measure`.
+
+**Pluggable large-capture storage (`P3.3`)**
+
+- Added `CaptureStore` (`save_capture_data`, `load_capture_data`, `inspect_capture_metadata`) supporting **NPZ** (default `<= 1M` pts), **Parquet** (`pip install "metrideck[parquet]"`, ZSTD compression, 250k row groups), and **HDF5** (`pip install "metrideck[hdf5]"`, chunked gzip datasets).
+- Supports atomic writes, slice-on-read (`start`/`stop`), header-only Library metadata inspection, consistent fingerprints across all three formats, and automatic `auto` dispatch above 1M points with graceful fallback when optional packages are absent or channel lengths differ.
+- Extended `Library`, `CaptureRecord`, `metrideck capture --out --format auto|npz|parquet|hdf5`, and `metrideck find|stats|spectrum --from` across `.npz`, `.parquet`, `.pq`, `.h5`, and `.hdf5`.
+- Excel **Report** builder caps raw per-channel CSV exports at `500k` points (`DEEP_CSV_LIMIT`), linking the full-resolution Parquet/HDF5 capture instead of blowing up RAM/disk.
+
+**External capture importers (`P3.3`)**
+
+- Added headless pure-Python importers (`metrideck.import_capture` / `metrideck import <file>` / Desk **Library → Import…** and **File → Import capture…**, `Ctrl+I`):
+  - **CSV (`csv`):** Auto-detects Rigol (`X,CH1,CH2,Start,Increment`), Siglent (`Second,Volt` + header block), Tektronix (5-column inline & header preamble), European semicolon/decimal-comma CSVs, and generic / MetriDeck CSV exports.
+  - **Rigol `RG01` `.bin` (`rigol-wfm`):** Published 16B + 140B + 16B + float32 layout (`DHO800/900/1000/4000`, `MSO5000`).
+  - **Tektronix `.wfm` (`tek-wfm`):** `:WFM#003` (077-0220-xx) little/big-endian int/float payloads with label channel detection and precharge/postcharge curve offsets.
+  - **Siglent `WAVEDESC` (`siglent-bin`):** Raw `WAVEDESC` `.bin` / `.trc` captures preserving `wave_source`, probe attenuation, offset, and sparsing.
+  - Legacy Tektronix `:WFM#001`/`:WFM#002`, Rigol DS1000Z `.wfm`, and Siglent USB `.bin` v1/v2/v4 containers are explicitly rejected with actionable errors (exit code `2`) rather than guessed.
+
+---
+
 ## v0.2.1 — Meter workspace, Fluke 190-202, OpenLCR & Waveforms redesign
 
 Phase 2 of the [roadmap](metrideck-strategic-roadmap.md) (P2.1–P2.4), built on `v0.2.0`, plus full hardware-verified Fluke 190-202 (`V11.46`) integration and the Scope-First Canvas Waveforms redesign. The layout follows [ADR 001](adr/001-meter-workspace.md): **Waveforms** holds the bench oscilloscopes, **Meters** holds the Fluke ScopeMeters and the OpenLCR, and both feed the shared Log, Analyse, Library and Report tabs.

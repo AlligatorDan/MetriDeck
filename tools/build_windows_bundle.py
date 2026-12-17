@@ -122,6 +122,11 @@ HIDDEN_IMPORTS = (
     "metrideck.instruments.fluke.sim123",
     "metrideck.instruments.fluke.sim190",
     "metrideck.instruments.fluke.sim199c",
+    "metrideck.drivers",
+    "metrideck.instruments.scpi_scopes",
+    "metrideck.storage",
+    "metrideck.importers",
+    "yaml",
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",
@@ -228,6 +233,7 @@ def _render_spec(repo_root: Path, entry_script: Path, bundle_name: str) -> str:
     icon_path = src_dir / "metrideck" / "desk" / "metrideck.ico"
     help_path = src_dir / "metrideck" / "desk" / "help.html"
     sim_data_dir = src_dir / "metrideck" / "instruments" / "fluke" / "sim_data"
+    profiles_dir = src_dir / "metrideck" / "drivers" / "profiles"
 
     return f"""# -*- mode: python ; coding: utf-8 -*-
 from importlib.metadata import PackageNotFoundError
@@ -237,6 +243,7 @@ datas = [
     ({str(icon_path)!r}, "metrideck/desk"),
     ({str(help_path)!r}, "metrideck/desk"),
     ({str(sim_data_dir)!r}, "metrideck/instruments/fluke/sim_data"),
+    ({str(profiles_dir)!r}, "metrideck/drivers/profiles"),
 ]
 datas += collect_data_files("libusb_package")
 try:

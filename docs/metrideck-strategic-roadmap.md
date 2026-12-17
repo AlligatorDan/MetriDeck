@@ -1,7 +1,7 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
-> **Current Baseline:** `v0.2.1` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, and `[parquet]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Current Baseline:** `v0.3.0` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
 > **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR`) on Windows 11 (x64).
 
 ---
@@ -161,7 +161,8 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 3A: Multi-Vendor SCPI Drivers, Storage & Importers (`v0.3.0`) — 🔜 Next Up
+### Phase 3A: Multi-Vendor SCPI Drivers, Storage & Importers (`v0.3.0`) — ✅ Completed
+**Status:** Complete on `main` (`cc18eb1`, `eb16426`, `4d60f69`). Implemented the SCPI driver & YAML profile foundation (OWON XDM1041, Siglent SDM3045X, OWON SPE6103, Siglent SPD3303X-E, Siglent SDL1020X-E), zero-driver LAN/TCP Siglent HD & Rigol DHO oscilloscope drivers with Desk Waveforms & BenchView integration, pluggable NPZ/Parquet/HDF5 `CaptureStore` with slice-on-read, and headless external capture importers (CSV dialects, Rigol `RG01` `.bin`, Tektronix `WFM#003`, Siglent raw `WAVEDESC`; legacy Rigol DS1000Z `.wfm` and Siglent USB `.bin` v1/v2/v4 explicitly rejected pending hardware fixtures). See [`docs/release-notes.md`](release-notes.md) for full details.
 **Objective:** Eliminate single-scope + Zadig WinUSB lock-in, extend the existing multi-instrument service (`service/slots.py`) to mainstream SCPI instruments, and unlock large captures and external waveform evaluation.
 
 * **[P3.1] Plugin & Declarative Profile Driver Layer**
@@ -184,7 +185,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 3B: MCU/Pi-First Auxiliary Bench I/O (`v0.3.5`)
+### Phase 3B: MCU/Pi-First Auxiliary Bench I/O (`v0.3.5`) — 🔜 Next Up
 **Objective:** Introduce a flexible MCU/Pi-first auxiliary I/O layer for relays, probes, fans, and interlocks managed cleanly by the multi-instrument service.
 
 * **[P3.4] Flexible Auxiliary Bench I/O (Arduino, ESP32, Raspberry Pi & Pluggable Backends)**

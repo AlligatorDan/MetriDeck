@@ -26,6 +26,7 @@ def test_headless_storage_and_importers_never_load_pyside6():
 
 
 def test_cli_import_all_formats_and_error_exit_code_2(tmp_path):
+    pytest.importorskip("pyarrow")
     runner = CliRunner()
     lib_dir = tmp_path / "lib"
 
@@ -88,6 +89,7 @@ def test_cli_import_all_formats_and_error_exit_code_2(tmp_path):
 
 
 def test_cli_capture_format_parquet_and_preflight_validation_m2(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
     runner = CliRunner()
 
     # Hantek fake capture -> parquet
