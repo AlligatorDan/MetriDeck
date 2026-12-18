@@ -1,7 +1,7 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
-> **Current Baseline:** `v0.3.0` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Current Baseline:** `v0.3.1` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
 > **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR`) on Windows 11 (x64).
 
 ---

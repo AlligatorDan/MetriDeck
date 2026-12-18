@@ -9,7 +9,7 @@
 
 ![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Import & Library -> Find 10 us Glitch -> Export Excel Report](docs/images/metrideck-demo-walkthrough.gif)
 
-- **Latest release:** `v0.3.0` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
+- **Latest release:** `v0.3.1` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
 - **Links:** [Release notes](docs/release-notes.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [ADR 001: Meter Workspace](docs/adr/001-meter-workspace.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
 
 ---
@@ -152,7 +152,7 @@ See the complete **[Writing Instrument Drivers & Plugins Guide](docs/guides/writ
 | **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, capture depth & replay, simulated 4-ch 190, OpenLCR sweeps & batches |
 | **[Logging, Storage & Importers](docs/guides/logging-storage-and-importers.md)** | `metrideck log`, correlation triggers, TrendPlot `--log`, NPZ/Parquet/HDF5 storage, third-party importers |
 | **[Service, Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)** | Background service locks, Hantek WinUSB install & rollback, failure recovery, uninstall, firmware quirks |
-| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.3.0`, `v0.2.1`, and `v0.2.0` |
+| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
 | **[Hardware Notes](docs/hardware-notes.md)** | Bench-observed firmware behavior for Hantek DSO2D15 and Fluke 123 / 199C / 190-202 |
 | **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (Phase 3B Aux I/O → Phase 4 Workflows) |
 | **[Contributing](CONTRIBUTING.md)** | Editable dev installs, test suites, and building release wheels |

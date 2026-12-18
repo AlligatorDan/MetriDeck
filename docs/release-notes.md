@@ -1,12 +1,46 @@
 # MetriDeck release notes
 
-## Unreleased
+## v0.3.1 — Fluke 199C capture depth and Replay
+
+Built on `v0.3.0`. The Fluke 199C now captures up to ten times as many points per screen, and the 199C and 190-202 panels can save a past screen from the meter's replay buffer. Both were checked on a real 199C (firmware `V08.04`).
 
 ### New
 
-- **Fluke 199C capture depth:** the 199C panel's **Depth** box and `metrideck -i fluke199c fluke samples normal|smooth|fast` set the meter's acquisition mode. With glitch detect off a capture is up to 3,000 16-bit samples per input instead of 300 min/max pairs (2,400 at 10 µs/div and slower, 1,200 at 200 ns/div; bench-verified, see `docs/hardware-notes.md` 199C-7).
-- **Partial sweeps are labelled (199C, 190-202):** from about 100 ms/div the meter sends only the part of the sweep it has drawn; the capture keeps it with a `Fluke partial sweep` setting (for example `813 of 2400 samples (406.5 ms of 1.2 s)`). Inputs of different lengths are cut to the shorter one when the display was held, and refused with the reason when it was running.
-- **Replay row (199C, 190-202):** pick a past screen of the meter's replay buffer, **Capture frame** saves it with `Fluke replay frame` / `Fluke replay screens`, and **Back to live** leaves Replay. The 199C now has `RP` replay in its profile (its 192C/196C/215C/225C siblings do not).
+- **Fluke 199C capture depth:** the 199C panel's **Depth** box and `metrideck -i fluke199c fluke samples normal|smooth|fast` set the meter's acquisition mode. With glitch detect off a capture is up to 3,000 16-bit samples per input instead of 300 min/max pairs: 3,000 from 100 ns to 5 µs/div, 2,400 at 10 µs/div and slower, 1,200 at 200 ns/div. Picking a Depth while AUTO is on leaves AUTO through setup register 15 first.
+- **Partial sweeps are labelled (199C, 190-202):** from about 100 ms/div the meter sends only the part of the sweep it has drawn. The capture keeps it and says so in a `Fluke partial sweep` setting (for example `813 of 2400 samples (406.5 ms of 1.2 s)`), on the panel and from `fluke capture`, `fluke memory recall` and `-i <meter> capture` (text and `--json`). Inputs of different lengths are cut to the shorter one when the display was held, and refused with the reason when it was running.
+- **Replay row (199C, 190-202):** pick one of the meter's past screens (up to 100), and **Capture frame** saves it with `Fluke replay frame` and `Fluke replay screens`. The meter stays in Replay until **Back to live**, which is offered only while the meter holds a screen: it empties the meter's replay buffer, which then refills about a screen per sweep. **Capture frame** is greyed out while the buffer is empty. On the command line, `metrideck -i fluke199c fluke replay -f -3` now works on a 199C too.
+
+### Fixed
+
+- **Saving on Windows:** writing a capture or a settings file retries briefly when another reader, such as the Library's file list, has the file open for a moment, instead of failing with a sharing violation.
+
+### Docs
+
+- New guides: CLI & Python API, Fluke ScopeMeters & OpenLCR, logging, storage & importers, troubleshooting & the service, and writing drivers & plugins. The README is shorter and has a new overview GIF.
+- The in-app help has a Depth and Replay entry, and the README and roadmap list the 199C's capture depth and replay.
+- GitHub releases now carry the version's changelog from these notes.
+- Removed the FreeScope 0.1.0 beta draft notes.
+
+### Verified on the bench
+
+The Fluke 199C (firmware `V08.04`, COM6) was checked on 2026-12-17. Details are in section 199C-7 of `docs/hardware-notes.md`.
+
+- **Acquisition writes:** written and read back through MetriDeck's own set path with AUTO off. All 16 of the 199C's settings checks passed, the new Acquisition one among them.
+- **Capture depth:** a whole screen of input A came back as 16-bit samples.
+- **Replay:** a past screen came back as 300 min/max pairs. The oldest screen the meter held was taken and one older was refused, and the buffer started again after Back to live.
+- The meter was left as found.
+
+### Known limitations
+
+- **199C:**
+  - A past screen from Replay is always 300 min/max pairs, whatever the Depth.
+  - AUTO on the meter switches glitch detect back on. The Depth box follows on the next Refresh.
+  - There is no Full record length (`fluke samples full` is refused).
+- **Replay:**
+  - When the meter refuses a replay request, the message is the meter's own protocol wording.
+  - A normal **Capture** while the meter stays in Replay saves that past screen without the replay labels.
+- **190-202:** for a few seconds after you change the timebase on the meter's front panel, Live can label a frame a partial sweep when it is not.
+- **Untested models:** the 192C, 196C, 215C and 225C have no Replay row; they are protocol-compatible only.
 
 ## v0.3.0 — Multi-vendor SCPI drivers, LAN oscilloscopes, pluggable storage & external capture importers
 

@@ -32,6 +32,10 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      - name: Check the changelog for this tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python tools/release_notes.py "${{ github.ref_name }}" --out "${{ runner.temp }}/release-body.md"
+
       - name: Install Linux Qt offscreen system libraries
         if: runner.os == 'Linux'
         run: |
@@ -164,6 +168,18 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Write the release body (this version's changelog, then the install notes)
+        run: |
+          printf '## Changelog\n\n' > release-body.md
+          python3 tools/release_notes.py "$GITHUB_REF_NAME" --out changelog.md
+          cat changelog.md >> release-body.md
+          printf '\n' >> release-body.md
+          cat .github/release-install.md >> release-body.md
+          cat release-body.md
+
       - name: Download distribution artifacts
         uses: actions/download-artifact@v4
         with:
@@ -191,31 +207,4 @@ jobs:
             release-assets/*.tar.gz
             release-assets/MetriDeck-*-win64.zip
             release-assets/SHA256SUMS.txt
-          body: |
-            ## Quick Install (Recommended for Python / Technical Users)
-
-            Try the built-in `--demo` simulator in under 30 seconds with zero manual venv setup:
-
-            ```bash
-            uvx --from "metrideck[gui]" metrideck --demo
-            ```
-
-            Or using `pipx`:
-
-            ```bash
-            pipx run --spec "metrideck[gui]" metrideck --demo
-            # Persistent install:
-            pipx install "metrideck[gui]"
-            ```
-
-            Headless CLI / CI / `pytest` installation (no Qt/PySide6):
-
-            ```bash
-            pip install metrideck
-            ```
-
-            ## Standalone Windows Bundle (No Python Required)
-
-            Download `MetriDeck-*-win64.zip`, extract it, and run `MetriDeck.exe` (or launch with `--demo` to try the simulated bench immediately).
-
-            > **Windows SmartScreen Notice:** The standalone Windows bundle is currently unsigned. On first launch, Windows SmartScreen may show *"Windows protected your PC"* — click **More info** -> **Run anyway** if you trust this release and verified its hash in `SHA256SUMS.txt`.
+          body_path: release-body.md
