@@ -150,6 +150,7 @@ Every PR or feature implementation must enforce these nine rules:
   * Generalize shared optical-serial protocol handling across Fluke `123/124/125` and `192C/196C/199C/215C/225C` (keeping explicit tested-firmware vs. protocol-compatible labels).
   * Support saved device memory recall, screen dumps, and min/max envelope capture.
   * Add simulated Fluke 199C alongside Fluke 123 in `--demo` mode.
+  * **Follow-up (`446f1cb`, bench-verified on `V08.04`):** Fluke 199C capture depth (glitch detect off: up to 3,000 16-bit samples per input instead of 300 min/max pairs, labelled partial sweeps at slow timebases) and a **Replay** row on the 199C and 190-202 panels for capturing any of the meter's last 100 screens.
 * **[P2.3] OpenLCR (`FNIRSI LC1020E`) Adapter & LCR Workflows**
   * Implement defensive USB-CDC serial driver (manual COM override, handshake/version check, simulated `FakeLCR`).
   * **Automated Frequency Sweeps:** Step through supported test frequencies (100 Hz – 100 kHz) and plot/export `C`/`L`/`R`/`Z` alongside `ESR`/`D`/`Q` vs. frequency.

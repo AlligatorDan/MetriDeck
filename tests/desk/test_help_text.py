@@ -156,3 +156,15 @@ def test_help_names_the_math_methods():
     assert "finite-difference" in lowered, about
     assert "zero-phase" in lowered and "fft" in lowered and "reflected" in lowered, about
     assert re.search(r"above 0 and below half the sample rate", about), about
+
+
+def test_help_describes_fluke_depth_and_replay():
+    """The 199C and 190-202 panels' Depth box and Replay row: what glitch detect off buys on a 199C (up to
+    3,000 16-bit samples per input instead of 300 min/max pairs), that slow timebases give a labelled
+    partial sweep, and that Back to live empties the meter's replay buffer."""
+    about = _bullet("Depth", "Replay")
+    assert "Fluke 199C" in about and "190-202" in about, about
+    assert "3,000" in about and "300 min/max pairs" in about, about
+    assert "partial sweep" in about.lower(), about
+    assert "Capture frame" in about and "Back to live" in about, about
+    assert "empties" in about, about

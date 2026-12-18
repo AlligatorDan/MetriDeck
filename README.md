@@ -24,7 +24,7 @@ MetriDeck strictly separates **hardware-verified** instruments from **protocol-c
 | --- | --- | --- |
 | **Hantek DSO2D15** | USB (WinUSB) | Firmware `3.0.0(230831.00)` — 2 ch, 4k–8M deep memory, AWG/ARB/mod/burst, 13 trigger modes |
 | **Fluke 123** | Optical Serial | Firmware `V02.04` — live readings, traces, min/max, TrendPlot, screenshots, verified setup writes |
-| **Fluke 199C** | Optical Serial | Firmware `V08.04` — `R1`/`R2` readings, TrendPlot + recording guard, register 15 AUTO exit |
+| **Fluke 199C** | Optical Serial | Firmware `V08.04` — waveforms up to 3,000 16-bit samples per input (glitch detect off), `RP` replay, `R1`/`R2` readings, TrendPlot + recording guard, register 15 AUTO exit |
 | **Fluke 190-202** (`fluke190-2ch`) | USB VCP | Firmware `V11.46` — 2-ch waveforms (`300`/`3k`/`10k`/`30k`), `R1`–`R4` slots, 4 mm DMM (11 modes), 23 writable settings, `RP` replay, color `FBRLE2D` screenshots |
 | **FNIRSI LC1020E (OpenLCR)** | USB-CDC Serial | Firmware `OpenLCR v1.0.0` — 100 Hz–100 kHz sweeps, component batching, BMP screen capture |
 
@@ -149,7 +149,7 @@ See the complete **[Writing Instrument Drivers & Plugins Guide](docs/guides/writ
 | --- | --- |
 | **[Writing Drivers & Plugins](docs/guides/writing-drivers-and-plugins.md)** | Declarative YAML SCPI profiles, quirk hooks, and Python `metrideck.drivers` plugins |
 | **[CLI, Python API & `pytest` Reference](docs/guides/cli-and-python-api.md)** | Full CLI command table, `Scope`/LAN scope/storage/importer APIs, deep capture, errors, `pytest` fixtures |
-| **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, simulated 4-ch 190, OpenLCR sweeps & batches |
+| **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, capture depth & replay, simulated 4-ch 190, OpenLCR sweeps & batches |
 | **[Logging, Storage & Importers](docs/guides/logging-storage-and-importers.md)** | `metrideck log`, correlation triggers, TrendPlot `--log`, NPZ/Parquet/HDF5 storage, third-party importers |
 | **[Service, Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)** | Background service locks, Hantek WinUSB install & rollback, failure recovery, uninstall, firmware quirks |
 | **[Release Notes](docs/release-notes.md)** | Changelog for `v0.3.0`, `v0.2.1`, and `v0.2.0` |

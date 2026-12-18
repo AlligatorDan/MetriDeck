@@ -170,4 +170,4 @@ The Fluke 199C (firmware `V08.04`, COM6) was checked through the desktop app on 
   - The 4-channel Fluke 190 Series II (`fluke190`) runs on the simulator only; the 2-channel `fluke190-2ch` (`190-202`, `V11.46`) is hardware-verified.
   - The Fluke 123's setup recall (`RS`) has no hardware test.
 
-For releases up to `v0.2.0`, see the GitHub release pages. [`beta-release-notes.md`](beta-release-notes.md) is the FreeScope 0.1.0 Windows beta draft.
+For releases up to `v0.2.0`, see the GitHub release pages.
