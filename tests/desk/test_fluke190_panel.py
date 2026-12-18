@@ -659,6 +659,10 @@ def test_190_2ch_samples_switcher_and_live_streaming_with_save(qtbot, library, t
         panel.samples_combo.activated.emit(normal_idx)
         qtbot.waitUntil(lambda: panel._settings.get("Acquisition") == "normal", timeout=10000)
 
+        # The Replay row is usable until Live runs, and not while it does
+        assert not panel.replay_capture_button.isHidden()
+        qtbot.waitUntil(lambda: panel.replay_capture_button.isEnabled(), timeout=5000)
+
         # Toggle Live ON: switches to Waveform view, streams frames, enables Save current frame
         assert not panel.is_waveform_visible()
         saved_records = []
@@ -666,6 +670,8 @@ def test_190_2ch_samples_switcher_and_live_streaming_with_save(qtbot, library, t
         panel.live_button.setChecked(True)
         assert panel.is_waveform_visible()
         qtbot.waitUntil(lambda: panel.save_frame_button.isEnabled() and panel._live_running, timeout=15000)
+        assert not panel.replay_capture_button.isEnabled()
+        assert not panel.replay_live_button.isEnabled()
 
         # Save current live frame to the Library
         panel.save_frame_button.click()
@@ -808,3 +814,21 @@ def test_190_2ch_hantek_style_controls_and_option_pill_readings(qtbot, library):
     assert panel.form_controls["A bandwidth"].currentText() == "Full"
     assert panel.form_controls["B bandwidth"].currentText() == "20 MHz"
     assert panel.form_controls["Trigger type"].currentText() == "edge"
+
+
+def test_190_2ch_capture_replay_keeps_its_frame_index(qtbot, tmp_path):
+    """Capture frame on a 190-2ch: the past screen it selected, and the screens its replay buffer holds."""
+    from metrideck.instruments.fluke import sim190
+    from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+
+    link = sim190.fake_link(model="fluke190-2ch", mode="scope")
+    meter = FlukeScopeMeter(link)
+    worker = FlukeWorker(FLUKE190_2CH, captures_dir=tmp_path / "captures", connect=lambda *a, **kw: meter).start()
+    try:
+        with qtbot.waitSignal(worker.captured, timeout=20000) as got:
+            worker.capture_replay(-2, "t")
+        capture, settings, tag = got.args
+        assert tag == "t" and link._port.replay_index == -2
+        assert (settings["Fluke replay frame"], settings["Fluke replay screens"]) == ("-2", "10")
+    finally:
+        assert worker.shutdown(5.0) is True

@@ -838,3 +838,177 @@ def test_a_readings_preflight_timeout_marks_the_readings_stale(qtbot, rig, monke
     item = panel.readings_table.item(0, 1)
     assert item.data(Qt.ForegroundRole) is not None                    # marked stale
     assert f"{good_time:%H:%M:%S}" in panel.read_at_label.text() and "failed" in panel.read_at_label.text()
+
+
+# ---- the replay buffer and Capture frame (bench 2026-12-17, hardware-notes 199C-7) ----------------------------
+
+def test_refresh_reports_the_replay_buffer(qtbot, rig):
+    panel, port, worker = rig("scope")
+    with qtbot.waitSignal(worker.replay_state, timeout=20000) as got:
+        panel.refresh_button.click()
+    assert got.args == [22, 0]
+
+
+def test_capture_replay_selects_the_frame_and_keeps_its_index(qtbot, rig):
+    panel, port, worker = rig("scope")
+    with qtbot.waitSignal(worker.captured, timeout=20000) as got:
+        worker.capture_replay(-3, "t")
+    capture, settings, tag = got.args
+    assert tag == "t" and port.replay_index == -3 and port.in_hold
+    assert (settings["Fluke replay frame"], settings["Fluke replay screens"]) == ("-3", "22")
+    assert all(len(trace.volts) == 300 for trace in capture.traces.values())
+    with qtbot.waitSignal(worker.replay_state, timeout=20000) as state:
+        worker.run_action("arm")
+    assert state.args == [22, 0] and not port.in_hold
+
+
+def test_capture_replay_while_recording_sends_nothing_that_ends_it(qtbot, rig):     # Review Focus 2
+    panel, port, worker = rig("trend")
+    with qtbot.waitSignal(worker.capture_failed, timeout=20000):
+        worker.capture_replay(-1, "t")
+    assert port.recording and port.stopped_by is None
+    assert not [line for line in port.log if line.split(" ")[0] in ("RP", "QW")]
+
+
+def test_capture_replay_with_b_off_captures_a_alone(qtbot, rig):                     # Review Focus 3
+    from metrideck.instruments.fluke.codec import edit_setup
+    panel, port, worker = rig("scope")
+    port.setup = edit_setup(port.setup, {20: b"\x00\x00"})
+    with qtbot.waitSignal(worker.captured, timeout=20000) as got:
+        worker.capture_replay(-1, "t")
+    assert list(got.args[0].traces) == [1]
+
+
+# ---- the panel: Depth on the 199C, the Replay row, the partial-sweep notice ------------------------------------
+
+def _recorded(name: str) -> bytes:
+    return (Path(__file__).parents[1] / "fluke" / "fixtures" / "199c" / name).read_bytes()
+
+
+def test_the_199c_panel_offers_depth_with_its_own_items(qtbot, rig):
+    panel, port, worker = rig("scope")
+    assert not panel.samples_combo.isHidden()
+    assert [panel.samples_combo.itemText(i) for i in range(panel.samples_combo.count())] == [
+        "300 pts (Glitch detect)", "Up to 3,000 pts (Normal)", "Up to 3,000 pts (Smooth)"]
+    assert "AUTO switches glitch detect back on" in panel.samples_combo.toolTip()
+
+
+def test_depth_normal_on_a_199c_in_auto_writes_node_35_by_the_way_out(qtbot, library, tmp_path):
+    from metrideck.instruments.fluke.codec import parse_setup
+    link = sim199c.fake_link(mode="scope", manual_register=15, auto_refuses_writes=True)
+    meter = FlukeScopeMeter(link)
+    worker = FlukeWorker(FLUKE199C, captures_dir=tmp_path / "captures", connect=lambda *a, **kw: meter).start()
+    panel = FlukePanel(FLUKE199C, library, worker, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(panel)
+    try:
+        refresh(qtbot, panel, worker)
+        qtbot.waitUntil(lambda: panel.samples_combo.isEnabled(), timeout=5000)
+        normal = panel.samples_combo.findData("normal")
+        panel.samples_combo.setCurrentIndex(normal)
+        panel.samples_combo.activated.emit(normal)
+        qtbot.waitUntil(lambda: panel._settings.get("Acquisition") == "normal", timeout=20000)
+        nodes = {node.id: node.data for node in parse_setup(link._port.setup)}
+        assert (nodes[35], nodes[115]) == (b"\x00", b"\x00")
+        # final review: the read-back flash gives the Depth box its own tip back, not an empty one
+        from metrideck.desk.fluke_panel import SAMPLES_199C_TIP
+        qtbot.waitUntil(lambda: panel.samples_combo.toolTip() == SAMPLES_199C_TIP, timeout=5000)
+    finally:
+        assert worker.shutdown(5.0) is True
+        panel.shutdown()
+
+
+def test_depth_follows_the_meter_back_to_glitch_detect_after_auto(qtbot, rig):     # Review Focus 1
+    from metrideck.instruments.fluke.codec import edit_setup
+    panel, port, worker = rig("scope")
+    port.setup = edit_setup(port.setup, {35: b"\x00"})
+    refresh(qtbot, panel, worker)
+    assert panel.samples_combo.currentData() == "normal"
+    port.setup = edit_setup(port.setup, {35: b"\x80"})                  # AUTO on the meter sets glitch detect
+    refresh(qtbot, panel, worker)
+    assert panel.samples_combo.currentData() == "glitch detect"
+
+
+def test_the_replay_row_shows_on_the_199c_and_not_on_a_123(qtbot, library, rig):
+    panel, port, worker = rig("scope")
+    assert not panel.replay_capture_button.isHidden() and not panel.replay_spin.isHidden()
+    assert panel.replay_count_label.text() == "of – screens"
+    stub = StubFlukeWorker("fluke123")
+    panel_123 = FlukePanel(InstrumentConfig("fluke123", "fluke123", "COM8"), library, stub)
+    qtbot.addWidget(panel_123)
+    assert panel_123.replay_capture_button.isHidden() and panel_123.replay_spin.isHidden()
+
+
+def test_capture_frame_saves_the_past_screen_and_back_to_live_leaves_replay(qtbot, rig):
+    panel, port, worker = rig("scope")
+    refresh(qtbot, panel, worker)
+    assert panel.replay_count_label.text() == "of 22 screens"
+    panel.replay_spin.setValue(-2)
+    with qtbot.waitSignal(panel.capture_saved, timeout=20000) as saved:
+        panel.replay_capture_button.click()
+    assert saved.args[0].settings["Fluke replay frame"] == "-2" and port.in_hold
+    qtbot.waitUntil(lambda: panel.replay_live_button.isEnabled(), timeout=5000)
+    with qtbot.waitSignal(worker.done, timeout=20000):
+        panel.replay_live_button.click()
+    assert port.replay_index == 0 and not port.in_hold
+
+
+def test_the_frame_picker_stops_at_the_oldest_screen_the_meter_holds(qtbot, rig):     # Review Focus 5
+    panel, port, worker = rig("scope")
+    assert panel.replay_spin.minimum() == -99
+    refresh(qtbot, panel, worker)
+    assert panel.replay_spin.minimum() == -21
+    panel.replay_spin.setValue(-50)
+    assert panel.replay_spin.value() == -21
+
+
+def test_a_partial_sweep_capture_tells_the_person(qtbot, rig):
+    panel, port, worker = rig("scope")
+    port.setup, port.traces = _recorded("qs_normal_100ms.bin"), {10: _recorded("qw10_partial_100ms.bin")}
+    refresh(qtbot, panel, worker)
+    with qtbot.waitSignal(panel.capture_saved, timeout=20000):
+        panel.capture("A")
+    assert any("partial sweep, 813 of 2400 samples (406.5 ms of 1.2 s)" in m for m in panel.messages)
+
+
+# ---- final review fixes ----------------------------------------------------------------------------------------
+
+def test_capture_frame_is_off_while_the_meters_replay_buffer_is_empty(qtbot, rig):
+    """Back to live empties the meter's replay buffer (hardware-notes 199C-7): the row then offers no frame."""
+    panel, port, worker = rig("scope")
+    refresh(qtbot, panel, worker)
+    with qtbot.waitSignal(panel.capture_saved, timeout=20000):
+        panel.replay_capture_button.click()
+    qtbot.waitUntil(lambda: panel.replay_live_button.isEnabled(), timeout=5000)
+    port.replay_count = 0                               # what AT leaves on the real meter
+    with qtbot.waitSignal(worker.replay_state, timeout=20000):
+        panel.replay_live_button.click()
+    qtbot.waitUntil(lambda: panel.replay_count_label.text() == "of 0 screens", timeout=5000)
+    refresh(qtbot, panel, worker)                       # still empty: nothing to capture
+    assert not panel.replay_capture_button.isEnabled()
+    assert "empty" in panel.replay_capture_button.toolTip()
+    port.replay_count = 5                               # it refills while live
+    refresh(qtbot, panel, worker)
+    assert panel.replay_capture_button.isEnabled()
+
+
+def test_back_to_live_is_offered_only_while_the_meter_holds_a_screen(qtbot, rig):
+    """Back to live empties the meter's replay buffer, so a live meter is not offered it."""
+    panel, port, worker = rig("scope")
+    refresh(qtbot, panel, worker)
+    assert not panel.replay_live_button.isEnabled()
+    assert "empties" in panel.replay_live_button.toolTip()
+    with qtbot.waitSignal(panel.capture_saved, timeout=20000):
+        panel.replay_capture_button.click()
+    qtbot.waitUntil(lambda: panel.replay_live_button.isEnabled(), timeout=5000)
+
+
+def test_an_unreadable_replay_answer_leaves_the_rest_of_refresh(qtbot, rig):
+    """A garbled `RP` reply on a mode nobody benched must not take the identity, readings and clock down."""
+    panel, port, worker = rig("scope")
+    failures = []
+    worker.failed.connect(failures.append)
+    port.replay_count = "busy"                          # RP answers "busy,0": unreadable
+    refresh(qtbot, panel, worker)
+    assert failures == []
+    assert panel.replay_count_label.text() == "of – screens"
+    assert "not read yet" not in panel.clock_label.text()

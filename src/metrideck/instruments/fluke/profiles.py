@@ -281,6 +281,8 @@ PROFILE_199C = FlukeProfile(
                                                    # SS 0, 16 and 17 gave ack 2
     recall_holds=False,                            # findings.md, 2026-12-05 14:05: IS showed no HOLD after RS 1
     has_hold=True,                                 # findings.md, 2026-12-05 13:51: HO set IS bit 256 and AT cleared it
+    has_replay=True,                               # hardware-notes 199C-7, bench 2026-12-17: RP answered "22,0", RP -1
+                                                   # and RP -2 set HOLD and QW sent the past screen, AT went live
     trend_probe="is_recording",                    # IS bit 4 = Recording (12364): README and findings.md, 11:57,
                                                    # 12:15 and 12:18
     b_off_fallback=False,                          # plan setting, not benched: input B was on throughout. An input
@@ -318,24 +320,28 @@ PROFILE_192C = replace(
     model_id="fluke192c",
     display_name="Fluke 192C",
     id_match=lambda identity: _model_field_is(identity, "FLUKE 192C"),
+    has_replay=False,                              # RP was benched on the 199C only
 )
 PROFILE_196C = replace(
     PROFILE_199C,
     model_id="fluke196c",
     display_name="Fluke 196C",
     id_match=lambda identity: _model_field_is(identity, "FLUKE 196C"),
+    has_replay=False,                              # RP was benched on the 199C only
 )
 PROFILE_215C = replace(
     PROFILE_199C,
     model_id="fluke215c",
     display_name="Fluke 215C",
     id_match=lambda identity: _model_field_is(identity, "FLUKE 215C"),
+    has_replay=False,                              # RP was benched on the 199C only
 )
 PROFILE_225C = replace(
     PROFILE_199C,
     model_id="fluke225c",
     display_name="Fluke 225C",
     id_match=lambda identity: _model_field_is(identity, "FLUKE 225C"),
+    has_replay=False,                              # RP was benched on the 199C only
 )
 
 

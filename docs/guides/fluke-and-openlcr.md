@@ -24,7 +24,7 @@ metrideck instruments scan --add               # auto-discover Fluke meters on f
 
 > **Hardware verification notes:**
 > - **Fluke 123 (`V02.04`):** Readings, captures, TrendPlot download, screenshots, `PS` setup load, default/reset, clock sync, and interrupted-transfer recovery are bench-verified (see [`docs/hardware-notes.md`](../hardware-notes.md#fluke-123-scopemeter)). Storing/recalling registers (`SS`/`RS`) and `power off`/`on` have only run on the simulator.
-> - **Fluke 199C (`V08.04`):** Bench-verified optical serial, `R1`/`R2` readings, TrendPlot + recording guard, and register 15 AUTO exit (see [`docs/hardware-notes.md`](../hardware-notes.md#fluke-199c-scopemeter)).
+> - **Fluke 199C (`V08.04`):** Bench-verified optical serial, `R1`/`R2` readings, TrendPlot + recording guard, register 15 AUTO exit, capture depth up to 3,000 16-bit samples per input (glitch detect off; the count depends on the timebase), and `RP` replay of past screens (see [`docs/hardware-notes.md`](../hardware-notes.md#fluke-199c-scopemeter)).
 > - **Fluke 190-202 (`fluke190-2ch`, `V11.46`):** Full bench-verified USB VCP control — 2-channel waveforms (300 glitch-detect, 3k/10k 16-bit normal/smooth, 30k ScopeRecord), 4 reading slots (`R1`–`R4`), dedicated 4 mm DMM input (11 functions), 23 writable setup controls with direct AUTO exit, 100-frame `RP` replay, cursors, TrendPlot + recording guard, and full-color `FBRLE2D` screenshots (see [`docs/hardware-notes.md`](../hardware-notes.md#fluke-190-202-scopemeter-190-series-ii-2-channels)).
 > - **Fluke 124 / 125**, **192C / 196C / 215C / 225C**, and **4-channel Fluke 190 Series II (`fluke190`)** are explicitly marked **protocol-compatible / untested**.
 
@@ -39,7 +39,9 @@ metrideck --json fluke readings           # --json goes before `fluke`
 
 metrideck fluke capture AB --csv ab.csv --npz ab.npz
 metrideck fluke capture A --minmax --csv minmax.csv      # min/max record (TrendPlot off)
-metrideck -i fluke190-2ch fluke samples 10k              # 190-202 depth: 300 | 3k | 10k | smooth
+metrideck -i fluke190-2ch fluke samples full             # 190-202 depth: fast (300) | normal | full | smooth
+metrideck -i fluke199c fluke samples normal              # 199C depth: fast (300) | normal | smooth (AUTO off)
+metrideck -i fluke199c fluke replay -f -3                # 199C / 190-202: show a past screen (then capture it)
 
 metrideck fluke trend download A --csv trend-a.csv       # meter's TrendPlot (TrendPlot on)
 metrideck fluke trend download --log AB                  # export as a MetriDeck 3-file log
@@ -91,6 +93,9 @@ Every write automatically saves a backup of the meter's current setup under `cap
 - Overloaded/invalid trace samples are refused rather than silently plotted; check the meter's range. TrendPlot gaps appear as `NaN` in Python and blank cells in CSV.
 - `setup load` sends a saved setup back byte-for-byte only if unchanged and matching the exact model and firmware.
 - **Recall & capture** in the Desk panel asks confirmation first, backs up the current setup, recalls the register, and captures only enabled inputs live under the recalled setup.
+- **Depth** (199C and 190-202): the panel's Depth box sets the meter's acquisition mode. On a 199C, **Glitch detect** gives 300 min/max pairs per input, and **Normal** or **Smooth** give up to 3,000 16-bit samples per input: 3,000 from 100 ns to 5 µs/div, 2,400 at 10 µs/div and slower, 1,200 at 200 ns/div. Picking it while AUTO is on uses the register 15 bypass above, and AUTO on the meter switches glitch detect back on (the box follows on the next Refresh).
+- **Partial sweeps** (199C, 190-202): from about 100 ms/div the meter sends only the part of the sweep it has drawn so far. MetriDeck keeps that capture and labels it (settings `Fluke partial sweep`, for example `813 of 2400 samples (406.5 ms of 1.2 s)`). If inputs A and B come back with different lengths, a held display (Freeze or HOLD) is cut to the shorter one; a running display is refused, because A and B then came from different sweeps. Capture one input, or freeze the meter and capture again.
+- **Replay** (199C and 190-202): the Replay row picks a past screen of the meter's replay buffer (`-1` is the screen before the newest; the row shows how many it holds after a Refresh). **Capture frame** shows that screen on the meter, captures the inputs that are on, and records `Fluke replay frame` and `Fluke replay screens` with it; the meter stays in Replay until **Back to live**. On a 199C a past screen is always 300 min/max pairs, whatever the Depth. Back to live empties the meter's buffer, which refills about a screen per sweep (up to 100): press **Refresh** before reaching for an older screen.
 
 ### Simulated 4-channel Fluke 190 (`METRIDECK_FAKE_FLUKE190`)
 

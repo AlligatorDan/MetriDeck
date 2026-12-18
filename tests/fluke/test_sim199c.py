@@ -198,3 +198,53 @@ def test_sim199c_ps_keeps_edited_block():
     with_sentinel = build_setup([SetupNode(17, b"\x00\x02\x00\x99\x99\xb1", last=False), *parse_setup(edited)])
     link.program_setup(with_sentinel)
     assert link.exchange("QS", Reply.SETUP) == with_sentinel
+
+
+# ---- acquisition mode, given traces and the replay buffer (bench 2026-12-17, hardware-notes 199C-7) ---------
+
+def test_glitch_off_answers_the_recorded_16_bit_traces():
+    link = fake_link(mode="scope")
+    link._port.setup = edit_setup(link._port.setup, {35: b"\x00"})          # normal
+    assert link.exchange("QW 10", Reply.BLOCKS) == fixture("qw10_normal_200us.bin")
+    assert link.exchange("QW 20", Reply.BLOCKS) == fixture("qw20_normal_200us.bin")
+    link._port.setup = edit_setup(link._port.setup, {35: b"\x40"})          # smooth
+    assert link.exchange("QW 10", Reply.BLOCKS) == fixture("qw10_smooth_200us.bin")
+
+
+def test_given_traces_answer_qw_10_and_20():
+    link = fake_link(mode="scope", traces={10: fixture("qw10_partial_100ms.bin"), 20: fixture("qw20_held_100ms.bin")})
+    assert link.exchange("QW 10", Reply.BLOCKS) == fixture("qw10_partial_100ms.bin")
+    assert link.exchange("QW 20", Reply.BLOCKS) == fixture("qw20_held_100ms.bin")
+
+
+def test_rp_reports_screens_and_index_and_rp_n_holds_until_at():
+    link = fake_link(mode="scope")
+    link._port.setup = edit_setup(link._port.setup, {35: b"\x00"})
+    assert link.exchange("RP", Reply.LINE) == b"22,0"
+    link.exchange("RP -3", Reply.ACK)
+    assert link.exchange("IS", Reply.LINE) == HOLD_STATUS
+    assert link.exchange("RP", Reply.LINE) == b"22,-3"
+    assert link.exchange("QW 10", Reply.BLOCKS) == fixture("qw10_scope.bin")     # a past screen: 300 pairs
+    link.exchange("AT", Reply.ACK)
+    assert link.exchange("RP", Reply.LINE) == b"22,0"
+    assert link.exchange("IS", Reply.LINE) == NORMAL_STATUS
+
+
+@pytest.mark.parametrize("command", ["RP 1", "RP -100"])
+def test_rp_outside_0_to_minus_99_is_acknowledge_1(command):
+    link = fake_link(mode="scope", replay_count=100)
+    link.exchange("RP -99", Reply.ACK)                  # the edge is taken (the 123's fake refuses every RP)
+    with pytest.raises(FlukeRejected) as refused:
+        link.exchange(command, Reply.ACK)
+    assert refused.value.ack == 1
+
+
+def test_rp_older_than_the_buffer_is_acknowledge_2_and_keeps_the_screen():
+    """The bench, 2026-12-17 (hardware-notes 199C-7): with 20 screens held, RP -19 was taken and RP -20 refused
+    with acknowledge 2, the meter staying on -19."""
+    link = fake_link(mode="scope", replay_count=20)
+    link.exchange("RP -19", Reply.ACK)
+    with pytest.raises(FlukeRejected) as refused:
+        link.exchange("RP -20", Reply.ACK)
+    assert refused.value.ack == 2
+    assert link.exchange("RP", Reply.LINE) == b"20,-19"

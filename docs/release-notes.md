@@ -1,5 +1,13 @@
 # MetriDeck release notes
 
+## Unreleased
+
+### New
+
+- **Fluke 199C capture depth:** the 199C panel's **Depth** box and `metrideck -i fluke199c fluke samples normal|smooth|fast` set the meter's acquisition mode. With glitch detect off a capture is up to 3,000 16-bit samples per input instead of 300 min/max pairs (2,400 at 10 µs/div and slower, 1,200 at 200 ns/div; bench-verified, see `docs/hardware-notes.md` 199C-7).
+- **Partial sweeps are labelled (199C, 190-202):** from about 100 ms/div the meter sends only the part of the sweep it has drawn; the capture keeps it with a `Fluke partial sweep` setting (for example `813 of 2400 samples (406.5 ms of 1.2 s)`). Inputs of different lengths are cut to the shorter one when the display was held, and refused with the reason when it was running.
+- **Replay row (199C, 190-202):** pick a past screen of the meter's replay buffer, **Capture frame** saves it with `Fluke replay frame` / `Fluke replay screens`, and **Back to live** leaves Replay. The 199C now has `RP` replay in its profile (its 192C/196C/215C/225C siblings do not).
+
 ## v0.3.0 — Multi-vendor SCPI drivers, LAN oscilloscopes, pluggable storage & external capture importers
 
 Phase 3A of the [roadmap](metrideck-strategic-roadmap.md) (P3.1–P3.3), built on `v0.2.1`. All new instrument drivers, storage backends, and waveform importers are headless-first (zero `PySide6` imports) and work across the CLI, Python API, `pytest`, `--fake` simulators, and Desk UI.

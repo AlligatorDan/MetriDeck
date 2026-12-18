@@ -74,3 +74,10 @@ def test_the_123_and_190_profiles_state_the_new_fields_as_tabled():
     assert PROFILE_190_II_2CH.queries_stop_recording is True
     assert PROFILE_190_II_2CH.reading_sources == SERIES_II_SOURCES
     assert PROFILE_190_II_2CH.setup_map == "190-2ch"
+
+
+def test_replay_is_the_199c_s_alone_among_its_siblings():
+    """The 199C answered `RP` on the bench (hardware-notes 199C-7); its siblings share its profile but not that test."""
+    assert profiles.PROFILE_199C.has_replay is True
+    for sibling in (profiles.PROFILE_192C, profiles.PROFILE_196C, profiles.PROFILE_215C, profiles.PROFILE_225C):
+        assert sibling.has_replay is False

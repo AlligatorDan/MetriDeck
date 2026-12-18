@@ -226,6 +226,14 @@ def auto_on_190(nodes: dict[int, bytes]) -> bool:
     return nodes.get(AUTO_NODE_190) != AUTO_OFF_190
 
 
+def screen_seconds_190(raw: bytes) -> float | None:
+    """The time one screen spans (node 111: 12 divisions of the timebase), in seconds; None when the node is
+    missing, unreadable or not positive. The 199C's rule (`setup_map_199c.screen_seconds_199c`) on the same node."""
+    data = _nodes(raw).get(_TIMEBASE_NODE)
+    seconds = _number(data) if data is not None else None
+    return float(seconds) if seconds is not None and seconds > 0 else None
+
+
 def _nodes(raw: bytes) -> dict[int, bytes]:
     return {node.id: node.data for node in parse_setup(raw)}
 

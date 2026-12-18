@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from metrideck.instruments.fluke.codec import parse_setup
-from metrideck.instruments.fluke.setup_map_199c import decode_positions, decode_scales, decode_settings
+from metrideck.instruments.fluke.codec import edit_setup, parse_setup
+from metrideck.instruments.fluke.setup_map_199c import (
+    WRITABLE_199C, decode_positions, decode_scales, decode_settings,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "199c"
 
@@ -35,8 +37,8 @@ def test_a_200us_scope_setup_decodes_to_what_the_meter_showed():
     assert decode_settings(raw) == {
         "A": "on", "A coupling": "DC", "A probe": "10:1", "A range": "500 mV/div", "A position": "0.00 div",
         "B": "on", "B coupling": "DC", "B probe": "10:1", "B range": "2 V/div", "B position": "-1.00 div",
-        "Timebase": "200 µs/div", "Trigger position": "-2.00 div", "Trigger source": "B",
-        "Trigger level": "+0.96 div", "Trigger slope": "rising", "Trigger mode": "free run",
+        "Timebase": "200 µs/div", "Acquisition": "glitch detect", "Trigger position": "-2.00 div",
+        "Trigger source": "B", "Trigger level": "+0.96 div", "Trigger slope": "rising", "Trigger mode": "free run",
         "Reading 1": "V rms",
     }
     assert decode_scales(raw) == {1: 0.5, 2: 2.0}
@@ -47,7 +49,8 @@ def test_a_1ms_scope_setup_decodes_to_what_the_meter_showed():
     assert decode_settings(raw) == {
         "A": "on", "A coupling": "DC", "A probe": "10:1", "A range": "1 V/div", "A position": "0.00 div",
         "B": "on", "B coupling": "DC", "B probe": "10:1", "B range": "5 V/div", "B position": "-1.00 div",
-        "Timebase": "1 ms/div", "Trigger position": "-1.96 div", "Trigger source": "A",
+        "Timebase": "1 ms/div", "Acquisition": "glitch detect", "Trigger position": "-1.96 div",
+        "Trigger source": "A",
         "Trigger level": "+0.48 div", "Trigger slope": "rising", "Trigger mode": "free run",
         "Reading 1": "V peak-to-peak",
     }
@@ -66,8 +69,8 @@ def test_a_meter_mode_setup_decodes_and_still_holds_the_scope_ranges():
     assert decode_settings(raw) == {
         "A": "on", "A coupling": "DC", "A probe": "10:1", "A range": "500 mV/div", "A position": "0.00 div",
         "B": "on", "B coupling": "DC", "B probe": "10:1", "B range": "2 V/div", "B position": "-1.00 div",
-        "Timebase": "200 µs/div", "Trigger position": "-2.00 div", "Trigger source": "B",
-        "Trigger level": "+1.08 div", "Trigger slope": "rising", "Trigger mode": "free run",
+        "Timebase": "200 µs/div", "Acquisition": "glitch detect", "Trigger position": "-2.00 div",
+        "Trigger source": "B", "Trigger level": "+1.08 div", "Trigger slope": "rising", "Trigger mode": "free run",
         "Reading 1": "V rms",
     }
     assert decode_scales(raw) == {1: 0.5, 2: 2.0}
@@ -208,3 +211,17 @@ def test_scopemeter_configure_reading_199c_123_and_190(tmp_path):
     meter190 = FlukeScopeMeter(sim190.fake_link())
     with pytest.raises(FlukeError, match="not mapped"):
         meter190.configure_reading("R1", "A · V rms", tmp_path / "b190")
+
+
+def test_node_35_decodes_as_the_acquisition_mode():
+    """Node 35 is the acquisition mode, with the 190's words (hardware-notes 199C-7): 80 glitch detect, 00 normal."""
+    assert decode_settings(_fixture("qs_scope_200us.bin"))["Acquisition"] == "glitch detect"
+    assert decode_settings(_fixture("qs_normal_200us.bin"))["Acquisition"] == "normal"
+    assert decode_settings(edit_setup(_fixture("qs_scope_200us.bin"), {35: b"\x01"}))["Acquisition"] == "unknown (0x01)"
+
+
+def test_acquisition_is_writable_with_the_190_words():
+    setting = WRITABLE_199C["Acquisition"]
+    assert (setting.kind, setting.values) == ("choice", ("glitch detect", "normal", "smooth"))
+    assert setting.encode("smooth", {}) == {35: b"\x40"}
+    assert list(WRITABLE_199C).index("Acquisition") == list(WRITABLE_199C).index("Timebase") + 1

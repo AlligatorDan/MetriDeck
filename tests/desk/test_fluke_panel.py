@@ -1751,7 +1751,8 @@ def test_form_shows_one_control_per_writable_setting(qtbot, library):
     form = panel.settings_form
     assert form is not None and form.isEnabled()
     controls = panel.form_controls
-    assert set(controls) == set(writable_choices()) | {"A"}     # A's On box: the one control with no write
+    # A's On box: the one control with no write; Acquisition is the Depth combo above the form, not a form row
+    assert set(controls) == (set(writable_choices()) - {"Acquisition"}) | {"A"}
     assert isinstance(controls["A"], QCheckBox) and isinstance(controls["B"], QCheckBox)
     assert not controls["A"].isEnabled() and controls["A"].isChecked()
     assert controls["A"].toolTip() == "Input A is always on"

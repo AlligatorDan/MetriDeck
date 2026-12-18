@@ -22,6 +22,7 @@ from metrideck.datalog.trend import split_channel_names
 from metrideck.instruments.fluke import Fluke123, sim123
 from metrideck.instruments.fluke import link as link_module
 from metrideck.instruments.fluke import sim199c
+from metrideck.instruments.fluke.codec import parse_setup
 from metrideck.instruments.fluke.profiles import PROFILE_199C
 from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
 from metrideck.instruments.fluke.sim199c import FakeFluke199CPort
@@ -811,3 +812,51 @@ def test_set_direct_backup_id_is_the_port_the_opener_used(monkeypatch, tmp_path)
     backup = Path(backup_line.removeprefix("backup: "))
     assert backup.exists()
     assert backup.parent == tmp_path / "captures" / "setup-backups" / "fluke199c-COM9"
+
+
+# ---- fluke samples: the acquisition mode, node 35 (bench 2026-12-17, hardware-notes 199C-7) --------------------
+
+def test_samples_on_a_199c_says_glitch_detect(fake_199c):
+    fake_199c()
+    result = run_cli("-i", "fluke199c", "fluke", "samples")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert "Acquisition = glitch detect (300 min/max pairs per input)" in result.output
+
+
+def test_samples_normal_on_a_199c_with_auto_off_writes_node_35(manual_199c):
+    result = run_cli("-i", "fluke199c", "fluke", "samples", "normal")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert "Acquisition = normal" in result.output and "backup: " in result.output
+    assert {node.id: node.data for node in parse_setup(manual_199c.setup)}[35] == b"\x00"
+
+
+def test_samples_on_a_199c_in_auto_is_refused_and_nothing_is_sent(fake_199c):
+    links = fake_199c()
+    result = run_cli("-i", "fluke199c", "fluke", "samples", "normal")
+    assert result.exit_code != 0 and "AUTO" in result.output + result.stderr
+    port = port_of(links[0])
+    assert not [line for line in port.log if line.startswith("PS")]
+    assert {node.id: node.data for node in parse_setup(port.setup)}[35] == b"\x80"
+
+
+def test_samples_full_is_refused_on_a_199c(fake_199c):
+    fake_199c()
+    result = run_cli("-i", "fluke199c", "fluke", "samples", "full")
+    assert result.exit_code == 2
+    assert "the 199C has no Full record length" in result.output + result.stderr
+
+
+def _depth_fixture(name: str) -> bytes:
+    return (Path(__file__).parent / "fixtures" / "199c" / name).read_bytes()
+
+
+def test_capture_of_a_partial_sweep_says_so(manual_199c):
+    """Final review: the CLI prints the panel's words for a partial sweep (spec §2), as text and as data."""
+    manual_199c.setup = _depth_fixture("qs_normal_100ms.bin")
+    manual_199c.traces = {10: _depth_fixture("qw10_partial_100ms.bin")}
+    result = run_cli("-i", "fluke199c", "fluke", "capture", "A")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert "partial sweep, 813 of 2400 samples (406.5 ms of 1.2 s)" in result.output
+    result = run_cli("--json", "-i", "fluke199c", "fluke", "capture", "A")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert json.loads(result.output)["partial_sweep"] == "813 of 2400 samples (406.5 ms of 1.2 s)"
