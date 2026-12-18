@@ -65,6 +65,9 @@ def test_fluke_panel_saved_memory_scan_and_recall_capture(qtbot, tmp_path):
         until(qtbot, lambda: len(panel._memory_registers) == 1, timeout=10000)
         assert panel.memory_combo.count() == 1
         assert panel.memory_combo.currentData() == 15
+        # the scan's answer arrives before the worker says it is free, and the button follows the latter: on a
+        # loaded runner a click in between lands on a disabled button (seen on GitHub's ubuntu runner)
+        until(qtbot, panel.recall_capture_button.isEnabled, timeout=10000)
 
         saved: list = []
         panel.capture_saved.connect(saved.append)

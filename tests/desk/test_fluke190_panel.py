@@ -267,6 +267,9 @@ def test_panel_shows_hold_and_clears_it_after_arm(qtbot, library, held_190_servi
         assert panel.held_label.text() == HELD_MESSAGE
         assert port.in_hold is True
 
+        # the hold arrives before the Refresh ends, and Arm is off until it has: on a loaded runner a click in
+        # between lands on a disabled button (seen on GitHub's ubuntu runner)
+        until(qtbot, panel.arm_button.isEnabled, timeout=10000)
         panel.arm_button.click()                            # AT: the meter runs again, and the message
         until(qtbot, lambda: panel.held_label.isHidden(), timeout=10000)   # goes with it, unprompted
         assert port.in_hold is False
