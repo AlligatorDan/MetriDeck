@@ -813,6 +813,13 @@ Not run: 10 ns, 20 µs, 100 µs, 2 ms, 10 ms, 50 ms/div. One input downloads in 
 
 **Replay (`RP`).** `RP` answered `22,0` (screens held, index). `RP -1` and `RP -2` were acknowledged and set HOLD (`IS` bit 256); `QW 10` then sent the whole past screen (1.2 s at 100 ms/div, earlier stamps) as 300 8-bit pairs, **even with glitch detect off**. `AT` returned to live. Replay works as on the 190-202 but adds no points.
 
+The buffer, probed the same evening (direct on COM6, AUTO off):
+- **While live it grows** about a screen per sweep (3, 6, 8 screens a few seconds apart at 100 ms/div) up to 100 (full within seconds at 20 µs/div). **In Replay it stands still** (25 stayed 25 for 3 s).
+- **The edge:** with 20 screens held, `RP -19` was taken and `RP -20` refused with acknowledge 2 ("not valid in the meter's present state"), the meter staying on -19. So with n held, the oldest is `-(n - 1)`: the desktop app's Replay row stops there. A full buffer's -99 was taken; the driver refuses -100 itself.
+- **`AT` empties it:** the next `RP` answered `0,0` (at 100 ms/div), and `RP 0` on the empty buffer was refused with acknowledge 2. At 20 µs/div it had already refilled to 2 screens by the next `RP`.
+
+**Hardware run, 2026-12-17:** `test_hw_199c_depth.py` passed (Acquisition normal written and read back, a whole 16-bit screen, `RP -1` a 300-pair past screen, the edge as above, `AT` restarting the buffer), and `test_hw_fluke_set.py` passed all 16 199C cases, the new Acquisition case among them. Bench state: AUTO left by `RS 15`, A and B at 2 V/div, 20 µs/div; the as-found setup (AUTO, 100 ns/div) was loaded back after, every decoded setting matching it.
+
 **ScopeRecord (node 84 = `81`).** Not used by MetriDeck; recorded here as found.
 - `PS` with node 84 = `81` was accepted at 1 s/div and 500 ms/div (readings off, node 113 = 0). At 200 ns, 100 ms and 200 ms/div the meter fell into full AUTO instead.
 - It enters STOPPED (node 114 → `80`, `IS` HOLD bit). `AT` starts it, and **any** command stops it, `IS` included (unlike TrendPlot on this meter).

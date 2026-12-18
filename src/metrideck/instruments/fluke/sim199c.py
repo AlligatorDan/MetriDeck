@@ -206,7 +206,9 @@ class FakeFluke199CPort(FakeFluke123Port):
 
     def _replay(self, argument: str) -> bytes:
         """`RP`: the screens held and the selected one; `RP -n`: select a past screen, which holds the display.
-        The 190 simulator's rule (-99 to 0); the bench sent RP in scope mode only (hardware-notes 199C-7)."""
+        The 190 simulator's rule (-99 to 0), and the bench's edge: with n screens held the oldest is -(n - 1),
+        and -n is refused with acknowledge 2 (hardware-notes 199C-7; the bench sent RP in scope mode only).
+        The real buffer grows while live and empties on AT; this one keeps `replay_count` screens."""
         if not argument:
             return f"{self.replay_count},{self.replay_index}\r".encode("ascii")
         try:
@@ -215,6 +217,8 @@ class FakeFluke199CPort(FakeFluke123Port):
             raise _Rejected(1, _BAD_FORMAT) from e
         if index > 0 or index < -99:
             raise _Rejected(1, _OUT_OF_RANGE)
+        if index < -(self.replay_count - 1):
+            raise _Rejected(2, 0)               # older than the buffer holds: 20 held, RP -20 refused (2026-12-17)
         self.replay_index = index
         self.in_hold = True
         return b""

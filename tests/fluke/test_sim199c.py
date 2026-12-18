@@ -232,8 +232,19 @@ def test_rp_reports_screens_and_index_and_rp_n_holds_until_at():
 
 @pytest.mark.parametrize("command", ["RP 1", "RP -100"])
 def test_rp_outside_0_to_minus_99_is_acknowledge_1(command):
-    link = fake_link(mode="scope")
+    link = fake_link(mode="scope", replay_count=100)
     link.exchange("RP -99", Reply.ACK)                  # the edge is taken (the 123's fake refuses every RP)
     with pytest.raises(FlukeRejected) as refused:
         link.exchange(command, Reply.ACK)
     assert refused.value.ack == 1
+
+
+def test_rp_older_than_the_buffer_is_acknowledge_2_and_keeps_the_screen():
+    """The bench, 2026-12-17 (hardware-notes 199C-7): with 20 screens held, RP -19 was taken and RP -20 refused
+    with acknowledge 2, the meter staying on -19."""
+    link = fake_link(mode="scope", replay_count=20)
+    link.exchange("RP -19", Reply.ACK)
+    with pytest.raises(FlukeRejected) as refused:
+        link.exchange("RP -20", Reply.ACK)
+    assert refused.value.ack == 2
+    assert link.exchange("RP", Reply.LINE) == b"20,-19"
