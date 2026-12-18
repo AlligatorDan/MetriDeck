@@ -849,7 +849,7 @@ def _check_capture_outputs(arguments: dict) -> None:
 def capture(ctx, meter: Fluke123, inputs, minmax, csv_path, npz_path):
     """Download the present trace of input A (default), B or both."""
     _note_held(meter)
-    captured, _settings = meter.capture(inputs, minmax=minmax)
+    captured, settings = meter.capture(inputs, minmax=minmax)
     saved = {}
     with _output_files(npz_path and _npz_name(npz_path), csv_path) as part:
         if npz_path:
@@ -859,12 +859,13 @@ def capture(ctx, meter: Fluke123, inputs, minmax, csv_path, npz_path):
         if csv_path:
             write_fluke_csv(captured, part(csv_path), meter.profile.inputs)
             saved["csv"] = csv_path
-    _emit(ctx, *_capture_report(meter, captured, saved))
+    _emit(ctx, *_capture_report(meter, captured, saved, settings))
 
 
-def _capture_report(meter: Fluke123, captured: Capture, saved: dict[str, str]) -> tuple[dict, str]:
+def _capture_report(meter: Fluke123, captured: Capture, saved: dict[str, str],
+                    settings: dict[str, str] | None = None) -> tuple[dict, str]:
     """What a capture command prints, as data and as text: every captured channel named by the meter's
-    own letter for it."""
+    own letter for it, and - in the panel's words - a partial sweep (hardware-notes 199C-7)."""
     data = {"triggered": captured.triggered, "timestamp": captured.timestamp.isoformat(), "channels": {}, **saved}
     letters = [_input_letter(meter, channel) for channel in sorted(captured.traces)]
     joined = f"{', '.join(letters[:-1])} and {letters[-1]}" if len(letters) > 2 else " and ".join(letters)
@@ -877,6 +878,10 @@ def _capture_report(meter: Fluke123, captured: Capture, saved: dict[str, str]) -
         data["channels"][letter] = summary
         lines.append(f"  {letter}: {summary['points']} points @ {format_eng(trace.srate, 'Sa/s')}, "
                      f"min {format_eng(summary['min'], trace.unit)}, max {format_eng(summary['max'], trace.unit)}")
+    partial = (settings or {}).get("Fluke partial sweep")
+    if partial:
+        data["partial_sweep"] = partial
+        lines.append(f"  partial sweep, {partial}")
     lines += [f"  saved {path}" for path in saved.values()]
     return data, "\n".join(lines)
 
@@ -1183,7 +1188,7 @@ def memory_list(ctx, meter: FlukeScopeMeter):
 @_meter_command(check=_check_capture_outputs)
 def memory_recall(ctx, meter: FlukeScopeMeter, register, inputs, minmax, csv_path, npz_path):
     """Recall saved register N and capture its trace(s)."""
-    captured, _settings = meter.recall_and_capture(register, inputs, minmax=minmax)
+    captured, settings = meter.recall_and_capture(register, inputs, minmax=minmax)
     saved = {}
     with _output_files(npz_path and _npz_name(npz_path), csv_path) as part:
         if npz_path:
@@ -1193,7 +1198,7 @@ def memory_recall(ctx, meter: FlukeScopeMeter, register, inputs, minmax, csv_pat
         if csv_path:
             write_fluke_csv(captured, part(csv_path), meter.profile.inputs)
             saved["csv"] = csv_path
-    data, text = _capture_report(meter, captured, saved)
+    data, text = _capture_report(meter, captured, saved, settings)
     data["register"] = register
     _emit(ctx, data, f"recalled register {register}\n{text}")
     _note_held(meter)
@@ -1665,15 +1670,20 @@ def _input_is_off(meter: Fluke123, letter: str) -> bool:
 def _capture_inputs(meter: Fluke123) -> Capture:
     """Every input the meter has, or its first alone if its second is off (a fallback only a 123's profile
     allows). Any other refusal or failure is the caller's."""
+    return _capture_inputs_with_settings(meter)[0]
+
+
+def _capture_inputs_with_settings(meter: Fluke123) -> tuple[Capture, dict[str, str]]:
+    """`_capture_inputs`, with the settings the capture was taken under."""
     inputs = meter.profile.inputs
     try:
-        return meter.capture("".join(inputs))[0]
+        return meter.capture("".join(inputs))
     except FlukeRejected as e:
         letter = _off_input(meter)
         if (letter is None or e.command not in _off_waveforms(meter, letter)
                 or e.ack != _NOT_AVAILABLE or not _input_is_off(meter, letter)):
             raise
-    captured = meter.capture(inputs[0])[0]
+    captured = meter.capture(inputs[0])
     click.echo(f"{letter} not captured: channel {letter} is off", err=True)
     return captured
 
@@ -1705,7 +1715,7 @@ def _instrument_capture(
             raise click.ClickException(str(exc)) from exc
     with _open_instrument(ctx, config) as meter:
         _note_held(meter)
-        captured = _capture_inputs(meter)
+        captured, settings = _capture_inputs_with_settings(meter)
     saved = {}
     if data_target:
         if npz_path and not out_path and storage_format == "auto":
@@ -1724,7 +1734,7 @@ def _instrument_capture(
     if csv_path:
         write_fluke_csv(captured, csv_path, meter.profile.inputs)
         saved["csv"] = csv_path
-    _emit(ctx, *_capture_report(meter, captured, saved))
+    _emit(ctx, *_capture_report(meter, captured, saved, settings))
 
 
 @fluke_variant("measure")

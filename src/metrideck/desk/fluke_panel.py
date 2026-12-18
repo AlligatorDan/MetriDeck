@@ -88,6 +88,10 @@ SAMPLES_199C_TIP = (
     "capture may be part of a sweep. AUTO switches glitch detect back on.")
 REPLAY_CAPTURE_TIP = ("Capture this past screen into the library. On a 199C a past screen is 300 min/max pairs, "
                       "whatever the Depth.")
+REPLAY_EMPTY_TIP = ("The meter's replay buffer is empty (Back to live empties it); it refills while the meter is "
+                    "live: press Refresh")
+REPLAY_LIVE_TIP = ("Leave Replay: the meter acquires live again. This empties the meter's replay buffer, which "
+                   "refills while live.")
 
 
 def _number(value: float | None) -> str:
@@ -443,7 +447,8 @@ class FlukePanel(QWidget):
         is_199c = self._profile is not None and self._profile.setup_map == "199c"
         for label_txt, canonical in (SAMPLES_199C_ITEMS if is_199c else SAMPLES_190_ITEMS):
             self.samples_combo.addItem(label_txt, canonical)
-        self.samples_combo.setToolTip(SAMPLES_199C_TIP if is_199c else SAMPLES_190_TIP)
+        self._samples_tip = SAMPLES_199C_TIP if is_199c else SAMPLES_190_TIP
+        self.samples_combo.setToolTip(self._samples_tip)
         self.samples_combo.activated.connect(self._on_samples_picked)
         if not self._has_depth:
             self.samples_label.hide()
@@ -459,7 +464,9 @@ class FlukePanel(QWidget):
         self.replay_capture_button.setToolTip(REPLAY_CAPTURE_TIP)
         self.replay_capture_button.clicked.connect(self.capture_replay_frame)
         self.replay_live_button = QPushButton("Back to live")
-        self.replay_live_button.setToolTip("Leave Replay: the meter acquires live again")
+        self.replay_live_button.setToolTip(REPLAY_LIVE_TIP)
+        self._replay_screens: int | None = None     # the buffer as last read (None: not read yet)
+        self._meter_held = False                    # the meter's own HOLD: Replay shows a held screen
         self.replay_live_button.clicked.connect(lambda: self.run_action("arm"))
         self._replay_widgets = (self.replay_label, self.replay_spin, self.replay_count_label,
                                 self.replay_capture_button, self.replay_live_button)
@@ -1280,6 +1287,8 @@ class FlukePanel(QWidget):
         """The meter's replay buffer: how many screens it holds (the oldest is -(screens - 1)) and which is shown."""
         self.replay_count_label.setText(f"of {screens} screens")
         self.replay_spin.setMinimum(-(screens - 1) if screens > 0 else -99)
+        self._replay_screens = screens
+        self._paint_controls()
 
     def request_bench_capture(self, tag: object, group: dict | None = None, captures_dir=None) -> None:
         """Capture all: this meter's own capture of the inputs that are on at capture time (read from QS
@@ -1794,6 +1803,8 @@ class FlukePanel(QWidget):
         """The meter's own HOLD, as its status word says it. Arm (`AT`) is what clears it on the meter,
         and the refresh after it is what clears it here."""
         self.held_label.setVisible(bool(held))
+        self._meter_held = bool(held)
+        self._paint_controls()
 
     @Slot(str, str)
     def _on_download_needs_consent(self, channels: str, folder: str) -> None:
@@ -2697,7 +2708,7 @@ class FlukePanel(QWidget):
         """The shared read-back flash: the step field's own line, or - for a choice combo, which has none -
         the combo itself, with the Hantek's styles and timings. The "the meter chose" tip is only for the
         flash: the control's own tip comes back with it."""
-        default = self._form_tips.get(w, "")
+        default = self._form_tips.get(w, self._samples_tip if w is self.samples_combo else "")
         delay = setup_form.FLASH_MS if ok else 4 * setup_form.FLASH_MS
         if isinstance(w, QComboBox) and not w.isEditable():
             w.setStyleSheet(setup_form._OK_STYLE if ok else setup_form._DIFF_STYLE)
@@ -2916,8 +2927,12 @@ class FlukePanel(QWidget):
             self.samples_combo.setEnabled(self._form_free())
         if self._has_replay:                    # one request at a time, and none while Live streams
             replay_free = capture_free and not self.live_button.isChecked()
-            for widget in (self.replay_spin, self.replay_capture_button, self.replay_live_button):
-                widget.setEnabled(replay_free)
+            empty = self._replay_screens == 0   # Back to live empties the meter's buffer (hardware-notes 199C-7)
+            self.replay_spin.setEnabled(replay_free and not empty)
+            self.replay_capture_button.setEnabled(replay_free and not empty)
+            self.replay_capture_button.setToolTip(REPLAY_EMPTY_TIP if empty else REPLAY_CAPTURE_TIP)
+            # leaving Replay empties the buffer: offered only while the meter holds a screen
+            self.replay_live_button.setEnabled(replay_free and self._meter_held)
         if self._is_190_2ch:
             if self.dmm_mode_combo is not None:
                 dmm_ok = free and self._can_dmm

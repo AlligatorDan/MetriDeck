@@ -844,3 +844,19 @@ def test_samples_full_is_refused_on_a_199c(fake_199c):
     result = run_cli("-i", "fluke199c", "fluke", "samples", "full")
     assert result.exit_code == 2
     assert "the 199C has no Full record length" in result.output + result.stderr
+
+
+def _depth_fixture(name: str) -> bytes:
+    return (Path(__file__).parent / "fixtures" / "199c" / name).read_bytes()
+
+
+def test_capture_of_a_partial_sweep_says_so(manual_199c):
+    """Final review: the CLI prints the panel's words for a partial sweep (spec §2), as text and as data."""
+    manual_199c.setup = _depth_fixture("qs_normal_100ms.bin")
+    manual_199c.traces = {10: _depth_fixture("qw10_partial_100ms.bin")}
+    result = run_cli("-i", "fluke199c", "fluke", "capture", "A")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert "partial sweep, 813 of 2400 samples (406.5 ms of 1.2 s)" in result.output
+    result = run_cli("--json", "-i", "fluke199c", "fluke", "capture", "A")
+    assert result.exit_code == 0, result.output + str(result.exception)
+    assert json.loads(result.output)["partial_sweep"] == "813 of 2400 samples (406.5 ms of 1.2 s)"

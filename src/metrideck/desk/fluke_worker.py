@@ -936,15 +936,16 @@ class FlukeWorker(QObject):
     def _read_replay(self, meter) -> None:
         """A Replay meter's buffer (`RP`: the screens it holds, and the one shown), for the panel's Replay row.
         A meter without Replay is asked nothing. A recording TrendPlot that `RP` would end is left alone, and a
-        meter that refuses `RP` (only scope mode was benched, hardware-notes 199C-7) leaves the row as it was:
-        neither takes the rest of a Refresh down with it."""
+        meter that refuses `RP` or answers it unreadably (only scope mode was benched, hardware-notes 199C-7)
+        leaves the row as it was: none of them takes the rest of a Refresh down with it. A lost link is not
+        swallowed here."""
         if not getattr(getattr(meter, "profile", None), "has_replay", False):
             return
         try:
             screens, index = meter.replay_status()
         except RecordingWouldStop:
             return
-        except FlukeRejected as e:
+        except ProtocolError as e:              # a refusal, or a reply it could not read (final review 4)
             log.info("fluke replay buffer not read: %s", e)
             return
         self._emit(self.replay_state, int(screens), int(index))
