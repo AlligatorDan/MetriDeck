@@ -107,10 +107,10 @@ class _LoopbackScpiServer:
 # ---- WAVEDESC parsing & sample decoding ----------------------------------------------------------
 
 @pytest.mark.parametrize("comm_type,comm_order,adc_bit,code_per_div", [
-    (0, 1, 8, 30.0),      # 8-bit BYTE, little-endian
-    (1, 1, 12, 7680.0),   # 12-bit WORD, little-endian
-    (1, 0, 12, 7680.0),   # 12-bit WORD, big-endian (HIFIRST)
-    (0, 0, 8, 30.0),      # 8-bit BYTE, big-endian
+    (0, 0, 8, 30.0),      # 8-bit BYTE, LSB first (the default)
+    (1, 0, 12, 7680.0),   # 12-bit WORD, LSB first
+    (1, 1, 12, 7680.0),   # 12-bit WORD, MSB first
+    (0, 1, 8, 30.0),      # 8-bit BYTE, MSB first
 ])
 def test_wavedesc_roundtrip_and_sample_decode(comm_type, comm_order, adc_bit, code_per_div):
     orig = WaveDesc(
@@ -151,7 +151,7 @@ def test_wavedesc_roundtrip_and_sample_decode(comm_type, comm_order, adc_bit, co
     eff_voffset = orig.voffset * orig.probe
     codes = np.round((expected_v + eff_voffset) * (orig.code_per_div / eff_vdiv))
     if comm_type == 1:
-        dtype = "<i2" if comm_order == 1 else ">i2"
+        dtype = ">i2" if comm_order == 1 else "<i2"
         payload = codes.astype(dtype).tobytes()
     else:
         payload = codes.astype("i1").tobytes()
@@ -163,12 +163,12 @@ def test_wavedesc_errors():
     with pytest.raises(ProtocolError, match="too short"):
         parse_wavedesc(b"WAVEDESC" + b"\x00" * 20)
 
-    bad_ct = bytearray(pack_wavedesc(WaveDesc(1, 1, 100, 0, 1, 1.0, 0.0, 7680.0, 12, 1e-6, 0.0, 1.0)))
+    bad_ct = bytearray(pack_wavedesc(WaveDesc(1, 0, 100, 0, 1, 1.0, 0.0, 7680.0, 12, 1e-6, 0.0, 1.0)))
     bad_ct[32:34] = b"\x05\x00"
     with pytest.raises(ProtocolError, match="comm_type"):
         parse_wavedesc(bytes(bad_ct))
 
-    bad_dt = bytearray(pack_wavedesc(WaveDesc(1, 1, 100, 0, 1, 1.0, 0.0, 7680.0, 12, 1e-6, 0.0, 1.0)))
+    bad_dt = bytearray(pack_wavedesc(WaveDesc(1, 0, 100, 0, 1, 1.0, 0.0, 7680.0, 12, 1e-6, 0.0, 1.0)))
     bad_dt[176:180] = b"\x00\x00\x00\x00"
     with pytest.raises(ProtocolError, match="horiz_interval"):
         parse_wavedesc(bytes(bad_dt))
@@ -236,14 +236,14 @@ def test_siglent_hd_probe_10x_trigger_delay_and_depth_thinning(report_thinned_po
         assert len(cap_thin.ch1.volts) / cap_thin.ch1.srate == pytest.approx(5e-3, rel=0.01)
         assert cap_thin.ch1.trigger_index == pytest.approx(2000, abs=2)
 
-        # Shifted trigger delay (+500 us -> 60% of 5 ms window) and off-screen delay (+4 ms -> > len, NOT clamped!)
+        # Shifted trigger delay (+500 us -> 40% of 5 ms window) and off-screen delay (4 ms -> before the record, NOT clamped!)
         scope.set_timebase(500e-6, delay_s=500e-6)
         cap_shifted = scope.capture(channels=[1], depth=4000)
-        assert cap_shifted.ch1.trigger_index == pytest.approx(2400, abs=2)
+        assert cap_shifted.ch1.trigger_index == pytest.approx(1600, abs=2)
 
         scope.set_timebase(500e-6, delay_s=4e-3)
         cap_off = scope.capture(channels=[1], depth=4000)
-        assert cap_off.ch1.trigger_index > len(cap_off.ch1.volts)
+        assert cap_off.ch1.trigger_index == pytest.approx(-1200, abs=2)
 
 
 @pytest.mark.parametrize("idn_str", [

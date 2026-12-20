@@ -121,6 +121,16 @@ def _normalize_address(address: str, *, connection: str, default_port: int | Non
     raise ValueError(f"unsupported address connection {connection!r}")
 
 
+def normal_endpoint(endpoint: str | None, *, connection: str, default_port: int | None = None) -> str | None:
+    """An address or port as the registry would write it, so that two ways of writing one compare equal."""
+    if not endpoint:
+        return None
+    if connection == "serial":
+        return normalize_port(str(endpoint))
+    kind = "visa" if "::" in str(endpoint) and "://" not in str(endpoint) else "tcp"
+    return _normalize_address(str(endpoint), connection=kind, default_port=default_port)
+
+
 def _validate(entry: object, others: list[InstrumentConfig]) -> InstrumentConfig:
     """The one rule for an entry, loaded or about to be added. `others` are the entries already accepted."""
     if not isinstance(entry, dict):

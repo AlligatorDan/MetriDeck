@@ -16,8 +16,8 @@ from pathlib import Path
 from ..errors import DsoError
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
 from .client import RemoteTransport
-from .endpoint import instance_lock, process_alive, service_dir, try_lock_file, unlock_file
-from .launch import fetch_status, find_service
+from .endpoint import instance_lock, process_alive, read_endpoint, service_dir, try_lock_file, unlock_file
+from .launch import fetch_status, find_service, somebody_listens
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -127,6 +127,11 @@ def _report_unrestored(directory: Path) -> None:
 def _stop(force: bool) -> int:
     ep = find_service()
     if ep is None:
+        stuck = read_endpoint()
+        if somebody_listens(stuck):
+            print(f"the MetriDeck service (PID {stuck.pid}) is running but does not answer. If that does not change, "
+                  "end that process.", file=sys.stderr)
+            return 1
         print("the scope service is not running", file=sys.stderr)
         return 1
     exited = _process_waiter(ep.pid)

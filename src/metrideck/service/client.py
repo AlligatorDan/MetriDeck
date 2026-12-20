@@ -101,9 +101,12 @@ class RemoteTransport:
                 on_wait: Callable[[dict], None] | None = None,
                 instrument: str | None = None, protocol: int = 1, serial_port: str | None = None,
                 cancel: threading.Event | None = None,
-                on_socket: Callable[[socket.socket], None] | None = None) -> "RemoteTransport":
+                on_socket: Callable[[socket.socket], None] | None = None,
+                expect: dict[str, str | None] | None = None) -> "RemoteTransport":
         """Connect and say hello. `instrument` (None: the Hantek) needs `protocol` 2. With `serial_port` (also
-        protocol 2) the service refuses the hello unless it has the instrument on that port.
+        protocol 2) the service refuses the hello unless it has the instrument on that port. `expect`: the `model`
+        and `endpoint` this client believes `instrument` has; the service refuses the hello if it knows another
+        instrument by that name.
 
         `cancel` and `on_socket` let another thread end a connect that is blocked, a `hello` queued for the
         lock included: it sets `cancel`, then closes every socket `on_socket` was given, and the connect
@@ -126,6 +129,7 @@ class RemoteTransport:
             header["instrument"] = instrument       # left out for the default: null is no instrument
         if serial_port is not None:
             header["port"] = serial_port
+        header.update({f"expect_{what}": value for what, value in (expect or {}).items() if value is not None})
         try:
             reply, _ = self._request(header, waits=True)
             self.client_id = reply.get("client_id")
@@ -159,6 +163,11 @@ class RemoteTransport:
         further use. A request that swallows it (giving a hold back does) leaves only this to say so."""
         preempted = self._preempted
         return str(preempted) if preempted is not None else None
+
+    @property
+    def usable(self) -> bool:
+        """False once no request can go through any more, whatever ended the connection."""
+        return not self._closed and self._preempted is None
 
     def _drop_socket(self, why: str | None = None) -> None:
         """Close the link. `why`: the request that had to give it up - kept as `lost`, so a connection that
@@ -548,7 +557,6 @@ class RemoteScpiTransport:
         self.instrument_id = instrument_id
         self.resource_name = f"service://{instrument_id}"
         self._timeout_ms = int(timeout_ms)
-        self.lost = False
         self.identity: str | None = None
 
     @classmethod
@@ -563,6 +571,7 @@ class RemoteScpiTransport:
         timeout_ms: int = 3000,
         wait_s: float | None = None,
         on_wait: Callable[[dict], None] | None = None,
+        expect: dict[str, str | None] | None = None,
     ) -> "RemoteScpiTransport":
         remote = RemoteTransport.connect(
             endpoint,
@@ -574,8 +583,13 @@ class RemoteScpiTransport:
             wait_s=wait_s,
             on_wait=on_wait,
             timeout_ms=timeout_ms,
+            expect=expect,
         )
         return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms)
+
+    @property
+    def lost(self) -> bool:
+        return not self._remote.usable
 
     max_payload_bytes: int = MAX_PAYLOAD - 64
 
@@ -590,11 +604,11 @@ class RemoteScpiTransport:
     def _deadline_s(self) -> float:
         return max(5.0, (self._timeout_ms / 1000.0) + 5.0)
 
+    def _scpi(self, header: dict) -> tuple[dict, bytes]:
+        return self._remote._request(header, deadline_s=self._deadline_s())
+
     def write(self, cmd: str) -> None:
-        self._remote._request(
-            {"op": "scpi_write", "cmd": cmd.strip()},
-            deadline_s=self._deadline_s(),
-        )
+        self._scpi({"op": "scpi_write", "cmd": cmd.strip()})
 
     def write_raw(self, data: bytes) -> None:
         self.write(data.decode("ascii", errors="replace"))
@@ -603,10 +617,7 @@ class RemoteScpiTransport:
         raise DsoError("RemoteScpiTransport does not support standalone read_raw(); use query() or query_binary()")
 
     def query(self, cmd: str) -> str:
-        reply, _ = self._remote._request(
-            {"op": "scpi_query", "cmd": cmd.strip(), "timeout_s": self._timeout_ms / 1000.0},
-            deadline_s=self._deadline_s(),
-        )
+        reply, _ = self._scpi({"op": "scpi_query", "cmd": cmd.strip(), "timeout_s": self._timeout_ms / 1000.0})
         return str(reply["reply"])
 
     def query_binary(self, cmd: str) -> bytes:
@@ -618,6 +629,12 @@ class RemoteScpiTransport:
 
     def hold(self, wait_s: float | None = None):
         return self._remote.hold(wait_s=wait_s)
+
+    def on_release(self, cmd: str | None) -> None:
+        """Within `hold()`: have the service send `cmd` when the hold ends, however it does (None: not any more).
+        A service that is too old to know how sends nothing."""
+        if "scpi_on_release" in self._remote.features:
+            self._scpi({"op": "scpi_on_release", "cmd": cmd})
 
     def close(self) -> None:
         self._remote.close()

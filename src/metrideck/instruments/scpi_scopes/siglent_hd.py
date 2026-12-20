@@ -9,6 +9,7 @@ Implements the `WaveformSource` capability protocol with zero Qt dependencies:
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import struct
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ import numpy as np
 from ...errors import DsoError, ProtocolError
 from ...transport import FakeScpiTransport, Transport
 from ...waveform import Capture, Trace
-from .base import ScpiScopeBase, open_scope_transport, parse_scpi_bool, parse_scpi_float
+from .base import ScpiScopeBase, parse_scpi_bool, parse_scpi_float
 
 WAVEDESC_LEN = 346
 DEFAULT_CHUNK_POINTS = 200_000
@@ -49,7 +50,7 @@ class WaveDesc:
     """Decoded fields from Siglent's 346-byte `WAVEDESC` binary waveform descriptor."""
 
     comm_type: int           # 0 = BYTE (int8), 1 = WORD (int16)
-    comm_order: int          # 0 = big-endian (HIFIRST), 1 = little-endian (LOFIRST)
+    comm_order: int          # 0 = LSB first (little-endian, the default), 1 = MSB first
     points: int              # wave_array_count
     first_point: int
     sparsing: int
@@ -58,8 +59,13 @@ class WaveDesc:
     code_per_div: float      # ADC counts per division (e.g. 30.0 for 8-bit, 7680.0 for 12-bit WORD)
     adc_bit: int             # 8, 10, or 12
     horiz_interval: float    # dt (seconds per sample)
-    horiz_offset: float      # trigger delay / t0 (seconds)
+    horiz_offset: float      # trigger delay (seconds); the first sample is at delay - 5 divisions
     probe: float             # probe attenuation factor
+
+
+def wavedesc_endian(raw: bytes) -> str:
+    """Byte order of the descriptor's own fields, as a `struct` prefix: both flags are 0 or 1 only when read correctly."""
+    return "<" if all(flag in (0, 1) for flag in struct.unpack_from("<HH", raw, 32)) else ">"
 
 
 def parse_wavedesc(raw: bytes) -> WaveDesc:
@@ -70,16 +76,7 @@ def parse_wavedesc(raw: bytes) -> WaveDesc:
     if len(raw) < WAVEDESC_LEN:
         raise ProtocolError(f"Siglent WAVEDESC too short: got {len(raw)} bytes, expected >= {WAVEDESC_LEN}")
 
-    # comm_order @ offset 34 determines byte order (0 = big-endian HIFIRST, 1 = little-endian LOFIRST)
-    order_le = struct.unpack_from("<H", raw, 34)[0]
-    order_be = struct.unpack_from(">H", raw, 34)[0]
-    if order_le == 0 and order_be == 0:
-        endian = ">"
-    elif order_le == 1:
-        endian = "<"
-    else:
-        endian = "<" if struct.unpack_from("<H", raw, 32)[0] in (0, 1) else ">"
-
+    endian = wavedesc_endian(raw)
     comm_type = struct.unpack_from(f"{endian}H", raw, 32)[0]
     comm_order = struct.unpack_from(f"{endian}H", raw, 34)[0]
     if comm_type not in (0, 1):
@@ -123,7 +120,7 @@ def pack_wavedesc(desc: WaveDesc) -> bytes:
     """Serialize a `WaveDesc` into a valid 346-byte Siglent `WAVEDESC` binary descriptor."""
     buf = bytearray(WAVEDESC_LEN)
     buf[0:8] = b"WAVEDESC"
-    endian = "<" if desc.comm_order == 1 else ">"
+    endian = ">" if desc.comm_order == 1 else "<"
     struct.pack_into(f"{endian}H", buf, 32, desc.comm_type)
     struct.pack_into(f"{endian}H", buf, 34, desc.comm_order)
     struct.pack_into(f"{endian}I", buf, 116, max(0, int(desc.points)))
@@ -146,7 +143,7 @@ def decode_siglent_samples(raw: bytes, desc: WaveDesc) -> np.ndarray:
     `voffset` alongside `probe`, so both are scaled by `desc.probe`.
     """
     if desc.comm_type == 1:
-        dtype = np.dtype("<i2" if desc.comm_order == 1 else ">i2")
+        dtype = np.dtype(">i2" if desc.comm_order == 1 else "<i2")
         if len(raw) % 2:
             raw = raw[:-1]
     else:
@@ -204,15 +201,10 @@ class SiglentHD(ScpiScopeBase):
             )
         opts = dict(options or {})
         skip_idn = bool(opts.get("skip_idn_check", False))
-        tr = open_scope_transport(
-            endpoint,
-            default_port=cls.default_port,
-            timeout_ms=timeout_ms,
-            options=opts,
-            instrument_id=instrument_id,
-        )
+        tr, follow_service = cls._open_transport(
+            endpoint, timeout_ms=timeout_ms, options=opts, instrument_id=instrument_id, model=model_id)
         try:
-            return cls(
+            scope = cls(
                 tr,
                 channel_count=channel_count,
                 model_id=model_id or ("siglent-sds802x-hd" if channel_count == 2 else "siglent-sds800x-hd"),
@@ -220,6 +212,8 @@ class SiglentHD(ScpiScopeBase):
                 verify_idn=not skip_idn,
                 chunk_points=int(opts.get("chunk_points", DEFAULT_CHUNK_POINTS)),
             )
+            follow_service(scope)
+            return scope
         except BaseException:
             tr.close()
             raise
@@ -357,30 +351,18 @@ class SiglentHD(ScpiScopeBase):
             else:
                 wanted = [self._check_channel(c) for c in channels]
 
-            was_running = False
-            triggered = True
+            freeze, triggered, fresh = contextlib.nullcontext(), True, True
             if depth is None:
-                try:
-                    tstat = self.transport.query(":TRIGger:STATus?").strip().upper()
-                    was_running = tstat not in ("STOP", "READY", "")
-                    if tstat:
-                        triggered = tstat != "AUTO"
-                except Exception:  # noqa: BLE001
-                    was_running = False
-                if was_running:
-                    self.transport.write(":TRIGger:STOP")
+                status = self.transport.query(":TRIGger:STATus?").strip().upper()
+                triggered = status != "AUTO"
+                fresh = status not in ("ARM", "READY")      # it waits for a trigger: the record is an older one
+                if status not in ("STOP", ""):
+                    freeze = self._stopped(":TRIGger:STOP", ":TRIGger:RUN")
 
-            try:
-                try:
-                    tdiv = parse_scpi_float(self.transport.query(":TIMebase:SCALe?"), what="timebase scale")
-                except Exception:  # noqa: BLE001
-                    tdiv = None
-
+            with freeze:
+                tdiv = self._number(":TIMebase:SCALe?")
                 self.transport.write(f":WAVeform:WIDTh {w_mode}")
-                try:
-                    max_pts = int(round(parse_scpi_float(self.transport.query(":WAVeform:MAXPoint?"), what="MAXPoint")))
-                except Exception:  # noqa: BLE001 - fall back to conservative chunk size
-                    max_pts = self._chunk_points
+                max_pts = int(round(self._number(":WAVeform:MAXPoint?") or self._chunk_points))
                 chunk_size = max(1000, min(self._chunk_points, max_pts))
                 max_payload = getattr(self.transport, "max_payload_bytes", None)
                 if isinstance(max_payload, int) and max_payload > 0:
@@ -436,10 +418,10 @@ class SiglentHD(ScpiScopeBase):
 
                     dt_eff = desc.horiz_interval * eff_sparsing
                     srate = 1.0 / dt_eff
-                    # Siglent WAVEDESC offset 180 is trigger delay (0 when trigger is centered across 10 divisions):
-                    # t[i] = -delay - 5 * tdiv + i * dt_eff  ==>  t = 0 at idx = (5 * tdiv + delay) / dt_eff.
+                    # The programming guide EN11F (the one that covers the SDS800X HD): t[i] = delay - 5 * tdiv + i * dt.
+                    # The older EN11D subtracts the delay. Not yet checked on a real scope.
                     span_half_s = 5.0 * tdiv if (tdiv is not None and tdiv > 0) else 0.5 * desc.points * desc.horiz_interval
-                    trig_idx = int(round((span_half_s + desc.horiz_offset) / dt_eff))
+                    trig_idx = int(round((span_half_s - desc.horiz_offset) / dt_eff))
                     eff_vdiv = desc.vdiv * desc.probe
                     eff_voffset = desc.voffset * desc.probe
                     sample_res = eff_vdiv / desc.code_per_div
@@ -453,44 +435,27 @@ class SiglentHD(ScpiScopeBase):
                         sample_resolution=sample_res,
                     )
 
-                return Capture(traces=traces, triggered=triggered, fresh=True)
-            finally:
-                if was_running:
-                    try:
-                        self.transport.write(":TRIGger:RUN")
-                    except Exception:  # noqa: BLE001
-                        pass
+                return Capture(traces=traces, triggered=triggered, fresh=fresh)
 
     def settings(self) -> dict[str, str]:
         """Snapshot key scope settings in the standard MetriDeck settings dict format."""
         out: dict[str, str] = {"Model": self.display_name}
         with self._hold_session():
-            try:
-                out[":TIMebase:SCALe"] = str(parse_scpi_float(self.transport.query(":TIMebase:SCALe?")))
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                out[":ACQuire:MDEPth"] = self.transport.query(":ACQuire:MDEPth?").strip()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                out[":TRIGger:EDGE:SOURce"] = self.transport.query(":TRIGger:EDGE:SOURce?").strip()
-                out[":TRIGger:EDGE:SLOPe"] = self.transport.query(":TRIGger:EDGE:SLOPe?").strip()
-                out[":TRIGger:EDGE:LEVel"] = str(parse_scpi_float(self.transport.query(":TRIGger:EDGE:LEVel?")))
-                out[":TRIGger:MODE"] = self.transport.query(":TRIGger:MODE?").strip()
-            except Exception:  # noqa: BLE001
-                pass
+            self._read_setting(out, ":TIMebase:SCALe", ":TIMebase:SCALe?", parse_scpi_float)
+            self._read_setting(out, ":ACQuire:MDEPth", ":ACQuire:MDEPth?")
+            self._read_setting(out, ":TRIGger:EDGE:SOURce", ":TRIGger:EDGE:SOURce?")
+            self._read_setting(out, ":TRIGger:EDGE:SLOPe", ":TRIGger:EDGE:SLOPe?")
+            self._read_setting(out, ":TRIGger:EDGE:LEVel", ":TRIGger:EDGE:LEVel?", parse_scpi_float)
+            self._read_setting(out, ":TRIGger:MODE", ":TRIGger:MODE?")
             for ch in range(1, self.channel_count + 1):
-                try:
-                    on = self.channel_enabled(ch)
-                    out[f":CHANnel{ch}:DISPlay"] = "ON" if on else "OFF"
-                    if on:
-                        out[f":CHANnel{ch}:SCALe"] = str(parse_scpi_float(self.transport.query(f":CHANnel{ch}:SCALe?")))
-                        out[f":CHANnel{ch}:OFFSet"] = str(parse_scpi_float(self.transport.query(f":CHANnel{ch}:OFFSet?")))
-                        out[f":CHANnel{ch}:COUPling"] = self.transport.query(f":CHANnel{ch}:COUPling?").strip()
-                        out[f":CHANnel{ch}:PROBe"] = str(parse_scpi_float(self.transport.query(f":CHANnel{ch}:PROBe?")))
-                except Exception:  # noqa: BLE001
-                    pass
+                prefix = f":CHANnel{ch}"
+                self._read_setting(out, f"{prefix}:DISPlay", f"{prefix}:SWITch?",
+                                   lambda reply: "ON" if parse_scpi_bool(reply) else "OFF")
+                if out.get(f"{prefix}:DISPlay") == "ON":
+                    self._read_setting(out, f"{prefix}:SCALe", f"{prefix}:SCALe?", parse_scpi_float)
+                    self._read_setting(out, f"{prefix}:OFFSet", f"{prefix}:OFFSet?", parse_scpi_float)
+                    self._read_setting(out, f"{prefix}:COUPling", f"{prefix}:COUPling?")
+                    self._read_setting(out, f"{prefix}:PROBe", f"{prefix}:PROBe?", parse_scpi_float)
         return out
 
 
@@ -577,7 +542,7 @@ class FakeSiglentHD:
         reported_pts = math.ceil(self.points / step) if self.report_thinned_points else self.points
         return WaveDesc(
             comm_type=1 if is_word else 0,
-            comm_order=1,  # little-endian
+            comm_order=0,  # LSB first, a real scope's default
             points=reported_pts,
             first_point=0,
             sparsing=step,

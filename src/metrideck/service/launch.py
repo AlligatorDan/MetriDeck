@@ -1,6 +1,7 @@
 """Finding the running scope service, and starting it on demand."""
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import socket
@@ -11,10 +12,14 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from ..errors import DsoError
+from ..errors import DsoError, InstrumentMismatch, ServiceGone
 from ..instruments.registry import instruments_path
-from .endpoint import Endpoint, read_endpoint, service_dir
+from .endpoint import Endpoint, process_alive, read_endpoint, service_dir
 from .protocol import check_cancel, raise_for, recv_msg, register_socket, send_msg
+
+log = logging.getLogger("metrideck.service")
+
+_SLOW_ANSWER_S = 5.0            # a service that is there gets this long to say what it has
 
 
 # Throughout, `cancel` and `on_socket` are those of `RemoteTransport.connect`: a cancelled call raises
@@ -62,6 +67,77 @@ def find_service(directory: Path | None = None, *, cancel: threading.Event | Non
         check_cancel(cancel)
         return None
     return ep
+
+
+def service_entry(instrument_id: str, *, model: str | None = None,
+                  endpoint: str | None = None) -> tuple[Endpoint, dict] | None:
+    """The running service and what it says about this instrument. None: no service runs, or it does not have
+    the instrument, so whoever wants it connects to it directly.
+
+    Going past a service that does have it would put two programs on one instrument without either knowing. So a
+    service that is there but does not answer is an error, and so is one that is just letting go of it.
+    `model` and `endpoint` are what the caller takes the instrument for: another one by the same name (the registry
+    was changed since the service read it) raises `InstrumentMismatch`."""
+    ep = find_service()
+    if ep is None:
+        ep = read_endpoint()                        # it may only be slow to answer
+        if not somebody_listens(ep):
+            return None
+    status = fetch_status(ep, _SLOW_ANSWER_S, protocol=2)
+    if status is None:
+        raise ServiceGone(f"the MetriDeck service is running but does not answer, and it may be using {instrument_id}: "
+                          "try again, or stop it with: metrideck service --stop")
+    entry = (status.get("instruments") or {}).get(instrument_id)
+    if not entry:
+        return None
+    if entry.get("retiring"):
+        raise DsoError(f"the MetriDeck service is just letting go of {instrument_id}: try again in a moment")
+    here, there = entry.get("port"), endpoint
+    if (model not in (None, entry.get("model", model))
+            or (there is not None and here is not None and here.casefold() != there.casefold())):
+        raise InstrumentMismatch(
+            f"instrument '{instrument_id}' is {entry.get('model')} on {here} in the running service, not "
+            f"{model or entry.get('model')} on {there or here} (the registry changed; restart the service)")
+    return ep, entry
+
+
+class ServiceWatch:
+    """For a program that talks to an instrument directly because no service had it: `appeared()` once one does.
+
+    Two programs on one instrument without either knowing is what the service is there to prevent, and it may be
+    started at any time. Cheap enough to ask before every operation: without a service it reads one small file."""
+
+    _AGAIN_S = 5.0                                  # the same service may get the instrument later
+
+    def __init__(self, instrument_id: str, *, model: str | None = None, endpoint: str | None = None) -> None:
+        self._asks = {"instrument_id": instrument_id, "model": model, "endpoint": endpoint}
+        self._seen: tuple[Endpoint, float] | None = None
+
+    def appeared(self) -> bool:
+        ep = read_endpoint()
+        if ep is None:
+            return False
+        now = time.monotonic()
+        if self._seen is not None and self._seen[0] == ep and now - self._seen[1] < self._AGAIN_S:
+            return False
+        try:
+            found = service_entry(**self._asks) is not None
+        except DsoError as e:                       # it does not answer, or means another instrument
+            log.info("%s stays on its own connection: %s", self._asks["instrument_id"], e)
+            found = False
+        self._seen = None if found else (ep, time.monotonic())
+        return found
+
+
+def somebody_listens(ep: Endpoint | None) -> bool:
+    """A live process has this endpoint open. (A crashed service leaves its file behind.)"""
+    if ep is None or not process_alive(ep.pid):
+        return False
+    try:
+        socket.create_connection(("127.0.0.1", ep.port), timeout=5.0).close()
+    except OSError:
+        return False
+    return True
 
 
 def _executable() -> str:

@@ -10,6 +10,7 @@ Implements the `WaveformSource` capability protocol with zero Qt dependencies:
 """
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -19,7 +20,7 @@ import numpy as np
 from ...errors import DsoError, ProtocolError
 from ...transport import FakeScpiTransport, Transport
 from ...waveform import Capture, Trace
-from .base import ScpiScopeBase, open_scope_transport, parse_scpi_bool, parse_scpi_float
+from .base import ScpiScopeBase, parse_scpi_bool, parse_scpi_float
 from .siglent_hd import _ieee_block, _synth_waveform
 
 DEFAULT_WORD_CHUNK = 125_000   # 125k x 2 B = 250 KB (Rigol transfer buffer limit)
@@ -139,15 +140,10 @@ class RigolDHO(ScpiScopeBase):
             )
         opts = dict(options or {})
         skip_idn = bool(opts.get("skip_idn_check", False))
-        tr = open_scope_transport(
-            endpoint,
-            default_port=cls.default_port,
-            timeout_ms=timeout_ms,
-            options=opts,
-            instrument_id=instrument_id,
-        )
+        tr, follow_service = cls._open_transport(
+            endpoint, timeout_ms=timeout_ms, options=opts, instrument_id=instrument_id, model=model_id)
         try:
-            return cls(
+            scope = cls(
                 tr,
                 channel_count=channel_count,
                 model_id=model_id or ("rigol-dho802" if channel_count == 2 else "rigol-dho800"),
@@ -155,6 +151,8 @@ class RigolDHO(ScpiScopeBase):
                 verify_idn=not skip_idn,
                 chunk_points=opts.get("chunk_points"),
             )
+            follow_service(scope)
+            return scope
         except BaseException:
             tr.close()
             raise
@@ -313,20 +311,15 @@ class RigolDHO(ScpiScopeBase):
             else:
                 wanted = [self._check_channel(c) for c in channels]
 
-            was_running = False
-            triggered = True
+            freeze, triggered, fresh = contextlib.nullcontext(), True, True
             if wf_mode == "RAW":
-                try:
-                    tstat = self.transport.query(":TRIG:STAT?").strip().upper()
-                    was_running = tstat not in ("STOP", "")
-                    if tstat:
-                        triggered = tstat != "AUTO"
-                except Exception:  # noqa: BLE001
-                    was_running = False
-                if was_running:
-                    self.transport.write(":STOP")
+                status = self.transport.query(":TRIG:STAT?").strip().upper()
+                triggered = status != "AUTO"
+                fresh = status != "WAIT"                    # it waits for a trigger: the record is an older one
+                if status not in ("STOP", ""):
+                    freeze = self._stopped(":STOP", ":RUN")
 
-            try:
+            with freeze:
                 traces: dict[int, Trace] = {}
                 for ch in wanted:
                     self.transport.write(f":WAV:SOUR CHAN{ch}")
@@ -383,44 +376,27 @@ class RigolDHO(ScpiScopeBase):
                         sample_resolution=pre.yinc,
                     )
 
-                return Capture(traces=traces, triggered=triggered, fresh=True)
-            finally:
-                if was_running:
-                    try:
-                        self.transport.write(":RUN")
-                    except Exception:  # noqa: BLE001
-                        pass
+                return Capture(traces=traces, triggered=triggered, fresh=fresh)
 
     def settings(self) -> dict[str, str]:
         """Snapshot key scope settings in the standard MetriDeck settings dict format."""
         out: dict[str, str] = {"Model": self.display_name}
         with self._hold_session():
-            try:
-                out[":TIMebase:SCALe"] = str(parse_scpi_float(self.transport.query(":TIM:MAIN:SCAL?")))
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                out[":ACQuire:MDEPth"] = self.transport.query(":ACQ:MDEP?").strip()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                out[":TRIGger:EDGE:SOURce"] = self.transport.query(":TRIG:EDGE:SOUR?").strip()
-                out[":TRIGger:EDGE:SLOPe"] = self.transport.query(":TRIG:EDGE:SLOP?").strip()
-                out[":TRIGger:EDGE:LEVel"] = str(parse_scpi_float(self.transport.query(":TRIG:EDGE:LEV?")))
-                out[":TRIGger:MODE"] = self.transport.query(":TRIG:SWE?").strip()
-            except Exception:  # noqa: BLE001
-                pass
+            self._read_setting(out, ":TIMebase:SCALe", ":TIM:MAIN:SCAL?", parse_scpi_float)
+            self._read_setting(out, ":ACQuire:MDEPth", ":ACQ:MDEP?")
+            self._read_setting(out, ":TRIGger:EDGE:SOURce", ":TRIG:EDGE:SOUR?")
+            self._read_setting(out, ":TRIGger:EDGE:SLOPe", ":TRIG:EDGE:SLOP?")
+            self._read_setting(out, ":TRIGger:EDGE:LEVel", ":TRIG:EDGE:LEV?", parse_scpi_float)
+            self._read_setting(out, ":TRIGger:MODE", ":TRIG:SWE?")
             for ch in range(1, self.channel_count + 1):
-                try:
-                    on = self.channel_enabled(ch)
-                    out[f":CHANnel{ch}:DISPlay"] = "ON" if on else "OFF"
-                    if on:
-                        out[f":CHANnel{ch}:SCALe"] = str(parse_scpi_float(self.transport.query(f":CHAN{ch}:SCAL?")))
-                        out[f":CHANnel{ch}:OFFSet"] = str(parse_scpi_float(self.transport.query(f":CHAN{ch}:OFFS?")))
-                        out[f":CHANnel{ch}:COUPling"] = self.transport.query(f":CHAN{ch}:COUP?").strip()
-                        out[f":CHANnel{ch}:PROBe"] = str(parse_scpi_float(self.transport.query(f":CHAN{ch}:PROB?")))
-                except Exception:  # noqa: BLE001
-                    pass
+                key, name = f":CHANnel{ch}", f":CHAN{ch}"
+                self._read_setting(out, f"{key}:DISPlay", f"{name}:DISP?",
+                                   lambda reply: "ON" if parse_scpi_bool(reply) else "OFF")
+                if out.get(f"{key}:DISPlay") == "ON":
+                    self._read_setting(out, f"{key}:SCALe", f"{name}:SCAL?", parse_scpi_float)
+                    self._read_setting(out, f"{key}:OFFSet", f"{name}:OFFS?", parse_scpi_float)
+                    self._read_setting(out, f"{key}:COUPling", f"{name}:COUP?")
+                    self._read_setting(out, f"{key}:PROBe", f"{name}:PROB?", parse_scpi_float)
         return out
 
 

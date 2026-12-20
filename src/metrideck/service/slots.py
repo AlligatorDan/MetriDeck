@@ -67,6 +67,8 @@ class InstrumentSlot:
         self.active_ops = 0                     # admitted and not finished (queued ones included)
         self._in_use = threading.Lock()         # see the module docstring
         self._link: FlukeLink | None = None     # changed with `_in_use` and `io` both held
+        # What to send when a client's lock ends, such as RUN after a capture that stopped a LAN scope
+        self._on_release: dict[ClientInfo, str] = {}            # under `state_lock`
         self._timer_lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._closer = ClientInfo(id=0, name="MetriDeck service (closing port)", pid=os.getpid(),
@@ -101,9 +103,7 @@ class InstrumentSlot:
                         if self.broker.holder is not c:
                             conn.implicit = False
                             raise DsoError("lost the instrument lock")
-                    if self._link is None:
-                        self._open(c)
-                    return self._transaction(fn, powers_off)
+                    return self._open_and_run(c, fn, powers_off)
             finally:
                 if conn.implicit:
                     conn.implicit = False
@@ -114,6 +114,12 @@ class InstrumentSlot:
                 stopping = self.stopping
             if stopping:
                 self._changed()                 # the service tracks which ports it is still waiting for
+
+    def _open_and_run(self, c: ClientInfo, fn: Callable[[FlukeLink], T], powers_off: bool = False) -> T:
+        """With `_in_use` held."""
+        if self._link is None:
+            self._open(c)
+        return self._transaction(fn, powers_off)
 
     def _open(self, c: ClientInfo) -> None:
         """With `_in_use` held. The state says "open" before the first transaction, which may take 20 s."""
@@ -168,6 +174,35 @@ class InstrumentSlot:
         if failure is not None:
             raise failure
         return result
+
+    # ---- what a job leaves to be done -------------------------------------------------------------
+
+    def send_on_release(self, c: ClientInfo, cmd: str | None) -> None:
+        """Send `cmd` when the lock that `c` holds ends, however it does: a crash, an override or a release.
+        None: there is nothing to do any more."""
+        self.broker.check(c)
+        if cmd is not None and self.broker.holder is not c:
+            raise DsoError(f"hold {self.config.id} first")
+        with self.state_lock:
+            if cmd is None:
+                self._on_release.pop(c, None)
+            else:
+                self._on_release[c] = cmd
+
+    def keep_promises(self, c: ClientInfo | None = None) -> None:
+        """Send what was to be sent once `c` (None: any client) had let go. Never raises."""
+        with self.state_lock:
+            due = {client: cmd for client, cmd in self._on_release.items() if c in (None, client)}
+            for client in due:
+                del self._on_release[client]
+        for client, cmd in due.items():
+            who = f"{client.name} (PID {client.pid})"
+            try:
+                with self._in_use:
+                    self._open_and_run(client, lambda link, cmd=cmd: link.write(cmd))
+                log.info("%s: sent %s for %s", self.config.id, cmd, who)
+            except Exception as e:  # noqa: BLE001 - the hand-over it is part of must go on
+                log.warning("%s: could not send %s for %s: %s", self.config.id, cmd, who, e)
 
     # ---- the link ---------------------------------------------------------------------------------
 
@@ -229,6 +264,7 @@ class InstrumentSlot:
     def _cleanup(self, c: ClientInfo, abnormal: bool) -> None:
         if self._ended is not None:
             self._ended(c)
+        self.keep_promises(c)
         with self._in_use:  # the meter is not handed over while an op is in progress
             pass            # (the link leaves nothing half-done: each of its calls is a whole transaction)
 

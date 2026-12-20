@@ -18,6 +18,7 @@ Scope.open(share=True)          # hold only per call, or inside `with scope.tran
 ```
 
 - **Polite release:** `scope.on_release_request(fn)` invokes `fn(requester)` on a background thread when another client clicks **Ask to release** in the Desk status bar. **Override** pre-empts the holder (`Preempted` on its next call).
+- **LAN scopes and the service:** a script or the CLI that opened a LAN scope directly moves to the service once one is running. If the service does not answer, a LAN scope is not opened behind its back: stop it with `metrideck service --stop`, which names the process to end if it does not answer that either.
 - **CLI flags & commands:** `metrideck --direct ...`, `metrideck --wait-scope S ...`, `metrideck status`, `metrideck service --status`, `metrideck service --stop [--force]`, `metrideck service --fake --no-tray`.
 - **Paths (override via environment variables):**
   - Service logs: Windows `%LOCALAPPDATA%\MetriDeck\service\service.log` · Linux `~/.local/share/MetriDeck/service/service.log` (`METRIDECK_SERVICE_DIR`)

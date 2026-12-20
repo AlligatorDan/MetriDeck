@@ -428,7 +428,7 @@ class ScpiScopePanel(QWidget):
         self._pump_queue()
 
     def _pump_queue(self) -> None:
-        if self._busy or self._closed or not self._op_queue:
+        if self._busy or not self._op_queue:            # once closed, only the saves are left in it
             return
         kind, fn, on_done = self._op_queue.popleft()
         self._busy = True
@@ -453,7 +453,10 @@ class ScpiScopePanel(QWidget):
         self._in_flight_count = max(0, self._in_flight_count - 1)
 
         if self._closed:
-            if kind == "bench" and on_done is not None:
+            if error and kind in ("capture", "bench", "save"):
+                log.warning("%s: %s", self._display_name, error)
+                self.message.emit(f"{self._display_name}: {error}")
+            if kind in ("bench", "save") and on_done is not None:
                 # Deliver already-saved Capture-all answer even while panel is closing (M4).
                 on_done(result, error)
             if self._driver_lock.acquire(blocking=False):
@@ -461,6 +464,7 @@ class ScpiScopePanel(QWidget):
                     self._close_driver_locked()
                 finally:
                     self._driver_lock.release()
+            self._pump_queue()
             if self._in_flight_count == 0:
                 self.saves_finished.emit()
             return
@@ -495,8 +499,7 @@ class ScpiScopePanel(QWidget):
         self.capture_button.setEnabled(False)
 
         def _do(drv: ScpiScopeBase):
-            cap = drv.capture(depth=depth)
-            st = drv.settings()
+            cap, st = drv.capture_with_settings(depth=depth)
             rec = self.library.save_capture(
                 cap,
                 name=name,
@@ -605,8 +608,7 @@ class ScpiScopePanel(QWidget):
         depth = self._selected_depth()
 
         def _do(drv: ScpiScopeBase):
-            cap = drv.capture(depth=depth)
-            st = drv.settings()
+            cap, st = drv.capture_with_settings(depth=depth)
             rec = self.library.save_capture(
                 cap,
                 name=self._display_name,
@@ -793,9 +795,11 @@ class ScpiScopePanel(QWidget):
             self._status_label.setText(sv.text or "Ready")
 
     def shutdown(self) -> bool:
+        """False: something is still being read or saved. A frame that was to be saved is, before this is True."""
         self.stop_live()
         self._closed = True
-        self._op_queue.clear()
+        self._op_queue = deque(op for op in self._op_queue if op[0] == "save")
+        self._pump_queue()
         if self._driver_lock.acquire(blocking=False):
             try:
                 self._close_driver_locked()
