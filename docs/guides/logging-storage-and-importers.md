@@ -87,9 +87,14 @@ Import captures from third-party oscilloscopes into the MetriDeck **Library** (r
 | Format ID | File types | Supported dialects |
 | --- | --- | --- |
 | `csv` | `.csv`, `.txt` | **Rigol** (`X,CH1,CH2,Start,Increment`), **Siglent** (`Second,Volt` + header block), **Tektronix** (5-column inline & preamble), **European** (`;`-delimited decimal-comma), and **generic / MetriDeck** CSV |
-| `rigol-wfm` | `.bin` | **Rigol `RG01` `.bin`** (`DHO800/900/1000/4000`, `MSO5000`; documented 16B + 140B + 16B + float32 layout) |
+| `rigol-wfm` | `.bin` | **Rigol `RG01` / `RG03` `.bin`** (`DHO800/900/1000/4000`, `MSO5000`) |
 | `tek-wfm` | `.wfm` | **Tektronix `:WFM#003`** (077-0220-xx; little/big-endian int & float payloads, label channel detection, precharge/postcharge offsets) |
 | `siglent-bin` | `.bin`, `.trc` | **Siglent raw `WAVEDESC`** (`.bin` / `.trc`; preserves channel `wave_source`, probe attenuation, offset, and sparsing) |
+| `lecroy-trc` | `.trc` | **Teledyne LeCroy `.trc`** (template `LECROY_2_3`, one sweep per file; a sequence of several segments is refused) |
+
+> **CSV files that are refused:** a capture has one fixed sample rate, so a file whose time column is clearly uneven, or has an unknown unit in brackets, is an error. A single missing or repeated row can go unnoticed when the times are printed with few digits (`0, 1, 2, 4, 5`): the sample rate is then slightly wrong. A blank or non-numeric sample stays in its place as a gap. Units in the headings (`mV`, `A`, `ms`) are used.
+
+> **Siglent trigger position:** Siglent's two programming guides disagree on the sign of the trigger delay. MetriDeck follows the newer one, which names the SDS800X HD. It has not been checked on a scope: compare the trigger position of a delayed capture with the scope's screen.
 
 > **Explicitly deferred binary formats:** Rigol `DS1000Z` `.wfm` (`01 FF FF FF`), legacy Tektronix `:WFM#001`/`:WFM#002`, and Siglent USB `.bin` v1.0 / v2.0 / v4.0 containers are **explicitly rejected** with an actionable `ImportFormatError` (CLI exit code `2`) rather than guessed, pending hardware-exported reference fixtures. Export those scopes as CSV (or Rigol `RG01` `.bin` / raw `WAVEDESC`) instead.
 

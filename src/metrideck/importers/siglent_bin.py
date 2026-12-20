@@ -19,6 +19,7 @@ import numpy as np
 from ..errors import ProtocolError
 from ..instruments.scpi_scopes.siglent_hd import WAVEDESC_LEN, decode_siglent_samples, parse_wavedesc, wavedesc_endian
 from ..waveform import Capture, Trace
+from .lecroy_trc import is_lecroy
 from .types import ImportedCapture, ImportFormatError
 
 
@@ -97,6 +98,8 @@ def import_siglent_bin(path: str | Path) -> ImportedCapture:
         raise ImportFormatError(f"{p.name}: Siglent .bin too short ({len(raw)} bytes)")
     ts = datetime.fromtimestamp(p.stat().st_mtime).astimezone()
 
+    if is_lecroy(raw):
+        raise ImportFormatError(f"{p.name}: this is a LeCroy .trc file, not a Siglent one (use format lecroy-trc)")
     if b"WAVEDESC" in raw[:64]:
         return _parse_wavedesc_file(raw, p, ts)
 

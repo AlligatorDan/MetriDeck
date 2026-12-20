@@ -713,7 +713,7 @@ class LibraryTab(QWidget):
             self,
             "Import oscilloscope capture",
             str(self.library.dir),
-            "Oscilloscope Captures (*.csv *.wfm *.bin *.trc);;CSV (*.csv);;Tektronix WFM (*.wfm);;Rigol RG01 / Siglent Binary (*.bin *.trc);;All files (*)",
+            "Oscilloscope Captures (*.csv *.wfm *.bin *.trc);;CSV (*.csv);;Tektronix WFM (*.wfm);;Rigol, Siglent, LeCroy Binary (*.bin *.trc);;All files (*)",
         )
         if not path:
             return

@@ -1,7 +1,7 @@
-"""Pure-Python binary importer for Rigol `RG01` `.bin` captures (DHO800/900/1000/4000, MSO5000).
+"""Pure-Python binary importer for Rigol `RG01` / `RG03` `.bin` captures (DHO800/900/1000/4000, MSO5000).
 
-Implements Rigol's documented `RG01` binary file layout (matching Keysight/Agilent `AG01`):
-- File Header (16 B): cookie `b"RG"`, version `b"01"`, `file_size` (`u64`), `n_waveforms` (`u32`)
+Implements Rigol's documented binary file layout (matching Keysight/Agilent `AG01` / `AG03`):
+- File Header (16 B): cookie `b"RG"`, version `b"03"` (or `b"01"`), `file_size` (`u64`), `n_waveforms` (`u32`)
 - Per-waveform block:
   - Waveform Header (140 B): `header_size` (`u32`), `waveform_type` (`u32`), `n_buffers` (`u32`),
     `points` (`u32`), `count` (`u32`), `x_display_range` (`f32`), `x_display_origin` (`f64`),
@@ -12,6 +12,9 @@ Implements Rigol's documented `RG01` binary file layout (matching Keysight/Agile
     - Waveform Data Header (16 B): `header_size` (`u32`), `buffer_type` (`u16`),
       `bytes_per_point` (`u16`), `buffer_size` (`u64`)
     - Raw sample payload (`buffer_size` B; `<f4` Volts for `buffer_type` 1/2/3)
+
+The MSO5000 writes `RG01` with 32-bit sizes, so its file header and data headers are 12 bytes, and leaves the labels
+empty. `x_origin` is the time from the first sample to the trigger, positive when the trigger is in the record.
 
 Rigol DS1000Z `.wfm` (`01 FF FF FF`) uses an unrelated interleaved layout and is explicitly
 rejected with an actionable error until hardware-verified fixtures are added.
@@ -30,10 +33,11 @@ from ..waveform import Capture, Trace
 from .types import ImportedCapture, ImportFormatError
 
 _DS1000Z_MAGIC = b"\x01\xff\xff\xff"
-_RG01_MAGIC = b"RG01"
+_RG_MAGICS = (b"RG01", b"RG03")
 _FILE_HDR_LEN = 16
 _WF_HDR_MIN_LEN = 140
 _DATA_HDR_MIN_LEN = 16
+_SHORT_HDR_LEN = 12                 # MSO5000: file header and data header, with 32-bit sizes
 
 _Y_UNITS: dict[int, str] = {
     0: "",
@@ -61,12 +65,17 @@ def _estimate_vdiv(volts: np.ndarray) -> float:
     return max(span / 6.0, 1e-6) if (math.isfinite(span) and span > 0) else 1.0
 
 
+def _has_short_headers(raw: bytes) -> bool:
+    """The first waveform header starts with its own length, so it shows where the file header ends."""
+    return raw[2:4] == b"01" and struct.unpack_from("<I", raw, _SHORT_HDR_LEN)[0] in range(_WF_HDR_MIN_LEN, 1024)
+
+
 def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
     if len(raw) < _FILE_HDR_LEN:
         raise ImportFormatError(f"{path.name}: Rigol RG01 file too short ({len(raw)} bytes)")
-    cookie, version, file_size, n_waveforms = struct.unpack_from("<2s2sQI", raw, 0)
-    if cookie != b"RG" or version != b"01":
-        raise ImportFormatError(f"{path.name}: invalid Rigol RG01 header {raw[:4]!r}")
+    short = _has_short_headers(raw)
+    file_size, n_waveforms = struct.unpack_from("<II" if short else "<QI", raw, 4)
+    data_hdr_fmt, data_hdr_min = ("<IHHI", _SHORT_HDR_LEN) if short else ("<IHHQ", _DATA_HDR_MIN_LEN)
     if file_size > len(raw):
         raise ImportFormatError(
             f"{path.name}: Rigol RG01 file truncated (header file_size={file_size}, actual={len(raw)})"
@@ -76,7 +85,7 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
 
     traces: dict[int, Trace] = {}
     model = ""
-    cursor = _FILE_HDR_LEN
+    cursor = _SHORT_HDR_LEN if short else _FILE_HDR_LEN
     timebase_s: float | None = None
 
     for wf_idx in range(n_waveforms):
@@ -119,10 +128,10 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
         env_max: np.ndarray | None = None
 
         for buf_idx in range(n_buffers):
-            if cursor + _DATA_HDR_MIN_LEN > len(raw):
+            if cursor + data_hdr_min > len(raw):
                 raise ImportFormatError(f"{path.name}: truncated in data header {buf_idx + 1} of waveform {wf_idx + 1}")
-            data_hdr_size, buf_type, bpp, buf_size = struct.unpack_from("<IHHQ", raw, cursor)
-            if data_hdr_size < _DATA_HDR_MIN_LEN or cursor + data_hdr_size + buf_size > len(raw):
+            data_hdr_size, buf_type, bpp, buf_size = struct.unpack_from(data_hdr_fmt, raw, cursor)
+            if data_hdr_size < data_hdr_min or cursor + data_hdr_size + buf_size > len(raw):
                 raise ImportFormatError(
                     f"{path.name}: RG01 data buffer out of bounds (hdr={data_hdr_size}, size={buf_size})"
                 )
@@ -149,7 +158,7 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
             continue
 
         srate = 1.0 / float(x_inc)
-        trig_idx = int(round(-float(x_orig) / float(x_inc)))
+        trig_idx = int(round(float(x_orig) / float(x_inc)))
         vdiv = _estimate_vdiv(normal_volts)
         unit = _Y_UNITS.get(int(y_units), "V") or "V"
         envelope = (env_min, env_max) if (env_min is not None and env_max is not None and len(env_min) == len(normal_volts)) else None
@@ -164,6 +173,10 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
             envelope=envelope,
         )
 
+    if short and cursor != len(raw):
+        # The MSO5000 puts raw 8-bit memory behind a header that describes 1000 voltages: those are not voltages.
+        raise ImportFormatError(f"{path.name}: holds more data than its headers describe ({len(raw)} bytes, {cursor} "
+                                "described); raw memory exports are not supported, export the screen or CSV instead")
     if not traces:
         raise ImportFormatError(f"{path.name}: Rigol RG01 file contained no decodable analog float32 waveforms")
 
@@ -173,7 +186,7 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
     settings: dict[str, str] = {
         "Vendor": "Rigol",
         "Model": model or "Rigol RG01",
-        "Import format": "rigol-wfm (RG01 .bin)",
+        "Import format": f"rigol-wfm ({raw[:4].decode()} .bin)",
         "Source file": path.name,
         ":TIMebase:SCALe": f"{tb:.6g}",
     }
@@ -184,20 +197,20 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
 
 
 def import_rigol_wfm(path: str | Path) -> ImportedCapture:
-    """Import a Rigol `RG01` `.bin` capture (DHO800/900/1000/4000, MSO5000)."""
+    """Import a Rigol `RG01` or `RG03` `.bin` capture (DHO800/900/1000/4000, MSO5000)."""
     p = Path(path)
     if not p.is_file():
         raise ImportFormatError(f"Rigol waveform file not found: {p}")
     raw = p.read_bytes()
     ts = datetime.fromtimestamp(p.stat().st_mtime).astimezone()
-    if raw[:4] == _RG01_MAGIC:
+    if raw[:4] in _RG_MAGICS:
         return _parse_rg01_bin(raw, p, ts)
     if raw[:4] == _DS1000Z_MAGIC:
         raise ImportFormatError(
             f"{p.name}: Rigol DS1000Z .wfm binary format is not yet supported; "
             "export as Rigol CSV or Rigol RG01 .bin instead"
         )
-    raise ImportFormatError(f"{p.name}: unrecognized Rigol binary magic {raw[:4]!r} (expected b'RG01')")
+    raise ImportFormatError(f"{p.name}: unrecognized Rigol binary magic {raw[:4]!r} (expected b'RG01' or b'RG03')")
 
 
 def build_rigol_rg01_bin(
@@ -207,6 +220,7 @@ def build_rigol_rg01_bin(
     x_origin: float | None = None,
     timebase: float | None = None,
     model: str = "DHO804:DHO8A0001",
+    version: bytes = b"01",
 ) -> bytes:
     """Serialize channels into a spec-compliant Rigol `RG01` `.bin` payload (16B + 140B + 16B + f32)."""
     chans = sorted(channels)
@@ -218,7 +232,7 @@ def build_rigol_rg01_bin(
         arr = np.asarray(channels[ch], dtype="<f4")
         n = len(arr)
         x_disp_range = float(timebase * 10.0) if timebase is not None else float(n * dt)
-        x0 = -(n / 2.0) * dt if x_origin is None else float(x_origin)
+        x0 = (n / 2.0) * dt if x_origin is None else float(x_origin)
         wf_hdr = bytearray(_WF_HDR_MIN_LEN)
         struct.pack_into(
             "<IIIIIfdddII",
@@ -247,5 +261,5 @@ def build_rigol_rg01_bin(
         body.extend(data_bytes)
 
     total_size = _FILE_HDR_LEN + len(body)
-    file_hdr = struct.pack("<2s2sQI", b"RG", b"01", total_size, len(chans))
+    file_hdr = struct.pack("<2s2sQI", b"RG", version, total_size, len(chans))
     return file_hdr + bytes(body)
