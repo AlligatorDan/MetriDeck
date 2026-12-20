@@ -22,7 +22,8 @@ from .features import (ACQ_COUNTS, ACQ_TYPES, AM_DEPTH_RANGE, BURST_RANGE, BURST
                        MOD_FREQ_RANGE, MOD_KINDS, MOD_WAVES)
 from .parsing import _close, _fmt, _friendly, _parse_source, _source_token, _to_bool, _to_float
 from .scpi import canon
-from .errors import CheckFailed, DsoError, ScopeBusy, InvalidMeasurement, NoTrigger, ProtocolError, SettingMismatch
+from .errors import (CheckFailed, DsoError, InvalidMeasurement, NoTrigger, Preempted, ProtocolError, ScopeBusy,
+                     ServiceGone, SettingMismatch)
 from .transport import Transport, VisaTransport
 from .triggers import TriggerModes
 from .units import format_eng
@@ -620,6 +621,9 @@ def _canon_key(key: str) -> str:
 
 _KEY_BY_CANON = {_canon_key(k): k for k in SNAPSHOT_KEYS}
 
+
+_GEN_SWITCH = ":DDS:SWITch"
+_GIVE_UP_AFTER = 3      # settings in a row that could not be restored
 
 # AM depth and FM deviation share this header; the unit keeps one value per modulation type. Journal and
 # snapshot entries for it are keyed per type (":DDS:MODE:DEPThordeviation@AM" / "@FM") so both come back.
@@ -1362,17 +1366,51 @@ class Scope:
 
     @_held
     def apply_settings(self, snap: dict[str, str]) -> None:
-        """Restore a snapshot from settings(). Retries dropped writes; tolerates small snapping."""
-        mismatches = []
+        """Restore a snapshot from settings(). Retries dropped writes; tolerates small snapping.
+
+        A setting that fails does not keep the others from being restored; the first failure is raised at the
+        end. A generator that was off goes off before anything else, and one that was on is only switched on
+        again if all of its settings were restored."""
+        mismatches: list = []
+        failures: list[tuple[str, DsoError]] = []
+        in_a_row = 0
+
+        def restore(key: str, want: str, label: str | None = None) -> bool:
+            nonlocal in_a_row
+            if in_a_row >= _GIVE_UP_AFTER:              # it does not answer at all: each more costs a timeout
+                return False
+            try:
+                done = self._restore_one(key, want, mismatches, label)
+            except (ServiceGone, Preempted):
+                raise                                   # nothing more gets through
+            except DsoError as e:
+                failures.append((label or key, e))
+                in_a_row += 1
+                return False
+            in_a_row = 0
+            return done
+
+        generator_off = _GEN_SWITCH in snap and not _to_bool(snap[_GEN_SWITCH])
+        if generator_off:
+            restore(_GEN_SWITCH, snap[_GEN_SWITCH])
         for key in SNAPSHOT_KEYS:
             if key == _DEPTH_KEY:       # one entry per modulation type, each written back under its type
                 for ek in [k for k in snap if k.startswith(_DEPTH_KEY + "@")]:
                     kind = ek.split("@", 1)[1]
-                    if self._restore_one(":DDS:MODE:TYPE", kind, mismatches):
-                        self._restore_one(key, snap[ek], mismatches, label=ek)
+                    if restore(":DDS:MODE:TYPE", kind):
+                        restore(key, snap[ek], label=ek)
                 continue
-            if key in snap:
-                self._restore_one(key, snap[key], mismatches)
+            if key not in snap:
+                continue
+            if key == _GEN_SWITCH and not generator_off and (
+                    wrong := [k for k, *_ in (*failures, *mismatches) if k.startswith(":DDS")]):
+                log.warning("the generator was not switched on again: %s could not be restored", ", ".join(wrong))
+                continue
+            restore(key, snap[key])
+        for key, e in failures:
+            log.warning("restore %s failed: %s", key, e)
+        if failures:
+            raise failures[0][1]
         for key, want, got in mismatches:
             log.warning("restore %s: wanted %s, scope is at %s", key, want, got)
         if mismatches and self.strict:

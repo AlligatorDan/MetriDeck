@@ -1,6 +1,10 @@
 """The same Scope scenarios over a direct transport and over the scope service."""
 from __future__ import annotations
 
+import signal
+import threading
+import time
+
 import numpy as np
 import pytest
 
@@ -66,3 +70,64 @@ def test_8M_two_channels_rejected_before_usb_traffic(rig):
     with pytest.raises(ValueError, match="one-channel only; use 4M"):
         s.capture(points=8_000_000)
     assert not any("POIN" in c and "?" not in c for c in fake.log[n:])
+
+
+def test_ctrl_c_during_a_request_does_not_leave_the_generator_on(rig, monkeypatch):
+    """The answer to the interrupted request is still on its way: what is sent next must not take it for its own."""
+    s, fake = rig
+    query, interrupted = fake.query, []
+
+    def interrupting(cmd: str) -> str:
+        if armed and "TIMebase" in cmd and not interrupted:
+            interrupted.append(cmd)
+            signal.raise_signal(signal.SIGINT)
+            time.sleep(0.3)
+        return query(cmd)
+
+    armed = False
+    monkeypatch.setattr(fake, "query", interrupting)
+    with pytest.raises(KeyboardInterrupt):
+        with s.preserved():
+            s.ch1.set(scale=2.0)
+            s.gen.enabled = True
+            armed = True
+            s.timebase.scale  # noqa: B018
+    assert interrupted
+    assert fake.state["DDS:SWIT"] is False and fake.state["CHAN1:SCAL"] == pytest.approx(10.0)
+    armed = False
+    assert s.ch1.scale == pytest.approx(10.0) and s.timebase.scale == pytest.approx(5e-3)
+
+
+@pytest.mark.parametrize("moment", ["sent", "reading"])
+def test_ctrl_c_at_any_moment_of_a_request_leaves_the_connection_usable(rig, monkeypatch, moment):
+    """Just after the request has left, or with its answer half read: there too the cleanup needs the connection."""
+    s, fake = rig
+    if not isinstance(s.transport, RemoteTransport):
+        pytest.skip("only a request to the service can be interrupted like this")
+    from metrideck.service import client
+
+    name, real = {"sent": ("send_msg", client.send_msg), "reading": ("recv_msg", client.recv_msg)}[moment]
+    interrupted = []
+
+    def interrupting(sock, *args):
+        if moment == "reading" and armed and not interrupted:
+            interrupted.append(True)
+            signal.raise_signal(signal.SIGINT)
+        result = real(sock, *args)
+        if moment == "sent" and armed and not interrupted and threading.current_thread() is threading.main_thread():
+            interrupted.append(True)
+            signal.raise_signal(signal.SIGINT)
+        return result
+
+    armed = False
+    monkeypatch.setattr(client, name, interrupting)
+    with pytest.raises(KeyboardInterrupt):
+        with s.preserved():
+            s.ch1.set(scale=2.0)
+            s.gen.enabled = True
+            armed = True
+            s.timebase.scale  # noqa: B018
+    assert interrupted
+    assert fake.state["DDS:SWIT"] is False and fake.state["CHAN1:SCAL"] == pytest.approx(10.0)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    assert s.ch1.scale == pytest.approx(10.0)

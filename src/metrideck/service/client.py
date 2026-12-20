@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import select
+import signal
 import socket
 import threading
 import time
@@ -29,6 +30,36 @@ def _log_wait(holder: dict | None) -> None:
         log.warning("waiting for the scope…")
 
 
+class _HeldInterrupts:
+    """A Ctrl+C during a request, held back until `deliver()` or the end of the request.
+
+    It would otherwise end the request between any two instructions: with the request sent and nobody aware of
+    it, or its answer half read. The connection is then of no use to the cleanup that follows, which may have an
+    output to switch off. Only the main thread ever sees a Ctrl+C."""
+
+    def __init__(self, hold: bool = True) -> None:
+        self._hold = hold
+        self._handler = None
+        self._held: list[tuple] = []
+
+    def __enter__(self) -> "_HeldInterrupts":
+        if self._hold and threading.current_thread() is threading.main_thread():
+            handler = signal.getsignal(signal.SIGINT)
+            if callable(handler):
+                self._handler = handler
+                signal.signal(signal.SIGINT, lambda *args: self._held.append(args))
+        return self
+
+    def deliver(self) -> None:
+        if self._held:
+            self._handler(*self._held.pop())
+
+    def __exit__(self, *exc) -> None:
+        if self._handler is not None:
+            signal.signal(signal.SIGINT, self._handler)
+            self.deliver()
+
+
 class RemoteTransport:
     """Client side of the scope service (same interface as the direct transports, plus `hold`)."""
 
@@ -52,6 +83,7 @@ class RemoteTransport:
         self._override_held = False             # override() left us holding; release() lets go
         self._preempted: Preempted | None = None
         self._closed = False
+        self._reply_owed = False        # a request was interrupted, and its answer has not been read
         self._lost: str | None = None             # why a request had to give this connection up
         self._last_activity = float("-inf")
         self.client_id: int | None = None
@@ -173,47 +205,60 @@ class RemoteTransport:
             self._in_flight += 1
         try:
             with self._lock:
+                if self._reply_owed:
+                    self._take_owed_reply()
                 notified = started = False
+                between_frames = False              # nothing of the next frame has been read
                 unbounded = (waits or deadline_s is not None
                              or (self._queues and self._depth == 0 and not self._override_held))
-                try:
-                    self._sock.settimeout(self._socket_timeout())
-                    send_msg(self._sock, header, payload)
-                    deadline = None if unbounded else time.monotonic() + self._socket_timeout()
-                    while True:
-                        # a blocking recv can't be interrupted by Ctrl-C on Windows: wait for the reply in slices
-                        while not select.select([self._sock], [], [], _POLL_S)[0]:
-                            if deadline is not None and time.monotonic() >= deadline:
-                                raise socket.timeout("timed out")
-                        if not unbounded:
-                            deadline = time.monotonic() + self._socket_timeout()
-                        # once started, the deadline holds for the whole of each frame, however it trickles in
-                        reply, data = recv_msg(self._sock, deadline if started else None)
-                        if "ok" in reply:
-                            break
-                        if "waiting" in reply:
-                            if not notified:
-                                notified = True
-                                try:
-                                    self._on_wait(reply["waiting"])
-                                except Exception:  # noqa: BLE001 - a notice must never break the call
-                                    log.exception("on_wait callback failed")
-                        elif deadline_s is not None and not started and reply.get("started"):
-                            started = True
-                            deadline = time.monotonic() + deadline_s
-                except BaseException as e:
-                    # the socket is out of step with the service (a late reply would be read as the next one)
-                    if started and isinstance(e, socket.timeout):
-                        why = (f"the MetriDeck service did not finish {header['op']} within "
-                               f"{deadline_s:g} s of starting it")
-                        self._drop_socket(why)      # the caller's error is the budget; the connection went too
-                        raise ScopeTimeout(why) from e
-                    if isinstance(e, (OSError, ValueError)):   # ConnectionError and socket.timeout are OSErrors
-                        why = f"lost connection to the scope service: {e}"
-                        self._drop_socket(why)
-                        raise ServiceGone(why) from e
-                    self._drop_socket()             # interrupted: nothing the connection itself ended on
-                    raise
+                # an interrupted `acquire` gives the connection up whenever that comes: no need to hold it back
+                with _HeldInterrupts(hold=not waits) as interrupts:
+                    try:
+                        self._sock.settimeout(self._socket_timeout())
+                        send_msg(self._sock, header, payload)
+                        deadline = None if unbounded else time.monotonic() + self._socket_timeout()
+                        while True:
+                            # a blocking recv can't be interrupted by Ctrl-C on Windows: wait for the reply in slices
+                            between_frames = True
+                            while True:
+                                interrupts.deliver()
+                                if select.select([self._sock], [], [], _POLL_S)[0]:
+                                    break
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    raise socket.timeout("timed out")
+                            between_frames = False
+                            if not unbounded:
+                                deadline = time.monotonic() + self._socket_timeout()
+                            # once started, the deadline holds for the whole of each frame, however it trickles in
+                            reply, data = recv_msg(self._sock, deadline if started else None)
+                            if "ok" in reply:
+                                break
+                            if "waiting" in reply:
+                                if not notified:
+                                    notified = True
+                                    try:
+                                        self._on_wait(reply["waiting"])
+                                    except Exception:  # noqa: BLE001 - a notice must never break the call
+                                        log.exception("on_wait callback failed")
+                            elif deadline_s is not None and not started and reply.get("started"):
+                                started = True
+                                deadline = time.monotonic() + deadline_s
+                    except BaseException as e:
+                        # the socket is out of step with the service (a late reply would be read as the next one)
+                        if started and isinstance(e, socket.timeout):
+                            why = (f"the MetriDeck service did not finish {header['op']} within "
+                                   f"{deadline_s:g} s of starting it")
+                            self._drop_socket(why)      # the caller's error is the budget; the connection went too
+                            raise ScopeTimeout(why) from e
+                        if isinstance(e, (OSError, ValueError)):   # ConnectionError and socket.timeout are OSErrors
+                            why = f"lost connection to the scope service: {e}"
+                            self._drop_socket(why)
+                            raise ServiceGone(why) from e
+                        if between_frames and not isinstance(e, Exception) and not waits and not notified:
+                            self._reply_owed = True     # Ctrl+C, and the cleanup after it still needs the connection
+                        else:                           # in the queue: the service takes us out of it
+                            self._drop_socket()         # interrupted: nothing the connection itself ended on
+                        raise
             try:
                 raise_for(reply)
             except Preempted as e:
@@ -223,6 +268,37 @@ class RemoteTransport:
         finally:
             with self._state:
                 self._in_flight -= 1
+
+    def _take_owed_reply(self) -> None:
+        """Read the answer to the request that a Ctrl+C interrupted, so that the next one does not get it."""
+        deadline = time.monotonic() + self._socket_timeout()
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([self._sock], [], [], min(left, _POLL_S))[0]:
+                    if left <= 0:
+                        raise socket.timeout("timed out")
+                    continue
+                reply, _ = recv_msg(self._sock, deadline)
+                if "waiting" in reply:              # it was never granted: it must not be carried out later
+                    raise ConnectionError("a request was interrupted while it waited for the instrument")
+                if "ok" in reply:
+                    break
+        except (OSError, ValueError) as e:
+            why = f"lost connection to the scope service: {e}"
+            self._drop_socket(why)
+            raise ServiceGone(why) from e
+        except BaseException:
+            self._drop_socket()
+            raise
+        self._reply_owed = False
+        try:
+            raise_for(reply)
+        except Preempted as e:
+            self._preempted = e
+            raise
+        except DsoError as e:
+            log.info("the interrupted request had failed: %s", e)
 
     # ---- Transport protocol ----------------------------------------------------------
     def write(self, cmd: str) -> None:
