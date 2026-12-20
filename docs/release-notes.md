@@ -1,5 +1,27 @@
 # MetriDeck release notes
 
+## Unreleased
+
+Fixes for captures and logs that could be lost, and for imports that came in with the wrong scale or time. Tested with simulators and sample files only: no Siglent or Rigol scope has been checked on the bench yet.
+
+### Changed
+
+- **CSV files whose time column is clearly uneven, or has an unknown unit in brackets, are refused.** They used to be imported with a wrong sample rate. A single missing or repeated row can still go unnoticed when the times are printed with few digits. Blank samples stay in their place as gaps.
+
+### New
+
+- **Imports:** Teledyne LeCroy `.trc` files, Rigol `RG03` files and the MSO5000's own variant of `RG01`.
+
+### Fixed
+
+- **Closing MetriDeck** waits for a LAN scope frame you asked to save, asks first if a recording is being downloaded from a meter, and no longer ends while the scope connection is still busy.
+- **A log goes on when its `.json` file cannot be written for a moment,** for example while a sync program has it open. The rows were never affected, but the log used to stop.
+- **LAN scopes:** if a program is killed in the middle of a capture that went through the service, the service starts the scope again instead of leaving it stopped. A script that opened the scope directly moves to the service once one is running. A setting that cannot be read no longer costs you the capture. A record captured while the scope was waiting for a trigger is no longer called a new one.
+- **Siglent and Rigol waveforms:** Siglent's 16-bit samples were read in the wrong byte order, and the trigger could be on the wrong side in Siglent captures with a delay and in Rigol files. Siglent's two programming guides disagree on the sign of the delay; MetriDeck follows the newer one.
+- **CSV imports** use the units in the headings (`mV`, `A`, `ms`).
+- **Signal generator after an error or Ctrl+C:** `preserved()` switches the generator off first if it was off before, even if another setting cannot be restored, and switches it on again only if its own settings were. Ctrl+C in the middle of a request no longer breaks the connection that this needs. If the interrupted reply never arrives in time, the generator can still stay on.
+- A capture that cannot be written no longer destroys the file it was to replace (`metrideck fluke capture --npz`), and two captures saved at the same moment in different formats no longer share a name.
+
 ## v0.3.1 — Fluke 199C capture depth and Replay
 
 Built on `v0.3.0`. The Fluke 199C now captures up to ten times as many points per screen, and the 199C and 190-202 panels can save a past screen from the meter's replay buffer. Both were checked on a real 199C (firmware `V08.04`).
