@@ -1,6 +1,5 @@
 import gc
 import subprocess
-import sys
 import threading
 import time
 import weakref
@@ -37,34 +36,6 @@ def tmp_config(tmp_path, monkeypatch):
 
 
 # ---- isolation and leak guards (every desk test) ---------------------------------------------------
-
-@pytest.fixture(autouse=True)
-def _gc_on_gui_thread(request):
-    """Automatic GC off during a Qt test, a full collection on the GUI thread after it (widgets closed by then).
-
-    The root cause of the desk suite hanging: closed windows and stub workers are reference cycles, and the
-    cyclic GC ran on a service / subscription / worker thread, destroying a QObject there while the GUI
-    thread held the GIL - a deadlock between the GIL and Qt's signal-slot lock (see test_gc.py)."""
-    qt_widgets = sys.modules.get("PySide6.QtWidgets")
-    uses_qt = "qtbot" in request.fixturenames or request.path.name == "test_gc.py"
-    if not uses_qt and (qt_widgets is None or qt_widgets.QApplication.instance() is None):
-        yield
-        return
-    was = gc.isenabled()
-    gc.disable()
-    yield
-    qt_widgets = sys.modules.get("PySide6.QtWidgets")
-    app = qt_widgets.QApplication.instance() if qt_widgets is not None else None
-    if app is not None:
-        from PySide6.QtCore import QEvent
-
-        app.processEvents()
-        qt_widgets.QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        if uses_qt or _WORKERS:
-            gc.collect()
-    if was:
-        gc.enable()
-
 
 @pytest.fixture(autouse=True)
 def _desk_home(tmp_path_factory, monkeypatch):
@@ -160,6 +131,8 @@ def _no_leaked_workers(_gc_on_gui_thread, _track_workers):
         problems.append(f"{len(running)} worker thread(s) still running after the test")
     if events:
         problems.append(f"{len(events)} service event subscription thread(s) still running after the test")
+    if _WORKERS:
+        gc.collect()                    # here, on the GUI thread (see `_gc_on_gui_thread`), also without `qtbot`
     if problems:
         pytest.fail("; ".join(problems))
 
