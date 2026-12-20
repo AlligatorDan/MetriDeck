@@ -640,6 +640,34 @@ def test_shutdown_during_connect_starts_no_transfer(qtbot, desk, monkeypatch):
     assert rec.captured == []
 
 
+def test_shutdown_says_whether_the_thread_stopped(qtbot, desk, monkeypatch):
+    """A service that answers status but never the connection request: the window has to ask again later, and is
+    not made to wait the whole time again."""
+    from metrideck.service import launch
+
+    w, drv, rec, fake, ep, service = desk
+    for name in ("SHUTDOWN_WAIT_MS", "SHUTDOWN_ABORT_WAIT_MS", "SHUTDOWN_STUCK_WAIT_MS"):
+        monkeypatch.setattr(ScopeWorker, name, 100)
+    real, entered, release = launch.ensure_service, threading.Event(), threading.Event()
+
+    def stuck(*a, **k):
+        entered.set()
+        release.wait(20)
+        return real(*a, **k)
+
+    monkeypatch.setattr(launch, "ensure_service", stuck)
+    drv.capture.emit(None)
+    try:
+        until(qtbot, entered.is_set)
+        assert w.shutdown() is False
+        monkeypatch.setattr(ScopeWorker, "SHUTDOWN_STUCK_WAIT_MS", 20_000)
+        t0 = time.monotonic()
+        assert w.shutdown() is False and time.monotonic() - t0 < 2
+    finally:
+        release.set()
+    until(qtbot, lambda: w.shutdown() is True)
+
+
 def test_ask_release_reports_delivery(qtbot, desk):
     w, drv, rec, fake, ep, service = desk
     client = Scope(RemoteTransport.connect(ep, name="pytest", pid=4121))

@@ -1720,7 +1720,8 @@ def _instrument_capture(
     if data_target:
         if npz_path and not out_path and storage_format == "auto":
             npz_path = _npz_name(npz_path)
-            captured.save(npz_path)                     # the npz first: it is never lost to a later error
+            # the npz first: it is never lost to a later error, and a file it replaces not to a failed write
+            save_capture_data(captured, npz_path, fmt="npz")
             saved["npz"] = npz_path
         else:
             try:

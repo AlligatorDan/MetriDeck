@@ -72,6 +72,7 @@ class ScopeWorker(QObject):
     OVERRIDE_KEEP_S = 60.0
     SHUTDOWN_WAIT_MS = 5000                # an idle worker quits at once: this is only the margin
     SHUTDOWN_ABORT_WAIT_MS = 5000          # after the connection was cut (the service drains the transfer)
+    SHUTDOWN_AGAIN_WAIT_MS = 100           # once that was in vain: the window asks again every second
     SHUTDOWN_STUCK_WAIT_MS = 15000         # a worker that ignores the cut: it must not outlive the app
 
     def __init__(self) -> None:
@@ -100,6 +101,7 @@ class ScopeWorker(QObject):
         self._capturing = False
         self._override_held = False
         self._cleaned = False
+        self._stuck = False                       # `shutdown()` has waited for the thread in vain
         self._others_since: float | None = None   # grant time of another holder seen since we last held
         self._last_read = float("-inf")           # wall time of our latest settings read (inside a hold)
         self._last_settings: dict | None = None
@@ -138,9 +140,10 @@ class ScopeWorker(QObject):
         self._poll()
 
     @Slot()
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
         """Stop Live, release an override, close the connection and end the thread. Safe to call twice,
-        from any thread; from another thread it waits for the worker thread to finish.
+        from any thread; from another thread it waits for the worker thread to finish. False: it has not, and it
+        must not outlive the window. Ask again later, which does not wait as long.
 
         The caller (the window) must never wait for a slow scope operation: a settings read takes ~25 s on
         the real scope and a deep transfer minutes. A running job is therefore cut like a capture: the
@@ -150,11 +153,13 @@ class ScopeWorker(QObject):
         t = self.qthread
         if t is None or not t.isRunning():
             self._cleanup()
-            return
+            return True
         if QThread.currentThread() is t:
             self._cleanup()
             t.quit()
-            return
+            return True
+        if self._stuck:
+            return t.wait(self.SHUTDOWN_AGAIN_WAIT_MS)
         QMetaObject.invokeMethod(self, "_finish", Qt.QueuedConnection)
         if self._job_running():
             # never make the window wait for a (deep) transfer or a slow read: cut the connection now,
@@ -165,13 +170,16 @@ class ScopeWorker(QObject):
                 log.warning("the scope worker did not stop after the connection was cut")
                 if not t.wait(self.SHUTDOWN_STUCK_WAIT_MS):
                     log.warning("the scope worker thread did not stop")
-            return
+                    self._stuck = True
+            return not self._stuck
         if not t.wait(self.SHUTDOWN_WAIT_MS):
             log.warning("scope worker still busy after %d ms: closing its service connection",
                         self.SHUTDOWN_WAIT_MS)
             self._abort_transport()
             if not t.wait(self.SHUTDOWN_ABORT_WAIT_MS):
                 log.warning("the scope worker thread did not stop")
+                self._stuck = True
+        return not self._stuck
 
     def _job_running(self) -> bool:
         """A job (a capture, a settings read, a change) is running on the worker thread."""

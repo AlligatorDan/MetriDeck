@@ -365,3 +365,52 @@ def test_library_parquet_and_hdf5_listing_sidecar_fingerprint_and_deep_report(tm
     assert (report_dir / deep_rec.data_file.name).exists()
     # Raw per-channel CSV must be omitted for >500k pt capture!
     assert list(report_dir.glob("*_ch1.csv")) == []
+
+
+@pytest.mark.parametrize("fmt", ["npz", "parquet", "hdf5"])
+def test_a_dimensionless_trace_stays_dimensionless(tmp_path, monkeypatch, fmt):
+    if fmt == "parquet":
+        pytest.importorskip("pyarrow")
+    if fmt == "hdf5":
+        _install_fake_h5py(monkeypatch)
+    cap = _sample_capture(50, channels=(1,))
+    cap.traces[1].unit = ""
+    path, _fmt, _notice = save_capture_data(cap, tmp_path / "ratio", fmt=fmt)
+    assert load_capture_data(path).ch1.unit == ""
+
+
+def test_two_formats_never_share_a_stem_when_saved_at_the_same_time(tmp_path, monkeypatch):
+    """The name is free when both look, and each then reserves its own kind of file: the sidecar of one
+    would take the place of the other's."""
+    pytest.importorskip("pyarrow")
+    import threading
+
+    from metrideck.desk import library as library_mod
+
+    both_looked = threading.Barrier(2, timeout=2)
+    real_exists, looked = library_mod.Path.exists, threading.local()
+
+    def exists(path):
+        found = real_exists(path)
+        if path.suffix == ".json" and not getattr(looked, "once", False):
+            looked.once = True
+            try:
+                both_looked.wait()
+            except threading.BrokenBarrierError:
+                pass
+        return found
+
+    monkeypatch.setattr(library_mod.Path, "exists", exists)
+    library, records = Library(tmp_path), []
+
+    def save(fmt):
+        records.append(library.save_capture(_sample_capture(50), name="same", notes=fmt, settings={},
+                                            storage_format=fmt))
+
+    threads = [threading.Thread(target=save, args=(fmt,)) for fmt in ("npz", "parquet")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert len({rec.npz.stem for rec in records}) == 2
+    assert {rec.notes for rec in library.list_captures()} == {"npz", "parquet"}

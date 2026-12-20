@@ -69,6 +69,7 @@ class StubFlukeWorker(QObject):
     setup_saved = Signal(str)
     trend_log_saved = Signal(str)             # the CSV of a TrendPlot recording downloaded to the logs folder
     trend_log_notice = Signal(str)            # what the meter's clock has to say about it
+    trend_log_ended = Signal()                # the download is over, however it went
     done = Signal(str)
     released = Signal()
     writable = Signal(dict)
@@ -615,6 +616,18 @@ def test_download_recording_asks_for_the_inputs_that_are_on(qtbot, library, tmp_
     panel.trend_log_button.click()
     assert worker.calls[-1] == "save_trend_log"
     assert worker.trend_requests == [("A", str(tmp_path / "logs"))]
+
+
+def test_closing_during_a_download_is_asked_about(qtbot, library, tmp_path):
+    panel, worker = build(qtbot, library, logs_dir=tmp_path / "logs")
+    worker.settings.emit({"TrendPlot": "on", "A": "on", "B": "on"})
+    assert not panel.capture_in_progress()
+    panel.trend_log_button.click()
+    assert panel.capture_in_progress()
+    worker.failed.emit("a reading went wrong")                 # something else the meter was doing
+    assert panel.capture_in_progress()
+    worker.trend_log_ended.emit()
+    assert not panel.capture_in_progress()
 
 
 def test_download_recording_tells_the_person_where_it_went(qtbot, library, tmp_path):

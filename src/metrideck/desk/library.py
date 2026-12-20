@@ -549,16 +549,24 @@ class Library:
         ext = format_extension(actual_fmt)
         stem = f"{cap.timestamp:%Y-%m-%d_%H%M%S}_{safe_name(name)}"
         npz, n = target_dir / f"{stem}{ext}", 1
-        while True:                         # reserve the stem atomically: no sibling data file or sidecar may share it (H1)
-            siblings_free = not npz.with_suffix(".json").exists() and not any(
+
+        def siblings_free() -> bool:
+            return not npz.with_suffix(".json").exists() and not any(
                 npz.with_suffix(sfx).exists() for sfx in CAPTURE_SUFFIXES if sfx != ext
             )
-            if siblings_free:
+
+        while True:                         # reserve the stem atomically: no sibling data file or sidecar may share it (H1)
+            if siblings_free():
                 try:
                     with open(npz, "xb"):
-                        break
+                        pass
                 except FileExistsError:
                     pass
+                else:
+                    # looked at again with ours in place: of two formats reserved at once, at least one sees the other
+                    if siblings_free():
+                        break
+                    npz.unlink(missing_ok=True)
             n += 1
             npz = target_dir / f"{stem}_{n}{ext}"
         with self._lock:

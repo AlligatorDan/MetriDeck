@@ -218,3 +218,8 @@ def test_freq_fast_on_8M_trace():
     assert tr.duty() == pytest.approx(50)
     assert tr.rise_time() is not None
     assert time.perf_counter() - t0 < 3
+
+
+def test_a_spectrum_needs_more_than_one_sample():
+    with pytest.raises(analysis.UnusableSignal, match="at least 2 samples"):
+        analysis.spectrum(np.ones(1), 1000.0)

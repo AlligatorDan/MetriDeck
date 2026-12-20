@@ -785,6 +785,22 @@ def test_a_root_capture_of_the_simulated_190_saves_four_inputs(fake_fluke_servic
     assert "captured A, B, C and D" in result.stdout
 
 
+def test_a_root_capture_that_cannot_be_written_keeps_the_file_it_was_to_replace(fake_fluke_service, tmp_path,
+                                                                                monkeypatch):
+    fake_fluke_service("1")
+    npz = tmp_path / "root.npz"
+    npz.write_bytes(b"an earlier capture")
+
+    def full_disk(_self, path):
+        with open(path, "wb") as file:
+            file.write(b"PK")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Capture, "save", full_disk)
+    assert run_cli("-i", "fluke190", "capture", "--npz", str(npz)).exit_code != 0
+    assert npz.read_bytes() == b"an earlier capture"
+
+
 def test_the_two_channel_190_captures_ab_and_refuses_c_before_any_meter(fake_fluke_service, tmp_path,
                                                                        monkeypatch):
     """R5 at the CLI: on the `=2` slot, a capture of AB works and one of C is refused in the arguments -

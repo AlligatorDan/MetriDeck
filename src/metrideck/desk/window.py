@@ -40,7 +40,7 @@ from .status import StatusView
 
 # the worker reconnects (auto-starting the service, or making it reopen USB) on the next action
 _RECOVERABLE = (st.SERVICE_DOWN, st.SCOPE_DOWN)
-CLOSE_DURING_CAPTURE = "A capture is in progress — close anyway? It will be discarded."
+CLOSE_DURING_CAPTURE = "A capture or a recording download is in progress — close anyway? It will be discarded."
 CLOSE_DURING_LOG = ("A log is running. Close anyway? Yes stops the log and closes once its files are "
                     "written; No keeps this window open and the log running.")
 CLOSE_RETRY_MS = 1000                 # a meter thread that will not stop: the window asks it again this often
@@ -1073,12 +1073,12 @@ class MainWindow(QMainWindow):
                 self.config.save()
             except OSError:
                 pass
-            self.worker.shutdown()              # first: no capture can arrive after the saves are drained
             self.log_worker.shutdown()          # a log that already ended leaves no thread behind
             self._close_asked = True            # asked once: a retry is not a new request to close
+        scope_stopped = self.worker.shutdown() is not False     # first: no capture can arrive after the draining
         waveforms_stopped = self.instruments_page.stop_workers()
         meters_stopped = self.meters_page.stop_workers()
-        if not (waveforms_stopped and meters_stopped):
+        if not (scope_stopped and waveforms_stopped and meters_stopped):
             # A meter thread is still talking to its meter. Its saves must not be drained while a capture
             # can still land in them, so nothing is drained yet: the window hides itself, stays open, and
             # asks that meter again a second later until every thread has stopped.
@@ -1087,7 +1087,7 @@ class MainWindow(QMainWindow):
             self._close_timer.start()
             if not self._close_waiting:
                 self._close_waiting = True
-                self.show_message("A meter is still answering. MetriDeck closes as soon as it is finished.")
+                self.show_message("An instrument is still answering. MetriDeck closes as soon as it is finished.")
             return
         self._close_timer.stop()
         QCoreApplication.sendPostedEvents()     # a capture already on its way is delivered (and saved)

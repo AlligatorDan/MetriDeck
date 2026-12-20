@@ -554,6 +554,7 @@ def test_fluke_panel_trend_download_lists_log(qtbot, tmp_path):
             csv = write_log(folder, "TrendPlot", 3, kind="trendplot")
             self.trend_log_notice.emit("the meter clock is off by 3 minutes; times are the meter's")
             self.trend_log_saved.emit(str(csv))
+            self.trend_log_ended.emit()
 
     cfg = DeskConfig(path=tmp_path / "cfg.json")
     win = MainWindow(cfg, StubWorker(), make_fluke_worker=DownloadingFluke)
@@ -1204,6 +1205,20 @@ def test_close_shuts_the_worker_down_before_draining(made, monkeypatch):
     assert order[0] == "worker" and set(order[1:]) == {"capture_tab", "analyse_tab", "report_tab", "library_tab"}
 
 
+def test_close_waits_for_a_scope_thread_that_will_not_stop(made, monkeypatch, qtbot):
+    win, w, _cfg = made
+    asks: list[bool] = []
+    w.shutdown = lambda: asks.append(True) or len(asks) > 1
+    drained: list[str] = []
+    monkeypatch.setattr(win.instruments_page, "shutdown", lambda: drained.append("instruments_page"))
+    monkeypatch.setattr(QApplication.instance(), "quit", lambda: None)
+    win.show()
+    win.close()
+    assert not win.isVisible() and drained == [] and len(asks) == 1
+    until(qtbot, lambda: drained == ["instruments_page"])
+    assert len(asks) == 2 and not win._close_timer.isActive()
+
+
 def test_close_saves_a_capture_posted_before_it(made, qtbot):
     """A capture the worker finished just before the close is still queued: processed, then saved."""
     import threading
@@ -1276,7 +1291,7 @@ def test_close_during_a_capture_asks_first(made, monkeypatch):
     monkeypatch.setattr(QMessageBox, "question", lambda *a: asked.append(a) or Btn.No)
     win.close()
     assert win.isVisible() and "shutdown" not in w.calls
-    assert asked[0][2] == "A capture is in progress — close anyway? It will be discarded."
+    assert asked[0][2] == "A capture or a recording download is in progress — close anyway? It will be discarded."
     assert asked[0][3] == Btn.Yes | Btn.No and asked[0][4] == Btn.No
     monkeypatch.setattr(QMessageBox, "question", lambda *a: Btn.Yes)
     win.close()

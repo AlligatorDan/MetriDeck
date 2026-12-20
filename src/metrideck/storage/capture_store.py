@@ -188,7 +188,7 @@ def _build_trace_from_meta(
         offset=float(meta["offset"]),
         trigger_offset=trig_val,
         sample_resolution=None if res_raw is None else float(res_raw),
-        unit=str(meta.get("unit") or "V"),
+        unit="V" if meta.get("unit") is None else str(meta["unit"]),       # "" is a dimensionless trace
         envelope=envelope,
     )
 
