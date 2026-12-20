@@ -1684,16 +1684,15 @@ def test_row_events_are_published_only_with_the_row(tmp_path, monkeypatch):
     assert [e["row"] for e in meta["recent"]["error"]] == [1]
 
 
-def test_a_sidecar_that_cannot_be_replaced_still_lets_the_committed_row_through(tmp_path, monkeypatch):
-    """The row and its events reach whoever is watching before the periodic sidecar rewrite is attempted.
-    A Library refresh reading the sidecar can, for a few milliseconds, deny the writer replacing it
-    (Windows: "Access is denied"); that ends the run as a write error, but the row already in the CSV and
-    the journal is not hidden from the command line's stream or the Log tab."""
+@pytest.mark.parametrize("refusals", [1, 2])
+def test_a_sidecar_that_cannot_be_replaced_does_not_end_the_log(tmp_path, monkeypatch, refusals):
+    """A backup, an antivirus scan or a Library refresh can deny the writer replacing the sidecar (Windows:
+    "Access is denied"). The rows are in the CSV, so an overnight log goes on: it says so once, and the
+    sidecar is tried again on a later row."""
     clock = RunClock()
     clock.row_work_s = INTERVAL / 5
     definition = make_definition(max_rows=5)
     sources = make_sources(clock)
-    sources["fluke123"].empty[0] = {"A.main": "no reading"}
     seen_rows: list = []
     seen_notices: list = []
     writer, runner = make_log(tmp_path, definition, sources, clock=clock, on_row=seen_rows.append,
@@ -1702,22 +1701,18 @@ def test_a_sidecar_that_cannot_be_replaced_still_lets_the_committed_row_through(
     writes = iter(range(100))
 
     def refused(path, obj):
-        """The first periodic sidecar rewrite - the one after row 0 - meets a reader holding the file."""
-        if next(writes) == 0:
+        if not obj.get("stopped") and next(writes) < refusals:
             raise PermissionError(5, "Access is denied", str(path))
         real_write(path, obj)
 
     monkeypatch.setattr(writer_module, "write_json_atomic", refused)
-    reason = runner.run()
-    assert reason.startswith("write error: writing the sidecar "), reason
+    assert runner.run() == "rows"
 
-    assert [row["row"] for row in seen_rows] == [0]        # the row it had already committed was told
-    assert seen_notices == [("error", {"row": 0, "reading": "fluke123.A.main", "reason": "no reading"})]
-    assert len(csv_rows(writer)) == 1
-    assert [(e["row"], e["reading"]) for e in journal_events(writer) if e["kind"] == "error"] == [
-        (0, "fluke123.A.main")]
-    meta = sidecar(writer)                                # the closing write still records how it ended
-    assert meta["rows"] == 1 and meta["stop_reason"] == reason
+    assert [row["row"] for row in seen_rows] == [0, 1, 2, 3, 4] and len(csv_rows(writer)) == 5
+    assert [kind for kind, _event in seen_notices] == ["error"]
+    assert "Access is denied" in seen_notices[0][1]["reason"] and "tried again" in seen_notices[0][1]["reason"]
+    meta = sidecar(writer)
+    assert meta["rows"] == 5 and meta["stop_reason"] == "rows"
 
 
 # ---- the log is closed whatever ends the run -----------------------------------------------------------------
