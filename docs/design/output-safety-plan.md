@@ -567,3 +567,14 @@ those causes, one step at a time, each committed green:
   `override`, `begin_preserve` and `finish_preserve` already did. `_after_job` and its follow-up cleanup are gone.
   Every case of the interleaving matrix passes without marks. A consequence: while a program's end is being
   settled, another program is refused control as long as the ending one answers for an output that may be on.
+- Step 6 (the ninth review's probes again): its scripts and desktop probes, replayed on the result (the ones that
+  patched `_after_job` or read the panel's old fields adapted to `_settle` and `EngineTracker`), show every
+  finding fixed: an ON refused at 0.0006 A after 0.0004 A was read, for a supply and a load (U1); a refused load ON
+  showing CR at 100 ohm, after which a click switches it on in CR (U2); a clean end after a timeout leaving CH1 off
+  with nothing on record, and a caller that stops waiting just after its ON was decided told it is on, which a
+  clean end leaves (U3); an end at the moment a job's result is made, and after its restoration, agreeing with
+  what was told (U4); B's 30 V never reaching CH1 while its OFF is owed (U5); five ended programs forgotten once
+  CH3 was confirmed off (U6); a restarted service's ON shown, and no OFF claimed while a look settles a conflict
+  (U7, U8); an end not done while its OFF is held, then saying CH1 is not confirmed off (U9); and a stale block's
+  cleanup leaving a later ON of its program on (U10). Scripts that pass `expect_volts`, `expect_amps` or
+  `expect_level` must pass what the instrument reported (`result.output.v_set`), not the value they asked for.
