@@ -30,6 +30,9 @@ def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeo
     return remote
 
 
+NOW = "now"
+
+
 class OutputClient:
     def __init__(self, remote: RemoteTransport, urgent: RemoteTransport, instrument_id: str) -> None:
         self._remote = remote
@@ -76,7 +79,10 @@ class OutputClient:
         self.auth = Auth(self.session, view.epoch)
         return view
 
-    def _epoch(self, auth: Auth | None) -> int | None:
+    def _epoch(self, auth: Auth | str | None) -> int | str | None:
+        """`auth` None: the last one a result gave; `"now"`: decided as the request arrives."""
+        if auth == NOW:
+            return NOW
         auth = self.auth if auth is None else auth
         return None if auth is None else auth.epoch
 
@@ -93,7 +99,7 @@ class OutputClient:
         return self._call("out_query", cmd=cmd)["reply"]
 
     def apply(self, channel: str, *, volts: float | None = None, amps: float | None = None,
-              on: bool | None = None, auth: Auth | None = None, op_id: str | None = None,
+              on: bool | None = None, auth: Auth | str | None = None, op_id: str | None = None,
               renew: bool = False) -> ApplyResult:
         result = apply_from(self._call("out_apply", channel=channel, volts=volts, amps=amps, on=on,
                                        epoch=self._epoch(auth), op_id=op_id, renew=renew)["result"])
@@ -101,7 +107,7 @@ class OutputClient:
         return result
 
     def apply_load(self, *, mode: str | None = None, level: float | None = None, on: bool | None = None,
-                   expected_mode: str | None = None, auth: Auth | None = None, op_id: str | None = None,
+                   expected_mode: str | None = None, auth: Auth | str | None = None, op_id: str | None = None,
                    renew: bool = False) -> ApplyResult:
         result = apply_from(self._call("out_apply_load", mode=mode, level=level, on=on,
                                        expected_mode=expected_mode, epoch=self._epoch(auth), op_id=op_id,
@@ -113,6 +119,21 @@ class OutputClient:
         """Every output off now, whoever controls it; then nothing changes until somebody rearms it."""
         rid = request_id or secrets.token_hex(8)
         return stop_from(self._call("out_safe_state", urgent=True, request_id=rid)["result"])
+
+    def release(self) -> bool:
+        """Give up control, staying connected. False: something this session switched on may be on."""
+        return bool(self._call("out_release")["released"])
+
+    def set_keep_outputs_on(self, keep: bool) -> None:
+        self._call("out_keep", keep=bool(keep))
+
+    @property
+    def lost(self) -> bool:
+        return bool(self._remote.lost) or not self._remote.usable
+
+    @property
+    def client_id(self) -> int | None:
+        return self._remote.client_id
 
     def acknowledge_off(self, channel: str) -> None:
         """Say, as a person who has looked, that an output which cannot report itself is off (OFF was sent)."""
@@ -128,7 +149,7 @@ class OutputClient:
         self.auth = result.auth
         return result
 
-    def begin_preserve(self, auth: Auth | None = None) -> str:
+    def begin_preserve(self, auth: Auth | str | None = None) -> str:
         return self._call("out_begin_preserve", epoch=self._epoch(auth))["handle"]
 
     def finish_preserve(self, handle: str, *, normal: bool) -> PreserveReport:

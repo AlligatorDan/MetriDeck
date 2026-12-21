@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 from ..drivers.loader import REGISTRY
 from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile, ScpiProfileDriver, make_fake_profile_driver
+from ..outputs.driver import OutputDriver
 from ..errors import ControlEnded, SafeStateError
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig, normal_endpoint
@@ -600,8 +601,8 @@ class ScpiInstrumentPanel(QWidget):
                 options=self.config.options_dict,
                 instrument_id=self.config.id,
             )
-            if not isinstance(inst, ScpiProfileDriver):
-                raise RuntimeError(f"expected ScpiProfileDriver for {self.config.model!r}")
+            if not isinstance(inst, (ScpiProfileDriver, OutputDriver)):
+                raise RuntimeError(f"expected a SCPI profile driver for {self.config.model!r}")
             drv = inst
         if self._closed and not allow_closed:
             try:
@@ -632,7 +633,7 @@ class ScpiInstrumentPanel(QWidget):
                     raise RuntimeError(f"{self._display_name}: panel is closed")
                 if self._pending_safe_state and not switching_off:
                     raise RuntimeError("cancelled by safe state")
-                if kind == "change" and self._control_ended:
+                if kind == "change" and self._control_ended and isinstance(drv, OutputDriver):
                     drv.regain_control()
                     self._control_ended = False
                 result = op(drv)
@@ -650,7 +651,9 @@ class ScpiInstrumentPanel(QWidget):
                 self._close_if_done_locked(switching_off)
 
     @staticmethod
-    def _let_others_in(drv: ScpiProfileDriver) -> None:
+    def _let_others_in(drv: ScpiProfileDriver | OutputDriver) -> None:
+        if not isinstance(drv, OutputDriver):
+            return
         try:
             drv.release_control()
         except Exception as exc:  # noqa: BLE001 - the connection is gone, and control with it
@@ -688,22 +691,11 @@ class ScpiInstrumentPanel(QWidget):
     def _switch_everything_off(self) -> tuple[list[SafeStateResult], str]:
         """The safe state itself: each output's result, and why any may still be on."""
         with self._driver_lock:
-            if self._driver is not None and not self._closed:
+            if isinstance(self._driver, OutputDriver) and not self._closed:
                 self._driver.refuse_to_switch_on(False)     # what it was refused to has ended
             failed = tuple(self._outputs)
             try:
-                results = self._off_through_service()
-                if results is not None:
-                    if self._driver is not None:
-                        self._driver.note_switched_off(results)
-                    else:
-                        now = time.time()
-                        self._outputs = {r.channel: _Output(
-                            OutputState(False, now, False) if r.outcome == "confirmed"
-                            else OutputState(may_be_on=r.outcome == "failed"),
-                            False if r.outcome != "failed" else None, r.outcome != "unconfirmed") for r in results}
-                else:
-                    results = self._ensure_driver_locked(allow_closed=True).safe_state() or []
+                results = self._ensure_driver_locked(allow_closed=True).safe_state() or []
                 failed = tuple(r.channel for r in results if r.outcome == "failed")
             except SafeStateError as exc:
                 results = exc.results
@@ -720,18 +712,13 @@ class ScpiInstrumentPanel(QWidget):
                 self._close_if_done_locked(True)
         return results, "; ".join(f"{r.channel}: {r.detail}" for r in results if r.outcome == "failed")
 
-    def _off_through_service(self) -> list[SafeStateResult] | None:
-        if self._fake or not self._owns_driver:
-            return None
-        driver = self._driver                       # read once: called from two threads
+    def _urgent_off(self, driver: OutputDriver) -> None:
+        """Off now, on the engine's urgent connection, while the panel's own operation may still be waiting. The
+        Safe State proper, which reports, follows once that operation has ended."""
         try:
-            return ScpiProfileDriver.emergency_off_through_service(
-                self.config.id, model=self.config.model, endpoint=self._endpoint(),
-                own=getattr(driver.transport, "client_id", None) if driver is not None else None,
-                options=self.config.options_dict)
-        except Exception as exc:  # noqa: BLE001 - the panel's own connection is still there to try
-            log.warning("%s: safe state through the service failed: %s", self._display_name, exc)
-            return None
+            driver.urgent_off()
+        except Exception as exc:  # noqa: BLE001 - the Safe State proper still runs and reports
+            log.warning("%s: safe state failed: %s", self._display_name, exc)
 
     def _endpoint(self) -> str | None:
         """As the service calls it."""
@@ -1119,9 +1106,10 @@ class ScpiInstrumentPanel(QWidget):
             # instrument. It is refused the first, and the second does not hold the outputs up: they go off
             # now, and the safe state proper, which reports, follows once it has ended.
             driver = self._driver
-            if driver is not None:
+            if isinstance(driver, OutputDriver):
                 driver.refuse_to_switch_on(True)
-            threading.Thread(target=self._off_through_service, name="scpi-safe-state", daemon=True).start()
+                threading.Thread(target=self._urgent_off, args=(driver,), name="scpi-safe-state",
+                                 daemon=True).start()
         self._pump_queue()
         self._paint_outputs()
 
@@ -1254,7 +1242,7 @@ class ScpiInstrumentPanel(QWidget):
         self._op_queue.clear()
         self._op_queue.extend(offs)
         driver = self._driver
-        if driver is not None and self._owns_driver:
+        if isinstance(driver, OutputDriver) and self._owns_driver:
             driver.refuse_to_switch_on(True)        # nobody would be there to see it
         if self.switching_off():
             return False

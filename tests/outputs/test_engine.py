@@ -511,3 +511,27 @@ def test_only_an_unreportable_output_that_was_sent_off_can_be_acknowledged(bench
     with pytest.raises(DsoError, match="switch it off first"):
         bench.engine.acknowledge_off(a, "CH3")
     assert bench.engine.view().output("CH3").responsible == "A"
+
+
+# ---- letting go while staying connected -------------------------------------------------------------------
+def test_releasing_control_lets_another_program_in(bench):
+    a, b = bench.session("A"), bench.session("B")
+    bench.engine.apply(a, bench.auth(a), "CH1", volts=1.0)
+    assert bench.engine.release(a) is True
+    assert bench.engine.view().controller is None
+    bench.engine.apply(b, bench.auth(b), "CH1", volts=2.0)
+
+
+def test_control_is_kept_while_something_the_program_switched_on_may_be_on(bench):
+    a = bench.session("A")
+    bench.on(a)
+    assert bench.engine.release(a) is False
+    assert bench.engine.view().controller == a
+
+
+def test_keep_outputs_on_can_be_changed_after_opening(bench):
+    a = bench.session("A")
+    bench.on(a)
+    bench.engine.set_keep_outputs_on(a, True)
+    bench.engine.end_session(a, clean=False)
+    assert bench.sim.is_on("CH1")

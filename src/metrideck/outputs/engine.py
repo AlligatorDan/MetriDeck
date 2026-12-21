@@ -264,6 +264,27 @@ class OutputEngine:
             self._sessions[sid] = _Session(sid, name, int(pid), bool(keep_outputs_on))
             return sid
 
+    def set_keep_outputs_on(self, session: str, keep: bool) -> None:
+        """Whether what this session switched on stays on if it ends abnormally."""
+        with self._lock:
+            self._session(session).keep_outputs_on = bool(keep)
+
+    def release(self, session: str) -> bool:
+        """Give up control while staying connected, so another program may change the instrument. False (and
+        control is kept): something this session switched on may still be on."""
+        with self._lock:
+            s = self._session(session)
+            if self._controller != session:
+                return True
+            if any(o.responsible == session and (o.state is not False or o.needs_off or o.uncertain_since is not None)
+                   for o in self._outputs.values()):
+                return False
+            self._controller = None
+            self._invalidate(f"{s.name} let go of it")
+            self._disrupt(f"{s.name} let go of it")
+        self._publish()
+        return True
+
     def session_alive(self, session: str, *, pid: int) -> bool:
         with self._lock:
             s = self._sessions.get(session)
@@ -1237,8 +1258,8 @@ class OutputEngine:
                 self._last_stop = stop
                 if stop.failed:
                     self._error = "; ".join(f"{r.channel} may still be ON ({r.detail})" for r in stop.failed)
-        log.warning("%s: Safe State %d (%s): %s", self.instrument_id, stop.revision, why,
-                    ", ".join(f"{r.channel} {r.outcome}" for r in stop.results))
+        log.log(logging.WARNING if stop.failed else logging.INFO, "%s: Safe State %d (%s): %s", self.instrument_id,
+                stop.revision, why, ", ".join(f"{r.channel} {r.outcome}" for r in stop.results))
         return stop
 
     def _run_cleanup(self, job: _Job, session: str, channels: list[str], why: str) -> list[SafeStateResult]:

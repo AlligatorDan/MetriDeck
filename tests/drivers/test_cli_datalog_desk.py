@@ -15,10 +15,9 @@ from metrideck.cli import main
 from metrideck.datalog import CsvLogWriter, LogDefinition, LogRunner, ReadingRef, ScpiProfileSource, header_units
 from metrideck.drivers.loader import REGISTRY
 from metrideck.drivers.protocols import PowerStimulus, SafeStateResult
-from metrideck.drivers.scpi_profile import ScpiProfileDriver, make_fake_profile_driver
+from metrideck.drivers.scpi_profile import make_fake_profile_driver
 from metrideck.errors import DsoError
 from metrideck.instruments.registry import InstrumentConfig
-from metrideck.transport import FakeScpiTransport
 
 
 # ---- Headless import purity & top-level API ------------------------------------------------------
@@ -91,20 +90,30 @@ def test_cli_psu_set_status_off_and_dmm_guard_fake():
 
     r_off = runner.invoke(main, ["--json", "psu", "off", "siglent-spd3303x", "--fake"])
     assert r_off.exit_code == 0, r_off.output
-    assert json.loads(r_off.output)["safe_state"] is True
+    assert json.loads(r_off.output)["off"] is True
 
     # L8: psu off on a DMM target must fail cleanly instead of claiming outputs turned OFF
     r_bad = runner.invoke(main, ["psu", "off", "owon-xdm1041", "--fake"])
     assert r_bad.exit_code != 0
 
 
-def _sim_cli(monkeypatch, model: str, **state):
-    """The CLI on one simulated instrument that keeps its state from command to command."""
-    sim = make_fake_profile_driver(REGISTRY.get(model).profile)
-    for ch, values in state.items():
-        sim._fake_state["channels"][ch].update(values) if ch in sim._fake_state["channels"] else \
-            sim._fake_state.update({ch: values})
-    monkeypatch.setattr(REGISTRY, "open_driver", lambda *_a, **_k: sim)
+def _sim_cli(monkeypatch, model: str):
+    """The CLI on one simulated instrument behind one engine: each command is a new session, as through the
+    service."""
+    from metrideck.outputs.driver import LoadDriver, LocalBackend, SupplyDriver, _VirtualClock
+    from metrideck.outputs.engine import OutputEngine
+    from metrideck.outputs.profile import compiled
+    from metrideck.outputs.sim import SimInstrument
+
+    profile = REGISTRY.get(model).profile
+    sim = SimInstrument(profile)
+    clock = _VirtualClock()
+    engine = OutputEngine(compiled(profile), sim.connect, instrument_id=model, clock=clock, sleep=clock.sleep)
+    cls = SupplyDriver if profile.archetype == "power_stimulus" else LoadDriver
+
+    def open_driver(*_a, **_k):
+        return cls(profile, LocalBackend(engine, name="cli", owns_engine=False), sim=sim)
+    monkeypatch.setattr(REGISTRY, "open_driver", open_driver)
 
     def run(*args: str):
         return CliRunner().invoke(main, ["--json", *args])
@@ -112,78 +121,89 @@ def _sim_cli(monkeypatch, model: str, **state):
 
 
 def test_cli_psu_off_is_sent_before_a_refused_setting(monkeypatch):
-    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x", CH1={"on": True})
+    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
+    sim.press("CH1", True)
     res = run("psu", "set", "siglent-spd3303x", "--voltage", "40", "--off")
     assert res.exit_code == 2, res.output
-    assert sim._fake_state["channels"]["CH1"]["on"] is False
+    assert not sim.is_on("CH1")
 
 
 def test_cli_psu_on_off_and_safe(monkeypatch):
-    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x", CH2={"on": True})
-    channels = sim._fake_state["channels"]
+    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
+    sim.press("CH2", True)
     assert run("psu", "on", "siglent-spd3303x", "--channel", "CH1").exit_code == 0
-    assert channels["CH1"]["on"] is True
+    assert sim.is_on("CH1")
     assert run("psu", "off", "siglent-spd3303x", "--ch", "CH1").exit_code == 0
-    assert (channels["CH1"]["on"], channels["CH2"]["on"]) == (False, True)
+    assert (sim.is_on("CH1"), sim.is_on("CH2")) == (False, True)
     res = run("psu", "safe", "siglent-spd3303x")
     assert res.exit_code == 0, res.output
-    assert channels["CH2"]["on"] is False
-    assert json.loads(res.output)["outputs"] == {"CH1": "confirmed", "CH2": "confirmed", "CH3": "unconfirmed"}
+    assert not sim.is_on("CH2")
+    assert json.loads(res.output.splitlines()[0])["outputs"] == {
+        "CH1": "confirmed", "CH2": "confirmed", "CH3": "unconfirmed"}
+
+
+def test_cli_a_safe_state_holds_until_rearm(monkeypatch):
+    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
+    assert run("psu", "safe", "siglent-spd3303x").exit_code == 0
+    res = run("psu", "on", "siglent-spd3303x")
+    assert res.exit_code == 2 and "deliberately" in res.output and not sim.is_on("CH1")
+    assert run("psu", "rearm", "siglent-spd3303x").exit_code == 0
+    assert run("psu", "on", "siglent-spd3303x").exit_code == 0
+    assert sim.is_on("CH1")
+
+
+def test_cli_an_output_that_cannot_report_itself_is_confirmed_off_by_a_person(monkeypatch):
+    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
+    assert run("psu", "on", "siglent-spd3303x", "--ch", "CH3").exit_code == 0
+    assert run("psu", "off", "siglent-spd3303x", "--ch", "CH3").exit_code == 0
+    res = run("psu", "confirm-off", "siglent-spd3303x", "--ch", "CH3")
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.output)["acknowledged_off"] is True
 
 
 def test_cli_safe_fails_when_an_output_may_still_be_on(monkeypatch):
-    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x", CH1={"on": True})
-    inner = sim.transport._handler
-    sim.transport._handler = lambda cmd: None if cmd == "OUTPut CH1,OFF" else inner(cmd)
+    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
+    sim.press("CH1", True)
+    sim.ignore("OUTPut CH1,OFF", count=100)
     res = run("psu", "safe", "siglent-spd3303x")
     assert res.exit_code == 2
     assert "CH1" in res.output and "may still be ON" in res.output
     assert '"safe_state": false' in res.output
 
 
-def test_cli_psu_status_shows_a_live_output_whose_measurement_fails(monkeypatch):
-    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x", CH1={"on": True})
-    inner = sim.transport._handler
-
-    def handler(cmd):
-        if cmd == "MEASure:VOLTage? CH1":
-            raise DsoError("no answer")
-        return inner(cmd)
-
-    sim.transport._handler = handler
+def test_cli_psu_status_says_unknown_when_the_supply_cannot_be_read(monkeypatch):
+    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
+    sim.press("CH1", True)
+    sim.fail("MEASure:VOLTage? CH1", when="before", exc=DsoError("no answer"))
     res = run("psu", "status", "siglent-spd3303x")
     assert res.exit_code == 2
     row = json.loads(res.output.splitlines()[0])["channels"]["CH1"]
-    assert (row["output_on"], row["error"]) == (True, "no answer")
+    assert row["output_on"] is None and "no answer" in row["error"]
 
 
 def test_cli_psu_set_switches_off_again_when_it_fails_after_switching_on(monkeypatch):
     sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
-    inner = sim.transport._handler
-
-    def handler(cmd):
-        if cmd == "MEASure:VOLTage? CH1":
-            raise DsoError("no answer")
-        return inner(cmd)
-
-    sim.transport._handler = handler
+    sim.fail("MEASure:VOLTage? CH1", when="before", exc=DsoError("no answer"), count=100)
     assert run("psu", "set", "siglent-spd3303x", "--on").exit_code == 2
-    assert "OUTPut CH1,ON" in sim.transport.commands
-    assert sim._fake_state["channels"]["CH1"]["on"] is False
+    assert True in sim.on_history("CH1")
+    assert not sim.is_on("CH1")
 
 
 def test_cli_load_group(monkeypatch):
     sim, run = _sim_cli(monkeypatch, "siglent-sdl1020x")
     res = run("load", "set", "siglent-sdl1020x", "--mode", "CR", "--level", "50", "--on")
     assert res.exit_code == 0, res.output
-    assert (sim._fake_state["load_mode"], sim._fake_state["load_on"]) == ("CR", True)
+    assert (sim.load_mode, sim.load_on) == ("CR", True)
     status = json.loads(run("load", "status", "siglent-sdl1020x").output)
     assert (status["input_on"], status["mode"], status["level_set"]) == (True, "CR", 50.0)
     assert run("load", "off", "siglent-sdl1020x").exit_code == 0
-    assert sim._fake_state["load_on"] is False
+    assert sim.load_on is False
     assert run("load", "on", "siglent-sdl1020x").exit_code == 0
     assert run("load", "safe", "siglent-sdl1020x").exit_code == 0
-    assert sim._fake_state["load_on"] is False
+    assert sim.load_on is False
+    assert run("load", "rearm", "siglent-sdl1020x").exit_code == 0
+    assert run("load", "on", "siglent-sdl1020x").exit_code == 0
+    assert sim.load_on is True
 
 
 @pytest.mark.parametrize(("group", "model"), [("psu", "siglent-sdl1020x"), ("load", "siglent-spd3303x")])
@@ -314,89 +334,42 @@ def test_desk_scpi_panel_meter_psu_load_and_profile_limits(qtbot):
     assert QThreadPool.globalInstance().waitForDone(10_000)
 
 
-def test_desk_scpi_panel_safe_state_never_dropped_during_busy_poll_and_toggle_reverts_on_error(qtbot):
-    """C1 & H5: Clicking Safe State while a poll is in flight MUST queue & run; failed toggle reverts UI."""
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    pytest.importorskip("PySide6")
-    from PySide6.QtCore import QThreadPool
-
-    from metrideck.desk.scpi_panel import ScpiInstrumentPanel
-
-    profile = REGISTRY.get("siglent-spd3303x").profile
-    assert profile is not None
-    entered = threading.Event()
-    release = threading.Event()
-    fail_on = False
-    state = {"CH1": True, "CH2": True}
-
-    def gated_handler(cmd: str) -> str | None:
-        if cmd == "MEASure:VOLTage? CH1":
-            entered.set()
-            release.wait(timeout=5.0)
-            return "5.000"
-        if cmd == "OUTPut CH1,ON" and fail_on:
-            raise DsoError("relay refused")
-        if cmd == "OUTPut CH1,OFF":
-            state["CH1"] = False
-            return None
-        if cmd == "OUTPut CH2,OFF":
-            state["CH2"] = False
-            return None
-        if cmd == "SYSTem:STATus?":
-            reg = (0x10 if state["CH1"] else 0) | (0x20 if state["CH2"] else 0)
-            return f"0x{reg:04x}"
-        if cmd.endswith("?"):
-            return "5.000"
-        return None
-
-    drv = ScpiProfileDriver(profile, FakeScpiTransport(gated_handler), sleep=lambda _s: None)
-    cfg = InstrumentConfig("spd1", "siglent-spd3303x", port=None, address="tcp://192.168.1.50:5025")
-    panel = ScpiInstrumentPanel(cfg, driver=drv)
-    qtbot.addWidget(panel)
-
-    # Trigger a slow background poll, wait until it's mid-flight, then queue Output ON AND click Safe State (B1)!
-    panel.start_polling(1.0)
-    panel._on_poll_tick()
-    assert entered.wait(timeout=5.0), "poll never entered transport"
-    panel._psu_controls["CH1"]["toggle"].setChecked(True)
-    panel.request_psu_output("CH1", True)  # queued behind the in-flight poll
-    panel.safe_state_button.click()        # MUST cancel the queued Output ON and turn both channels OFF
-    release.set()
-
-    # Safe state MUST execute immediately after the poll completes; CH1 must NEVER be turned back ON!
-    qtbot.waitUntil(lambda: state["CH1"] is False and state["CH2"] is False, timeout=5000)
-    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
-    assert "OUTPut CH1,ON" not in drv.transport.commands
-    assert panel._psu_controls["CH1"]["toggle"].isChecked() is False
-    # Polling resumes cleanly after Safe State (Non-blocking #1)
-    assert panel._poll_timer.isActive() is True
-    panel.stop_polling()
-
-    # Now test failed toggle reverts checkbox back to False (C1)
-    fail_on = True
-    panel._psu_controls["CH1"]["toggle"].setChecked(True)
-    panel.request_psu_output("CH1", True)
-    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
-    assert panel._psu_controls["CH1"]["toggle"].isChecked() is False
-
-    # Shutdown closes cleanly without leaking (H5)
-    panel.shutdown()
-    assert QThreadPool.globalInstance().waitForDone(10_000)
-    drv.close()
-
-
 class _SpdOutputs:
-    """A simulated SPD3303X with every output ON, opened by the panel itself through the registry.
+    """A simulated SPD3303X behind one engine, every output ON, opened by the panel itself through the registry.
 
-    `hold("read")` blocks the panel's next channel read, `hold("connect")` its next connect, so a test can
-    click and close while that work is still running."""
+    `hold("read")` blocks the instrument's next voltage measurement, `hold("connect")` the panel's next connect,
+    so a test can click and close while that work is still running."""
+
+    CHANNELS = ("CH1", "CH2", "CH3")
 
     def __init__(self, monkeypatch) -> None:
-        self.on = dict.fromkeys(("CH1", "CH2", "CH3"), True)
+        from metrideck.outputs.driver import LocalBackend, SupplyDriver, _VirtualClock
+        from metrideck.outputs.engine import OutputEngine
+        from metrideck.outputs.profile import compiled
+        from metrideck.outputs.sim import SimInstrument
+
+        self.profile = REGISTRY.get("siglent-spd3303x").profile
+        self.sim = SimInstrument(self.profile)
+        clock = _VirtualClock()
+        self.engine = OutputEngine(compiled(self.profile), self.sim.connect, instrument_id="spd1", clock=clock,
+                                   sleep=clock.sleep)
+        self.heard: list[str] = []
+        self.sim.hook = self._heard
+        self.on = dict.fromkeys(self.CHANNELS, True)
         self.entered, self.release = threading.Event(), threading.Event()
-        self.opened: list[ScpiProfileDriver] = []
         self._hold = ""
+        self._make = lambda: SupplyDriver(self.profile, LocalBackend(self.engine, name="desk", owns_engine=False),
+                                          sim=self.sim)
         monkeypatch.setattr(REGISTRY, "open_driver", self._open)
+
+    @property
+    def on(self) -> dict[str, bool]:
+        return {ch: self.sim.is_on(ch) for ch in self.CHANNELS}
+
+    @on.setter
+    def on(self, states: dict[str, bool]) -> None:
+        for ch, state in states.items():
+            self.sim.press(ch, state)
 
     def hold(self, where: str) -> None:
         self._hold = where
@@ -407,23 +380,67 @@ class _SpdOutputs:
             self.entered.set()
             assert self.release.wait(timeout=10.0)
 
-    def _open(self, *_args, **_kwargs) -> ScpiProfileDriver:
-        self._wait_if_held("connect")
-        drv = ScpiProfileDriver(REGISTRY.get("siglent-spd3303x").profile, FakeScpiTransport(self._reply),
-                                sleep=lambda _s: None)
-        self.opened.append(drv)
-        return drv
-
-    def _reply(self, cmd: str) -> str | None:
-        if cmd.startswith("OUTPut "):
-            ch, state = cmd.removeprefix("OUTPut ").split(",")
-            self.on[ch] = state == "ON"
-            return None
-        if cmd == "SYSTem:STATus?":
-            return f"0x{(0x10 if self.on['CH1'] else 0) | (0x20 if self.on['CH2'] else 0):04x}"
+    def _heard(self, cmd: str, _conn) -> None:
+        self.heard.append(cmd)
         if cmd.startswith("MEASure:VOLTage?"):
             self._wait_if_held("read")
-        return "5.000" if cmd.endswith("?") else None
+
+    def _open(self, *_args, **_kwargs):
+        self._wait_if_held("connect")
+        return self._make()
+
+    def driver(self):
+        return self._make()
+
+
+def test_desk_scpi_panel_safe_state_never_dropped_during_busy_poll_and_toggle_reverts_on_error(qtbot, monkeypatch):
+    """C1 & H5: Clicking Safe State while a poll is in flight MUST queue & run; failed toggle reverts UI."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QThreadPool
+
+    from metrideck.desk.scpi_panel import ScpiInstrumentPanel
+
+    spd = _SpdOutputs(monkeypatch)
+    spd.on = {"CH3": False}
+    drv = spd.driver()
+    cfg = InstrumentConfig("spd1", "siglent-spd3303x", port=None, address="tcp://192.168.1.50:5025")
+    panel = ScpiInstrumentPanel(cfg, driver=drv)
+    qtbot.addWidget(panel)
+
+    # Trigger a slow background poll, wait until it's mid-flight, then queue Output ON AND click Safe State (B1)!
+    spd.hold("read")
+    panel.start_polling(1.0)
+    panel._on_poll_tick()
+    assert spd.entered.wait(timeout=5.0), "poll never reached the instrument"
+    panel._psu_controls["CH1"]["toggle"].setChecked(True)
+    panel.request_psu_output("CH1", True)  # queued behind the in-flight poll
+    panel.safe_state_button.click()        # MUST cancel the queued Output ON and turn both channels OFF
+    spd.release.set()
+
+    # Safe state MUST execute immediately after the poll completes; CH1 must NEVER be turned back ON!
+    qtbot.waitUntil(lambda: not any(spd.on.values()), timeout=5000)
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
+    assert "OUTPut CH1,ON" not in spd.heard
+    assert panel._psu_controls["CH1"]["toggle"].isChecked() is False
+    # Polling resumes cleanly after Safe State (Non-blocking #1)
+    assert panel._poll_timer.isActive() is True
+    panel.stop_polling()
+
+    # Now test failed toggle reverts checkbox back to False (C1)
+    drv.rearm()
+    spd.sim.fail("OUTPut CH1,ON", when="before", exc=DsoError("relay refused"))
+    panel._psu_controls["CH1"]["toggle"].setChecked(True)
+    panel.request_psu_output("CH1", True)
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
+    assert panel._psu_controls["CH1"]["toggle"].isChecked() is False
+    assert not spd.sim.is_on("CH1")
+
+    # Shutdown closes cleanly without leaking (H5)
+    panel.shutdown()
+    assert QThreadPool.globalInstance().waitForDone(10_000)
+    drv.close()
+    spd.engine.close()
 
 
 @pytest.fixture
@@ -441,6 +458,7 @@ def spd_panel(qtbot, monkeypatch):
     spd.release.set()
     panel.shutdown()
     assert QThreadPool.globalInstance().waitForDone(10_000)
+    spd.engine.close()
 
 
 @pytest.mark.parametrize("busy_with", ["read", "connect"])
@@ -474,7 +492,7 @@ def test_desk_scpi_panel_closed_before_a_started_safe_state_runs_still_turns_out
 
 def test_desk_scpi_panel_closed_while_busy_drops_queued_output_on(qtbot, spd_panel):
     spd, panel = spd_panel
-    spd.on = dict.fromkeys(spd.on, False)
+    spd.on = dict.fromkeys(spd.CHANNELS, False)
     spd.hold("read")
     panel.request_psu_read("CH1")
     assert spd.entered.wait(timeout=5.0)
@@ -486,9 +504,12 @@ def test_desk_scpi_panel_closed_while_busy_drops_queued_output_on(qtbot, spd_pan
     qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
 
     assert not any(spd.on.values())
+    assert "OUTPut CH1,ON" not in spd.heard
 
 
 def test_desk_scpi_panel_reports_a_safe_state_that_fails_after_closing(qtbot, spd_panel, monkeypatch):
+    from metrideck.outputs.driver import OutputDriver
+
     spd, panel = spd_panel
     messages: list[str] = []
     panel.message.connect(messages.append)
@@ -496,7 +517,7 @@ def test_desk_scpi_panel_reports_a_safe_state_that_fails_after_closing(qtbot, sp
     def refuse(_self) -> None:
         raise DsoError("relay refused")
 
-    monkeypatch.setattr(ScpiProfileDriver, "safe_state", refuse)
+    monkeypatch.setattr(OutputDriver, "safe_state", refuse)
     with panel._driver_lock:
         panel.safe_state_button.click()
         panel.shutdown()

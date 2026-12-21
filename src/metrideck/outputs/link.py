@@ -175,7 +175,8 @@ class ProtectedLink:
         """End this generation. Its replies, if any are still on their way, reach nobody."""
         if self._transport is None:
             return
-        log.warning("%s: link dropped (%s)", self.profile.name, reason)
+        log.log(logging.INFO if reason == "closed" else logging.WARNING, "%s: link dropped (%s)", self.profile.name,
+                reason)
         self._close_transport()
         self.dropped_at = self._clock()
         self.drop_reason = reason

@@ -12,8 +12,6 @@ Protocol 1 sees the Hantek only. Protocol 2 (asked for in `hello` and `subscribe
 """
 from __future__ import annotations
 
-import contextlib
-import dataclasses
 import itertools
 import json
 import logging
@@ -26,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from ..errors import DsoError, ScopeBusy, ScopeNotFound, ScopeTimeout
+from ..errors import DsoError, ScopeNotFound, ScopeTimeout
 from ..instruments.fluke.codec import parse_setup
 from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
 from ..instruments.fluke.profiles import PROFILE_123, PROFILES
@@ -55,11 +53,9 @@ _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
 # (`QW`). The driver's recording guard decides whether a QW may go out at all; the retry does not. Anything else would
 # run twice if its acknowledge were lost, or resend a query the guard did not mean to repeat.
 _SINGLE_RESEND_COMMANDS = ("QW",)
-# What this service offers beyond protocol 2, said in its hello: `fluke_exchange`'s single resend,
-# `scpi_safe_state`, `scpi_switch_off_own` (with it, also when a client ends without a `bye`), and that one client
-# at a time controls a supply or load.
-FEATURES = ["single_resend", "scpi_safe_state", "scpi_switch_off_own", "scpi_control", "scpi_on_release"]
-_URGENT_LOOK_S = 1.0           # how often a Safe State that waits looks again at who holds the instrument
+# What this service offers beyond protocol 2, said in its hello: `fluke_exchange`'s single resend and a LAN scope's
+# command sent when its lock ends. A supply or load's hello adds `protected_outputs/1`.
+FEATURES = ["single_resend", "scpi_on_release"]
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
 # stopped answering takes about 24 s; the client gives up on a reply after 30 s.
@@ -137,17 +133,15 @@ class ScopeService:
         open_fluke_link: Callable[[InstrumentConfig], FlukeLink] | None = None,
         load_registry: Callable[[], list[InstrumentConfig]] | None = None,
         registry_path: Path | None = None,
-        protected_outputs: bool = False,
         engine_options: dict | None = None,
     ):
         """`load_registry` is what `reload_instruments` reads; without it the instruments never change.
         `registry_path` is the file it reads, whose lock a reload takes (None: `instruments_path()`).
-        `protected_outputs`: supplies and loads are switched only by an output engine each
-        (`metrideck.outputs`), for clients with `protected_outputs/1`; `engine_options` go to every engine."""
+        Supplies and loads are switched only by an output engine each (`metrideck.outputs`), for clients with
+        `protected_outputs/1`; `engine_options` go to every engine (tests: a virtual clock)."""
         self._open_transport = open_transport
         self.token = token if token is not None else secrets.token_hex(16)
         self.incarnation = secrets.token_hex(8)
-        self._protected = protected_outputs
         self._engine_options = dict(engine_options or {})
         self._records = None                     # the ObligationStore, once a protected slot needs it
         self._port = port
@@ -204,15 +198,12 @@ class ScopeService:
             "lcr_write": self._op_lcr_write, "lcr_screen": self._op_lcr_screen,
             "scpi_write": self._op_scpi_write, "scpi_query": self._op_scpi_query,
             "scpi_query_binary": self._op_scpi_query_binary,
-            "scpi_safe_state": self._op_scpi_safe_state,
-            "scpi_switch_off_own": self._op_scpi_switch_off_own,
-            "scpi_take_control": self._op_scpi_take_control,
-            "scpi_release_control": self._op_scpi_release_control,
             "scpi_on_release": self._op_scpi_on_release,
             "out_view": self._op_out_view, "out_status": self._op_out_status, "out_query": self._op_out_query,
             "out_apply": self._op_out_apply, "out_apply_load": self._op_out_apply_load,
             "out_safe_state": self._op_out_safe_state, "out_rearm": self._op_out_rearm,
-            "out_acknowledge_off": self._op_out_acknowledge_off,
+            "out_acknowledge_off": self._op_out_acknowledge_off, "out_release": self._op_out_release,
+            "out_keep": self._op_out_keep,
             "out_override": self._op_out_override, "out_begin_preserve": self._op_out_begin_preserve,
             "out_finish_preserve": self._op_out_finish_preserve, "out_end": self._op_out_end,
         }
@@ -223,8 +214,7 @@ class ScopeService:
         slot = InstrumentSlot(config, open_link, self._slot_changed,
                               acquire=lambda conn: self._acquire(conn, conn.wait_s, notify=True),
                               ended=self._meter_lock_ended)
-        if self._protected:
-            slot.engine = self._new_engine(config, open_link)
+        slot.engine = self._new_engine(config, open_link)
         return slot
 
     def _new_engine(self, config: InstrumentConfig, open_link: Callable[[InstrumentConfig], FlukeLink]):
@@ -333,7 +323,6 @@ class ScopeService:
                     t.join(2.0)
             for slot in slots:
                 try:
-                    slot.switch_off_outputs_of(None)        # nobody is left to answer for them
                     slot.keep_promises()
                     slot.close()        # waits for the transaction in flight, which has its own deadlines
                     slot.close_engine()     # after the sessions' ends above: what is left stays on record
@@ -758,15 +747,8 @@ class ScopeService:
         if conn.out_session is not None:
             self._end_output_session(conn)
             return
-        if conn.slot is not None:
-            if conn.bye:
-                conn.slot.let_go(conn.client)
-            else:                           # it crashed, was killed or interrupted, or never closed
-                conn.slot.leaving(conn.client)
         self._broker_of(conn).drop(conn.client)
         if conn.slot is not None:           # a meter's client never waits for the USB mutex
-            conn.slot.switch_off_outputs_of(conn.client)
-            conn.slot.let_go(conn.client)
             with self._state:
                 if not self._conns and not self._stopping:
                     self._arm_idle_locked()
@@ -1080,8 +1062,6 @@ class ScopeService:
         c.restore_depth = bool(h.get("restore_depth"))
         conn.explicit, conn.implicit, conn.bye = 0, False, True
         conn.release_after_reply = True
-        if conn.slot is not None:
-            conn.slot.let_go(c)             # before the reply: this program's next connection may come at once
         return _OK, b""
 
     def _end_lock(self, conn: _Conn) -> None:
@@ -1146,8 +1126,6 @@ class ScopeService:
         broker = self._broker_of(conn)
         broker.check(conn.client)
         holder = broker.holder
-        if conn.slot is not None and holder in (None, conn.client):
-            holder = conn.slot.controller
         if holder is None or holder is conn.client:
             return {"ok": True, "delivered": False}, b""
         event = {"event": "release_request", "target": holder.id, "from": conn.client.public()}
@@ -1166,19 +1144,10 @@ class ScopeService:
         c = conn.client
         if c.kind != "gui":
             raise DsoError("only MetriDeck can override")
+        if conn.out_session is not None:
+            raise DsoError("a supply or load is taken over with out_override")
         broker = self._broker_of(conn)
         broker.check(c)
-        controller = None if conn.slot is None else conn.slot.controller
-        if controller is not None and controller is not c:
-            if broker.holder is controller and broker.revoke(c, expected=controller) is controller:
-                conn.explicit += 1
-            else:                           # it changes the supply without holding it; whoever reads may go on
-                broker.ban(controller, by=c)
-                conn.slot.leaving(controller)
-                conn.slot.switch_off_outputs_of(controller)
-                conn.slot.let_go(controller)
-            self._say_preempted(conn, controller)
-            return {"ok": True, "revoked": controller.public()}, b""
         if broker.holder is c:
             return {"ok": True, "revoked": None}, b""
         prev = broker.revoke(c)
@@ -1341,75 +1310,11 @@ class ScopeService:
         conn.slot.scpi_write(conn, cmd, started=lambda: conn.send({"started": True}))
         return _OK, b""
 
-    def _op_scpi_take_control(self, conn: _Conn, h: dict, payload: bytes):
-        """Be the one client that may change this supply or load, or fail at once if another one is. See
-        `InstrumentSlot.take_control` for `again`."""
-        self._scpi_slot_only(conn)
-        conn.slot.take_control(conn.client, again=h.get("again") is True)
-        return _OK, b""
-
-    def _op_scpi_release_control(self, conn: _Conn, h: dict, payload: bytes):
-        self._scpi_slot_only(conn)
-        return {"ok": True, "released": conn.slot.release_control(conn.client)}, b""
-
     def _op_scpi_on_release(self, conn: _Conn, h: dict, payload: bytes):
         self._scpi_slot_only(conn)
         cmd = None if h.get("cmd") is None else self._check_lcr_cmd("scpi_on_release", h["cmd"])
         conn.slot.send_on_release(conn.client, cmd)
         return _OK, b""
-
-    def _op_scpi_switch_off_own(self, conn: _Conn, h: dict, payload: bytes):
-        """Switch off what this client was the last to switch on. Like the same thing after a crash, it waits
-        for a transaction in progress, but not for a client that holds the instrument."""
-        self._scpi_slot_only(conn)
-        conn.slot.broker.check(conn.client)
-        conn.send({"started": True})
-        results = conn.slot.switch_off_outputs_of(conn.client, pending=False)
-        return {"ok": True, "results": [dataclasses.asdict(r) for r in results]}, b""
-
-    def _op_scpi_safe_state(self, conn: _Conn, h: dict, payload: bytes):
-        """Switch every output of a supply or load off now, whoever holds it and whoever waits for it.
-
-        Unlike `override`, any client may: it only ever switches off. A client that holds the instrument for a
-        job loses it for good, or the next step of that job would switch the output on again. `own`: the id of
-        this program's other client, for which it asks."""
-        self._scpi_slot_only(conn)
-        c, slot = conn.client, conn.slot
-        had_it = slot.broker.holder is c
-        with self._state:
-            own = next((other.client for other in self._conns if other.slot is slot and other.client is not None
-                        and other.client.id == h.get("own") and other.client.pid == c.pid), None)
-        slot.end_control(c, f"{c.name} (PID {c.pid}) asked for a safe state")       # before it waits for anything
-        self._take_urgently(conn)
-
-        def started() -> None:
-            with contextlib.suppress(OSError):      # its client going away is no reason to leave them on
-                conn.send({"started": True})
-
-        try:
-            results = slot.safe_state(conn, on_behalf_of=own, started=started)
-        finally:
-            if not had_it:
-                slot.broker.release(c)
-        return {"ok": True, "results": [dataclasses.asdict(r) for r in results]}, b""
-
-    def _take_urgently(self, conn: _Conn) -> None:
-        """Make `conn`'s client the holder ahead of the queue. A client that holds the instrument for a job is
-        pre-empted; one that has it for a single transaction finishes that."""
-        c, broker = conn.client, conn.slot.broker
-        broker.check(c)
-        while broker.holder is not c:
-            holder = broker.holder
-            with self._state:
-                job = holder is not None and (holder.lifetime or any(
-                    other.client is holder and other.explicit > 0 for other in self._conns))
-            if job:
-                prev = broker.revoke(c, expected=holder)
-                if prev is not None:
-                    self._say_preempted(conn, prev)
-                continue
-            with contextlib.suppress(ScopeBusy):
-                broker.acquire(c, _URGENT_LOOK_S, head=True)
 
     def _op_scpi_query(self, conn: _Conn, h: dict, payload: bytes):
         if conn.slot is not None and conn.slot.engine is not None:
@@ -1463,9 +1368,12 @@ class ScopeService:
 
     @staticmethod
     def _auth(conn: _Conn, h: dict):
+        """The decision's authorization. `"now"`: a script's call, decided as it arrives."""
         from ..outputs.engine import Auth
 
         epoch = h.get("epoch")
+        if epoch == "now":
+            return conn.slot.engine.auth(conn.out_session)
         return None if epoch is None else Auth(conn.out_session, int(epoch))
 
     @staticmethod
@@ -1531,6 +1439,13 @@ class ScopeService:
         engine = self._engine_of(conn)
         stop = engine.safe_state(conn.out_session, request_id=self._op_id(h, "request_id"))
         return {"ok": True, "result": to_wire(stop)}, b""
+
+    def _op_out_release(self, conn: _Conn, h: dict, payload: bytes):
+        return {"ok": True, "released": self._engine_of(conn).release(conn.out_session)}, b""
+
+    def _op_out_keep(self, conn: _Conn, h: dict, payload: bytes):
+        self._engine_of(conn).set_keep_outputs_on(conn.out_session, h.get("keep") is True)
+        return _OK, b""
 
     def _op_out_acknowledge_off(self, conn: _Conn, h: dict, payload: bytes):
         self._engine_of(conn).acknowledge_off(conn.out_session, str(h.get("channel", "")))

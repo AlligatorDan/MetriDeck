@@ -16,11 +16,11 @@ import click
 
 from .cli_fluke import _exit_codes
 from .drivers.loader import REGISTRY
+from .drivers.protocols import SafeStateResult
 from .drivers.scpi_profile import ScpiProfileDriver, checked_safe_state_results
-from .errors import DsoError, InstrumentMismatch, SafeStateError, ServiceGone
+from .errors import DsoError, SafeStateError
 from .instruments import registry
 from .instruments.models import all_models
-from .service import launch
 from .units import format_eng
 
 log = logging.getLogger(__name__)
@@ -48,45 +48,73 @@ def _supply_or_load(ctx: click.Context, target: str, archetypes: tuple[str, ...]
 
 
 def _everything_off(ctx: click.Context, target: str, *, address: str | None, fake: bool) -> None:
-    """Switch every output off, ahead of any other program that uses the instrument, and say what became of
-    each. An output that may still be on is an error (exit code 2)."""
-    cfg = registry.find_instrument(target)
-    results = None
-    if cfg is not None and address is None and not (fake or (ctx.obj or {}).get("fake")):
-        reg = REGISTRY.get(cfg.model)
+    """Safe State: every output off now, whoever controls the instrument, and say what became of each. An output
+    that may still be on is an error (exit code 2). Nothing is switched on or changed again until `rearm`."""
+    with _supply_or_load(ctx, target, ("power_stimulus", "electronic_load"), address=address, fake=fake) as drv:
+        profile = getattr(drv, "profile", None)
+        channels = profile.switches if profile is not None else getattr(drv, "channels", ())
+        error = None
         try:
-            if launch.service_entry(cfg.id, model=cfg.model, endpoint=cfg.endpoint) is not None:
-                results = ScpiProfileDriver.emergency_off_through_service(
-                    cfg.id, model=cfg.model, endpoint=cfg.endpoint, options=cfg.options_dict)
-            if results is not None and reg is not None and reg.profile is not None:
-                results = checked_safe_state_results(results, reg.profile.switches)
-        except (InstrumentMismatch, ServiceGone) as e:      # it has another one by this name, or does not answer
-            log.warning("%s: connecting to %s directly", e, cfg.endpoint)
-            address = cfg.endpoint
-        except DsoError as e:
-            log.warning("the service could not do it (%s): trying an ordinary connection", e)
-    if results is None:
-        with _supply_or_load(ctx, target, ("power_stimulus", "electronic_load"), address=address, fake=fake) as drv:
-            profile = getattr(drv, "profile", None)
-            channels = profile.switches if profile is not None else getattr(drv, "channels", ())
-            error = None
-            try:
-                reported = drv.safe_state()
-            except SafeStateError as e:
-                reported = e.results
-                if not reported:
-                    raise
-                error = e
-            results = checked_safe_state_results(reported, channels)
-            if error is not None and not any(r.outcome == "failed" for r in results):
-                raise error
+            reported = drv.safe_state()
+        except SafeStateError as e:
+            reported = e.results
+            if not reported:
+                raise
+            error = e
+        results = checked_safe_state_results(reported, channels)
+        if error is not None and not any(r.outcome == "failed" for r in results):
+            raise error
+    _report_off(ctx, target, results, key="safe_state")
+    click.echo(f"{target} stays off until `metrideck {_group_of(profile)} rearm {target}`.", err=True)
+
+
+def _group_of(profile) -> str:
+    return "load" if profile is not None and profile.archetype == "electronic_load" else "psu"
+
+
+def _report_off(ctx: click.Context, target: str, results, *, key: str) -> None:
     texts = {"confirmed": "OFF (confirmed)", "unconfirmed": "OFF sent (the instrument cannot report it)"}
     lines = [f"{target} {r.channel}: " + texts.get(r.outcome, f"may still be ON: {r.detail}") for r in results]
     failed = [r.channel for r in results if r.outcome == "failed"]
-    _emit(ctx, {"instrument": target, "safe_state": not failed, "outputs": {r.channel: r.outcome for r in results}},
+    _emit(ctx, {"instrument": target, key: not failed, "outputs": {r.channel: r.outcome for r in results}},
           "\n".join(lines))
     if failed:
         raise DsoError(f"{target}: {', '.join(failed)} may still be ON")
+
+
+def _all_off(ctx: click.Context, target: str, archetype: str, *, address: str | None, fake: bool) -> None:
+    """An ordinary OFF of every output, one by one (no Safe State: nothing is latched)."""
+    with _supply_or_load(ctx, target, (archetype,), address=address, fake=fake) as drv:
+        results = []
+        profile = getattr(drv, "profile", None)
+        switches = (profile.switches if profile is not None
+                    else ("input",) if archetype == "electronic_load" else tuple(drv.channels))
+        for ch in switches:
+            try:
+                if archetype == "electronic_load":
+                    drv.set_input(False)
+                else:
+                    drv.set_output(ch, False)
+            except DsoError as e:
+                results.append(SafeStateResult(ch, "failed", str(e)))
+                continue
+            state = getattr(drv, "output_state", None)
+            known = state is not None and state(ch).on is False
+            results.append(SafeStateResult(ch, "confirmed" if known else "unconfirmed"))
+    _report_off(ctx, target, results, key="off")
+
+
+def _rearm(ctx: click.Context, target: str, archetype: str, *, address: str | None, fake: bool) -> None:
+    with _supply_or_load(ctx, target, (archetype,), address=address, fake=fake) as drv:
+        drv.rearm()
+    _emit(ctx, {"instrument": target, "rearmed": True}, f"{target}: may be switched on and changed again")
+
+
+def _confirm_off(ctx: click.Context, target: str, channel: str, *, address: str | None, fake: bool) -> None:
+    with _supply_or_load(ctx, target, ("power_stimulus",), address=address, fake=fake) as drv:
+        drv.acknowledge_off(channel)
+    _emit(ctx, {"instrument": target, "channel": channel, "acknowledged_off": True},
+          f"{target} {channel}: noted as off (it cannot report itself)")
 
 
 def _state_text(on: bool | None) -> str:
@@ -305,6 +333,9 @@ def _change_supply(ctx: click.Context, target: str, channel: str, *, voltage: fl
                   f"{target} {channel}: {'ON' if on else 'OFF'} sent (the instrument cannot report it)")
             return
         if hasattr(drv, "apply_output"):
+            if on is False and (voltage is not None or current is not None):
+                drv.set_output(channel, False)      # first, and whatever becomes of the settings
+                on = None
             drv.apply_output(channel, volts=voltage, amps=current, on=on)
         else:                                   # a plugin with only the PowerStimulus methods
             if on is False:
@@ -357,10 +388,10 @@ def psu_on(ctx: click.Context, target, channel, address, fake):
 @_connection_options
 @click.pass_context
 def psu_off(ctx: click.Context, target, channel, address, fake):
-    """Switch outputs off: one channel, or every one."""
+    """Switch outputs off: one channel, or every one (an ordinary OFF; `psu safe` is the Safe State)."""
     with _exit_codes(ctx):
         if channel is None:
-            _everything_off(ctx, target, address=address, fake=fake)
+            _all_off(ctx, target, "power_stimulus", address=address, fake=fake)
         else:
             _change_supply(ctx, target, channel, on=False, address=address, fake=fake)
 
@@ -370,12 +401,34 @@ def psu_off(ctx: click.Context, target, channel, address, fake):
 @_connection_options
 @click.pass_context
 def psu_safe(ctx: click.Context, target, address, fake):
-    """Switch every output off now and have the supply confirm it.
+    """Safe State: switch every output off now and have the supply confirm it.
 
-    It does not wait for another program that holds the supply: that program's job is ended. Exit code 2 if an
-    output may still be on."""
+    It does not wait for another program that controls the supply: that program's control ends. Nothing is switched
+    on or changed again until `psu rearm`. Exit code 2 if an output may still be on."""
     with _exit_codes(ctx):
         _everything_off(ctx, target, address=address, fake=fake)
+
+
+@psu.command(name="rearm")
+@click.argument("target")
+@_connection_options
+@click.pass_context
+def psu_rearm(ctx: click.Context, target, address, fake):
+    """Allow the supply to be switched on and changed again after a Safe State."""
+    with _exit_codes(ctx):
+        _rearm(ctx, target, "power_stimulus", address=address, fake=fake)
+
+
+@psu.command(name="confirm-off")
+@click.argument("target")
+@_channel_option(required=True, help="An output that cannot report itself (such as CH3 of an SPD3303X).")
+@_connection_options
+@click.pass_context
+def psu_confirm_off(ctx: click.Context, target, channel, address, fake):
+    """Say, having looked at the supply, that an output which cannot report itself is off (after OFF was sent).
+    Until then the program that switched it on still answers for it, and others cannot take control."""
+    with _exit_codes(ctx):
+        _confirm_off(ctx, target, channel, address=address, fake=fake)
 
 
 @click.group()
@@ -403,6 +456,9 @@ def _change_load(ctx: click.Context, target: str, *, mode: str | None = None, le
                  on: bool | None, address: str | None, fake: bool) -> None:
     with _supply_or_load(ctx, target, ("electronic_load",), address=address, fake=fake) as drv:
         if hasattr(drv, "apply_input"):
+            if on is False and (mode is not None or level is not None):
+                drv.set_input(False)                # first, and whatever becomes of the settings
+                on = None
             drv.apply_input(mode=mode, level=level, on=on)
         else:                                   # a plugin with only the ElectronicLoad methods
             if on is False:
@@ -458,9 +514,9 @@ def load_on(ctx: click.Context, target, address, fake):
 @_connection_options
 @click.pass_context
 def load_off(ctx: click.Context, target, address, fake):
-    """Switch the input off now and have the load confirm it (the same as `load safe`)."""
+    """Switch the input off and have the load confirm it (an ordinary OFF; `load safe` is the Safe State)."""
     with _exit_codes(ctx):
-        _everything_off(ctx, target, address=address, fake=fake)
+        _all_off(ctx, target, "electronic_load", address=address, fake=fake)
 
 
 @load.command(name="safe")
@@ -468,11 +524,21 @@ def load_off(ctx: click.Context, target, address, fake):
 @_connection_options
 @click.pass_context
 def load_safe(ctx: click.Context, target, address, fake):
-    """Switch the input off now and have the load confirm it, ahead of any other program that holds the load.
+    """Safe State: switch the input off now and have the load confirm it, whoever controls the load.
 
-    Exit code 2 if it may still be on."""
+    Nothing is switched on or changed again until `load rearm`. Exit code 2 if it may still be on."""
     with _exit_codes(ctx):
         _everything_off(ctx, target, address=address, fake=fake)
+
+
+@load.command(name="rearm")
+@click.argument("target")
+@_connection_options
+@click.pass_context
+def load_rearm(ctx: click.Context, target, address, fake):
+    """Allow the load to be switched on and changed again after a Safe State."""
+    with _exit_codes(ctx):
+        _rearm(ctx, target, "electronic_load", address=address, fake=fake)
 
 
 # ---- `-i <lan-scope>` command variants (`capture`, `measure`) ------------------------------------

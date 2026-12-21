@@ -1,0 +1,531 @@
+"""The Python API of a power supply or electronic load: `SupplyDriver` and `LoadDriver`.
+
+Every decision is the output engine's. A real instrument is reached only through the MetriDeck service (which is
+started if it is not running); a simulated one (`fake=True`) gets an engine of its own in this process, on a
+simulator with virtual time. Both go through the same backend interface, so a script cannot tell them apart.
+
+What a script decides, it decides when it calls: each call carries the authorization of that moment. A Safe State,
+somebody else's OFF or a change of control since is refused (`SafeStateLatched`, `ControlEnded`, ...), never
+worked around."""
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import threading
+from collections.abc import Iterable, Iterator
+from typing import Any
+
+from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerReading, SafeStateResult
+from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile
+from ..errors import DsoError, SafeStateError, SafeStateLatched
+from .client import NOW, OutputClient
+from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, PreserveReport, StopResult
+from .profile import compiled
+from .sim import SimInstrument
+
+log = logging.getLogger(__name__)
+
+SUPPLY, LOAD = "power_stimulus", "electronic_load"
+
+
+def is_protected(profile: ScpiProfile) -> bool:
+    """A supply or load: switched only through an output engine."""
+    return profile.archetype in (SUPPLY, LOAD)
+
+
+# ---- backends ---------------------------------------------------------------------------------------------
+class _VirtualClock:
+    """Time for a simulated instrument: settle times pass at once."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        with self._lock:
+            self.now += max(0.0, float(seconds))
+
+
+class LocalBackend:
+    """An engine of its own, in this process (a simulated instrument). The same calls as `OutputClient`."""
+
+    def __init__(self, engine: OutputEngine, *, name: str, keep_outputs_on: bool = False,
+                 owns_engine: bool = True) -> None:
+        """`owns_engine`: closing this ends the engine too (else other sessions go on using it)."""
+        self.engine = engine
+        self._owns = owns_engine
+        self.session = engine.open_session(name, pid=os.getpid(), keep_outputs_on=keep_outputs_on)
+        self.last_view = engine.view()
+        self.auth = Auth(self.session, self.last_view.epoch)
+        self.client_id: int | None = None
+        self.lost = False
+        self._closed = False
+
+    def _auth(self, auth: Auth | str | None) -> Auth:
+        if auth == NOW:
+            return self.engine.auth(self.session)
+        return self.auth if auth is None else auth
+
+    def _seen(self, view: EngineStatus) -> EngineStatus:
+        self.last_view = view
+        self.auth = Auth(self.session, view.epoch)
+        return view
+
+    def view(self) -> EngineStatus:
+        return self._seen(self.engine.view())
+
+    def status(self, *, measure: bool = True) -> EngineStatus:
+        return self._seen(self.engine.status(self.session, measure=measure))
+
+    def query(self, cmd: str) -> str:
+        return self.engine.query(self.session, cmd)
+
+    def apply(self, channel: str, *, auth: Auth | str | None = None, **kw: Any) -> ApplyResult:
+        result = self.engine.apply(self.session, self._auth(auth), channel, **kw)
+        self.auth = result.auth
+        return result
+
+    def apply_load(self, *, auth: Auth | str | None = None, **kw: Any) -> ApplyResult:
+        result = self.engine.apply_load(self.session, self._auth(auth), **kw)
+        self.auth = result.auth
+        return result
+
+    def safe_state(self, *, request_id: str | None = None) -> StopResult:
+        return self.engine.safe_state(self.session, request_id=request_id)
+
+    def rearm(self, revision: int) -> Auth:
+        self.auth = self.engine.rearm(self.session, revision)
+        return self.auth
+
+    def acknowledge_off(self, channel: str) -> None:
+        self.engine.acknowledge_off(self.session, channel)
+
+    def release(self) -> bool:
+        return self.engine.release(self.session)
+
+    def set_keep_outputs_on(self, keep: bool) -> None:
+        self.engine.set_keep_outputs_on(self.session, keep)
+
+    def override(self, *, expected_controller: str, expected_epoch: int):
+        result = self.engine.override(self.session, expected_controller=expected_controller,
+                                      expected_epoch=expected_epoch)
+        self.auth = result.auth
+        return result
+
+    def begin_preserve(self, auth: Auth | str | None = None) -> str:
+        return self.engine.begin_preserve(self.session, self._auth(auth))
+
+    def finish_preserve(self, handle: str, *, normal: bool) -> PreserveReport:
+        return self.engine.finish_preserve(self.session, handle, normal=normal)
+
+    def close(self, *, clean: bool = True) -> list[SafeStateResult]:
+        if self._closed:
+            return []
+        self._closed = True
+        try:
+            return self.engine.end_session(self.session, clean=clean)
+        finally:
+            if self._owns:
+                self.engine.close()
+
+    def abort(self) -> None:
+        self.close(clean=False)
+
+
+# ---- the drivers --------------------------------------------------------------------------------------------
+class OutputDriver:
+    """What a supply and a load have in common. Use `SupplyDriver` or `LoadDriver` (`open_output_driver`)."""
+
+    def __init__(self, profile: ScpiProfile, backend: Any, *, sim: SimInstrument | None = None,
+                 instrument_id: str | None = None, reopen: Any = None) -> None:
+        self.profile = profile
+        self.protected = compiled(profile)
+        self._backend = backend
+        self.sim = sim                              # the simulated instrument, for `fake=True`
+        self.instrument_id = instrument_id
+        self._reopen = reopen
+        self._lock = threading.RLock()
+        self._refused = False                       # see `refuse_to_switch_on`
+        self._renew = False                         # see `regain_control`
+        self._keep = False
+        self._closed = False
+        self.last_stop: StopResult | None = None
+        self.identity: str = self._backend.last_view.identity or ""
+        self.reading_fields: tuple[str, ...] = profile.to_model_description().readings
+
+    # ---- state ----------------------------------------------------------------------------------------
+    @property
+    def session(self) -> str:
+        return self._backend.session
+
+    @property
+    def auth(self) -> Auth:
+        return self._backend.auth
+
+    @property
+    def transport(self) -> Any:
+        """For code that asked the old driver's connection for its `client_id`."""
+        return self._backend
+
+    @property
+    def link_lost(self) -> bool:
+        """The connection to the service is gone: `reconnect()` opens a new session."""
+        return bool(self._backend.lost)
+
+    @property
+    def keep_outputs_on(self) -> bool:
+        return self._keep
+
+    @keep_outputs_on.setter
+    def keep_outputs_on(self, keep: bool) -> None:
+        self._keep = bool(keep)
+        if not self._closed:
+            self._backend.set_keep_outputs_on(self._keep)
+
+    def view(self) -> EngineStatus:
+        """What the service knows now, without asking the instrument."""
+        return self._backend.view()
+
+    def status(self, *, measure: bool = True) -> EngineStatus:
+        """Ask the instrument: output states and (with `measure`) settings and readings."""
+        return self._backend.status(measure=measure)
+
+    def _read(self, channel: str) -> OutputView:
+        """Ask the instrument; an error in doing so is raised (what is known stays in `output_state`)."""
+        status = self.status(measure=True)
+        if status.error:
+            raise DsoError(status.error)
+        return status.output(channel)
+
+    def _output(self, channel: str) -> OutputView:
+        return self._backend.last_view.output(self._channel(channel))
+
+    def output_state(self, channel: str = LOAD_INPUT) -> OutputState:
+        """What is known of one output from the last look (`view()`, `status()` or an operation)."""
+        o = self._output(channel)
+        on = {"on": True, "off": False}.get(o.state)
+        may_be_on = on is not False and (o.last_command is True or o.needs_off or o.uncertain)
+        return OutputState(on=on, confirmed_at=None, last_on=on, may_be_on=bool(may_be_on))
+
+    def last_command(self, channel: str = LOAD_INPUT) -> bool | None:
+        return self._output(channel).last_command
+
+    def can_report(self, channel: str = LOAD_INPUT) -> bool:
+        return self.protected.reportable(self._channel(channel))
+
+    def _channel(self, channel: str) -> str:
+        ch = str(channel).strip()
+        for known in self.protected.outputs:
+            if known.casefold() == ch.casefold():
+                return known
+        raise ValueError(f"unknown channel {channel!r} for {self.profile.display_name} "
+                         f"(valid: {', '.join(self.protected.outputs)})")
+
+    def snapshot(self) -> dict[str, str]:
+        """Settings for logging and library metadata (from one look at the instrument)."""
+        out: dict[str, str] = {"Model": self.profile.display_name}
+        try:
+            status = self.status(measure=True)
+        except DsoError:
+            return out
+        for o in status.outputs:
+            if o.channel == LOAD_INPUT:
+                if o.mode:
+                    out["Mode"] = o.mode
+                if o.state != "unknown":
+                    out["Input"] = o.state
+                continue
+            if o.v_set is not None:
+                out[f"{o.channel} V set"] = f"{o.v_set:g} V"
+            if o.i_set is not None:
+                out[f"{o.channel} I limit"] = f"{o.i_set:g} A"
+            if o.state != "unknown":
+                out[f"{o.channel} output"] = o.state
+        return out
+
+    def read_measurements(self, fields: Iterable[str] | None = None) -> dict[str, Measurement]:
+        """Readings by name: `CH1.voltage`, `CH1.current` for a supply; `voltage`, `current`, `power` for a load.
+        One look at the instrument for all of them."""
+        status = self.status(measure=True)
+        if status.error:
+            raise DsoError(status.error)
+        values: dict[str, Measurement] = {}
+        for o in status.outputs:
+            if o.channel == LOAD_INPUT:
+                mode = o.mode or ""
+                power = o.p_meas if o.p_meas is not None else (
+                    None if o.v_meas is None or o.i_meas is None else o.v_meas * o.i_meas)
+                values.update(voltage=Measurement(o.v_meas, unit="V", mode=mode),
+                              current=Measurement(o.i_meas, unit="A", mode=mode),
+                              power=Measurement(power, unit="W", mode=mode))
+            elif o.settable:
+                values[f"{o.channel}.voltage"] = Measurement(o.v_meas, unit="V", mode="DC V")
+                values[f"{o.channel}.current"] = Measurement(o.i_meas, unit="A", mode="DC A")
+        if fields is None:
+            return values
+        return {name: values[name] for name in fields if name in values}
+
+    def identify(self) -> str:
+        return self._backend.query("*IDN?")
+
+    def query(self, cmd: str) -> str:
+        """One of the profile's own queries (nothing else is accepted)."""
+        return self._backend.query(cmd)
+
+    # ---- deciding -------------------------------------------------------------------------------------
+    def _decision(self, on: bool | None) -> dict[str, Any]:
+        if on and self._refused:
+            raise SafeStateLatched(f"{self.profile.display_name}: switching on is refused here for now")
+        renew, self._renew = self._renew, False
+        return {"auth": NOW, "renew": renew}
+
+    def refuse_to_switch_on(self, refuse: bool) -> None:
+        """Refuse every ON from this driver until told otherwise (the engine's latch does the rest)."""
+        self._refused = bool(refuse)
+
+    def note_switched_off(self, results: Iterable[SafeStateResult]) -> None:
+        """Kept for callers of the old driver: the engine knows what was switched off."""
+
+    def regain_control(self) -> None:
+        """The next change goes on although somebody else switched an output off since: only for something a
+        person has asked for anew. A Safe State still needs `rearm()`."""
+        self._renew = True
+
+    def release_control(self) -> bool:
+        """Let other programs change it while this one stays connected. False: something this driver switched
+        on may still be on, so it keeps control."""
+        return self._backend.release()
+
+    # ---- Safe State -----------------------------------------------------------------------------------
+    def safe_state(self) -> list[SafeStateResult]:
+        """Every output OFF now, whoever controls it, on a connection of its own. Raises `SafeStateError` if an
+        output may still be on. Until `rearm()`, nothing is switched on or changed (by anyone)."""
+        stop = self._backend.safe_state()
+        self.last_stop = stop
+        with contextlib.suppress(DsoError):
+            self._backend.view()                # what is known now, for `output_state`
+        results = list(stop.results)
+        failed = [r for r in results if r.outcome == "failed"]
+        if failed:
+            raise SafeStateError(f"{self.profile.display_name}: " + "; ".join(
+                f"{r.channel} may still be ON ({r.detail})" for r in failed), results)
+        return results
+
+    emergency_off = safe_state
+
+    def urgent_off(self) -> StopResult:
+        """The Safe State request alone, from any thread, while another call of this driver may be waiting (it
+        goes on a connection of its own). Raises nothing for an output that failed: see the result."""
+        stop = self._backend.safe_state()
+        self.last_stop = stop
+        return stop
+
+    def rearm(self, revision: int | None = None) -> None:
+        """Allow changes again after a Safe State: the latest one, or `revision` (it must be the latest)."""
+        if revision is None:
+            revision = self.view().stop_revision
+        self._backend.rearm(int(revision))
+
+    def acknowledge_off(self, channel: str) -> None:
+        """Say, having looked, that an output which cannot report itself is off (after OFF was sent to it)."""
+        self._backend.acknowledge_off(self._channel(channel))
+
+    @classmethod
+    def emergency_off_through_service(cls, instrument_id: str | None, *, model: str | None = None,
+                                      endpoint: str | None = None, own: int | None = None, timeout_ms: int = 3000,
+                                      options: dict[str, Any] | None = None) -> list[SafeStateResult] | None:
+        """A Safe State through the running service, without a driver. None: no service has the instrument."""
+        if not instrument_id:
+            return None
+        from ..service import launch
+
+        try:
+            found = launch.service_entry(instrument_id, model=model, endpoint=endpoint)
+        except DsoError as exc:
+            log.warning("%s", exc)
+            return None
+        if found is None:
+            return None
+        client = OutputClient.connect(found[0], instrument_id, name="MetriDeck",
+                                      timeout_ms=timeout_ms, expect={"model": model, "endpoint": endpoint})
+        try:
+            return list(client.safe_state().results)
+        finally:
+            client.close(clean=True)
+
+    # ---- preserved() ----------------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def preserved(self) -> Iterator["OutputDriver"]:
+        """Settings and outputs as they were, after the block: every output in scope OFF, every setting back and
+        verified, and (after a normal end) ON again for what was on. An output switched off in the block stays
+        off. After a Safe State or a change of control in the block, nothing is restored. Blocks do not nest."""
+        handle = self._backend.begin_preserve(NOW)
+        try:
+            yield self
+        except BaseException:
+            try:
+                report = self._backend.finish_preserve(handle, normal=False)
+                for error in report.errors:
+                    log.warning("%s: %s", self.profile.display_name, error)
+            except Exception:  # noqa: BLE001 - the block's own exception is what the caller gets
+                log.exception("%s: restoring after the block failed", self.profile.display_name)
+            raise
+        report = self._backend.finish_preserve(handle, normal=True)
+        if report.errors:
+            raise DsoError(f"{self.profile.display_name}: " + "; ".join(report.errors))
+
+    # ---- the end --------------------------------------------------------------------------------------
+    def reconnect(self) -> None:
+        """A new session after the connection was lost (the old one ended abnormally: what it switched on was
+        switched off unless `keep_outputs_on`)."""
+        if self._reopen is None:
+            raise DsoError(f"{self.profile.display_name}: this connection cannot be opened again")
+        with self._lock:
+            with contextlib.suppress(Exception):
+                self._backend.abort()
+            self._backend = self._reopen()
+            if self._keep:
+                self._backend.set_keep_outputs_on(True)
+
+    def close(self, *, clean: bool = True) -> list[SafeStateResult]:
+        """End the session. `clean` (the default): what was left on stays on, on purpose. Otherwise it is
+        switched off, unless `keep_outputs_on`."""
+        with self._lock:
+            if self._closed:
+                return []
+            self._closed = True
+            return self._backend.close(clean=clean)
+
+    def abandon(self) -> None:
+        """Drop the connection as a crash would."""
+        with self._lock:
+            self._closed = True
+            self._backend.abort()
+
+    def __enter__(self) -> "OutputDriver":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        # an exception in the block is an abnormal end: what this program switched on goes off (unless kept)
+        self.close(clean=exc_type is None)
+
+
+class SupplyDriver(OutputDriver):
+    """A programmable DC power supply."""
+
+    @property
+    def channels(self) -> tuple[str, ...]:
+        return self.profile.channels
+
+    def apply_output(self, channel: str, *, volts: float | None = None, amps: float | None = None,
+                     on: bool | None = None) -> ApplyResult:
+        """Settings and switch together, in an order that is safe while the output is live."""
+        result = self._backend.apply(self._channel(channel), volts=volts, amps=amps, on=on, **self._decision(on))
+        self._backend.view()                    # what is known now, for `output_state`
+        return result
+
+    def set_voltage(self, channel: str, volts: float) -> None:
+        self.apply_output(channel, volts=volts)
+
+    def set_current(self, channel: str, amps: float) -> None:
+        self.apply_output(channel, amps=amps)
+
+    def set_output(self, channel: str, on: bool) -> None:
+        self.apply_output(channel, on=bool(on))
+
+    def read_output(self, channel: str) -> PowerReading:
+        ch = self._channel(channel)
+        o = self._read(ch)
+        power = o.p_meas
+        if power is None and o.v_meas is not None and o.i_meas is not None:
+            power = o.v_meas * o.i_meas
+        return PowerReading(ch, o.v_meas, o.i_meas, power, {"on": True, "off": False}.get(o.state),
+                            o.v_set, o.i_set)
+
+
+class LoadDriver(OutputDriver):
+    """A programmable DC electronic load: one input."""
+
+    channels: tuple[str, ...] = (LOAD_INPUT,)
+
+    def apply_input(self, *, mode: str | None = None, level: float | None = None,
+                    on: bool | None = None) -> ApplyResult:
+        """Mode, level and switch together, in an order that is safe while the input is live."""
+        result = self._backend.apply_load(mode=mode, level=level, on=on, **self._decision(on))
+        self._backend.view()
+        return result
+
+    def set_mode(self, mode: str) -> None:
+        self.apply_input(mode=mode)
+
+    def set_level(self, value: float, *, mode: str | None = None) -> None:
+        self.apply_input(mode=mode, level=value)
+
+    def set_input(self, on: bool) -> None:
+        self.apply_input(on=bool(on))
+
+    def read_input(self) -> LoadReading:
+        o = self._read(LOAD_INPUT)
+        power = o.p_meas
+        if power is None and o.v_meas is not None and o.i_meas is not None:
+            power = o.v_meas * o.i_meas
+        return LoadReading(o.v_meas, o.i_meas, power, {"on": True, "off": False}.get(o.state), o.mode or "",
+                           o.level)
+
+
+# ---- opening ------------------------------------------------------------------------------------------------
+def _truthy(value: Any) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "on") if not isinstance(value, bool) else value
+
+
+def open_output_driver(profile: ScpiProfile, endpoint: str | None = None, *, fake: bool = False,
+                       timeout_ms: int = 3000, options: dict[str, Any] | None = None,
+                       instrument_id: str | None = None, name: str | None = None) -> OutputDriver:
+    """A `SupplyDriver` or `LoadDriver`. A real one only through the service, by its registered name."""
+    opts = dict(options or {})
+    keep = _truthy(opts.get("keep_outputs_on", False))
+    cls = SupplyDriver if profile.archetype == SUPPLY else LoadDriver
+    name = name or "python"
+    if fake:
+        sim = SimInstrument(profile)
+        clock = _VirtualClock()
+
+        def local() -> LocalBackend:
+            engine = OutputEngine(compiled(profile), sim.connect, instrument_id=instrument_id or profile.id,
+                                  clock=clock, sleep=clock.sleep)
+            return LocalBackend(engine, name=name, keep_outputs_on=keep)
+        drv = cls(profile, local(), sim=sim, instrument_id=instrument_id, reopen=local)
+        drv._keep = keep
+        return drv
+    if opts.get("direct"):
+        raise DsoError(f"{profile.display_name} is a power supply or load: it is switched only through the "
+                       "MetriDeck service, never directly")
+    if not instrument_id:
+        raise DsoError(f"{profile.display_name} is a power supply or load, used only through the MetriDeck service: "
+                       "register it first (metrideck instruments add NAME --model "
+                       f"{profile.id} --address {endpoint or 'ADDRESS'}), then open it by that name")
+    from ..instruments.registry import normal_endpoint
+    from ..service import launch
+
+    registered = normal_endpoint(endpoint, connection=profile.connection, default_port=profile.default_port)
+    expect = {"model": profile.id, "endpoint": registered}
+
+    def remote() -> OutputClient:
+        launch.ensure_service()
+        found = launch.service_entry(instrument_id, model=profile.id, endpoint=registered)
+        if found is None:
+            raise DsoError(f"the running MetriDeck service does not have '{instrument_id}': it may have been "
+                           "registered after the service started (metrideck service --stop, then try again)")
+        return OutputClient.connect(found[0], instrument_id, name=name,
+                                    timeout_ms=int(opts.get("timeout_ms", timeout_ms)), keep_outputs_on=keep,
+                                    expect=expect)
+    drv = cls(profile, remote(), instrument_id=instrument_id, reopen=remote)
+    drv._keep = keep
+    return drv
+
+
+__all__ = ["LoadDriver", "LocalBackend", "OutputDriver", "SupplyDriver", "is_protected", "open_output_driver"]

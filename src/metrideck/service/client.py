@@ -19,7 +19,6 @@ log = logging.getLogger("metrideck")
 
 _ACTIVITY_INTERVAL_S = 1.0
 _MIN_SOCKET_TIMEOUT_S = 30.0       # module constant so tests can shorten it
-_SAFE_STATE_DEADLINE_S = 60.0      # two links tried for each output, and a supply that does not answer
 _POLL_S = 0.25                     # wait for replies in slices so Ctrl-C works on Windows
 
 
@@ -663,59 +662,11 @@ class RemoteScpiTransport:
         if "scpi_on_release" in self._remote.features:
             self._scpi({"op": "scpi_on_release", "cmd": cmd})
 
-    @property
-    def switches_off_own(self) -> bool:
-        """The service switches off what this client left on: when asked to, and if it ends without a `bye`."""
-        return "scpi_switch_off_own" in self._remote.features
-
-    def switch_off_own(self) -> list[dict] | None:
-        """Have the service switch off the outputs this client was the last to switch on; None if it is too old
-        to know how."""
-        if not self.switches_off_own:
-            return None
-        reply, _ = self._remote._request({"op": "scpi_switch_off_own"}, deadline_s=_SAFE_STATE_DEADLINE_S)
-        return list(reply["results"])
-
-    @property
-    def has_control(self) -> bool:
-        """The service lets one client at a time change a supply or load."""
-        return "scpi_control" in self._remote.features
-
-    def take_control(self, *, again: bool = False) -> None:
-        """Be that client, or raise `NotInControl`. `again`: although another one switched it off since."""
-        if self.has_control:
-            self._scpi({"op": "scpi_take_control", "again": again})
-
-    def release_control(self) -> bool:
-        """Let another client be it. False: something this one switched on is still on, so it stays."""
-        return not self.has_control or bool(self._scpi({"op": "scpi_release_control"})[0]["released"])
-
     def override(self) -> dict | None:
-        """MetriDeck only (`kind="gui"`): end the client that controls or holds the instrument, for good."""
+        """MetriDeck only (`kind="gui"`): end the client that holds the instrument, for good."""
         revoked = self._remote.override()
         self._remote.release()
         return revoked
-
-    def abandon(self) -> None:
-        """End the connection without saying that all is well: the service switches off what is left on."""
-        self._remote.abort()
-
-    def emergency_off(self, *, own: int | None = None) -> list[dict] | None:
-        """Have the service switch every output off ahead of everybody else; None if it is too old to know how.
-        It ends every client's control, except `own`'s (its id; this client's by default), which asked for it.
-
-        On a connection of its own, so it works while this one waits, or is gone, and from any thread."""
-        if self._connect_again is None:
-            return None
-        urgent = self._connect_again()
-        try:
-            if "scpi_safe_state" not in urgent._remote.features:
-                return None
-            reply, _ = urgent._remote._request({"op": "scpi_safe_state", "own": self.client_id if own is None else own},
-                                               deadline_s=_SAFE_STATE_DEADLINE_S)
-            return list(reply["results"])
-        finally:
-            urgent.close()
 
     def close(self) -> None:
         self._remote.close()

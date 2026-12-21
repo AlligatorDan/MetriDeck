@@ -51,7 +51,7 @@ class Rig:
         self.clock = Clock()
         self.service, self.endpoint = self.make_service(
             lambda _res, _ms: FakeTransport(), instruments=[HANTEK, self.config],
-            open_fluke_link=lambda _config: self.sim.connect(), protected_outputs=True,
+            open_fluke_link=lambda _config: self.sim.connect(),
             engine_options={"clock": self.clock, "sleep": self.clock.sleep})
         self.slot = self.service._slots["psu1"]
         return self
@@ -101,13 +101,12 @@ def test_hello_says_what_the_service_offers_and_who_this_session_is(rig):
         c.close()
 
 
-def test_the_client_refuses_a_service_without_the_capability(make_service, tmp_path):
-    config = InstrumentConfig("psu1", "siglent-spd3303x", address=ENDPOINT)
-    sim = SimInstrument(REGISTRY.get("siglent-spd3303x").profile)
-    _svc, ep = make_service(lambda _r, _m: FakeTransport(), instruments=[HANTEK, config],
-                            open_fluke_link=lambda _c: sim.connect())
+def test_the_client_refuses_a_service_without_the_capability(rig, monkeypatch):
+    from metrideck.outputs import wire
+
+    monkeypatch.setattr(wire, "CAPABILITY", "protected_outputs/0")     # what this service says it offers
     with pytest.raises(DsoError, match="protected_outputs/1"):
-        OutputClient.connect(ep, "psu1", name="new")
+        OutputClient.connect(rig.endpoint, "psu1", name="new")
 
 
 # ---- operations over the wire -------------------------------------------------------------------------
@@ -262,7 +261,7 @@ def test_only_the_profile_own_queries_go_through(rig):
 def test_old_switching_ops_are_refused_on_a_protected_slot(rig, op):
     c = rig.client()
     try:
-        with pytest.raises(DsoError, match="protected"):
+        with pytest.raises(DsoError, match="protected|unknown op"):     # refused, or gone altogether
             c._remote._request({"op": op, "cmd": "OUTPut CH1,ON"})
         assert not rig.sim.is_on("CH1")
     finally:
@@ -414,8 +413,7 @@ def test_a_removed_supply_serves_its_sessions_until_they_end(make_service, tmp_p
     configs = [HANTEK, InstrumentConfig("psu1", "siglent-spd3303x", address=ENDPOINT)]
     sim = SimInstrument(REGISTRY.get("siglent-spd3303x").profile)
     service, ep = make_service(lambda _r, _m: FakeTransport(), instruments=list(configs),
-                               load_registry=lambda: list(configs), open_fluke_link=lambda _c: sim.connect(),
-                               protected_outputs=True)
+                               load_registry=lambda: list(configs), open_fluke_link=lambda _c: sim.connect())
     c = OutputClient.connect(ep, "psu1", name="script")
     c.apply("CH1", on=True)
     slot = service._slots["psu1"]

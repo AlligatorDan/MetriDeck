@@ -38,7 +38,7 @@ CLOSER = "MetriDeck service (closing port)"
 REMOVED = "instrument 'fluke123' was removed"
 V1_KEYS = {"usb", "resource", "holder", "waiting", "clients"}
 PUBLIC_KEYS = {"id", "name", "pid", "kind", "share"}
-SLOT_KEYS = ["id", "model", "port", "state", "error", "identity", "holder", "since", "controller", "waiting",
+SLOT_KEYS = ["id", "model", "port", "state", "error", "identity", "holder", "since", "waiting",
              "retiring"]
 SETTLE_S = 0.2          # for the tests that need a settle time: far above what the rest of an op takes
 
@@ -319,8 +319,7 @@ def test_v2_hello_reply(rig):
     reply, _ = call(s, hello_header(rig.ep, protocol=2, instrument="fluke123-2", share=True))
     assert reply == {"ok": True, "client_id": reply["client_id"], "protocol": 2,
                      "instruments": ["hantek", "fluke123", "fluke123-2"], "instrument": "fluke123-2",
-                     "model": "fluke123", "features": ["single_resend", "scpi_safe_state", "scpi_switch_off_own",
-                                                        "scpi_control", "scpi_on_release"]}
+                     "model": "fluke123", "features": ["single_resend", "scpi_on_release"]}
     s.close()
     s = connect(rig.ep)
     reply, _ = call(s, hello_header(rig.ep, protocol=2, share=True))

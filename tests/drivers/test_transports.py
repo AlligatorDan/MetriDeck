@@ -9,8 +9,6 @@ import time
 import pytest
 
 import metrideck.transport as transport_module
-from metrideck.drivers.loader import REGISTRY
-from metrideck.drivers.scpi_profile import ScpiProfileDriver
 from metrideck.errors import DsoError, ProtocolError, ScopeTimeout
 from metrideck.transport import (
     FakeScpiTransport,
@@ -597,29 +595,6 @@ def test_serial_a_late_answer_is_not_taken_for_one_on_the_connection_opened_next
     again = _serial_on(port)
     again.write("OUTP ON")
     assert again.query("OUTP?") == "1"
-
-
-def test_serial_a_safe_state_after_ctrl_c_is_not_confirmed_by_a_late_answer():
-    port = _LatePort()
-    profile = REGISTRY.get("owon-spe6103").profile
-    drv = ScpiProfileDriver(profile, _serial_on(port), sleep=lambda _s: None, switch_off_at_exit=False)
-    drv._reopen = lambda: _serial_on(port)
-    state_query = profile.state_spec("CH1").query.encode()
-    answers = {state_query: lambda: b"1\n" if port.on else b"0\n"}
-    write = _LatePort.write
-
-    def deaf(data: bytes) -> None:          # the relay does not move; the first state answer is a late 0
-        cmd = data.strip()
-        if cmd in answers:
-            port.waiting += [KeyboardInterrupt(), b"0\n"] if not port.late_done else [answers[cmd]()]
-            port.late_done = True
-            return
-        write(port, data)
-
-    port.late_done, port.write = False, deaf
-    results, interrupt = drv.switch_off_channels(["CH1"])
-    assert isinstance(interrupt, KeyboardInterrupt)
-    assert results[0].outcome == "failed" and "reads ON" in results[0].detail
 
 
 def test_serial_another_instrument_on_the_port_is_not_talked_to():

@@ -78,7 +78,7 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
 - [x] 5. Engine: preservation, conditional cleanup, retirement recovery, durable records.
 - [x] 6. Service ops + thin client (`metrideck/outputs/client.py`), capability negotiation, urgent connection,
       operation ids, restart tests. Hidden until 7.
-- [ ] 7. Cut over slots, Python API (`SupplyDriver`, `LoadDriver`), fakes, CLI, datalog. Remove old switching
+- [x] 7. Cut over slots, Python API (`SupplyDriver`, `LoadDriver`), fakes, CLI, datalog. Remove old switching
       code from `scpi_profile.py`, `slots.py`, `server.py`, `client.py`.
 - [ ] 8. Desktop: panel on authoritative results, rearm, closing state machine (fence, reconcile, ask, also
       other programs' outputs), CH3 acknowledgement.
@@ -125,3 +125,23 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   `tests/service/test_protected_outputs.py` (31), `tests/outputs/test_records.py` (3), 5 more engine tests.
   Known for step 9 docs: the engine binds a slot to the first unit it sees, so a swapped unit at the same
   address is refused until the service restarts. Full suite 4851 passed.
+- 2026-12-20, step 7: every supply/load slot now has an engine (the `protected_outputs` switch is gone), and
+  the old switching code is removed: `scpi_safe_state/switch_off_own/take_control/release_control`, the
+  controller and per-output bookkeeping in `slots.py`, the controller fallbacks in `server.py`, the matching
+  `RemoteScpiTransport` methods, and the supply/load half of `ScpiProfileDriver` (now meter-only, 1832 -> 870
+  lines; constructing it for a supply/load raises and `open()` routes to the engine). New
+  `outputs/driver.py`: `SupplyDriver`/`LoadDriver` over an `OutputClient` (through the service; `direct` and
+  unregistered instruments are refused) or, for `fake=True`, a `LocalBackend` on a simulator with its own
+  engine and virtual clock. Decisions send `epoch: "now"` so the service captures the authorization as the
+  request arrives. Engine: `release` (control ends only when nothing this session answers for may be on) and
+  `set_keep_outputs_on`; ops `out_release`, `out_keep`. CLI (N17): `psu off`/`load off` without a channel is an
+  ordinary OFF per output; Safe State is `psu safe`/`load safe` and prints how to rearm; new `psu rearm`,
+  `psu confirm-off --ch CH3` (the person's word for an output that cannot report), `load rearm`; `--off`
+  combined with settings sends OFF first. Desk panel (interim, until step 8): meter drivers no longer get
+  output calls, and a Safe State clicked while the panel is busy goes out at once on the engine's urgent
+  connection (`OutputDriver.urgent_off`). Tests: `tests/outputs/test_driver.py` (15),
+  `tests/drivers/test_profile_safety.py` (24, replacing the two old `test_output_safety.py` files), the
+  desk-panel Safe State tests and the bundled-profile tests now run on the simulator; tests whose property the
+  engine/link suites already cover (late answer after Ctrl+C, readback mismatch, wrong IDN) were removed.
+  `tests/desk/test_output_safety.py` (40) is skipped until step 8 rewrites it. Known for step 9 docs: supply or
+  load drivers from plugins are not under the engine. Full suite 4717 passed, 49 skipped; examples 7 passed.

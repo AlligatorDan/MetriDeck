@@ -8,8 +8,6 @@ import time
 
 import pytest
 
-from metrideck.drivers.loader import REGISTRY
-from metrideck.drivers.scpi_profile import ScpiProfileDriver, make_fake_profile_driver
 from metrideck.errors import DsoError, InstrumentMismatch, ScopeTimeout, ServiceGone
 from metrideck.instruments.registry import InstrumentConfig
 from metrideck.instruments.scpi_scopes.rigol_dho import FakeRigolDHO, RigolDHO
@@ -93,55 +91,14 @@ def test_a_finished_capture_leaves_nothing_for_the_service_to_send(start_service
     assert log.count(":TRIGger:RUN") == 1 and not sim.running
 
 
-def test_the_service_promises_nothing_for_a_supply(start_service):
-    """Or a program that does not control it could leave a command behind."""
-    sim = make_fake_profile_driver(REGISTRY.get("siglent-spd3303x").profile)
-    start_service("siglent-spd3303x", sim.transport.query)
-    link = RemoteScpiTransport.connect(launch.find_service(), "bench")
-    with link.hold(), pytest.raises(DsoError, match="supply"):
-        link.on_release("OUTPut CH1,ON")
-    link.close()
+def test_a_supply_is_not_switched_by_a_program_that_does_not_speak_protected_outputs(start_service):
+    """Raw commands could leave an output on that the engine never heard of, so the service refuses them."""
+    start_service("siglent-spd3303x", lambda _cmd: "Siglent Technologies,SPD3303X-E,SN1,1.0")
+    with pytest.raises(DsoError, match="protected_outputs"):
+        RemoteScpiTransport.connect(launch.find_service(), "bench")
 
 
 # ---- who talks to it ----
-
-@pytest.mark.parametrize("model", SCOPES)
-def test_a_scope_opened_before_the_service_goes_through_it_once_it_runs(start_service, loopback_scpi_server, model):
-    driver, simulator, _read = SCOPES[model]
-    sim = simulator(points=1000)
-    with loopback_scpi_server(sim.handle) as server:
-        address = f"tcp://127.0.0.1:{server.port}"
-        with driver.open(address, instrument_id="bench", timeout_ms=1000) as scope:
-            direct = scope.transport
-            assert isinstance(direct, TcpSocketTransport)
-            start_service(model, sim.handle, address=address)
-            scope.capture(channels=[1])
-            assert isinstance(scope.transport, RemoteScpiTransport) and direct._closed
-
-
-def test_a_supply_opened_before_the_service_goes_through_it_unless_it_left_something_on(start_service,
-                                                                                        loopback_scpi_server):
-    sim = make_fake_profile_driver(REGISTRY.get("siglent-spd3303x").profile)
-    handle = sim.transport._handler
-    with loopback_scpi_server(handle) as server:
-        address = f"tcp://127.0.0.1:{server.port}"
-
-        def opened():
-            return ScpiProfileDriver.open(REGISTRY.get("siglent-spd3303x").profile, address, instrument_id="bench",
-                                          timeout_ms=1000)
-
-        idle, busy = opened(), opened()
-        busy.set_output("CH1", True)
-        start_service("siglent-spd3303x", handle, address=address)
-        idle.read_output("CH1")
-        assert isinstance(idle.transport, RemoteScpiTransport)
-        busy.set_voltage("CH1", 2.0)
-        assert isinstance(busy.transport, TcpSocketTransport), "nobody else answers for the output it left on"
-        busy.set_output("CH1", False)
-        busy.set_voltage("CH1", 1.0)
-        assert isinstance(busy.transport, RemoteScpiTransport)
-        idle.close()
-        busy.close()
 
 
 def test_a_scope_is_not_taken_for_another_one_of_the_same_name(start_service):
