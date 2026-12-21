@@ -245,3 +245,23 @@ def test_closing_says_whether_the_executor_has_stopped(bench):
     with hold:
         assert bench.engine.close(timeout=0.1) is False
     assert bench.engine.close() is True
+
+
+@pytest.mark.parametrize("answer", [
+    {"revision": 1, "results": [{}], "by": "x", "at": 0.0},
+    {"revision": 1, "results": [{"channel": "CH1", "outcome": "confirmed", "detail": 42}], "by": "x", "at": 0.0},
+    {"revision": "1", "results": [], "by": "x", "at": 0.0},
+    {"results": [{"channel": "CH1", "outcome": "confirmed"}]},
+    None, [],
+])
+def test_a_malformed_safe_state_answer_confirms_nothing_and_raises_nothing(answer):
+    stop = checked_stop_from(answer, ["CH1"])
+    assert [(r.channel, r.outcome) for r in stop.results] == [("CH1", "failed")]
+
+
+def test_a_safe_state_answer_about_another_request_confirms_nothing():
+    answer = {"revision": 1, "results": [{"channel": "CH1", "outcome": "confirmed"}], "by": "x", "at": 0.0,
+              "request_id": "old"}
+    stop = checked_stop_from(answer, ["CH1"], "new")
+    assert [(r.channel, r.outcome) for r in stop.results] == [("CH1", "failed")]
+    assert checked_stop_from(answer, ["CH1"], "old").results[0].outcome == "confirmed"

@@ -3,6 +3,7 @@ same frozen types the engine returns, so code above it cannot tell a remote engi
 from __future__ import annotations
 
 import dataclasses
+import time
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
@@ -65,12 +66,28 @@ def override_from(d: dict) -> OverrideResult:
                           str(d.get("why") or ""))
 
 
-def checked_stop_from(d: dict | None, expected: list[str]) -> StopResult | None:
-    """A Safe State's result, strictly: exactly one well-formed result per expected output, or every output is
-    `failed` (an answer that is incomplete confirms nothing)."""
+def checked_stop_from(d: Any, expected: list[str], request_id: str | None = None) -> StopResult:
+    """A Safe State's result, strictly, and never an exception: exactly one well-formed result per expected
+    output, in a well-formed answer, about this request (`request_id`), or every output is `failed` (an
+    answer that is incomplete, malformed or about another request confirms nothing)."""
     from .profile import decode_results
 
-    stop = stop_from(d)
-    if stop is None:
-        return None
-    return dataclasses.replace(stop, results=tuple(decode_results((d or {}).get("results"), expected)))
+    why = None
+    if not isinstance(d, dict):
+        why = f"the answer is a {type(d).__name__}"
+    else:
+        revision, by, at, rid = d.get("revision"), d.get("by"), d.get("at"), d.get("request_id")
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            why = f"its revision is {revision!r}"
+        elif not isinstance(by, str) or isinstance(at, bool) or not isinstance(at, (int, float)):
+            why = "it does not say who asked for it, or when"
+        elif not isinstance(d.get("duplicate", False), bool) or not isinstance(d.get("record_error", ""), str):
+            why = "it is malformed"
+        elif request_id is not None and rid != request_id:
+            why = f"it is about another request ({rid!r}, not {request_id!r})"
+    if why is not None:
+        failed = tuple(SafeStateResult(ch, "failed", f"the answer about the outputs was not usable: {why}")
+                       for ch in expected)
+        return StopResult(-1, failed, "unknown", time.time(), request_id)
+    return StopResult(revision, tuple(decode_results(d.get("results"), expected)), by, float(at), rid,
+                      d.get("duplicate", False), d.get("record_error", ""))

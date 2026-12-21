@@ -289,16 +289,20 @@ class InstrumentSlot:
             self._sessions -= 1
             self._control.notify_all()
 
-    def close_engine(self) -> bool:
+    def close_engine(self, *, until_stopped: bool = False) -> bool:
         """Stop the engine (after what it is doing). Outputs stay as they are; what somebody still answers for
-        stays on record for the next engine at this endpoint."""
-        if self.engine is not None:
-            for _ in range(6):
-                if self.engine.close():
-                    return True
+        stays on record for the next engine at this endpoint. False if it has not stopped after six tries (about
+        a minute); `until_stopped`: keep trying, however long that takes, until the service stops."""
+        if self.engine is None:
+            return True
+        tries = 0
+        while not self.engine.close():
+            tries += 1
+            if tries % 6 == 1:
                 log.warning("%s: its output engine is still finishing a request", self.config.id)
-            log.error("%s: its output engine has not stopped; no other is started for it", self.config.id)
-            return False
+            if (tries >= 6 and not until_stopped) or (until_stopped and self.stopping):
+                log.error("%s: its output engine has not stopped; no other is started for it", self.config.id)
+                return False
         return True
 
     def close_when_free(self) -> bool:
@@ -314,8 +318,8 @@ class InstrumentSlot:
                     self._control.wait(1.0)
                 if self.stopping:
                     return False
-            if not self.close_engine():
-                return False        # never two engines for one instrument
+            if not self.close_engine(until_stopped=True):
+                return False        # never two engines for one instrument (the service is stopping)
         with self._in_use:
             self._gone = True
         self.close()

@@ -172,6 +172,8 @@ class OutputDriver:
         self._keep = False
         self._closed = False
         self._unsure: set[str] = set()              # outputs whose last look may be out of date (a failed change)
+        self._changing: dict[str, int] = {}         # outputs with a change on its way: the last look is old
+        self._changing_lock = threading.Lock()
         self.last_stop: StopResult | None = None
         self.identity: str = self._backend.last_view.identity or ""
         self.reading_fields: tuple[str, ...] = profile.to_model_description().readings
@@ -216,6 +218,24 @@ class OutputDriver:
         self._unsure.clear()
         return view
 
+    @contextlib.contextmanager
+    def _change(self, channels: Iterable[str]) -> Iterator[None]:
+        """A change of these outputs is on its way: until it is done and looked at again, what was seen of them
+        before no longer counts (`output_state` says they may be on)."""
+        channels = list(channels)
+        with self._changing_lock:
+            for ch in channels:
+                self._changing[ch] = self._changing.get(ch, 0) + 1
+        try:
+            yield
+        finally:
+            self._look_after(channels)          # what is known now, for `output_state`, whatever came of it
+            with self._changing_lock:
+                for ch in channels:
+                    self._changing[ch] -= 1
+                    if not self._changing[ch]:
+                        del self._changing[ch]
+
     def _look_after(self, channels: Iterable[str]) -> None:
         """After a change: what the engine knows now. If that cannot be had, the last look at these outputs no
         longer counts (`output_state` says they may be on)."""
@@ -248,7 +268,9 @@ class OutputDriver:
     def output_state(self, channel: str = LOAD_INPUT) -> OutputState:
         """What is known of one output from the last look (`view()`, `status()` or an operation)."""
         o = self._output(channel)
-        if o.channel in self._unsure:
+        with self._changing_lock:
+            changing = o.channel in self._changing
+        if changing or o.channel in self._unsure:
             return OutputState(on=None, confirmed_at=None, last_on=None, may_be_on=True)
         on = {"on": True, "off": False}.get(o.state)
         may_be_on = on is not False and (o.last_command is True or o.needs_off or o.uncertain)
@@ -399,18 +421,15 @@ class OutputDriver:
             yield self
         except BaseException:
             try:
-                report = self._backend.finish_preserve(handle, normal=False)
+                with self._change(self.protected.outputs):
+                    report = self._backend.finish_preserve(handle, normal=False)
                 for error in report.errors:
                     log.warning("%s: %s", self.profile.display_name, error)
             except Exception:  # noqa: BLE001 - the block's own exception is what the caller gets
                 log.exception("%s: restoring after the block failed", self.profile.display_name)
-            finally:
-                self._look_after(self.protected.outputs)
             raise
-        try:
+        with self._change(self.protected.outputs):
             report = self._backend.finish_preserve(handle, normal=True)
-        finally:
-            self._look_after(self.protected.outputs)
         if report.errors:
             raise DsoError(f"{self.profile.display_name}: " + "; ".join(report.errors))
 
@@ -462,11 +481,8 @@ class SupplyDriver(OutputDriver):
         """Settings and switch together, in an order that is safe while the output is live. `auth`: decided on
         what was known then (refused if anything changed since); `renew`: a new decision after losing control."""
         ch = self._channel(channel)
-        try:
-            result = self._backend.apply(ch, volts=volts, amps=amps, on=on, **self._decision(on, auth, renew))
-        finally:
-            self._look_after([ch])              # what is known now, for `output_state`, whatever came of it
-        return result
+        with self._change([ch]):
+            return self._backend.apply(ch, volts=volts, amps=amps, on=on, **self._decision(on, auth, renew))
 
     def set_voltage(self, channel: str, volts: float) -> None:
         self.apply_output(channel, volts=volts)
@@ -498,11 +514,8 @@ class LoadDriver(OutputDriver):
         """Mode, level and switch together, in an order that is safe while the input is live. `expected_mode`: a
         level alone is meant for this mode, and refused if the load is in another."""
         kw: dict[str, Any] = {} if expected_mode is None else {"expected_mode": expected_mode}
-        try:
-            result = self._backend.apply_load(mode=mode, level=level, on=on, **kw, **self._decision(on, auth, renew))
-        finally:
-            self._look_after([LOAD_INPUT])
-        return result
+        with self._change([LOAD_INPUT]):
+            return self._backend.apply_load(mode=mode, level=level, on=on, **kw, **self._decision(on, auth, renew))
 
     def set_mode(self, mode: str) -> None:
         self.apply_input(mode=mode)

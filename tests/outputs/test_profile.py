@@ -174,3 +174,16 @@ def test_a_query_that_is_not_a_single_query_is_refused(query):
     data["commands"]["read_voltage"]["query"] = query
     with pytest.raises(ValueError, match="not a single query"):
         _compile(data)
+
+
+def test_a_query_with_a_second_line_is_refused_and_never_taken_raw():
+    data = _supply()
+    data["commands"]["read_voltage"]["query"] = "MEASure:VOLTage? {ch}\nOUTPut {ch},ON"
+    with pytest.raises(ValueError, match="not a single query"):
+        _compile(data)
+    p = _compile(_supply())
+    own = next(q for q in p.queries.values() if q.startswith("MEAS"))
+    assert p.allows_query(own) and p.allows_query(own.lower())
+    assert p.canonical_query(own.lower()) == own                # what is sent is the profile's own text
+    for raw in (own + "\nOUTPut CH1,ON", own + "\r", own + "\x00", own + ";*RST"):
+        assert not p.allows_query(raw)

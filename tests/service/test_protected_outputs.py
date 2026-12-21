@@ -654,3 +654,76 @@ def _caught(fn):
         return fn()
     except Exception as exc:  # noqa: BLE001
         return exc
+
+
+# ---- review 2, group 4: ids, OFF before everything else, strict answers, retirement ------------------------
+def test_two_safe_states_whose_ids_differ_only_after_64_characters_are_both_done(rig):
+    c = rig.client()
+    try:
+        first = c.safe_state(request_id="x" * 64 + "1")
+        c.acknowledge_off("CH3")
+        c.rearm(first.revision)
+        c.apply("CH1", on=True)
+        second = c.safe_state(request_id="x" * 64 + "2")
+        assert not second.duplicate and second.revision == first.revision + 1
+        assert not rig.sim.is_on("CH1") and c.view().latched
+    finally:
+        c.close()
+
+
+def test_an_on_with_an_id_the_service_cannot_keep_whole_is_refused(rig):
+    c = rig.client()
+    try:
+        with pytest.raises(ValueError, match="op_id"):
+            c.apply("CH1", on=True, op_id="y" * 65)
+        assert not rig.sim.is_on("CH1")
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("fields", [{"volts": "bad"}, {"amps": [1]}, {"epoch": "now", "volts": 1.0,
+                                                                         "decided_ago": None}])
+def test_an_off_goes_out_whatever_else_the_request_says(rig, fields):
+    c = rig.client()
+    try:
+        c.apply("CH1", on=True)
+        reply = c._remote._request({"op": "out_apply", "channel": "CH1", "on": False, **fields}, waits=True)
+    except DsoError as exc:
+        reply = exc
+    finally:
+        assert not rig.sim.is_on("CH1")
+        c.close()
+    assert isinstance(reply, DsoError) and "it was switched off" in str(reply)
+
+
+def test_a_load_input_goes_off_whatever_its_mode_field_says(make_service, tmp_path):
+    rig = Rig(make_service, tmp_path, model="siglent-sdl1020x")
+    c = rig.client()
+    try:
+        c.apply_load(mode="CC", level=0.1, on=True)
+        with pytest.raises((ValueError, DsoError), match="it was switched off"):
+            c._call("out_apply_load", mode=7, on=False)
+        assert not rig.sim.is_on(LOAD_INPUT)
+    finally:
+        c.close()
+
+
+def test_a_slot_whose_engine_was_slow_to_stop_is_removed_once_it_has(make_service, tmp_path, monkeypatch):
+    configs = [HANTEK, InstrumentConfig("psu1", "siglent-spd3303x", address=ENDPOINT)]
+    sim = SimInstrument(REGISTRY.get("siglent-spd3303x").profile)
+    service, ep = make_service(lambda _r, _m: FakeTransport(), instruments=list(configs),
+                               load_registry=lambda: list(configs), open_fluke_link=lambda _c: sim.connect())
+    slot = service._slots["psu1"]
+    engine = slot.engine
+    real, refusals = engine.close, [8]
+
+    def slow_close(timeout: float = 10.0) -> bool:
+        if refusals[0]:
+            refusals[0] -= 1
+            return False
+        return real(timeout)
+    monkeypatch.setattr(engine, "close", slow_close)
+    del configs[1]
+    service.reload_instruments()
+    wait_until(lambda: "psu1" not in service._slots, timeout=10)
+    assert refusals[0] == 0

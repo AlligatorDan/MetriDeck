@@ -281,6 +281,8 @@ class ScpiInstrumentPanel(QWidget):
                                            # anybody knows: "may be ON" until it is seen off
         self._poll_was_active = False
         self._assessing = 0
+        self._unassessed = False            # the last look before closing failed: nothing it did not see is clear
+        self._published_only: EngineStatus | None = None    # shown from a publication, before any own look
         self._active_callbacks: dict[object, tuple[_ScpiTask, Callable[[Any, str], None]]] = {}
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._on_poll_tick)
@@ -823,17 +825,21 @@ class ScpiInstrumentPanel(QWidget):
         self._sessions = self._sessions | {drv.session}
         self._adopt(drv.last_view)
 
-    def _adopt(self, view: EngineStatus) -> bool:
+    def _adopt(self, view: EngineStatus, *, published: bool = False) -> bool:
         """Show `view` unless a later one of the same engine is shown already (views from the panel's own
-        operations and from what the service publishes come in any order). True if it was taken."""
+        operations and from what the service publishes come in any order). True if it was taken. A `published`
+        view before the panel's own first look is shown, and counts for closing, but nothing is decided on it."""
         with self._adopt_lock:
-            shown = self._status
+            shown = self._status if self._status is not None or not published else self._published_only
             if shown is not None and shown.incarnation == view.incarnation and view.seq and view.seq <= shown.seq:
                 return False
             now = time.time()
             by = {o.channel: o for o in view.outputs}
             self._outputs = {ch: _Output(by[ch], now) if ch in by else out for ch, out in self._outputs.items()}
-            self._status = view
+            if published and self._status is None:
+                self._published_only = view
+            else:
+                self._status = view
             return True
 
     def _mark_stale(self) -> None:
@@ -963,7 +969,7 @@ class ScpiInstrumentPanel(QWidget):
 
         self._busy = True
         self._status_label.setText("Working…")
-        self._start_task(fn, on_done, self._on_task_finished)
+        self._start_task(fn, on_done, self._on_task_finished, pool=urgent_pool() if self._safe_state_running else None)
 
     def _start_task(self, fn: Callable[[], Any], on_done: Callable[[Any, str], None], finished: Any, *,
                     pool: QThreadPool | None = None) -> None:
@@ -975,6 +981,20 @@ class ScpiInstrumentPanel(QWidget):
         # Connected to a QObject @Slot on `self` so Qt always queues delivery onto the GUI thread.
         task.reports.done.connect(finished, Qt.QueuedConnection)
         (pool or QThreadPool.globalInstance()).start(task)
+
+    def _close_when_idle(self) -> None:
+        """(GUI thread) The one way a closed panel lets go of its connection: once nothing it admitted still needs
+        it (what is running or queued, an OFF or a Safe State clicked before it closed, a Safe State on the urgent
+        connection that has not gone out yet), and never on the GUI thread. The lock is not waited for: a task
+        that holds it closes the connection itself when it is done (`_close_if_done_locked`)."""
+        if (not self._closed or self._busy or self._safe_asides or self._pending_safe_state or self._op_queue
+                or self._safe_state_running):
+            return
+        if self._driver_lock.acquire(blocking=False):
+            try:
+                self._close_driver_in_background_locked()
+            finally:
+                self._driver_lock.release()
 
     def _close_driver_in_background_locked(self) -> None:
         """From the GUI thread: closing a connection to the service is a request, so it goes on a worker."""
@@ -1004,11 +1024,7 @@ class ScpiInstrumentPanel(QWidget):
         results, error = result if not error and isinstance(result, tuple) else ([], error)
         self._paint_outputs()
         self._on_safe_state_done(results, error)
-        if self._closed and not self._busy and not self._safe_asides and self._driver_lock.acquire(blocking=False):
-            try:
-                self._close_driver_in_background_locked()
-            finally:
-                self._driver_lock.release()
+        self._close_when_idle()
         if self._in_flight_count == 0 and not self._pending_safe_state and not self._op_queue:
             self.saves_finished.emit()
 
@@ -1037,8 +1053,7 @@ class ScpiInstrumentPanel(QWidget):
             if self._pending_safe_state or self._op_queue:      # clicked before the panel closed: it still runs
                 self._pump_queue()
                 return
-            with self._driver_lock:
-                self._close_driver_locked()
+            self._close_when_idle()
             if self._in_flight_count == 0:
                 self.saves_finished.emit()
             return
@@ -1167,6 +1182,9 @@ class ScpiInstrumentPanel(QWidget):
             how = "may be ON" if ch in switching else out.left_on
             if how is None and ch in self._unsure:
                 how = "may be ON"
+            if how is None and self._unassessed and not (out.view is not None and not out.stale
+                                                         and out.view.state == "off"):
+                how = "may be ON (it could not be looked at)"
             if how is None or (not unconfirmed and how == "OFF sent, not confirmed"):
                 continue
             left.append((ch, how, out.view))
@@ -1577,10 +1595,13 @@ class ScpiInstrumentPanel(QWidget):
             return
         self._assessing += 1
 
-        def done(_result: Any, error: str) -> None:
+        def done(result: Any, error: str) -> None:
             self._assessing = max(0, self._assessing - 1)
+            error = error or (getattr(result, "error", None) or "")      # the instrument did not answer
+            self._unassessed = bool(error)
             if error:
                 self.message.emit(f"{self._display_name}: could not look at it: {error}")
+            self._paint_outputs()
 
         self._enqueue("assess", lambda drv: drv.status(measure=False), done)
 
@@ -1647,7 +1668,7 @@ class ScpiInstrumentPanel(QWidget):
             except (KeyError, TypeError, ValueError) as exc:
                 log.debug("%s: unreadable outputs status: %s", self._display_name, exc)
             else:
-                if self._status is not None and self._adopt(self._public):   # what another program did, too
+                if self._adopt(self._public, published=True):   # what another program did, too
                     self._paint_outputs()
             self._paint_control(self._status, self._status is not None and (
                 self._status.latched or self._status.pending_stops > 0))
@@ -1667,13 +1688,7 @@ class ScpiInstrumentPanel(QWidget):
             driver.refuse_to_switch_on(True)        # nobody would be there to see it
         if self.switching_off():
             return False
-        # Non-blocking lock acquire so closing the window never freezes the GUI thread; if a worker
-        # task currently holds `_driver_lock`, its `finally` sees `_closed` and closes `_driver`.
-        if self._driver_lock.acquire(blocking=False):
-            try:
-                self._close_driver_in_background_locked()
-            finally:
-                self._driver_lock.release()
+        self._close_when_idle()
         return self._in_flight_count == 0
 
     def apply_theme(self, dark: bool) -> None:

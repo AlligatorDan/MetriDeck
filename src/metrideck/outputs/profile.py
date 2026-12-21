@@ -29,6 +29,9 @@ _SUPPLY_BOUNDS = ("v_max", "i_max")
 _OUTCOMES = ("confirmed", "unconfirmed", "failed")
 
 
+_ONE_QUERY = re.compile(r"[\x21-\x7e]+\?( [\x21-\x7e]+)?")     # a header ending in ?, and one argument
+
+
 def _normal(cmd: str) -> str:
     return " ".join(cmd.split()).upper()
 
@@ -49,7 +52,7 @@ class ProtectedProfile:
     modes: dict[str, str]                       # a load's canonical mode -> its SCPI word
     late_command_window_s: float
     limits: dict[tuple[str, str], float] = field(repr=False)
-    queries: frozenset[str] = field(repr=False)
+    queries: dict[str, str] = field(repr=False)    # a query as written, normalised -> the profile's own text
 
     @property
     def name(self) -> str:
@@ -176,7 +179,14 @@ class ProtectedProfile:
     # ---- raw access -------------------------------------------------------------------------------
     def allows_query(self, cmd: str) -> bool:
         """One of the profile's own queries, alone: the only raw SCPI a protected instrument takes."""
-        return ";" not in cmd and _normal(cmd) in self.queries
+        return self.canonical_query(cmd) is not None
+
+    def canonical_query(self, cmd: str) -> str | None:
+        """The profile's own text of `cmd` (what is sent), if it is one of its queries written on one line with
+        nothing else; else None."""
+        if not isinstance(cmd, str) or ";" in cmd or not cmd.isascii() or not cmd.isprintable():
+            return None
+        return self.queries.get(_normal(cmd))
 
 
 _CACHE: dict[int, tuple[ScpiProfile, ProtectedProfile]] = {}
@@ -247,17 +257,20 @@ def _compile(p: ScpiProfile) -> ProtectedProfile:
                 raise ValueError(f"{source}: the {mode} level has no limit (limits.{mode}.max)")
             limits[(mode, "max")] = value
 
-    queries = {"*IDN?"}
+    queries = {"*IDN?": "*IDN?"}
     for name, spec in p.commands.items():
-        if spec.query and (";" in spec.query or not spec.query.split()[0].endswith("?")):
-            raise ValueError(f"{source}: {name}.query {spec.query!r} is not a single query (a header ending in ?)")
-        if spec.query:
-            for ch in (p.switches if "{ch}" in spec.query else (None,)):
-                queries.add(_normal(spec.query.format(ch=ch)))
+        if not spec.query:
+            continue
+        for ch in (p.switches if "{ch}" in spec.query else (None,)):
+            text = spec.query.format(ch=ch)
+            if ";" in text or not _ONE_QUERY.fullmatch(text):
+                raise ValueError(f"{source}: {name}.query {text!r} is not a single query on one line (a header "
+                                 "ending in ?, and at most one argument)")
+            queries[_normal(text)] = text
     return ProtectedProfile(profile=p, kind="supply" if supply else "load", outputs=p.switches,
                             settable=tuple(settable), modes=modes,
                             late_command_window_s=p.late_command_window_ms / 1000.0, limits=limits,
-                            queries=frozenset(queries))
+                            queries=queries)
 
 
 # ---- Safe State results ----------------------------------------------------------------------------------
@@ -286,11 +299,11 @@ def decode_results(raw: Any, expected: Iterable[str]) -> list[SafeStateResult]:
             raise ProtocolError(f"results are a {type(raw).__name__}")
         results = []
         for item in raw:
-            if not isinstance(item, dict) or set(item) - {"channel", "outcome", "detail"}:
+            if (not isinstance(item, dict) or set(item) - {"channel", "outcome", "detail"}
+                    or not isinstance(item.get("channel"), str) or not isinstance(item.get("outcome"), str)
+                    or not isinstance(item.get("detail", ""), str)):
                 raise ProtocolError(f"malformed result {item!r}")
-            results.append(SafeStateResult(str(item.get("channel")), item.get("outcome"),
-                                           item.get("detail", "") if isinstance(item.get("detail", ""), str)
-                                           else repr(item.get("detail"))))
+            results.append(SafeStateResult(item["channel"], item["outcome"], item.get("detail", "")))
         return validate_results(results, wanted)
     except ProtocolError as exc:
         return [SafeStateResult(ch, "failed", f"the answer about the outputs was incomplete or malformed: {exc}")

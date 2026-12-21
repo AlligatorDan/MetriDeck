@@ -868,3 +868,81 @@ def test_an_output_whose_report_contradicted_its_on_is_confirmed_off_by_a_person
     _settled(qtbot, panel)
     assert "CH1" not in panel.outputs_to_confirm()
     assert not panel._psu_controls["CH1"]["confirm"].isVisibleTo(panel)
+
+
+# ---- review 2, group 4 (H18, H10) ----------------------------------------------------------------------
+def test_closing_while_a_safe_state_waits_to_go_out_keeps_the_connection_for_it(qtbot, spd, panel):
+    """H18: a read that ends after the panel closed must not close the connection the Safe State still needs."""
+    _on(qtbot, panel)
+    drv = panel._driver
+    hold_read, read_inside, hold_safe, safe_inside = (threading.Event() for _ in range(4))
+    closed: list[str] = []
+    real_close, real_safe, real_status = drv.close, drv.safe_state, drv.status
+
+    def record_close(*a, **kw):
+        closed.append(threading.current_thread().name)
+        return real_close(*a, **kw)
+
+    def pause_safe():
+        safe_inside.set()
+        hold_safe.wait(6)
+        return real_safe()
+
+    def pause_read(*a, **kw):
+        read_inside.set()
+        hold_read.wait(6)
+        return real_status(*a, **kw)
+    drv.close, drv.safe_state, drv.status = record_close, pause_safe, pause_read
+    panel.request_psu_read("CH1")
+    assert read_inside.wait(2)
+    panel.request_safe_state()
+    assert safe_inside.wait(2)
+    panel.shutdown()
+    hold_read.set()
+    qtbot.wait(300)
+    assert not closed, "the connection was closed while the Safe State still needed it"
+    hold_safe.set()
+    qtbot.waitUntil(lambda: bool(closed), timeout=5000)
+    assert not spd.on() and spd.engine.view().latched
+    assert "MainThread" not in closed
+
+
+def test_a_safe_state_without_a_connection_goes_on_the_urgent_threads(qtbot, spd, panel, monkeypatch):
+    used = []
+    real = panel._start_task
+
+    def spy(fn, on_done, finished, *, pool=None):
+        used.append(pool)
+        return real(fn, on_done, finished, pool=pool)
+    monkeypatch.setattr(panel, "_start_task", spy)
+    spd.sim.press("CH1", True)
+    panel.request_safe_state()
+    _settled(qtbot, panel)
+    assert not spd.on() and used and used[0] is urgent_pool()
+
+
+def test_an_on_published_before_the_first_look_is_asked_about_when_closing(qtbot, spd, panel):
+    """H10: the first published view counts, even before the panel's own first look."""
+    script = spd.script()
+    try:
+        script.set_output("CH1", True)
+        panel.set_status(_published(spd), os.getpid())
+        assert _state(panel) == "ON"
+        assert panel.outputs_left_on() == [f"CH1 is ON (python, PID {SCRIPT_PID})"]
+        spd.cannot_open = ServiceGone("cut")
+        panel.assess()
+        _settled(qtbot, panel)
+        assert panel.outputs_left_on() and not panel.assessing()
+    finally:
+        script.close()
+
+
+def test_an_output_that_could_not_be_looked_at_when_closing_is_asked_about(qtbot, spd, panel):
+    """H10: a look that failed on the instrument's side is no all-clear."""
+    _read(qtbot, panel)
+    assert panel.outputs_left_on() == []
+    spd.sim.press("CH1", True)
+    spd.fail("SYSTem:STATus?")
+    panel.assess()
+    _settled(qtbot, panel)
+    assert any(item.startswith("CH1 may be ON") for item in panel.outputs_left_on())

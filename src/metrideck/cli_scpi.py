@@ -64,9 +64,12 @@ def _everything_off(ctx: click.Context, target: str, *, address: str | None, fak
         results = checked_safe_state_results(reported, channels)
         if error is not None and not any(r.outcome == "failed" for r in results):
             raise error
-    _report_off(ctx, target, results, key="safe_state")
-    click.echo(f"{target} stays off until `metrideck {_group_of(profile)} rearm {target}`.", err=True)
-    _say_what_to_confirm(target, results)
+        record_error = getattr(getattr(drv, "last_stop", None), "record_error", "") or ""
+    notes = [f"{target} stays off until `metrideck {_group_of(profile)} rearm {target}`."]
+    if record_error:
+        notes.append(f"{target}: the Safe State could not be put on record ({record_error}): a restarted service "
+                     "would not know of it.")
+    _report_off(ctx, target, results, key="safe_state", extra={"record_error": record_error or None}, notes=notes)
 
 
 def _say_what_to_confirm(target: str, results) -> None:
@@ -81,12 +84,19 @@ def _group_of(profile) -> str:
     return "load" if profile is not None and profile.archetype == "electronic_load" else "psu"
 
 
-def _report_off(ctx: click.Context, target: str, results, *, key: str) -> None:
+def _report_off(ctx: click.Context, target: str, results, *, key: str, extra: dict | None = None,
+                notes: list[str] = ()) -> None:
+    """Each output's outcome, then `notes` and what only a person can confirm off (`to_confirm`), all of it
+    before a failure is raised."""
     texts = {"confirmed": "OFF (confirmed)", "unconfirmed": "OFF sent, not confirmed by the instrument: look at it"}
     lines = [f"{target} {r.channel}: " + texts.get(r.outcome, f"may still be ON: {r.detail}") for r in results]
     failed = [r.channel for r in results if r.outcome == "failed"]
-    _emit(ctx, {"instrument": target, key: not failed, "outputs": {r.channel: r.outcome for r in results}},
-          "\n".join(lines))
+    to_confirm = [r.channel for r in results if r.outcome == "unconfirmed"]
+    _emit(ctx, {"instrument": target, key: not failed, "outputs": {r.channel: r.outcome for r in results},
+                "to_confirm": to_confirm, **(extra or {})}, "\n".join(lines))
+    for note in notes:
+        click.echo(note, err=True)
+    _say_what_to_confirm(target, results)
     if failed:
         raise DsoError(f"{target}: {', '.join(failed)} may still be ON")
 

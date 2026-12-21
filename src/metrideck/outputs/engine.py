@@ -252,6 +252,8 @@ class _GiveWay(Exception):
 
 
 def _finite(name: str, value: float, maximum: float, unit: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, not {value!r}")
     v = float(value)
     if not math.isfinite(v):
         raise ValueError(f"{name} must be finite, not {value!r}")
@@ -586,8 +588,8 @@ class OutputEngine:
 
     def submit_query(self, session: str, cmd: str) -> Future:
         """One of the profile's own read-only queries, as raw SCPI: its reply as text."""
-        cmd = str(cmd).strip()
-        if not self.profile.allows_query(cmd):
+        canon = self.profile.canonical_query(cmd)
+        if canon is None:
             raise DsoError(f"{cmd!r} is not one of {self.profile.name}'s own queries: a protected supply or load "
                            "takes no other raw SCPI")
         with self._lock:
@@ -599,7 +601,7 @@ class OutputEngine:
             except _GiveWay:
                 raise Interrupted(f"{self.instrument_id}: a Safe State came first") from None
             self._ensure_link()
-            return self.link.query(cmd)
+            return self.link.query(canon)
         return self._submit(_Job(NORMAL, "query", run, Future(), session, readonly=True))
 
     def query(self, session: str, cmd: str, *, timeout: float | None = 60.0) -> str:
@@ -644,10 +646,15 @@ class OutputEngine:
         refused: Exception | None = None
         canon = expected = None
         try:
+            for key, value in (("mode", mode), ("expected_mode", expected_mode)):
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"{key} must be a name, not {value!r}")
             canon = None if mode is None else self.profile.known_mode(mode)
             expected = None if expected_mode is None else self.profile.known_mode(expected_mode)
             if level is not None and canon is not None:
                 _finite(f"{canon} level", level, self.profile.limit(canon, "max"), "")
+            elif level is not None and (isinstance(level, bool) or not isinstance(level, (int, float))):
+                raise ValueError(f"level must be a number, not {level!r}")
         except ValueError as exc:
             if on is not False:
                 raise

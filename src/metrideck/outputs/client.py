@@ -39,6 +39,11 @@ def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeo
 NOW = "now"
 
 
+def _usable_id(value: Any) -> bool:
+    """An id the service keeps whole (see `ScopeService._op_id`)."""
+    return isinstance(value, str) and 0 < len(value) <= 64 and value.isprintable() and value.isascii()
+
+
 class OutputClient:
     def __init__(self, remote: RemoteTransport, urgent: RemoteTransport, instrument_id: str,
                  reopen_urgent: Any = None, deadline_s: float = DEADLINE_S) -> None:
@@ -166,7 +171,7 @@ class OutputClient:
         """Every output off now, whoever controls it; then nothing changes until somebody rearms it. On the
         urgent connection; if that is gone, on a new one for this session, and last on the main one (the same
         request id each time: it is done once)."""
-        rid = request_id or secrets.token_hex(8)
+        rid = request_id if _usable_id(request_id) else secrets.token_hex(8)    # never one the service would drop
         expected = [o.channel for o in self.last_view.outputs]
         try:
             reply = self._call("out_safe_state", urgent=True, request_id=rid)
@@ -187,7 +192,7 @@ class OutputClient:
                     raise first from None
         if isinstance(reply.get("view"), dict):
             self._seen(status_from(reply["view"]))     # what is known now, without the main connection
-        return checked_stop_from(reply["result"], expected)
+        return checked_stop_from(reply.get("result"), expected, rid)
 
     def release(self) -> bool:
         """Give up control, staying connected. False: something this session switched on may be on."""

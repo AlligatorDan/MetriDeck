@@ -262,3 +262,17 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   included, has an end-to-end deadline (`deadline_s`, 150 s); a Safe State reply carries the view, so the
   driver reports it without the main connection (H17). Tests: `tests/outputs/test_records_and_ends.py` and
   the H17 service tests.
+- Group 4 (boundaries and the desktop): request ids are kept whole (1 to 64 printable characters), a longer
+  one is refused except by an OFF or a Safe State, which go ahead without it, and the client checks that a
+  Safe State answer is about its own request (C8). The service admits an OFF before it checks the rest of the
+  request (numbers, mode names, the decision) and raises the refusal afterwards; the engine refuses non-numbers
+  as `ValueError` (H20). `checked_stop_from` validates the envelope first and never raises (M11). The driver
+  treats an output with a change on its way as unknown (M7). Profile queries are one query on one line, raw
+  queries may not carry control characters, and the profile's own text is what is sent (M9). A retired slot
+  keeps waiting for its engine to stop, then goes; service shutdown logs an engine that did not stop (M10).
+  The CLI reports `to_confirm` and `record_error` and says what to confirm before it raises (L1). The panel
+  closes its connection in one place (`_close_when_idle`), never on the GUI thread and never while a Safe
+  State it admitted still needs it (H18); it shows the first published view (without deciding on it), treats
+  a failed look or an instrument error before closing as "may be ON" for whatever it did not see, and runs a
+  queued Safe State on the urgent threads (H10). Tests: the group 4 tests in `tests/service/`,
+  `tests/outputs/`, `tests/drivers/test_cli_datalog_desk.py` and `tests/desk/test_output_safety.py`.

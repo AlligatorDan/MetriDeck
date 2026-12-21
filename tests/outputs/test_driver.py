@@ -212,3 +212,22 @@ def test_output_state_is_unknown_when_the_failure_cannot_even_be_looked_at():
     finally:
         del psu._backend.view
         psu.close(clean=False)
+
+
+def test_output_state_while_an_on_is_on_its_way_is_not_the_old_off():
+    psu = _open()
+    try:
+        psu.status()
+        assert psu.output_state("CH1").on is False
+        seen = []
+
+        def hook(cmd, _conn):
+            if cmd == "OUTPut CH1,ON":
+                seen.append(psu.output_state("CH1"))
+        psu.sim.hook = hook
+        psu.set_output("CH1", True)
+        psu.sim.hook = None
+        assert seen and seen[0].on is None and seen[0].may_be_on
+        assert psu.output_state("CH1").on is True               # looked at again once it was done
+    finally:
+        psu.close(clean=False)

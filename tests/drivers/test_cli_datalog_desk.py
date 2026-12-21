@@ -90,7 +90,7 @@ def test_cli_psu_set_status_off_and_dmm_guard_fake():
 
     r_off = runner.invoke(main, ["--json", "psu", "off", "siglent-spd3303x", "--fake"])
     assert r_off.exit_code == 0, r_off.output
-    assert json.loads(r_off.output)["off"] is True
+    assert json.loads(r_off.output.splitlines()[0])["off"] is True
 
     # L8: psu off on a DMM target must fail cleanly instead of claiming outputs turned OFF
     r_bad = runner.invoke(main, ["psu", "off", "owon-xdm1041", "--fake"])
@@ -138,8 +138,9 @@ def test_cli_psu_on_off_and_safe(monkeypatch):
     res = run("psu", "safe", "siglent-spd3303x")
     assert res.exit_code == 0, res.output
     assert not sim.is_on("CH2")
-    assert json.loads(res.output.splitlines()[0])["outputs"] == {
-        "CH1": "confirmed", "CH2": "confirmed", "CH3": "unconfirmed"}
+    answer = json.loads(res.output.splitlines()[0])
+    assert answer["outputs"] == {"CH1": "confirmed", "CH2": "confirmed", "CH3": "unconfirmed"}
+    assert answer["to_confirm"] == ["CH3"] and answer["record_error"] is None
 
 
 def test_cli_a_safe_state_holds_until_rearm(monkeypatch):
@@ -173,6 +174,7 @@ def test_cli_safe_fails_when_an_output_may_still_be_on(monkeypatch):
     assert res.exit_code == 2
     assert "CH1" in res.output and "may still be ON" in res.output
     assert '"safe_state": false' in res.output
+    assert '"to_confirm": ["CH3"]' in res.output and "confirm-off" in res.output   # said before the failure
 
 
 def test_cli_psu_status_says_unknown_when_the_supply_cannot_be_read(monkeypatch):

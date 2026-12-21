@@ -42,6 +42,7 @@ from .slots import InstrumentSlot
 log = logging.getLogger("metrideck.service")
 
 _OK = {"ok": True}
+_OP_ID_MAX = 64
 _URGENT_OPS = frozenset({"out_safe_state", "out_view"})   # all an urgent connection may do
 # A reload waits this long for its two locks together: its client waits 30 s, and closing ports may take 27.
 _REGISTRY_LOCK_WAIT_S = 2.0
@@ -339,7 +340,9 @@ class ScopeService:
                 try:
                     slot.keep_promises()
                     slot.close()        # waits for the transaction in flight, which has its own deadlines
-                    slot.close_engine()     # after the sessions' ends above: what is left stays on record
+                    if not slot.close_engine():     # after the sessions' ends: what is left stays on record
+                        log.error("%s: its output engine did not stop with the service: a request it was doing "
+                                  "may still reach the instrument", slot.config.id)
                 except Exception:  # noqa: BLE001
                     log.exception("closing %s failed", slot.config.port)
             self._report_unrestored(slots)
@@ -1426,9 +1429,18 @@ class ScopeService:
         return on
 
     @staticmethod
-    def _op_id(h: dict, key: str = "op_id") -> str | None:
+    def _op_id(h: dict, key: str = "op_id", *, off: bool = False) -> str | None:
+        """The request's own id, whole: a resend with it gets the first result. One that is not 1 to 64
+        printable characters is refused, except for an OFF or a Safe State, which then go ahead without one
+        (done again if resent: never mistaken for another)."""
         value = h.get(key)
-        return None if value is None else str(value)[:64]
+        if value is None:
+            return None
+        if isinstance(value, str) and 0 < len(value) <= _OP_ID_MAX and value.isprintable() and value.isascii():
+            return value
+        if off:
+            return None
+        raise ValueError(f"{key} must be 1 to {_OP_ID_MAX} printable characters")
 
     def _op_out_view(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
@@ -1450,27 +1462,57 @@ class ScopeService:
         from ..outputs.wire import to_wire
 
         engine = self._engine_of(conn)
-        result = engine.apply(conn.out_session, self._auth(conn, h), str(h.get("channel", "")),
-                              volts=self._number(h, "volts"), amps=self._number(h, "amps"), on=self._switch(h),
-                              op_id=self._op_id(h), renew=h.get("renew") is True)
+        on = self._switch(h)
+        refused, (auth, volts, amps) = self._settings_of(
+            on, lambda: (self._auth(conn, h), self._number(h, "volts"), self._number(h, "amps")))
+        result = engine.apply(conn.out_session, auth, str(h.get("channel", "")), volts=volts, amps=amps, on=on,
+                              op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True)
+        self._then_refuse(refused)
         return {"ok": True, "result": to_wire(result)}, b""
+
+    @staticmethod
+    def _settings_of(on: bool | None, read: Callable[[], tuple]) -> tuple[Exception | None, tuple]:
+        """What a change asks for, checked. For an OFF a request the service cannot take (a value that is not a
+        number, a decision it cannot check) still switches off: nothing else is done, and the refusal is
+        raised once the OFF is done (`_then_refuse`)."""
+        try:
+            return None, read()
+        except (ValueError, DsoError) as exc:
+            if on is not False:
+                raise
+            return exc, (None, None, None)
+
+    @staticmethod
+    def _then_refuse(refused: Exception | None) -> None:
+        if refused is None:
+            return
+        cls = ValueError if isinstance(refused, ValueError) else DsoError
+        raise cls(f"{refused} (it was switched off; nothing else was changed)") from refused
 
     def _op_out_apply_load(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
 
         engine = self._engine_of(conn)
-        mode, expected = h.get("mode"), h.get("expected_mode")
-        result = engine.apply_load(conn.out_session, self._auth(conn, h),
-                                   mode=None if mode is None else str(mode), level=self._number(h, "level"),
-                                   on=self._switch(h), expected_mode=None if expected is None else str(expected),
-                                   op_id=self._op_id(h), renew=h.get("renew") is True)
+        on = self._switch(h)
+
+        def read() -> tuple:
+            mode, expected = h.get("mode"), h.get("expected_mode")
+            for key, value in (("mode", mode), ("expected_mode", expected)):
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"{key} must be a name, not {value!r}")
+            return self._auth(conn, h), (mode, expected), self._number(h, "level")
+        refused, (auth, modes, level) = self._settings_of(on, read)
+        mode, expected = modes or (None, None)
+        result = engine.apply_load(conn.out_session, auth, mode=mode, level=level, on=on, expected_mode=expected,
+                                   op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True)
+        self._then_refuse(refused)
         return {"ok": True, "result": to_wire(result)}, b""
 
     def _op_out_safe_state(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
 
         engine = self._engine_of(conn)
-        stop = engine.safe_state(conn.out_session, request_id=self._op_id(h, "request_id"))
+        stop = engine.safe_state(conn.out_session, request_id=self._op_id(h, "request_id", off=True))
         return {"ok": True, "result": to_wire(stop), "view": to_wire(engine.view())}, b""
 
     def _op_out_release(self, conn: _Conn, h: dict, payload: bytes):
