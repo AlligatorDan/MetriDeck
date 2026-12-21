@@ -1776,3 +1776,118 @@ def test_a_press_cancelled_on_the_way_leaves_nothing_behind(qtbot, spd, panel, h
         assert panel._pressed == {}, panel._pressed
     finally:
         script.close()
+
+
+# ---- review 8, batch 2: ON at exactly what is shown -----------------------------------------------------------
+def test_on_queued_behind_an_apply_of_a_nearby_current_is_refused(qtbot, spd, panel):
+    """T3: 0.006 A applied while 0.001 A is shown again: within the profile's tolerance, not what is shown."""
+    spd.sim.outputs["CH1"].i_set = 0.001
+    _read(qtbot, panel)
+    c = panel._psu_controls["CH1"]
+    inside, gate = spd.hold("CH1:CURRent 0.006")
+    c["i_spin"].setValue(0.006)
+    c["apply"].click()
+    try:
+        assert inside.wait(5)
+        c["i_spin"].setValue(0.001)
+        c["toggle"].click()
+    finally:
+        gate.set()
+    _settled(qtbot, panel)
+    assert not spd.on(), (spd.sim.setting("CH1"), panel.heard)
+
+
+def test_on_held_while_two_applies_finish_goes_on_at_what_was_shown_at_the_press_or_not_at_all(qtbot, spd, panel):
+    """T5: an older Apply's completion does not clear a newer edit of the same value, and what ON was pressed on
+    is what it shows at the release."""
+    from PySide6.QtCore import Qt
+
+    _read(qtbot, panel)
+    panel.show()
+    qtbot.wait(20)
+    c = panel._psu_controls["CH1"]
+    panel._psu_controls["CH2"]["toggle"].click()        # the panel keeps control
+    _settled(qtbot, panel)
+    c["v_spin"].setValue(4)
+    inside, gate = spd.hold("CH1:VOLTage?")
+    c["v_spin"].setValue(5)
+    c["apply"].click()
+    try:
+        assert inside.wait(5)
+        c["v_spin"].setValue(30)
+        c["apply"].click()
+        c["v_spin"].setValue(5)
+        shown = c["v_spin"].text()
+        qtbot.mousePress(c["toggle"], Qt.LeftButton)
+    finally:
+        gate.set()
+    _settled(qtbot, panel)
+    qtbot.mouseRelease(c["toggle"], Qt.LeftButton)
+    _settled(qtbot, panel)
+    if spd.on():
+        assert f"{spd.sim.setting('CH1')[0]:.3f}" in shown, (shown, spd.sim.setting("CH1"), panel.heard)
+    assert not spd.on(), (shown, spd.sim.setting("CH1"), panel.heard)
+
+
+@pytest.mark.parametrize("volts", [5.0625, 5.0004, 5.0005])
+def test_on_at_a_setting_on_a_half_step_goes_out(qtbot, spd, panel, volts):
+    """T11: the box and the check round alike."""
+    spd.sim.outputs["CH1"].v_set = volts
+    _read(qtbot, panel)
+    panel._psu_controls["CH1"]["toggle"].click()
+    _settled(qtbot, panel)
+    assert spd.on(), panel.heard
+
+
+@pytest.mark.parametrize("kind", ["supply", "load"])
+def test_an_output_that_cannot_report_its_settings_says_so_and_offers_no_on(qtbot, monkeypatch, kind):
+    """T13: no read can make ON checkable: it says so once, and ON is not offered (OFF still is)."""
+    from dataclasses import replace
+
+    from metrideck.outputs.profile import compiled
+
+    model = "siglent-sdl1020x" if kind == "load" else "siglent-spd3303x"
+    inst = Instrument(monkeypatch, model)
+    p = _panel(qtbot, model, model)
+    name = "set_level_cc" if kind == "load" else "set_voltage"
+    cmds = inst.profile.commands.copy()
+    cmds[name] = replace(cmds[name], query=None, readback_verify=False)
+    inst.engine.profile = compiled(replace(inst.profile, commands=cmds))
+    try:
+        if kind == "load":
+            _load_in(inst, "CC", on=False)
+        p._read_everything()
+        _settled(qtbot, p)
+        btn = p._load_toggle_btn if kind == "load" else p._psu_controls["CH1"]["toggle"]
+        off = p._load_off_btn if kind == "load" else p._psu_controls["CH1"]["off"]
+        assert not btn.isEnabled() and off.isEnabled()
+        assert "cannot" in btn.toolTip()
+        opened = inst.opened
+        p.request_load_toggle(True) if kind == "load" else p.request_psu_output("CH1", True)
+        _settled(qtbot, p)
+        assert not inst.on(LOAD_INPUT if kind == "load" else "CH1")
+        assert any("cannot report" in m for m in p.heard), p.heard
+        assert inst.opened == opened
+    finally:
+        p.shutdown()
+        assert QThreadPool.globalInstance().waitForDone(10_000)
+        inst.engine.close()
+
+
+def test_input_on_queued_behind_an_apply_of_a_nearby_level_is_refused(qtbot, load):
+    """T3, the load: 0.505 A applied while 0.500 A is shown again."""
+    p = load.panel
+    _load_in(load, "CC", on=False)
+    p.request_load_read()
+    _settled(qtbot, p)
+    inside, gate = load.hold("IMMediate 0.5050")
+    p._load_level_spin.setValue(0.505)
+    p.request_load_apply()
+    try:
+        assert inside.wait(5)
+        p._load_level_spin.setValue(0.5)
+        p._load_toggle_btn.click()
+    finally:
+        gate.set()
+    _settled(qtbot, p)
+    assert not load.sim.load_on, (load.sim.level("CC"), p.heard)

@@ -51,6 +51,7 @@ URGENT, OFF, NORMAL = 0, 1, 2       # job priorities: Safe State, any other swit
 _ATTEMPTS = 2                       # per output and Safe State: the second one on a new link
 _SLOW_RELAY_S = 0.3                 # an output that still reads its old state after ON is read once more
 _SAME = 1e-9                        # a setting that reads back this close to a value has that value
+_SHOWN_RESOLUTION = 0.0005     # half the last digit the desktop shows (3 decimals): an ON's expectation is met within it
 _HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
 _STOPS_KEPT = 256              # Safe State requests remembered by id, also of sessions that have ended
@@ -90,6 +91,8 @@ class OutputView:
     responsible_pid: int = 0
     contradicted: bool = False          # its report said OFF after an ON went out: only a person can confirm OFF
     off_generation: int = 0             # which OFF a person's word is about (`acknowledge_off(generation=)`)
+    on_checkable: bool = True           # its settings can be read back, so an ON decided on them can be checked
+                                        # (`expect_volts`...): without, the desktop does not offer ON
 
     def needs_word(self) -> bool:
         """Only a person can confirm it is off: it cannot report itself, or its report contradicted an ON."""
@@ -489,7 +492,17 @@ class OutputEngine:
                           uncertain, o.evidence_at, r.get("v_set"),
                           r.get("i_set"), r.get("v_meas"), r.get("i_meas"), r.get("p_meas"), r.get("mode"),
                           r.get("level"), o.responsible, 0 if who is None else who.pid, o.contradicted,
-                          o.off_gen)
+                          o.off_gen, self._on_checkable(o))
+
+    def _on_checkable(self, o: _Output) -> bool:
+        """Can the settings an ON is decided on be read back right before it (`_as_decided`)?"""
+        p = self.profile
+        if o.channel == LOAD_INPUT:
+            mode = o.readings.get("mode")      # (not known: whichever it is in)
+            modes = [mode] if mode is not None else list(p.modes)
+            return p.setpoint_query("set_mode") is not None and all(
+                p.setpoint_query(p.level_command(m)) is not None for m in modes)
+        return all(p.setpoint_query(name, o.channel) is not None for name in ("set_voltage", "set_current"))
 
     def add_listener(self, fn: Callable[[EngineStatus], None]) -> Callable[[], None]:
         with self._lock:
@@ -1970,7 +1983,10 @@ class OutputEngine:
                 self.link.drop(f"{q!r}: {exc}")
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
         unit = {"set_voltage": " V", "set_current": " A"}
-        differ = [name for name, value in expect.items() if abs(have[name] - value) > p.tolerance(name) / 2 + 1e-9]
+        # at what can be seen, not at the profile's tolerance (a write's check): what the desktop sends is what
+        # the engine itself read, so an unchanged setting is equal; one that a person could see is not
+        differ = [name for name, value in expect.items()
+                  if abs(have[name] - value) > _SHOWN_RESOLUTION + 1e-9 * abs(value)]
         if differ:
             for name in differ:         # what it has, for whoever looks again
                 self._note_setting(ch, name, have[name])

@@ -483,3 +483,13 @@ block between it and the write.
   ends it (snapshot found stale, or restoration cancelled) (T1). An OFF with settings changes nothing if the
   check that orders the settings reads it live: it is answered for again (T2). A refused ON records the settings
   it read, so the view shows them (T12). Tests: `tests/outputs/test_told_or_off.py`.
+- Batch 2 (ON at exactly what is shown): the engine's check of an ON's expectation is no longer half the profile's
+  tolerance (a write's check, which let 0.006 A pass for 0.001 A shown) but `_SHOWN_RESOLUTION` (half the last
+  digit the desktop shows): the panel sends what the engine itself read, so an unchanged setting is equal (T3).
+  An ON button binds, when it goes down, what its boxes show along with the decision (`_on_token`), and an
+  Apply settles only the edits it sent (`ctrl["rev"]`, `_load_rev`): a box typed in again since, even to the same
+  value, stays the person's (T5). The box and the check round alike, as Qt does, and a setting outside what the
+  box can hold is never taken as shown (`_shows_as`) (T11). A view says whether an ON of an output can be checked
+  (`OutputView.on_checkable`: its settings, or for a load its mode and that mode's level, can be read back); the
+  panel does not offer ON where it cannot, says why, and keeps OFF (T13). Tests: `tests/outputs/test_on_as_shown.py`,
+  panel tests in `tests/desk/test_output_safety.py`.

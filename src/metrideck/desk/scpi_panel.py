@@ -201,6 +201,19 @@ def _on_edit(spin: QDoubleSpinBox, edited: Callable[[], None]) -> None:
     spin.lineEdit().textEdited.connect(lambda _t: edited())
 
 
+def _shows_as(spin: QDoubleSpinBox, value: float) -> bool:
+    """Would `spin` show `value` as it shows its own? Rounded as Qt rounds it (not as Python does: 5.0625 is
+    5.063 in the box), and not outside what the box can hold."""
+    if not spin.minimum() <= value <= spin.maximum():
+        return False
+    return spin.textFromValue(spin.value()) == spin.textFromValue(value)
+
+
+def _not_offered(what: str) -> str:
+    return (f"{what} cannot report its settings back, so an ON cannot be checked against what is shown here: ON "
+            "is not offered (OFF is)")
+
+
 def _format_value(value: float | None, unit: str | None) -> str:
     if value is None:
         return "–"
@@ -405,6 +418,7 @@ class ScpiInstrumentPanel(QWidget):
         self._load_confirm_btn: QPushButton | None = None
         self._load_off_btn: QPushButton | None = None
         self._load_edited: set[str] = set()     # "mode", "level": the person's, not the load's own
+        self._load_rev = 0                  # counts the person's edits of mode and level (see `_edited`)
         self._load_own: tuple[str, float] | None = None     # the load's own, once they have been read
 
         if self._profile is not None:
@@ -586,7 +600,7 @@ class ScpiInstrumentPanel(QWidget):
             toggle_btn.setCheckable(True)
             toggle_btn.setCursor(Qt.PointingHandCursor)
             toggle_btn.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, True))
-            self._on_press(toggle_btn, f"on:{ch}", self._decided)
+            self._on_press(toggle_btn, f"on:{ch}", lambda c=ch: self._on_token(c))
             self._pill_buttons.append(toggle_btn)
 
             off_btn = QPushButton("Output OFF")
@@ -621,10 +635,11 @@ class ScpiInstrumentPanel(QWidget):
                 "read": read_btn,
                 "confirm": confirm_btn,
                 "edited": set(),        # "v_spin", "i_spin": the person's, not the supply's own settings
+                "rev": {"v_spin": 0, "i_spin": 0},  # counts the person's edits: an Apply settles only its own
                 "known": False,         # the supply's own have been read
             }
             for name, spin in (("v_spin", v_spin), ("i_spin", i_spin)):
-                _on_edit(spin, lambda c=ch, n=name: self._psu_controls[c]["edited"].add(n))
+                _on_edit(spin, lambda c=ch, n=name: self._edited(self._psu_controls[c], n))
             parent_layout.addWidget(card)
 
         for ch in self._profile.switch_only_channels if self._profile else ():
@@ -685,7 +700,7 @@ class ScpiInstrumentPanel(QWidget):
         toggle = QPushButton("Output ON")
         toggle.setCheckable(True)
         toggle.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, True))
-        self._on_press(toggle, f"on:{ch}", self._decided)
+        self._on_press(toggle, f"on:{ch}", lambda c=ch: self._on_token(c))
         off = QPushButton("Output OFF")
         off.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, False))
         for widget in (title, state, note):
@@ -724,7 +739,7 @@ class ScpiInstrumentPanel(QWidget):
         self._load_mode_combo.currentTextChanged.connect(self._sync_load_spinbox_limits)
         self._sync_load_spinbox_limits()
         self._load_level_spin.setValue(min(0.5, self._load_level_spin.maximum()))
-        _on_edit(self._load_level_spin, lambda: self._load_edited.add("level"))
+        _on_edit(self._load_level_spin, self._load_level_edited)
         self._load_mode_combo.currentTextChanged.connect(self._on_load_mode_chosen)
 
         apply_btn = QPushButton("Apply")
@@ -737,7 +752,7 @@ class ScpiInstrumentPanel(QWidget):
         self._load_toggle_btn.setCheckable(True)
         self._load_toggle_btn.setCursor(Qt.PointingHandCursor)
         self._load_toggle_btn.clicked.connect(lambda _=False: self.request_load_toggle(True))
-        self._on_press(self._load_toggle_btn, f"on:{LOAD_INPUT}", self._decided)
+        self._on_press(self._load_toggle_btn, f"on:{LOAD_INPUT}", lambda: self._on_token(LOAD_INPUT))
         self._pill_buttons.append(self._load_toggle_btn)
 
         self._load_off_btn = QPushButton("Input OFF")
@@ -783,8 +798,18 @@ class ScpiInstrumentPanel(QWidget):
         self._load_level_spin.setRange(0.0, max_val)
         self._load_level_spin.setSuffix(_LOAD_UNIT_SUFFIX.get(mode, ""))
 
+    @staticmethod
+    def _edited(ctrl: dict[str, Any], box: str) -> None:
+        ctrl["edited"].add(box)
+        ctrl["rev"][box] += 1
+
+    def _load_level_edited(self) -> None:
+        self._load_edited.add("level")
+        self._load_rev += 1
+
     def _on_load_mode_chosen(self, mode: str) -> None:
         """A level belongs to its mode: 2 A is not 2 ohm. Back in the load's own mode its own level is shown."""
+        self._load_rev += 1
         own = self._load_own
         if own is not None and own[0] == mode:
             self._show_load_settings(*own)
@@ -1279,9 +1304,12 @@ class ScpiInstrumentPanel(QWidget):
             label.setText(text)
             label.setToolTip("The instrument has not answered yet." if ch in switching else out.tip)
             if button is not None:
+                checkable = out.view is None or out.view.on_checkable
                 button.blockSignals(True)
                 button.setChecked(out.shown_on)
-                button.setEnabled(may_change)
+                button.setEnabled(may_change and checkable)
+                button.setToolTip("" if checkable else
+                                  _not_offered("The load" if ch == LOAD_INPUT else ch) + ".")
                 button.blockSignals(False)
             if confirm is not None:
                 wanted = out.view is not None and not out.stale and _needs_word(out.view) and bool(out.incarnation)
@@ -1410,6 +1438,7 @@ class ScpiInstrumentPanel(QWidget):
         """Send what the person has set, and only that (N14): a box they have not touched is not sent."""
         ctrl = self._psu_controls[ch]
         sent = {box: float(ctrl[box].value()) for box in ("v_spin", "i_spin") if box in ctrl["edited"]}
+        revs = dict(ctrl["rev"])
         if not sent:
             self.message.emit(f"{self._display_name}: nothing to apply on {ch}: change the voltage or the current "
                               "first.")
@@ -1426,8 +1455,8 @@ class ScpiInstrumentPanel(QWidget):
             return {ch: drv.read_output(ch)}
 
         def done(result: Any, error: str) -> None:
-            if not error:
-                ctrl["edited"] -= {box for box, value in sent.items() if ctrl[box].value() == value}
+            if not error:   # a box typed in again since (even to the same value) stays the person's
+                ctrl["edited"] -= {box for box in sent if ctrl["rev"][box] == revs[box]}
                 self._paint_outputs()       # what it has now, in the boxes no longer typed over
             self._on_psu_done(ch, result, error)
 
@@ -1438,7 +1467,8 @@ class ScpiInstrumentPanel(QWidget):
         if enabled and self._needs_look():
             self._paint_outputs()               # the button goes back: nothing was switched
             return
-        decided = self._held(f"on:{ch}", self._decided()) if enabled else None
+        held = self._held(f"on:{ch}", self._on_token(ch)) if enabled else (None, ())
+        decided = _CHANGED if held is _CHANGED else held[0]
         expect = None if decided is _CHANGED else self._settings_shown(ch) if enabled else {}
         if expect is None:
             self._paint_outputs()
@@ -1458,6 +1488,23 @@ class ScpiInstrumentPanel(QWidget):
 
         self._switch(ch, enabled, _do, done)
 
+    def _on_token(self, ch: str) -> tuple[Any, tuple[str, ...]]:
+        """(GUI) What an ON button is about while it is down: the decision, and the settings its boxes show (a
+        change of either while it is held makes the click do nothing, `_held`)."""
+        if ch == LOAD_INPUT:
+            boxes: tuple[Any, ...] = (self._load_mode_combo, self._load_level_spin)
+        else:
+            ctrl = self._psu_controls.get(ch, {})
+            boxes = (ctrl.get("v_spin"), ctrl.get("i_spin"))
+        return self._decided(), tuple(b.currentText() if isinstance(b, QComboBox) else b.text()
+                                      for b in boxes if b is not None)
+
+    def _checkable(self, ch: str) -> bool:
+        """(GUI) Can an ON of `ch` be checked against what is shown? Not if the painted view says its settings
+        cannot be read back."""
+        out = self._painted_outputs.get(ch)
+        return out is None or out.view is None or out.view.on_checkable
+
     def _settings_shown(self, ch: str) -> dict[str, float] | None:
         """(GUI, at ON) The settings ON is decided on, for the engine to check right before it switches on
         (`expect_volts`, `expect_amps`): the ones the boxes show, which are the output's own as painted. None (and
@@ -1466,15 +1513,17 @@ class ScpiInstrumentPanel(QWidget):
         ctrl = self._psu_controls[ch]
         if "v_spin" not in ctrl:
             return {}
+        if not self._checkable(ch):
+            self.message.emit(f"{self._display_name}: {_not_offered(ch)}.")
+            return None
         if not ctrl.get("known"):
             self.message.emit(f"{self._display_name}: reading the settings of {ch} first. Check them, then click "
                               "ON again.")
             self.request_psu_read(ch)
             return None
         v, i = ctrl["shown"]
-        boxes = {name: (float(ctrl[box].value()), round(now, ctrl[box].decimals()))
-                 for box, name, now in (("v_spin", "voltage", v), ("i_spin", "current", i))}
-        differ = [name for name, (box, now) in boxes.items() if abs(box - now) > 1e-9]
+        differ = [name for box, name, now in (("v_spin", "voltage", v), ("i_spin", "current", i))
+                  if not _shows_as(ctrl[box], now)]
         if differ:
             typed = any(box in ctrl["edited"] for box in ("v_spin", "i_spin"))
             self.message.emit(f"{self._display_name}: the {' and '.join(differ)} shown for {ch} "
@@ -1568,6 +1617,7 @@ class ScpiInstrumentPanel(QWidget):
         if self._needs_look():
             return
         level = float(self._load_level_spin.value())
+        rev = self._load_rev
         new_mode = "mode" in self._load_edited
         expected = None if new_mode or self._load_own is None else self._load_own[0]
         decided = self._held(f"apply:{LOAD_INPUT}", self._decided())
@@ -1580,7 +1630,7 @@ class ScpiInstrumentPanel(QWidget):
             return drv.read_input()
 
         def done(result: Any, error: str) -> None:
-            if not error and (self._load_mode_combo.currentText(), self._load_level_spin.value()) == (mode, level):
+            if not error and self._load_rev == rev:     # nothing chosen or typed since
                 self._load_edited = set()
                 self._paint_outputs()       # what it has now, no longer typed over
             self._on_load_done(result, error)
@@ -1594,7 +1644,8 @@ class ScpiInstrumentPanel(QWidget):
         if checked and self._needs_look():
             self._paint_outputs()
             return
-        decided = self._held(f"on:{LOAD_INPUT}", self._decided()) if checked else None
+        held = self._held(f"on:{LOAD_INPUT}", self._on_token(LOAD_INPUT)) if checked else (None, ())
+        decided = _CHANGED if held is _CHANGED else held[0]
         expect = None if decided is _CHANGED else self._load_settings_shown() if checked else {}
         if expect is None:
             self._paint_outputs()
@@ -1618,15 +1669,16 @@ class ScpiInstrumentPanel(QWidget):
         """(GUI, at Input ON) `_settings_shown`, for the load's mode and level (`expected_mode`, `expect_level`)."""
         if self._load_mode_combo is None or self._load_level_spin is None:
             return {}
+        if not self._checkable(LOAD_INPUT):
+            self.message.emit(f"{self._display_name}: {_not_offered('the load')}.")
+            return None
         own = self._load_own
         if own is None:
             self.message.emit(f"{self._display_name}: reading the load's mode and level first. Check them, then "
                               "click Input ON again.")
             self.request_load_read()
             return None
-        spin = self._load_level_spin
-        if (self._load_mode_combo.currentText() != own[0]
-                or abs(float(spin.value()) - round(own[1], spin.decimals())) > 1e-9):
+        if self._load_mode_combo.currentText() != own[0] or not _shows_as(self._load_level_spin, own[1]):
             typed = bool(self._load_edited)
             self.message.emit(f"{self._display_name}: the mode or level shown "
                               + ("is typed and not applied" if typed else "is not the load's now")
