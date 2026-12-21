@@ -1013,6 +1013,16 @@ class MainWindow(QMainWindow):
 
     def _on_override(self) -> None:
         panel = self._meter_panel()
+        Btn = QMessageBox.StandardButton
+        if panel is not None and getattr(panel, "has_outputs", False):
+            # the question is the panel's: about the program it would take control from, passed back unchanged
+            asked = panel.override_question()
+            if asked is None:
+                return
+            target, text = asked
+            if QMessageBox.question(self, "Override", text, Btn.Yes | Btn.No, Btn.No) == Btn.Yes:
+                panel.override(target)
+            return
         view = self._shown_status()
         holder = view.holder or view.controller or {}
         what = "meter" if panel is not None else "scope"
@@ -1021,7 +1031,6 @@ class MainWindow(QMainWindow):
         if view.controller is not None:
             text = (f"Take control from {holder.get('name', '?')} (PID {holder.get('pid', '?')})? The outputs it has "
                     "switched on go off first.")
-        Btn = QMessageBox.StandardButton
         answer = QMessageBox.question(self, "Override", text, Btn.Yes | Btn.No, Btn.No)
         if answer == QMessageBox.StandardButton.Yes:
             if panel is not None:

@@ -29,7 +29,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -219,6 +219,41 @@ def _show_value(spin: QDoubleSpinBox, value: float) -> None:
     spin.blockSignals(False)
 
 
+class _Gesture(QObject):
+    """One physical press of a button, from going down to coming up (a drag off it and back onto it is the same
+    press: Qt says "pressed" again then, which is not a new decision). `bind()` when it goes down, `end()` once it
+    has come up and its click, if any, is done."""
+
+    _PRESS = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+    _KEYS = (Qt.Key.Key_Space, Qt.Key.Key_Select)
+
+    def __init__(self, button: QObject, bind: Callable[[], None], end: Callable[[], None]) -> None:
+        super().__init__(button)
+        self._bind, self._end, self._gesture = bind, end, 0
+        button.installEventFilter(self)
+
+    def eventFilter(self, _obj: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt's name
+        kind = event.type()
+        if kind in self._PRESS and event.button() == Qt.MouseButton.LeftButton:
+            self._start()
+        elif kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self._finish()
+        elif kind == QEvent.Type.KeyPress and event.key() in self._KEYS and not event.isAutoRepeat():
+            self._start()
+        elif kind == QEvent.Type.KeyRelease and event.key() in self._KEYS and not event.isAutoRepeat():
+            self._finish()
+        return False
+
+    def _start(self) -> None:
+        self._gesture += 1
+        self._bind()
+
+    def _finish(self) -> None:
+        gesture = self._gesture
+        # after the click this release makes (in the same event), and only if no new press came meanwhile
+        QTimer.singleShot(0, lambda: self._end() if self._gesture == gesture else None)
+
+
 class _ScpiTask(QRunnable):
     """Run one SCPI operation off the GUI thread and emit `(token, result, error)` back to the panel."""
 
@@ -288,6 +323,8 @@ class ScpiInstrumentPanel(QWidget):
         self._assessing = 0
         self._unassessed = False            # the last look before closing failed: nothing it did not see is clear
         self._own_view: EngineStatus | None = None          # the panel's own last look (publications aside)
+        self._retired: frozenset[str] = frozenset()     # engines the panel's own looks have moved on from
+        self._looked_for: str | None = None             # an unfamiliar engine published: looked for once
         # (GUI thread) what was last painted, and so what a click is about: the view, the other program in control
         # shown, each Confirm OFF's (generation, incarnation), and what each button showed when it went down
         self._painted: EngineStatus | None = None
@@ -850,7 +887,13 @@ class ScpiInstrumentPanel(QWidget):
         looked itself (`_own_view`)."""
         with self._adopt_lock:
             own = self._own_view
+            if view.incarnation in self._retired:
+                return False                    # an engine replaced since: whatever it says is history
+            if published and own is not None and own.incarnation != view.incarnation:
+                return False                    # an engine the panel has not looked at itself (`set_status`)
             if not published and (own is None or own.incarnation != view.incarnation or view.seq > own.seq):
+                if own is not None and own.incarnation != view.incarnation:
+                    self._retired = self._retired | {own.incarnation}
                 self._own_view = view
             shown = self._status
             if shown is not None and shown.incarnation == view.incarnation and view.seq and view.seq <= shown.seq:
@@ -885,8 +928,9 @@ class ScpiInstrumentPanel(QWidget):
         return None if s is None or not s.latched else (s.stop_revision, s.incarnation)
 
     def _on_press(self, button: Any, key: str, token: Callable[[], Any]) -> None:
-        """When `button` goes down: what it is about then (see `_held`)."""
-        button.pressed.connect(lambda: self._pressed.__setitem__(key, token()))
+        """When `button` physically goes down (mouse or keyboard): what it is about then, once for the whole press
+        (see `_held`); forgotten once it has come up. A click from code binds nothing: it is about what is shown."""
+        _Gesture(button, lambda: self._pressed.__setitem__(key, token()), lambda: self._pressed.pop(key, None))
 
     def _held(self, key: str, now: Any) -> Any:
         """(GUI) What a click is about: what was painted when its button went down, if it still is. `_CHANGED`
@@ -1190,6 +1234,8 @@ class ScpiInstrumentPanel(QWidget):
                 label, button, confirm = ctrl["state"], ctrl["toggle"], ctrl.get("confirm")
                 if "apply" in ctrl:
                     ctrl["apply"].setEnabled(may_change)
+                if "v_spin" in ctrl:
+                    self._paint_settings(ctrl, out)
             else:
                 continue
             label.setText(text)
@@ -1208,7 +1254,32 @@ class ScpiInstrumentPanel(QWidget):
                     self._confirmable.pop(ch, None)
         if self._load_mode_combo is not None:
             self._load_mode_combo.setEnabled(may_change)
+            self._paint_load_settings(outputs.get(LOAD_INPUT))
         self._paint_control(status, latched)
+
+    @staticmethod
+    def _paint_settings(ctrl: dict[str, Any], out: "_Output") -> None:
+        """A supply output's own settings, from the view painted with it (one the person has typed over stays as
+        typed). `known`: both are in that view, so what ON would go on at is what is shown."""
+        view = None if out.view is None or out.stale else out.view
+        ctrl["known"] = view is not None and view.v_set is not None and view.i_set is not None
+        ctrl["shown"] = (view.v_set, view.i_set) if ctrl["known"] else None
+        if view is not None:
+            for box, value in (("v_spin", view.v_set), ("i_spin", view.i_set)):
+                if value is not None and box not in ctrl["edited"]:
+                    _show_value(ctrl[box], value)
+
+    def _paint_load_settings(self, out: "_Output | None") -> None:
+        """The load's own mode and level, from the view painted with its input (see `_paint_settings`)."""
+        view = None if out is None or out.view is None or out.stale else out.view
+        self._load_own = None
+        if view is not None and view.mode is not None and view.level is not None and \
+                self._load_mode_combo.findText(view.mode) >= 0:
+            self._load_own = (view.mode, view.level)
+            # a level that was entered for a mode which the load is not in, and which nobody chose, goes
+            if "mode" not in self._load_edited and (
+                    not self._load_edited or self._load_mode_combo.currentText() != view.mode):
+                self._show_load_settings(*self._load_own)
 
     def _paint_control(self, status: EngineStatus | None, latched: bool) -> None:
         if self._latch_label is None or self.rearm_button is None or self._control_label is None:
@@ -1312,7 +1383,7 @@ class ScpiInstrumentPanel(QWidget):
             self._paint_outputs()               # the button goes back: nothing was switched
             return
         decided = self._held(f"on:{ch}", self._decided()) if enabled else None
-        if decided is _CHANGED:
+        if decided is _CHANGED or enabled and not self._settings_shown(ch):
             self._paint_outputs()
             return
 
@@ -1329,6 +1400,27 @@ class ScpiInstrumentPanel(QWidget):
             self._on_psu_done(ch, result, error)
 
         self._switch(ch, enabled, _do, done)
+
+    def _settings_shown(self, ch: str) -> bool:
+        """(GUI, at ON) Is what it would go on at what the boxes show? Not if the painted view does not say its
+        settings (it reads them; click again), nor if a value typed in a box is not applied yet."""
+        ctrl = self._psu_controls[ch]
+        if "v_spin" not in ctrl:
+            return True
+        if not ctrl.get("known"):
+            self.message.emit(f"{self._display_name}: reading the settings of {ch} first. Check them, then click "
+                              "ON again.")
+            self.request_psu_read(ch)
+            return False
+        typed = [name for box, name, now in (("v_spin", "voltage", ctrl["shown"][0]), ("i_spin", "current",
+                                                                                    ctrl["shown"][1]))
+                 if box in ctrl["edited"] and abs(float(ctrl[box].value()) - now) > 1e-9]
+        if typed:
+            v, i = ctrl["shown"]
+            self.message.emit(f"{self._display_name}: the {' and '.join(typed)} typed for {ch} is not applied: it "
+                              f"would go on at {v:g} V, {i:g} A. Click Apply first (or type its own value back).")
+            return False
+        return True
 
     def request_confirm_off(self, ch: str) -> None:
         """A person's word, after looking at the instrument, that an output only a person can confirm is off. It
@@ -1364,7 +1456,6 @@ class ScpiInstrumentPanel(QWidget):
             for chan in ([ch] if ch is not None else list(self._psu_controls)):
                 ctrl = self._psu_controls[chan]
                 if "readout" in ctrl:
-                    ctrl["known"] = False
                     ctrl["readout"].setText("– V   – A   – W")
                     emitted[f"{chan}.voltage"] = (None, "V")
                     emitted[f"{chan}.current"] = (None, "A")
@@ -1386,11 +1477,7 @@ class ScpiInstrumentPanel(QWidget):
             summaries.append(f"{chan}: {self._outputs.get(chan, _Output()).text} {v_txt} {i_txt}")
             emitted[f"{chan}.voltage"] = (reading.voltage_v, "V")
             emitted[f"{chan}.current"] = (reading.current_a, "A")
-            own = {"v_spin": reading.voltage_set_v, "i_spin": reading.current_set_a}
-            ctrl["known"] = None not in own.values()
-            for box, value in own.items():
-                if value is not None and box not in ctrl["edited"]:
-                    _show_value(ctrl[box], value)
+            # (its settings are painted from the view it was read in, in order with every other view)
         if summaries:
             self._last_summary = " | ".join(summaries)
         if emitted:
@@ -1443,7 +1530,7 @@ class ScpiInstrumentPanel(QWidget):
             self._paint_outputs()
             return
         decided = self._held(f"on:{LOAD_INPUT}", self._decided()) if checked else None
-        if decided is _CHANGED:
+        if decided is _CHANGED or checked and not self._load_settings_shown():
             self._paint_outputs()
             return
 
@@ -1461,6 +1548,23 @@ class ScpiInstrumentPanel(QWidget):
 
         self._switch(LOAD_INPUT, checked, _do, done)
 
+    def _load_settings_shown(self) -> bool:
+        """(GUI, at Input ON) `_settings_shown`, for the load's mode and level."""
+        if self._load_mode_combo is None or self._load_level_spin is None:
+            return True
+        own = self._load_own
+        if own is None:
+            self.message.emit(f"{self._display_name}: reading the load's mode and level first. Check them, then "
+                              "click Input ON again.")
+            self.request_load_read()
+            return False
+        if self._load_edited and (self._load_mode_combo.currentText() != own[0]
+                                  or abs(float(self._load_level_spin.value()) - own[1]) > 1e-9):
+            self.message.emit(f"{self._display_name}: the mode or level typed is not applied: the input would go on "
+                              f"in {own[0]} at {own[1]:g}. Click Apply first.")
+            return False
+        return True
+
     def request_load_read(self, *, kind: str = "read") -> None:
         self._enqueue(kind, lambda drv: drv.read_input(), self._on_load_done)
 
@@ -1473,14 +1577,7 @@ class ScpiInstrumentPanel(QWidget):
             self._load_readout_label.setText("– V   – A   – W" if error else f"{v_txt}   {i_txt}   {p_txt}")
         state = self._outputs.get(LOAD_INPUT, _Output()).text
         self._last_summary = "no reading" if error else f"{state} {v_txt} {i_txt} {p_txt}"
-        if self._load_mode_combo is not None:
-            self._load_own = None
-            if reading.level_set is not None and self._load_mode_combo.findText(reading.mode) >= 0:
-                self._load_own = (reading.mode, reading.level_set)
-                # a level that was entered for a mode which the load is not in, and which nobody chose, goes
-                if "mode" not in self._load_edited and (
-                        not self._load_edited or self._load_mode_combo.currentText() != reading.mode):
-                    self._show_load_settings(*self._load_own)
+        # (its mode and level are painted from the view it was read in: `_paint_load_settings`)
         if not self._closed:
             self.readings_updated.emit({
                 "voltage": (reading.voltage_v, "V"),
@@ -1583,18 +1680,46 @@ class ScpiInstrumentPanel(QWidget):
 
         self._aside(self._ask_release_now, done)
 
-    def override(self) -> None:
-        if self._profile is not None and self._outputs:
-            other = self._painted_controller        # the one the label names
-            own = self._controller_of(self._own_view)
-            if self._own_view is None or (other is None) != (own is None) or (
-                    other is not None and (other[0], other[3]) != (own[0], own[3])):
-                # the program shown in control is not the one the panel's own last look saw: look again
-                self.message.emit(f"{self._display_name}: look at it first (Read), then Override")
-                self._read_everything()
-                return
+    @property
+    def has_outputs(self) -> bool:
+        """A supply or load: Override is about the program in control of its outputs."""
+        return self._profile is not None and bool(self._outputs)
+
+    def _override_target(self) -> tuple[str, int, str, str] | None:
+        """(GUI) The other program in control as painted, if the panel's own last look saw it too; else None,
+        and said why."""
+        other = self._painted_controller        # the one the label names
+        own = self._controller_of(self._own_view)
+        if self._own_view is None or (other is None) != (own is None) or (
+                other is not None and (other[0], other[3]) != (own[0], own[3])):
+            # the program shown in control is not the one the panel's own last look saw: look again
+            self.message.emit(f"{self._display_name}: look at it first (Read), then Override")
+            self._read_everything()
+            return None
+        if other is None:
+            self.message.emit(f"{self._display_name}: no other program controls it")
+            return None
+        return other
+
+    def override_question(self) -> tuple[tuple[str, int, str, str], str] | None:
+        """(GUI) What to ask before an Override, and the program it is about (pass it back to `override`). None:
+        there is nothing to ask (and it said why)."""
+        other = self._override_target()
+        if other is None:
+            return None
+        return other, f"Take control from {other[2]}? The outputs it has switched on go off first."
+
+    def override(self, asked: tuple[str, int, str, str] | None = None) -> None:
+        """`asked`: the program the person was asked about (`override_question`); if the one in control is not
+        that one any more, as painted now (another program, engine or epoch), nothing is done."""
+        if self.has_outputs:
+            other = self._override_target()
             if other is None:
-                self.message.emit(f"{self._display_name}: no other program controls it")
+                return
+            if asked is not None and asked != other:
+                self.message.emit(f"{self._display_name}: what you were asked about changed while you answered "
+                                  f"({asked[2]} then, {other[2]} now): nothing was done. Look at it, then Override "
+                                  "again")
                 return
             controller, epoch, who, incarnation = other
 
@@ -1751,8 +1876,24 @@ class ScpiInstrumentPanel(QWidget):
             except (KeyError, TypeError, ValueError) as exc:
                 log.debug("%s: unreadable outputs status: %s", self._display_name, exc)
             else:
-                self._adopt(self._public, published=True)       # what another program did, too
+                self._take_published(self._public)
             self._paint_outputs()
+
+    def _take_published(self, public: EngineStatus) -> None:
+        """What the service publishes, shown in the order of everything else (`_adopt`). From an engine that has
+        been replaced since: nothing. From one the panel has not looked at itself (the service started again):
+        nothing it says is taken, what was shown may be anything now, and the panel looks."""
+        with self._adopt_lock:
+            own, retired = self._own_view, public.incarnation in self._retired
+        if retired:
+            return
+        if own is not None and own.incarnation != public.incarnation:
+            self._mark_stale()
+            if self._looked_for != public.incarnation and not self._closed:
+                self._looked_for = public.incarnation
+                self._read_everything()
+            return
+        self._adopt(public, published=True)     # what another program did, too
 
     def shutdown(self) -> bool:
         """Stop polling, drop queued operations and close the connection. False: work is still in flight.

@@ -419,3 +419,16 @@ block between it and the write.
   admitted, nothing is changed; past it before control is handed over, control is not handed over, while what it
   admitted to switch off in time still goes off; its wait is counted from after its admission (R9). Tests:
   `tests/outputs/test_restorations_end.py`, and the R9 case at the end of `tests/service/test_timing_and_order.py`.
+- Batch 3 (panel and window): a supply's setpoint boxes and a load's mode and level are painted from the view they
+  are decided on (`_paint_settings`, `_paint_load_settings`), publications included, in the one order every view
+  is put in; a box the person typed over stays as typed. A read that finishes after a newer view was shown no longer
+  paints its own older settings. ON (and Input ON) needs the painted view to say the settings, and refuses while a
+  typed value is not applied: it would go on at what is not shown (`_settings_shown`, `_load_settings_shown`) (R1).
+  What a button is about is bound once per physical press, mouse or keyboard (`_Gesture`, an event filter), not on
+  every `pressed` signal: a drag off the button and back onto it is the same press, and a press that comes up
+  without a click leaves nothing behind (R2). The window's Override question is the panel's
+  (`override_question`): about the program the panel would take control from, which is passed back unchanged, and
+  refused if the program, engine or epoch painted changed while the question was open (R6). An engine the panel's
+  own looks have moved on from is retired: its late publications are ignored; a publication from an engine the
+  panel has not looked at itself is not taken, marks what is shown as unknown, and makes the panel look (R10).
+  Tests: the review 6 tests at the end of `tests/desk/test_output_safety.py`.

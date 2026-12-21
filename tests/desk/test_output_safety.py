@@ -5,6 +5,7 @@ own, and "another program" is a session with another PID on the same engine."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 import threading
 
@@ -765,12 +766,12 @@ def test_the_status_bars_buttons_reach_the_program_in_control(qtbot, spd, window
     (window._on_override if what == "override" else window._on_ask_release)()
     _settled(qtbot, window.supply)
     if what == "override":
-        assert "python" in window.asked[0] and "4120" in window.asked[0]
-        # only seen published: it looks first, and the person decides again on what it then shows
-        assert spd.on("CH2")
+        # only seen published: it looks first, and asks nothing until the person can decide on what it then shows
+        assert window.asked == [] and spd.on("CH2")
         assert any("look at it first" in m for _t, m in window.messages)
         window._on_override()
         _settled(qtbot, window.supply)
+        assert "python" in window.asked[0] and "4120" in window.asked[0]
         assert not spd.on("CH2")
     else:
         assert spd.on("CH2")
@@ -1267,3 +1268,251 @@ def test_a_safe_state_asked_for_before_connecting_says_it_could_not_be_put_on_re
         spd.engine._on_state = None
         with contextlib.suppress(Exception):
             script.close()
+
+
+# ---- review 6, batch 3: settings, gestures, the Override question and old engines --------------------------------
+def _drag_out_and_back(qtbot, button, between) -> None:
+    """Press `button`, drag off it, run `between()`, drag back onto it and release: one physical gesture."""
+    from PySide6.QtCore import QPoint, Qt
+
+    qtbot.mousePress(button, Qt.LeftButton)
+    qtbot.mouseMove(button, QPoint(-10, -10))
+    between()
+    qtbot.mouseMove(button, button.rect().center())
+    qtbot.mouseRelease(button, Qt.LeftButton)
+
+
+def test_a_published_setting_is_what_the_boxes_show(qtbot, spd, panel):
+    """R1: the setting another program made shows in the boxes the click is decided on."""
+    _read(qtbot, panel)
+    script = spd.script()
+    script.set_voltage("CH1", 30)
+    script.set_output("CH1", False)
+    script.close()
+    panel.set_status(_published(spd), os.getpid())
+    assert panel._psu_controls["CH1"]["v_spin"].value() == 30.0
+
+
+def test_switching_on_with_settings_the_panel_does_not_know_reads_them_first(qtbot, spd, panel):
+    """R1: a view that does not say the settings (it has not read them) is no ground for ON."""
+    script = spd.script()
+    script.set_output("CH1", False)
+    _read(qtbot, panel)
+    script.set_voltage("CH1", 30)
+    script.close()
+    view = spd.engine.view()
+    ch1 = view.output("CH1")
+    blank = dataclasses.replace(ch1, v_set=None, i_set=None)
+    public = _published(spd)
+    public["outputs"] = to_wire(dataclasses.replace(view, outputs=tuple(blank if o.channel == "CH1" else o
+                                                                       for o in view.outputs)))
+    panel.set_status(public, os.getpid())
+    panel._psu_controls["CH1"]["toggle"].click()
+    _settled(qtbot, panel)
+    assert not spd.on("CH1")
+    assert any("settings" in m for m in panel.heard), panel.heard
+    assert panel._psu_controls["CH1"]["v_spin"].value() == 30.0       # read: now shown, and the next click decides
+
+
+def test_switching_on_with_a_value_typed_but_not_applied_is_refused(qtbot, spd, panel):
+    """R1: the box shows what was typed, the output would go on at what it has: that is not what is shown."""
+    _read(qtbot, panel)
+    panel._psu_controls["CH1"]["v_spin"].setValue(9.0)
+    panel._psu_controls["CH1"]["edited"].add("v_spin")
+    panel._psu_controls["CH1"]["toggle"].click()
+    _settled(qtbot, panel)
+    assert not spd.on("CH1")
+    assert any("Apply" in m for m in panel.heard), panel.heard
+
+
+def test_an_older_read_does_not_put_its_settings_over_a_newer_publication(qtbot, spd, panel, monkeypatch):
+    """R1: a read that finishes after a newer view was shown does not paint its own (older) settings."""
+    _read(qtbot, panel)
+    real, inside, gate = panel._adopt, threading.Event(), threading.Event()
+
+    def held(*args, **kwargs):
+        if not kwargs.get("published") and not inside.is_set():
+            inside.set()
+            gate.wait(5)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(panel, "_adopt", held)
+    panel.request_psu_read("CH1")
+    assert inside.wait(5)
+    script = spd.script()
+    try:
+        script.set_voltage("CH1", 30)
+        panel.set_status(_published(spd), os.getpid())
+        assert panel._psu_controls["CH1"]["v_spin"].value() == 30.0
+        gate.set()
+        _settled(qtbot, panel)
+        assert panel._psu_controls["CH1"]["v_spin"].value() == 30.0
+    finally:
+        gate.set()
+        script.close()
+
+
+def test_a_load_mode_set_elsewhere_is_what_the_panel_shows(qtbot, load):
+    """R1, the load: the mode another program set is shown before Input ON is decided on it."""
+    sdl, panel = load, load.panel
+    panel.request_load_read()
+    _settled(qtbot, panel)
+    script = sdl.script()
+    script.apply_input(mode="CR", level=50)
+    script.close()
+    panel.set_status({**_published(sdl), "id": "siglent-sdl1020x", "model": "siglent-sdl1020x"}, os.getpid())
+    assert panel._load_mode_combo.currentText() == "CR"
+
+
+def test_confirm_off_dragged_out_and_back_is_about_the_off_shown_when_it_went_down(qtbot, spd, panel):
+    """R2: re-entering while held is the same gesture: it does not take what is shown by then."""
+    script = spd.script()
+    try:
+        script.set_output("CH3", False)
+        _read(qtbot, panel)
+        panel.show()
+        button = panel._psu_controls["CH3"]["confirm"]
+
+        def newer_off():
+            script.set_output("CH3", True)
+            spd.sim.ignore("OUTPut CH3,OFF", 10)
+            script.set_output("CH3", False)
+            panel.set_status(_published(spd), os.getpid())
+        _drag_out_and_back(qtbot, button, newer_off)
+        _settled(qtbot, panel)
+        assert spd.engine.view().output("CH3").needs_off
+        assert not any("confirmed off by you" in m for m in panel.heard), panel.heard
+    finally:
+        script.close(clean=False)
+
+
+def test_enable_again_dragged_out_and_back_does_not_clear_a_newer_safe_state(qtbot, spd, panel):
+    """R2 on the rearm button."""
+    script = spd.script()
+    try:
+        script.safe_state()
+        _read(qtbot, panel)
+        panel.show()
+
+        def another():
+            script.safe_state()
+            panel.set_status(_published(spd), os.getpid())
+        _drag_out_and_back(qtbot, panel.rearm_button, another)
+        _settled(qtbot, panel)
+        assert spd.engine.view().latched
+    finally:
+        script.close()
+
+
+def test_a_press_released_off_the_button_leaves_nothing_behind(qtbot, spd, panel):
+    """R2: a gesture that ends without a click does not bind the next one."""
+    from PySide6.QtCore import QPoint, Qt
+
+    script = spd.script()
+    try:
+        script.set_output("CH3", False)
+        _read(qtbot, panel)
+        panel.show()
+        button = panel._psu_controls["CH3"]["confirm"]
+        qtbot.mousePress(button, Qt.LeftButton)
+        qtbot.mouseMove(button, QPoint(-10, -10))
+        qtbot.mouseRelease(button, Qt.LeftButton, pos=QPoint(-10, -10))
+        qtbot.wait(20)
+        assert panel._pressed == {}
+        script.set_output("CH3", False)
+        panel.set_status(_published(spd), os.getpid())
+        panel.request_confirm_off("CH3")
+        _settled(qtbot, panel)
+        assert not spd.engine.view().output("CH3").needs_off
+    finally:
+        script.close()
+
+
+def test_the_override_question_names_the_program_the_panel_overrides(qtbot, spd, window):
+    """R6: the window asks about the program the panel's label names, and Yes overrides exactly that one."""
+    first = spd.script()
+    first.set_output("CH1", True)
+    window.tabs.setCurrentWidget(window.meters_page)
+    window.meters_page.select("siglent-spd3303x")
+    window._on_service_status({"instruments": {"siglent-spd3303x": _published(spd)}})
+    first.set_output("CH1", False)
+    first.close()
+    other = SupplyDriver(spd.profile, LocalBackend(spd.engine, name="other", pid=2222, owns_engine=False))
+    try:
+        other.set_output("CH1", True)
+        _read(qtbot, window.supply)
+        window.answer = QMessageBox.StandardButton.Yes
+        window._on_override()
+        _settled(qtbot, window.supply)
+        assert window.asked and "2222" in window.asked[-1] and "4120" not in window.asked[-1], window.asked
+        assert not spd.on("CH1")
+    finally:
+        with contextlib.suppress(Exception):
+            other.close()
+
+
+def test_override_answered_after_the_controller_changed_does_nothing(qtbot, spd, window, monkeypatch):
+    """R6: the program in control changed while the question was open: Yes is about the one asked about."""
+    first = spd.script()
+    first.set_output("CH1", True)
+    window.tabs.setCurrentWidget(window.meters_page)
+    window.meters_page.select("siglent-spd3303x")
+    _read(qtbot, window.supply)
+    holder: list = []
+
+    def asked(*a):
+        window.asked.append(a[2])
+        first.set_output("CH1", False)
+        first.close()
+        other = SupplyDriver(spd.profile, LocalBackend(spd.engine, name="other", pid=2222, owns_engine=False))
+        holder.append(other)
+        other.set_output("CH1", True)
+        window.supply._read_everything()
+        _settled(qtbot, window.supply)
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(asked))
+    try:
+        window._on_override()
+        _settled(qtbot, window.supply)
+        assert "4120" in window.asked[-1]
+        assert spd.on("CH1"), "the program asked about is not the one in control now"
+        assert any("changed" in m for _t, m in window.messages), window.messages
+    finally:
+        for other in holder:
+            with contextlib.suppress(Exception):
+                other.close()
+
+
+def test_a_late_publication_from_an_engine_replaced_since_is_ignored(qtbot, spd, panel, monkeypatch):
+    """R10: after the panel has looked at the new engine, the old one's publication changes nothing."""
+    _read(qtbot, panel)
+    old = _published(spd)
+    panel._driver.transport.lost = True
+    other = Instrument(monkeypatch, "siglent-spd3303x")
+    script = other.script()
+    try:
+        script.set_output("CH1", True)
+        _read(qtbot, panel)
+        assert _state(panel) == "ON"
+        panel.set_status(old, os.getpid())
+        assert _state(panel) == "ON", _state(panel)
+        assert any(item.startswith("CH1") for item in panel.outputs_left_on()), panel.outputs_left_on()
+    finally:
+        script.close()
+        panel.shutdown()
+        other.engine.close()
+
+
+def test_a_publication_from_an_engine_the_panel_has_not_looked_at_makes_it_look(qtbot, spd, panel, monkeypatch):
+    """R10: an unfamiliar engine's OFF is not taken: the outputs may be ON until the panel has looked itself."""
+    script = spd.script()
+    script.set_output("CH1", True)
+    _read(qtbot, panel)
+    other = Instrument(monkeypatch, "siglent-spd3303x")
+    try:
+        public = _published(other)                  # everything OFF, on another engine
+        panel.set_status(public, os.getpid())
+        assert _state(panel) != "OFF", _state(panel)
+        assert any(item.startswith("CH1") for item in panel.outputs_left_on()), panel.outputs_left_on()
+    finally:
+        script.close()
+        other.engine.close()
