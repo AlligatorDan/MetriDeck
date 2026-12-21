@@ -468,3 +468,18 @@ block between it and the write.
   hiding or disabling the button ends it; a release is handled in the event filter, so a click it makes is
   known to be a person's, and one whose press was cancelled is refused instead of being taken for a click from
   code (S6, S12).
+
+## Eighth review (Astra, 2026-12-21, on 1c830a7): NO-GO, fixed in three batches
+
+- Batch 1 (engine): whether an ON that a job sent is one its program left on is decided once the job has ended
+  (`_after_job`), not by the end of the session guessing while it runs. A job that fails after its ON went out
+  (`_Job.switched_on`) leaves that output in `_Session.untold`: its program was told it was cut short, not that
+  it is on, so any end of that program switches it off (T8); a later result for that output tells the program,
+  and takes it out again. A job whose program ended while it ran has what it switched on, and what its program
+  answers for again, switched off by the service right after it (`<cleanup>`); an ON it never sent changes
+  nothing, so an earlier ON its program was told of stays on at a clean end (T9). A session is kept while a job
+  of its runs, and a view of an output answered for by a program that has gone, or a view that cannot be made,
+  never stops the executor (T6). A block that restores nothing owes its OFF in the same lock as the step that
+  ends it (snapshot found stale, or restoration cancelled) (T1). An OFF with settings changes nothing if the
+  check that orders the settings reads it live: it is answered for again (T2). A refused ON records the settings
+  it read, so the view shows them (T12). Tests: `tests/outputs/test_told_or_off.py`.
