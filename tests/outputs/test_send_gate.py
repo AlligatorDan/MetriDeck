@@ -332,3 +332,23 @@ def test_nothing_goes_on_between_a_rearm_and_its_record(bench):
     bench.engine._on_state = None
     assert bench.writes("OUTPut CH1,ON") == 0
     assert bench.engine.view().latched
+
+
+# ---- L1: a time too long to print is no answer, and no exception ---------------------------------------
+def test_a_safe_state_answer_with_a_time_too_long_to_print_confirms_nothing():
+    from metrideck.outputs.wire import checked_stop_from
+
+    stop = checked_stop_from({"revision": 1, "by": "X", "at": 10 ** 5000, "results": []}, ["CH1"])
+    assert [r.outcome for r in stop.results] == ["failed"]
+
+
+def test_a_generation_without_its_engine_is_refused_by_the_local_backend(bench):
+    from metrideck.outputs.driver import LocalBackend
+
+    backend = LocalBackend(bench.engine, name="A", owns_engine=False)
+    backend.apply("CH3", on=False)
+    gen = backend.last_view.output("CH3").off_generation
+    with pytest.raises(ValueError, match="incarnation"):
+        backend.acknowledge_off("CH3", generation=gen)
+    backend.acknowledge_off("CH3", generation=gen, incarnation=bench.engine.incarnation)
+    assert not bench.engine.view().output("CH3").needs_off

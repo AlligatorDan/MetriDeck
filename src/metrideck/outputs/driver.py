@@ -22,7 +22,6 @@ from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
 from .client import NOW, OutputClient
 from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, PreserveReport, StopResult
 from .profile import compiled
-from .wire import with_output
 from .sim import SimInstrument
 
 log = logging.getLogger(__name__)
@@ -85,9 +84,9 @@ class LocalBackend:
         return view
 
     def _result(self, result: ApplyResult) -> ApplyResult:
-        self.auth = result.auth
         self._moved(result.moved)
-        self.last_view = with_output(self.last_view, result.output)
+        if result.view is not None:
+            self._seen(result.view)     # in order with every other view (see `OutputClient._result`)
         return result
 
     def view(self) -> EngineStatus:
@@ -120,6 +119,9 @@ class LocalBackend:
 
     def acknowledge_off(self, channel: str, *, generation: int | None = None,
                         incarnation: str | None = None) -> None:
+        if generation is not None and not incarnation:
+            raise ValueError("a confirmation about a given OFF (generation) must also say which engine it was seen on "
+                             "(incarnation): an OFF's number on another engine is another OFF")
         if generation is None:
             generation = self.last_view.output(channel).off_generation
             incarnation = incarnation or self.last_view.incarnation

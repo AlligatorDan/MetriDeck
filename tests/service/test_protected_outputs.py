@@ -84,19 +84,19 @@ def rig(make_service, tmp_path):
 def test_a_client_without_the_capability_is_refused(rig):
     s = connect(rig.endpoint)
     reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1"))
-    assert not reply["ok"] and "protected_outputs/2" in reply["message"]
+    assert not reply["ok"] and "protected_outputs/3" in reply["message"]
     s.close()
 
 
 def test_the_old_scpi_client_cannot_reach_a_protected_supply(rig):
-    with pytest.raises(DsoError, match="protected_outputs/2"):
+    with pytest.raises(DsoError, match="protected_outputs/3"):
         RemoteScpiTransport.connect(rig.endpoint, "psu1", name="old")
 
 
 def test_hello_says_what_the_service_offers_and_who_this_session_is(rig):
     c = rig.client()
     try:
-        assert "protected_outputs/2" in c.features
+        assert "protected_outputs/3" in c.features
         assert c.session.startswith("script#") and c.service_incarnation and c.engine_incarnation
         assert c.auth.session == c.session and c.auth.epoch == c.view().epoch
     finally:
@@ -107,7 +107,7 @@ def test_the_client_refuses_a_service_without_the_capability(rig, monkeypatch):
     from metrideck.outputs import wire
 
     monkeypatch.setattr(wire, "CAPABILITY", "protected_outputs/0")     # what this service says it offers
-    with pytest.raises(DsoError, match="protected_outputs/2"):
+    with pytest.raises(DsoError, match="protected_outputs/3"):
         OutputClient.connect(rig.endpoint, "psu1", name="new")
 
 
@@ -404,7 +404,7 @@ def test_an_urgent_connection_only_for_a_session_of_the_same_program(rig):
     c = rig.client()
     try:
         s = connect(rig.endpoint)
-        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2,
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=3,
                                         pid=4321, urgent_for=c.session))
         assert not reply["ok"] and "no open session" in reply["message"]
         s.close()
@@ -459,7 +459,7 @@ def test_an_urgent_connection_needs_the_key_its_session_was_given(rig):
     c = rig.client()
     try:
         s = connect(rig.endpoint)
-        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2,
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=3,
                                         pid=os.getpid(), urgent_for=c.session, urgent_key="guessed"))
         assert not reply["ok"] and "no open session" in reply["message"]
         s.close()
@@ -557,21 +557,21 @@ def test_a_client_of_the_first_protected_contract_is_refused(rig):
     s = connect(rig.endpoint)
     try:
         reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=1))
-        assert not reply["ok"] and "protected_outputs/2" in reply["message"]
+        assert not reply["ok"] and "protected_outputs/3" in reply["message"]
     finally:
         s.close()
 
 
 def _raw_session(rig):
     s = connect(rig.endpoint)
-    reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2))
+    reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=3))
     assert reply["ok"], reply
     return s, reply
 
 
 @pytest.mark.parametrize("op, fields, why", [
-    ("out_apply", {"channel": "CH1", "on": True, "epoch": "now"}, "decided_ago"),      # "now" without its age
-    ("out_rearm", {"revision": 1}, "expected_incarnation"),                         # without its engine
+    ("out_apply", {"channel": "CH1", "on": True, "epoch": "now", "expires_in": 5.0}, "decided_ago"),  # "now", no age
+    ("out_rearm", {"revision": 1, "expires_in": 5.0}, "expected_incarnation"),      # without its engine
     ("out_override", {"expected_controller": "x#1", "expected_epoch": 0}, "expected_incarnation"),
     ("out_acknowledge_off", {"channel": "CH3"}, "generation"),                      # without the OFF it is about
     ("out_acknowledge_off", {"channel": "CH3", "generation": 1}, "expected_incarnation"),    # ... its engine
@@ -868,3 +868,209 @@ def test_a_confirmation_by_default_is_about_this_programs_own_last_off(rig):
         assert not a.view().output("CH3").needs_off
     finally:
         a.close()
+
+
+# ---- review 4, batch 2: the third contract, deadlines that count the way there, views in order -------------
+def test_a_client_of_the_second_protected_contract_is_refused(rig):
+    """C10: decisions without their time and deadline are not taken from a client that does not send them."""
+    s = connect(rig.endpoint)
+    try:
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2))
+        assert not reply["ok"] and "protected_outputs/3" in reply["message"]
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("fields, why", [
+    ({"epoch": "now", "decided_ago": 0.0, "expires_in": 5.0}, "decided_at"),     # "now" without when
+    ({"epoch": "now", "decided_ago": 0.0, "decided_at": 1.0}, "expires_in"),     # without its deadline
+    ({"epoch": 0, "expires_in": "soon"}, "expires_in"),
+])
+def test_a_change_without_its_time_or_deadline_is_refused(rig, fields, why):
+    s, _hello = _raw_session(rig)
+    try:
+        reply, _ = call(s, {"op": "out_apply", "channel": "CH1", "on": True, **fields})
+        assert not reply["ok"] and why in reply["message"], reply
+        assert rig.sim.on_history("CH1") == []
+    finally:
+        s.close()
+
+
+def test_an_expired_change_is_refused_before_anything_is_done(rig):
+    c = rig.client("A", keep_outputs_on=True)
+    try:
+        reply = _caught(lambda: c._remote._request({"op": "out_apply", "channel": "CH1", "on": True,
+                                                    "epoch": c.auth.epoch, "expires_in": -1.0}, waits=True))
+        assert isinstance(reply, DsoError) and "time" in str(reply), reply
+        assert rig.sim.on_history("CH1") == []
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("fields", [{"expires_in": 10 ** 400}, {"deadline_at": 10 ** 400},
+                                    {"expires_in": -1.0}, {"decided_at": 10 ** 400, "epoch": "now",
+                                                           "decided_ago": 0.0}])
+def test_an_off_goes_out_whatever_its_time_fields_say(rig, fields):
+    c = rig.client()
+    try:
+        c.apply("CH1", on=True)
+        _caught(lambda: c._remote._request({"op": "out_apply", "channel": "CH1", "on": False, **fields},
+                                           waits=True))
+        assert not rig.sim.is_on("CH1")
+    finally:
+        c.close()
+
+
+def test_an_on_held_up_before_it_arrived_is_not_done_after_its_program_gave_up(rig, monkeypatch):
+    """C6: the time on the way to the service counts against the deadline, not only the time after."""
+    import metrideck.service.server as server
+
+    a = rig.client("A", deadline_s=0.3, keep_outputs_on=True)
+    real = server.recv_msg
+    inside, gate = threading.Event(), threading.Event()
+
+    def held(*args, **kw):
+        reply = real(*args, **kw)
+        if reply[0].get("op") == "out_apply" and not inside.is_set():
+            inside.set()
+            gate.wait(5)
+        return reply
+    monkeypatch.setattr(server, "recv_msg", held)
+    try:
+        a.view()
+        result: list = []
+        t = threading.Thread(target=lambda: result.append(_caught(lambda: a.apply("CH1", on=True, auth="now"))),
+                             daemon=True)
+        t.start()
+        assert inside.wait(5)
+        t.join(5)
+        assert isinstance(result[0], DsoError)
+        threading.Event().wait(0.35)
+        gate.set()
+        wait_until(lambda: a.session not in rig.slot.engine._sessions, timeout=5)
+        assert rig.sim.on_history("CH1") == []
+    finally:
+        gate.set()
+        a.abort()
+
+
+def test_an_expired_rearm_or_confirmation_is_refused(rig):
+    c = rig.client("A")
+    try:
+        c.apply("CH3", on=False)
+        stop = c.safe_state()
+        v = c.view()
+        for op, fields in (("out_rearm", {"revision": stop.revision}),
+                           ("out_acknowledge_off", {"channel": "CH3",
+                                                    "generation": v.output("CH3").off_generation})):
+            reply = _caught(lambda: c._remote._request({"op": op, "expected_incarnation": v.incarnation,
+                                                        "expires_in": -1.0, **fields}, waits=True))
+            assert isinstance(reply, DsoError) and "time" in str(reply), (op, reply)
+        v = c.view()
+        assert v.latched and v.output("CH3").needs_off
+    finally:
+        c.close()
+
+
+def test_a_change_result_and_a_late_safe_state_answer_stay_in_order(rig):
+    """C4: what a change says comes with the view it was taken in, so an older answer does not replace it."""
+    from metrideck.outputs.driver import SupplyDriver
+
+    a, b = rig.client("A"), rig.client("B")
+    d = SupplyDriver(rig.profile, a)
+    real = rig.service._ops["out_safe_state"]
+    inside, gate = threading.Event(), threading.Event()
+
+    def held(*args):
+        reply = real(*args)
+        inside.set()
+        gate.wait(5)
+        return reply
+    rig.service._ops["out_safe_state"] = held
+    try:
+        t = threading.Thread(target=lambda: _caught(a.safe_state), daemon=True)
+        t.start()
+        assert inside.wait(5)
+        v = b.view()
+        b.acknowledge_off("CH3")
+        b.rearm(v.stop_revision, incarnation=v.incarnation)
+        a.apply("CH1", on=True, auth="now", renew=True)
+        gate.set()
+        t.join(5)
+        assert rig.sim.is_on("CH1")
+        assert d.output_state("CH1").on is True and a.last_view.output("CH1").state == "on"
+    finally:
+        gate.set()
+        rig.service._ops["out_safe_state"] = real
+        d.close()
+        b.close()
+
+
+def test_a_repeated_request_does_not_bring_back_what_it_once_said(rig):
+    from metrideck.outputs.driver import SupplyDriver
+
+    a = rig.client("A")
+    d = SupplyDriver(rig.profile, a)
+    try:
+        a.apply("CH1", on=False, op_id="previous")
+        d.set_output("CH1", True)
+        d.status()
+        assert a.apply("CH1", on=False, op_id="previous").duplicate
+        assert rig.sim.is_on("CH1")
+        assert d.output_state("CH1").on is True and a.last_view.output("CH1").state == "on"
+    finally:
+        d.close()
+
+
+def test_a_generation_without_the_engine_it_was_seen_on_is_refused(rig):
+    """C7: an OFF's number holds only on the engine it was seen on: never filled in with another's."""
+    a = rig.client("A")
+    try:
+        a.apply("CH3", on=False)
+        gen = a.last_view.output("CH3").off_generation
+        with pytest.raises(ValueError, match="incarnation"):
+            a.acknowledge_off("CH3", generation=gen)
+        assert a.view().output("CH3").needs_off
+        a.acknowledge_off("CH3", generation=gen, incarnation=a.last_view.incarnation)
+        assert not a.view().output("CH3").needs_off
+    finally:
+        a.close()
+
+
+def test_a_safe_state_asked_for_again_on_the_urgent_connection_after_the_session_ended_is_answered(rig):
+    """H2, through the service."""
+    a, b = rig.client("A"), rig.client("B")
+    try:
+        first = a.safe_state(request_id="same")
+        a._remote.abort()
+        wait_until(lambda: a.session not in rig.slot.engine._sessions, timeout=5)
+        v = b.view()
+        b.acknowledge_off("CH3")
+        b.rearm(first.revision, incarnation=v.incarnation)
+        b.apply("CH1", on=True, auth="now")
+        again = a.safe_state(request_id="same")
+        assert again.duplicate and again.revision == first.revision
+        assert rig.sim.is_on("CH1")
+    finally:
+        a.abort()
+        b.close()
+
+
+def test_closing_keeps_to_a_short_deadline(rig):
+    """M3: no fixed poll interval on top of the deadline."""
+    import time
+
+    a = rig.client("A", deadline_s=0.05)
+    real, gate = rig.service._ops["bye"], threading.Event()
+
+    def held(*args):
+        gate.wait(3)
+        return real(*args)
+    rig.service._ops["bye"] = held
+    try:
+        started = time.perf_counter()
+        _caught(a.close)
+        assert time.perf_counter() - started < 0.2
+    finally:
+        gate.set()
+        rig.service._ops["bye"] = real

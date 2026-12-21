@@ -16,7 +16,7 @@ from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
 from .wire import (CAPABILITY, PROTECTED_VERSION, apply_from, auth_from, checked_stop_from, override_from,
-                   preserve_from, results_from, status_from, with_output)
+                   preserve_from, results_from, status_from)
 
 
 DEADLINE_S = 150.0      # a whole request, waiting included: longer than any wait of the engine's own (120 s)
@@ -94,10 +94,12 @@ class OutputClient:
 
     # ---- requests -------------------------------------------------------------------------------------
     def _call(self, op: str, *, urgent: bool = False, **fields: Any) -> dict:
-        """A decision `"now"` is taken as this is called. It says how long it waited before it went out, behind
-        another request or for the connection, and when it was taken (`decided_at`: this computer's
-        `time.perf_counter()`, which counts its way to the service too): anything that changed meanwhile makes it stale. Every
-        request says how much longer it is waited for (`expires_in`): nothing is decided for it after that."""
+        """Every request says when it was decided (`decided_at`: this computer's `time.perf_counter()`, the
+        same clock as the service's on this computer, so its way there counts too) and until when it is waited
+        for (`deadline_at`, on that clock, and `expires_in`, from when it goes out): nothing is decided for it
+        after that. A decision `"now"` is taken as this is called; it also says how long it waited before it
+        went out (`decided_ago`), behind another request or for the connection. Anything that changed meanwhile
+        makes it stale."""
         decided = time.perf_counter()      # (`monotonic` ticks every 15.6 ms on Windows: too coarse to order by)
         budget = self.deadline_s
 
@@ -105,8 +107,9 @@ class OutputClient:
             now = time.perf_counter()
             if header.get("epoch") == NOW:
                 header["decided_ago"] = max(0.0, now - decided)
-                header["decided_at"] = decided
-            header["expires_in"] = max(0.0, decided + budget - now)
+            header["decided_at"] = decided
+            header["deadline_at"] = decided + budget
+            header["expires_in"] = decided + budget - now
         lock = self._urgent_lock if urgent else self._normal
         if not lock.acquire(timeout=budget):
             raise ScopeTimeout(f"{self.instrument_id}: {op} was not sent: another request of this program held the "
@@ -134,10 +137,11 @@ class OutputClient:
         return view
 
     def _result(self, result: ApplyResult) -> ApplyResult:
-        """What a change says of its output is the latest that is known of it."""
-        self.auth = result.auth
+        """A change comes with the view it was taken in: in order with every other view (a repeated request's
+        is as old as its first answer, so it never replaces anything newer)."""
         self._moved(result.moved)
-        self.last_view = with_output(self.last_view, result.output)
+        if result.view is not None:
+            self._seen(result.view)
         return result
 
     def _epoch(self, auth: Auth | str | None) -> int | str | None:
@@ -227,11 +231,14 @@ class OutputClient:
         """Say, as a person who has looked, that an output only a person can confirm is off (OFF was sent).
         `generation`: of the OFF they looked at, on the engine `incarnation`; by default the one in the last
         view."""
+        if generation is not None and not incarnation:
+            raise ValueError("a confirmation about a given OFF (generation) must also say which engine it was seen on "
+                             "(incarnation): an OFF's number on another engine is another OFF")
         if generation is None:
             generation = self.last_view.output(channel).off_generation
             incarnation = incarnation or self.last_view.incarnation
         self._call("out_acknowledge_off", channel=channel, generation=int(generation),
-                   expected_incarnation=incarnation or self.engine_incarnation)
+                   expected_incarnation=incarnation)
 
     def rearm(self, revision: int, *, incarnation: str | None = None) -> Auth:
         """`incarnation`: of the engine the Safe State `revision` was seen on (refused if it was restarted);

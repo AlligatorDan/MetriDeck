@@ -257,7 +257,12 @@ class RemoteTransport:
                 # an interrupted `acquire` gives the connection up whenever that comes: no need to hold it back
                 with _HeldInterrupts(hold=not waits) as interrupts:
                     try:
-                        self._sock.settimeout(self._socket_timeout())
+                        if until is not None and time.monotonic() >= until:
+                            raise ScopeTimeout(f"{header['op']} was not sent: its deadline of {total_s:.3g} s "
+                                               "passed first")
+                        # sending, too, keeps to the deadline
+                        self._sock.settimeout(self._socket_timeout() if until is None else
+                                              max(0.001, min(self._socket_timeout(), until - time.monotonic())))
                         if before_send is not None:
                             before_send(header)
                         send_msg(self._sock, header, payload)
@@ -267,7 +272,11 @@ class RemoteTransport:
                             between_frames = True
                             while True:
                                 interrupts.deliver()
-                                if select.select([self._sock], [], [], _POLL_S)[0]:
+                                wait = _POLL_S       # no longer than what is left of either deadline
+                                for t in (deadline, until):
+                                    if t is not None:
+                                        wait = min(wait, max(0.0, t - time.monotonic()))
+                                if select.select([self._sock], [], [], wait)[0]:
                                     break
                                 if deadline is not None and time.monotonic() >= deadline:
                                     raise socket.timeout("timed out")

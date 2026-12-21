@@ -148,6 +148,7 @@ class ApplyResult:
     output: OutputView
     duplicate: bool = False
     moved: tuple[int, int] | None = None
+    view: EngineStatus | None = None    # the whole view `output` was taken in (in order by its `seq`)
 
 
 @dataclass(frozen=True)
@@ -651,9 +652,10 @@ class OutputEngine:
 
     def submit_apply(self, session: str, auth: Auth | None, channel: str, *, volts: float | None = None,
                      amps: float | None = None, on: bool | None = None, op_id: str | None = None,
-                     renew: bool = False) -> Future:
+                     renew: bool = False, deadline: float | None = None) -> Future:
         """Change a supply output's settings and switch it, in an order that is safe while it is live. With
-        `on=False` the OFF goes ahead whatever becomes of the settings (refused ones are raised afterwards)."""
+        `on=False` the OFF goes ahead whatever becomes of the settings (refused ones are raised afterwards).
+        `deadline` (`time.perf_counter()`): after it, nothing but the OFF goes out for it."""
         if self.profile.kind != "supply":
             raise DsoError(f"{self.profile.name} is not a power supply")
         ch = str(channel).strip()
@@ -673,7 +675,7 @@ class OutputEngine:
         signature = ("apply", ch, volts, amps, on)
         return self._submit_change(session, auth, ch, on, v is not None or a is not None, refused, op_id, renew,
                                    signature, lambda j, go: self._run_apply(j, ch, v if go else None,
-                                                                            a if go else None, on))
+                                                                            a if go else None, on), deadline)
 
     def apply(self, session: str, auth: Auth | None, channel: str, *, timeout: float | None = 120.0,
               **kw: Any) -> ApplyResult:
@@ -681,7 +683,7 @@ class OutputEngine:
 
     def submit_apply_load(self, session: str, auth: Auth | None, *, mode: str | None = None,
                           level: float | None = None, on: bool | None = None, expected_mode: str | None = None,
-                          op_id: str | None = None, renew: bool = False) -> Future:
+                          op_id: str | None = None, renew: bool = False, deadline: float | None = None) -> Future:
         """Change a load's mode and level and switch its input, in an order that is safe while it is live."""
         if self.profile.kind != "load":
             raise DsoError(f"{self.profile.name} is not an electronic load")
@@ -706,7 +708,8 @@ class OutputEngine:
 
         def run(j: _Job, go: bool) -> ApplyResult:
             return self._run_apply_load(j, canon if go else None, level if go else None, on, expected)
-        return self._submit_change(session, auth, LOAD_INPUT, on, settings, refused, op_id, renew, signature, run)
+        return self._submit_change(session, auth, LOAD_INPUT, on, settings, refused, op_id, renew, signature, run,
+                                   deadline)
 
     def apply_load(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0,
                    **kw: Any) -> ApplyResult:
@@ -714,7 +717,7 @@ class OutputEngine:
 
     def _submit_change(self, session: str, auth: Auth | None, ch: str, on: bool | None, settings: bool,
                        refused: Exception | None, op_id: str | None, renew: bool, signature: tuple,
-                       run: Callable[[_Job, bool], ApplyResult]) -> Future:
+                       run: Callable[[_Job, bool], ApplyResult], deadline: float | None = None) -> Future:
         """Admit one change. An OFF is admitted for anybody, at once, and is not held up by its settings: if
         those are refused (invalid, or this session may not change the instrument), the OFF still goes out and
         the refusal is raised once it is done."""
@@ -745,7 +748,8 @@ class OutputEngine:
             else:
                 self._admit(session, auth, renew=renew)
                 go, job_auth, priority, moved = True, Auth(session, self._epoch), NORMAL, None
-            job = _Job(priority, "apply", lambda j: run(j, go), None, session, job_auth, moved=moved)
+            job = _Job(priority, "apply", lambda j: run(j, go), None, session, job_auth, moved=moved,
+                       deadline=deadline)
             future = self._submit(job)
             if refused is not None:
                 future = self._then_raise(future, refused)
@@ -851,7 +855,8 @@ class OutputEngine:
         return self.request_safe_state(session, request_id=request_id).result(timeout)
 
     def acknowledge_off(self, session: str, channel: str, *, generation: int | None = None,
-                        expected_incarnation: str | None = None, timeout: float | None = 60.0) -> None:
+                        expected_incarnation: str | None = None, timeout: float | None = 60.0,
+                        deadline: float | None = None) -> None:
         """A person's word that an output is off, after OFF was sent to it, where only a person can tell: it
         cannot report itself, or its report contradicted an ON. Its state stays unknown until it is read again;
         what changes is that nobody answers for it any more. `generation`: of the OFF the person looked at
@@ -871,6 +876,9 @@ class OutputEngine:
         def run(job: _Job) -> None:
             with self._lock:
                 o = self._outputs[ch]
+                if deadline is not None and time.perf_counter() >= deadline:
+                    raise ScopeTimeout(f"{self.instrument_id} {ch}: its time ran out before it was confirmed: "
+                                       "nothing was changed")
                 if generation is not None and generation != o.off_gen:
                     raise StaleDecision(f"{self.instrument_id} {ch}: another OFF was asked for since you looked "
                                         f"({self._last_change}): look at it again")
@@ -1037,8 +1045,8 @@ class OutputEngine:
             raise ScopeTimeout(f"{self.instrument_id}: the settings were not saved within {timeout:g} s; no "
                                "preserved() block was opened") from None
 
-    def finish_preserve(self, session: str, handle: str, *, normal: bool,
-                        timeout: float | None = 120.0) -> PreserveReport:
+    def finish_preserve(self, session: str, handle: str, *, normal: bool, timeout: float | None = 120.0,
+                        deadline: float | None = None) -> PreserveReport:
         """Restore the snapshot: OFF everywhere it matters, every setting back and verified, and only then (after
         a `normal` end) ON again for what was on. A stale snapshot writes nothing."""
         with self._lock:
@@ -1049,7 +1057,7 @@ class OutputEngine:
             stale = self._stale_why(snap)
             if stale is None:
                 job = _Job(NORMAL, "finish_preserve", lambda j: self._run_finish_preserve(j, snap, normal), None,
-                           session, Auth(session, self._epoch))
+                           session, Auth(session, self._epoch), deadline=deadline)
                 future = self._submit(job)
         if stale is not None:
             off = self._wait(self._submit_preserve_cleanup(snap), timeout, off=True)
@@ -1657,8 +1665,8 @@ class OutputEngine:
 
     def _result(self, job: _Job, ch: str) -> ApplyResult:
         with self._lock:
-            view = self._output_view(self._outputs[ch], self.link.generation, self.link.is_open)
-            return ApplyResult(ch, Auth(job.session, self._epoch), view, moved=job.moved)
+            view = self.view()
+            return ApplyResult(ch, Auth(job.session, view.epoch), view.output(ch), moved=job.moved, view=view)
 
     def _run_apply(self, job: _Job, ch: str, v: float | None, a: float | None, on: bool | None) -> ApplyResult:
         self._ensure_link()

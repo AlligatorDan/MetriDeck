@@ -337,3 +337,16 @@ block between it and the write.
   first and decided in memory under the same record lock, with nothing written between: the record and the
   memory agree without a repair write, and a Safe State meanwhile wins. Tests:
   `tests/outputs/test_send_gate.py`.
+- Batch 2 (wire and service): `protected_outputs/3`. Every request says when it was decided (`decided_at`)
+  and until when it is waited for (`deadline_at`, both the program's `perf_counter()`, and `expires_in` from
+  when it went out); the service takes the earlier deadline (the absolute one only when `decided_at` shows the
+  same computer's clock), so the way to the service counts. A change, an Override, `preserved()`, a rearm or a
+  confirmation without valid timing is refused, and one whose time ran out before it arrived is refused before
+  anything is done; the deadline goes with the job to `_may_send`, and to the confirmation's own job. An OFF
+  goes out whatever its timing fields say (refused afterwards). Each change's result carries the whole view it
+  was taken in (`ApplyResult.view`), and clients take it only in `seq` order, so a late Safe State answer or a
+  repeated request's first answer never replaces a newer view; `with_output` is gone. A `generation` given
+  without its `incarnation` is refused by the client and the local backend. The transport waits in slices no
+  longer than what is left of the deadline, and sends within it. A Safe State answer with an unprintable time
+  is a failed answer, not an exception. Tests: the review 4 tests in `tests/service/test_protected_outputs.py`
+  and `tests/outputs/test_send_gate.py`.

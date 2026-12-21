@@ -10,7 +10,9 @@ from typing import Any
 from ..drivers.protocols import SafeStateResult
 from .engine import ApplyResult, Auth, EngineStatus, OutputView, OverrideResult, PreserveReport, StopResult
 
-PROTECTED_VERSION = 2       # 2: decisions carry their age, incarnation and OFF generation (review of 2026-12-20)
+PROTECTED_VERSION = 3       # 2: decisions carry their age, incarnation and OFF generation (review of 2026-12-20);
+                            # 3: every change says when it was decided and until when it is waited for, and its
+                            # result comes with the view it was taken in (review of 2026-12-21)
 CAPABILITY = f"protected_outputs/{PROTECTED_VERSION}"
 
 
@@ -54,7 +56,8 @@ def status_from(d: dict) -> EngineStatus:
 def apply_from(d: dict) -> ApplyResult:
     moved = d.get("moved")
     return ApplyResult(str(d["channel"]), auth_from(d["auth"]), output_from(d["output"]),
-                       bool(d.get("duplicate", False)), None if not moved else (int(moved[0]), int(moved[1])))
+                       bool(d.get("duplicate", False)), None if not moved else (int(moved[0]), int(moved[1])),
+                       status_from(d["view"]))
 
 
 def preserve_from(d: dict) -> PreserveReport:
@@ -65,14 +68,6 @@ def override_from(d: dict) -> OverrideResult:
     return OverrideResult(str(d["revoked"]), results_from(d["results"]), auth_from(d["auth"]),
                           d.get("granted") is True, tuple(str(c) for c in d.get("open") or ()),
                           str(d.get("why") or ""))
-
-
-def with_output(view: EngineStatus, output: OutputView) -> EngineStatus:
-    """`view` with what is known now of one output (from a change's result)."""
-    if not any(o.channel == output.channel for o in view.outputs):
-        return view
-    return dataclasses.replace(view, outputs=tuple(output if o.channel == output.channel else o
-                                                   for o in view.outputs))
 
 
 def _finite_time(at: int | float) -> bool:
@@ -98,7 +93,7 @@ def checked_stop_from(d: Any, expected: list[str], request_id: str | None = None
         elif not isinstance(by, str) or isinstance(at, bool) or not isinstance(at, (int, float)):
             why = "it does not say who asked for it, or when"
         elif not _finite_time(at):
-            why = f"its time is {at!r}"
+            why = "its time is not a usable number"
         elif not isinstance(d.get("duplicate", False), bool) or not isinstance(d.get("record_error", ""), str):
             why = "it is malformed"
         elif request_id is not None and rid != request_id:
