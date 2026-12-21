@@ -289,11 +289,17 @@ class InstrumentSlot:
             self._sessions -= 1
             self._control.notify_all()
 
-    def close_engine(self) -> None:
+    def close_engine(self) -> bool:
         """Stop the engine (after what it is doing). Outputs stay as they are; what somebody still answers for
         stays on record for the next engine at this endpoint."""
         if self.engine is not None:
-            self.engine.close()
+            for _ in range(6):
+                if self.engine.close():
+                    return True
+                log.warning("%s: its output engine is still finishing a request", self.config.id)
+            log.error("%s: its output engine has not stopped; no other is started for it", self.config.id)
+            return False
+        return True
 
     def close_when_free(self) -> bool:
         """For a retired slot: wait for its holder to let go, then close the link for good (nobody can become
@@ -308,7 +314,8 @@ class InstrumentSlot:
                     self._control.wait(1.0)
                 if self.stopping:
                     return False
-            self.close_engine()
+            if not self.close_engine():
+                return False        # never two engines for one instrument
         with self._in_use:
             self._gone = True
         self.close()

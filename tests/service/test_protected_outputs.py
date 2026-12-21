@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 
 import pytest
@@ -160,6 +161,7 @@ def test_safe_state_latches_until_rearmed_by_revision(rig):
         with pytest.raises(StaleDecision):
             b.rearm(stop.revision + 1)
         b.rearm(stop.revision)
+        b.acknowledge_off("CH3")
         b.apply("CH1", on=True)
         assert rig.sim.is_on("CH1")
         with pytest.raises(ControlEnded):
@@ -449,3 +451,81 @@ def test_a_restarted_service_keeps_the_safe_state_latch(make_service, tmp_path):
         assert rig.sim.is_on(LOAD_INPUT)
     finally:
         d.close()
+
+
+def test_an_urgent_connection_needs_the_key_its_session_was_given(rig):
+    c = rig.client()
+    try:
+        s = connect(rig.endpoint)
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=1,
+                                        pid=os.getpid(), urgent_for=c.session, urgent_key="guessed"))
+        assert not reply["ok"] and "no open session" in reply["message"]
+        s.close()
+    finally:
+        c.close()
+
+
+def test_the_urgent_connection_does_a_safe_state_and_nothing_else(rig):
+    c = rig.client()
+    try:
+        with pytest.raises(DsoError, match="Safe State only"):
+            c._call("out_apply", urgent=True, channel="CH1", on=True, epoch="now")
+        assert not rig.sim.is_on("CH1")
+        c._call("out_view", urgent=True)
+    finally:
+        c.close()
+
+
+def test_safe_state_goes_through_after_the_urgent_connection_was_lost(rig):
+    c = rig.client()
+    try:
+        c.apply("CH1", on=True)
+        c._urgent.abort()                       # only the urgent connection is cut
+        stop = c.safe_state()
+        assert {r.channel: r.outcome for r in stop.results}["CH1"] == "confirmed" and not rig.sim.is_on("CH1")
+        assert not c.lost
+    finally:
+        c.close()
+
+
+def test_a_call_that_waited_behind_another_is_stale_if_somebody_switched_off_meanwhile(rig):
+    a, b = rig.client("A"), rig.client("B")
+    try:
+        a.apply("CH2", on=True)                 # A controls it
+        out: list = []
+        with a._normal:                         # another request of A's is on the main connection
+            t = threading.Thread(target=lambda: out.append(_catch(lambda: a.apply("CH1", on=True, auth="now"))))
+            t.start()
+            threading.Event().wait(0.2)         # A's ON is decided and waiting
+            b.apply("CH2", on=False)            # meanwhile, B switches off
+        t.join(10)
+        assert isinstance(out[0], (StaleDecision, ControlEnded)) and not rig.sim.is_on("CH1")
+    finally:
+        a.close()
+        b.close()
+
+
+def _catch(fn):
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001
+        return exc
+
+
+def test_stopping_the_service_switches_off_even_while_a_request_is_on_the_instrument(rig):
+    c = rig.client()
+    c.apply("CH1", on=True)
+    stall = threading.Event()
+
+    def slow(cmd, _conn):
+        if cmd.startswith("MEASure") and rig.sim.hook is slow:
+            rig.sim.hook = None
+            stall.set()
+            threading.Event().wait(3.0)         # longer than the service waits for a connection's thread
+    rig.sim.hook = slow
+    worker = threading.Thread(target=lambda: _catch(c.status), daemon=True)
+    worker.start()
+    assert stall.wait(5)
+    rig.service.stop()
+    assert not rig.sim.is_on("CH1")
+    worker.join(10)

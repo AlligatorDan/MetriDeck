@@ -6,15 +6,17 @@ long request on the first one never holds it up."""
 from __future__ import annotations
 
 import secrets
+import threading
+import time
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
-from ..errors import DsoError
+from ..errors import DsoError, ServiceGone
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
-from .wire import (CAPABILITY, apply_from, auth_from, override_from, preserve_from, results_from, status_from,
-                   stop_from)
+from .wire import (CAPABILITY, apply_from, auth_from, checked_stop_from, override_from, preserve_from,
+                   results_from, status_from)
 
 
 def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeout_ms: int,
@@ -34,9 +36,13 @@ NOW = "now"
 
 
 class OutputClient:
-    def __init__(self, remote: RemoteTransport, urgent: RemoteTransport, instrument_id: str) -> None:
+    def __init__(self, remote: RemoteTransport, urgent: RemoteTransport, instrument_id: str,
+                 reopen_urgent: Any = None) -> None:
         self._remote = remote
         self._urgent = urgent
+        self._reopen_urgent = reopen_urgent
+        self._normal = threading.Lock()         # one request at a time on the main connection: how long it waited
+        self._urgent_lock = threading.Lock()
         self.instrument_id = instrument_id
         hello = remote.hello_reply
         self.features = list(remote.features)
@@ -54,25 +60,35 @@ class OutputClient:
         """`keep_outputs_on`: if this program ends without closing, what it switched on stays on."""
         remote = _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
                        keep_outputs_on=keep_outputs_on, expect=expect, extra={})
+        hello = remote.hello_reply
+
+        def urgent() -> RemoteTransport:
+            return _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
+                         keep_outputs_on=keep_outputs_on, expect=expect,
+                         extra={"urgent_for": hello["session"], "urgent_key": hello.get("urgent_key")})
         try:
-            urgent = _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
-                           keep_outputs_on=keep_outputs_on, expect=expect,
-                           extra={"urgent_for": remote.hello_reply["session"]})
+            first = urgent()
         except BaseException:
             remote.abort()
             raise
-        return cls(remote, urgent, instrument_id)
+        return cls(remote, first, instrument_id, reopen_urgent=urgent)
 
     # ---- requests -------------------------------------------------------------------------------------
     def _call(self, op: str, *, urgent: bool = False, **fields: Any) -> dict:
-        remote = self._urgent if urgent else self._remote
-        try:
-            reply, _ = remote._request({"op": op, **fields}, waits=True)
-        except DsoError as exc:
-            if getattr(exc, "value_error", False):
-                raise ValueError(str(exc)) from None
-            raise
-        return reply
+        """A decision `"now"` says how long it waited here behind another request: anything that changed
+        meanwhile makes it stale."""
+        decided = time.monotonic()
+        with self._urgent_lock if urgent else self._normal:
+            if fields.get("epoch") == NOW:
+                fields["decided_ago"] = time.monotonic() - decided
+            remote = self._urgent if urgent else self._remote
+            try:
+                reply, _ = remote._request({"op": op, **fields}, waits=True)
+            except DsoError as exc:
+                if getattr(exc, "value_error", False):
+                    raise ValueError(str(exc)) from None
+                raise
+            return reply
 
     def _seen(self, view: EngineStatus) -> EngineStatus:
         self.last_view = view
@@ -116,9 +132,29 @@ class OutputClient:
         return result
 
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
-        """Every output off now, whoever controls it; then nothing changes until somebody rearms it."""
+        """Every output off now, whoever controls it; then nothing changes until somebody rearms it. On the
+        urgent connection; if that is gone, on a new one for this session, and last on the main one (the same
+        request id each time: it is done once)."""
         rid = request_id or secrets.token_hex(8)
-        return stop_from(self._call("out_safe_state", urgent=True, request_id=rid)["result"])
+        expected = [o.channel for o in self.last_view.outputs]
+        try:
+            reply = self._call("out_safe_state", urgent=True, request_id=rid)
+        except ServiceGone as first:
+            reply = None
+            if self._reopen_urgent is not None:
+                try:
+                    with self._urgent_lock:
+                        self._urgent.abort()
+                        self._urgent = self._reopen_urgent()
+                    reply = self._call("out_safe_state", urgent=True, request_id=rid)
+                except DsoError:
+                    reply = None
+            if reply is None:
+                try:
+                    reply = self._call("out_safe_state", request_id=rid)
+                except ServiceGone:
+                    raise first from None
+        return checked_stop_from(reply["result"], expected)
 
     def release(self) -> bool:
         """Give up control, staying connected. False: something this session switched on may be on."""
@@ -139,13 +175,17 @@ class OutputClient:
         """Say, as a person who has looked, that an output which cannot report itself is off (OFF was sent)."""
         self._call("out_acknowledge_off", channel=channel)
 
-    def rearm(self, revision: int) -> Auth:
-        self.auth = auth_from(self._call("out_rearm", revision=int(revision))["auth"])
+    def rearm(self, revision: int, *, incarnation: str | None = None) -> Auth:
+        """`incarnation`: of the engine the Safe State `revision` was seen on (refused if it was restarted)."""
+        self.auth = auth_from(self._call("out_rearm", revision=int(revision),
+                                         expected_incarnation=incarnation)["auth"])
         return self.auth
 
-    def override(self, *, expected_controller: str, expected_epoch: int) -> OverrideResult:
+    def override(self, *, expected_controller: str, expected_epoch: int,
+                 incarnation: str | None = None) -> OverrideResult:
         result = override_from(self._call("out_override", expected_controller=expected_controller,
-                                          expected_epoch=int(expected_epoch))["result"])
+                                          expected_epoch=int(expected_epoch),
+                                          expected_incarnation=incarnation)["result"])
         self.auth = result.auth
         return result
 

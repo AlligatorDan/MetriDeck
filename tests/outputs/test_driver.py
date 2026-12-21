@@ -47,6 +47,7 @@ def test_safe_state_latches_until_rearmed():
         with pytest.raises(SafeStateLatched):
             psu.set_output("CH1", True)
         psu.rearm()                             # the deliberate decision to go on
+        psu.acknowledge_off("CH3")              # and a person's word for the output that cannot report
         psu.set_output("CH1", True)
         assert psu.sim.is_on("CH1")
 

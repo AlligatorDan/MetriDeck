@@ -32,13 +32,14 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from ..drivers.protocols import SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT
-from ..errors import (ControlDenied, ControlEnded, DsoError, InstrumentMismatch, Interrupted, ProtocolError,
-                      SafeStateLatched, StaleDecision, UncertainExecution, VerificationFailed)
+from ..errors import (ControlDenied, ControlEnded, DsoError, InstrumentMismatch, Interrupted, NotInControl,
+                      ProtocolError, SafeStateLatched, StaleDecision, UncertainExecution, VerificationFailed)
 from .link import LinkLost, ProtectedLink
 from .profile import ProtectedProfile
 
@@ -145,9 +146,14 @@ class PreserveReport:
 
 @dataclass(frozen=True)
 class OverrideResult:
+    """`granted`: control was handed over, once everything the other program answered for was confirmed off.
+    Otherwise `open` names what is still answered for (a failed OFF, or one that needs a person's word)."""
+
     revoked: str
     results: tuple[SafeStateResult, ...]
     auth: Auth
+    granted: bool = True
+    open: tuple[str, ...] = ()
 
 
 # ---- the engine's own records ----------------------------------------------------------------------------
@@ -159,8 +165,9 @@ class _Session:
     keep_outputs_on: bool
     alive: bool = True
     ended_why: str | None = None        # why it lost control: refused until it deliberately goes on
-    results: OrderedDict = field(default_factory=OrderedDict)    # op id -> Future
+    results: OrderedDict = field(default_factory=OrderedDict)    # op id -> (request, Future)
     snapshot: Any = None
+    key: str = field(default_factory=lambda: secrets.token_hex(16))     # never published
 
 
 @dataclass
@@ -256,6 +263,8 @@ class OutputEngine:
         self._last_stop: StopResult | None = None
         self._controller: str | None = None
         self._blocked: str | None = None
+        self._stopping: str | None = None   # the service is stopping: nothing more is admitted
+        self._invalidated_real = 0.0        # time.monotonic() of the last change of epoch, for decision ages
         self._error: str | None = None
         self._disruptions = 0               # foreign OFFs, Safe States and changes of control: stale snapshots
         self._disruption_why = ""
@@ -299,19 +308,28 @@ class OutputEngine:
         self._publish()
         return True
 
-    def session_alive(self, session: str, *, pid: int) -> bool:
+    def session_alive(self, session: str, *, pid: int, key: str) -> bool:
+        """For a second connection of a session: only with the key its first one was given."""
         with self._lock:
             s = self._sessions.get(session)
-            return s is not None and s.alive and s.pid == int(pid)
+            return (s is not None and s.alive and s.pid == int(pid)
+                    and secrets.compare_digest(s.key.encode(), str(key).encode()))
+
+    def session_key(self, session: str) -> str:
+        with self._lock:
+            return self._session(session).key
 
     def session_name(self, session: str) -> str:
         with self._lock:
             s = self._sessions.get(session)
             return s.name if s is not None else session
 
-    def auth(self, session: str) -> Auth:
-        """The authorization for a decision taken now, on what is known now."""
+    def auth(self, session: str, *, decided_ago: float = 0.0) -> Auth:
+        """The authorization for a decision taken now, on what is known now. `decided_ago` (seconds): the
+        decision was taken that long ago and waited to get here; if anything changed meanwhile, it is stale."""
         with self._lock:
+            if decided_ago > 0 and time.monotonic() - decided_ago <= self._invalidated_real:
+                return Auth(session, self._epoch - 1)
             return Auth(session, self._epoch)
 
     def view(self, error: str | None = None) -> EngineStatus:
@@ -375,6 +393,7 @@ class OutputEngine:
     def _invalidate(self, why: str) -> None:
         self._epoch += 1
         self._last_change = why
+        self._invalidated_real = time.monotonic()
 
     def _disrupt(self, why: str) -> None:
         self._disruptions += 1
@@ -405,6 +424,14 @@ class OutputEngine:
             s.ended_why = None
         if self._blocked:
             raise ControlDenied(f"{self.instrument_id}: {self._blocked}")
+        if self._stopping is not None:
+            raise ControlDenied(f"{self.instrument_id}: {self._stopping}")
+        for o in self._outputs.values():
+            if o.responsible is None and o.needs_off:
+                how = ("it cannot report itself: once you have looked, confirm it is off (Confirm OFF in the "
+                       f"panel, metrideck psu confirm-off --ch {o.channel}, or acknowledge_off(\"{o.channel}\"))"
+                       if not o.reportable else "switch it off first")
+                raise ControlDenied(f"{self.instrument_id}: OFF was sent to {o.channel} and is not confirmed: {how}")
         if self._controller not in (None, session):
             raise ControlDenied(f"{self.instrument_id} is controlled by {self._who(self._controller)}. Until that "
                                 "program closes it, others can read it and switch it off, but not change it.")
@@ -424,13 +451,18 @@ class OutputEngine:
         self._queue.put((job.priority, next(self._seq), job))
         return job.future
 
-    def _dedupe(self, session: str, op_id: str | None) -> Future | None:
+    def _dedupe(self, session: str, op_id: str | None, signature: tuple) -> Future | None:
+        """The same request again (a resend after a lost reply): its first result. The same id for a different
+        request is an error."""
         if op_id is None:
             return None
         s = self._session(session)
-        old = s.results.get(op_id)
-        if old is None:
+        entry = s.results.get(op_id)
+        if entry is None:
             return None
+        first, old = entry
+        if first != signature:
+            raise DsoError(f"{self.instrument_id}: operation id {op_id!r} was already used for another request")
         if not old.done():
             return old
         dup: Future = Future()
@@ -441,11 +473,11 @@ class OutputEngine:
             dup.set_result(replace(old.result(), duplicate=True))
         return dup
 
-    def _remember(self, session: str, op_id: str | None, future: Future) -> None:
+    def _remember(self, session: str, op_id: str | None, signature: tuple, future: Future) -> None:
         if op_id is None:
             return
         results = self._sessions[session].results
-        results[op_id] = future
+        results[op_id] = (signature, future)
         while len(results) > _RESULTS_KEPT:
             results.popitem(last=False)
 
@@ -485,45 +517,32 @@ class OutputEngine:
     def submit_apply(self, session: str, auth: Auth | None, channel: str, *, volts: float | None = None,
                      amps: float | None = None, on: bool | None = None, op_id: str | None = None,
                      renew: bool = False) -> Future:
-        """Change a supply output's settings and switch it, in an order that is safe while it is live."""
+        """Change a supply output's settings and switch it, in an order that is safe while it is live. With
+        `on=False` the OFF goes ahead whatever becomes of the settings (refused ones are raised afterwards)."""
         if self.profile.kind != "supply":
             raise DsoError(f"{self.profile.name} is not a power supply")
         ch = str(channel).strip()
         if ch not in self._outputs:
             raise ValueError(f"unknown channel {ch!r} for {self.profile.name} (valid: {', '.join(self._outputs)})")
-        if (volts is not None or amps is not None) and ch not in self.profile.settable:
-            raise ValueError(f"{ch} of {self.profile.name} can be switched, but not set")
-        v = None if volts is None else _finite(f"{ch} voltage", volts, self.profile.limit(ch, "v_max"), "V")
-        a = None if amps is None else _finite(f"{ch} current", amps, self.profile.limit(ch, "i_max"), "A")
-        settings = v is not None or a is not None
-        with self._lock:
-            dup = self._dedupe(session, op_id)
-            if dup is not None:
-                return dup
-            s = self._session(session)
-            if on is False:
-                if settings:
-                    self._admit(session, auth, renew=renew)
-                why = f"{s.name} switched {ch} off"
-                self._invalidate(why)
-                if self._controller != session:
-                    self._revoke(why)
-                elif self._snapshot is not None and self._snapshot.session == session:
-                    self._snapshot.switched_off.add(ch)
-                job_auth = Auth(session, self._epoch) if settings else None
-                priority = OFF
-            else:
-                self._admit(session, auth, renew=renew)
-                job_auth, priority = Auth(session, self._epoch), NORMAL
-            job = _Job(priority, "apply", lambda j: self._run_apply(j, ch, v, a, on), Future(), session, job_auth)
-            self._remember(session, op_id, job.future)
-            future = self._submit(job)
-        self._publish()
-        return future
+        refused: Exception | None = None
+        v = a = None
+        try:
+            if (volts is not None or amps is not None) and ch not in self.profile.settable:
+                raise ValueError(f"{ch} of {self.profile.name} can be switched, but not set")
+            v = None if volts is None else _finite(f"{ch} voltage", volts, self.profile.limit(ch, "v_max"), "V")
+            a = None if amps is None else _finite(f"{ch} current", amps, self.profile.limit(ch, "i_max"), "A")
+        except ValueError as exc:
+            if on is not False:
+                raise
+            refused, v, a = exc, None, None
+        signature = ("apply", ch, volts, amps, on)
+        return self._submit_change(session, auth, ch, on, v is not None or a is not None, refused, op_id, renew,
+                                   signature, lambda j, go: self._run_apply(j, ch, v if go else None,
+                                                                            a if go else None, on))
 
     def apply(self, session: str, auth: Auth | None, channel: str, *, timeout: float | None = 120.0,
               **kw: Any) -> ApplyResult:
-        return self.submit_apply(session, auth, channel, **kw).result(timeout)
+        return self._wait(self.submit_apply(session, auth, channel, **kw), timeout)
 
     def submit_apply_load(self, session: str, auth: Auth | None, *, mode: str | None = None,
                           level: float | None = None, on: bool | None = None, expected_mode: str | None = None,
@@ -531,45 +550,98 @@ class OutputEngine:
         """Change a load's mode and level and switch its input, in an order that is safe while it is live."""
         if self.profile.kind != "load":
             raise DsoError(f"{self.profile.name} is not an electronic load")
-        canon = None if mode is None else self.profile.known_mode(mode)
-        expected = None if expected_mode is None else self.profile.known_mode(expected_mode)
-        if level is not None and canon is not None:
-            _finite(f"{canon} level", level, self.profile.limit(canon, "max"), "")
-        settings = mode is not None or level is not None
+        refused: Exception | None = None
+        canon = expected = None
+        try:
+            canon = None if mode is None else self.profile.known_mode(mode)
+            expected = None if expected_mode is None else self.profile.known_mode(expected_mode)
+            if level is not None and canon is not None:
+                _finite(f"{canon} level", level, self.profile.limit(canon, "max"), "")
+        except ValueError as exc:
+            if on is not False:
+                raise
+            refused = exc
+        settings = (mode is not None or level is not None) and refused is None
+        signature = ("apply_load", mode, level, on, expected_mode)
+
+        def run(j: _Job, go: bool) -> ApplyResult:
+            return self._run_apply_load(j, canon if go else None, level if go else None, on, expected)
+        return self._submit_change(session, auth, LOAD_INPUT, on, settings, refused, op_id, renew, signature, run)
+
+    def apply_load(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0,
+                   **kw: Any) -> ApplyResult:
+        return self._wait(self.submit_apply_load(session, auth, **kw), timeout)
+
+    def _submit_change(self, session: str, auth: Auth | None, ch: str, on: bool | None, settings: bool,
+                       refused: Exception | None, op_id: str | None, renew: bool, signature: tuple,
+                       run: Callable[[_Job, bool], ApplyResult]) -> Future:
+        """Admit one change. An OFF is admitted for anybody, at once, and is not held up by its settings: if
+        those are refused (invalid, or this session may not change the instrument), the OFF still goes out and
+        the refusal is raised once it is done."""
         with self._lock:
-            dup = self._dedupe(session, op_id)
+            dup = self._dedupe(session, op_id, signature)
             if dup is not None:
                 return dup
             s = self._session(session)
             if on is False:
-                if settings:
-                    self._admit(session, auth, renew=renew)
-                why = f"{s.name} switched the input off"
+                if settings and refused is None:
+                    try:
+                        self._admit(session, auth, renew=renew)
+                    except NotInControl as exc:
+                        refused = exc
+                go = settings and refused is None
+                what = "the input" if ch == LOAD_INPUT else ch
+                why = f"{s.name} switched {what} off"
                 self._invalidate(why)
                 if self._controller != session:
                     self._revoke(why)
                 elif self._snapshot is not None and self._snapshot.session == session:
-                    self._snapshot.switched_off.add(LOAD_INPUT)
-                job_auth = Auth(session, self._epoch) if settings else None
+                    self._snapshot.switched_off.add(ch)
+                self._outputs[ch].needs_off = True      # from now on: an OFF that never gets out is still owed
+                job_auth = Auth(session, self._epoch) if go else None
                 priority = OFF
             else:
                 self._admit(session, auth, renew=renew)
-                job_auth, priority = Auth(session, self._epoch), NORMAL
-            job = _Job(priority, "apply", lambda j: self._run_apply_load(j, canon, level, on, expected), Future(),
-                       session, job_auth)
-            self._remember(session, op_id, job.future)
+                go, job_auth, priority = True, Auth(session, self._epoch), NORMAL
+            job = _Job(priority, "apply", lambda j: run(j, go), Future(), session, job_auth)
             future = self._submit(job)
+            if refused is not None:
+                future = self._then_raise(future, refused)
+            self._remember(session, op_id, signature, future)
         self._publish()
         return future
 
-    def apply_load(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0,
-                   **kw: Any) -> ApplyResult:
-        return self.submit_apply_load(session, auth, **kw).result(timeout)
+    @staticmethod
+    def _then_raise(future: Future, refused: Exception) -> Future:
+        """The OFF's own outcome first (a failed OFF matters more); else the refusal of the settings."""
+        out: Future = Future()
+
+        def done(f: Future) -> None:
+            exc = f.exception()
+            if exc is not None:
+                out.set_exception(exc)
+                return
+            err = type(refused)(f"{refused} (it was switched off; nothing else was changed)")
+            err.__cause__ = refused
+            out.set_exception(err)
+        future.add_done_callback(done)
+        return out
+
+    def _wait(self, future: Future, timeout: float | None) -> Any:
+        """A change not done within `timeout` is taken back if it has not started; once it has, it is not
+        known whether it took effect."""
+        try:
+            return future.result(timeout)
+        except (TimeoutError, FutureTimeout):
+            if future.cancel():
+                raise TimeoutError(f"{self.instrument_id}: not done within {timeout:g} s; nothing was sent") from None
+            raise UncertainExecution(f"{self.instrument_id}: not done within {timeout:g} s; it is still under way, "
+                                     "and may take effect") from None
 
     def request_safe_state(self, session: str, *, request_id: str | None = None) -> Future:
         """Admit a Safe State now (any session may) and return its future: `StopResult`."""
         with self._lock:
-            dup = self._dedupe(session, request_id)
+            dup = self._dedupe(session, request_id, ("safe_state",))
             if dup is not None:
                 return dup
             why = f"{self._sessions[session].name if session in self._sessions else session} asked for a Safe State"
@@ -586,7 +658,7 @@ class OutputEngine:
         self._revoke(why)               # (counts as a disruption even with nobody in control)
         job = _Job(URGENT, "safe_state", lambda j: self._run_safe_state(j, why, request_id), Future(), session)
         if session is not None:
-            self._remember(session, request_id, job.future)
+            self._remember(session, request_id, ("safe_state",), job.future)
         return self._submit(job)
 
     def _latch_record_locked(self) -> dict | None:
@@ -662,11 +734,17 @@ class OutputEngine:
 
     def end_session(self, session: str, *, clean: bool, timeout: float | None = 120.0) -> list[SafeStateResult]:
         """The session ends. `clean`: on purpose, so what it left on stays on (but a failed OFF is still
-        switched off). Otherwise what it answers for is switched off, unless it opted out."""
+        switched off). Otherwise what it answers for is switched off, unless it opted out. Returns once that is
+        done and on record."""
+        future = self._submit_end(session, clean=clean)
+        self._publish()
+        return [] if future is None else future.result(timeout)
+
+    def _submit_end(self, session: str, *, clean: bool) -> Future | None:
         with self._lock:
             s = self._sessions.get(session)
             if s is None or not s.alive:
-                return []
+                return None
             s.alive = False
             s.snapshot = None
             if self._snapshot is not None and self._snapshot.session == session:
@@ -686,20 +764,44 @@ class OutputEngine:
             if not mine:
                 if not any(o.responsible == session for o in self._outputs.values()):
                     self._sessions.pop(session, None)
-                future = None
+                # what it answered for changed: on record before the end counts as done
+                job = _Job(OFF, "end", lambda j: [], Future(), None)
             else:
                 why = f"the service switched off {', '.join(mine)} for {self._who(session)}"
                 job = _Job(OFF, "cleanup", lambda j: self._run_cleanup(j, session, mine, why), Future(), None)
-                future = self._submit(job)
+            return self._submit(job)
+
+    def stop_admitting(self, why: str) -> None:
+        """The service is stopping: nothing more is switched on or changed (switching off still is)."""
+        with self._lock:
+            self._stopping = why
+            self._invalidate(why)
         self._publish()
-        return [] if future is None else future.result(timeout)
+
+    def end_all_sessions(self, *, timeout: float = 30.0) -> list[str]:
+        """The service is stopping: every session still open ends abnormally (what it answers for is switched
+        off, unless it opted out), and this waits for that. Returns what may still be on."""
+        with self._lock:
+            live = [sid for sid, s in self._sessions.items() if s.alive]
+        futures = [f for f in (self._submit_end(sid, clean=False) for sid in live) if f is not None]
+        deadline = time.monotonic() + timeout
+        for f in futures:
+            try:
+                f.result(max(0.0, deadline - time.monotonic()))
+            except Exception:  # noqa: BLE001 - what is left is reported below and stays on record
+                log.exception("%s: switching off for a session that was still open failed", self.instrument_id)
+        with self._lock:
+            return [o.channel for o in self._outputs.values() if o.responsible is not None and o.answered()
+                    or o.needs_off]
 
     def override(self, session: str, *, expected_controller: str, expected_epoch: int,
-                 timeout: float | None = 120.0) -> OverrideResult:
+                 expected_incarnation: str | None = None, timeout: float | None = 120.0) -> OverrideResult:
         """Take control from exactly `expected_controller`, as seen at `expected_epoch`: what it answers for is
-        switched off first."""
+        switched off first, and control is handed over only once all of it is confirmed off."""
         with self._lock:
             me = self._session(session)
+            if expected_incarnation is not None and expected_incarnation != self.incarnation:
+                raise StaleDecision(f"{self.instrument_id}: the service was restarted since you looked: look again")
             if self._controller != expected_controller or self._epoch != expected_epoch:
                 raise StaleDecision(f"{self.instrument_id} changed since you looked ({self._last_change}): "
                                     "look again")
@@ -707,8 +809,9 @@ class OutputEngine:
             why = f"{me.name} took over {self.instrument_id}"
             self._invalidate(why)
             self._revoke(why)
-            self._controller = session
             mine = [ch for ch, o in self._outputs.items() if o.responsible == expected_controller]
+            for ch in mine:
+                self._outputs[ch].needs_off = True  # owed now, even if the other program ends cleanly meanwhile
             job = _Job(OFF, "override", lambda j: self._run_override(j, session, target.id, mine, why), Future(),
                        session)
             future = self._submit(job)
@@ -755,14 +858,15 @@ class OutputEngine:
             return self._disruption_why
         return None
 
-    def close(self) -> None:
-        """Stop the executor (after what it is doing) and close the link. Outputs stay as they are."""
+    def close(self, timeout: float = 10.0) -> bool:
+        """Stop the executor (after what it is doing) and close the link. Outputs stay as they are. True once
+        the executor has stopped (call again to wait longer)."""
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-        self._queue.put((NORMAL + 1, next(self._seq), None))
-        self._thread.join(10.0)
+            first, self._closed = not self._closed, True
+        if first:
+            self._queue.put((NORMAL + 1, next(self._seq), None))
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
 
     # ---- the executor ---------------------------------------------------------------------------------
     def _executor(self) -> None:
@@ -1212,7 +1316,15 @@ class OutputEngine:
                                    "so there is no safe order to change them in: switch it off first") from exc
                 if v >= v_now:      # the current limit first; if it rises too, the order does not matter
                     steps.reverse()
-                del i_now
+                now_of = {"set_voltage": v_now, "set_current": i_now}
+                first, value = steps[0]
+                if value < now_of[first]:   # the one that must go down: seen to go down before the other rises
+                    got = self._set(job, first, ch, value)
+                    if got >= now_of[first] - 1e-9:
+                        self._doubt_settings(ch)
+                        raise VerificationFailed(f"{self.instrument_id} {ch} {first.removeprefix('set_')} did not go "
+                                                 f"down (still {got:g}), so the other setting was not raised")
+                    steps = steps[1:]
             for name, value in steps:
                 if value is not None:
                     self._set(job, name, ch, value)
@@ -1309,6 +1421,7 @@ class OutputEngine:
         notes: list[str] = []
         p = self.profile
         reenabled: list[str] = []
+        off_done = False
         try:
             self._ensure_link()
             # what is different now
@@ -1341,6 +1454,7 @@ class OutputEngine:
                                                              if p.restorable(ch) else ""))
                 elif result.outcome == "unconfirmed":
                     notes.append(f"{ch} was switched off; it cannot report itself, so it is not switched back on")
+            off_done = True
             self._checkpoint(job)
             # 2: every setting back, and verified
             for ch in now:
@@ -1372,16 +1486,31 @@ class OutputEngine:
                     reenabled.append(ch)
                 except Interrupted:
                     raise
-                except DsoError as exc:
+                except Exception as exc:  # noqa: BLE001 - whatever it was, what went on again goes off
                     errors.append(f"{ch}: {exc}")
                     for back in [*reenabled, ch]:
                         self._switch_off_verified(back)
                     break
-        except Interrupted as exc:
-            errors.append(f"restoring was cut short: {exc}")
-        except (DsoError, ProtocolError) as exc:
-            errors.append(str(exc))
+        except Exception as exc:  # noqa: BLE001 - reported to the block's caller
+            errors.append(f"restoring was cut short: {exc}" if isinstance(exc, Interrupted) else str(exc))
+            if not off_done:
+                errors += self._off_after_failed_restore(snap)
         return PreserveReport(tuple(errors), tuple(notes))
+
+    def _off_after_failed_restore(self, snap: _Snapshot) -> list[str]:
+        """Restoring failed before every output was off: what the block switched on goes off now (a Safe State
+        under way does that itself). Nothing that was on before the block is touched."""
+        if self._urgent_waiting():
+            return []
+        with self._lock:
+            energised = [ch for ch, o in self._outputs.items()
+                         if o.responsible == snap.session and snap.saved[ch]["on"] is not True]
+        out = []
+        for ch in energised:
+            r = self._switch_off_verified(ch)
+            if r.outcome == "failed":
+                out.append(f"{ch}, switched on in the block, may still be ON ({r.detail})")
+        return out
 
     def _within_limits(self, ch: str, settings: dict[str, Any], consequence: str) -> None:
         """Saved settings are written back only within the profile's limits, as any other change is."""
@@ -1525,12 +1654,23 @@ class OutputEngine:
         return results
 
     def _run_override(self, job: _Job, session: str, target: str, channels: list[str], why: str) -> OverrideResult:
-        results = tuple(self._run_cleanup(job, target, channels, why))
+        log.warning("%s: %s", self.instrument_id, why)
+        results = tuple(self._switch_off_verified(ch) for ch in channels)
         with self._lock:
-            if any(r.outcome == "failed" for r in results):
-                self._controller = None
-            name = self._sessions[target].name if target in self._sessions else target
-            return OverrideResult(name, results, Auth(session, self._epoch))
+            open_ = tuple(o.channel for o in self._outputs.values()
+                          if o.responsible == target and o.answered() or o.responsible is None and o.needs_off)
+            me = self._sessions.get(session)
+            granted = not open_ and self._controller is None and me is not None and me.alive and not (
+                self._pending_stops or self._latched)
+            if granted:
+                self._controller = session
+                if me is not None:
+                    me.ended_why = None
+            t = self._sessions.get(target)
+            name = t.name if t is not None else target
+            if t is not None and not t.alive and not any(o.responsible == target for o in self._outputs.values()):
+                self._sessions.pop(target, None)
+            return OverrideResult(name, results, Auth(session, self._epoch), granted, open_)
 
 
 __all__ = ["ApplyResult", "Auth", "EngineStatus", "OutputEngine", "OutputView", "OverrideResult", "PreserveReport",

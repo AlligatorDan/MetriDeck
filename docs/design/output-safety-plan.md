@@ -194,3 +194,21 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   report themselves: an OFF settles them only if sent a window after the last ON; explicit OFF and Safe State
   send it again after waiting (M2). Safe State sends OFF to every output first, then verifies each. Tests:
   `tests/outputs/test_late_effects.py`, plus recovery, preserve, records and service tests.
+- Batch 2 (engine and service): Override switches off what the other program answers for (owed from its
+  admission, so a clean close meanwhile does not drop it) and hands control over only once all of it is
+  confirmed off: `OverrideResult.granted` / `.open` (H3, H4). An OFF nobody answers for that is not confirmed
+  (a failed one, or one to an output that cannot report itself, e.g. CH3 after a Safe State) blocks every
+  change until it is off or a person confirms it (H5). An OFF is owed from its admission (H6) and goes out even
+  when its settings are refused or not the caller's to change; the refusal is raised afterwards (H7). Stopping
+  the service fences changes and ends every open session (switching off what it answers for) while the engines
+  still run, before connection threads are joined (H8). `preserved()` switches off what the block switched on
+  if restoring fails before its first phase, and rolls back phase 3 on any error (H12). A Python decision
+  "now" carries how long it waited behind another request (`decided_ago`): anything that changed meanwhile
+  makes it stale (H1). The urgent connection needs a per-session key (never published) and does Safe State and
+  `out_view` only; a client whose urgent connection is lost opens a new one, then uses the main one (H11, H13).
+  A clean end is on record before it returns (M1). A change that times out before it starts is cancelled, one
+  that has started is `UncertainExecution` (M5). Operation ids are bound to their request; a Safe State answer
+  is decoded strictly (M6). Also: rearm and override can carry the engine incarnation seen; a profile query must
+  be a single query; a live change stops if the setting that must go down does not; a retired slot's engine
+  must have stopped before another is made for that instrument. Tests: `tests/outputs/test_control_and_ends.py`
+  and service tests.

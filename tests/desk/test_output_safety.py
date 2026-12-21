@@ -281,6 +281,11 @@ def test_after_a_safe_state_nothing_goes_on_until_it_is_enabled_again(qtbot, spd
     panel.rearm_button.click()
     _settled(qtbot, panel)
     assert not panel.rearm_button.isVisibleTo(panel)
+    panel.request_psu_output("CH1", True)               # CH3 cannot say it is off: a person must, first
+    _settled(qtbot, panel)
+    assert not spd.on() and any("CH3" in m and "Confirm OFF" in m for m in panel.heard)
+    panel.request_confirm_off("CH3")
+    _settled(qtbot, panel)
     panel.request_psu_output("CH1", True)
     _settled(qtbot, panel)
     assert spd.on()

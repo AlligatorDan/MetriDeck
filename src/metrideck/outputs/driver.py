@@ -18,7 +18,7 @@ from typing import Any
 
 from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile
-from ..errors import DsoError, SafeStateError, SafeStateLatched
+from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
 from .client import NOW, OutputClient
 from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, PreserveReport, StopResult
 from .profile import compiled
@@ -99,7 +99,9 @@ class LocalBackend:
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
         return self.engine.safe_state(self.session, request_id=request_id)
 
-    def rearm(self, revision: int) -> Auth:
+    def rearm(self, revision: int, *, incarnation: str | None = None) -> Auth:
+        if incarnation is not None and incarnation != self.engine.incarnation:
+            raise StaleDecision(f"{self.engine.instrument_id}: it was restarted since you looked: look again")
         self.auth = self.engine.rearm(self.session, revision)
         return self.auth
 
@@ -112,9 +114,9 @@ class LocalBackend:
     def set_keep_outputs_on(self, keep: bool) -> None:
         self.engine.set_keep_outputs_on(self.session, keep)
 
-    def override(self, *, expected_controller: str, expected_epoch: int):
+    def override(self, *, expected_controller: str, expected_epoch: int, incarnation: str | None = None):
         result = self.engine.override(self.session, expected_controller=expected_controller,
-                                      expected_epoch=expected_epoch)
+                                      expected_epoch=expected_epoch, expected_incarnation=incarnation)
         self.auth = result.auth
         return result
 
@@ -305,10 +307,12 @@ class OutputDriver:
         on may still be on, so it keeps control."""
         return self._backend.release()
 
-    def override(self, *, expected_controller: str, expected_epoch: int):
-        """Take control from exactly the program seen in control at `expected_epoch`: what it switched on goes
-        off first. `StaleDecision` if anything changed since."""
-        result = self._backend.override(expected_controller=expected_controller, expected_epoch=expected_epoch)
+    def override(self, *, expected_controller: str, expected_epoch: int, incarnation: str | None = None):
+        """Take control from exactly the program seen in control at `expected_epoch` (of the engine
+        `incarnation`, if given): what it switched on goes off first, and control is handed over only once all of
+        it is confirmed off (`result.granted`). `StaleDecision` if anything changed since."""
+        result = self._backend.override(expected_controller=expected_controller, expected_epoch=expected_epoch,
+                                        incarnation=incarnation)
         with contextlib.suppress(DsoError):
             self._backend.view()
         return result
@@ -337,11 +341,13 @@ class OutputDriver:
         self.last_stop = stop
         return stop
 
-    def rearm(self, revision: int | None = None) -> None:
-        """Allow changes again after a Safe State: the latest one, or `revision` (it must be the latest)."""
+    def rearm(self, revision: int | None = None, *, incarnation: str | None = None) -> None:
+        """Allow changes again after a Safe State: the latest one, or `revision` (it must be the latest, on the
+        engine `incarnation` if given)."""
         if revision is None:
-            revision = self.view().stop_revision
-        self._backend.rearm(int(revision))
+            view = self.view()
+            revision, incarnation = view.stop_revision, view.incarnation
+        self._backend.rearm(int(revision), incarnation=incarnation)
 
     def acknowledge_off(self, channel: str) -> None:
         """Say, having looked, that an output which cannot report itself is off (after OFF was sent to it)."""

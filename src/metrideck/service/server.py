@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from ..errors import DsoError, ScopeNotFound, ScopeTimeout
+from ..errors import DsoError, ScopeNotFound, ScopeTimeout, StaleDecision
 from ..instruments.fluke.codec import parse_setup
 from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
 from ..instruments.fluke.profiles import PROFILE_123, PROFILES
@@ -42,6 +42,7 @@ from .slots import InstrumentSlot
 log = logging.getLogger("metrideck.service")
 
 _OK = {"ok": True}
+_URGENT_OPS = frozenset({"out_safe_state", "out_view"})   # all an urgent connection may do
 # A reload waits this long for its two locks together: its client waits 30 s, and closing ports may take 27.
 _REGISTRY_LOCK_WAIT_S = 2.0
 
@@ -302,6 +303,16 @@ class ScopeService:
             # stopping.json lists below is then all there is to wait for.
             for slot in slots:
                 slot.stop_admitting()
+            engines = [slot.engine for slot in slots if slot.engine is not None]
+            for engine in engines:
+                engine.stop_admitting("the MetriDeck service is stopping")
+            # what connected programs answer for goes off now, while the engines still run, whatever their
+            # connection threads are waiting for
+            for engine in engines:
+                left = engine.end_all_sessions(timeout=30.0)
+                if left:
+                    log.error("%s: the service stops with %s possibly still on (on record for its next start)",
+                              engine.instrument_id, ", ".join(left))
             if self._listener is not None:
                 try:
                     self._listener.close()
@@ -680,6 +691,8 @@ class ScopeService:
                 try:
                     if handler is None:
                         raise DsoError(f"unknown op {op!r}")
+                    if conn.out_urgent and op not in _URGENT_OPS:
+                        raise DsoError(f"the urgent connection is for a Safe State only, not {op!r}")
                     reply, data = handler(conn, header, payload)
                 except DsoError as e:
                     reply, data = error_header(e), b""
@@ -978,6 +991,8 @@ class ScopeService:
                 reply.update(features=[*FEATURES, CAPABILITY], session=conn.out_session,
                              service_incarnation=self.incarnation, engine_incarnation=engine.incarnation,
                              view=to_wire(engine.view()))
+                if not conn.out_urgent:     # what the urgent connection of this session proves itself with
+                    reply["urgent_key"] = engine.session_key(conn.out_session)
             self._conns.append(conn)
             self._pending.discard(conn.sock)
             if self._idle is not None:
@@ -1004,8 +1019,8 @@ class ScopeService:
                            "does not speak: update it to the MetriDeck version of the running service")
         urgent_for = h.get("urgent_for")
         if urgent_for is not None:
-            if not engine.session_alive(str(urgent_for), pid=c.pid):
-                raise DsoError(f"no open session {urgent_for!r} of PID {c.pid}")
+            if not engine.session_alive(str(urgent_for), pid=c.pid, key=str(h.get("urgent_key") or "")):
+                raise DsoError(f"no open session {urgent_for!r} of this program")
             conn.out_session, conn.out_urgent = str(urgent_for), True
             return
         conn.out_session = engine.open_session(c.name, pid=c.pid, keep_outputs_on=c.keep_outputs_on)
@@ -1379,7 +1394,9 @@ class ScopeService:
 
         epoch = h.get("epoch")
         if epoch == "now":
-            return conn.slot.engine.auth(conn.out_session)
+            ago = h.get("decided_ago")
+            ago = float(ago) if isinstance(ago, (int, float)) and not isinstance(ago, bool) and ago > 0 else 0.0
+            return conn.slot.engine.auth(conn.out_session, decided_ago=min(ago, 3600.0))
         return None if epoch is None else Auth(conn.out_session, int(epoch))
 
     @staticmethod
@@ -1461,14 +1478,19 @@ class ScopeService:
         from ..outputs.wire import to_wire
 
         engine = self._engine_of(conn)
+        inc = h.get("expected_incarnation")
+        if inc is not None and str(inc) != engine.incarnation:
+            raise StaleDecision(f"{engine.instrument_id}: the service was restarted since you looked: look again")
         return {"ok": True, "auth": to_wire(engine.rearm(conn.out_session, int(h.get("revision", -1))))}, b""
 
     def _op_out_override(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
 
         engine = self._engine_of(conn)
+        inc = h.get("expected_incarnation")
         result = engine.override(conn.out_session, expected_controller=str(h.get("expected_controller")),
-                                 expected_epoch=int(h.get("expected_epoch", -1)))
+                                 expected_epoch=int(h.get("expected_epoch", -1)),
+                                 expected_incarnation=None if inc is None else str(inc))
         return {"ok": True, "result": to_wire(result)}, b""
 
     def _op_out_begin_preserve(self, conn: _Conn, h: dict, payload: bytes):

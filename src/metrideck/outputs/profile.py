@@ -248,7 +248,9 @@ def _compile(p: ScpiProfile) -> ProtectedProfile:
             limits[(mode, "max")] = value
 
     queries = {"*IDN?"}
-    for spec in p.commands.values():
+    for name, spec in p.commands.items():
+        if spec.query and (";" in spec.query or not spec.query.split()[0].endswith("?")):
+            raise ValueError(f"{source}: {name}.query {spec.query!r} is not a single query (a header ending in ?)")
         if spec.query:
             for ch in (p.switches if "{ch}" in spec.query else (None,)):
                 queries.add(_normal(spec.query.format(ch=ch)))

@@ -147,7 +147,11 @@ def test_cli_a_safe_state_holds_until_rearm(monkeypatch):
     assert run("psu", "safe", "siglent-spd3303x").exit_code == 0
     res = run("psu", "on", "siglent-spd3303x")
     assert res.exit_code == 2 and "deliberately" in res.output and not sim.is_on("CH1")
-    assert run("psu", "rearm", "siglent-spd3303x").exit_code == 0
+    res = run("psu", "rearm", "siglent-spd3303x")
+    assert res.exit_code == 0 and json.loads(res.output)["to_confirm"] == ["CH3"]
+    res = run("psu", "on", "siglent-spd3303x")
+    assert res.exit_code != 0 and "CH3" in res.output and not sim.is_on("CH1")
+    assert run("psu", "confirm-off", "siglent-spd3303x", "--ch", "CH3").exit_code == 0
     assert run("psu", "on", "siglent-spd3303x").exit_code == 0
     assert sim.is_on("CH1")
 

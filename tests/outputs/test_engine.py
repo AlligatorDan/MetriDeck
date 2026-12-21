@@ -230,6 +230,7 @@ def test_after_safe_state_nothing_is_switched_on_until_a_deliberate_rearm(bench)
     with pytest.raises(StaleDecision):
         bench.engine.rearm(a, stop.revision - 1)
     auth = bench.engine.rearm(a, stop.revision)
+    bench.engine.acknowledge_off(a, "CH3")          # OFF went to CH3, which cannot say so itself
     bench.engine.apply(a, auth, "CH1", on=True)
     assert bench.sim.is_on("CH1")
 
@@ -239,6 +240,7 @@ def test_what_was_decided_while_latched_is_refused_after_the_rearm(bench):
     stop = bench.engine.safe_state(s)
     decided = bench.auth(s)
     bench.engine.rearm(s, stop.revision)
+    bench.engine.acknowledge_off(s, "CH3")
     with pytest.raises(StaleDecision):
         bench.engine.apply(s, decided, "CH1", on=True)
 
@@ -397,6 +399,7 @@ def test_an_output_that_would_not_go_off_blocks_others_until_it_is_off(bench):
     stop = bench.engine.safe_state(b)
     assert stop.results[0].outcome == "confirmed"
     bench.engine.rearm(b, stop.revision)
+    bench.engine.acknowledge_off(b, "CH3")
     bench.on(b, "CH2")
 
 

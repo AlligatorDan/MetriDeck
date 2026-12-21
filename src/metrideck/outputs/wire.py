@@ -58,4 +58,16 @@ def preserve_from(d: dict) -> PreserveReport:
 
 
 def override_from(d: dict) -> OverrideResult:
-    return OverrideResult(str(d["revoked"]), results_from(d["results"]), auth_from(d["auth"]))
+    return OverrideResult(str(d["revoked"]), results_from(d["results"]), auth_from(d["auth"]),
+                          d.get("granted") is True, tuple(str(c) for c in d.get("open") or ()))
+
+
+def checked_stop_from(d: dict | None, expected: list[str]) -> StopResult | None:
+    """A Safe State's result, strictly: exactly one well-formed result per expected output, or every output is
+    `failed` (an answer that is incomplete confirms nothing)."""
+    from .profile import decode_results
+
+    stop = stop_from(d)
+    if stop is None:
+        return None
+    return dataclasses.replace(stop, results=tuple(decode_results((d or {}).get("results"), expected)))

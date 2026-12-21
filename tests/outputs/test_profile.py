@@ -166,3 +166,11 @@ def test_a_malformed_answer_never_confirms_anything():
     assert decode_results("nonsense", ("CH1",))[0].outcome == "failed"
     assert decode_results([{"channel": "CH1", "outcome": "confirmed", "detail": ""}], ("CH1",))[0].outcome \
         == "confirmed"
+
+
+@pytest.mark.parametrize("query", ["OUTPut CH1,ON", "MEASure:VOLTage? CH1;OUTPut CH1,ON"])
+def test_a_query_that_is_not_a_single_query_is_refused(query):
+    data = _supply()
+    data["commands"]["read_voltage"]["query"] = query
+    with pytest.raises(ValueError, match="not a single query"):
+        _compile(data)

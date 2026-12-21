@@ -66,6 +66,15 @@ def _everything_off(ctx: click.Context, target: str, *, address: str | None, fak
             raise error
     _report_off(ctx, target, results, key="safe_state")
     click.echo(f"{target} stays off until `metrideck {_group_of(profile)} rearm {target}`.", err=True)
+    _say_what_to_confirm(target, results)
+
+
+def _say_what_to_confirm(target: str, results) -> None:
+    """Outputs that cannot report themselves: nothing changes until a person has looked and said they are off."""
+    for r in results:
+        if r.outcome == "unconfirmed":
+            click.echo(f"{target} {r.channel} cannot report itself: once you have looked, "
+                       f"`metrideck psu confirm-off {target} --ch {r.channel}`; nothing changes until then.", err=True)
 
 
 def _group_of(profile) -> str:
@@ -107,7 +116,12 @@ def _all_off(ctx: click.Context, target: str, archetype: str, *, address: str | 
 def _rearm(ctx: click.Context, target: str, archetype: str, *, address: str | None, fake: bool) -> None:
     with _supply_or_load(ctx, target, (archetype,), address=address, fake=fake) as drv:
         drv.rearm()
-    _emit(ctx, {"instrument": target, "rearmed": True}, f"{target}: may be switched on and changed again")
+        waiting = [o.channel for o in drv.view().outputs if o.needs_off and not o.reportable]
+    text = f"{target}: may be switched on and changed again"
+    if waiting:
+        text += (f", once {', '.join(waiting)} {'is' if len(waiting) == 1 else 'are'} confirmed off "
+                 f"(`metrideck psu confirm-off {target} --ch {waiting[0]}`)")
+    _emit(ctx, {"instrument": target, "rearmed": True, "to_confirm": waiting}, text)
 
 
 def _confirm_off(ctx: click.Context, target: str, channel: str, *, address: str | None, fake: bool) -> None:
