@@ -18,6 +18,8 @@ Scope.open(share=True)          # hold only per call, or inside `with scope.tran
 ```
 
 - **Polite release:** `scope.on_release_request(fn)` invokes `fn(requester)` on a background thread when another client clicks **Ask to release** in the Desk status bar. **Override** pre-empts the holder (`Preempted` on its next call).
+- **Supply and load outputs:** if a client crashes, is killed or is overridden, the service switches off the outputs it had switched on, unless it opted out. If that fails, `metrideck status` shows which output may still be on. See [Outputs and safe state](cli-and-python-api.md#outputs-and-safe-state).
+- **"... controls it" or "... ended this program's control":** one program at a time may change a supply or load. The status line names the one in control: close it, use **Ask to release**, or take over with **Override**, which switches off what it had on. After someone's Safe State a script has to open the instrument again.
 - **LAN scopes and the service:** a script or the CLI that opened a LAN scope directly moves to the service once one is running. If the service does not answer, a LAN scope is not opened behind its back: stop it with `metrideck service --stop`, which names the process to end if it does not answer that either.
 - **CLI flags & commands:** `metrideck --direct ...`, `metrideck --wait-scope S ...`, `metrideck status`, `metrideck service --status`, `metrideck service --stop [--force]`, `metrideck service --fake --no-tray`.
 - **Paths (override via environment variables):**

@@ -1,22 +1,29 @@
-"""CLI commands for generic SCPI drivers & YAML profiles (`drivers`, `meter`, `psu`).
+"""CLI commands for generic SCPI drivers & YAML profiles (`drivers`, `meter`, `psu`, `load`).
 
 Headless with zero Qt/PySide6 imports. Supports both configured registry instruments (by ID)
 and direct model names with `--fake` or `--address`/`--port`.
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import time
+from collections.abc import Iterator
+from typing import Any
 
 import click
 
 from .cli_fluke import _exit_codes
 from .drivers.loader import REGISTRY
-from .drivers.scpi_profile import ScpiProfileDriver
-from .errors import DsoError
+from .drivers.scpi_profile import ScpiProfileDriver, checked_safe_state_results
+from .errors import DsoError, InstrumentMismatch, SafeStateError, ServiceGone
 from .instruments import registry
 from .instruments.models import all_models
+from .service import launch
 from .units import format_eng
+
+log = logging.getLogger(__name__)
 
 
 def _emit(ctx: click.Context, data: object, human: str) -> None:
@@ -24,6 +31,75 @@ def _emit(ctx: click.Context, data: object, human: str) -> None:
         click.echo(json.dumps(data, default=str))
     else:
         click.echo(human)
+
+
+@contextlib.contextmanager
+def _supply_or_load(ctx: click.Context, target: str, archetypes: tuple[str, ...], *, address: str | None,
+                    fake: bool) -> Iterator[ScpiProfileDriver]:
+    """Open it for one command. If the command fails or is interrupted, what it switched on goes off again."""
+    _model_id, drv = _open_scpi_driver(ctx, target, address=address, fake=fake)
+    with drv if hasattr(drv, "__exit__") else contextlib.closing(drv) as opened:
+        profile = getattr(opened, "profile", None)
+        if profile is not None and profile.archetype not in archetypes:
+            names = {"power_stimulus": "power supply", "electronic_load": "load", "scalar_meter": "meter"}
+            wanted = " or ".join(names[a] for a in archetypes)
+            raise DsoError(f"{target!r} ({profile.display_name}) is a {names[profile.archetype]}, not a {wanted}")
+        yield opened
+
+
+def _everything_off(ctx: click.Context, target: str, *, address: str | None, fake: bool) -> None:
+    """Switch every output off, ahead of any other program that uses the instrument, and say what became of
+    each. An output that may still be on is an error (exit code 2)."""
+    cfg = registry.find_instrument(target)
+    results = None
+    if cfg is not None and address is None and not (fake or (ctx.obj or {}).get("fake")):
+        reg = REGISTRY.get(cfg.model)
+        try:
+            if launch.service_entry(cfg.id, model=cfg.model, endpoint=cfg.endpoint) is not None:
+                results = ScpiProfileDriver.emergency_off_through_service(
+                    cfg.id, model=cfg.model, endpoint=cfg.endpoint, options=cfg.options_dict)
+            if results is not None and reg is not None and reg.profile is not None:
+                results = checked_safe_state_results(results, reg.profile.switches)
+        except (InstrumentMismatch, ServiceGone) as e:      # it has another one by this name, or does not answer
+            log.warning("%s: connecting to %s directly", e, cfg.endpoint)
+            address = cfg.endpoint
+        except DsoError as e:
+            log.warning("the service could not do it (%s): trying an ordinary connection", e)
+    if results is None:
+        with _supply_or_load(ctx, target, ("power_stimulus", "electronic_load"), address=address, fake=fake) as drv:
+            profile = getattr(drv, "profile", None)
+            channels = profile.switches if profile is not None else getattr(drv, "channels", ())
+            error = None
+            try:
+                reported = drv.safe_state()
+            except SafeStateError as e:
+                reported = e.results
+                if not reported:
+                    raise
+                error = e
+            results = checked_safe_state_results(reported, channels)
+            if error is not None and not any(r.outcome == "failed" for r in results):
+                raise error
+    texts = {"confirmed": "OFF (confirmed)", "unconfirmed": "OFF sent (the instrument cannot report it)"}
+    lines = [f"{target} {r.channel}: " + texts.get(r.outcome, f"may still be ON: {r.detail}") for r in results]
+    failed = [r.channel for r in results if r.outcome == "failed"]
+    _emit(ctx, {"instrument": target, "safe_state": not failed, "outputs": {r.channel: r.outcome for r in results}},
+          "\n".join(lines))
+    if failed:
+        raise DsoError(f"{target}: {', '.join(failed)} may still be ON")
+
+
+def _state_text(on: bool | None) -> str:
+    return "UNKNOWN" if on is None else ("ON" if on else "OFF")
+
+
+def _connection_options(fn):
+    fn = click.option("--fake", is_flag=True, help="Use the deterministic in-memory simulator.")(fn)
+    return click.option("--address", default=None, help="Override connection address or serial port.")(fn)
+
+
+def _channel_option(**kwargs):
+    return click.option("--ch", "--channel", "channel", **kwargs)
 
 
 def _open_scpi_driver(
@@ -180,97 +256,223 @@ def psu():
     """Control programmable SCPI DC power supplies (PowerStimulus profiles/plugins)."""
 
 
+def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, str | None]:
+    """One channel's JSON, its line of text, and the error if it could not be read: whether it is on is told
+    all the same."""
+    try:
+        r = drv.read_output(ch)
+    except DsoError as e:
+        state = getattr(drv, "output_state", None)
+        on = None if state is None else state(ch).on
+        return {"output_on": on, "error": str(e)}, f"{ch}: {_state_text(on)}  could not be read: {e}", str(e)
+    data = {
+        "voltage_v": r.voltage_v,
+        "current_a": r.current_a,
+        "power_w": r.power_w,
+        "output_on": r.output_on,
+        "voltage_set_v": r.voltage_set_v,
+        "current_set_a": r.current_set_a,
+    }
+    v_txt = "-" if r.voltage_v is None else format_eng(r.voltage_v, "V")
+    i_txt = "-" if r.current_a is None else format_eng(r.current_a, "A")
+    return data, f"{ch}: {_state_text(r.output_on)}  {v_txt}  {i_txt}", None
+
+
 @psu.command(name="status")
 @click.argument("target")
-@click.option("--ch", "channel", default=None, help="Single channel to read (default: all channels).")
-@click.option("--address", default=None, help="Override connection address or serial port.")
-@click.option("--fake", is_flag=True, help="Use the deterministic in-memory simulator.")
+@_channel_option(default=None, help="Single channel to read (default: all channels).")
+@_connection_options
 @click.pass_context
 def psu_status(ctx: click.Context, target, channel, address, fake):
     """Read voltage, current, power, and output state of a DC power supply."""
-    with _exit_codes(ctx):
-        _model_id, drv = _open_scpi_driver(ctx, target, address=address, fake=fake)
-        try:
-            chs = [channel] if channel else list(drv.channels or ("CH1",))
-            rows = {}
-            lines = []
-            for ch in chs:
-                r = drv.read_output(ch)
-                rows[ch] = {
-                    "voltage_v": r.voltage_v,
-                    "current_a": r.current_a,
-                    "power_w": r.power_w,
-                    "output_on": r.output_on,
-                    "voltage_set_v": r.voltage_set_v,
-                    "current_set_a": r.current_set_a,
-                }
-                state = "ON" if r.output_on else ("OFF" if r.output_on is False else "?")
-                v_txt = "-" if r.voltage_v is None else format_eng(r.voltage_v, "V")
-                i_txt = "-" if r.current_a is None else format_eng(r.current_a, "A")
-                lines.append(f"{ch}: {state}  {v_txt}  {i_txt}")
-            _emit(ctx, {"instrument": target, "channels": rows}, "\n".join(lines))
-        finally:
-            drv.close()
+    with _exit_codes(ctx), _supply_or_load(ctx, target, ("power_stimulus",), address=address, fake=fake) as drv:
+        chs = [channel] if channel else list(drv.channels or ("CH1",))
+        rows = {ch: _read_supply(drv, ch) for ch in chs}
+        _emit(ctx, {"instrument": target, "channels": {ch: data for ch, (data, _line, _error) in rows.items()}},
+              "\n".join(line for _data, line, _error in rows.values()))
+        failed = [f"{ch}: {error}" for ch, (_data, _line, error) in rows.items() if error is not None]
+        if failed:
+            raise DsoError("; ".join(failed))
 
 
-@psu.command(name="set")
-@click.argument("target")
-@click.option("--ch", "channel", default="CH1", show_default=True, help="Supply channel.")
-@click.option("--voltage", type=float, default=None, help="Voltage setpoint in volts.")
-@click.option("--current", type=float, default=None, help="Current limit in amps.")
-@click.option("--on/--off", "output_state", default=None, help="Enable or disable channel output.")
-@click.option("--address", default=None, help="Override connection address or serial port.")
-@click.option("--fake", is_flag=True, help="Use the deterministic in-memory simulator.")
-@click.pass_context
-def psu_set(ctx: click.Context, target, channel, voltage, current, output_state, address, fake):
-    """Configure voltage, current limit, and/or output enable on a DC supply channel."""
-    with _exit_codes(ctx):
-        if voltage is None and current is None and output_state is None:
-            raise click.UsageError("specify at least one of --voltage, --current, --on, or --off", ctx)
-        _model_id, drv = _open_scpi_driver(ctx, target, address=address, fake=fake)
-        try:
+def _change_supply(ctx: click.Context, target: str, channel: str, *, voltage: float | None = None,
+                   current: float | None = None, on: bool | None, address: str | None, fake: bool) -> None:
+    with _supply_or_load(ctx, target, ("power_stimulus",), address=address, fake=fake) as drv:
+        switch_only = channel in getattr(getattr(drv, "profile", None), "switch_only_channels", ())
+        if switch_only and voltage is None and current is None and on is not None:
+            drv.set_output(channel, on)
+            _emit(ctx, {"instrument": target, "channel": channel, "output_on": None, "sent": "ON" if on else "OFF"},
+                  f"{target} {channel}: {'ON' if on else 'OFF'} sent (the instrument cannot report it)")
+            return
+        if hasattr(drv, "apply_output"):
+            drv.apply_output(channel, volts=voltage, amps=current, on=on)
+        else:                                   # a plugin with only the PowerStimulus methods
+            if on is False:
+                drv.set_output(channel, False)
             if voltage is not None:
                 drv.set_voltage(channel, voltage)
             if current is not None:
                 drv.set_current(channel, current)
-            if output_state is not None:
-                drv.set_output(channel, output_state)
-            r = drv.read_output(channel)
-            data = {
-                "instrument": target,
-                "channel": channel,
-                "voltage_v": r.voltage_v,
-                "current_a": r.current_a,
-                "output_on": r.output_on,
-                "voltage_set_v": r.voltage_set_v,
-                "current_set_a": r.current_set_a,
-            }
-            state = "ON" if r.output_on else ("OFF" if r.output_on is False else "?")
-            v_txt = "-" if r.voltage_v is None else format_eng(r.voltage_v, "V")
-            i_txt = "-" if r.current_a is None else format_eng(r.current_a, "A")
-            _emit(ctx, data, f"{target} {channel}: {state}  {v_txt}  {i_txt}")
-        finally:
-            drv.close()
+            if on:
+                drv.set_output(channel, True)
+        data, line, error = _read_supply(drv, channel)
+        if error is not None:
+            raise DsoError(line)
+        _emit(ctx, {"instrument": target, "channel": channel, **data}, f"{target} {line}")
+
+
+@psu.command(name="set")
+@click.argument("target")
+@_channel_option(default="CH1", show_default=True, help="Supply channel.")
+@click.option("--voltage", type=float, default=None, help="Voltage setpoint in volts.")
+@click.option("--current", type=float, default=None, help="Current limit in amps.")
+@click.option("--on/--off", "output_state", default=None, help="Enable or disable channel output.")
+@_connection_options
+@click.pass_context
+def psu_set(ctx: click.Context, target, channel, voltage, current, output_state, address, fake):
+    """Configure voltage, current limit, and/or output enable on a DC supply channel.
+
+    --off is sent before the settings, --on after them and only if they were accepted."""
+    with _exit_codes(ctx):
+        if voltage is None and current is None and output_state is None:
+            raise click.UsageError("specify at least one of --voltage, --current, --on, or --off", ctx)
+        _change_supply(ctx, target, channel, voltage=voltage, current=current, on=output_state, address=address,
+                       fake=fake)
+
+
+@psu.command(name="on")
+@click.argument("target")
+@_channel_option(default="CH1", show_default=True, help="Supply channel.")
+@_connection_options
+@click.pass_context
+def psu_on(ctx: click.Context, target, channel, address, fake):
+    """Switch one output on, with the settings it has. It stays on when the command ends."""
+    with _exit_codes(ctx):
+        _change_supply(ctx, target, channel, on=True, address=address, fake=fake)
 
 
 @psu.command(name="off")
 @click.argument("target")
-@click.option("--address", default=None, help="Override connection address or serial port.")
-@click.option("--fake", is_flag=True, help="Use the deterministic in-memory simulator.")
+@_channel_option(default=None, help="Single channel to switch off (default: all, as `psu safe` does).")
+@_connection_options
 @click.pass_context
-def psu_off(ctx: click.Context, target, address, fake):
-    """Force all channels of a DC supply into their declared safe state (outputs OFF)."""
+def psu_off(ctx: click.Context, target, channel, address, fake):
+    """Switch outputs off: one channel, or every one."""
     with _exit_codes(ctx):
-        _model_id, drv = _open_scpi_driver(ctx, target, address=address, fake=fake)
-        try:
-            if drv.profile.archetype not in ("power_stimulus", "electronic_load"):
-                raise DsoError(
-                    f"{target!r} ({drv.profile.display_name}) is a {drv.profile.archetype}, not a power supply or load"
-                )
-            drv.safe_state()
-            _emit(ctx, {"instrument": target, "safe_state": True}, f"{target}: safe state applied (outputs OFF)")
-        finally:
-            drv.close()
+        if channel is None:
+            _everything_off(ctx, target, address=address, fake=fake)
+        else:
+            _change_supply(ctx, target, channel, on=False, address=address, fake=fake)
+
+
+@psu.command(name="safe")
+@click.argument("target")
+@_connection_options
+@click.pass_context
+def psu_safe(ctx: click.Context, target, address, fake):
+    """Switch every output off now and have the supply confirm it.
+
+    It does not wait for another program that holds the supply: that program's job is ended. Exit code 2 if an
+    output may still be on."""
+    with _exit_codes(ctx):
+        _everything_off(ctx, target, address=address, fake=fake)
+
+
+@click.group()
+def load():
+    """Control programmable SCPI electronic loads (ElectronicLoad profiles/plugins)."""
+
+
+def _emit_load(ctx: click.Context, target: str, drv: ScpiProfileDriver) -> None:
+    try:
+        r = drv.read_input()
+    except DsoError as e:
+        state = getattr(drv, "output_state", None)
+        on = None if state is None else state().on
+        _emit(ctx, {"instrument": target, "input_on": on, "error": str(e)},
+              f"{target}: {_state_text(on)}  could not be read: {e}")
+        raise
+    values = [(r.voltage_v, "V"), (r.current_a, "A"), (r.power_w, "W")]
+    _emit(ctx, {"instrument": target, "input_on": r.input_on, "mode": r.mode, "level_set": r.level_set,
+                "voltage_v": r.voltage_v, "current_a": r.current_a, "power_w": r.power_w},
+          f"{target}: {_state_text(r.input_on)}  {r.mode}  "
+          + "  ".join("-" if value is None else format_eng(value, unit) for value, unit in values))
+
+
+def _change_load(ctx: click.Context, target: str, *, mode: str | None = None, level: float | None = None,
+                 on: bool | None, address: str | None, fake: bool) -> None:
+    with _supply_or_load(ctx, target, ("electronic_load",), address=address, fake=fake) as drv:
+        if hasattr(drv, "apply_input"):
+            drv.apply_input(mode=mode, level=level, on=on)
+        else:                                   # a plugin with only the ElectronicLoad methods
+            if on is False:
+                drv.set_input(False)
+            if mode is not None:
+                drv.set_mode(mode)
+            if level is not None:
+                drv.set_level(level)
+            if on:
+                drv.set_input(True)
+        _emit_load(ctx, target, drv)
+
+
+@load.command(name="status")
+@click.argument("target")
+@_connection_options
+@click.pass_context
+def load_status(ctx: click.Context, target, address, fake):
+    """Read voltage, current, power, mode, level and input state of an electronic load."""
+    with _exit_codes(ctx), _supply_or_load(ctx, target, ("electronic_load",), address=address, fake=fake) as drv:
+        _emit_load(ctx, target, drv)
+
+
+@load.command(name="set")
+@click.argument("target")
+@click.option("--mode", default=None, help="CC, CV, CR or CP.")
+@click.option("--level", type=float, default=None, help="Level in the mode's unit: A, V, ohms or W.")
+@click.option("--on/--off", "input_state", default=None, help="Switch the load's input on or off.")
+@_connection_options
+@click.pass_context
+def load_set(ctx: click.Context, target, mode, level, input_state, address, fake):
+    """Set mode and level, and/or switch the input.
+
+    A load that is on changes mode with its input off and is switched on again once both are set."""
+    with _exit_codes(ctx):
+        if mode is None and level is None and input_state is None:
+            raise click.UsageError("specify at least one of --mode, --level, --on, or --off", ctx)
+        _change_load(ctx, target, mode=mode, level=level, on=input_state, address=address, fake=fake)
+
+
+@load.command(name="on")
+@click.argument("target")
+@_connection_options
+@click.pass_context
+def load_on(ctx: click.Context, target, address, fake):
+    """Switch the input on, with the mode and level it has. It stays on when the command ends."""
+    with _exit_codes(ctx):
+        _change_load(ctx, target, on=True, address=address, fake=fake)
+
+
+@load.command(name="off")
+@click.argument("target")
+@_connection_options
+@click.pass_context
+def load_off(ctx: click.Context, target, address, fake):
+    """Switch the input off now and have the load confirm it (the same as `load safe`)."""
+    with _exit_codes(ctx):
+        _everything_off(ctx, target, address=address, fake=fake)
+
+
+@load.command(name="safe")
+@click.argument("target")
+@_connection_options
+@click.pass_context
+def load_safe(ctx: click.Context, target, address, fake):
+    """Switch the input off now and have the load confirm it, ahead of any other program that holds the load.
+
+    Exit code 2 if it may still be on."""
+    with _exit_codes(ctx):
+        _everything_off(ctx, target, address=address, fake=fake)
 
 
 # ---- `-i <lan-scope>` command variants (`capture`, `measure`) ------------------------------------
@@ -475,4 +677,4 @@ def import_cmd(
     _emit(ctx, payload, "\n".join(lines))
 
 
-__all__ = ["SCPI_SCOPE_VARIANTS", "all_models", "drivers", "import_cmd", "meter", "psu"]
+__all__ = ["SCPI_SCOPE_VARIANTS", "all_models", "drivers", "import_cmd", "load", "meter", "psu"]

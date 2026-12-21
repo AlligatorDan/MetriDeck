@@ -2,23 +2,41 @@
 
 ## Unreleased
 
-Fixes for captures and logs that could be lost, and for imports that came in with the wrong scale or time. Tested with simulators and sample files only: no Siglent or Rigol scope has been checked on the bench yet.
+Power supplies and electronic loads: MetriDeck now shows an output as OFF only once the instrument has said so, and switches off what a failed program left on, within the limits below. This version also fixes captures and logs that could be lost, and imports that came in with the wrong scale or time. Tested with simulators and sample files only: no supply, load, or Siglent or Rigol scope has been checked on the bench yet.
 
 ### Changed
 
+- **One program at a time controls a supply or load.** The first to change something keeps control until it closes. Others can read and switch off, but get `NotInControl` if they try to change anything. If somebody else uses Safe State or OFF, a running script loses control and gets `ControlEnded` on its next change, until it opens the instrument again. This needs the MetriDeck service. See [Outputs and safe state](guides/cli-and-python-api.md#outputs-and-safe-state).
+- **A script that crashes, is interrupted or never calls `close()` gets the outputs it switched on switched off.** A script that closes properly leaves them as they are. For a long unattended run, opt out with `options={"keep_outputs_on": True}` or `metrideck instruments add ... --option keep_outputs_on=true`. An output that another program has switched on since is left alone. A script that is killed is covered only if it was connected through the MetriDeck service. See [Outputs and safe state](guides/cli-and-python-api.md#outputs-and-safe-state).
+- **Closing MetriDeck with an output on asks first:** switch off and close, leave on and close, or cancel. If switching off cannot be confirmed, the window stays open and says which output it is.
+- **Unsafe supply and load profiles are refused:** one with no command to switch off, with `safe_state` set to anything but `off`, or with limits under an unknown name. A refused profile is named in a warning when profiles are loaded. Lower-case load limits (`cc:`) used to be ignored and now apply.
 - **CSV files whose time column is clearly uneven, or has an unknown unit in brackets, are refused.** They used to be imported with a wrong sample rate. A single missing or repeated row can still go unnoticed when the times are printed with few digits. Blank samples stay in their place as gaps.
+- `set_output()` and `set_input()` read the state back where the instrument can report it, and raise an error if it does not match. A supply's voltage or current read back well above the request is an error too.
 
 ### New
 
+- **`metrideck load status|set|on|off|safe`**, and `metrideck psu on|off|safe`, which the guide described before they existed. `--channel` works as well as `--ch`.
+- **Safe State gets past a program that holds the instrument,** and `psu safe`, `load safe` and the panel's button report each output as confirmed off, sent but not reported by the instrument, or possibly still on (exit code `2`).
+- **Siglent SPD3303X CH3** can be switched, and Safe State switches it off. The supply does not report its state, so MetriDeck shows only what it last sent.
+- `apply_output()` and `apply_input()` change a live output in a safe order.
 - **Imports:** Teledyne LeCroy `.trc` files, Rigol `RG03` files and the MSO5000's own variant of `RG01`.
 
 ### Fixed
 
+- **Apply could send values nobody chose (power supplies and electronic loads):** clicking **Apply** before the panel had read the instrument sent the boxes' starting values. Apply now sends only the boxes you have changed, and each load mode keeps its own level. Affects v0.3.0 and v0.3.1.
+- **Unknown is no longer shown as OFF:** a supply or load panel starts as UNKNOWN, shows a live output as ON even when its measurement fails, and goes back to UNKNOWN when the connection is lost. Voltage, current, mode and level boxes show the instrument's own settings until you change them.
+- **Changing a live output:** a supply lowers one setting before it raises the other, and a load changes mode with its input off, instead of passing through a mix of old and new settings.
+- **`preserved()` switches an output back on only if all of its settings were restored** and no other program has switched it off meanwhile. It leaves the settings of an output that does not go off as they are.
+- `metrideck psu set --voltage 40 --off` switches off even though the voltage is refused.
+- A panel whose connection was lost connects again on the next click.
+- A serial reply that arrives after its timeout is no longer taken for the answer to a later command, however late it is. MetriDeck asks the instrument for its identity first, and trusts nothing it says until that arrives. A serial instrument that does not answer `*IDN?` is connected again after a timeout.
+- `metrideck psu safe` is an error if the driver does not report a result for every output.
+- **Safe State is no longer lost when you close the panel (power supplies and electronic loads):** clicking **All Outputs OFF (Safe State)** or **Input OFF (Safe State)** while another command was running, then closing the panel or MetriDeck, dropped the click and left the outputs on. MetriDeck now switches them off first, then closes; if that fails it stays open and says so. Affects v0.3.0 and v0.3.1.
 - **Closing MetriDeck** waits for a LAN scope frame you asked to save, asks first if a recording is being downloaded from a meter, and no longer ends while the scope connection is still busy.
 - **A log goes on when its `.json` file cannot be written for a moment,** for example while a sync program has it open. The rows were never affected, but the log used to stop.
 - **LAN scopes:** if a program is killed in the middle of a capture that went through the service, the service starts the scope again instead of leaving it stopped. A script that opened the scope directly moves to the service once one is running. A setting that cannot be read no longer costs you the capture. A record captured while the scope was waiting for a trigger is no longer called a new one.
 - **Siglent and Rigol waveforms:** Siglent's 16-bit samples were read in the wrong byte order, and the trigger could be on the wrong side in Siglent captures with a delay and in Rigol files. Siglent's two programming guides disagree on the sign of the delay; MetriDeck follows the newer one.
-- **CSV imports** use the units in the headings (`mV`, `A`, `ms`).
+- **CSV imports** use the units in the headings (`mV`, `A`, `ms`). A time heading of only `t (ms)` is not recognised yet, and its units are then ignored.
 - **Signal generator after an error or Ctrl+C:** `preserved()` switches the generator off first if it was off before, even if another setting cannot be restored, and switches it on again only if its own settings were. Ctrl+C in the middle of a request no longer breaks the connection that this needs. If the interrupted reply never arrives in time, the generator can still stay on.
 - A capture that cannot be written no longer destroys the file it was to replace (`metrideck fluke capture --npz`), and two captures saved at the same moment in different formats no longer share a name.
 

@@ -8,3 +8,5 @@
 | Reference-trace overlays | Align a known-good trace with a new capture at the trigger, label each trace, and toggle them independently. |
 | Shareable capture bundles | Move waveforms, notes, settings, and analysis results together. Keep existing NPZ captures readable. |
 | Reusable pass/fail recipes | Define measurement limits and event checks once, run them in MetriDeck or from the CLI, and attach the capture as evidence. |
+
+Known gaps in what already works are listed in [known-issues.md](known-issues.md).

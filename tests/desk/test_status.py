@@ -124,5 +124,15 @@ def test_instrument_view_states(monkeypatch):
         assert free.can_use_scope is True and free.reason is None and free.holder is None
 
 
+def test_the_program_in_control_of_a_supply_is_shown_but_does_not_stop_reading():
+    script = _client("script", 4120, instrument="spd1")
+    shown = instrument_view({**_slot_public(state="open"), "controller": script}, ME)
+    assert (shown.color, shown.text) == ("amber", "Controlled by script (PID 4120)")
+    assert shown.controller == script and shown.holder is None and shown.can_use_scope is True
+
+    mine = instrument_view({**_slot_public(state="open"), "controller": _client("MetriDeck", ME, "gui")}, ME)
+    assert (mine.color, mine.text) == ("green", "Free")
+
+
 def test_hantek_free_reads_free():
     assert view({"holder": None, "usb": "ok", "clients": []}, 1).text == "Free"

@@ -55,6 +55,9 @@ def _summary(status: dict) -> tuple[str, str]:
             state, in_error = f"error: {error}", True
         elif entry["holder"] is not None:
             state, held = f"in use by {entry['holder']['name']} (PID {entry['holder']['pid']})", True
+        elif entry.get("controller") is not None:
+            state = f"controlled by {entry['controller']['name']} (PID {entry['controller']['pid']})"
+            held = True
         else:
             state = "free"
         lines.append(f"{name}: {state}")

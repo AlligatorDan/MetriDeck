@@ -19,6 +19,7 @@ log = logging.getLogger("metrideck")
 
 _ACTIVITY_INTERVAL_S = 1.0
 _MIN_SOCKET_TIMEOUT_S = 30.0       # module constant so tests can shorten it
+_SAFE_STATE_DEADLINE_S = 60.0      # two links tried for each output, and a supply that does not answer
 _POLL_S = 0.25                     # wait for replies in slices so Ctrl-C works on Windows
 
 
@@ -90,6 +91,7 @@ class RemoteTransport:
         self.protocol = 1                       # what the hello negotiated
         self.model: str | None = None           # the instrument's model (a protocol-2 hello says)
         self.features: list[str] = []           # what the service offers beyond its protocol (an older one says none)
+        self.hello_reply: dict = {}
         self._ep: Endpoint | None = None
         self._subs: list[Callable[[], None]] = []      # unsubscribe functions of open subscriptions
 
@@ -102,11 +104,12 @@ class RemoteTransport:
                 instrument: str | None = None, protocol: int = 1, serial_port: str | None = None,
                 cancel: threading.Event | None = None,
                 on_socket: Callable[[socket.socket], None] | None = None,
-                expect: dict[str, str | None] | None = None) -> "RemoteTransport":
-        """Connect and say hello. `instrument` (None: the Hantek) needs `protocol` 2. With `serial_port` (also
-        protocol 2) the service refuses the hello unless it has the instrument on that port. `expect`: the `model`
-        and `endpoint` this client believes `instrument` has; the service refuses the hello if it knows another
-        instrument by that name.
+                keep_outputs_on: bool = False, expect: dict[str, str | None] | None = None,
+                extra: dict | None = None) -> "RemoteTransport":
+        """Connect and say hello. `keep_outputs_on`: the service leaves a supply's or load's outputs on if this
+        client ends without closing. `expect`: the `model` and `endpoint` this client believes `instrument` has;
+        the service refuses the hello if it knows another instrument by that name. `instrument` (None: the Hantek) needs `protocol` 2. With `serial_port` (also
+        protocol 2) the service refuses the hello unless it has the instrument on that port.
 
         `cancel` and `on_socket` let another thread end a connect that is blocked, a `hello` queued for the
         lock included: it sets `cancel`, then closes every socket `on_socket` was given, and the connect
@@ -129,9 +132,13 @@ class RemoteTransport:
             header["instrument"] = instrument       # left out for the default: null is no instrument
         if serial_port is not None:
             header["port"] = serial_port
+        if keep_outputs_on:
+            header["keep_outputs_on"] = True
         header.update({f"expect_{what}": value for what, value in (expect or {}).items() if value is not None})
+        header.update(extra or {})
         try:
             reply, _ = self._request(header, waits=True)
+            self.hello_reply = reply
             self.client_id = reply.get("client_id")
             self.protocol = reply.get("protocol", 1)
             self.model = reply.get("model")
@@ -552,8 +559,10 @@ class RemoteScpiTransport:
     clients share a single hardware connection cleanly under the slot's broker lock.
     """
 
-    def __init__(self, remote: RemoteTransport, *, instrument_id: str, timeout_ms: int = 3000) -> None:
+    def __init__(self, remote: RemoteTransport, *, instrument_id: str, timeout_ms: int = 3000,
+                 connect_again: Callable[[], "RemoteScpiTransport"] | None = None) -> None:
         self._remote = remote
+        self._connect_again = connect_again
         self.instrument_id = instrument_id
         self.resource_name = f"service://{instrument_id}"
         self._timeout_ms = int(timeout_ms)
@@ -571,6 +580,7 @@ class RemoteScpiTransport:
         timeout_ms: int = 3000,
         wait_s: float | None = None,
         on_wait: Callable[[dict], None] | None = None,
+        keep_outputs_on: bool = False,
         expect: dict[str, str | None] | None = None,
     ) -> "RemoteScpiTransport":
         remote = RemoteTransport.connect(
@@ -583,13 +593,30 @@ class RemoteScpiTransport:
             wait_s=wait_s,
             on_wait=on_wait,
             timeout_ms=timeout_ms,
+            keep_outputs_on=keep_outputs_on,
             expect=expect,
         )
-        return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms)
+        return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms,
+                   connect_again=lambda: cls.connect(endpoint, instrument_id, name=name, timeout_ms=timeout_ms,
+                                                     expect=expect))
+
+    @property
+    def client_id(self) -> int | None:
+        return self._remote.client_id
+
+    @property
+    def service(self) -> tuple[int, int] | None:
+        """Which service this is: one that was started since knows nothing of what this client did."""
+        ep = self._remote._ep
+        return None if ep is None else (ep.pid, ep.port)
 
     @property
     def lost(self) -> bool:
         return not self._remote.usable
+
+    @property
+    def taken_over(self) -> str | None:
+        return self._remote.taken_over
 
     max_payload_bytes: int = MAX_PAYLOAD - 64
 
@@ -635,6 +662,60 @@ class RemoteScpiTransport:
         A service that is too old to know how sends nothing."""
         if "scpi_on_release" in self._remote.features:
             self._scpi({"op": "scpi_on_release", "cmd": cmd})
+
+    @property
+    def switches_off_own(self) -> bool:
+        """The service switches off what this client left on: when asked to, and if it ends without a `bye`."""
+        return "scpi_switch_off_own" in self._remote.features
+
+    def switch_off_own(self) -> list[dict] | None:
+        """Have the service switch off the outputs this client was the last to switch on; None if it is too old
+        to know how."""
+        if not self.switches_off_own:
+            return None
+        reply, _ = self._remote._request({"op": "scpi_switch_off_own"}, deadline_s=_SAFE_STATE_DEADLINE_S)
+        return list(reply["results"])
+
+    @property
+    def has_control(self) -> bool:
+        """The service lets one client at a time change a supply or load."""
+        return "scpi_control" in self._remote.features
+
+    def take_control(self, *, again: bool = False) -> None:
+        """Be that client, or raise `NotInControl`. `again`: although another one switched it off since."""
+        if self.has_control:
+            self._scpi({"op": "scpi_take_control", "again": again})
+
+    def release_control(self) -> bool:
+        """Let another client be it. False: something this one switched on is still on, so it stays."""
+        return not self.has_control or bool(self._scpi({"op": "scpi_release_control"})[0]["released"])
+
+    def override(self) -> dict | None:
+        """MetriDeck only (`kind="gui"`): end the client that controls or holds the instrument, for good."""
+        revoked = self._remote.override()
+        self._remote.release()
+        return revoked
+
+    def abandon(self) -> None:
+        """End the connection without saying that all is well: the service switches off what is left on."""
+        self._remote.abort()
+
+    def emergency_off(self, *, own: int | None = None) -> list[dict] | None:
+        """Have the service switch every output off ahead of everybody else; None if it is too old to know how.
+        It ends every client's control, except `own`'s (its id; this client's by default), which asked for it.
+
+        On a connection of its own, so it works while this one waits, or is gone, and from any thread."""
+        if self._connect_again is None:
+            return None
+        urgent = self._connect_again()
+        try:
+            if "scpi_safe_state" not in urgent._remote.features:
+                return None
+            reply, _ = urgent._remote._request({"op": "scpi_safe_state", "own": self.client_id if own is None else own},
+                                               deadline_s=_SAFE_STATE_DEADLINE_S)
+            return list(reply["results"])
+        finally:
+            urgent.close()
 
     def close(self) -> None:
         self._remote.close()

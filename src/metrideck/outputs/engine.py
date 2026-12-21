@@ -1,0 +1,1268 @@
+"""The one authoritative executor of a power supply or electronic load.
+
+Every desktop, Python and CLI operation on the instrument comes here as an intention (change a setting, switch
+an output, Safe State) and the engine decides the exchanges. One executor thread does all instrument I/O, with
+Safe State ahead of everything else. The rules are in docs/design/output-safety-plan.md; in short:
+
+* **Authorization** is `Auth(session, epoch)`, captured when something is decided. An operation that may
+  energise or change a setting is admitted only while its epoch is current, no Safe State is under way or
+  latched, and its session controls the instrument (or may be granted control). Any explicit OFF, every Safe
+  State and every loss of control moves the epoch, so nothing decided before them can follow them.
+* **Reservation**: just before an ON is written the engine checks the authorization again and records who
+  answers for the output. The executor then keeps the conversation until the operation ends or reaches a
+  checkpoint, so a Safe State's OFF always comes after it on the same link.
+* **Evidence**: an output is ON or OFF only from a strictly parsed reply on the current link generation.
+  An ON whose link failed before its outcome was read may still take effect (`uncertain`): only an OFF read
+  `late_command_window_s` after the old link closed clears it, and it is never sent again by itself.
+* **Responsibility**: the session that switched an output on answers for it until it is confirmed off or
+  the session ends cleanly. An abnormal end switches off what it answered for (unless it opted out); an OFF
+  that fails stays an obligation, and nobody else is given control while one is open.
+* **Safe State** is latched: once done, nothing is switched on or changed until a deliberate `rearm()` against
+  that very Safe State.
+"""
+from __future__ import annotations
+
+import itertools
+import logging
+import math
+import queue
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
+
+from ..drivers.protocols import SafeStateResult
+from ..drivers.scpi_profile import LOAD_INPUT
+from ..errors import (ControlDenied, ControlEnded, DsoError, InstrumentMismatch, Interrupted, ProtocolError,
+                      SafeStateLatched, StaleDecision, UncertainExecution, VerificationFailed)
+from .link import LinkLost, ProtectedLink
+from .profile import ProtectedProfile
+
+log = logging.getLogger(__name__)
+
+URGENT, OFF, NORMAL = 0, 1, 2       # job priorities: Safe State, any other switching off, everything else
+_ATTEMPTS = 2                       # per output and Safe State: the second one on a new link
+_SLOW_RELAY_S = 0.3                 # an output that still reads its old state after ON is read once more
+_RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
+
+
+# ---- what the engine publishes ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Auth:
+    """A decision's authorization: valid while `epoch` is the instrument's current one."""
+
+    session: str
+    epoch: int
+
+
+@dataclass(frozen=True)
+class OutputView:
+    """One output as the engine knows it. `state` is `on` or `off` only from valid evidence on the current
+    link; `uncertain`: an earlier ON may still take effect, so OFF is not claimed."""
+
+    channel: str
+    state: Literal["on", "off", "unknown"]
+    reportable: bool
+    settable: bool
+    last_command: bool | None
+    responsible: str | None             # the name of the session that answers for it
+    needs_off: bool                     # an OFF was asked for and has not been confirmed
+    uncertain: bool
+    evidence_at: float | None
+    v_set: float | None = None
+    i_set: float | None = None
+    v_meas: float | None = None
+    i_meas: float | None = None
+    p_meas: float | None = None
+    mode: str | None = None
+    level: float | None = None
+
+
+@dataclass(frozen=True)
+class StopResult:
+    """A completed Safe State: exactly one result per output."""
+
+    revision: int
+    results: tuple[SafeStateResult, ...]
+    by: str
+    at: float
+    request_id: str | None = None
+    duplicate: bool = False
+
+    @property
+    def failed(self) -> list[SafeStateResult]:
+        return [r for r in self.results if r.outcome == "failed"]
+
+
+@dataclass(frozen=True)
+class EngineStatus:
+    instrument: str
+    incarnation: str
+    epoch: int
+    latched: bool
+    stop_revision: int
+    pending_stops: int
+    controller: str | None
+    controller_name: str | None
+    outputs: tuple[OutputView, ...]
+    link_open: bool
+    link_generation: int
+    identity: str | None
+    error: str | None = None
+    last_stop: StopResult | None = None
+    blocked: str | None = None
+
+    def output(self, channel: str) -> OutputView:
+        for o in self.outputs:
+            if o.channel == channel:
+                return o
+        raise KeyError(channel)
+
+
+@dataclass(frozen=True)
+class ApplyResult:
+    channel: str
+    auth: Auth
+    output: OutputView
+    duplicate: bool = False
+
+
+@dataclass(frozen=True)
+class PreserveReport:
+    """What `finish_preserve` did. `errors`: what was not restored (the block's caller raises them);
+    `notes`: what was deliberately left (an output switched off in the block, one that cannot report)."""
+
+    errors: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class OverrideResult:
+    revoked: str
+    results: tuple[SafeStateResult, ...]
+    auth: Auth
+
+
+# ---- the engine's own records ----------------------------------------------------------------------------
+@dataclass
+class _Session:
+    id: str
+    name: str
+    pid: int
+    keep_outputs_on: bool
+    alive: bool = True
+    ended_why: str | None = None        # why it lost control: refused until it deliberately goes on
+    results: OrderedDict = field(default_factory=OrderedDict)    # op id -> Future
+    snapshot: Any = None
+
+
+@dataclass
+class _Output:
+    channel: str
+    reportable: bool
+    settable: bool
+    state: bool | None = None
+    evidence_gen: int = 0
+    evidence_at: float | None = None
+    last_command: bool | None = None
+    responsible: str | None = None      # a session id
+    needs_off: bool = False
+    uncertain_since: float | None = None
+    readings: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class _Job:
+    priority: int
+    kind: str
+    run: Callable[["_Job"], Any]
+    future: Future
+    session: str | None = None
+    auth: Auth | None = None            # a sensitive job is cut short once this is not current any more
+    readonly: bool = False              # a status read: gives way to a waiting Safe State
+
+
+@dataclass
+class _Snapshot:
+    handle: str
+    session: str
+    disruptions: int
+    stop_rev: int
+    saved: dict[str, dict[str, Any]]
+    switched_off: set[str] = field(default_factory=set)     # explicitly, by its own program, in the block
+
+
+class _GiveWay(Exception):
+    """A status read stops for a Safe State that is waiting."""
+
+
+def _finite(name: str, value: float, maximum: float, unit: str) -> float:
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"{name} must be finite, not {value!r}")
+    if v < 0:
+        raise ValueError(f"{name} must be >= 0 {unit}, got {v:g}")
+    if v > maximum:
+        raise ValueError(f"{name} {v:g} {unit} exceeds the profile limit {maximum:g} {unit}")
+    return v
+
+
+class OutputEngine:
+    """One per physical supply or load. `open_transport()` opens a new connection each time it is called."""
+
+    def __init__(self, profile: ProtectedProfile, open_transport: Callable[[], Any], *, instrument_id: str,
+                 expected_identity: str | None = None, clock: Callable[[], float] | None = None,
+                 sleep: Callable[[float], None] | None = None,
+                 on_obligations: Callable[[list[dict]], None] | None = None,
+                 inherited: Iterable[dict] | None = None) -> None:
+        """`on_obligations(records)`: the outputs somebody still answers for, whenever that changes (and before
+        an ON goes out), to be kept where a restarted service finds them. `inherited`: such records from before
+        a restart: changes are refused until they are switched off."""
+        self.profile = profile
+        self.instrument_id = instrument_id
+        self.incarnation = secrets.token_hex(8)
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self.link = ProtectedLink(open_transport, profile, expected_identity=expected_identity,
+                                  clock=self._clock, sleep=self._sleep)
+        self._on_obligations = on_obligations
+        self._lock = threading.RLock()
+        self._ids = itertools.count(1)
+        self._seq = itertools.count()
+        self._sessions: dict[str, _Session] = {}
+        self._outputs = {ch: _Output(ch, profile.reportable(ch), ch in profile.settable) for ch in profile.outputs}
+        self._epoch = 0
+        self._last_change = "nothing yet"
+        self._latched = False
+        self._stop_rev = 0
+        self._pending_stops = 0
+        self._last_stop: StopResult | None = None
+        self._controller: str | None = None
+        self._blocked: str | None = None
+        self._error: str | None = None
+        self._disruptions = 0               # foreign OFFs, Safe States and changes of control: stale snapshots
+        self._disruption_why = ""
+        self._snapshot: _Snapshot | None = None
+        self._sent_obligations: list[dict] | None = None
+        self._listeners: list[Callable[[EngineStatus], None]] = []
+        self._queue: queue.PriorityQueue = queue.PriorityQueue()
+        self._closed = False
+        self._thread = threading.Thread(target=self._executor, name=f"outputs-{instrument_id}", daemon=True)
+        self._thread.start()
+        inherited = [r for r in (inherited or ()) if r.get("channel") in self._outputs]
+        if inherited:
+            self._inherit(inherited)
+
+    # ---- sessions and views -----------------------------------------------------------------------
+    def open_session(self, name: str, *, pid: int = 0, keep_outputs_on: bool = False) -> str:
+        with self._lock:
+            sid = f"{name}#{next(self._ids)}"
+            self._sessions[sid] = _Session(sid, name, int(pid), bool(keep_outputs_on))
+            return sid
+
+    def session_alive(self, session: str, *, pid: int) -> bool:
+        with self._lock:
+            s = self._sessions.get(session)
+            return s is not None and s.alive and s.pid == int(pid)
+
+    def session_name(self, session: str) -> str:
+        with self._lock:
+            s = self._sessions.get(session)
+            return s.name if s is not None else session
+
+    def auth(self, session: str) -> Auth:
+        """The authorization for a decision taken now, on what is known now."""
+        with self._lock:
+            return Auth(session, self._epoch)
+
+    def view(self, error: str | None = None) -> EngineStatus:
+        """What is known, without asking the instrument."""
+        with self._lock:
+            gen, open_ = self.link.generation, self.link.is_open
+            outputs = tuple(self._output_view(o, gen, open_) for o in self._outputs.values())
+            controller = self._controller
+            return EngineStatus(
+                instrument=self.instrument_id, incarnation=self.incarnation, epoch=self._epoch,
+                latched=self._latched, stop_revision=self._stop_rev, pending_stops=self._pending_stops,
+                controller=controller,
+                controller_name=None if controller is None else self._sessions[controller].name,
+                outputs=outputs, link_open=open_, link_generation=gen, identity=self.link.identity,
+                error=error if error is not None else self._error, last_stop=self._last_stop,
+                blocked=self._blocked)
+
+    def _output_view(self, o: _Output, gen: int, open_: bool) -> OutputView:
+        fresh = o.state is not None and open_ and o.evidence_gen == gen
+        uncertain = o.uncertain_since is not None
+        state = "unknown" if not fresh or (uncertain and o.state is False) else ("on" if o.state else "off")
+        responsible = None if o.responsible is None else self._sessions[o.responsible].name
+        r = o.readings
+        return OutputView(o.channel, state, o.reportable, o.settable, o.last_command, responsible, o.needs_off,
+                          uncertain, o.evidence_at, r.get("v_set"), r.get("i_set"), r.get("v_meas"),
+                          r.get("i_meas"), r.get("p_meas"), r.get("mode"), r.get("level"))
+
+    def add_listener(self, fn: Callable[[EngineStatus], None]) -> Callable[[], None]:
+        with self._lock:
+            self._listeners.append(fn)
+
+        def remove() -> None:
+            with self._lock:
+                if fn in self._listeners:
+                    self._listeners.remove(fn)
+        return remove
+
+    def _publish(self) -> None:
+        """Outside the engine lock: listeners may take the service's locks."""
+        status = self.view()
+        with self._lock:
+            listeners = list(self._listeners)
+        for fn in listeners:
+            try:
+                fn(status)
+            except Exception:  # noqa: BLE001 - a listener never stops the engine
+                log.exception("output listener failed")
+
+    # ---- admission (under the lock, on the caller's thread) ---------------------------------------
+    def _session(self, session: str) -> _Session:
+        s = self._sessions.get(session)
+        if s is None or not s.alive:
+            raise DsoError(f"{self.instrument_id}: no open session {session!r}")
+        return s
+
+    def _who(self, session: str) -> str:
+        s = self._sessions[session]
+        return f"{s.name} (PID {s.pid})" if s.pid else s.name
+
+    def _invalidate(self, why: str) -> None:
+        self._epoch += 1
+        self._last_change = why
+
+    def _disrupt(self, why: str) -> None:
+        self._disruptions += 1
+        self._disruption_why = why
+
+    def _revoke(self, why: str) -> None:
+        self._disrupt(why)
+        if self._controller is not None:
+            self._sessions[self._controller].ended_why = why
+            log.info("%s: %s; %s no longer controls it", self.instrument_id, why, self._who(self._controller))
+            self._controller = None
+
+    def _admit(self, session: str, auth: Auth | None, *, renew: bool = False) -> None:
+        """May `session` change the instrument now, on what it decided at `auth`? Grants control if free."""
+        s = self._session(session)
+        if self._pending_stops:
+            raise SafeStateLatched(f"{self.instrument_id}: a Safe State is under way", revision=self._stop_rev)
+        if self._latched:
+            by = self._last_stop.by if self._last_stop else "somebody"
+            raise SafeStateLatched(f"{self.instrument_id}: {by} did a Safe State; it must be enabled again "
+                                   "deliberately before anything is switched on or changed",
+                                   revision=self._stop_rev)
+        current = auth is not None and auth.session == session and auth.epoch == self._epoch
+        if s.ended_why is not None:
+            if not (renew and current):
+                raise ControlEnded(f"{s.ended_why}, which ended this program's control of {self.instrument_id}. "
+                                   "Open it again to go on.")
+            s.ended_why = None
+        if self._blocked:
+            raise ControlDenied(f"{self.instrument_id}: {self._blocked}")
+        if self._controller not in (None, session):
+            raise ControlDenied(f"{self.instrument_id} is controlled by {self._who(self._controller)}. Until that "
+                                "program closes it, others can read it and switch it off, but not change it.")
+        if self._controller is None:
+            for o in self._outputs.values():
+                if o.responsible not in (None, session) and (
+                        o.state is not False or o.needs_off or o.uncertain_since is not None):
+                    raise ControlDenied(f"{self.instrument_id}: {self._who(o.responsible)} still answers for "
+                                        f"{o.channel}, which may be on")
+        if not current:
+            raise StaleDecision(f"{self.instrument_id} changed since this was decided ({self._last_change}): "
+                                "look again")
+        self._controller = session
+
+    def _submit(self, job: _Job) -> Future:
+        if self._closed:
+            raise DsoError(f"{self.instrument_id}: closed")
+        self._queue.put((job.priority, next(self._seq), job))
+        return job.future
+
+    def _dedupe(self, session: str, op_id: str | None) -> Future | None:
+        if op_id is None:
+            return None
+        s = self._session(session)
+        old = s.results.get(op_id)
+        if old is None:
+            return None
+        if not old.done():
+            return old
+        dup: Future = Future()
+        exc = old.exception()
+        if exc is not None:
+            dup.set_exception(exc)
+        else:
+            dup.set_result(replace(old.result(), duplicate=True))
+        return dup
+
+    def _remember(self, session: str, op_id: str | None, future: Future) -> None:
+        if op_id is None:
+            return
+        results = self._sessions[session].results
+        results[op_id] = future
+        while len(results) > _RESULTS_KEPT:
+            results.popitem(last=False)
+
+    # ---- operations ---------------------------------------------------------------------------------
+    def submit_status(self, session: str, *, measure: bool = True, raise_errors: bool = False) -> Future:
+        with self._lock:
+            self._session(session)
+        job = _Job(NORMAL, "status", lambda j: self._run_status(j, measure, raise_errors), Future(), session,
+                   readonly=True)
+        return self._submit(job)
+
+    def status(self, session: str, *, measure: bool = True, raise_errors: bool = False,
+               timeout: float | None = 60.0) -> EngineStatus:
+        return self.submit_status(session, measure=measure, raise_errors=raise_errors).result(timeout)
+
+    def submit_query(self, session: str, cmd: str) -> Future:
+        """One of the profile's own read-only queries, as raw SCPI: its reply as text."""
+        cmd = str(cmd).strip()
+        if not self.profile.allows_query(cmd):
+            raise DsoError(f"{cmd!r} is not one of {self.profile.name}'s own queries: a protected supply or load "
+                           "takes no other raw SCPI")
+        with self._lock:
+            self._session(session)
+
+        def run(job: _Job) -> str:
+            try:
+                self._checkpoint(job)
+            except _GiveWay:
+                raise Interrupted(f"{self.instrument_id}: a Safe State came first") from None
+            self._ensure_link()
+            return self.link.query(cmd)
+        return self._submit(_Job(NORMAL, "query", run, Future(), session, readonly=True))
+
+    def query(self, session: str, cmd: str, *, timeout: float | None = 60.0) -> str:
+        return self.submit_query(session, cmd).result(timeout)
+
+    def submit_apply(self, session: str, auth: Auth | None, channel: str, *, volts: float | None = None,
+                     amps: float | None = None, on: bool | None = None, op_id: str | None = None,
+                     renew: bool = False) -> Future:
+        """Change a supply output's settings and switch it, in an order that is safe while it is live."""
+        if self.profile.kind != "supply":
+            raise DsoError(f"{self.profile.name} is not a power supply")
+        ch = str(channel).strip()
+        if ch not in self._outputs:
+            raise ValueError(f"unknown channel {ch!r} for {self.profile.name} (valid: {', '.join(self._outputs)})")
+        if (volts is not None or amps is not None) and ch not in self.profile.settable:
+            raise ValueError(f"{ch} of {self.profile.name} can be switched, but not set")
+        v = None if volts is None else _finite(f"{ch} voltage", volts, self.profile.limit(ch, "v_max"), "V")
+        a = None if amps is None else _finite(f"{ch} current", amps, self.profile.limit(ch, "i_max"), "A")
+        settings = v is not None or a is not None
+        with self._lock:
+            dup = self._dedupe(session, op_id)
+            if dup is not None:
+                return dup
+            s = self._session(session)
+            if on is False:
+                if settings:
+                    self._admit(session, auth, renew=renew)
+                why = f"{s.name} switched {ch} off"
+                self._invalidate(why)
+                if self._controller != session:
+                    self._revoke(why)
+                elif self._snapshot is not None and self._snapshot.session == session:
+                    self._snapshot.switched_off.add(ch)
+                job_auth = Auth(session, self._epoch) if settings else None
+                priority = OFF
+            else:
+                self._admit(session, auth, renew=renew)
+                job_auth, priority = Auth(session, self._epoch), NORMAL
+            job = _Job(priority, "apply", lambda j: self._run_apply(j, ch, v, a, on), Future(), session, job_auth)
+            self._remember(session, op_id, job.future)
+            future = self._submit(job)
+        self._publish()
+        return future
+
+    def apply(self, session: str, auth: Auth | None, channel: str, *, timeout: float | None = 120.0,
+              **kw: Any) -> ApplyResult:
+        return self.submit_apply(session, auth, channel, **kw).result(timeout)
+
+    def submit_apply_load(self, session: str, auth: Auth | None, *, mode: str | None = None,
+                          level: float | None = None, on: bool | None = None, expected_mode: str | None = None,
+                          op_id: str | None = None, renew: bool = False) -> Future:
+        """Change a load's mode and level and switch its input, in an order that is safe while it is live."""
+        if self.profile.kind != "load":
+            raise DsoError(f"{self.profile.name} is not an electronic load")
+        canon = None if mode is None else self.profile.known_mode(mode)
+        expected = None if expected_mode is None else self.profile.known_mode(expected_mode)
+        if level is not None and canon is not None:
+            _finite(f"{canon} level", level, self.profile.limit(canon, "max"), "")
+        settings = mode is not None or level is not None
+        with self._lock:
+            dup = self._dedupe(session, op_id)
+            if dup is not None:
+                return dup
+            s = self._session(session)
+            if on is False:
+                if settings:
+                    self._admit(session, auth, renew=renew)
+                why = f"{s.name} switched the input off"
+                self._invalidate(why)
+                if self._controller != session:
+                    self._revoke(why)
+                elif self._snapshot is not None and self._snapshot.session == session:
+                    self._snapshot.switched_off.add(LOAD_INPUT)
+                job_auth = Auth(session, self._epoch) if settings else None
+                priority = OFF
+            else:
+                self._admit(session, auth, renew=renew)
+                job_auth, priority = Auth(session, self._epoch), NORMAL
+            job = _Job(priority, "apply", lambda j: self._run_apply_load(j, canon, level, on, expected), Future(),
+                       session, job_auth)
+            self._remember(session, op_id, job.future)
+            future = self._submit(job)
+        self._publish()
+        return future
+
+    def apply_load(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0,
+                   **kw: Any) -> ApplyResult:
+        return self.submit_apply_load(session, auth, **kw).result(timeout)
+
+    def request_safe_state(self, session: str, *, request_id: str | None = None) -> Future:
+        """Admit a Safe State now (any session may) and return its future: `StopResult`."""
+        with self._lock:
+            dup = self._dedupe(session, request_id)
+            if dup is not None:
+                return dup
+            why = f"{self._sessions[session].name if session in self._sessions else session} asked for a Safe State"
+            self._pending_stops += 1
+            self._invalidate(why)
+            self._revoke(why)               # (counts as a disruption even with nobody in control)
+            job = _Job(URGENT, "safe_state", lambda j: self._run_safe_state(j, why, request_id), Future(), session)
+            self._remember(session, request_id, job.future)
+            future = self._submit(job)
+        self._publish()
+        return future
+
+    def safe_state(self, session: str, *, request_id: str | None = None,
+                   timeout: float | None = 120.0) -> StopResult:
+        return self.request_safe_state(session, request_id=request_id).result(timeout)
+
+    def acknowledge_off(self, session: str, channel: str, *, timeout: float | None = 60.0) -> None:
+        """A person's word that an output which cannot report itself is off, after OFF was sent to it. Its state
+        stays unknown; what changes is that nobody answers for it any more."""
+        ch = str(channel).strip()
+        if ch not in self._outputs:
+            raise ValueError(f"unknown channel {ch!r} for {self.profile.name}")
+        if self._outputs[ch].reportable:
+            raise DsoError(f"{self.instrument_id} {ch} reports its own state: there is nothing to acknowledge")
+        with self._lock:
+            self._session(session)
+            who = self._who(session)
+
+        def run(job: _Job) -> None:
+            with self._lock:
+                o = self._outputs[ch]
+                if o.last_command is not False or o.uncertain_since is not None:
+                    raise DsoError(f"{self.instrument_id} {ch}: OFF has not been sent since it was last switched "
+                                   "on: switch it off first")
+                o.responsible, o.needs_off = None, False
+            log.info("%s %s: %s confirmed it is off (it cannot report itself)", self.instrument_id, ch, who)
+        self._submit(_Job(OFF, "acknowledge", run, Future(), session)).result(timeout)
+        self._publish()
+
+    def rearm(self, session: str, revision: int) -> Auth:
+        """Enable the instrument again after the Safe State `revision`, which the caller has seen."""
+        with self._lock:
+            s = self._session(session)
+            if self._pending_stops:
+                raise SafeStateLatched(f"{self.instrument_id}: a Safe State is still under way",
+                                       revision=self._stop_rev)
+            if revision != self._stop_rev:
+                raise StaleDecision(f"{self.instrument_id}: the latest Safe State is {self._stop_rev}, not {revision}:"
+                                    " look again")
+            self._latched = False
+            s.ended_why = None
+            self._invalidate(f"{s.name} enabled it again")
+            auth = Auth(session, self._epoch)
+        self._publish()
+        return auth
+
+    def end_session(self, session: str, *, clean: bool, timeout: float | None = 120.0) -> list[SafeStateResult]:
+        """The session ends. `clean`: on purpose, so what it left on stays on (but a failed OFF is still
+        switched off). Otherwise what it answers for is switched off, unless it opted out."""
+        with self._lock:
+            s = self._sessions.get(session)
+            if s is None or not s.alive:
+                return []
+            s.alive = False
+            s.snapshot = None
+            if self._snapshot is not None and self._snapshot.session == session:
+                self._snapshot = None
+            if self._controller == session:
+                self._controller = None
+                self._invalidate(f"{s.name} ended")
+                self._disrupt(f"{s.name} ended")
+            mine = []
+            for ch, o in self._outputs.items():
+                if o.responsible != session:
+                    continue
+                if o.needs_off or o.uncertain_since is not None or not (clean or s.keep_outputs_on):
+                    mine.append(ch)
+                else:
+                    o.responsible = None        # left on on purpose: nobody answers for it any more
+            if not mine:
+                if not any(o.responsible == session for o in self._outputs.values()):
+                    self._sessions.pop(session, None)
+                future = None
+            else:
+                why = f"the service switched off {', '.join(mine)} for {self._who(session)}"
+                job = _Job(OFF, "cleanup", lambda j: self._run_cleanup(j, session, mine, why), Future(), None)
+                future = self._submit(job)
+        self._publish()
+        return [] if future is None else future.result(timeout)
+
+    def override(self, session: str, *, expected_controller: str, expected_epoch: int,
+                 timeout: float | None = 120.0) -> OverrideResult:
+        """Take control from exactly `expected_controller`, as seen at `expected_epoch`: what it answers for is
+        switched off first."""
+        with self._lock:
+            me = self._session(session)
+            if self._controller != expected_controller or self._epoch != expected_epoch:
+                raise StaleDecision(f"{self.instrument_id} changed since you looked ({self._last_change}): "
+                                    "look again")
+            target = self._sessions[expected_controller]
+            why = f"{me.name} took over {self.instrument_id}"
+            self._invalidate(why)
+            self._revoke(why)
+            self._controller = session
+            mine = [ch for ch, o in self._outputs.items() if o.responsible == expected_controller]
+            job = _Job(OFF, "override", lambda j: self._run_override(j, session, target.id, mine, why), Future(),
+                       session)
+            future = self._submit(job)
+        self._publish()
+        return future.result(timeout)
+
+    def begin_preserve(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0) -> str:
+        """Take the snapshot `preserved()` restores. Needs control; blocks do not nest on one instrument."""
+        with self._lock:
+            if self._snapshot is not None:
+                raise DsoError(f"{self.instrument_id}: a preserved() block is already open (by "
+                               f"{self._who(self._snapshot.session)}); blocks do not nest")
+            self._admit(session, auth)
+            job = _Job(NORMAL, "begin_preserve", self._run_begin_preserve, Future(), session,
+                       Auth(session, self._epoch))
+            future = self._submit(job)
+        return future.result(timeout)
+
+    def finish_preserve(self, session: str, handle: str, *, normal: bool,
+                        timeout: float | None = 120.0) -> PreserveReport:
+        """Restore the snapshot: OFF everywhere it matters, every setting back and verified, and only then (after
+        a `normal` end) ON again for what was on. A stale snapshot writes nothing."""
+        with self._lock:
+            snap = self._snapshot
+            if snap is None or snap.handle != handle or snap.session != session:
+                raise DsoError(f"{self.instrument_id}: no such preserved() block (it ended with its session)")
+            self._snapshot = None
+            stale = self._stale_why(snap)
+            if stale is not None:
+                return PreserveReport(errors=(f"the settings were not restored: {stale}",))
+            job = _Job(NORMAL, "finish_preserve", lambda j: self._run_finish_preserve(j, snap, normal), Future(),
+                       session, Auth(session, self._epoch))
+            future = self._submit(job)
+        return future.result(timeout)
+
+    def _stale_why(self, snap: _Snapshot) -> str | None:
+        """Under the lock: why this snapshot may not restore anything any more."""
+        if self._pending_stops or self._latched or self._stop_rev != snap.stop_rev:
+            return "a Safe State was done meanwhile"
+        if self._controller != snap.session:
+            ended = self._sessions[snap.session].ended_why if snap.session in self._sessions else None
+            return ended or "this program no longer controls the instrument"
+        if self._disruptions != snap.disruptions:
+            return self._disruption_why
+        return None
+
+    def close(self) -> None:
+        """Stop the executor (after what it is doing) and close the link. Outputs stay as they are."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._queue.put((NORMAL + 1, next(self._seq), None))
+        self._thread.join(10.0)
+
+    # ---- the executor ---------------------------------------------------------------------------------
+    def _executor(self) -> None:
+        while True:
+            _prio, _seq, job = self._queue.get()
+            if job is None:
+                break
+            if not job.future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = job.run(job)
+            except BaseException as exc:  # noqa: BLE001 - it goes to whoever waits for the job
+                job.future.set_exception(exc)
+            else:
+                job.future.set_result(result)
+            try:
+                self._sync_obligations()
+            except Exception:  # noqa: BLE001
+                log.exception("%s: could not record what is still on", self.instrument_id)
+            self._publish()
+        self.link.close()
+
+    def _urgent_waiting(self) -> bool:
+        with self._lock:
+            return self._pending_stops > 0
+
+    def _checkpoint(self, job: _Job | None) -> None:
+        """Between two exchanges: is this job still wanted?"""
+        if job is None:
+            return
+        if job.readonly:
+            if self._urgent_waiting():
+                raise _GiveWay()
+            return
+        if job.auth is not None:
+            with self._lock:
+                if job.auth.epoch != self._epoch:
+                    raise Interrupted(f"{self.instrument_id}: cut short, {self._last_change}")
+
+    def _ensure_link(self) -> None:
+        if not self.link.is_open:
+            self.link.open()
+
+    def _read_state(self, ch: str) -> bool:
+        """Ask the instrument. A reply that is not a state drops the link: it may belong to another question."""
+        query = self.profile.state_query(ch)
+        reply = self.link.query(query)
+        now, gen = self._clock(), self.link.generation
+        with self._lock:
+            sharing = [c for c, o in self._outputs.items() if o.reportable and self.profile.state_query(c) == query]
+        states: dict[str, bool] = {}
+        try:
+            for c in sharing:
+                states[c] = self.profile.parse_state(c, reply)
+        except ProtocolError:
+            self.link.drop(f"{query!r} was answered with {reply!r}")
+            raise
+        with self._lock:
+            for c, on in states.items():
+                o = self._outputs[c]
+                o.state, o.evidence_gen, o.evidence_at = on, gen, now
+                if (not on and o.uncertain_since is not None
+                        and now - o.uncertain_since >= self.profile.late_command_window_s):
+                    o.uncertain_since = None
+                if not on and o.uncertain_since is None and o.last_command is not True:
+                    o.needs_off, o.responsible = False, None    # off, and nothing on its way: discharged
+        return states[ch]
+
+    def _reserve_on(self, job: _Job, ch: str) -> None:
+        with self._lock:
+            if job.auth is None or job.auth.epoch != self._epoch or self._controller != job.session:
+                raise Interrupted(f"{self.instrument_id} {ch}: not switched on, {self._last_change}")
+            o = self._outputs[ch]
+            o.responsible = job.session
+            o.state, o.last_command = None, None
+        self._sync_obligations()                # before the ON can arrive: recovery depends on it
+
+    def _obligations_locked(self) -> list[dict]:
+        out = []
+        for o in self._outputs.values():
+            if o.responsible is not None or o.needs_off or o.uncertain_since is not None:
+                s = self._sessions.get(o.responsible) if o.responsible else None  # noqa: F841
+                out.append({"channel": o.channel, "session": None if s is None else s.name,
+                            "pid": None if s is None else s.pid, "needs_off": o.needs_off,
+                            "uncertain": o.uncertain_since is not None})
+        return out
+
+    def _switch(self, job: _Job | None, ch: str, on: bool) -> bool | None:
+        """Switch and read it back. None: this output cannot report itself. ON is sent once; OFF once more if
+        the output still reads ON."""
+        o = self._outputs[ch]
+        cmd = self.profile.switch_command(ch, on)
+        if on:
+            assert job is not None
+            self._reserve_on(job, ch)
+        else:
+            with self._lock:
+                o.needs_off, o.state = True, None
+        try:
+            self.link.write(cmd)
+            with self._lock:
+                o.last_command = on
+            self.link.settle(self.profile.switch_settle_s())
+            if not o.reportable:
+                return None
+            state = self._read_state(ch)
+            if state is not on:
+                if on:
+                    self.link.settle(_SLOW_RELAY_S)
+                else:
+                    self.link.write(cmd)
+                    self.link.settle(self.profile.switch_settle_s())
+                state = self._read_state(ch)
+        except LinkLost as exc:
+            if on:
+                with self._lock:
+                    o.uncertain_since = self.link.dropped_at if self.link.dropped_at is not None else self._clock()
+                raise UncertainExecution(f"{self.instrument_id} {ch}: the link failed while ON was on its way, "
+                                         f"so it may still take effect ({exc}). It is not sent again.") from exc
+            raise
+        if state is not on:
+            said = "it still reads ON" if state else "it reads OFF"
+            raise VerificationFailed(f"{self.instrument_id} {ch}: {'ON' if on else 'OFF'} was sent, but {said}")
+        if not on:
+            with self._lock:
+                if o.uncertain_since is None:   # else an earlier ON may still land: it is still answered for
+                    o.needs_off = False
+                    o.responsible = None
+        return True
+
+    def _switch_off_verified(self, ch: str) -> SafeStateResult:
+        """Never raises. Tried twice, the second time on a new link; an ON that may still land is waited for."""
+        why = ""
+        for attempt in range(_ATTEMPTS):
+            try:
+                if attempt:
+                    self.link.drop(f"switching {ch} off again: {why}")
+                self._ensure_link()
+                confirmed = self._switch(None, ch, False)
+                if confirmed is None:
+                    return SafeStateResult(ch, "unconfirmed", "OFF was sent; this output cannot report itself")
+                if self._wait_out_late_on(ch):
+                    return SafeStateResult(ch, "confirmed")
+                why = "an earlier ON may still take effect"
+            except InstrumentMismatch as exc:
+                return SafeStateResult(ch, "failed", str(exc))
+            except Exception as exc:  # noqa: BLE001 - the other outputs are still switched off
+                why = str(exc) or type(exc).__name__
+        with self._lock:
+            self._outputs[ch].needs_off = True
+        return SafeStateResult(ch, "failed", why)
+
+    def _switch_off_and_wait(self, ch: str) -> None:
+        """An explicit OFF: confirmed, and not claimed while an earlier ON may still land."""
+        if self._switch(None, ch, False) and not self._wait_out_late_on(ch):
+            raise UncertainExecution(f"{self.instrument_id} {ch}: switched off, but an earlier ON may still take "
+                                     "effect")
+
+    def _wait_out_late_on(self, ch: str) -> bool:
+        """An ON lost on a dropped link: wait until it can no longer land, then read once more (OFF again if it
+        did land). True once it is off with nothing left that could switch it on."""
+        o = self._outputs[ch]
+        for _ in range(_ATTEMPTS):
+            with self._lock:
+                since = o.uncertain_since
+            if since is None:
+                return True
+            left = since + self.profile.late_command_window_s - self._clock()
+            if left > 0:
+                self.link.settle(left)
+            if self._read_state(ch):
+                self._switch(None, ch, False)
+                self._read_state(ch)
+        with self._lock:
+            return o.uncertain_since is None
+
+    # ---- jobs -------------------------------------------------------------------------------------------
+    def _run_status(self, job: _Job, measure: bool, raise_errors: bool) -> EngineStatus:
+        try:
+            self._ensure_link()
+            asked: set[str] = set()
+            for ch, o in self._outputs.items():
+                self._checkpoint(job)
+                if o.reportable and self.profile.state_query(ch) not in asked:
+                    asked.add(self.profile.state_query(ch))
+                    self._read_state(ch)
+            if measure:
+                self._read_settings(job)
+            with self._lock:
+                self._error = None
+        except _GiveWay:
+            return self.view("interrupted by a Safe State")
+        except (DsoError, ProtocolError) as exc:
+            if raise_errors:
+                raise
+            with self._lock:
+                self._error = str(exc)
+            return self.view()
+        return self.view()
+
+    def _read_settings(self, job: _Job) -> None:
+        p, ident = self.profile, self.link.identity
+        try:
+            if p.kind == "supply":
+                for ch in p.settable:
+                    self._checkpoint(job)
+                    r: dict[str, Any] = {}
+                    for key, name in (("v_set", "set_voltage"), ("i_set", "set_current")):
+                        q = p.setpoint_query(name, ch)
+                        r[key] = None if q is None else p.parse_setpoint(name, self.link.query(q), identity=ident)
+                    for key, name in (("v_meas", "read_voltage"), ("i_meas", "read_current")):
+                        q = p.measure_query(name, ch)
+                        r[key] = None if q is None else p.measure(name, ch, self.link.query(q), identity=ident).value
+                    with self._lock:
+                        self._outputs[ch].readings = r
+            else:
+                r = {"mode": self._read_mode()}
+                q = p.setpoint_query(p.level_command(r["mode"]))
+                name = p.level_command(r["mode"])
+                r["level"] = None if q is None else p.parse_setpoint(name, self.link.query(q), identity=ident)
+                for key, name in (("v_meas", "read_voltage"), ("i_meas", "read_current"), ("p_meas", "read_power")):
+                    self._checkpoint(job)
+                    q = p.measure_query(name)
+                    r[key] = None if q is None else p.measure(name, None, self.link.query(q), identity=ident).value
+                with self._lock:
+                    self._outputs[LOAD_INPUT].readings = r
+        except ProtocolError as exc:
+            self.link.drop(f"a reply was not what was asked for: {exc}")
+            raise
+
+    def _read_mode(self) -> str:
+        q = self.profile.setpoint_query("set_mode")
+        if q is None:
+            raise DsoError(f"{self.profile.name} cannot report its mode")
+        reply = self.link.query(q)
+        try:
+            return self.profile.parse_mode(reply)
+        except ProtocolError:
+            self.link.drop(f"{q!r} was answered with {reply!r}")
+            raise
+
+    def _set(self, job: _Job, name: str, ch: str | None, value: float, *, below_ok: bool = True) -> float:
+        """Write one setting and check its readback: below by up to one step, above by at most half of one."""
+        p = self.profile
+        self._checkpoint(job)
+        self.link.write(p.setpoint_write(name, ch, value))
+        self.link.settle(p.settle_s(name))
+        q = p.setpoint_query(name, ch)
+        if q is None:
+            return value
+        try:
+            got = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
+        except ProtocolError as exc:
+            self.link.drop(f"{q!r}: {exc}")
+            raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
+        step = p.tolerance(name)
+        low = step if below_ok else step / 2
+        if value - got > low + 1e-9 or got - value > step / 2 + 1e-9:
+            raise VerificationFailed(f"{self.instrument_id} {ch or ''} {name.removeprefix('set_')} readback "
+                                     f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
+        return got
+
+    def _live(self, ch: str) -> bool:
+        """May it be on? Only the instrument's own OFF says no, or our own OFF where it cannot report one."""
+        o = self._outputs[ch]
+        if not o.reportable:
+            return o.last_command is not False
+        return self._read_state(ch) is not False
+
+    def _result(self, job: _Job, ch: str) -> ApplyResult:
+        with self._lock:
+            view = self._output_view(self._outputs[ch], self.link.generation, self.link.is_open)
+            return ApplyResult(ch, Auth(job.session, self._epoch), view)
+
+    def _run_apply(self, job: _Job, ch: str, v: float | None, a: float | None, on: bool | None) -> ApplyResult:
+        self._ensure_link()
+        if on is False:
+            self._switch_off_and_wait(ch)
+        if v is not None or a is not None:
+            steps = [("set_voltage", v), ("set_current", a)]
+            if v is not None and a is not None and on is not False and self._live(ch):
+                p = self.profile
+                try:
+                    v_now = p.parse_setpoint("set_voltage", self.link.query(p.setpoint_query("set_voltage", ch)))
+                    i_now = p.parse_setpoint("set_current", self.link.query(p.setpoint_query("set_current", ch)))
+                except (ProtocolError, TypeError) as exc:
+                    self.link.drop(f"settings unreadable: {exc}")
+                    raise DsoError(f"{self.instrument_id} {ch} may be on and its present settings cannot be read, "
+                                   "so there is no safe order to change them in: switch it off first") from exc
+                if v >= v_now:      # the current limit first; if it rises too, the order does not matter
+                    steps.reverse()
+                del i_now
+            for name, value in steps:
+                if value is not None:
+                    self._set(job, name, ch, value)
+        if on:
+            self._checkpoint(job)
+            self._switch(job, ch, True)
+            self._checkpoint(job)           # switched on, and then cut short: the caller must not count on it
+        return self._result(job, ch)
+
+    def _run_apply_load(self, job: _Job, mode: str | None, level: float | None, on: bool | None,
+                        expected: str | None) -> ApplyResult:
+        p = self.profile
+        self._ensure_link()
+        if on is False:
+            self._switch_off_and_wait(LOAD_INPUT)
+            if mode is None and level is None:
+                return self._result(job, LOAD_INPUT)
+        now = self._read_mode()
+        if expected is not None and expected != now:
+            raise StaleDecision(f"{self.instrument_id}: the load is in {now} now, not {expected}: look again")
+        canon = mode or now
+        if level is not None:
+            _finite(f"{canon} level", level, p.limit(canon, "max"), "")
+        state = self._read_state(LOAD_INPUT) if self._outputs[LOAD_INPUT].reportable else None
+        live = on is not False and state is not False
+        was_on = state is True
+        changing = mode is not None and canon != now
+        if changing and level is None and (live or on):
+            raise ValueError(f"changing to {canon} on a live load needs the new level too")
+        if changing and live:
+            self._checkpoint(job)
+            self._switch(None, LOAD_INPUT, False)       # the operation's own step: it ends nothing
+        try:
+            if changing:
+                self._checkpoint(job)
+                self.link.write(p.mode_write(canon))
+                self.link.settle(p.settle_s("set_mode"))
+                got = self._read_mode()
+                if got != canon:
+                    raise VerificationFailed(f"{self.instrument_id} mode readback mismatch: asked {canon}, got {got}")
+            if level is not None:
+                self._set(job, p.level_command(canon), None, level, below_ok=False)
+        except Exception as exc:
+            if changing and live:
+                raise type(exc)(f"{exc} (the input was left OFF)") from exc
+            raise
+        if on or (changing and was_on):
+            self._checkpoint(job)
+            self._switch(job, LOAD_INPUT, True)
+            self._checkpoint(job)
+        return self._result(job, LOAD_INPUT)
+
+    def _read_saved(self, ch: str) -> dict[str, Any]:
+        """The settings of one output as they are now, strictly read. Empty if it has none to restore."""
+        p, ident = self.profile, self.link.identity
+        if not p.restorable(ch):
+            return {}
+        if p.kind == "supply":
+            return {name: p.parse_setpoint(name, self.link.query(p.setpoint_query(name, ch)), identity=ident)
+                    for name in ("set_voltage", "set_current")}
+        mode = self._read_mode()
+        name = p.level_command(mode)
+        return {"mode": mode, name: p.parse_setpoint(name, self.link.query(p.setpoint_query(name)), identity=ident)}
+
+    def _differs(self, ch: str, saved: dict[str, Any], now: dict[str, Any]) -> bool:
+        for key, value in saved.items():
+            if key == "mode":
+                if now.get("mode") != value:
+                    return True
+            elif key not in now or abs(now[key] - value) > self.profile.tolerance(key) / 2 + 1e-9:
+                return True
+        return False
+
+    def _run_begin_preserve(self, job: _Job) -> str:
+        self._ensure_link()
+        saved: dict[str, dict[str, Any]] = {}
+        try:
+            for ch, o in self._outputs.items():
+                self._checkpoint(job)
+                on = self._read_state(ch) if o.reportable else o.last_command
+                saved[ch] = {"on": on, "settings": self._read_saved(ch)}
+        except ProtocolError as exc:
+            self.link.drop(f"a reply was not what was asked for: {exc}")
+            raise DsoError(f"{self.instrument_id}: the present settings could not be read, so they could not be "
+                           f"saved: {exc}") from exc
+        with self._lock:
+            self._checkpoint(job)
+            if self._snapshot is not None:
+                raise DsoError(f"{self.instrument_id}: a preserved() block is already open")
+            handle = secrets.token_hex(6)
+            self._snapshot = _Snapshot(handle, job.session, self._disruptions, self._stop_rev, saved)
+            return handle
+
+    def _run_finish_preserve(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
+        errors: list[str] = []
+        notes: list[str] = []
+        p = self.profile
+        reenabled: list[str] = []
+        try:
+            self._ensure_link()
+            # what is different now
+            now: dict[str, dict[str, Any]] = {}
+            energised_unreportable = []
+            for ch, o in self._outputs.items():
+                self._checkpoint(job)
+                if not o.reportable:
+                    if o.last_command is True or o.responsible == snap.session:
+                        energised_unreportable.append(ch)
+                    continue
+                try:
+                    now[ch] = {"on": self._read_state(ch), "settings": self._read_saved(ch)}
+                except ProtocolError as exc:
+                    self.link.drop(str(exc))
+                    now[ch] = {"on": None, "settings": {}}
+            changed = not normal or bool(energised_unreportable) or any(
+                now[ch]["on"] != snap.saved[ch]["on"] or self._differs(ch, snap.saved[ch]["settings"],
+                                                                     now[ch]["settings"])
+                for ch in now)
+            if not changed:
+                return PreserveReport()
+            # 1: everything that takes part goes off, confirmed, before any setting changes
+            failed: set[str] = set()
+            for ch in [*now, *energised_unreportable]:
+                result = self._switch_off_verified(ch)
+                if result.outcome == "failed":
+                    failed.add(ch)
+                    errors.append(f"{ch}: {result.detail}" + ("; its settings were left as they are"
+                                                             if p.restorable(ch) else ""))
+                elif result.outcome == "unconfirmed":
+                    notes.append(f"{ch} was switched off; it cannot report itself, so it is not switched back on")
+            self._checkpoint(job)
+            # 2: every setting back, and verified
+            for ch in now:
+                saved = snap.saved[ch]["settings"]
+                if ch in failed or not saved:
+                    continue
+                if not self._differs(ch, saved, now[ch]["settings"]):
+                    continue
+                try:
+                    self._restore_settings(job, ch, saved)
+                except Interrupted:
+                    raise
+                except (DsoError, ProtocolError) as exc:
+                    errors.append(f"{ch}: {exc}")
+            # 3: ON again, only after a normal end and once everything is back
+            if not normal or errors:
+                if normal:
+                    errors.append("nothing was switched back on, as not all settings were restored")
+                return PreserveReport(tuple(errors), tuple(notes))
+            for ch in now:
+                if snap.saved[ch]["on"] is not True:
+                    continue
+                if ch in snap.switched_off:
+                    notes.append(f"{ch} was switched off in the block, so it stays off")
+                    continue
+                self._checkpoint(job)
+                try:
+                    self._switch(job, ch, True)
+                    reenabled.append(ch)
+                except Interrupted:
+                    raise
+                except DsoError as exc:
+                    errors.append(f"{ch}: {exc}")
+                    for back in [*reenabled, ch]:
+                        self._switch_off_verified(back)
+                    break
+        except Interrupted as exc:
+            errors.append(f"restoring was cut short: {exc}")
+        except (DsoError, ProtocolError) as exc:
+            errors.append(str(exc))
+        return PreserveReport(tuple(errors), tuple(notes))
+
+    def _restore_settings(self, job: _Job, ch: str, saved: dict[str, Any]) -> None:
+        p = self.profile
+        if p.kind == "supply":
+            for name in ("set_voltage", "set_current"):
+                self._set(job, name, ch, saved[name])
+            return
+        mode = saved["mode"]
+        self._checkpoint(job)
+        self.link.write(p.mode_write(mode))
+        self.link.settle(p.settle_s("set_mode"))
+        if self._read_mode() != mode:
+            raise VerificationFailed(f"{self.instrument_id}: the mode did not go back to {mode}")
+        name = p.level_command(mode)
+        self._set(job, name, None, saved[name], below_ok=False)
+
+    def _inherit(self, records: list[dict]) -> None:
+        """Outputs a program had switched on before the service restarted. Until they are confirmed off,
+        changes are refused; they are switched off as soon as the instrument is proven to be the same one."""
+        previous = _Session("previous-service", "a program connected before the service restarted", 0, False,
+                            alive=False)
+        with self._lock:
+            self._sessions[previous.id] = previous
+            channels = []
+            for r in records:
+                o = self._outputs[r["channel"]]
+                o.responsible, o.needs_off = previous.id, True
+                channels.append(o.channel)
+                who = r.get("session") or "a program"
+                previous.name = f"{who} (before the service restarted)"
+            self._blocked = (f"before the service restarted, {', '.join(channels)} may have been left on; they must "
+                             "be confirmed off first")
+            job = _Job(OFF, "recover", lambda j: self._run_recover(j, channels), Future(), None)
+            self._submit(job)
+
+    def _run_recover(self, job: _Job, channels: list[str]) -> list[SafeStateResult]:
+        results = [self._switch_off_verified(ch) for ch in channels]
+        with self._lock:
+            if any(r.outcome == "failed" for r in results):
+                self._error = "; ".join(f"{r.channel} may still be ON ({r.detail})" for r in results
+                                        if r.outcome == "failed")
+        log.warning("%s: after the restart: %s", self.instrument_id,
+                    ", ".join(f"{r.channel} {r.outcome}" for r in results))
+        return results
+
+    def _sync_obligations(self) -> None:
+        with self._lock:
+            if self._blocked is not None and "previous-service" in self._sessions and not any(
+                    o.responsible == "previous-service" for o in self._outputs.values()):
+                self._blocked = None            # whatever resolved it: the recovery, a Safe State, an OFF
+                self._sessions.pop("previous-service", None)
+        if self._on_obligations is None:
+            return
+        with self._lock:
+            records = self._obligations_locked()
+            if records == self._sent_obligations:
+                return
+        self._on_obligations(records)           # if this fails, nothing counts as sent: the next sync tries again
+        with self._lock:
+            self._sent_obligations = records
+
+    def _run_safe_state(self, job: _Job, why: str, request_id: str | None) -> StopResult:
+        results: list[SafeStateResult] = []
+        try:
+            for ch in self.profile.outputs:
+                results.append(self._switch_off_verified(ch))
+        finally:
+            with self._lock:
+                done = {r.channel for r in results}
+                results += [SafeStateResult(ch, "failed", "not reached") for ch in self.profile.outputs
+                            if ch not in done]
+                self._stop_rev += 1
+                self._latched = True
+                self._pending_stops -= 1
+                self._invalidate(f"Safe State {self._stop_rev} done")
+                by = self._sessions[job.session].name if job.session in self._sessions else str(job.session)
+                stop = StopResult(self._stop_rev, tuple(results), by, time.time(), request_id)
+                self._last_stop = stop
+                if stop.failed:
+                    self._error = "; ".join(f"{r.channel} may still be ON ({r.detail})" for r in stop.failed)
+        log.warning("%s: Safe State %d (%s): %s", self.instrument_id, stop.revision, why,
+                    ", ".join(f"{r.channel} {r.outcome}" for r in stop.results))
+        return stop
+
+    def _run_cleanup(self, job: _Job, session: str, channels: list[str], why: str) -> list[SafeStateResult]:
+        log.warning("%s: %s", self.instrument_id, why)
+        results = []
+        for ch in channels:
+            with self._lock:
+                still = self._outputs[ch].responsible == session
+            if still:
+                results.append(self._switch_off_verified(ch))
+        with self._lock:
+            s = self._sessions.get(session)
+            if s is not None and not s.alive and not any(o.responsible == session for o in self._outputs.values()):
+                self._sessions.pop(session, None)       # gone, and nothing is left that it answers for
+        return results
+
+    def _run_override(self, job: _Job, session: str, target: str, channels: list[str], why: str) -> OverrideResult:
+        results = tuple(self._run_cleanup(job, target, channels, why))
+        with self._lock:
+            if any(r.outcome == "failed" for r in results):
+                self._controller = None
+            name = self._sessions[target].name if target in self._sessions else target
+            return OverrideResult(name, results, Auth(session, self._epoch))
+
+
+__all__ = ["ApplyResult", "Auth", "EngineStatus", "OutputEngine", "OutputView", "OverrideResult", "PreserveReport",
+           "StopResult"]

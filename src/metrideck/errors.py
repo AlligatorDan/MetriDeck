@@ -106,3 +106,54 @@ class Preempted(DsoError):
     def __init__(self, message: str, *, by: dict | None = None):
         self.by = by
         super().__init__(message)
+
+
+class NotInControl(DsoError):
+    """Another program controls this supply or load: this one may read it and switch it off, not change it."""
+
+
+class ControlEnded(NotInControl):
+    """Somebody else switched this supply or load off, which ended this program's control of it.
+
+    What was decided before that must not follow it, so the connection stays refused: opening the instrument
+    again is the decision to go on."""
+
+
+class SafeStateError(DsoError):
+    """An output may still be on: switching it off failed, or the instrument did not confirm it.
+
+    `results` has one `SafeStateResult` for each output, the ones that did switch off included."""
+
+    def __init__(self, message: str, results: list | None = None):
+        self.results = list(results or [])
+        super().__init__(message)
+
+
+class ControlDenied(NotInControl):
+    """Another program controls this supply or load, or still answers for an output of it."""
+
+
+class StaleDecision(NotInControl):
+    """What this was decided on has changed since (an OFF, a Safe State, a change of control): look again."""
+
+
+class SafeStateLatched(NotInControl):
+    """A Safe State was done; nothing is switched on or changed until somebody deliberately enables the
+    instrument again (`rearm`). `revision`: the Safe State to acknowledge."""
+
+    def __init__(self, message: str, *, revision: int = 0):
+        self.revision = revision
+        super().__init__(message)
+
+
+class Interrupted(DsoError):
+    """Cut short before its next step: a Safe State, an OFF, a change of control or closing came first."""
+
+
+class VerificationFailed(DsoError):
+    """The instrument did not confirm what was asked: a setting or a switch reads back otherwise."""
+
+
+class UncertainExecution(DsoError):
+    """The link failed while a command that may switch something on was on its way: it may still take effect.
+    It is never sent again by itself."""

@@ -8,11 +8,13 @@ idn_match: "(?i)Siglent.*SPD3303"
 tested_firmware: null
 pacing_ms: 50
 channels: ["CH1", "CH2"]
+switch_only_channels: ["CH3"]   # 2.5 / 3.3 / 5 V, set by the switch on the supply
 notes: >
   LAN SCPI programmable DC power supply (SPD3303X / SPD3303X-E). Protocol-compatible
   (not yet hardware-verified). Enforces a 300 ms settling delay after SCPI OUTPut toggles to match
   Siglent SPD relay/firmware behavior, and reads output state from the SYSTem:STATus? hex bitfield
-  (bit 4 = CH1, bit 5 = CH2).
+  (bit 4 = CH1, bit 5 = CH2). CH3 has no status bit and no measurement: it can be switched, and Safe
+  State switches it off, but its state cannot be read back.
 
 limits:
   CH1:

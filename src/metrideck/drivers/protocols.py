@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from ..waveform import Capture
 
@@ -38,6 +38,30 @@ class PowerReading:
 
 
 @dataclass(frozen=True)
+class OutputState:
+    """What the instrument last said about one output. `on` is None until it has been asked, and again once
+    asking fails or a command was sent that has not been confirmed. `confirmed_at` (`time.time()`) and
+    `last_on` are its last real answer. `may_be_on`: ON was sent, or switching off failed, since then."""
+
+    on: bool | None = None
+    confirmed_at: float | None = None
+    last_on: bool | None = None
+    may_be_on: bool = False
+
+
+@dataclass(frozen=True)
+class SafeStateResult:
+    """What became of switching one output off.
+
+    `confirmed`: the instrument reports it OFF. `unconfirmed`: OFF was sent, and this instrument has no way to
+    report the output. `failed`: it may still be on; `detail` says why."""
+
+    channel: str
+    outcome: Literal["confirmed", "unconfirmed", "failed"]
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class LoadReading:
     """Measured input state of an electronic DC load."""
 
@@ -46,6 +70,7 @@ class LoadReading:
     power_w: float | None = None
     input_on: bool | None = None
     mode: str = ""
+    level_set: float | None = None
 
 
 @runtime_checkable
@@ -114,7 +139,7 @@ class PowerStimulus(Protocol):
 
     def read_output(self, channel: str) -> PowerReading: ...
 
-    def safe_state(self) -> None: ...
+    def safe_state(self) -> list[SafeStateResult]: ...
 
     def preserved(self) -> contextlib.AbstractContextManager[Any]: ...
 
@@ -133,7 +158,7 @@ class ElectronicLoad(Protocol):
 
     def read_input(self) -> LoadReading: ...
 
-    def safe_state(self) -> None: ...
+    def safe_state(self) -> list[SafeStateResult]: ...
 
     def preserved(self) -> contextlib.AbstractContextManager[Any]: ...
 
@@ -146,8 +171,10 @@ __all__ = [
     "LcrSweeper",
     "LoadReading",
     "Measurement",
+    "OutputState",
     "PowerReading",
     "PowerStimulus",
+    "SafeStateResult",
     "ScalarMeter",
     "SignalGenerator",
     "WaveformSource",

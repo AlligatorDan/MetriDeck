@@ -40,13 +40,16 @@ Drop any `.yaml` or `.yml` file into your user profiles folder and run `metridec
 | `tested_firmware` | Optional | Exact firmware string verified on real hardware, or `null` for protocol-compatible / untested profiles. |
 | `pacing_ms` | Optional | Minimum delay in milliseconds between consecutive SCPI commands. |
 | `channels` | Optional | List of output channel names for `power_stimulus`, e.g. `["CH1", "CH2"]`. |
+| `switch_only_channels` | Optional | Outputs that can be switched but neither set nor measured, e.g. `["CH3"]` on an SPD3303X. `safe_state()` switches them off too. |
 | `readings` | Optional | Exposed reading field names for logging & watch deck (defaults: `["primary"]` for DMMs, `CHn.voltage`/`CHn.current` for PSUs, `["voltage", "current", "power"]` for loads). |
 | `functions` | Optional | Map of meter function names to SCPI strings (e.g. `VDC: "CONF:VOLT:DC"`). |
 | `modes` | Optional | Map of load modes (`CC`, `CV`, `CR`, `CP`) to SCPI mode strings. |
-| `limits` | Optional | Safety setpoint bounds per channel (`v_max`, `i_max`) or per mode (`max`). |
+| `limits` | Optional | Safety setpoint bounds per channel or `default` (`v_max`, `i_max`), or per load mode (`max`). A supply or load profile with any other name here is refused. |
 | `commands` | Yes | Mapping of logical command names to `CommandSpec` objects (see below). |
-| `safe_state` | Recommended | Fail-safe state enforced by `safe_state()` / `preserved()` (e.g. `outputs: off` or `input: off`). |
+| `safe_state` | Optional | `outputs: off` for a supply, `input: off` for a load. `off` is the default and the only value accepted. |
 | `notes` | Optional | Freeform notes documenting firmware behavior and hardware verification status. |
+
+A `power_stimulus` profile must define `set_output` and an `electronic_load` profile `set_input`, each with a `write` that contains `{on_off}` or `{on_10}` (and `{ch}` if there are several channels). Give the instrument's state query as well, as that command's `query` or as `read_output_state` / `read_input_state`: without one, MetriDeck can send OFF but never confirm it.
 
 ### `commands` entry options & quirk hooks
 
@@ -59,7 +62,7 @@ Each entry under `commands:` supports:
 - `scale` / `offset`: Linear transform applied to parsed values (`value * scale + offset`).
 - `quirks`: List of conditional overrides gated on `*IDN?` regex, e.g. applying `scale: 0.001` only on affected firmware revisions.
 - `overload_pattern` / `overload_threshold`: Regex (e.g. `"^\\s*(?:OL|NON)"`) and numeric threshold (default `9.0e36`) mapping meter overload replies to `Measurement(value=None, overload=True)`.
-- `readback_verify` / `verify_tol`: When `true`, queries back after `write` and verifies the setpoint within `verify_tol` (default `1e-2`), rejecting unparseable readbacks.
+- `readback_verify` / `verify_tol`: When `true`, queries back after `write` and verifies the setpoint within `verify_tol` (default `1e-2`), rejecting unparseable readbacks. For a supply, `verify_tol` is the instrument's resolution: a readback may be that much below the request, but only half as much above it.
 - `bitmask`: Map of channel name → bit index for decoding hex status words (e.g. Siglent `SYSTem:STATus?`).
 
 ### Example 1: Bench DMM with a conditional firmware quirk (`owon_xdm1041.yaml`)
@@ -114,6 +117,7 @@ idn_match: "(?i)Siglent.*SPD3303"
 tested_firmware: null
 pacing_ms: 50
 channels: ["CH1", "CH2"]
+switch_only_channels: ["CH3"]
 
 limits:
   CH1: { v_max: 32.0, i_max: 3.2 }
@@ -266,5 +270,5 @@ metrideck --json meter read acme-dmm100 --fake
 Before opening a pull request against `AlligatorDan/MetriDeck`:
 1. **Zero Qt leakage:** Verify importing your driver does not import `PySide6` (see `tests/drivers/` and `tests/storage_importers/`).
 2. **Honest hardware status:** Keep `tested_firmware: null` (or `None`) unless verified on physical hardware; if tested on hardware, record the exact firmware string and any observed quirks in [`docs/hardware-notes.md`](../hardware-notes.md).
-3. **Safe-state & rollback:** Any stimulus driver (`PowerStimulus`, `ElectronicLoad`, `SignalGenerator`) must implement `safe_state()` and `preserved()` so outputs turn off on errors or test exit.
+3. **Safe-state & rollback:** Any stimulus driver (`PowerStimulus`, `ElectronicLoad`, `SignalGenerator`) must implement `safe_state()` and `preserved()` so outputs turn off on errors or test exit. `safe_state()` returns a `SafeStateResult` for each output: without one, `metrideck psu safe` reports that the output may still be on. The service switches off what a crashed client left on for YAML profiles only: a Python plugin has to do that itself.
 4. **Offline tests:** Include deterministic `--fake` / loopback tests covering normal reads, overload/error replies, and any firmware quirks.

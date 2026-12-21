@@ -18,3 +18,4 @@ dist/
 dist-bundle/
 .tmp_svc/
 tools/desk_showcase/
+.hypothesis/

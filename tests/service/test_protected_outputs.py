@@ -1,0 +1,430 @@
+"""Supplies and loads through the service: the engine behind the wire, the thin client in front of it."""
+from __future__ import annotations
+
+import json
+import threading
+
+import pytest
+
+from metrideck.drivers.loader import REGISTRY
+from metrideck.errors import (ControlDenied, ControlEnded, DsoError, SafeStateLatched, StaleDecision)
+from metrideck.fake import FakeTransport
+from metrideck.instruments.registry import HANTEK, InstrumentConfig
+from metrideck.outputs.client import OutputClient
+from metrideck.outputs.records import OBLIGATIONS_FILE
+from metrideck.outputs.sim import SimInstrument
+from metrideck.service.client import RemoteScpiTransport
+
+from .conftest import call, connect, hello_header, wait_until
+
+ENDPOINT = "tcp://127.0.0.1:5025"
+
+
+class Clock:
+    """Virtual time for the engine: its settle times and late-command window pass at once."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, s: float) -> None:
+        with self._lock:
+            self.now += max(0.0, s)
+
+
+class Rig:
+    """A simulated supply (or load) behind a real service that switches it only through the engine."""
+
+    def __init__(self, make_service, tmp_path, model: str = "siglent-spd3303x", sim: SimInstrument | None = None):
+        self.model = model
+        self.profile = REGISTRY.get(model).profile
+        self.sim = sim or SimInstrument(self.profile)
+        self.tmp_path = tmp_path
+        self.make_service = make_service
+        self.config = InstrumentConfig("psu1", model, address=ENDPOINT)
+        self.start()
+
+    def start(self):
+        self.clock = Clock()
+        self.service, self.endpoint = self.make_service(
+            lambda _res, _ms: FakeTransport(), instruments=[HANTEK, self.config],
+            open_fluke_link=lambda _config: self.sim.connect(), protected_outputs=True,
+            engine_options={"clock": self.clock, "sleep": self.clock.sleep})
+        self.slot = self.service._slots["psu1"]
+        return self
+
+    def client(self, name: str = "script", **kw) -> OutputClient:
+        return OutputClient.connect(self.endpoint, "psu1", name=name, **kw)
+
+    def settled(self) -> None:
+        wait_until(lambda: not self.service._conns, timeout=10)
+        for thread in list(self.service._threads):
+            if thread.name == "scope-service-conn":
+                thread.join(10)
+
+    def records(self) -> dict:
+        path = self.tmp_path / OBLIGATIONS_FILE
+        try:
+            return json.loads(path.read_text("utf-8"))
+        except (FileNotFoundError, PermissionError):
+            return {"(being written)": None} if path.exists() else {}
+
+
+@pytest.fixture
+def rig(make_service, tmp_path):
+    return Rig(make_service, tmp_path)
+
+
+# ---- hello --------------------------------------------------------------------------------------------
+def test_a_client_without_the_capability_is_refused(rig):
+    s = connect(rig.endpoint)
+    reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1"))
+    assert not reply["ok"] and "protected_outputs/1" in reply["message"]
+    s.close()
+
+
+def test_the_old_scpi_client_cannot_reach_a_protected_supply(rig):
+    with pytest.raises(DsoError, match="protected_outputs/1"):
+        RemoteScpiTransport.connect(rig.endpoint, "psu1", name="old")
+
+
+def test_hello_says_what_the_service_offers_and_who_this_session_is(rig):
+    c = rig.client()
+    try:
+        assert "protected_outputs/1" in c.features
+        assert c.session.startswith("script#") and c.service_incarnation and c.engine_incarnation
+        assert c.auth.session == c.session and c.auth.epoch == c.view().epoch
+    finally:
+        c.close()
+
+
+def test_the_client_refuses_a_service_without_the_capability(make_service, tmp_path):
+    config = InstrumentConfig("psu1", "siglent-spd3303x", address=ENDPOINT)
+    sim = SimInstrument(REGISTRY.get("siglent-spd3303x").profile)
+    _svc, ep = make_service(lambda _r, _m: FakeTransport(), instruments=[HANTEK, config],
+                            open_fluke_link=lambda _c: sim.connect())
+    with pytest.raises(DsoError, match="protected_outputs/1"):
+        OutputClient.connect(ep, "psu1", name="new")
+
+
+# ---- operations over the wire -------------------------------------------------------------------------
+def test_apply_and_status_over_the_wire(rig):
+    c = rig.client()
+    try:
+        result = c.apply("CH1", volts=3.3, amps=0.5, on=True)
+        assert result.output.state == "on" and rig.sim.is_on("CH1")
+        assert rig.sim.setting("CH1")[0] == pytest.approx(3.3)
+        assert c.auth == result.auth
+        status = c.status()
+        assert status.output("CH1").state == "on" and status.output("CH1").v_set == pytest.approx(3.3)
+        c.apply("CH1", on=False)
+        assert not rig.sim.is_on("CH1")
+    finally:
+        c.close()
+
+
+def test_limits_are_refused_as_value_errors(rig):
+    c = rig.client()
+    try:
+        with pytest.raises(ValueError, match="exceeds the profile limit"):
+            c.apply("CH1", volts=99.0)
+    finally:
+        c.close()
+
+
+def test_a_second_program_cannot_change_what_the_first_controls(rig):
+    a, b = rig.client("A"), rig.client("B")
+    try:
+        a.apply("CH1", on=True)
+        b.status()
+        with pytest.raises(ControlDenied, match="controlled by A"):
+            b.apply("CH2", volts=1.0)
+    finally:
+        a.close()
+        b.close()
+
+
+def test_safe_state_latches_until_rearmed_by_revision(rig):
+    a, b = rig.client("A"), rig.client("B")
+    try:
+        a.apply("CH1", on=True)
+        stop = b.safe_state()
+        assert {r.channel: r.outcome for r in stop.results}["CH1"] == "confirmed" and not rig.sim.is_on("CH1")
+        b.status()
+        with pytest.raises(SafeStateLatched) as info:
+            b.apply("CH1", on=True)
+        assert info.value.revision == stop.revision
+        with pytest.raises(StaleDecision):
+            b.rearm(stop.revision + 1)
+        b.rearm(stop.revision)
+        b.apply("CH1", on=True)
+        assert rig.sim.is_on("CH1")
+        with pytest.raises(ControlEnded):
+            a.apply("CH1", on=True)           # the Safe State ended A's control for good
+    finally:
+        a.close()
+        b.close()
+
+
+def test_safe_state_goes_through_while_a_long_request_holds_the_main_connection(rig):
+    c = rig.client()
+    try:
+        c.apply("CH1", on=True)
+        entered, leave = threading.Event(), threading.Event()
+
+        def stall(cmd, _conn):
+            if cmd.startswith("MEASure"):
+                entered.set()
+                leave.wait(10)
+        rig.sim.hook = stall
+        worker = threading.Thread(target=c.status)
+        worker.start()
+        assert entered.wait(5)
+        done: list = []
+        stopper = threading.Thread(target=lambda: done.append(c.safe_state()))
+        stopper.start()
+        wait_until(lambda: rig.slot.engine.view().pending_stops == 1, timeout=5)
+        rig.sim.hook = None
+        leave.set()
+        stopper.join(10)
+        worker.join(10)
+        assert done and not rig.sim.is_on("CH1")
+    finally:
+        rig.sim.hook = None
+        c.close()
+
+
+def test_a_repeated_operation_id_is_answered_from_the_first_result(rig):
+    c = rig.client()
+    try:
+        first = c.apply("CH1", volts=2.0, op_id="op-1")
+        again = c.apply("CH1", volts=2.0, op_id="op-1")
+        assert again.duplicate and not first.duplicate
+        assert sum(1 for e in rig.sim.trace if e.kind == "recv" and e.detail == "CH1:VOLTage 2.0000") == 1
+    finally:
+        c.close()
+
+
+def test_override_switches_off_what_the_other_answers_for(rig):
+    a, b = rig.client("A"), rig.client("B")
+    try:
+        a.apply("CH1", on=True)
+        view = b.status()
+        result = b.override(expected_controller=view.controller, expected_epoch=view.epoch)
+        assert not rig.sim.is_on("CH1") and result.auth.session == b.session
+        b.apply("CH2", volts=1.0)
+    finally:
+        a.close()
+        b.close()
+
+
+def test_preserved_block_over_the_wire(rig):
+    c = rig.client()
+    try:
+        c.apply("CH1", volts=5.0, amps=1.0, on=True)
+        handle = c.begin_preserve()
+        c.apply("CH1", volts=2.0)
+        report = c.finish_preserve(handle, normal=True)
+        assert not report.errors
+        assert rig.sim.setting("CH1")[0] == pytest.approx(5.0) and rig.sim.is_on("CH1")
+    finally:
+        c.close()
+
+
+def test_load_apply_over_the_wire(make_service, tmp_path):
+    rig = Rig(make_service, tmp_path, model="siglent-sdl1020x")
+    c = rig.client()
+    try:
+        result = c.apply_load(mode="CC", level=0.5, on=True)
+        assert result.output.state == "on" and rig.sim.load_mode == "CC"
+    finally:
+        c.close()
+
+
+# ---- raw SCPI -----------------------------------------------------------------------------------------
+def test_only_the_profile_own_queries_go_through(rig):
+    c = rig.client()
+    try:
+        assert c.query("*IDN?").startswith("Siglent")
+        assert float(c.query("CH1:VOLTage?")) == pytest.approx(5.0)
+        for refused in ("OUTPut CH1,ON", "CH1:VOLTage 3", "*IDN?;OUTPut CH1,ON", "SYSTem:ERRor?"):
+            with pytest.raises(DsoError, match="not one of"):
+                c.query(refused)
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("op", ["scpi_write", "scpi_query_binary", "scpi_take_control", "scpi_safe_state",
+                                "scpi_switch_off_own", "scpi_release_control", "scpi_on_release"])
+def test_old_switching_ops_are_refused_on_a_protected_slot(rig, op):
+    c = rig.client()
+    try:
+        with pytest.raises(DsoError, match="protected"):
+            c._remote._request({"op": op, "cmd": "OUTPut CH1,ON"})
+        assert not rig.sim.is_on("CH1")
+    finally:
+        c.close()
+
+
+# ---- ends -------------------------------------------------------------------------------------------------
+def test_a_dropped_connection_switches_off_what_it_answers_for(rig):
+    c = rig.client()
+    c.apply("CH1", on=True)
+    c.abort()
+    rig.settled()
+    assert not rig.sim.is_on("CH1")
+
+
+def test_a_dropped_connection_that_opted_out_leaves_them_on(rig):
+    c = rig.client(keep_outputs_on=True)
+    c.apply("CH1", on=True)
+    c.abort()
+    rig.settled()
+    assert rig.sim.is_on("CH1")
+
+
+def test_a_clean_close_leaves_them_on(rig):
+    c = rig.client()
+    c.apply("CH1", on=True)
+    assert c.close(clean=True) == []
+    rig.settled()
+    assert rig.sim.is_on("CH1")
+    other = rig.client("B")
+    try:
+        other.status()
+        other.apply("CH2", volts=1.0)           # nobody answers for CH1 any more: control is free
+    finally:
+        other.close()
+
+
+def test_an_unclean_close_switches_them_off_and_says_so(rig):
+    c = rig.client()
+    c.apply("CH1", on=True)
+    results = c.close(clean=False)
+    assert [(r.channel, r.outcome) for r in results] == [("CH1", "confirmed")]
+    assert not rig.sim.is_on("CH1")
+
+
+# ---- the records a restarted service finds ----------------------------------------------------------------
+def test_the_record_is_on_disk_while_an_output_is_answered_for(rig):
+    c = rig.client()
+    try:
+        c.apply("CH1", on=True)
+        (entry,) = rig.records().values()
+        assert entry["model"] == "siglent-spd3303x" and entry["identity"].startswith("Siglent")
+        assert [r["channel"] for r in entry["records"]] == ["CH1"]
+        c.apply("CH1", on=False)
+        wait_until(lambda: rig.records() == {}, timeout=5)
+    finally:
+        c.close()
+
+
+def test_a_restarted_service_switches_off_what_was_left_answered_for(rig):
+    c = rig.client(keep_outputs_on=False)
+    c.apply("CH1", on=True)
+    # the service dies without cleaning up: its records stay
+    rig.slot.engine._on_obligations = None
+    rig.service._slots["psu1"].engine.close()
+    c.abort()
+    assert rig.sim.is_on("CH1") and rig.records()
+    rig.service.stop()
+    rig.start()
+    wait_until(lambda: not rig.sim.is_on("CH1"), timeout=5)
+    wait_until(lambda: rig.records() == {}, timeout=5)
+    d = rig.client()
+    try:
+        d.status()
+        d.apply("CH2", volts=1.0)
+    finally:
+        d.close()
+
+
+def test_a_restarted_service_does_not_touch_another_unit_at_the_same_address(make_service, tmp_path):
+    rig = Rig(make_service, tmp_path)
+    c = rig.client()
+    c.apply("CH1", on=True)
+    rig.slot.engine._on_obligations = None
+    rig.slot.engine.close()
+    c.abort()
+    rig.service.stop()
+    rig.sim.replace_unit(serial="OTHER-002")
+    rig.sim.press("CH1", True)
+    rig.start()
+    d = rig.client()
+    try:
+        status = d.status()
+        assert status.blocked and rig.sim.is_on("CH1")
+        with pytest.raises(ControlDenied):
+            d.apply("CH2", volts=1.0)
+    finally:
+        d.close()
+
+
+def test_stopping_the_service_switches_off_what_connected_programs_answer_for(rig):
+    c = rig.client()
+    keep = rig.client("keeper", keep_outputs_on=True)
+    c.apply("CH1", on=True)
+    c.close(clean=True)                     # left on on purpose: stays on
+    c = rig.client()
+    keep.status()                           # look again: the first program's end changed things
+    keep.apply("CH2", on=True)
+    keep.close(clean=False)                 # opted out: stays on
+    c.status()
+    c.apply("CH1", volts=4.0)
+    c.apply("CH3", on=True)
+    rig.service.stop()
+    assert not rig.sim.is_on("CH3")         # it was this program's, and the program was cut off
+    assert rig.sim.is_on("CH1") and rig.sim.is_on("CH2")
+    (entry,) = rig.records().values()       # CH3 cannot say it is off: somebody has to
+    assert [r["channel"] for r in entry["records"]] == ["CH3"]
+    rig.start()
+    d = rig.client()
+    try:
+        # the restarted service sends CH3 OFF again, and still needs a person's word for it
+        wait_until(lambda: sum(e.kind == "recv" and e.detail == "OUTPut CH3,OFF" for e in rig.sim.trace) >= 2,
+                   timeout=5)
+        assert d.view().blocked
+        with pytest.raises(ControlDenied):
+            d.status()
+            d.apply("CH1", volts=1.0)
+        d.acknowledge_off("CH3")
+        wait_until(lambda: rig.records() == {}, timeout=5)
+        d.status()
+        d.apply("CH1", volts=1.0)
+    finally:
+        d.close()
+
+
+def test_an_urgent_connection_only_for_a_session_of_the_same_program(rig):
+    c = rig.client()
+    try:
+        s = connect(rig.endpoint)
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=1,
+                                        pid=4321, urgent_for=c.session))
+        assert not reply["ok"] and "no open session" in reply["message"]
+        s.close()
+    finally:
+        c.close()
+
+
+def test_a_removed_supply_serves_its_sessions_until_they_end(make_service, tmp_path):
+    configs = [HANTEK, InstrumentConfig("psu1", "siglent-spd3303x", address=ENDPOINT)]
+    sim = SimInstrument(REGISTRY.get("siglent-spd3303x").profile)
+    service, ep = make_service(lambda _r, _m: FakeTransport(), instruments=list(configs),
+                               load_registry=lambda: list(configs), open_fluke_link=lambda _c: sim.connect(),
+                               protected_outputs=True)
+    c = OutputClient.connect(ep, "psu1", name="script")
+    c.apply("CH1", on=True)
+    slot = service._slots["psu1"]
+    del configs[1]
+    service.reload_instruments()
+    assert slot.retiring and slot.engine is not None
+    c.apply("CH1", volts=2.0)               # still served
+    with pytest.raises(DsoError, match="no instrument named"):
+        OutputClient.connect(ep, "psu1", name="late")
+    c.close(clean=False)
+    wait_until(lambda: "psu1" not in service._slots, timeout=10)
+    assert not sim.is_on("CH1")

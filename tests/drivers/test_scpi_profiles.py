@@ -283,13 +283,17 @@ def test_readback_verify_mismatch_and_none_raise_dso_error():
             "display_name": "Test PSU",
             "archetype": "power_stimulus",
             "connection": "tcp",
+            "idn_match": "TEST",
             "channels": ["CH1"],
+            "limits": {"CH1": {"v_max": 30.0, "i_max": 3.0}},
             "commands": {
                 "set_voltage": {
                     "write": "VOLT {value}",
                     "query": "VOLT?",
                     "readback_verify": True,
-                }
+                },
+                "set_current": {"write": "CURR {value}"},
+                "set_output": {"write": "OUTP {on_off}"},
             },
         }
     )

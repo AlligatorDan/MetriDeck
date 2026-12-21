@@ -1,0 +1,125 @@
+"""What the engine leaves for a restarted service: written before an ON can arrive, cleared once off, and
+acted on only against the same instrument."""
+from __future__ import annotations
+
+import pytest
+
+from metrideck.errors import ControlDenied
+from metrideck.outputs.engine import OutputEngine
+from metrideck.outputs.profile import compiled
+from metrideck.outputs.sim import SimInstrument
+
+from .test_engine import Bench, Clock
+
+
+@pytest.fixture
+def bench():
+    b = Bench()
+    yield b
+    b.engine.close()
+
+
+def _recording(bench) -> list:
+    seen: list = []
+
+    def record(records):
+        seen.append((len(bench.sim.trace), records))
+    bench.engine._on_obligations = record
+    return seen
+
+
+def test_the_record_is_written_before_the_on_can_arrive(bench):
+    seen = _recording(bench)
+    s = bench.session("A")
+    bench.on(s)
+    on_at = next(i for i, e in enumerate(bench.sim.trace) if e.detail == "OUTPut CH1,ON")
+    first = next((at, rec) for at, rec in seen if rec)
+    assert first[0] <= on_at and first[1][0]["channel"] == "CH1" and first[1][0]["session"] == "A"
+
+
+def test_the_record_is_cleared_once_the_output_is_off(bench):
+    seen = _recording(bench)
+    s = bench.session()
+    bench.on(s)
+    bench.engine.apply(s, bench.auth(s), "CH1", on=False)
+    assert seen[-1][1] == []
+
+
+def _restarted(sim: SimInstrument, records, identity=None) -> OutputEngine:
+    clock = Clock()
+    return OutputEngine(compiled(sim.profile), sim.connect, instrument_id="bench", clock=clock, sleep=clock.sleep,
+                        inherited=records, expected_identity=identity)
+
+
+def test_a_restarted_service_switches_off_what_was_left_on_and_then_lets_programs_change_it(bench):
+    s = bench.session("A")
+    bench.on(s)
+    identity = bench.engine.link.bound_identity
+    records = bench.engine._obligations_locked()
+    bench.engine.close()                    # the service dies; the supply stays on
+    engine = _restarted(bench.sim, records, identity)
+    try:
+        engine.status(engine.open_session("probe"))     # after the recovery job, which goes first
+        assert not bench.sim.is_on("CH1")
+        assert engine.view().blocked is None
+        b = engine.open_session("B")
+        engine.apply(b, engine.auth(b), "CH2", on=True)
+        assert bench.writes("OUTPut CH1,ON") == 1       # never sent again
+    finally:
+        engine.close()
+
+
+def test_another_unit_at_the_address_is_left_alone_and_changes_stay_refused(bench):
+    s = bench.session("A")
+    bench.on(s)
+    identity = bench.engine.link.bound_identity
+    records = bench.engine._obligations_locked()
+    bench.engine.close()
+    bench.sim.replace_unit(serial="SIM-777")
+    engine = _restarted(bench.sim, records, identity)
+    try:
+        status = engine.status(engine.open_session("probe"))
+        assert bench.sim.is_on("CH1") and bench.writes("OUTPut CH1,OFF") == 0
+        assert status.blocked and "CH1" in status.blocked
+        b = engine.open_session("B")
+        with pytest.raises(ControlDenied, match="restarted"):
+            engine.apply(b, engine.auth(b), "CH2", on=True)
+    finally:
+        engine.close()
+
+
+def test_a_safe_state_resolves_what_the_recovery_could_not(bench):
+    s = bench.session("A")
+    bench.on(s)
+    records = bench.engine._obligations_locked()
+    identity = bench.engine.link.bound_identity
+    bench.engine.close()
+    bench.sim.ignore("OUTPut CH1,OFF", count=4)
+    engine = _restarted(bench.sim, records, identity)
+    try:
+        b = engine.open_session("B")
+        assert engine.status(b).blocked
+        stop = engine.safe_state(b)
+        assert stop.results[0].outcome == "confirmed" and engine.view().blocked is None
+    finally:
+        engine.close()
+
+
+def test_an_on_is_not_sent_while_its_record_cannot_be_written(bench):
+    calls: list = []
+    written: list = []
+
+    def failing(records):
+        calls.append(records)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        written.append((len(bench.sim.trace), records))
+    bench.engine._on_obligations = failing
+    s = bench.session("A")
+    with pytest.raises(OSError, match="disk full"):
+        bench.on(s)
+    assert bench.writes("OUTPut CH1,ON") == 0 and not bench.sim.is_on("CH1")
+    bench.on(s)                                 # the record is written this time, then the ON goes out
+    on_at = next(i for i, e in enumerate(bench.sim.trace) if e.detail == "OUTPut CH1,ON")
+    assert bench.sim.is_on("CH1")
+    assert any(at <= on_at and rec and rec[0]["channel"] == "CH1" for at, rec in written)

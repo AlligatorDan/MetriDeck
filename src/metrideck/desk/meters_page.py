@@ -325,6 +325,27 @@ class MetersPage(QWidget):
             for panel in self.panels.values()
         )
 
+    def _scpi_panels(self) -> list[ScpiInstrumentPanel]:
+        return [panel for panel in [*self.panels.values(), *self._closing] if isinstance(panel, ScpiInstrumentPanel)]
+
+    def outputs_left_on(self) -> list[str]:
+        """Each supply or load with an output that is on, or may be: "Siglent SPD3303X-E: CH1 is ON"."""
+        return [f"{panel.title}: {', '.join(left)}" for panel in self._scpi_panels()
+                if (left := panel.outputs_left_on())]
+
+    def unreported_outputs(self, *, on: bool) -> list[str]:
+        """Each that was switched on, or off, and has no way to say that it is: "Siglent SPD3303X-E: CH3"."""
+        return [f"{panel.title}: {ch}" for panel in self._scpi_panels() for ch in panel.unreported_outputs(on=on)]
+
+    def switch_outputs_off(self) -> None:
+        """Safe State on each of them."""
+        for panel in self._scpi_panels():
+            if panel.outputs_left_on() and not panel.switching_off():
+                panel.request_safe_state()
+
+    def switching_outputs_off(self) -> bool:
+        return any(panel.switching_off() for panel in self._scpi_panels())
+
     def _on_deck_instrument_selected(self, ident: str) -> None:
         self.select(ident)
 
@@ -617,6 +638,8 @@ class MetersPage(QWidget):
             self._stop_panel_polling(panel, ident)
             self._stop_worker(panel)
             QCoreApplication.sendPostedEvents()
+            if isinstance(panel, ScpiInstrumentPanel) and (left := panel.outputs_left_on()):
+                self.message.emit(f"{panel.title}: {', '.join(left)}. MetriDeck no longer controls it.")
             if hasattr(panel, "shutdown"):
                 panel.shutdown()
             QCoreApplication.sendPostedEvents()

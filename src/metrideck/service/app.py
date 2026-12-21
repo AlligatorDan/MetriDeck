@@ -130,7 +130,7 @@ def _stop(force: bool) -> int:
         stuck = read_endpoint()
         if somebody_listens(stuck):
             print(f"the MetriDeck service (PID {stuck.pid}) is running but does not answer. If that does not change, "
-                  "end that process.", file=sys.stderr)
+                  "look at the instruments and end that process: it can switch nothing off then.", file=sys.stderr)
             return 1
         print("the scope service is not running", file=sys.stderr)
         return 1

@@ -8,11 +8,18 @@ Follows `docs/design-system.md`:
   priority queue so Safe State and user commands are NEVER dropped by background polling, guarded by
   a per-panel lock so `shutdown()` never races or leaks a socket/COM port, and marshaled back to the
   GUI thread via a QObject `@Slot`.
+- An output is shown as ON or OFF only as the instrument last said. Until it has, and once it cannot be
+  asked any more, it is UNKNOWN; Output OFF and Safe State are one click away in every state.
+- One program at a time may change a supply or load. The panel lets go after each change, unless it has left
+  something on. If somebody else switched that off meanwhile, only a new click goes on.
 """
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import logging
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from typing import Any
@@ -32,10 +39,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..drivers.loader import REGISTRY
-from ..drivers.protocols import Measurement, PowerReading
-from ..drivers.scpi_profile import ScpiProfile, ScpiProfileDriver, make_fake_profile_driver
+from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerReading, SafeStateResult
+from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile, ScpiProfileDriver, make_fake_profile_driver
+from ..errors import ControlEnded, SafeStateError
 from ..instruments.models import get_model
-from ..instruments.registry import InstrumentConfig
+from ..instruments.registry import InstrumentConfig, normal_endpoint
 from ..units import format_eng
 from . import colours
 from .capture_tab import capture_style
@@ -47,6 +55,64 @@ _IN_FLIGHT: set[QRunnable] = set()
 _LOAD_UNIT_SUFFIX: dict[str, str] = {"CC": " A", "CV": " V", "CR": " Ω", "CP": " W"}
 
 
+@dataclasses.dataclass(frozen=True)
+class _Output:
+    """One output as the panel shows it: what the instrument said, and what was last sent to it."""
+
+    state: OutputState = OutputState()
+    sent: bool | None = None
+    reported: bool = True       # the instrument can say what it is doing
+
+    @property
+    def text(self) -> str:
+        if not self.reported and self.sent is not None:
+            return "ON sent" if self.sent else "OFF sent"
+        if self.state.on is not None:
+            return "ON" if self.state.on else "OFF"
+        if self.state.confirmed_at is None:
+            return "UNKNOWN"
+        return f"UNKNOWN (was {'ON' if self.state.last_on else 'OFF'} at {self._clock})"
+
+    @property
+    def tip(self) -> str:
+        if not self.reported:
+            return "This supply has no way to report this output: this is the last command MetriDeck sent it."
+        if self.state.on is None:
+            return "The instrument has not said what this output is doing. It may be on."
+        return f"Reported by the instrument at {self._clock}."
+
+    @property
+    def _clock(self) -> str:
+        return time.strftime("%H:%M:%S", time.localtime(self.state.confirmed_at))
+
+    @property
+    def left_on(self) -> str | None:
+        """"is ON", "may be ON" or None. What was never on as far as anybody knows is not reported."""
+        if self.state.on is True or (not self.reported and self.sent):
+            return "is ON"
+        if self.state.on is None and (self.state.last_on or self.sent or self.state.may_be_on):
+            return "may be ON"
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Op:
+    """Something to do with the instrument. `kind`: "read" and "change" (both a person's click), "poll" (dropped
+    while anything else is going on) or "off" (runs even if the panel is closed meanwhile)."""
+
+    kind: str
+    fn: Callable[[], Any]
+    on_done: Callable[[Any, str], None]
+    switching: dict[str, str] = dataclasses.field(default_factory=dict)     # outputs it may switch on, and how to
+                                                                            # show them until it has ended
+
+
+def _on_edit(spin: QDoubleSpinBox, edited: Callable[[], None]) -> None:
+    """`edited` whenever a person sets the box, also to the value it already shows."""
+    spin.valueChanged.connect(lambda _v: edited())
+    spin.lineEdit().textEdited.connect(lambda _t: edited())
+
+
 def _format_value(value: float | None, unit: str | None) -> str:
     if value is None:
         return "–"
@@ -56,6 +122,13 @@ def _format_value(value: float | None, unit: str | None) -> str:
     if u:
         return f"{float(value):.4g} {u}"
     return f"{float(value):.4g}"
+
+
+def _show_value(spin: QDoubleSpinBox, value: float) -> None:
+    """Put the instrument's own value in a box, which is not an edit."""
+    spin.blockSignals(True)
+    spin.setValue(value)
+    spin.blockSignals(False)
 
 
 class _ScpiTask(QRunnable):
@@ -108,9 +181,13 @@ class ScpiInstrumentPanel(QWidget):
         self._closed = False
         self._status_text = ""
         self._last_summary = "idle"
-        self._pending_safe_state = False
+        self._pending_safe_state = False   # clicked, waiting for the operation in flight
+        self._safe_state_running = False   # handed to the thread pool, result not delivered yet
         self._resume_polling_after_safe = False
-        self._op_queue: deque[tuple[str, Callable[[], Any], Callable[[Any, str], None]]] = deque()
+        self._op_queue: deque[_Op] = deque()
+        self._running: _Op | None = None   # with the thread pool (not the safe state)
+        self._control_ended = False        # somebody else switched the outputs off: go on only at a new click
+        self._outputs: dict[str, _Output] = {}  # replaced as a whole by the thread that talks to the instrument
         self._active_callbacks: dict[object, tuple[_ScpiTask, Callable[[Any, str], None]]] = {}
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._on_poll_tick)
@@ -141,7 +218,6 @@ class ScpiInstrumentPanel(QWidget):
 
         # Power supply widgets: ch -> dict of widgets
         self._psu_controls: dict[str, dict[str, Any]] = {}
-        self._psu_known_on: dict[str, bool] = {}
         self.safe_state_button: QPushButton | None = None
 
         # Electronic load widgets
@@ -150,8 +226,12 @@ class ScpiInstrumentPanel(QWidget):
         self._load_readout_label: QLabel | None = None
         self._load_state_label: QLabel | None = None
         self._load_toggle_btn: QPushButton | None = None
-        self._load_input_on = False
+        self._load_off_btn: QPushButton | None = None
+        self._load_edited: set[str] = set()     # "mode", "level": the person's, not the load's own
+        self._load_own: tuple[str, float] | None = None     # the load's own, once they have been read
 
+        if self._profile is not None:
+            self._outputs = {ch: _Output() for ch in self._profile.switches}
         self._build_ui()
         self.apply_theme(True)
 
@@ -295,7 +375,7 @@ class ScpiInstrumentPanel(QWidget):
 
             ch_title = QLabel(ch)
             ch_title.setStyleSheet("font-size: 11pt; font-weight: 600;")
-            state_label = QLabel("OFF")
+            state_label = QLabel("UNKNOWN")
             readout_label = QLabel("– V   – A   – W")
             readout_label.setStyleSheet(
                 "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 14pt; font-weight: 700;"
@@ -327,8 +407,13 @@ class ScpiInstrumentPanel(QWidget):
             toggle_btn = QPushButton("Output ON")
             toggle_btn.setCheckable(True)
             toggle_btn.setCursor(Qt.PointingHandCursor)
-            toggle_btn.clicked.connect(lambda checked, c=ch: self.request_psu_output(c, checked))
+            toggle_btn.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, True))
             self._pill_buttons.append(toggle_btn)
+
+            off_btn = QPushButton("Output OFF")
+            off_btn.setCursor(Qt.PointingHandCursor)
+            off_btn.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, False))
+            self._pill_buttons.append(off_btn)
 
             read_btn = QPushButton("Read")
             read_btn.setCursor(Qt.PointingHandCursor)
@@ -341,9 +426,9 @@ class ScpiInstrumentPanel(QWidget):
             grid.addWidget(i_spin, 1, 3)
             grid.addWidget(apply_btn, 1, 4)
             grid.addWidget(toggle_btn, 1, 5)
-            grid.addWidget(read_btn, 1, 6)
+            grid.addWidget(off_btn, 1, 6)
+            grid.addWidget(read_btn, 1, 7)
 
-            self._psu_known_on[ch] = False
             self._psu_controls[ch] = {
                 "state": state_label,
                 "readout": readout_label,
@@ -351,9 +436,17 @@ class ScpiInstrumentPanel(QWidget):
                 "i_spin": i_spin,
                 "apply": apply_btn,
                 "toggle": toggle_btn,
+                "off": off_btn,
                 "read": read_btn,
+                "edited": set(),        # "v_spin", "i_spin": the person's, not the supply's own settings
+                "known": False,         # the supply's own have been read
             }
+            for name, spin in (("v_spin", v_spin), ("i_spin", i_spin)):
+                _on_edit(spin, lambda c=ch, n=name: self._psu_controls[c]["edited"].add(n))
             parent_layout.addWidget(card)
+
+        for ch in self._profile.switch_only_channels if self._profile else ():
+            self._build_switch_only_card(ch, parent_layout)
 
         safe_row = QHBoxLayout()
         safe_row.addStretch(1)
@@ -365,6 +458,30 @@ class ScpiInstrumentPanel(QWidget):
         safe_row.addWidget(self.safe_state_button)
         parent_layout.addLayout(safe_row)
 
+    def _build_switch_only_card(self, ch: str, parent_layout: QVBoxLayout) -> None:
+        card = self._make_card()
+        row = QHBoxLayout(card)
+        row.setContentsMargins(14, 12, 14, 12)
+        row.setSpacing(10)
+        title = QLabel(ch)
+        title.setStyleSheet("font-size: 11pt; font-weight: 600;")
+        state = QLabel("UNKNOWN")
+        note = QLabel("Can only be switched: the supply does not report it")
+        toggle = QPushButton("Output ON")
+        toggle.setCheckable(True)
+        toggle.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, True))
+        off = QPushButton("Output OFF")
+        off.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, False))
+        for widget in (title, state, note):
+            row.addWidget(widget)
+        row.addStretch(1)
+        for button in (toggle, off):
+            button.setCursor(Qt.PointingHandCursor)
+            self._pill_buttons.append(button)
+            row.addWidget(button)
+        self._psu_controls[ch] = {"state": state, "toggle": toggle, "off": off}
+        parent_layout.addWidget(card)
+
     def _build_load_section(self, parent_layout: QVBoxLayout) -> None:
         card = self._make_card()
         grid = QGridLayout(card)
@@ -372,7 +489,7 @@ class ScpiInstrumentPanel(QWidget):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
 
-        self._load_state_label = QLabel("INPUT OFF")
+        self._load_state_label = QLabel("INPUT UNKNOWN")
         self._load_readout_label = QLabel("– V   – A   – W")
         self._load_readout_label.setStyleSheet(
             "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 16pt; font-weight: 700;"
@@ -389,6 +506,8 @@ class ScpiInstrumentPanel(QWidget):
         self._load_mode_combo.currentTextChanged.connect(self._sync_load_spinbox_limits)
         self._sync_load_spinbox_limits()
         self._load_level_spin.setValue(min(0.5, self._load_level_spin.maximum()))
+        _on_edit(self._load_level_spin, lambda: self._load_edited.add("level"))
+        self._load_mode_combo.currentTextChanged.connect(self._on_load_mode_chosen)
 
         apply_btn = QPushButton("Apply")
         apply_btn.setCursor(Qt.PointingHandCursor)
@@ -398,8 +517,13 @@ class ScpiInstrumentPanel(QWidget):
         self._load_toggle_btn = QPushButton("Input ON")
         self._load_toggle_btn.setCheckable(True)
         self._load_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self._load_toggle_btn.clicked.connect(self.request_load_toggle)
+        self._load_toggle_btn.clicked.connect(lambda _=False: self.request_load_toggle(True))
         self._pill_buttons.append(self._load_toggle_btn)
+
+        self._load_off_btn = QPushButton("Input OFF")
+        self._load_off_btn.setCursor(Qt.PointingHandCursor)
+        self._load_off_btn.clicked.connect(lambda _=False: self.request_load_toggle(False))
+        self._pill_buttons.append(self._load_off_btn)
 
         read_btn = QPushButton("Read")
         read_btn.setCursor(Qt.PointingHandCursor)
@@ -412,7 +536,8 @@ class ScpiInstrumentPanel(QWidget):
         grid.addWidget(self._load_level_spin, 1, 3)
         grid.addWidget(apply_btn, 1, 4)
         grid.addWidget(self._load_toggle_btn, 1, 5)
-        grid.addWidget(read_btn, 1, 6)
+        grid.addWidget(self._load_off_btn, 1, 6)
+        grid.addWidget(read_btn, 1, 7)
         parent_layout.addWidget(card)
 
         safe_row = QHBoxLayout()
@@ -435,11 +560,33 @@ class ScpiInstrumentPanel(QWidget):
         self._load_level_spin.setRange(0.0, max_val)
         self._load_level_spin.setSuffix(_LOAD_UNIT_SUFFIX.get(mode, ""))
 
+    def _on_load_mode_chosen(self, mode: str) -> None:
+        """A level belongs to its mode: 2 A is not 2 ohm. Back in the load's own mode its own level is shown."""
+        own = self._load_own
+        if own is not None and own[0] == mode:
+            self._show_load_settings(*own)
+            return
+        self._load_edited = {"mode"}
+        _show_value(self._load_level_spin, 0.0)
+
+    def _show_load_settings(self, mode: str, level: float) -> None:
+        self._load_edited = set()
+        self._load_mode_combo.blockSignals(True)
+        self._load_mode_combo.setCurrentIndex(self._load_mode_combo.findText(mode))
+        self._load_mode_combo.blockSignals(False)
+        self._load_level_spin.blockSignals(True)
+        self._sync_load_spinbox_limits()
+        self._load_level_spin.setValue(level)
+        self._load_level_spin.blockSignals(False)
+
     # ---- driver access & priority background queue -----------------------------------------------
-    def _ensure_driver_locked(self) -> ScpiProfileDriver:
-        """Acquire or open the driver while `self._driver_lock` is held; refuses once `_closed`."""
-        if self._closed:
+    def _ensure_driver_locked(self, *, allow_closed: bool = False) -> ScpiProfileDriver:
+        """Acquire or open the driver while `self._driver_lock` is held; refuses once `_closed`, except
+        for an OFF or a safe state clicked before the panel closed (`allow_closed`)."""
+        if self._closed and not allow_closed:
             raise RuntimeError(f"{self._display_name}: panel is closed")
+        if self._driver is not None and self._owns_driver and self._driver.link_lost:
+            self._close_driver_locked()             # it is of no further use: connect again
         if self._driver is not None:
             return self._driver
         if self._fake:
@@ -456,13 +603,14 @@ class ScpiInstrumentPanel(QWidget):
             if not isinstance(inst, ScpiProfileDriver):
                 raise RuntimeError(f"expected ScpiProfileDriver for {self.config.model!r}")
             drv = inst
-        if self._closed:
+        if self._closed and not allow_closed:
             try:
                 drv.close()
             except Exception:  # noqa: BLE001
                 pass
             raise RuntimeError(f"{self._display_name}: panel closed during connect")
         self._driver = drv
+        self._control_ended = False                 # that was the earlier connection's
         return self._driver
 
     def _close_driver_locked(self) -> None:
@@ -473,59 +621,197 @@ class ScpiInstrumentPanel(QWidget):
             except Exception:  # noqa: BLE001
                 pass
 
-    def _run_with_driver(self, op: Callable[[ScpiProfileDriver], Any]) -> Any:
+    def _run_with_driver(self, kind: str, op: Callable[[ScpiProfileDriver], Any], channels: tuple[str, ...]) -> Any:
+        """On a worker thread. `channels`: what a failed "off" may have left on."""
+        switching_off = kind == "off"
         with self._driver_lock:
-            drv = self._ensure_driver_locked()
+            drv, failed = None, True
             try:
-                return op(drv)
+                drv = self._ensure_driver_locked(allow_closed=switching_off)
+                if self._closed and not switching_off:      # closed since: `shutdown` may not have seen this driver
+                    raise RuntimeError(f"{self._display_name}: panel is closed")
+                if self._pending_safe_state and not switching_off:
+                    raise RuntimeError("cancelled by safe state")
+                if kind == "change" and self._control_ended:
+                    drv.regain_control()
+                    self._control_ended = False
+                result = op(drv)
+                failed = False
+                return result
+            except ControlEnded:
+                self._control_ended = True
+                raise
             finally:
-                if self._closed:
-                    self._close_driver_locked()
+                if drv is not None and kind in ("change", "off"):
+                    self._let_others_in(drv)
+                self._remember_outputs(drv)
+                if switching_off and failed and not self._said_off(drv, channels):
+                    self._mark_may_be_on(channels)
+                self._close_if_done_locked(switching_off)
+
+    @staticmethod
+    def _let_others_in(drv: ScpiProfileDriver) -> None:
+        try:
+            drv.release_control()
+        except Exception as exc:  # noqa: BLE001 - the connection is gone, and control with it
+            log.info("control not released: %s", exc)
+
+    @staticmethod
+    def _said_off(drv: ScpiProfileDriver | None, channels: tuple[str, ...]) -> bool:
+        """It did go off, and something after that failed."""
+        return drv is not None and all(
+            drv.output_state(ch).on is False or (not drv.can_report(ch) and drv.last_command(ch) is False)
+            for ch in channels)
+
+    def _mark_may_be_on(self, channels: tuple[str, ...]) -> None:
+        """Somebody wanted these off, and they did not get there as far as anybody knows."""
+        self._outputs = {ch: out if ch not in channels else dataclasses.replace(
+            out, state=dataclasses.replace(out.state, on=None, may_be_on=True)) for ch, out in self._outputs.items()}
+
+    def _close_if_done_locked(self, switching_off: bool) -> None:
+        """A waiting OFF or safe state still needs the connection; the last one closes it when it is done."""
+        if self._closed and (switching_off or not self._pending_safe_state) and not self._op_queue:
+            self._close_driver_locked()
+
+    def _remember_outputs(self, drv: ScpiProfileDriver | None) -> None:
+        """On the thread that talked to the instrument: what is now known of each output. Nothing is, without
+        a connection, except what it last was. A new connection knows nothing of what an earlier one did."""
+        known = {}
+        for ch, out in self._outputs.items():
+            if drv is not None and (drv.output_state(ch) != OutputState() or drv.last_command(ch) is not None):
+                out = _Output(drv.output_state(ch), drv.last_command(ch), drv.can_report(ch))
+            if drv is None or drv.link_lost or drv.output_state(ch) == OutputState():
+                out = dataclasses.replace(out, state=dataclasses.replace(out.state, on=None))
+            known[ch] = out
+        self._outputs = known
+
+    def _switch_everything_off(self) -> tuple[list[SafeStateResult], str]:
+        """The safe state itself: each output's result, and why any may still be on."""
+        with self._driver_lock:
+            if self._driver is not None and not self._closed:
+                self._driver.refuse_to_switch_on(False)     # what it was refused to has ended
+            failed = tuple(self._outputs)
+            try:
+                results = self._off_through_service()
+                if results is not None:
+                    if self._driver is not None:
+                        self._driver.note_switched_off(results)
+                    else:
+                        now = time.time()
+                        self._outputs = {r.channel: _Output(
+                            OutputState(False, now, False) if r.outcome == "confirmed"
+                            else OutputState(may_be_on=r.outcome == "failed"),
+                            False if r.outcome != "failed" else None, r.outcome != "unconfirmed") for r in results}
+                else:
+                    results = self._ensure_driver_locked(allow_closed=True).safe_state() or []
+                failed = tuple(r.channel for r in results if r.outcome == "failed")
+            except SafeStateError as exc:
+                results = exc.results
+                if not results:
+                    return [], str(exc)
+                failed = tuple(r.channel for r in results if r.outcome == "failed")
+            except Exception as exc:  # noqa: BLE001 - not even connected: nobody knows what the outputs are doing
+                return [], str(exc) or type(exc).__name__
+            finally:
+                if self._driver is not None:
+                    self._let_others_in(self._driver)
+                    self._remember_outputs(self._driver)
+                self._mark_may_be_on(failed)
+                self._close_if_done_locked(True)
+        return results, "; ".join(f"{r.channel}: {r.detail}" for r in results if r.outcome == "failed")
+
+    def _off_through_service(self) -> list[SafeStateResult] | None:
+        if self._fake or not self._owns_driver:
+            return None
+        driver = self._driver                       # read once: called from two threads
+        try:
+            return ScpiProfileDriver.emergency_off_through_service(
+                self.config.id, model=self.config.model, endpoint=self._endpoint(),
+                own=getattr(driver.transport, "client_id", None) if driver is not None else None,
+                options=self.config.options_dict)
+        except Exception as exc:  # noqa: BLE001 - the panel's own connection is still there to try
+            log.warning("%s: safe state through the service failed: %s", self._display_name, exc)
+            return None
+
+    def _endpoint(self) -> str | None:
+        """As the service calls it."""
+        if self._profile is None:
+            return self.config.endpoint
+        return normal_endpoint(self.config.endpoint, connection=self._profile.connection,
+                               default_port=self._profile.default_port)
 
     def _enqueue(
         self,
         kind: str,
         op: Callable[[ScpiProfileDriver], Any],
         on_done: Callable[[Any, str], None],
+        *,
+        channels: tuple[str, ...] = (),
+        switching: dict[str, str] | None = None,
     ) -> None:
+        """`kind` and `switching` as in `_Op`; `channels` as in `_run_with_driver`."""
         if self._closed:
             return
         if kind == "poll":
-            if self._pending_safe_state or self._busy or any(k == "poll" for k, _, _ in self._op_queue):
+            if self._pending_safe_state or self._busy or any(queued.kind == "poll" for queued in self._op_queue):
                 return
-        self._op_queue.append((kind, lambda: self._run_with_driver(op), on_done))
+        self._op_queue.append(_Op(kind, lambda: self._run_with_driver(kind, op, channels), on_done, switching or {}))
         self._pump_queue()
+        self._paint_outputs()
+
+    @property
+    def _switching(self) -> dict[str, str]:
+        """The outputs that something clicked and not yet answered may switch on."""
+        ops = [*self._op_queue, *([self._running] if self._running is not None else [])]
+        return {ch: text for op in ops for ch, text in op.switching.items()}
+
+    def _drop_queued(self, why: str, *, keep: tuple[str, ...] = ()) -> None:
+        """Each is answered, so that its buttons go back."""
+        dropped = [op for op in self._op_queue if op.kind not in keep]
+        kept = [op for op in self._op_queue if op.kind in keep]
+        self._op_queue.clear()
+        self._op_queue.extend(kept)
+        for op in dropped:
+            op.on_done(None, why)
 
     def _pump_queue(self) -> None:
         if self._busy:
             return
-        if self._closed and not self._pending_safe_state:
-            self._op_queue.clear()
-            return
-
         if self._pending_safe_state:
+            self._safe_state_running = True
             self._pending_safe_state = False
-
-            def _run_safe() -> str:
-                return self._run_with_driver(lambda drv: (drv.safe_state(), "safe")[1])
-
-            fn: Callable[[], Any] = _run_safe
+            fn: Callable[[], Any] = self._switch_everything_off
             on_done: Callable[[Any, str], None] = self._on_safe_state_done
         elif self._op_queue:
-            _kind, fn, on_done = self._op_queue.popleft()
+            self._running = self._op_queue.popleft()
+            fn, on_done = self._running.fn, self._running.on_done
         else:
             return
 
         self._busy = True
-        self._in_flight_count += 1
         self._status_label.setText("Working…")
+        self._start_task(fn, on_done, self._on_task_finished)
+
+    def _start_task(self, fn: Callable[[], Any], on_done: Callable[[Any, str], None], finished: Any) -> None:
+        self._in_flight_count += 1
         token = object()
         task = _ScpiTask(token, fn)
         _IN_FLIGHT.add(task)
         self._active_callbacks[token] = (task, on_done)
         # Connected to a QObject @Slot on `self` so Qt always queues delivery onto the GUI thread.
-        task.reports.done.connect(self._on_task_finished, Qt.QueuedConnection)
+        task.reports.done.connect(finished, Qt.QueuedConnection)
         QThreadPool.globalInstance().start(task)
+
+    @Slot(object, object, str)
+    def _on_aside_finished(self, token: object, result: Any, error: str) -> None:
+        """Something that did not wait in the queue: see `_aside`."""
+        task, on_done = self._active_callbacks.pop(token)
+        _IN_FLIGHT.discard(task)
+        self._in_flight_count = max(0, self._in_flight_count - 1)
+        if not self._closed:
+            on_done(result, error)
+        if self._in_flight_count == 0:
+            self.saves_finished.emit()
 
     @Slot(object, object, str)
     def _on_task_finished(self, token: object, result: Any, error: str) -> None:
@@ -537,8 +823,23 @@ class ScpiInstrumentPanel(QWidget):
             on_done = None
         self._busy = False
         self._in_flight_count = max(0, self._in_flight_count - 1)
+        was_safe_state, self._safe_state_running = self._safe_state_running, False
+        ended, self._running = self._running, None
+        was_off = ended is not None and ended.kind == "off"
+        if was_safe_state and not error:
+            result, error = result
+        if error and self._control_ended:           # clicked before anybody knew of it
+            self._drop_queued("cancelled: another program has switched the outputs off", keep=("off",))
+        self._paint_outputs()
 
         if self._closed:
+            if was_safe_state:
+                self._say_safe_state(result or [], error)
+            elif was_off and error:
+                self.message.emit(f"{self._display_name}: {error}")
+            if self._pending_safe_state or self._op_queue:      # clicked before the panel closed: it still runs
+                self._pump_queue()
+                return
             with self._driver_lock:
                 self._close_driver_locked()
             if self._in_flight_count == 0:
@@ -547,7 +848,8 @@ class ScpiInstrumentPanel(QWidget):
 
         if error:
             self._status_label.setText("Error")
-            self.message.emit(f"{self._display_name}: {error}")
+            if not was_safe_state:
+                self.message.emit(f"{self._display_name}: {error}")
         else:
             self._status_label.setText("Connected" if not self._fake else "Simulated")
 
@@ -572,13 +874,13 @@ class ScpiInstrumentPanel(QWidget):
             return
         fn_name = self._func_combo.currentText()
         self._enqueue(
-            "user",
+            "change",
             lambda drv, fn=fn_name: (drv.set_function(fn), fn)[1],
             lambda res, err: self.message.emit(f"{self._display_name}: mode set to {res}") if not err else None,
         )
 
     @Slot()
-    def request_read(self, *, kind: str = "user") -> None:
+    def request_read(self, *, kind: str = "read") -> None:
         field = self._selected_field or "primary"
         self._enqueue(
             kind,
@@ -603,37 +905,97 @@ class ScpiInstrumentPanel(QWidget):
         self.readings_updated.emit({field: (None if meas.overload else meas.value, meas.unit)})
 
     # ---- PSU actions -----------------------------------------------------------------------------
-    def _paint_psu_toggle(self, ch: str, on: bool) -> None:
-        ctrl = self._psu_controls.get(ch)
-        if ctrl is None:
-            return
-        ctrl["state"].setText("ON" if on else "OFF")
-        ctrl["toggle"].blockSignals(True)
-        ctrl["toggle"].setChecked(on)
-        ctrl["toggle"].setText("Output OFF" if on else "Output ON")
-        ctrl["toggle"].blockSignals(False)
+    def _paint_outputs(self) -> None:
+        """Show each output as it is known now."""
+        switching = self._switching
+        for ch, out in self._outputs.items():
+            text = switching.get(ch, out.text)
+            if ch == LOAD_INPUT and self._load_state_label is not None:
+                label, button, text = self._load_state_label, self._load_toggle_btn, f"INPUT {text}"
+            elif ch in self._psu_controls:
+                ctrl = self._psu_controls[ch]
+                label, button = ctrl["state"], ctrl["toggle"]
+            else:
+                continue
+            label.setText(text)
+            label.setToolTip("The instrument has not answered yet." if ch in switching else out.tip)
+            if button is not None:
+                button.blockSignals(True)
+                button.setChecked(out.state.on is True or (not out.reported and out.sent is True))
+                button.blockSignals(False)
+
+    @property
+    def title(self) -> str:
+        return self._display_name
+
+    def outputs_left_on(self) -> list[str]:
+        """What is on, or may be, for whoever is about to close the connection: "CH1 is ON"."""
+        left, switching = [], self._switching
+        for ch, out in self._outputs.items():
+            how = "may be ON" if ch in switching else out.left_on
+            if how is not None:
+                left.append(f"{'the input' if ch == LOAD_INPUT else ch} {how}")
+        return left
+
+    def unreported_outputs(self, *, on: bool) -> list[str]:
+        """The outputs that were last switched on (or may be on), or off, and cannot report it: "CH3"."""
+        return [ch for ch, out in self._outputs.items()
+                if not out.reported and (out.left_on is not None if on else out.sent is False)]
+
+    def switching_off(self) -> bool:
+        """An OFF or a safe state was clicked and has not been answered."""
+        ops = [*self._op_queue, *([self._running] if self._running is not None else [])]
+        return self._pending_safe_state or self._safe_state_running or any(op.kind == "off" for op in ops)
+
+    def _switch(self, ch: str, on: bool, op: Callable[[ScpiProfileDriver], Any],
+                on_done: Callable[[Any, str], None]) -> None:
+        if on:
+            self._enqueue("change", op, on_done, switching={ch: "SWITCHING ON…"})
+        else:
+            self._enqueue("off", op, on_done, channels=(ch,))
+
+    def _reports_settings(self, *commands: str) -> bool:
+        return self._profile is not None and all(
+            (spec := self._profile.commands.get(name)) is not None and spec.query for name in commands)
 
     def request_psu_apply(self, ch: str) -> None:
+        """Send what the person has set. A box they have not touched holds the supply's own setting, or, if that has
+        not been read yet, a value that nobody chose."""
         ctrl = self._psu_controls[ch]
-        voltage = float(ctrl["v_spin"].value())
-        current = float(ctrl["i_spin"].value())
+        boxes = ("v_spin", "i_spin")
+        if not ctrl["known"] and ctrl["edited"] != set(boxes):
+            if not self._reports_settings("set_voltage", "set_current"):
+                self.message.emit(f"{self._display_name}: {ch} cannot report its settings. Enter both the voltage and "
+                                  "the current, then click Apply again.")
+                return
+            self.message.emit(f"{self._display_name}: reading {ch}'s settings first. Check them, then click "
+                              "Apply again.")
+            self.request_psu_read(ch)
+            return
+        sent = {box: float(ctrl[box].value()) for box in boxes if box in (ctrl["edited"] or boxes)}
 
         def _do(drv: ScpiProfileDriver) -> dict[str, PowerReading]:
-            drv.set_voltage(ch, voltage)
-            drv.set_current(ch, current)
+            drv.apply_output(ch, volts=sent.get("v_spin"), amps=sent.get("i_spin"))
             return {ch: drv.read_output(ch)}
 
-        self._enqueue("user", _do, lambda res, err, c=ch: self._on_psu_done(c, res, err))
+        def done(result: Any, error: str) -> None:
+            if not error:
+                ctrl["edited"] -= {box for box, value in sent.items() if ctrl[box].value() == value}
+            self._on_psu_done(ch, result, error)
+
+        self._enqueue("change", _do, done)
 
     def request_psu_output(self, ch: str, enabled: bool) -> None:
+        measured = "readout" in self._psu_controls[ch]
+
         def _do(drv: ScpiProfileDriver) -> dict[str, PowerReading]:
             drv.set_output(ch, enabled)
-            return {ch: drv.read_output(ch)}
+            return {ch: drv.read_output(ch)} if measured else {}
 
-        self._enqueue("user", _do, lambda res, err, c=ch: self._on_psu_done(c, res, err))
+        self._switch(ch, enabled, _do, lambda res, err: self._on_psu_done(ch, res, err))
 
-    def request_psu_read(self, ch: str | None = None, *, kind: str = "user") -> None:
-        channels = [ch] if ch is not None else list(self._psu_controls.keys())
+    def request_psu_read(self, ch: str | None = None, *, kind: str = "read") -> None:
+        channels = [ch] if ch is not None else [c for c, ctrl in self._psu_controls.items() if "readout" in ctrl]
 
         def _do(drv: ScpiProfileDriver) -> dict[str, PowerReading]:
             return {c: drv.read_output(c) for c in channels}
@@ -641,89 +1003,105 @@ class ScpiInstrumentPanel(QWidget):
         self._enqueue(kind, _do, lambda res, err, c=ch: self._on_psu_done(c, res, err))
 
     def _on_psu_done(self, ch: str | None, result: Any, error: str) -> None:
+        emitted: dict[str, tuple[float | None, str | None]] = {}
         if error:
-            # Revert toggle button back to last known hardware state so UI never lies (C1).
-            if ch is not None and ch in self._psu_known_on:
-                self._paint_psu_toggle(ch, self._psu_known_on[ch])
+            # the last readings are not this moment's: an old voltage next to an output would be taken for one
+            for chan in ([ch] if ch is not None else list(self._psu_controls)):
+                ctrl = self._psu_controls[chan]
+                if "readout" in ctrl:
+                    ctrl["known"] = False
+                    ctrl["readout"].setText("– V   – A   – W")
+                    emitted[f"{chan}.voltage"] = (None, "V")
+                    emitted[f"{chan}.current"] = (None, "A")
+                    self._last_summary = "no reading"
+            if emitted and not self._closed:
+                self.readings_updated.emit(emitted)
             return
         if not isinstance(result, dict):
             return
-        emitted: dict[str, tuple[float | None, str | None]] = {}
         summaries: list[str] = []
         for chan, reading in result.items():
-            if not isinstance(reading, PowerReading):
-                continue
             ctrl = self._psu_controls.get(chan)
-            if ctrl is None:
+            if not isinstance(reading, PowerReading) or ctrl is None:
                 continue
-            on = bool(reading.output_on) if reading.output_on is not None else self._psu_known_on.get(chan, False)
-            self._psu_known_on[chan] = on
-            self._paint_psu_toggle(chan, on)
             v_txt = _format_value(reading.voltage_v, "V")
             i_txt = _format_value(reading.current_a, "A")
             p_txt = _format_value(reading.power_w, "W")
             ctrl["readout"].setText(f"{v_txt}   {i_txt}   {p_txt}")
-            summaries.append(f"{chan}: {'ON' if on else 'OFF'} {v_txt} {i_txt}")
+            summaries.append(f"{chan}: {self._outputs.get(chan, _Output()).text} {v_txt} {i_txt}")
             emitted[f"{chan}.voltage"] = (reading.voltage_v, "V")
             emitted[f"{chan}.current"] = (reading.current_a, "A")
+            own = {"v_spin": reading.voltage_set_v, "i_spin": reading.current_set_a}
+            ctrl["known"] = None not in own.values()
+            for box, value in own.items():
+                if value is not None and box not in ctrl["edited"]:
+                    _show_value(ctrl[box], value)
         if summaries:
             self._last_summary = " | ".join(summaries)
         if emitted:
             self.readings_updated.emit(emitted)
 
     # ---- Electronic load actions -----------------------------------------------------------------
-    def _paint_load_toggle(self, on: bool) -> None:
-        if self._load_state_label is not None:
-            self._load_state_label.setText("INPUT ON" if on else "INPUT OFF")
-        if self._load_toggle_btn is not None:
-            self._load_toggle_btn.blockSignals(True)
-            self._load_toggle_btn.setChecked(on)
-            self._load_toggle_btn.setText("Input OFF" if on else "Input ON")
-            self._load_toggle_btn.blockSignals(False)
-
     def request_load_apply(self) -> None:
-        mode = self._load_mode_combo.currentText() if self._load_mode_combo else "CC"
-        level = float(self._load_level_spin.value()) if self._load_level_spin else 0.0
+        if self._load_mode_combo is None or self._load_level_spin is None:
+            return
+        mode = self._load_mode_combo.currentText()
+        if "mode" in self._load_edited and "level" not in self._load_edited:
+            self.message.emit(f"{self._display_name}: enter the level for {mode} too, then click Apply again.")
+            return
+        if self._load_own is None and "mode" not in self._load_edited:
+            self.message.emit(f"{self._display_name}: reading the load's settings first. Check them, then click "
+                              "Apply again.")
+            self.request_load_read()
+            return
+        level = float(self._load_level_spin.value())
 
         def _do(drv: ScpiProfileDriver) -> Any:
-            drv.set_mode(mode)
-            drv.set_level(level, mode=mode)
+            drv.apply_input(mode=mode, level=level)
             return drv.read_input()
 
-        self._enqueue("user", _do, self._on_load_done)
+        def done(result: Any, error: str) -> None:
+            if not error and (self._load_mode_combo.currentText(), self._load_level_spin.value()) == (mode, level):
+                self._load_edited = set()
+            self._on_load_done(result, error)
+
+        # a live load may go off for this and on again
+        off = self._outputs.get(LOAD_INPUT, _Output()).state.on is False
+        self._enqueue("change", _do, done, switching={} if off else {LOAD_INPUT: "CHANGING…"})
 
     def request_load_toggle(self, checked: bool) -> None:
         def _do(drv: ScpiProfileDriver) -> Any:
             drv.set_input(checked)
             return drv.read_input()
 
-        self._enqueue("user", _do, self._on_load_done)
+        self._switch(LOAD_INPUT, checked, _do, self._on_load_done)
 
-    def request_load_read(self, *, kind: str = "user") -> None:
+    def request_load_read(self, *, kind: str = "read") -> None:
         self._enqueue(kind, lambda drv: drv.read_input(), self._on_load_done)
 
     def _on_load_done(self, result: Any, error: str) -> None:
-        if error:
-            self._paint_load_toggle(self._load_input_on)
-            return
-        if result is None:
-            return
-        on = bool(getattr(result, "input_on", False))
-        self._load_input_on = on
-        self._paint_load_toggle(on)
-        v_txt = _format_value(getattr(result, "voltage_v", None), "V")
-        i_txt = _format_value(getattr(result, "current_a", None), "A")
-        p_txt = _format_value(getattr(result, "power_w", None), "W")
+        reading = result if isinstance(result, LoadReading) and not error else LoadReading(None, None)
+        v_txt = _format_value(reading.voltage_v, "V")
+        i_txt = _format_value(reading.current_a, "A")
+        p_txt = _format_value(reading.power_w, "W")
         if self._load_readout_label is not None:
-            self._load_readout_label.setText(f"{v_txt}   {i_txt}   {p_txt}")
-        self._last_summary = f"{'ON' if on else 'OFF'} {v_txt} {i_txt} {p_txt}"
-        self.readings_updated.emit(
-            {
-                "voltage": (getattr(result, "voltage_v", None), "V"),
-                "current": (getattr(result, "current_a", None), "A"),
-                "power": (getattr(result, "power_w", None), "W"),
-            }
-        )
+            self._load_readout_label.setText("– V   – A   – W" if error else f"{v_txt}   {i_txt}   {p_txt}")
+        state = self._outputs.get(LOAD_INPUT, _Output()).text
+        self._last_summary = "no reading" if error else f"{state} {v_txt} {i_txt} {p_txt}"
+        if self._load_mode_combo is not None:
+            self._load_own = None
+            if reading.level_set is not None and self._load_mode_combo.findText(reading.mode) >= 0:
+                self._load_own = (reading.mode, reading.level_set)
+                # a level that was entered for a mode which the load is not in, and which nobody chose, goes
+                if "mode" not in self._load_edited and (
+                        not self._load_edited or self._load_mode_combo.currentText() != reading.mode):
+                    self._show_load_settings(*self._load_own)
+        if not self._closed:
+            self.readings_updated.emit({
+                "voltage": (reading.voltage_v, "V"),
+                "current": (reading.current_a, "A"),
+                "power": (reading.power_w, "W"),
+            })
 
     @Slot()
     def request_safe_state(self) -> None:
@@ -734,26 +1112,93 @@ class ScpiInstrumentPanel(QWidget):
             self._poll_timer.stop()
         # Cancel EVERY queued operation so a previously queued Output ON / Apply / Level cannot run
         # after safe_state() completes, and invoke each callback with an error so toggle buttons revert.
-        dropped = list(self._op_queue)
-        self._op_queue.clear()
-        for _kind, _fn, on_done in dropped:
-            on_done(None, "cancelled by safe state")
+        self._drop_queued("cancelled by safe state")
         self._pending_safe_state = True
+        if self._busy:
+            # What is running may be about to switch on, or may wait behind another program that holds the
+            # instrument. It is refused the first, and the second does not hold the outputs up: they go off
+            # now, and the safe state proper, which reports, follows once it has ended.
+            driver = self._driver
+            if driver is not None:
+                driver.refuse_to_switch_on(True)
+            threading.Thread(target=self._off_through_service, name="scpi-safe-state", daemon=True).start()
         self._pump_queue()
+        self._paint_outputs()
 
-    def _on_safe_state_done(self, _res: Any, error: str) -> None:
+    def _on_safe_state_done(self, results: Any, error: str) -> None:
         should_resume = self._resume_polling_after_safe
         self._resume_polling_after_safe = False
-        if not error:
-            for ch in self._psu_controls:
-                self._psu_known_on[ch] = False
-                self._paint_psu_toggle(ch, False)
-            if self._load_state_label is not None:
-                self._load_input_on = False
-                self._paint_load_toggle(False)
-            self.message.emit(f"{self._display_name}: outputs turned OFF (safe state)")
+        self._say_safe_state(results or [], error)
         if should_resume and not self._closed:
             self._poll_timer.start()
+
+    def _say_safe_state(self, results: list[SafeStateResult], error: str) -> None:
+        if error:
+            self.message.emit(f"{self._display_name}: SAFE STATE FAILED, outputs may still be ON. {error}")
+            return
+        by_outcome = {outcome: ", ".join(r.channel for r in results if r.outcome == outcome)
+                      for outcome in ("confirmed", "unconfirmed")}
+        parts = []
+        if by_outcome["confirmed"]:
+            parts.append(f"{by_outcome['confirmed']} confirmed OFF")
+        if by_outcome["unconfirmed"]:
+            parts.append(f"{by_outcome['unconfirmed']} sent OFF (the instrument cannot report it)")
+        self.message.emit(f"{self._display_name}: safe state: {'; '.join(parts) or 'OFF sent'}")
+
+    # ---- the program that controls or holds the instrument ------------------------------------------
+    def ask_release(self) -> None:
+        def done(result: Any, error: str) -> None:
+            if error:
+                self.message.emit(f"{self._display_name}: {error}")
+                return
+            who, asked = result
+            self.message.emit(f"{self._display_name}: " + (
+                "no other program uses it" if who is None else f"asked {who} to let go" if asked else
+                f"{who} does not listen for release requests. Override takes the instrument from it."))
+
+        self._aside(self._ask_release_now, done)
+
+    def override(self) -> None:
+        def done(ended: Any, error: str) -> None:
+            if error:
+                self.message.emit(f"{self._display_name}: {error}")
+            elif ended:
+                self.message.emit(f"{self._display_name}: taken from {ended.get('name', '?')} "
+                                  f"(PID {ended.get('pid', '?')})")
+
+        self._aside(self._override_now, done)
+
+    def _aside(self, fn: Callable[[], Any], on_done: Callable[[Any, str], None]) -> None:
+        """Not in the queue: what is running there may wait for the very program this is about."""
+        if not self._closed:
+            self._start_task(fn, on_done, self._on_aside_finished)
+
+    @contextlib.contextmanager
+    def _service_connection(self):
+        from ..service import launch
+        from ..service.client import RemoteTransport
+
+        found = launch.service_entry(self.config.id, model=self.config.model, endpoint=self._endpoint())
+        if found is None:
+            raise RuntimeError("no other program uses it through the MetriDeck service")
+        link = RemoteTransport.connect(found[0], kind="gui", name="MetriDeck", share=True, protocol=2,
+                                       instrument=self.config.id,
+                                       expect={"model": self.config.model, "endpoint": self._endpoint()})
+        try:
+            yield link, found[1]
+        finally:
+            link.close()
+
+    def _ask_release_now(self) -> tuple[str | None, bool]:
+        with self._service_connection() as (link, entry):
+            other = entry.get("holder") or entry.get("controller")
+            return None if other is None else str(other.get("name", "?")), link.ask_release()
+
+    def _override_now(self) -> dict | None:
+        with self._service_connection() as (link, _entry):
+            ended = link.override()
+            link.release()
+            return ended
 
     # ---- polling & lifecycle ---------------------------------------------------------------------
     def start_polling(self, interval_s: float = 1.0) -> None:
@@ -799,10 +1244,20 @@ class ScpiInstrumentPanel(QWidget):
             self._status_label.setText(sv.text or "Ready")
 
     def shutdown(self) -> bool:
+        """Stop polling, drop queued operations and close the connection. False: work is still in flight.
+
+        An Output OFF or a safe state that was already clicked is never dropped: it runs first, then closes the
+        connection."""
         self._closed = True
         self._poll_timer.stop()
+        offs = [op for op in self._op_queue if op.kind == "off"]
         self._op_queue.clear()
-        self._pending_safe_state = False
+        self._op_queue.extend(offs)
+        driver = self._driver
+        if driver is not None and self._owns_driver:
+            driver.refuse_to_switch_on(True)        # nobody would be there to see it
+        if self.switching_off():
+            return False
         # Non-blocking lock acquire so closing the window never freezes the GUI thread; if a worker
         # task currently holds `_driver_lock`, its `finally` sees `_closed` and closes `_driver`.
         if self._driver_lock.acquire(blocking=False):

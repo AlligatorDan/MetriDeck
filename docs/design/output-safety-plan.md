@@ -1,0 +1,127 @@
+# Output safety core: implementation plan and progress
+
+Design: [output-safety-core-design.md](output-safety-core-design.md) (Astra's review, 2026-12-20).
+User decisions (2026-12-20): real supplies and loads only through the service; one program in control at a
+time; an explicit OFF inside `preserved()` stays off; closing the desktop also asks about outputs other programs
+left on. Smaller choices as Astra suggested. No interim v0.3.2 release.
+
+Branch `feat/output-safety`. The old switching code in the working tree is replaced, not extended. Nothing of
+the new path is advertised (README, help, release notes) until step 9.
+
+## Concrete rules (what the code implements)
+
+**Authorization.** `Auth = (session, epoch)`. A sensitive operation (anything that may energise or change a
+setting) is admitted only if `epoch` is the instrument's current epoch, no Safe State is pending (`pending_stops
+== 0`), the Safe State latch is open, and the session is the controller — or nobody controls the instrument and
+the session may be granted control (no other session has an outstanding obligation, no unresolved restart
+record). A grant does not change the epoch; giving up or losing control does.
+
+The epoch goes up on: any explicit OFF admission (anyone may switch off), Safe State admission and completion,
+loss or end of control (revoke, override, end of session), and a stale snapshot never restores. It does not go up
+on a link replacement (outputs become UNKNOWN; decisions stay valid but operations re-read state first) nor on
+a load's internal OFF during a mode change. The epoch travels with the decision: the GUI captures the epoch of the
+state it shows; the Python driver captures its auth at method entry; every result returns the caller's current
+auth, so later decisions use it.
+
+**Reservation.** Inside the executor, every potentially energising write is reserved under the engine lock
+(re-checking authorization, recording responsibility and UNKNOWN state) immediately before it is sent. The one
+executor thread does all instrument I/O, so a Safe State admitted after a reservation runs its OFF after that
+write on the same conversation.
+
+**Safe State.** Urgent queue. Admission: `pending_stops += 1`, epoch up, controller revoked (told why), the
+running operation is cancelled at its next checkpoint, queued sensitive work is refused. Execution: OFF every
+output, verify, retry once on a new link. Completion: immutable result with exactly one outcome per output,
+`stop_revision += 1`, latch closed, `pending_stops -= 1`. Only `rearm(session, seen_stop_revision)` against the
+latest completed stop opens the latch again (desktop: a deliberate click; script: `drv.rearm()`).
+`emergency_off()` is an alias.
+
+**Responsibility.** Per output: `responsible` session (recorded at reservation of an ON), `needs_off` (an OFF was
+asked and not confirmed). A clean session end leaves its outputs as they are (intentional leave) but keeps
+`needs_off`. An abnormal end (socket lost, exception in a `with` block, no `close()`) switches off what it was
+responsible for, unless it opted out (`keep_outputs_on`); a failed OFF stays as an obligation. Nobody new gets
+control while another session (alive or dead) holds an obligation that is not confirmed off. Override = revoke the
+named controller (expected session and epoch), switch off what it was responsible for, then grant.
+
+**Evidence.** OFF/ON states come only from a strict state parser on a fresh reply on the current link generation.
+Reply uncertainty (timeout, interrupt, garbage) drops the link. Execution uncertainty: an energising write whose
+link died before its outcome was read; it is cleared only by a confirmed OFF read at least
+`late_command_window_ms` (profile, default 3000) after the old link was closed. Until then a Safe State waits
+(bounded) and otherwise reports `failed` ("an earlier ON may still take effect"). An uncertain ON is never
+retried.
+
+**Restoration (`preserved()`).** Snapshot held by the engine. Finish: if the snapshot is stale (epoch moved,
+control lost, latch) no restoration writes at all, only conditional cleanup; else three phases: confirmed OFF on
+every participating output, restore and verify every setting, then (normal exit only) ON for what was on, and
+if an ON fails, OFF what this restoration switched on. Unreportable outputs are never re-enabled automatically.
+No nested scopes. The body's exception is never masked.
+
+**Raw SCPI.** For supplies and loads only the profile's own single queries (state, setpoint, measurement,
+identity, mode) are accepted through the service. Writes, binary queries and compound commands are refused.
+
+**Service.** One engine per supply/load slot, its own executor thread, no broker hold on the physical path.
+Hello for such a slot requires the `protected_outputs/1` capability; the client refuses a service without it
+and never falls back to a direct connection. `ensure_service()` starts the service. Real supplies and loads must
+be registered (no address-only path). Service and slot incarnation ids are random. Unresolved obligations are
+persisted (`outputs-obligations.json` in the service directory) before a hazardous action that depends on them.
+
+## Steps (each ends green: full suite + examples)
+
+- [x] 1. Spec tests: independent simulator (`metrideck/outputs/sim.py`) with trace and fault hooks; bounded
+      exhaustive model of the rules above (`tests/outputs/test_model.py`).
+- [x] 2. Compiled protected profile (`metrideck/outputs/profile.py`): limits per bound, strict state and setpoint
+      parsers, declared read-only queries, identity check, OWON per-model limits. Shared result validator.
+      N14, N16–N18.
+- [x] 3. Protected link (`metrideck/outputs/link.py`): no hidden reconnect, link generations, identity on every
+      open, reply/execution uncertainty. TCP, serial, VISA interrupted-send tests.
+- [x] 4. Engine (`metrideck/outputs/engine.py`): sessions, authorization, executor, status, apply, Safe State,
+      responsibility, override, rearm. Against the simulator; Hypothesis stateful tests.
+- [x] 5. Engine: preservation, conditional cleanup, retirement recovery, durable records.
+- [x] 6. Service ops + thin client (`metrideck/outputs/client.py`), capability negotiation, urgent connection,
+      operation ids, restart tests. Hidden until 7.
+- [ ] 7. Cut over slots, Python API (`SupplyDriver`, `LoadDriver`), fakes, CLI, datalog. Remove old switching
+      code from `scpi_profile.py`, `slots.py`, `server.py`, `client.py`.
+- [ ] 8. Desktop: panel on authoritative results, rearm, closing state machine (fence, reconcile, ask, also
+      other programs' outputs), CH3 acknowledgement.
+- [ ] 9. Remove leftovers, compatibility tests, docs (API guide limits section, help, release notes, known issues).
+
+## Progress notes
+
+(Newest last. Each entry: date, step, what is done, what is next.)
+
+- 2026-12-20, steps 1–2: `outputs/sim.py` (17 tests), `tests/outputs/test_model.py` (189k states, rules hold;
+  each of four weakened rules is caught), `outputs/profile.py` (51 tests) compiled at profile load time; OWON
+  identity narrowed to SPE6103; new profile key `late_command_window_ms`. N16's decoder is `decode_results`.
+  N14 moves to step 8 (desktop rewrite), N17 to step 7 (CLI rewrite). Docs for profile writers (idn_match and
+  every limit now required) wait for step 9. Unrelated: `tests/datalog/test_runner.py::
+  test_overrun_reschedules_without_burst` failed once under load (63 ms over a 50 ms tolerance), passes alone.
+- 2026-12-20, steps 3–4: `outputs/link.py` (11 tests incl. a real TCP server that hangs up), `outputs/engine.py`
+  (38 deterministic tests incl. N1/N2/N11/N19 races via `sim.hook`; Hypothesis state machine, 300 examples, which
+  catches a planted latch bug and a planted late-ON bug). Hypothesis found a real hole: a confirmed explicit OFF
+  ended the responsibility for an ON lost on the wire, which could still land. Fixed: explicit OFF waits out the
+  late window, and only an OFF with nothing on its way discharges responsibility. An operation whose ON went out
+  just before a Safe State reports `Interrupted`. Full suite 4792 passed.
+- 2026-12-20, step 5: `begin_preserve`/`finish_preserve` (16 tests: three phases, explicit OFF stays off, stale
+  snapshot writes nothing, ON failure in phase 3 switches back off), obligation records + `inherited` recovery
+  (4 tests: record before ON, cleared once off, other unit left alone and changes refused, Safe State resolves).
+  If anything in a block needs restoring, every output in scope goes OFF first (as before); an unchanged block
+  writes nothing. Retirement recovery moves to step 6 (it is the same durable record, keyed by endpoint).
+  Full suite 4813 passed.
+- 2026-12-20, step 6: `ScopeService(protected_outputs=True)` gives every supply/load slot an `OutputEngine`
+  (off by default until step 7 flips it and removes the old path). Hello needs protocol 2 and
+  `protected_outputs: 1`; the reply adds `protected_outputs/1`, the session, service and engine incarnations and
+  the view. Ops `out_view/status/query/apply/apply_load/safe_state/rearm/acknowledge_off/override/
+  begin_preserve/finish_preserve/end`; the old `scpi_*` switching ops are refused on such a slot and
+  `scpi_query` goes to the engine (profile's own queries only). A dropped connection ends its session
+  abnormally; `out_end` ends it as asked. `outputs/client.py` (`OutputClient`): keeps the last auth, refuses a
+  service without the capability, sends Safe State on a second connection bound to its session (`urgent_for`,
+  same PID only). `outputs/wire.py` (results both ways), `outputs/records.py` (`outputs-obligations.json`, keyed
+  by model@endpoint, atomic replace, retried while Windows holds it; an unreadable file is set aside as
+  `.corrupt`). Wire errors carry `revision` (latched), `results` (SafeStateError) and `value_error`. A retired
+  protected slot serves its sessions until they end, then closes its engine; stopping the service ends live
+  sessions abnormally, so what can't be confirmed off stays on record. Engine additions: `query`,
+  `acknowledge_off` (CH3-like outputs: a person's word after OFF was sent; pulled forward from step 8 because
+  otherwise a CH3 left on record blocks the supply for good), `session_alive`, and the record is counted as
+  sent only once written (a failed write keeps the ON from going out, and the next sync retries). Tests:
+  `tests/service/test_protected_outputs.py` (31), `tests/outputs/test_records.py` (3), 5 more engine tests.
+  Known for step 9 docs: the engine binds a slot to the first unit it sees, so a swapped unit at the same
+  address is refused until the service restarts. Full suite 4851 passed.

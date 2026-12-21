@@ -35,6 +35,15 @@ def _no_fluke_link_pauses(request, monkeypatch):
     monkeypatch.setattr(fluke_link, "_RETRY_PAUSES_S", (0.0, 0.0, 0.0))
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_switch_off_at_exit():
+    """A driver that a test leaves open is of no concern to the next test, nor to the end of the run."""
+    yield
+    scpi_profile = sys.modules.get("metrideck.drivers.scpi_profile")
+    if scpi_profile is not None:
+        scpi_profile._UNCLOSED.clear()
+
+
 # ---- Qt and threads (the desk tests, and the few Qt tests elsewhere) ---------------------------------
 
 @pytest.fixture(autouse=True)

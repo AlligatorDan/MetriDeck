@@ -1,0 +1,164 @@
+"""The thin client of a protected supply or load: every decision is the service engine's.
+
+It keeps nothing but the last authorization a result gave it, and never falls back to a direct connection: a
+service without `protected_outputs/1` is refused. A Safe State goes out on a second connection of its own, so a
+long request on the first one never holds it up."""
+from __future__ import annotations
+
+import secrets
+from typing import Any
+
+from ..drivers.protocols import SafeStateResult
+from ..errors import DsoError
+from ..service.client import RemoteTransport
+from ..service.endpoint import Endpoint
+from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
+from .wire import (CAPABILITY, apply_from, auth_from, override_from, preserve_from, results_from, status_from,
+                   stop_from)
+
+
+def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeout_ms: int,
+          keep_outputs_on: bool, expect: dict | None, extra: dict) -> RemoteTransport:
+    remote = RemoteTransport.connect(endpoint, name=name, kind=kind, share=True, protocol=2,
+                                     instrument=instrument_id, timeout_ms=timeout_ms,
+                                     keep_outputs_on=keep_outputs_on, expect=expect,
+                                     extra={"protected_outputs": 1, **extra})
+    if CAPABILITY not in remote.features:
+        remote.close()
+        raise DsoError(f"the running MetriDeck service does not offer {CAPABILITY}: it is older than this "
+                       "program. Stop it (metrideck service stop) and start it again.")
+    return remote
+
+
+class OutputClient:
+    def __init__(self, remote: RemoteTransport, urgent: RemoteTransport, instrument_id: str) -> None:
+        self._remote = remote
+        self._urgent = urgent
+        self.instrument_id = instrument_id
+        hello = remote.hello_reply
+        self.features = list(remote.features)
+        self.session: str = hello["session"]
+        self.service_incarnation: str = hello["service_incarnation"]
+        self.engine_incarnation: str = hello["engine_incarnation"]
+        self.last_view: EngineStatus = status_from(hello["view"])
+        self.auth = Auth(self.session, self.last_view.epoch)
+        self._closed = False
+
+    @classmethod
+    def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",
+                timeout_ms: int = 3000, keep_outputs_on: bool = False,
+                expect: dict[str, str | None] | None = None) -> "OutputClient":
+        """`keep_outputs_on`: if this program ends without closing, what it switched on stays on."""
+        remote = _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
+                       keep_outputs_on=keep_outputs_on, expect=expect, extra={})
+        try:
+            urgent = _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
+                           keep_outputs_on=keep_outputs_on, expect=expect,
+                           extra={"urgent_for": remote.hello_reply["session"]})
+        except BaseException:
+            remote.abort()
+            raise
+        return cls(remote, urgent, instrument_id)
+
+    # ---- requests -------------------------------------------------------------------------------------
+    def _call(self, op: str, *, urgent: bool = False, **fields: Any) -> dict:
+        remote = self._urgent if urgent else self._remote
+        try:
+            reply, _ = remote._request({"op": op, **fields}, waits=True)
+        except DsoError as exc:
+            if getattr(exc, "value_error", False):
+                raise ValueError(str(exc)) from None
+            raise
+        return reply
+
+    def _seen(self, view: EngineStatus) -> EngineStatus:
+        self.last_view = view
+        self.auth = Auth(self.session, view.epoch)
+        return view
+
+    def _epoch(self, auth: Auth | None) -> int | None:
+        auth = self.auth if auth is None else auth
+        return None if auth is None else auth.epoch
+
+    def view(self) -> EngineStatus:
+        """What the service knows, without asking the instrument. Looking again refreshes `auth`."""
+        return self._seen(status_from(self._call("out_view")["view"]))
+
+    def status(self, *, measure: bool = True) -> EngineStatus:
+        """Ask the instrument (states, and with `measure` its settings and readings)."""
+        return self._seen(status_from(self._call("out_status", measure=measure)["view"]))
+
+    def query(self, cmd: str) -> str:
+        """One of the profile's own queries; nothing else is taken."""
+        return self._call("out_query", cmd=cmd)["reply"]
+
+    def apply(self, channel: str, *, volts: float | None = None, amps: float | None = None,
+              on: bool | None = None, auth: Auth | None = None, op_id: str | None = None,
+              renew: bool = False) -> ApplyResult:
+        result = apply_from(self._call("out_apply", channel=channel, volts=volts, amps=amps, on=on,
+                                       epoch=self._epoch(auth), op_id=op_id, renew=renew)["result"])
+        self.auth = result.auth
+        return result
+
+    def apply_load(self, *, mode: str | None = None, level: float | None = None, on: bool | None = None,
+                   expected_mode: str | None = None, auth: Auth | None = None, op_id: str | None = None,
+                   renew: bool = False) -> ApplyResult:
+        result = apply_from(self._call("out_apply_load", mode=mode, level=level, on=on,
+                                       expected_mode=expected_mode, epoch=self._epoch(auth), op_id=op_id,
+                                       renew=renew)["result"])
+        self.auth = result.auth
+        return result
+
+    def safe_state(self, *, request_id: str | None = None) -> StopResult:
+        """Every output off now, whoever controls it; then nothing changes until somebody rearms it."""
+        rid = request_id or secrets.token_hex(8)
+        return stop_from(self._call("out_safe_state", urgent=True, request_id=rid)["result"])
+
+    def acknowledge_off(self, channel: str) -> None:
+        """Say, as a person who has looked, that an output which cannot report itself is off (OFF was sent)."""
+        self._call("out_acknowledge_off", channel=channel)
+
+    def rearm(self, revision: int) -> Auth:
+        self.auth = auth_from(self._call("out_rearm", revision=int(revision))["auth"])
+        return self.auth
+
+    def override(self, *, expected_controller: str, expected_epoch: int) -> OverrideResult:
+        result = override_from(self._call("out_override", expected_controller=expected_controller,
+                                          expected_epoch=int(expected_epoch))["result"])
+        self.auth = result.auth
+        return result
+
+    def begin_preserve(self, auth: Auth | None = None) -> str:
+        return self._call("out_begin_preserve", epoch=self._epoch(auth))["handle"]
+
+    def finish_preserve(self, handle: str, *, normal: bool) -> PreserveReport:
+        return preserve_from(self._call("out_finish_preserve", handle=handle, normal=bool(normal))["result"])
+
+    # ---- the end --------------------------------------------------------------------------------------
+    def close(self, *, clean: bool = True) -> list[SafeStateResult]:
+        """End this program's session. `clean`: what it left on stays on (a failed OFF is still switched off);
+        otherwise what it answers for is switched off, unless it connected with `keep_outputs_on`."""
+        if self._closed:
+            return []
+        self._closed = True
+        try:
+            results = list(results_from(self._call("out_end", clean=bool(clean))["results"]))
+        finally:
+            for remote in (self._urgent, self._remote):
+                try:
+                    remote.close()
+                except Exception:  # noqa: BLE001 - closing never hides what the end said
+                    remote.abort()
+        return results
+
+    def abort(self) -> None:
+        """Drop both connections at once, as a crash would: the service ends the session abnormally."""
+        self._closed = True
+        self._urgent.abort()
+        self._remote.abort()
+
+    def __enter__(self) -> "OutputClient":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(clean=exc_type is None)

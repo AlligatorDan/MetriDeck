@@ -4,6 +4,7 @@ Everything above talks to the `Transport` protocol (zero Qt/PySide6 dependencies
 """
 from __future__ import annotations
 
+import contextlib
 import socket
 import time
 import warnings
@@ -353,6 +354,9 @@ class TcpSocketTransport:
             except OSError as e:
                 self._drop_socket()
                 raise DsoError(f"TCP I/O error on {self.resource_name}: {e}") from e
+            except BaseException:               # a Ctrl+C: the reply is still on its way
+                self._drop_socket()
+                raise
             if not chunk:
                 self._drop_socket()
                 raise DsoError(f"TCP connection closed by {self.resource_name}")
@@ -476,6 +480,11 @@ class TcpSocketTransport:
                 pass
 
 
+# Serial ports on which an answer may still be on its way, with who was last known to be there: closing the port does
+# not call that answer back.
+_SUSPECT_PORTS: dict[str, str | None] = {}
+
+
 class SerialScpiTransport:
     """Line/binary SCPI transport over USB-CDC or RS-232 serial (pyserial)."""
 
@@ -496,6 +505,8 @@ class SerialScpiTransport:
         self._timeout_ms = int(timeout_ms)
         self._ser = None
         self._closed = False
+        self._reply_due = False         # a reply was asked for and never read whole: it may still arrive
+        self._in_step_pause_s = 0.05    # after the identity that proves it, before the next command
         self.lost = False
         self.identity: str | None = None
 
@@ -523,6 +534,7 @@ class SerialScpiTransport:
             import serial
         except ImportError as e:
             raise DsoError("pyserial is required for serial SCPI instruments (install metrideck[fluke])") from e
+        ser = None
         try:
             ser = serial.Serial()
             ser.port = self.port
@@ -536,11 +548,39 @@ class SerialScpiTransport:
                 ser.reset_input_buffer()
         except Exception as e:  # noqa: BLE001
             self.lost = True
+            self._close_port(ser)
             raise ScopeNotFound(f"could not open serial port {self.port}: {e}") from e
+        self._opened(ser)
+        if query_idn:
+            try:
+                self.identity = self.query("*IDN?")
+            except BaseException:
+                self.close()                    # or no other program could use the port
+                raise
+
+    def _opened(self, ser) -> None:
         self._ser = ser
         self.lost = False
-        if query_idn:
-            self.identity = self.query("*IDN?")
+        if self._port_key in _SUSPECT_PORTS:
+            self._reply_due = True
+            self.identity = self.identity or _SUSPECT_PORTS[self._port_key]
+
+    @property
+    def _port_key(self) -> str:
+        return self.port.strip().upper()
+
+    @staticmethod
+    def _close_port(ser) -> None:
+        if ser is not None:
+            with contextlib.suppress(Exception):
+                ser.close()
+
+    def _expect_reply(self, due: bool) -> None:
+        self._reply_due = due
+        if due:
+            _SUSPECT_PORTS[self._port_key] = self.identity
+        else:
+            _SUSPECT_PORTS.pop(self._port_key, None)
 
     @property
     def timeout_ms(self) -> int:
@@ -573,8 +613,56 @@ class SerialScpiTransport:
             data += self._eol
         self.write_raw(data)
 
+    def _get_in_step(self, ser) -> None:
+        """After a reply that timed out or was interrupted: make sure that it is not taken for the answer to the
+        next query, however late it comes.
+
+        Waiting does not settle that, so the instrument is asked who it is: its answers come in order, and
+        everything before that one is old. Without that answer nothing it says can be trusted."""
+        self._reset_input(ser)
+        self._send(ser, b"*IDN?" + self._eol)
+        deadline = time.monotonic() + max(1.0, self._timeout_ms / 1000.0)
+        timeout = ser.timeout
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.lost = not self.identity       # it may not know the question: only opening it again helps
+                    raise ScopeTimeout(f"{self.port} did not answer, and did not say who it is either: cannot tell "
+                                       "its next answer from a late one")
+                ser.timeout = left
+                line = bytes(ser.read_until(self._eol))
+                text = line.decode("ascii", errors="replace").strip()
+                # text with commas, which no state or reading looks like
+                if line.endswith(self._eol) and (text == self.identity or
+                                                 text.count(",") >= 2 and any(c.isalpha() for c in text)):
+                    if self.identity and text != self.identity:
+                        self.lost, _SUSPECT_PORTS[self._port_key] = True, None
+                        raise DsoError(f"another instrument answers on {self.port}: {text!r} instead of "
+                                       f"{self.identity!r}")
+                    self.identity = text
+                    break
+        except DsoError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.lost = True
+            raise DsoError(f"serial read error on {self.port}: {e}") from e
+        finally:
+            with contextlib.suppress(Exception):
+                ser.timeout = timeout
+        self._expect_reply(False)
+        time.sleep(self._in_step_pause_s)
+
     def write_raw(self, data: bytes) -> None:
+        """A command that asks for nothing (an OFF) goes out at once, even if an answer is still missing."""
         ser = self._require_ser()
+        if b"?" in data:
+            if self._reply_due:
+                self._get_in_step(ser)
+            self._expect_reply(True)            # before it is sent: a write that fails may have arrived all the same
+        self._send(ser, data)
+
+    def _send(self, ser, data: bytes) -> None:
         try:
             ser.write(data)
             ser.flush()
@@ -586,6 +674,11 @@ class SerialScpiTransport:
             raise DsoError(f"serial write error on {self.port}: {e}") from e
 
     def read_raw(self) -> bytes:
+        line = self._read_line()
+        self._expect_reply(False)
+        return line
+
+    def _read_line(self) -> bytes:
         ser = self._require_ser()
         try:
             line = ser.read_until(self._eol)
@@ -599,11 +692,24 @@ class SerialScpiTransport:
 
     def query(self, cmd: str) -> str:
         self.write(cmd)
-        return self.read_raw().decode("ascii", errors="replace").strip()
+        asks_identity = cmd.strip().upper() == "*IDN?"
+        while True:
+            reply = self._read_line().decode("ascii", errors="replace").strip()
+            if asks_identity or not self.identity or reply != self.identity:
+                break                           # else: one more late answer to `_get_in_step`
+        self._expect_reply(False)
+        if asks_identity:
+            self.identity = self.identity or reply
+        return reply
 
     def query_binary(self, cmd: str) -> bytes:
-        ser = self._require_ser()
         self.write(cmd)
+        payload = self._read_block()
+        self._expect_reply(False)
+        return payload
+
+    def _read_block(self) -> bytes:
+        ser = self._require_ser()
         buf = bytearray()
         while True:
             b = ser.read(1)
@@ -658,11 +764,7 @@ class SerialScpiTransport:
     def close(self) -> None:
         self._closed = True
         ser, self._ser = self._ser, None
-        if ser is not None:
-            try:
-                ser.close()
-            except Exception:  # noqa: BLE001
-                pass
+        self._close_port(ser)
 
 
 class FakeScpiTransport:
