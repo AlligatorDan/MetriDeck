@@ -82,7 +82,7 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
       code from `scpi_profile.py`, `slots.py`, `server.py`, `client.py`.
 - [x] 8. Desktop: panel on authoritative results, rearm, closing state machine (fence, reconcile, ask, also
       other programs' outputs), CH3 acknowledgement.
-- [ ] 9. Remove leftovers, compatibility tests, docs (API guide limits section, help, release notes, known issues).
+- [x] 9. Remove leftovers, compatibility tests, docs (API guide limits section, help, release notes, known issues).
 
 ## Progress notes
 
@@ -170,3 +170,12 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   step 9: `unreported_outputs`, `note_switched_off`, `emergency_off_through_service`. Tests:
   `tests/desk/test_output_safety.py` rewritten on one simulated instrument and engine (48). Full suite 4765 passed,
   9 skipped; examples 7 passed.
+- Step 9: leftovers removed (`unreported_outputs` in the panel and deck, `note_switched_off` and
+  `emergency_off_through_service` in the driver). `metrideck status` reads the controller from the engine view and
+  adds what needs attention (Safe State under way or in force, outputs on or possibly on and who switched them on,
+  outputs waiting for `confirm-off`, a blocked instrument); test in `tests/outputs/test_driver.py`. `metrideck`
+  exports the new errors and `SupplyDriver`/`LoadDriver`. Compatibility is covered by
+  `tests/service/test_protected_outputs.py` (old client, old service, raw and old switching ops refused) and the
+  LAN-sharing test. Docs: API guide (outputs section rewritten for the engine, plus "What software cannot
+  promise"), troubleshooting, writing profiles (`idn_match`, every limit, `late_command_window_ms`, plugins not
+  under the engine), desktop help, release notes, known issues K16-K20.

@@ -44,14 +44,16 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck drivers list` | List built-in, YAML-profile, LAN-scope, and entry-point drivers with hardware-tested vs. protocol-compatible status |
 | `metrideck instruments add <model> <address-or-port> [--id NAME]` | Register a LAN scope (`192.168.1.50:5025`), SCPI meter/PSU, Fluke ScopeMeter (`COM6`), or OpenLCR |
 | `metrideck instruments list` / `remove ID` / `scan [--add]` | Manage registered bench instruments |
-| `metrideck status` | Show who holds each registered instrument (starts no service) |
+| `metrideck status` | Show who holds or controls each registered instrument, and any supply or load output that is on, may be on, or waits for `confirm-off` (starts no service) |
 | `metrideck meter read <target> [--function VDC] [--field primary] [--fake]` | Take one reading from a configured SCPI DMM or profile |
 | `metrideck meter watch <target> [--interval 1.0] [--count N] [--fake]` | Stream live SCPI meter readings |
 | `metrideck psu status <target> [--channel CH1] [--fake]` | Read channel voltages, currents, setpoints, and output states (`UNKNOWN` if the supply did not say) |
 | `metrideck psu set <target> --channel CH1 --voltage 5.0 --current 0.5 [--on/--off] [--fake]` | Set voltage/current limits (enforcing profile bounds & readback verification). `--off` is sent first, `--on` last |
-| `metrideck psu on <target> [--channel CH1]` / `psu off <target> [--channel CH1]` | Switch one output on (default `CH1`), or off (default: every output) |
-| `metrideck psu safe <target>` | Switch every output off now, ahead of any other program, and report each one (exit `2` if one may still be on) |
-| `metrideck load status\|on\|off\|safe <target> [--fake]` | Read or switch an electronic load's input |
+| `metrideck psu on <target> [--channel CH1]` / `psu off <target> [--channel CH1]` | Switch one output on (default `CH1`), or off (default: every output, one ordinary OFF each) |
+| `metrideck psu safe <target>` | Safe State: every output off now, ahead of anything queued, and a result for each (exit `2` if one may still be on). Nothing is switched on or changed again until `psu rearm` |
+| `metrideck psu rearm <target>` | Allow changes again after a Safe State |
+| `metrideck psu confirm-off <target> --ch CH3` | Say, having looked at the supply, that an output which cannot report itself is off |
+| `metrideck load status\|on\|off\|safe\|rearm <target> [--fake]` | Read or switch an electronic load's input; `safe` and `rearm` as for `psu` |
 | `metrideck load set <target> [--mode CC\|CV\|CR\|CP] [--level 1.5] [--on/--off] [--fake]` | Set mode and level; a live load changes mode with its input off |
 | `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin\|lecroy-trc] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
 | `metrideck log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m` | Synchronized multi-instrument logging (see [Logging, Storage & Importers](logging-storage-and-importers.md)) |
@@ -60,21 +62,20 @@ For Fluke ScopeMeter (`metrideck fluke ...`) and OpenLCR (`metrideck lcr ...`) c
 
 ### Outputs and safe state
 
-MetriDeck treats an output as OFF only once the instrument has reported it. Each output is ON, OFF or UNKNOWN. An output the instrument cannot report, such as CH3 of an SPD3303X, shows only what was last sent to it.
+Every supply and load goes through its **output engine** in the MetriDeck service, which is started if it is not running. The engine is the only thing that talks to the instrument, so every program sees the same state and the same rules. A supply or load has to be registered (`metrideck instruments add`); it is never opened directly or by address alone. `fake=True` gives a simulated instrument with an engine of its own.
 
-| What happens to a program | Outputs it was the last to switch on |
+MetriDeck treats an output as OFF only once the instrument has reported it. Each output is ON, OFF or UNKNOWN. An output the instrument cannot report, such as CH3 of an SPD3303X, stays UNKNOWN, with what was last sent to it.
+
+| What happens to a program | Outputs it switched on |
 | --- | --- |
 | It closes properly: `close()`, the normal end of a `with` block, or a finished CLI command | Stay as they are |
 | A `with` block ends with an exception or Ctrl+C, or a CLI command fails | Switched off |
-| It ends without `close()`, with or without an error | Switched off as Python exits |
-| It is killed, or its connection to the service is lost | Switched off by the MetriDeck service. **Left on** if the program was connected directly, without the service |
-| Another program ends its turn with **Override**, or the service stops | Switched off |
+| It ends without `close()`, is killed, or its connection to the service is lost | Switched off by the service |
+| Another program takes it over with **Override**, or the service stops | Switched off |
 
-**One program at a time controls a supply or load.** The first one to change something takes control and keeps it until it closes. Meanwhile the others can read the instrument and switch its outputs off, but not change anything: that raises `metrideck.NotInControl`. When somebody else switches an output off, with Safe State or an ordinary OFF, the program in control loses it: its next change raises `metrideck.ControlEnded`, so a running script cannot switch the output on again. Open the instrument again to go on. This needs the MetriDeck service; it cannot see programs that are connected directly.
+"Switched off" means that OFF is sent, checked where the instrument can report it, and tried once more on a new connection. If that fails too, the output may still be on: the log says so, `metrideck status` shows it, and nobody else may change the instrument until the output is confirmed off.
 
-"Switched off" means that OFF is sent, checked where the instrument can report it, and tried again once. If that fails too, the output may still be on: the log says so, and so does `metrideck status` when the service did it.
-
-To keep outputs on in all of these cases, for a long soak test for example, opt out. Safe State still switches them off:
+To keep outputs on in all of these cases, for a long soak test for example, opt out. Override and Safe State still switch them off:
 
 ```python
 from metrideck import open_instrument
@@ -83,15 +84,37 @@ with open_instrument("siglent-spd3303x", options={"keep_outputs_on": True}) as p
     psu.apply_output("CH1", volts=3.3, amps=0.5, on=True)    # safe order, also while it is live
     print(psu.read_output("CH1"), psu.output_state("CH1"))   # .on is True, False or None (unknown)
     psu.safe_state()                                         # one result per output; SafeStateError if one may be on
+    psu.rearm()                                              # needed before anything is switched on again
 ```
 
-- `safe_state()` tries every output twice, connects again if it has to, and returns `confirmed`, `unconfirmed` (the instrument cannot report that output, such as CH3 of an SPD3303X) or raises `metrideck.SafeStateError` with the results. `emergency_off()` also goes ahead of any other program that holds the instrument.
-- `regain_control()` goes on after a `ControlEnded` without opening the instrument again. Call it only when a person has asked for it anew, never in a retry loop. `release_control()` lets another program take over while yours stays connected; it returns `False` while something you switched on is still on.
-- A service from v0.3.1 or earlier does none of this for a program that is killed or overridden, and lets every program change the instrument. Restart the service after updating (`metrideck service --stop`).
-- The service recognises the profile's own switch commands. An output switched on by a raw command written another way is not tracked.
+**One program at a time controls a supply or load.** The first one to change something takes control. Others can read the instrument and switch its outputs off, but a change raises `metrideck.ControlDenied`. A program lets go when it closes, or with `release_control()` while nothing it switched on is on.
+
+**A decision is made on what was known when it was made.** Each change carries the moment it was decided. If something that matters happened since, it is refused instead of being carried out:
+
+- `metrideck.ControlEnded`: somebody else switched an output off (an ordinary OFF or a Safe State), or took over. A running script cannot switch anything on again by accident. `regain_control()` lets the next change go ahead; call it only when a person has asked for it anew, never in a retry loop.
+- `metrideck.SafeStateLatched`: a Safe State was done, by any program. Nothing is switched on or changed, by anyone, until somebody calls `rearm()` (or `metrideck psu rearm`, or **Enable outputs again** in the panel).
+- `metrideck.StaleDecision`: the instrument changed since this was decided (the panel's clicks get this). Look again and decide again.
+
+All three are subclasses of `metrideck.NotInControl`.
+
+- `safe_state()` goes ahead of anything queued, on a connection of its own, and returns `confirmed`, `unconfirmed` (the instrument cannot report that output) or raises `metrideck.SafeStateError` with the results. `emergency_off()` is the same.
+- **An output that cannot report itself** stays UNKNOWN after OFF. Once a person has looked at it, `acknowledge_off("CH3")` (or `metrideck psu confirm-off --ch CH3`, or **Confirm OFF** in the panel) records that it is off. Until then nobody else may take control.
+- **`preserved()`** restores what the block changed: it switches the outputs involved off, restores and checks every setting, and only then switches back on what was on before. An output switched off inside the block stays off. After a Safe State, or if another program took over meanwhile, nothing is restored. Blocks do not nest.
+- **An ON whose connection failed before the answer** may still take effect. It is never sent again, the output shows as possibly on, and a Safe State waits a few seconds (`late_command_window_ms` in the profile, default 3000) before it reports it as off.
+- Raw SCPI to a supply or load is limited to the profile's own queries. Writes are refused, so nothing can switch an output without the engine knowing.
+- A service from before this version is refused, and so is a program from before this version by this service. Restart the service after updating (`metrideck service --stop`).
+
+#### What software cannot promise
+
+- **If the PC, the cable or the network fails, nothing can be sent.** The service switches off what it can when a program fails, but not when the service itself or its PC fails.
+- **The front panel is not covered.** An output switched on at the instrument is seen as ON at the next look, but nobody answers for it.
+- **An output that cannot report itself** (CH3 of an SPD3303X) is only ever as off as the last command sent to it. A person has to look.
+- **The engine binds an instrument to the first unit it sees at that address.** If another unit of the same model is put there, it is refused until the service is restarted.
+- **The record of what may still be on** (`outputs-obligations.json` in the service directory) survives a restart of the service: the instrument is switched off once it is recognised, and stays blocked until then. A record that cannot be read is set aside as `outputs-obligations.corrupt` and logged as an error: what it said is then not known, so check the instruments yourself.
+- **Python driver plugins for supplies and loads are not under the engine.** Only YAML profiles are. A plugin does its own switching, and the service does not switch off what a crashed plugin left on.
 
 > [!WARNING]
-> **Software cannot guarantee an output is off.** If the PC, the cable or the network fails, nothing can be sent. Use a hardware cut-off for anything that could cause harm.
+> **Software cannot guarantee an output is off.** Use a hardware cut-off for anything that could cause harm.
 
 ---
 

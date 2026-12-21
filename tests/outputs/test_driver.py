@@ -157,3 +157,25 @@ def test_a_supply_is_a_log_source():
         assert src.lost is None and src.identity().startswith("Siglent")
         with src.hold(1.0):
             pass
+
+
+def test_metrideck_status_says_who_controls_a_supply_and_what_needs_attention():
+    """`metrideck status` reads the engine's view that the service publishes for a supply or load."""
+    from metrideck.cli import _status_line
+    from metrideck.outputs.wire import to_wire
+
+    drv = open_output_driver(REGISTRY.get("siglent-spd3303x").profile, fake=True, name="python")
+    try:
+        drv.set_output("CH1", True)
+        drv.set_output("CH3", True)
+        drv.set_output("CH3", False)
+        entry = {"port": "tcp://192.0.2.1:5025", "state": "open", "holder": None, "waiting": [],
+                 "outputs": to_wire(drv.view())}
+        line = _status_line("spd1", entry)
+        assert "controlled by python (PID " in line
+        assert "CH1 ON by python" in line and "CH3 OFF sent, not confirmed" in line and "CH2" not in line
+        drv.safe_state()
+        line = _status_line("spd1", {**entry, "outputs": to_wire(drv.view())})
+        assert "after a Safe State" in line and "CH1" not in line
+    finally:
+        drv.close()

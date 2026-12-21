@@ -1128,12 +1128,6 @@ class ScpiInstrumentPanel(QWidget):
         return [ch for ch, out in self._outputs.items()
                 if out.view is not None and not out.stale and _needs_word(out.view)]
 
-    def unreported_outputs(self, *, on: bool) -> list[str]:
-        """The outputs that cannot report themselves and were last switched on (or may be on), or need a word."""
-        return [ch for ch, out in self._outputs.items() if out.view is not None and not out.view.reportable
-                and ((out.left_on is not None and out.left_on != "OFF sent, not confirmed") if on
-                     else ch in self.outputs_to_confirm())]
-
     def switching_off(self) -> bool:
         """An OFF, a Confirm OFF or a safe state was clicked and has not been answered."""
         ops = [*self._op_queue, *([self._running] if self._running is not None else [])]

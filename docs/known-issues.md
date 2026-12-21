@@ -2,7 +2,7 @@
 
 Open gaps in what is already committed, for whoever picks them up. Remove an entry in the commit that fixes it. Ideas for new features are in [planned-features.md](planned-features.md).
 
-The entries below are from the review of 2026-12-19 and apply to the fixes on the branch `fix/audit-findings`. "Reproduced" means with simulators or sample files: no Siglent or Rigol scope has been on the bench for these. The switching core for supplies and loads is being reworked separately, and its findings are not listed here.
+The entries below are from the review of 2026-12-19 and apply to the fixes on the branch `fix/audit-findings`. "Reproduced" means with simulators or sample files: no Siglent or Rigol scope has been on the bench for these. The supply and load entries (K16 on) are from the rework of the switching core on the branch `feat/output-safety`, tested with simulators only.
 
 ## Imports
 
@@ -39,7 +39,18 @@ The entries below are from the review of 2026-12-19 and apply to the fixes on th
 | K14 | Clicking **Download recording** twice clears the warning too early | Once the first download ends, closing MetriDeck no longer asks, although the second is still running | Reproduced |
 | K15 | Closing can freeze the window for up to about 20 s if the scope connection is stuck | It waits for the scope's thread on the window's own thread | Found by reading the code |
 
+## Supplies and loads
+
+| # | Gap | What happens | Basis |
+| --- | --- | --- | --- |
+| K16 | The output engine binds an instrument to the first unit it sees at that address | Another unit of the same model put in its place is refused until the service is restarted | By design, for now |
+| K17 | A record of what may still be on that cannot be read is set aside | `outputs-obligations.json` is renamed to `outputs-obligations.corrupt` and logged as an error. What it said is lost, so nothing is switched off for it: check the instruments yourself | By design |
+| K18 | Supply and load drivers from plugins are not under the output engine | Only YAML profiles get one controller, the Safe State latch and the clean-up of a failed program | Found by reading the code |
+| K19 | Closing MetriDeck does not hold other programs back while it asks | A script can switch an output on after the question listed what was on. That output can stay on after MetriDeck closes; only the script's own clean-up (if it crashes or is interrupted) then switches it off | Found by reading the code |
+| K20 | Removing a supply or load from the deck only says what it leaves on | It does not offer to switch it off, as closing does | Found by reading the code |
+
 ## Not checked on a real instrument
 
 - Siglent trigger position with a delay: the two programming guides disagree on the sign, and MetriDeck follows the newer one.
 - Siglent 16-bit sample order, and everything else changed for Siglent and Rigol scopes on that branch.
+- Every supply and load change on `feat/output-safety`: the output engine, Safe State and its latch, control by one program, CH3 confirmation, and the closing questions have run only against simulators.

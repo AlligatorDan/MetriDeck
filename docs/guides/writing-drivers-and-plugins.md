@@ -36,7 +36,7 @@ Drop any `.yaml` or `.yml` file into your user profiles folder and run `metridec
 | `baudrate` | Optional | Serial baud rate (default `115200`). |
 | `dtr` | Optional | Explicit serial DTR flag (`true` / `false`) if needed by the USB-UART bridge. |
 | `eol` | Optional | Line terminator string (default `"\n"`). |
-| `idn_match` | Optional | Regex matched against `*IDN?` on connect (bypassed if `skip_idn_check: true` in instrument options). |
+| `idn_match` | Optional; **required** for a supply or load | Regex matched against `*IDN?` on connect (bypassed if `skip_idn_check: true` in instrument options, except for a supply or load, which is always checked so that the wrong instrument at its address is never switched). |
 | `tested_firmware` | Optional | Exact firmware string verified on real hardware, or `null` for protocol-compatible / untested profiles. |
 | `pacing_ms` | Optional | Minimum delay in milliseconds between consecutive SCPI commands. |
 | `channels` | Optional | List of output channel names for `power_stimulus`, e.g. `["CH1", "CH2"]`. |
@@ -44,9 +44,10 @@ Drop any `.yaml` or `.yml` file into your user profiles folder and run `metridec
 | `readings` | Optional | Exposed reading field names for logging & watch deck (defaults: `["primary"]` for DMMs, `CHn.voltage`/`CHn.current` for PSUs, `["voltage", "current", "power"]` for loads). |
 | `functions` | Optional | Map of meter function names to SCPI strings (e.g. `VDC: "CONF:VOLT:DC"`). |
 | `modes` | Optional | Map of load modes (`CC`, `CV`, `CR`, `CP`) to SCPI mode strings. |
-| `limits` | Optional | Safety setpoint bounds per channel or `default` (`v_max`, `i_max`), or per load mode (`max`). A supply or load profile with any other name here is refused. |
+| `limits` | Optional; **required** for a supply or load | Safety setpoint bounds per channel or `default` (`v_max`, `i_max`), or per load mode (`max`). A supply needs both bounds for every channel it can set (directly or through `default`), a load a `max` for every mode. A supply or load profile with a missing bound, or any other name here, is refused. |
 | `commands` | Yes | Mapping of logical command names to `CommandSpec` objects (see below). |
 | `safe_state` | Optional | `outputs: off` for a supply, `input: off` for a load. `off` is the default and the only value accepted. |
+| `late_command_window_ms` | Optional | Supply or load: how long an ON whose connection failed may still take effect, so how long a Safe State waits before it reports that output off (default `3000`). |
 | `notes` | Optional | Freeform notes documenting firmware behavior and hardware verification status. |
 
 A `power_stimulus` profile must define `set_output` and an `electronic_load` profile `set_input`, each with a `write` that contains `{on_off}` or `{on_10}` (and `{ch}` if there are several channels). Give the instrument's state query as well, as that command's `query` or as `read_output_state` / `read_input_state`: without one, MetriDeck can send OFF but never confirm it.
@@ -270,5 +271,5 @@ metrideck --json meter read acme-dmm100 --fake
 Before opening a pull request against `AlligatorDan/MetriDeck`:
 1. **Zero Qt leakage:** Verify importing your driver does not import `PySide6` (see `tests/drivers/` and `tests/storage_importers/`).
 2. **Honest hardware status:** Keep `tested_firmware: null` (or `None`) unless verified on physical hardware; if tested on hardware, record the exact firmware string and any observed quirks in [`docs/hardware-notes.md`](../hardware-notes.md).
-3. **Safe-state & rollback:** Any stimulus driver (`PowerStimulus`, `ElectronicLoad`, `SignalGenerator`) must implement `safe_state()` and `preserved()` so outputs turn off on errors or test exit. `safe_state()` returns a `SafeStateResult` for each output: without one, `metrideck psu safe` reports that the output may still be on. The service switches off what a crashed client left on for YAML profiles only: a Python plugin has to do that itself.
+3. **Safe-state & rollback:** Any stimulus driver (`PowerStimulus`, `ElectronicLoad`, `SignalGenerator`) must implement `safe_state()` and `preserved()` so outputs turn off on errors or test exit. `safe_state()` returns a `SafeStateResult` for each output: without one, `metrideck psu safe` reports that the output may still be on. **Only YAML profiles are switched through the service's output engine** (one program in control, decisions refused once something changed, Safe State latched until rearmed, outputs of a crashed program switched off). A Python plugin for a supply or load gets none of this: it does its own switching, and has to switch off what it left on itself.
 4. **Offline tests:** Include deterministic `--fake` / loopback tests covering normal reads, overload/error replies, and any firmware quirks.

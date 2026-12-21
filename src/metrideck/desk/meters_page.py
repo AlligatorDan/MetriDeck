@@ -338,10 +338,6 @@ class MetersPage(QWidget):
         """Each output that cannot report itself and needs a person's word that it is off: "...: CH3"."""
         return [f"{panel.title}: {ch}" for panel in self._scpi_panels() for ch in panel.outputs_to_confirm()]
 
-    def unreported_outputs(self, *, on: bool) -> list[str]:
-        """Each that was switched on, or off, and has no way to say that it is: "Siglent SPD3303X-E: CH3"."""
-        return [f"{panel.title}: {ch}" for panel in self._scpi_panels() for ch in panel.unreported_outputs(on=on)]
-
     # ---- closing: fence, look, ask, switch off, confirm ----------------------------------------------
     def fence_outputs(self) -> None:
         for panel in self._scpi_panels():

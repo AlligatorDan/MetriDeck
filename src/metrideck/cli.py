@@ -1316,14 +1316,36 @@ def _status_line(ident: str, entry: dict) -> str:
     # a meter has a port and a state of its own; the Hantek has its USB state
     where, state = (entry["port"], entry["state"]) if "port" in entry else ("USB", entry["usb"])
     holder = entry.get("holder")
-    controller = entry.get("controller")
+    engine = entry.get("outputs") if isinstance(entry.get("outputs"), dict) else {}
     use = "free" if holder is None else f"held by {holder['name']} (PID {holder['pid']})"
-    if holder is None and controller is not None:
-        use = f"controlled by {controller['name']} (PID {controller['pid']})"
+    if holder is None and engine.get("controller") is not None:
+        use = f"controlled by {engine.get('controller_name')} (PID {engine.get('controller_pid')})"
     if entry.get("waiting"):
         use += f", {len(entry['waiting'])} waiting"
     notes = (["being removed"] if entry.get("retiring") else []) + ([entry["error"]] if entry.get("error") else [])
+    notes += _outputs_notes(engine)
     return f"{ident:<12} {where:<6} {state:<7} {use}" + (f"  ({'; '.join(notes)})" if notes else "")
+
+
+def _outputs_notes(engine: dict) -> list[str]:
+    """What a supply's or load's output engine says needs attention: what is on, may be, or waits for a person."""
+    notes = []
+    if engine.get("pending_stops"):
+        notes.append("Safe State under way")
+    elif engine.get("latched"):
+        notes.append("after a Safe State: nothing goes on until `rearm`")
+    for o in engine.get("outputs") or ():
+        name, by = o.get("channel", "?"), f" by {o['responsible']}" if o.get("responsible") else ""
+        if o.get("state") == "on":
+            notes.append(f"{name} ON{by}")
+        elif not o.get("reportable", True) and o.get("last_command") is False and not o.get("uncertain") and (
+                o.get("responsible") or o.get("needs_off")):
+            notes.append(f"{name} OFF sent, not confirmed: `confirm-off` once you have looked")
+        elif o.get("state") == "unknown" and (o.get("last_command") or o.get("needs_off") or o.get("uncertain")):
+            notes.append(f"{name} may be ON{by}")
+    if engine.get("blocked"):
+        notes.append(str(engine["blocked"]))
+    return notes
 
 
 @main.command()

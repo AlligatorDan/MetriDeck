@@ -19,14 +19,17 @@ from .drivers import (
     SignalGenerator,
     WaveformSource,
 )
-from .errors import (CheckFailed, ControlEnded, DsoError, InvalidMeasurement, NoTrigger, NotInControl, Preempted,
-                     ProtocolError, SafeStateError, ScopeBusy, ScopeNotFound, ScopeTimeout, SettingMismatch)
+from .errors import (CheckFailed, ControlDenied, ControlEnded, DsoError, Interrupted, InvalidMeasurement, NoTrigger,
+                     NotInControl, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
+                     ScopeNotFound, ScopeTimeout, SettingMismatch, StaleDecision, UncertainExecution,
+                     VerificationFailed)
 from .importers import ImportFormatError, ImportedCapture, import_capture
 from .instruments import registry as _registry
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
 from .instruments.scpi_scopes import FakeRigolDHO, FakeSiglentHD, RigolDHO, ScpiScopeBase, SiglentHD
 from .scope import Identity, Scope
 from .service.client import RemoteScpiTransport
+from .outputs.driver import LoadDriver, SupplyDriver
 from .storage import CaptureStore, load_capture_data, save_capture_data
 from .transport import FakeScpiTransport, SerialScpiTransport, TcpSocketTransport, Transport, VisaTransport
 from .waveform import Capture, Trace
@@ -73,15 +76,15 @@ def open_instrument(
 
 
 __all__ = [
-    "BatchResult", "BatchSession", "BatchSpec", "Capture", "CaptureStore", "CheckFailed", "ControlEnded",
+    "BatchResult", "BatchSession", "BatchSpec", "Capture", "CaptureStore", "CheckFailed", "ControlDenied", "ControlEnded",
     "DRIVER_REGISTRY",
     "DriverRegistration", "DsoError", "ElectronicLoad", "FakeLCR", "FakeRigolDHO", "FakeScpiTransport",
-    "FakeSiglentHD", "Identity", "ImportFormatError", "ImportedCapture", "InvalidMeasurement", "LcrSweeper",
-    "LoadReading", "Measurement", "NoTrigger", "NotInControl", "OpenLCR", "PowerReading", "PowerStimulus", "Preempted",
-    "ProtocolError", "RemoteScpiTransport", "RigolDHO", "SafeStateError", "ScalarMeter", "Scope", "ScopeBusy",
+    "FakeSiglentHD", "Identity", "ImportFormatError", "ImportedCapture", "Interrupted", "InvalidMeasurement",
+    "LcrSweeper", "LoadDriver", "LoadReading", "Measurement", "NoTrigger", "NotInControl", "OpenLCR", "PowerReading", "PowerStimulus", "Preempted",
+    "ProtocolError", "RemoteScpiTransport", "RigolDHO", "SafeStateError", "SafeStateLatched", "ScalarMeter", "Scope", "ScopeBusy",
     "ScopeNotFound", "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver", "ScpiProfileSource", "ScpiScopeBase",
     "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",
-    "SweepResult", "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "VisaTransport",
+    "StaleDecision", "SupplyDriver", "SweepResult", "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "UncertainExecution", "VerificationFailed", "VisaTransport",
     "WaveformSource", "export_log_parquet", "import_capture", "load_capture_data", "open_instrument",
     "save_capture_data",
 ]

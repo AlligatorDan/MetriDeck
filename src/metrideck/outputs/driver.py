@@ -295,9 +295,6 @@ class OutputDriver:
         """Refuse every ON from this driver until told otherwise (the engine's latch does the rest)."""
         self._refused = bool(refuse)
 
-    def note_switched_off(self, results: Iterable[SafeStateResult]) -> None:
-        """Kept for callers of the old driver: the engine knows what was switched off."""
-
     def regain_control(self) -> None:
         """The next change goes on although somebody else switched an output off since: only for something a
         person has asked for anew. A Safe State still needs `rearm()`."""
@@ -349,29 +346,6 @@ class OutputDriver:
     def acknowledge_off(self, channel: str) -> None:
         """Say, having looked, that an output which cannot report itself is off (after OFF was sent to it)."""
         self._backend.acknowledge_off(self._channel(channel))
-
-    @classmethod
-    def emergency_off_through_service(cls, instrument_id: str | None, *, model: str | None = None,
-                                      endpoint: str | None = None, own: int | None = None, timeout_ms: int = 3000,
-                                      options: dict[str, Any] | None = None) -> list[SafeStateResult] | None:
-        """A Safe State through the running service, without a driver. None: no service has the instrument."""
-        if not instrument_id:
-            return None
-        from ..service import launch
-
-        try:
-            found = launch.service_entry(instrument_id, model=model, endpoint=endpoint)
-        except DsoError as exc:
-            log.warning("%s", exc)
-            return None
-        if found is None:
-            return None
-        client = OutputClient.connect(found[0], instrument_id, name="MetriDeck",
-                                      timeout_ms=timeout_ms, expect={"model": model, "endpoint": endpoint})
-        try:
-            return list(client.safe_state().results)
-        finally:
-            client.close(clean=True)
 
     # ---- preserved() ----------------------------------------------------------------------------------
     @contextlib.contextmanager
