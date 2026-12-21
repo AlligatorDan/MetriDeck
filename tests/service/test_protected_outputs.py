@@ -85,19 +85,19 @@ def rig(make_service, tmp_path):
 def test_a_client_without_the_capability_is_refused(rig):
     s = connect(rig.endpoint)
     reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1"))
-    assert not reply["ok"] and "protected_outputs/4" in reply["message"]
+    assert not reply["ok"] and "protected_outputs/5" in reply["message"]
     s.close()
 
 
 def test_the_old_scpi_client_cannot_reach_a_protected_supply(rig):
-    with pytest.raises(DsoError, match="protected_outputs/4"):
+    with pytest.raises(DsoError, match="protected_outputs/5"):
         RemoteScpiTransport.connect(rig.endpoint, "psu1", name="old")
 
 
 def test_hello_says_what_the_service_offers_and_who_this_session_is(rig):
     c = rig.client()
     try:
-        assert "protected_outputs/4" in c.features
+        assert "protected_outputs/5" in c.features
         assert c.session.startswith("script#") and c.service_incarnation and c.engine_incarnation
         assert c.auth.session == c.session and c.auth.epoch == c.view().epoch
     finally:
@@ -108,7 +108,7 @@ def test_the_client_refuses_a_service_without_the_capability(rig, monkeypatch):
 
 
     monkeypatch.setattr(wire, "CAPABILITY", "protected_outputs/0")     # what this service says it offers
-    with pytest.raises(DsoError, match="protected_outputs/4"):
+    with pytest.raises(DsoError, match="protected_outputs/5"):
         OutputClient.connect(rig.endpoint, "psu1", name="new")
 
 
@@ -558,7 +558,7 @@ def test_a_client_of_the_first_protected_contract_is_refused(rig):
     s = connect(rig.endpoint)
     try:
         reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=1))
-        assert not reply["ok"] and "protected_outputs/4" in reply["message"]
+        assert not reply["ok"] and "protected_outputs/5" in reply["message"]
     finally:
         s.close()
 
@@ -877,7 +877,7 @@ def test_a_client_of_the_second_protected_contract_is_refused(rig):
     s = connect(rig.endpoint)
     try:
         reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2))
-        assert not reply["ok"] and "protected_outputs/4" in reply["message"]
+        assert not reply["ok"] and "protected_outputs/5" in reply["message"]
     finally:
         s.close()
 

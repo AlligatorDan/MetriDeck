@@ -5,9 +5,11 @@ service without the same `protected_outputs` contract is refused. A Safe State g
 its own, so a long request on the first one never holds it up. No request is waited for without end."""
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
@@ -18,8 +20,12 @@ from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveRep
 from .wire import (CAPABILITY, PROTECTED_VERSION, apply_from, auth_from, checked_stop_from, override_from,
                    preserve_from, results_from, status_from)
 
+log = logging.getLogger(__name__)
 
 DEADLINE_S = 150.0      # a whole request, waiting included: longer than any wait of the engine's own (120 s)
+# how long an acknowledgement (`OutputClient._acknowledge`) is waited for: what is left of its request's time, within
+# these. The service answers it at once, whatever the instrument is doing.
+TOLD_AT_LEAST_S, TOLD_AT_MOST_S = 1.0, 5.0
 
 
 def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeout_ms: int,
@@ -127,8 +133,12 @@ class OutputClient(SeenViews):
         return cls(remote, first, instrument_id, reopen_urgent=urgent, deadline_s=deadline_s)
 
     # ---- requests -------------------------------------------------------------------------------------
-    def _call(self, op: str, *, urgent: bool = False, **fields: Any) -> dict:
-        """Every request says when it was decided (`decided_at`: this computer's `time.perf_counter()`, the
+    def _call(self, op: str, *, urgent: bool = False, answer: Callable[[dict], Any] | None = None,
+              **fields: Any) -> Any:
+        """The reply; with `answer`, the reply's `result` read by it, and every ON that says acknowledged
+        (`_acknowledge`) before anything else of this program goes out on that connection, its end included.
+
+        Every request says when it was decided (`decided_at`: this computer's `time.perf_counter()`, the
         same clock as the service's on this computer, so its way there counts too) and until when it is waited
         for (`deadline_at`, on that clock, and `expires_in`, from when it goes out): nothing is decided for it
         after that. A decision `"now"` is taken as this is called; it also says how long it waited before it
@@ -157,9 +167,29 @@ class OutputClient(SeenViews):
                 if getattr(exc, "value_error", False):
                     raise ValueError(str(exc)) from None
                 raise
-            return reply
+            if answer is None:
+                return reply
+            result = answer(reply["result"])
+            if result.on:
+                self._acknowledge(remote, result.on, decided + budget - time.perf_counter())
+            return result
         finally:
             lock.release()
+
+    def _acknowledge(self, remote: RemoteTransport, on: tuple[tuple[str, int], ...], left: float) -> None:
+        """This program has received that these outputs are ON: say so to the service, which leaves on, when this
+        program ends, only what it was told so. If that is not answered (the connection went at that very moment),
+        nobody can know whether it arrived. The program still gets its result: it must never hear that an ON
+        failed which may be left on; if it did not arrive, the output goes off, as after any lost connection (the
+        next request says that it is lost). A service that answers "no" did not take it: that is raised."""
+        try:
+            remote._request({"op": "out_told", "on": [list(x) for x in on]}, waits=True,
+                            total_s=min(TOLD_AT_MOST_S, max(TOLD_AT_LEAST_S, left)))
+        except (ServiceGone, ScopeTimeout) as exc:
+            remote.abort()                      # whichever way it failed, this session is over, and says so
+            log.warning("%s: %s was switched on, and then the connection to the service was lost (%s): it is switched "
+                        "off, unless the service has already heard that this program knows it is on and it is to be "
+                        "kept on", self.instrument_id, ", ".join(ch for ch, _gen in on), exc)
 
     def _result(self, result: ApplyResult) -> ApplyResult:
         """A change comes with the view it was taken in: in order with every other view (a repeated request's
@@ -194,9 +224,9 @@ class OutputClient(SeenViews):
               expect_amps: float | None = None) -> ApplyResult:
         """`expect_volts`, `expect_amps`: the settings an ON was decided on; it is refused at any others."""
         self.transition = None
-        return self._result(apply_from(self._call("out_apply", channel=channel, volts=volts, amps=amps, on=on,
-                                                  epoch=self._epoch(auth), op_id=op_id, renew=renew,
-                                                  expect_volts=expect_volts, expect_amps=expect_amps)["result"]))
+        return self._result(self._call("out_apply", answer=apply_from, channel=channel, volts=volts, amps=amps, on=on,
+                                       epoch=self._epoch(auth), op_id=op_id, renew=renew,
+                                       expect_volts=expect_volts, expect_amps=expect_amps))
 
     def _moved(self, moved) -> None:
         self.transition = None if not moved else (self.engine_incarnation, int(moved[0]), int(moved[1]))
@@ -205,9 +235,9 @@ class OutputClient(SeenViews):
                    expected_mode: str | None = None, auth: Auth | str | None = None, op_id: str | None = None,
                    renew: bool = False, expect_level: float | None = None) -> ApplyResult:
         self.transition = None
-        return self._result(apply_from(self._call("out_apply_load", mode=mode, level=level, on=on,
-                                                  expected_mode=expected_mode, epoch=self._epoch(auth), op_id=op_id,
-                                                  renew=renew, expect_level=expect_level)["result"]))
+        return self._result(self._call("out_apply_load", answer=apply_from, mode=mode, level=level, on=on,
+                                       expected_mode=expected_mode, epoch=self._epoch(auth), op_id=op_id,
+                                       renew=renew, expect_level=expect_level))
 
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
         """Every output off now, whoever controls it; then nothing changes until somebody rearms it. On the
@@ -287,7 +317,7 @@ class OutputClient(SeenViews):
         return self._call("out_begin_preserve", epoch=self._epoch(auth))["handle"]
 
     def finish_preserve(self, handle: str, *, normal: bool) -> PreserveReport:
-        return preserve_from(self._call("out_finish_preserve", handle=handle, normal=bool(normal))["result"])
+        return self._call("out_finish_preserve", answer=preserve_from, handle=handle, normal=bool(normal))
 
     # ---- the end --------------------------------------------------------------------------------------
     def close(self, *, clean: bool = True) -> list[SafeStateResult]:

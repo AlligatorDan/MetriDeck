@@ -69,7 +69,7 @@ _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
 # run twice if its acknowledge were lost, or resend a query the guard did not mean to repeat.
 _SINGLE_RESEND_COMMANDS = ("QW",)
 # What this service offers beyond protocol 2, said in its hello: `fluke_exchange`'s single resend and a LAN scope's
-# command sent when its lock ends. A supply or load's hello adds `protected_outputs/1`.
+# command sent when its lock ends. A supply or load's hello adds `protected_outputs`.
 FEATURES = ["single_resend", "scpi_on_release"]
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
@@ -154,7 +154,7 @@ class ScopeService:
         """`load_registry` is what `reload_instruments` reads; without it the instruments never change.
         `registry_path` is the file it reads, whose lock a reload takes (None: `instruments_path()`).
         Supplies and loads are switched only by an output engine each (`metrideck.outputs`), for clients with
-        `protected_outputs/1`; `engine_options` go to every engine (tests: a virtual clock)."""
+        `protected_outputs`; `engine_options` go to every engine (tests: a virtual clock)."""
         self._open_transport = open_transport
         self.token = token if token is not None else secrets.token_hex(16)
         self.incarnation = secrets.token_hex(8)
@@ -222,6 +222,7 @@ class ScopeService:
             "out_keep": self._op_out_keep,
             "out_override": self._op_out_override, "out_begin_preserve": self._op_out_begin_preserve,
             "out_finish_preserve": self._op_out_finish_preserve, "out_end": self._op_out_end,
+            "out_told": self._op_out_told,
         }
 
     def _new_slot(self, config: InstrumentConfig,
@@ -1646,6 +1647,17 @@ class ScopeService:
         report = engine.finish_preserve(conn.out_session, str(h.get("handle")), normal=h.get("normal") is True,
                                         timeout=max(0.0, deadline - time.perf_counter()), deadline=deadline)
         return {"ok": True, "result": to_wire(report)}, b""
+
+    def _op_out_told(self, conn: _Conn, h: dict, payload: bytes):
+        """The program has received the answer that these outputs are ON (its `on`): only then are they left on
+        when it ends (`OutputEngine.acknowledge_on`). An answer sent is not an answer received."""
+        engine = self._engine_of(conn)
+        on = h.get("on")
+        if not isinstance(on, list) or not all(isinstance(x, list) and len(x) == 2 and isinstance(x[0], str)
+                                               for x in on):
+            raise DsoError("what a program was told is on must be a list of outputs, each with which ON it is (on)")
+        engine.acknowledge_on(conn.out_session, [(ch, gen) for ch, gen in on])
+        return _OK, b""
 
     def _op_out_end(self, conn: _Conn, h: dict, payload: bytes):
         """End the session: `clean` leaves what it switched on as it is; otherwise it is switched off, unless

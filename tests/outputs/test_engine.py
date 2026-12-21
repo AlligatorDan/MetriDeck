@@ -35,13 +35,33 @@ class Clock:
             self.on_sleep(s)
 
 
+class Receiving(OutputEngine):
+    """The engine with its callers as its programs' own side, as `LocalBackend` and `OutputClient` are: what a call
+    returns has been received, and the ONs it says are acknowledged. What is only submitted is not
+    (`test_acknowledged.py` is about the engine alone)."""
+
+    def _received(self, session: str, answer):
+        if answer.on:
+            self.acknowledge_on(session, answer.on)
+        return answer
+
+    def apply(self, session, *a, **kw):
+        return self._received(session, super().apply(session, *a, **kw))
+
+    def apply_load(self, session, *a, **kw):
+        return self._received(session, super().apply_load(session, *a, **kw))
+
+    def finish_preserve(self, session, *a, **kw):
+        return self._received(session, super().finish_preserve(session, *a, **kw))
+
+
 class Bench:
     def __init__(self, model: str = "siglent-spd3303x") -> None:
         self.profile = REGISTRY.get(model).profile
         self.sim = SimInstrument(self.profile)
         self.clock = Clock()
-        self.engine = OutputEngine(compiled(self.profile), self.sim.connect, instrument_id="bench",
-                                   clock=self.clock, sleep=self.clock.sleep)
+        self.engine = Receiving(compiled(self.profile), self.sim.connect, instrument_id="bench",
+                                clock=self.clock, sleep=self.clock.sleep)
 
     def session(self, name: str = "script", **kw) -> str:
         return self.engine.open_session(name, pid=1, **kw)

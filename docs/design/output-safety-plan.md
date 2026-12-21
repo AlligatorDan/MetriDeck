@@ -36,8 +36,8 @@ latest completed stop opens the latch again (desktop: a deliberate click; script
 `emergency_off()` is an alias.
 
 **Responsibility.** Per output: `responsible` session (recorded at reservation of an ON), `needs_off` (an OFF was
-asked and not confirmed). A clean session end leaves its outputs as they are (intentional leave) but keeps
-`needs_off`. An abnormal end (socket lost, exception in a `with` block, no `close()`) switches off what it was
+asked and not confirmed). A clean session end leaves on the ONs its program acknowledged (it received the answer that
+said so: `acknowledge_on`), switches off every other ON it answers for, and keeps `needs_off`. An abnormal end (socket lost, exception in a `with` block, no `close()`) switches off what it was
 responsible for, unless it opted out (`keep_outputs_on`); a failed OFF stays as an obligation. Nobody new gets
 control while another session (alive or dead) holds an obligation that is not confirmed off. Override = revoke the
 named controller (expected session and epoch), switch off what it was responsible for, then grant.
@@ -59,7 +59,7 @@ No nested scopes. The body's exception is never masked.
 identity, mode) are accepted through the service. Writes, binary queries and compound commands are refused.
 
 **Service.** One engine per supply/load slot, its own executor thread, no broker hold on the physical path.
-Hello for such a slot requires the `protected_outputs/1` capability; the client refuses a service without it
+Hello for such a slot requires the `protected_outputs` capability in this version (`wire.PROTECTED_VERSION`); the client refuses a service without it
 and never falls back to a direct connection. `ensure_service()` starts the service. Real supplies and loads must
 be registered (no address-only path). Service and slot incarnation ids are random. Unresolved obligations are
 persisted (`outputs-obligations.json` in the service directory) before a hazardous action that depends on them.
@@ -598,3 +598,21 @@ would have missed; planning it also found one of its own (W1). Steps, each commi
   it again (W1). An OFF job knows the block it was asked for in (`_Job.block`), also once that has ended: when an
   OFF that seemed done turns out not to have taken (`_answered_again`), the block is about the ON it is now (V5).
   Tests: `tests/outputs/test_owed_by_whom.py`.
+- Step 2 (every ON is acknowledged; V1, V3, V6, S1; contract `protected_outputs/5`): the engine keeps, per session, the
+  latest ON of each output its program acknowledged (`_Session.told`), and `_run_end` leaves an output on only if that
+  is the very ON it is now. What a program never heard of, whatever the reason (its wait timed out, the answer was
+  lost, a caller forgot), goes off at any end; nothing has to notice that it was not told. An answer names its ONs
+  (`ApplyResult.on`, `PreserveReport.on`): decided in one lock step with whether the program may be told at all
+  (`_commit`), also for an ON that found the output on already (S1) and for a restoration (V3), and none in an answer
+  with errors. Whoever receives an answer on a program's behalf acknowledges it: `LocalBackend` in this process, and
+  `OutputClient` with `out_told` on the connection the answer came on, while it still has it. If the acknowledgement
+  does not arrive, the program gets its result and a warning in the log, its connection is closed, and the service
+  switches the output off: the program's next request says so. If the service refuses it (the session ended first),
+  the program gets that instead of a result. An output with an earlier ON still in doubt goes off at any end,
+  acknowledged or not: somebody has to answer for the ON that may still arrive.
+  The race matrix (`tests/outputs/test_interleavings.py`) was rebuilt (V7): three ways to an ON (sent, found on, a
+  restoration), at six points of each, against every event that can come in between, with the OFF obeyed and ignored,
+  and with the answer lost on its way. An event is injected from its own thread and joined, and a case whose event did
+  not happen where it says fails. Whether an OFF had to go out is derived from the trace at the moment the event was
+  admitted, not from what the engine says. Fifteen mutations of these rules were each noticed by a test
+  (`tests/outputs/test_acknowledged.py`, `tests/service/test_acknowledged_on.py` and the matrix).

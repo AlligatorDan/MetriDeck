@@ -1,20 +1,33 @@
-"""Round 10, step 3: an ON against everything that can happen while it is under way, on the real engine.
+"""An ON against everything that can happen while it is under way, on the real engine (round 10, step 3; rebuilt in
+round 11, where every ON is acknowledged and every injection has to prove that it happened).
 
-Program A switches CH1 on. At one of four points of that job (the ON reserved and on record, not yet sent; the
-read after it went out; the job's result made; the record written after it) one event happens: A ends (cleanly, abnormally, abnormally
-with `keep_outputs_on`), A's caller stops waiting (with or without a clean end after), A ends and B takes
-control and raises CH1 to 30 V, B asks for a Safe State, or B switches CH1 off. The instrument obeys OFF, or
-ignores it. Once everything has settled (A ends cleanly at the end, if it had not ended), the rules:
+Program A brings CH1 on: with an ON, with an ON that finds it on already (left on by a program that closed), or with
+the restoration of a `preserved()` block. At one of six points one event happens:
 
-* told or off: an output A's program was told is ON stays on at a clean end (or one with `keep_outputs_on`);
-  one it was not told of, every end switches off; an abnormal end, a Safe State or B's OFF switches it off.
-  Where the instrument ignored the OFF, it is still owed, and on record (U3, U4, T8, T9).
-* an end returns once what it switched off has gone out, and says what was not confirmed (U9).
-* nothing but an OFF reaches an output still owed OFF (U5).
-* a program that has ended and answers for nothing any more is forgotten (U6).
+* reserved: the ON is on record as about to go out, and has not gone out;
+* on-read: it went out, and is being read back;
+* recorded: that it landed is being written down;
+* decided: what A is told has been decided, and A has not got it yet;
+* answered: A has the answer, and has not acknowledged it yet;
+* acknowledged: A has acknowledged it.
 
-The points are where the instrument or the record is reached, and the job's result is made: they stay where they
-are whatever the engine does inside.
+The events: A ends (cleanly, abnormally, abnormally with `keep_outputs_on`), A's caller stops waiting (with or without
+a clean end after), the answer never reaches A (which then ends in each of the three ways), A ends and B takes control
+and raises CH1 to 30 V, B asks for a Safe State, or B switches CH1 off. The instrument obeys OFF, or ignores it. Once
+everything has settled (A ends cleanly at the end, if it has not ended), the rules:
+
+* told: A is told CH1 is on exactly when it had the answer and acknowledged it before it ended.
+* told or off: what A was told is on stays on at a clean end, or one with `keep_outputs_on`; everything else goes off at
+  any end; an abnormal end, a Safe State and B's OFF switch it off in any case. Where the instrument ignores the OFF, it
+  stays owed, and on record.
+* stopped before it goes out: at `reserved`, no event lets the ON go out.
+* an end is done once what it switched off has gone out, and says what was not confirmed (U9, V2).
+* nothing but an OFF reaches an output that has to go off (U5, V8): judged from what was asked of the engine and what
+  the simulated instrument does, not from what the engine thinks.
+* a program that has ended and answers for nothing is forgotten, and nothing is on record (U6).
+
+An event that did not happen, a thread that did not finish, a future without an outcome and an exception that is not
+the engine's own are failures of the case.
 """
 from __future__ import annotations
 
@@ -23,195 +36,306 @@ import threading
 import pytest
 
 from metrideck.drivers.loader import REGISTRY
-from metrideck.outputs.engine import ApplyResult, OutputEngine, PreserveReport
+from metrideck.errors import DsoError
+from metrideck.outputs.engine import ApplyResult, OutputEngine
 from metrideck.outputs.profile import compiled
 from metrideck.outputs.sim import SimInstrument
 
 from .test_engine import Bench, Clock
 
-POINTS = ("reserved", "on-read", "result-made", "recorded")
-EVENTS = ("clean-end", "abnormal-end", "keep-end", "timeout", "timeout+clean-end", "b-takes-over", "safe-state",
-          "b-off")
-_WAIT = 1.0         # how long a point waits for its event (one that waits for the record goes on after it)
+HOWS = ("on", "found-on", "restoration")
+POINTS = ("reserved", "on-read", "recorded", "decided", "answered", "acknowledged")
+ENDS = {"clean-end": True, "abnormal-end": False, "keep-end": False, "timeout+clean-end": True, "b-takes-over": True,
+        "lost+clean-end": True, "lost+abnormal-end": False, "lost+keep-end": False}     # event -> clean
+EVENTS = (*ENDS, "timeout", "safe-state", "b-off")
+_WAIT = 0.3         # how long a point waits for an event that cannot be done before the point is over
+_LONG = 20.0        # for what must happen at all
 
-# every case passes since round 10's steps 4 and 5 (U5 at step 4; U3 and U4 at step 5): a case that fails is a
-# regression, not a known gap
-KNOWN: dict[tuple[str, str, bool], str] = {}
+
+class _Lost(Exception):
+    """The answer did not reach the program."""
 
 
 class _Case:
-    def __init__(self, point: str, event: str, ignore_off: bool) -> None:
-        self.point, self.event, self.ignore_off = point, event, ignore_off
-        self.profile = REGISTRY.get("siglent-spd3303x").profile
-        self.sim = SimInstrument(self.profile)
+    def __init__(self, how: str, point: str, event: str, ignore_off: bool) -> None:
+        self.how, self.point, self.event, self.ignore_off = how, point, event, ignore_off
+        profile = REGISTRY.get("siglent-spd3303x").profile
+        self.sim = SimInstrument(profile)
         self.clock = Clock()
-        self.records: list[list[dict]] = []
-        self.engine = OutputEngine(compiled(self.profile), self.sim.connect, instrument_id="bench",
-                                   clock=self.clock, sleep=self.clock.sleep, on_state=self._recorded)
-        e = self.engine
-        self.a = e.open_session("A", pid=1, keep_outputs_on=event == "keep-end")
+        self.records: list[list[dict]] = [[]]
+        e = self.engine = OutputEngine(compiled(profile), self.sim.connect, instrument_id="bench", clock=self.clock,
+                                       sleep=self.clock.sleep, on_state=self._recorded)
+        self.armed = self.begun = self.on_sent = self.fired = False
+        self.reached = threading.Event()        # the point
+        self.injected = threading.Event()       # everything the event does has been asked for
+        self.gave_up = threading.Event()        # the caller has stopped waiting, and has what it gets
+        self.steps_done = 0
+        self.problems: list[str] = []
+        self.end = None                         # the injected end's future
+        self.others: list = []                  # B's futures
+        self.has_to_go_off = False              # what was asked for means CH1 off, and it has not been off since
+        self.offs_when_ended: dict = {}         # an end -> how many OFFs of CH1 had gone out when it was done
+        self.told = False
+        self.a = e.open_session("A", pid=1, keep_outputs_on=event.endswith("keep-end"))
         self.b = e.open_session("B", pid=2)
         self.observer = e.open_session("observer", pid=3)
-        self.fired = False
-        self.reached = threading.Event()
-        self.gave_up = threading.Event()
-        self.end = None                 # the injected end's future
-        self.end_offs: int | None = None    # OFFs of CH1 sent when the end's future completed
-        self.others: list = []          # B's futures
-        self.volts_while_on = False
-        self.on_sent = False
-        if ignore_off:
-            self.sim.ignore("OUTPut CH1,OFF", 10)
-        self.sim.hook = self._heard
-        real = e._result
+        self._set_up()
+        self._hook()
 
-        def result(job, ch):
-            out = real(job, ch)
-            if self.point == "result-made" and job.session == self.a:
+    def _set_up(self) -> None:
+        """CH1 as it is before what the case is about."""
+        e = self.engine
+        self.handle = None
+        if self.how == "found-on":
+            x = e.open_session("X", pid=4)
+            e.acknowledge_on(x, e.apply(x, e.auth(x), "CH1", on=True).on)
+            e.end_session(x, clean=True)
+        elif self.how == "restoration":
+            e.acknowledge_on(self.a, e.apply(self.a, e.auth(self.a), "CH1", on=True).on)
+            self.handle = e.begin_preserve(self.a, e.auth(self.a))
+            e.apply(self.a, e.auth(self.a), "CH1", volts=6)
+
+    def _hook(self) -> None:
+        """The points, where the instrument, the record and the caller are reached; and a caller that stops waiting
+        does so at the point, not after a time."""
+        e = self.engine
+        self.sim.hook = self._heard
+        name = "_run_finish_preserve" if self.how == "restoration" else "_commit"
+        decide, submit = getattr(e, name), e._submit
+
+        def decided(job, *a):
+            out = decide(job, *a)
+            if self.point == "decided" and job.session == self.a:
                 self._fire()
             return out
-        e._result = result
+        setattr(e, name, decided)
+
+        def submitted(job):
+            future = submit(job)
+            if "timeout" in self.event and job.session == self.a and job.kind in ("apply", "finish_preserve"):
+                result = future.result
+                future.result = lambda _timeout=None: (self.reached.wait(_LONG), result(0.01))[1]
+            return future
+        e._submit = submitted
 
     # ---- the points --------------------------------------------------------------------------------
     def _heard(self, cmd: str, _conn) -> None:
-        if cmd.startswith("CH1:VOLTage 30") and self.sim.outputs["CH1"].on and \
-                self.engine.view().output("CH1").needs_off:
-            self.volts_while_on = True
+        on = self.sim.is_on("CH1")
+        if not on:
+            self.has_to_go_off = False
+        if self.has_to_go_off and (cmd.startswith(("CH1:VOLTage ", "CH1:CURRent ")) or cmd == "OUTPut CH1,ON"):
+            self.problems.append(f"{cmd!r} reached CH1 while it was on and had to go off")
+        if not self.armed:
+            return
         if cmd == "OUTPut CH1,ON":
             self.on_sent = True
+            if self.fired and self.point == "reserved":
+                self.problems.append("the ON went out after what stops it")
+        elif cmd == "OUTPut CH1,OFF" and self.ignore_off and self.fired:
+            self.sim.ignore("OUTPut CH1,OFF", 1)
         elif self.point == "on-read" and self.on_sent and cmd == "SYSTem:STATus?":
             self._fire()
 
     def _recorded(self, records: list[dict], _latch) -> None:
         self.records.append(records)
-        mine = [r for r in records if r["channel"] == "CH1"]
-        if self.point == "reserved" and not self.on_sent and any(r["uncertain"] for r in mine):
-            self._fire()
-        elif self.point == "recorded" and self.on_sent and not any(r["uncertain"] for r in mine):
+        if not getattr(self, "armed", False):
+            return
+        uncertain = [r["uncertain"] for r in records if r["channel"] == "CH1"]
+        if any(uncertain) and not self.begun:
+            self.begun = True
+            if self.point == "reserved":
+                self._fire()
+        elif self.point == "recorded" and self.begun and uncertain == [False]:
             self._fire()
 
     def offs(self) -> int:
         return sum(1 for ev in self.sim.trace if ev.kind == "recv" and ev.detail == "OUTPut CH1,OFF")
 
     # ---- the event ---------------------------------------------------------------------------------
+    def _steps(self) -> list:
+        e = self.engine
+        steps = []
+        if self.event in ENDS:
+            steps.append(self._end)
+        if self.event == "b-takes-over":
+            steps.append(lambda: self.others.append(e.submit_apply(self.b, e.auth(self.b), "CH1", volts=30)))
+        elif self.event == "safe-state":
+            steps.append(lambda: self._b(lambda: e.request_safe_state(self.b)))
+        elif self.event == "b-off":
+            steps.append(lambda: self._b(lambda: e.submit_apply(self.b, None, "CH1", on=False)))
+        return steps
+
+    def _live(self) -> bool:
+        return self.sim.outputs["CH1"].on       # (`is_on` waits for the exchange the point is in)
+
+    def _b(self, ask) -> None:
+        self.has_to_go_off = self._live()
+        self.others.append(ask())
+
     def _fire(self) -> None:
         if self.fired:
             return
         self.fired = True
         self.reached.set()
-        e, event = self.engine, self.event
-        if "timeout" in event:
-            self.gave_up.wait(_WAIT)        # the caller stops waiting here (`run`)
-        steps = []
-        if event in ("clean-end", "timeout+clean-end", "b-takes-over"):
-            steps.append(lambda: self._end(clean=True))
-        elif event in ("abnormal-end", "keep-end"):
-            steps.append(lambda: self._end(clean=False))
-        if event == "b-takes-over":
-            steps.append(lambda: self.others.append(e.submit_apply(self.b, e.auth(self.b), "CH1", volts=30)))
-        elif event == "safe-state":
-            steps.append(lambda: self.others.append(e.request_safe_state(self.b)))
-        elif event == "b-off":
-            steps.append(lambda: self.others.append(e.submit_apply(self.b, None, "CH1", on=False)))
-        if steps:
-            def run() -> None:
-                for step in steps:
-                    try:
-                        step()
-                    except Exception as exc:  # noqa: BLE001 - refused: that is an outcome too
-                        self.others.append(exc)
-            t = threading.Thread(target=run, daemon=True)
-            t.start()
-            t.join(_WAIT)                   # (one that waits for the write in progress goes on after it)
+        if "timeout" in self.event and not self.gave_up.wait(_LONG):
+            self.problems.append("the caller never stopped waiting")
 
-    def _end(self, *, clean: bool) -> None:
-        f = self.engine._submit_end(self.a, clean=clean)
-        if f is not None:
-            self.end = f
-            f.add_done_callback(lambda _f: setattr(self, "end_offs", self.offs()))
+        def run() -> None:
+            for step in self._steps():
+                try:
+                    step()
+                except DsoError as exc:             # refused: that is an outcome too
+                    self.others.append(exc)
+                except BaseException as exc:  # noqa: BLE001
+                    self.problems.append(f"the event raised {exc!r}")
+                self.steps_done += 1
+            self.injected.set()
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(_WAIT if self._waits_for_the_record() else _LONG)
+        if t.is_alive() and not self._waits_for_the_record():
+            self.problems.append("the event was held up beyond its point")
+
+    def _waits_for_the_record(self) -> bool:
+        """A Safe State is admitted at once, and then waits for the record being written, where the point is."""
+        return self.event == "safe-state" and self.point in ("reserved", "recorded")
+
+    def _end(self) -> None:
+        clean = ENDS[self.event]
+        left_on = self.told and (clean or self.event == "keep-end")
+        if not left_on:
+            self.has_to_go_off = self._live()
+        self.end = self._watched(self.engine._submit_end(self.a, clean=clean))
+
+    def _watched(self, future):
+        done = threading.Event()
+
+        def ended(f) -> None:
+            self.offs_when_ended[f] = self.offs()
+            done.set()
+        future.add_done_callback(ended)
+        future.sampled = done
+        return future
+
+    # ---- the program --------------------------------------------------------------------------------
+    def _program(self):
+        """A's own side, as `LocalBackend` and `OutputClient` are."""
+        e = self.engine
+        self.armed = True
+        if self.how == "restoration":
+            got = e.finish_preserve(self.a, self.handle, normal=True, timeout=_LONG)
+        else:
+            got = e.apply(self.a, e.auth(self.a), "CH1", on=True, timeout=_LONG)
+        if self.point == "answered":
+            self._fire()
+        if self.event.startswith("lost"):
+            raise _Lost
+        if got.on:
+            e.acknowledge_on(self.a, got.on)
+        self.told = [ch for ch, _gen in got.on] == ["CH1"]
+        if self.point == "acknowledged":
+            self._fire()
+        return got
 
     # ---- the run -----------------------------------------------------------------------------------
     def run(self) -> list[str]:
         e = self.engine
         try:
-            future = e.submit_apply(self.a, e.auth(self.a), "CH1", on=True)
-            if "timeout" in self.event:
-                assert self.reached.wait(5), "the point was never reached"
-                got = _catch(lambda: e._wait(future, 0.01))
-                self.gave_up.set()
-            else:
-                got = _catch(lambda: e._wait(future, 10))
-            assert self.reached.wait(5), "the point was never reached"
-            _catch(lambda: future.result(10))
-            ended = None
-            if self.end is not None:
-                ended = _catch(lambda: self.end.result(10))
-            for f in list(self.others):
-                if hasattr(f, "result"):
-                    _catch(lambda f=f: f.result(10))
+            try:
+                got = self._program()
+            except (DsoError, _Lost) as exc:
+                got = exc
+            self.gave_up.set()
+            if not self.reached.wait(_LONG) or not self.injected.wait(_LONG):
+                return [f"the event never happened (got {got!r})", *self.problems]
+            for f in self.others:
+                if not isinstance(f, Exception):
+                    self._outcome(f)
+            end = self.end
+            if end is None:
+                e.status(self.observer)
+                end = self._watched(e._submit_end(self.a, clean=True))
+            ended = self._outcome(end)
+            if not end.sampled.wait(_LONG):
+                self.problems.append("the end was never done")
             e.status(self.observer)
-            final_end = None
-            if self.end is None:
-                final_end = _catch(lambda: e.end_session(self.a, clean=True, timeout=10))
-            e.status(self.observer)
-            return self._problems(got, ended, final_end)
+            self._judge(got, end, ended)
+            return self.problems
         finally:
             self.gave_up.set()
             e.close()
 
-    def _problems(self, got, ended, final_end) -> list[str]:
-        out = []
-        e, sim = self.engine, self.sim
-        told = isinstance(got, ApplyResult) and got.output.state == "on"
-        view = e.view().output("CH1")
-        on = sim.is_on("CH1")
-        owed_on_record = bool(self.records) and any(r["channel"] == "CH1" and r["needs_off"]
-                                                    for r in self.records[-1])
-        off_event = self.event in ("safe-state", "b-off")
-        abnormal = self.event == "abnormal-end"
-        if off_event or abnormal or not told:
-            why = ("B switched it off" if self.event == "b-off" else "a Safe State" if self.event == "safe-state"
-                   else "an abnormal end" if abnormal else "its program was not told it is on")
-            if on and not (self.ignore_off and view.needs_off and owed_on_record):
-                out.append(f"told or off: CH1 is on after {why} (got {got!r}), and not owed "
-                           f"(needs_off {view.needs_off}, on record {owed_on_record})")
-        elif not on:
-            out.append(f"told or off: its program was told CH1 is on and ended cleanly, yet it is off "
-                       f"(history {sim.on_history('CH1')})")
-        # the end returns once what it switched off has gone out, and says what was not confirmed
-        end_switches = self.end is not None and self.on_sent and not off_event and (abnormal or not told)
-        if end_switches and self.end_offs is not None and self.end_offs == 0:
-            out.append(f"end complete: A's end returned {ended!r} before CH1's OFF went out")
-        if end_switches and self.ignore_off and isinstance(ended, list) and not any(
-                r.channel == "CH1" and r.outcome != "confirmed" for r in ended):
-            out.append(f"end complete: A's end returned {ended!r}, not that CH1 is not confirmed off")
-        if self.volts_while_on:
-            out.append("owed off: 30 V reached CH1 while it was on and owed OFF")
-        if not view.needs_off and not on and self.a in e._sessions:
-            out.append("forgotten: A has ended and answers for nothing, yet it is kept")
-        return out
+    def _outcome(self, future):
+        try:
+            return future.result(_LONG)
+        except DsoError as exc:
+            return exc
+        except BaseException as exc:  # noqa: BLE001 - a timeout too: nothing may be left without an outcome
+            self.problems.append(f"no outcome: {exc!r}")
+            return exc
 
-
-def _catch(fn):
-    try:
-        return fn()
-    except Exception as exc:  # noqa: BLE001
-        return exc
+    def _judge(self, got, end, ended) -> None:
+        bad, sim, e = self.problems, self.sim, self.engine
+        if self.steps_done != len(self._steps()):
+            bad.append(f"only {self.steps_done} of the event's steps were made")
+        # told: exactly when A had the answer, and acknowledged it while it was still open
+        ends_first = self.event in ENDS and not self.event.startswith("timeout")
+        expected = {"answered": not ends_first, "acknowledged": True, "decided": not ends_first}.get(self.point, False)
+        if self.told is not expected:
+            bad.append(f"told {self.told}, not {expected} (got {got!r})")
+        if self.point == "reserved" and self.on_sent:
+            bad.append("reserved: the ON went out")
+        # told or off
+        on, view = sim.is_on("CH1"), e.view().output("CH1")
+        recorded = [r for r in self.records[-1] if r["channel"] == "CH1"]
+        switched_off = self.event in ("safe-state", "b-off") or self.event.endswith("abnormal-end")
+        untouched = (self.how == "found-on" and self.point == "reserved"        # as X left it: A never had it
+                     and self.event not in ("safe-state", "b-off"))
+        stays = self.told and not switched_off
+        if stays or untouched:
+            if not on:
+                bad.append(f"it is off (history {sim.on_history('CH1')}) after got {got!r}")
+            if recorded or view.needs_off or view.responsible is not None:
+                bad.append(f"left on, and still answered for: {view}, on record {recorded}")
+        elif self.ignore_off and on:
+            if not (view.needs_off and recorded and recorded[0]["needs_off"]):
+                bad.append(f"it is on, and its OFF is not owed on record: {view}, {recorded}")
+        elif on or view.state != "off" or view.needs_off or recorded:
+            bad.append(f"it is not off with nothing left of it: {view}, {recorded}, history {sim.on_history('CH1')}")
+        # the end: done, with its OFFs sent and what was not confirmed said
+        if not isinstance(ended, list):
+            bad.append(f"the end raised {ended!r}")
+        elif self.event in ENDS and not stays and not untouched and self.point != "reserved":
+            if not self.offs_when_ended.get(end):
+                bad.append("the end was done before CH1's OFF went out")
+            said = [r.outcome for r in ended if r.channel == "CH1"]
+            # (a restoration cut short switches off itself what it had switched on: nothing is left for the end)
+            by_itself = self.how == "restoration" and self.point in ("on-read", "recorded") and not self.ignore_off
+            if said != ([] if by_itself else ["failed"] if self.ignore_off else ["confirmed"]):
+                bad.append(f"the end says {ended!r}")
+        # forgotten, whether it went off or was left on
+        if not view.needs_off and self.a in e._sessions:
+            bad.append("A has ended and answers for nothing, yet it is kept")
 
 
 def _cases():
-    for point in POINTS:
-        for event in EVENTS:
-            for ignore_off in (False, True):
-                key = (point, event, ignore_off)
-                marks = [pytest.mark.xfail(strict=True, reason=KNOWN[key])] if key in KNOWN else []
-                yield pytest.param(point, event, ignore_off, marks=marks,
-                                   id=f"{point}-{event}-{'ignored' if ignore_off else 'obeyed'}")
+    for how in HOWS:
+        for point in POINTS:
+            for event in EVENTS:
+                if how == "found-on" and point == "on-read":
+                    continue                    # nothing is sent
+                if "timeout" in event and point in ("answered", "acknowledged"):
+                    continue                    # it has stopped waiting: it has the answer
+                if event.startswith("lost") and point != "answered":
+                    continue
+                for ignore_off in (False, True):
+                    yield pytest.param(how, point, event, ignore_off,
+                                       id=f"{how}-{point}-{event}-{'ignored' if ignore_off else 'obeyed'}")
 
 
-@pytest.mark.parametrize("point, event, ignore_off", list(_cases()))
-def test_an_on_against_what_can_happen_while_it_is_under_way(point, event, ignore_off):
-    problems = _Case(point, event, ignore_off).run()
+@pytest.mark.parametrize("how, point, event, ignore_off", list(_cases()))
+def test_an_on_against_what_can_happen_while_it_is_under_way(how, point, event, ignore_off):
+    problems = _Case(how, point, event, ignore_off).run()
     assert not problems, "\n".join(problems)
 
 
@@ -299,45 +423,11 @@ def test_programs_that_ended_are_forgotten_once_a_person_confirmed_their_output_
         e.close()
 
 
-@pytest.mark.parametrize("nth", [1, 2, 3])
-def test_a_restoration_and_a_clean_end_agree_on_what_stays_on(nth):
-    """U4 for `preserved()`: CH1 on, a setting changed in the block; the restoration switches it back on, and A
-    ends cleanly at the nth record after that ON. Its caller is told the restoration succeeded exactly when CH1
-    stays on."""
-    b = Bench()
-    e = b.engine
-    a = b.session("A")
-    records = []
-    ends = []
+def _catch(fn):
     try:
-        b.on(a)
-        h = e.begin_preserve(a, b.auth(a))
-        e.apply(a, b.auth(a), "CH1", volts=6)
-        state = {"ons": 0}
-
-        def heard(cmd, _conn):
-            if cmd == "OUTPut CH1,ON":
-                state["ons"] += 1
-        b.sim.hook = heard
-
-        def recorded(rs, _latch):
-            records.append(rs)
-            if state["ons"] >= 2 and not ends and not any(r["channel"] == "CH1" and r["uncertain"] for r in rs):
-                state["after"] = state.get("after", 0) + 1
-                if state["after"] == nth:
-                    ends.append(e._submit_end(a, clean=True))
-        e._on_state = recorded
-        got = _catch(lambda: e.finish_preserve(a, h, normal=True))
-        for f in ends:
-            if f is not None:
-                _catch(lambda f=f: f.result(10))
-        if not ends:
-            e.end_session(a, clean=True)
-        e.status(b.session("observer"))
-        told = isinstance(got, PreserveReport) and not got.errors
-        assert told == b.sim.is_on("CH1"), (nth, got, b.sim.on_history("CH1"))
-    finally:
-        e.close()
+        return fn()
+    except Exception as exc:  # noqa: BLE001
+        return exc
 
 
 def test_a_caller_that_stops_waiting_just_after_its_on_was_decided_is_told_it_is_on():
@@ -361,6 +451,7 @@ def test_a_caller_that_stops_waiting_just_after_its_on_was_decided_is_told_it_is
         got = _catch(lambda: e._wait(future, 0.01))
         go.set()
         assert isinstance(got, ApplyResult) and got.output.state == "on", got
+        e.acknowledge_on(a, got.on)
         e.end_session(a, clean=True)
         e.status(b.session("observer"))
         assert b.sim.is_on("CH1"), b.sim.on_history("CH1")

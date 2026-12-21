@@ -21,10 +21,13 @@ Safe State ahead of everything else. The rules are in docs/design/output-safety-
   cleanup, is not about a later one. The same rule (`_gate_locked`) admits a change and lets each of its writes
   go out: what was admitted before an OFF was owed is refused at its write. Programs that ended are forgotten in
   one place (`_reap_sessions_locked`), once they answer for nothing.
-* **Told or off**: a change's outcome is settled in one step under the lock (`_commit`): an ON its program is
-  told of is left on at a clean end; one it is not told of (cut short, its caller or its time gone, its program
-  ended) goes off at any end. An end is fenced on the caller's thread and decided on the executor (`_run_end`),
-  after whatever job of it was running has settled, and it is done once its OFFs have gone out.
+* **Told or off**: an ON is left on by the end of its program only if that program acknowledged that very ON
+  (`acknowledge_on`), having received the answer that said so (`ApplyResult.on`, `PreserveReport.on`). The engine
+  presumes nothing: whatever was cut short, timed out, lost on its way or forgotten goes off at any end. What a
+  change answers is decided in one step under the lock (`_commit`): an ON that may not be told any more (its caller
+  or its time gone, its program ended, something changed) is not in any answer. An end is fenced on the caller's
+  thread and decided on the executor (`_run_end`), after whatever job of it was running, and it is done once its
+  OFFs have gone out.
 * **Safe State** is latched: once done, nothing is switched on or changed until a deliberate `rearm()` against
   that very Safe State.
 """
@@ -153,7 +156,8 @@ class EngineStatus:
 @dataclass(frozen=True)
 class ApplyResult:
     """`moved`: the epoch change this very operation made (an OFF: `(before, after)`), so that its caller can
-    tell its own step from anybody else's."""
+    tell its own step from anybody else's. `on`: what this answer tells its program is ON because it asked for it
+    (`(output, which ON of it)`): whoever receives it acknowledges that (`OutputEngine.acknowledge_on`)."""
 
     channel: str
     auth: Auth
@@ -161,15 +165,18 @@ class ApplyResult:
     duplicate: bool = False
     moved: tuple[int, int] | None = None
     view: EngineStatus | None = None    # the whole view `output` was taken in (in order by its `seq`)
+    on: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
 class PreserveReport:
     """What `finish_preserve` did. `errors`: what was not restored (the block's caller raises them);
-    `notes`: what was deliberately left (an output switched off in the block, one that cannot report)."""
+    `notes`: what was deliberately left (an output switched off in the block, one that cannot report); `on`: what
+    it switched back on, to be acknowledged (as `ApplyResult.on`)."""
 
     errors: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    on: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -198,8 +205,8 @@ class _Session:
     ended_why: str | None = None        # why it lost control: refused until it deliberately goes on
     results: OrderedDict = field(default_factory=OrderedDict)    # op id -> (request, Future)
     restoring: Any = None               # (job, snapshot) of the restoration it last asked for
-    untold: set = field(default_factory=set)    # outputs a job of its switched on and did not settle as told
-                                                # (`_commit`): its program does not leave them on
+    told: dict[str, int] = field(default_factory=dict)  # output -> the latest ON of it (`_Activation.gen`) that its
+                                                # program acknowledged: only that one may be left on
     key: str = field(default_factory=lambda: secrets.token_hex(16))     # never published
 
     @property
@@ -321,8 +328,8 @@ class _Job:
     outcome: Any = _UNSENT              # (under the lock) what it decided, once it has
     deadline: float | None = None       # time.perf_counter() after which nothing but an OFF goes out for it
     sent: bool = False                  # (under the lock) something other than an OFF went out for it
-    switched_on: dict = field(default_factory=dict)    # (under the lock) output -> the activation of an ON that went
-                                                       # out for it (or may have)
+    switched_on: dict = field(default_factory=dict)    # (under the lock) output -> the activation of an ON it was to
+                                                       # bring about: sent (or maybe), or found on already
     block: "_Snapshot | None" = None    # (an explicit OFF) the `preserved()` block it was asked for in
 
     def __post_init__(self) -> None:
@@ -1135,6 +1142,23 @@ class OutputEngine:
             return self._submit(_Job(OFF, "end", lambda j: self._run_end(j, session, clean, snap, rsnap), None,
                                      None))
 
+    def acknowledge_on(self, session: str, on: Iterable[tuple[str, int]]) -> None:
+        """The program of `session` has received the answer that these outputs are ON (`ApplyResult.on`,
+        `PreserveReport.on`): from now on those ONs are ones it leaves on, at a clean end or with
+        `keep_outputs_on`. Whoever receives an answer on a program's behalf says so right then; nothing else
+        does. Waits for nothing. `Interrupted`: its session ended first, so they are not left on for it."""
+        on = list(on)
+        with self._lock:
+            s = self._sessions.get(session)
+            if s is None or not s.alive:
+                raise Interrupted(f"{self.instrument_id}: {', '.join(str(ch) for ch, _gen in on)} was switched on, but "
+                                  "this program's session ended before it was told: it is not left on for it")
+            for ch, gen in on:
+                if ch not in self._outputs or type(gen) is not int or not 1 <= gen <= self._outputs[ch].gens:
+                    raise ValueError(f"{self.instrument_id}: {ch!r}, {gen!r} is no ON of this instrument")
+            for ch, gen in on:
+                s.told[ch] = max(gen, s.told.get(ch, 0))
+
     def stop_admitting(self, why: str) -> None:
         """The service is stopping: nothing more is switched on or changed (switching off still is)."""
         with self._after_handoff(), self._lock:
@@ -1349,7 +1373,6 @@ class OutputEngine:
             finally:
                 with self._lock:
                     self._job = None
-            self._settle(job)
             # what it changed is written down before anybody is told it is done
             record_error = self._record_quietly()
             if error is None and record_error is not None:
@@ -1366,17 +1389,6 @@ class OutputEngine:
             except Exception:  # noqa: BLE001 - a view that cannot be made never stops what switches off
                 log.exception("%s: the view could not be published", self.instrument_id)
         self.link.close()
-
-    def _settle(self, job: _Job) -> None:
-        """(executor, once a job has ended) An ON it switched on that did not settle as told (`_commit`: the job
-        failed, was cut short, or its caller, its time or its program was gone) is not one its program left on: it
-        goes off when that program ends, whatever kind of end that is (`_run_end`, which runs after this)."""
-        if job.session is None or not job.switched_on:
-            return
-        with self._lock:
-            s = self._sessions.get(job.session)
-            if s is not None and job.outcome is _UNSENT:
-                s.untold.update(job.switched_on)
 
     def _urgent_waiting(self) -> bool:
         with self._lock:
@@ -1543,6 +1555,7 @@ class OutputEngine:
                     if was is not None and was.owner == job.session:
                         o.activation = was      # the ON it answered for already: still that one
                     self._not_in_block(ch, r)   # it was on already: not switched on in the block by this
+                    job.switched_on[ch] = o.activation
         except BaseException:
             self._unreserve(job, o, r)          # nothing was sent
             raise
@@ -2051,34 +2064,33 @@ class OutputEngine:
             return o.last_command is not False
         return self._read_state(ch) is not False
 
-    def _result(self, job: _Job, ch: str) -> ApplyResult:
-        """What its program would be told (`_commit` decides whether it is)."""
-        view = self.view()
-        return ApplyResult(ch, Auth(job.session, view.epoch), view.output(ch), moved=job.moved, view=view)
+    @staticmethod
+    def _tells_on(job: _Job) -> tuple[tuple[str, int], ...]:
+        """Which ONs the answer of this job tells its program of."""
+        return tuple((ch, a.gen) for ch, a in job.switched_on.items())
 
     def _commit(self, job: _Job, ch: str) -> ApplyResult:
         """(executor, at the end of a change) What its program is told, decided in one step with whether it may be
-        told: on record first, then, under the lock, an ON it switched on is told only if its caller still waits
-        (`_give_up`), its time has not run out, its program is still open (`_submit_end`) and in control, and
-        nothing changed since it was decided. Then it is the job's outcome, also for a caller that stops waiting
-        from now on (`_wait`). Otherwise the program is not told (`Interrupted`) and the ON is untold: it goes off
-        when its program ends (`_settle`, `_run_end`)."""
+        told: on record first, then, under the lock, an ON it asked for is in the answer only if its caller still
+        waits (`_give_up`), its time has not run out, its program is still open (`_submit_end`) and in control, and
+        nothing changed since it was decided. Then that is the job's outcome, also for a caller that stops waiting
+        from now on (`_wait`). Otherwise the program is not told (`Interrupted`), cannot acknowledge that ON, and so
+        does not leave it on (`_run_end`)."""
         self._record_quietly()
-        result = self._result(job, ch)
         with self._lock:
             why = self._untold_why_locked(job) if job.switched_on else None
             if why is not None:
-                raise Interrupted(f"{self.instrument_id} {'the input' if ch == LOAD_INPUT else ch} was switched on, "
-                                  f"but {why}: its program is not told it is on, so it is not left on for it")
-            s = self._sessions.get(job.session) if job.session is not None else None
-            if s is not None:
-                s.untold.discard(ch)    # from now on its program knows how it is
+                raise Interrupted(f"{self.instrument_id} {'the input' if ch == LOAD_INPUT else ch} is on, but {why}: "
+                                  "its program is not told so, and an ON it was not told of is not left on for it")
+            view = self.view()
+            result = ApplyResult(ch, Auth(job.session, view.epoch), view.output(ch), moved=job.moved, view=view,
+                                 on=self._tells_on(job))
             if not job.abandoned:
                 job.outcome = result
         return result
 
     def _untold_why_locked(self, job: _Job) -> str | None:
-        """Under the lock: why an ON this job switched on may not be told to its program now (None: it may)."""
+        """Under the lock: why an ON this job brought about may not be told to its program now (None: it may)."""
         s = self._sessions.get(job.session) if job.session is not None else None
         if job.abandoned:
             return "whoever asked for it stopped waiting"
@@ -2405,7 +2417,8 @@ class OutputEngine:
                 with self._lock:
                     why = self._untold_why_locked(job)
                     if why is None:
-                        job.outcome = PreserveReport(tuple(errors), tuple(notes))
+                        job.outcome = PreserveReport(tuple(errors), tuple(notes),
+                                                     () if errors else self._tells_on(job))
                         return job.outcome
                 raise Interrupted(f"{why}, so what was switched back on goes off")
         except Exception as exc:  # noqa: BLE001 - reported to the block's caller
@@ -2610,14 +2623,14 @@ class OutputEngine:
     def _run_end(self, job: _Job, session: str, clean: bool, snap: _Snapshot | None,
                  rsnap: _Snapshot | None) -> list[SafeStateResult]:
         """(executor) A session's end, decided here, after every job of it that could switch something on has
-        settled (`_submit_end` fenced it): what it was told is on stays on at a clean end (or with
+        settled (`_submit_end` fenced it): an ON it acknowledged stays on at a clean end (or with
         `keep_outputs_on`); everything else it answers for goes off, and is switched off here, before the end is
-        done: an OFF that is owed, an ON that may still land, one it was not told of, what a block it never
+        done: an OFF that is owed, an ON that may still land, one it did not acknowledge, what a block it never
         finished switched on, and what a restoration it no longer waited for switched back on."""
         with self._lock:
             s = self._sessions.get(session)
             keep = s is not None and s.keep_outputs_on
-            untold = set() if s is None else set(s.untold)
+            told = {} if s is None else s.told
             # a block it never finished: what that switched on goes off, whatever kind of end this is; and so does
             # what a restoration it no longer waited for switches back on: not complete
             in_block = set() if snap is None else {ch for ch in self._outputs if ch in snap.switched_off
@@ -2629,11 +2642,11 @@ class OutputEngine:
             for ch, o in self._outputs.items():
                 if o.responsible != session:
                     continue
-                if (o.needs_off or o.uncertain_since is not None or ch in untold
-                        or not (clean or keep) or ch in in_block):
+                if (o.needs_off or o.on_doubt() or told.get(ch) != o.activation.gen or not (clean or keep)
+                        or ch in in_block):
                     mine.append(ch)
                 else:
-                    o.activation = None         # left on on purpose, as its program was told: nobody answers for it
+                    o.activation = None         # left on on purpose, by a program that knew: nobody answers for it
             if s is not None:
                 s.state = "ended"               # forgotten once it answers for nothing (`_reap_sessions_locked`)
         if not mine:

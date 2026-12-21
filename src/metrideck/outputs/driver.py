@@ -79,7 +79,14 @@ class LocalBackend(SeenViews):
         self._moved(result.moved)
         if result.view is not None:
             self._seen(result.view)     # in order with every other view (see `OutputClient._result`)
-        return result
+        return self._received(result)
+
+    def _received(self, answer: Any) -> Any:
+        """What the engine answered has reached the program: it acknowledges every ON it says (as `OutputClient`
+        does through the service)."""
+        if answer.on:
+            self.engine.acknowledge_on(self.session, answer.on)
+        return answer
 
     def view(self) -> EngineStatus:
         return self._seen(self.engine.view())
@@ -137,7 +144,7 @@ class LocalBackend(SeenViews):
         return self.engine.begin_preserve(self.session, self._auth(auth))
 
     def finish_preserve(self, handle: str, *, normal: bool) -> PreserveReport:
-        return self.engine.finish_preserve(self.session, handle, normal=normal)
+        return self._received(self.engine.finish_preserve(self.session, handle, normal=normal))
 
     def close(self, *, clean: bool = True) -> list[SafeStateResult]:
         if self._closed:
