@@ -1032,11 +1032,17 @@ class OutputEngine:
                     or o.needs_off]
 
     def override(self, session: str, *, expected_controller: str, expected_epoch: int,
-                 expected_incarnation: str | None = None, timeout: float | None = 120.0) -> OverrideResult:
+                 expected_incarnation: str | None = None, timeout: float | None = 120.0,
+                 deadline: float | None = None) -> OverrideResult:
         """Take control from exactly `expected_controller`, as seen at `expected_epoch`: what it answers for is
-        switched off first, and control is handed over only once all of it is confirmed off."""
+        switched off first, and control is handed over only once all of it is confirmed off. `deadline`
+        (`time.perf_counter()`): past it before it is admitted, nothing is changed; past it before control is
+        handed over, control is not handed over (what it admitted to switch off in time still goes off)."""
         with self._after_handoff(), self._lock:
             me = self._session(session)
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise ScopeTimeout(f"{self.instrument_id}: the override's time ran out before it was admitted: "
+                                   "nothing was changed")
             if expected_incarnation is not None and expected_incarnation != self.incarnation:
                 raise StaleDecision(f"{self.instrument_id}: the service was restarted since you looked: look again")
             if self._controller != expected_controller or self._epoch != expected_epoch:
@@ -1051,9 +1057,13 @@ class OutputEngine:
             for ch in mine:
                 self._owe_off(self._outputs[ch], "<override>")  # owed now, even if the other ends cleanly meanwhile
             job = _Job(OFF, "override",
-                       lambda j: self._run_override(j, session, target.id, mine, why, admitted), None, session)
+                       lambda j: self._run_override(j, session, target.id, mine, why, admitted), None, session,
+                       deadline=deadline)
             future = self._submit(job)
         self._publish()
+        if deadline is not None:        # counted from now: the wait to be admitted took some of it
+            left = max(0.0, deadline - time.perf_counter())
+            timeout = left if timeout is None else min(timeout, left)
         try:
             return future.result(timeout)
         except FutureTimeout:
@@ -1094,7 +1104,7 @@ class OutputEngine:
             self._snapshot = None
             stale = self._stale_why(snap)
             if stale is None:
-                job = _Job(NORMAL, "finish_preserve", lambda j: self._run_finish_preserve(j, snap, normal), None,
+                job = _Job(NORMAL, "finish_preserve", lambda j: self._finish_and_retire(j, snap, normal), None,
                            session, Auth(session, self._epoch), deadline=deadline)
                 self._session(session).restoring = (job, snap)
                 future = self._submit(job)
@@ -1111,12 +1121,21 @@ class OutputEngine:
             if decided is not _UNSENT:
                 return decided                  # it had finished: what it did is what it says
             if future.cancel():
+                self._retire_restoration(job)       # it never ran: nothing of it can be switched back on
                 self._submit_preserve_cleanup(snap)
                 raise ScopeTimeout(f"{self.instrument_id}: nothing was restored within {timeout:g} s, and nothing "
                                    "will be; what the block switched on is switched off") from None
             raise UncertainExecution(f"{self.instrument_id}: restoring was not done within {timeout:g} s; it stops at "
                                      "its next step, nothing is switched back on, and what the block switched on is "
                                      "switched off") from None
+
+    def _retire_restoration(self, job: _Job) -> None:
+        """A restoration ended (whichever way: done, with nothing to do, refused, cut short, never run): its
+        session's end no longer switches off what it might have switched back on."""
+        with self._lock:
+            s = self._sessions.get(job.session) if job.session is not None else None
+            if s is not None and s.restoring is not None and s.restoring[0] is job:
+                s.restoring = None
 
     def _give_up(self, job: _Job) -> Any:
         """Its caller stops waiting: from now on the job decides nothing. What it had decided, if it had."""
@@ -1286,6 +1305,8 @@ class OutputEngine:
                 o.state = before[1]
             if o.last_command is None:
                 o.last_command = before[2]
+            if before[3] is not None:
+                before[3].energised.discard(o.channel)  # not switched on in the block after all
         self._record_quietly()
 
     def _reserve_on(self, job: _Job, ch: str) -> tuple[float | None, bool, tuple]:
@@ -1300,10 +1321,12 @@ class OutputEngine:
                 raise Interrupted(f"{self.instrument_id} {ch}: not switched on, {self._last_change}")
             o = self._outputs[ch]
             prior = o.uncertain_since
-            before = (o.responsible, o.state, o.last_command)
             snap = self._snapshot
-            if snap is not None and snap.session == job.session and job.kind == "apply":
+            counted = (snap is not None and snap.session == job.session and job.kind == "apply"
+                       and ch not in snap.energised)
+            if counted:
                 snap.energised.add(ch)
+            before = (o.responsible, o.state, o.last_command, snap if counted else None)
             o.responsible = job.session
             o.state, o.last_command = None, None
             o.on_pending = True
@@ -1920,6 +1943,12 @@ class OutputEngine:
             job.outcome = handle
             return handle
 
+    def _finish_and_retire(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
+        try:
+            return self._run_finish_preserve(job, snap, normal)
+        finally:
+            self._retire_restoration(job)
+
     def _run_finish_preserve(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
         errors: list[str] = []
         notes: list[str] = []
@@ -2265,6 +2294,8 @@ class OutputEngine:
                        f"({self._last_change})")
             if job.abandoned:
                 refusal = "whoever asked for it stopped waiting"
+            elif job.deadline is not None and time.perf_counter() >= job.deadline:
+                refusal = "its time ran out"
             elif open_:
                 refusal = f"{', '.join(open_)} must be confirmed off first"
             elif self._pending_stops or self._latched:

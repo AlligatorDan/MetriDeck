@@ -264,3 +264,22 @@ def test_a_late_override_answer_does_not_take_back_a_newer_authorization(monkeyp
         assert backend.auth.epoch == backend.last_view.epoch
     finally:
         bench.engine.close()
+
+
+# ---- sixth review, R9: an Override has a deadline of its own ---------------------------------------------------
+def test_an_override_that_waited_past_its_deadline_to_be_admitted_changes_nothing(rig):
+    a, b = rig.client("A"), rig.client("B", deadline_s=0.15)
+    e = rig.slot.engine
+    try:
+        a.apply("CH1", on=True)
+        v = b.view()
+        with e._lock:
+            t, out = _in_thread(lambda: b.override(expected_controller=v.controller, expected_epoch=v.epoch))
+            t.join(5)
+            assert isinstance(out[0], Exception), out[0]
+        time.sleep(0.3)
+        assert rig.sim.is_on("CH1")
+        assert e.view().controller == a.session
+    finally:
+        a.close()
+        b.abort()

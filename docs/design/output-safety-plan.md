@@ -410,3 +410,12 @@ block between it and the write.
   hangs is waited for at most `_HANDOFF_WAIT_S` (R8). A rearm opens the latch, and issues the authorization it
   returns, only once it is written: everything decided while the view still said latched is stale (R11). Tests:
   `tests/outputs/test_proven_first.py`.
+- Batch 2 (engine and service): a restoration is retired on every path it ends by (`_retire_restoration`: done,
+  nothing to do, refused, cut short, or cancelled before it ran), so the end of its session switches off only what
+  a restoration that is still undecided may switch back on; an unchanged block, or an OFF and a fresh ON after it,
+  is no longer undone by a clean end (R3). An ON that was reserved in a block and then not sent is taken out of
+  the block's `energised` again (only if this reservation put it there), so a restoration does not power-cycle
+  the other outputs for it (R7). An Override carries its absolute deadline into the engine: past it before it is
+  admitted, nothing is changed; past it before control is handed over, control is not handed over, while what it
+  admitted to switch off in time still goes off; its wait is counted from after its admission (R9). Tests:
+  `tests/outputs/test_restorations_end.py`, and the R9 case at the end of `tests/service/test_timing_and_order.py`.

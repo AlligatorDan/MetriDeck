@@ -1621,10 +1621,11 @@ class ScopeService:
 
         engine = self._engine_of(conn)
         self._incarnation(engine, h)
-        timeout = self._left(self._deadline(conn, h), f"{engine.instrument_id}: the override")
+        deadline = self._deadline(conn, h)
+        timeout = self._left(deadline, f"{engine.instrument_id}: the override")
         result = engine.override(conn.out_session, expected_controller=str(h.get("expected_controller")),
                                  expected_epoch=int(h.get("expected_epoch", -1)),
-                                 expected_incarnation=engine.incarnation, timeout=timeout)
+                                 expected_incarnation=engine.incarnation, timeout=timeout, deadline=deadline)
         return {"ok": True, "result": to_wire(result)}, b""
 
     def _op_out_begin_preserve(self, conn: _Conn, h: dict, payload: bytes):
