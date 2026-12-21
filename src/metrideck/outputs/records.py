@@ -69,6 +69,12 @@ class ObligationStore:
         """Replace `key`'s Safe State latch (None: enabled again). Raises `OSError` if it cannot be written."""
         self._update(key, model=model, endpoint=endpoint, identity=identity, latch=latch)
 
+    def save_state(self, key: str, *, model: str, endpoint: str, identity: str | None, records: list[dict],
+                   latch: dict | None) -> None:
+        """Replace both in one write, so that neither is ever on record without the other. Raises `OSError` if
+        it cannot be written."""
+        self._update(key, model=model, endpoint=endpoint, identity=identity, records=records, latch=latch)
+
     _UNSET = object()
 
     def _update(self, key: str, *, model: str, endpoint: str, identity: str | None, records: Any = _UNSET,

@@ -247,3 +247,18 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   `off_gen`; a confirmation of an older one is stale (H14). An Override is granted only if the epoch it was
   admitted at still holds (`OverrideResult.why`), and rearming keeps the revision on record so revisions are
   never reused (M8). Tests: `tests/outputs/test_decisions.py` and the group 2 service tests.
+- Group 3 (records, ends and timeouts): the obligations and the latch are written by one `_sync_obligations`,
+  one write at a time, each of the state as it is when it starts, so an older write never lands after a newer
+  one; the service writes both in one file update (`on_state`, `ObligationStore.save_state`). The executor
+  writes before it completes a job, so a Safe State, an Override or a clean end is reported only once it is
+  on record (H15, M1). Rearm writes "enabled again" first, outside the engine lock, and only then unlatches.
+  A failed write is said: `StopResult.record_error`, the view's `error`, an end raises; until a write works
+  nothing more is admitted (OFFs still are). A `preserved()` block tracks what its program switched on in it;
+  a stale finish, a finish given up on, and a program that ends inside a block switch that off (and what it
+  switched off and on again), if the program still answers for it; a restoration cut short while switching
+  back on switches off what it switched back on (H12). A timed-out OFF is never taken back; a timed-out
+  Override is not granted, a timed-out begin opens no block, and a timed-out finish restores nothing or
+  switches nothing back on (H16). Every `OutputClient` request, waiting for the connection and the hello
+  included, has an end-to-end deadline (`deadline_s`, 150 s); a Safe State reply carries the view, so the
+  driver reports it without the main connection (H17). Tests: `tests/outputs/test_records_and_ends.py` and
+  the H17 service tests.

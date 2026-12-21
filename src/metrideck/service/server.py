@@ -237,19 +237,15 @@ class ScopeService:
         entry = store.load(key)
         made: list = []
 
-        def on_obligations(records: list[dict]) -> None:
+        def on_state(records: list[dict], latch: dict | None) -> None:
             engine = made[0] if made else None
             identity = (engine.link.bound_identity if engine is not None else None) or (entry or {}).get("identity")
-            store.save(key, model=config.model, endpoint=config.endpoint, identity=identity, records=records)
-
-        def on_latch(latch: dict | None) -> None:
-            engine = made[0] if made else None
-            identity = (engine.link.bound_identity if engine is not None else None) or (entry or {}).get("identity")
-            store.save_latch(key, model=config.model, endpoint=config.endpoint, identity=identity, latch=latch)
+            store.save_state(key, model=config.model, endpoint=config.endpoint, identity=identity, records=records,
+                             latch=latch)
 
         engine = OutputEngine(compiled(profile), lambda: open_link(config), instrument_id=config.id,
                               expected_identity=None if entry is None else entry.get("identity"),
-                              on_obligations=on_obligations, on_latch=on_latch,
+                              on_state=on_state,
                               inherited=None if entry is None else entry["records"],
                               latch=None if entry is None else entry.get("latch"), **self._engine_options)
         made.append(engine)
@@ -1475,7 +1471,7 @@ class ScopeService:
 
         engine = self._engine_of(conn)
         stop = engine.safe_state(conn.out_session, request_id=self._op_id(h, "request_id"))
-        return {"ok": True, "result": to_wire(stop)}, b""
+        return {"ok": True, "result": to_wire(stop), "view": to_wire(engine.view())}, b""
 
     def _op_out_release(self, conn: _Conn, h: dict, payload: bytes):
         released, moved = self._engine_of(conn).release_control(conn.out_session)

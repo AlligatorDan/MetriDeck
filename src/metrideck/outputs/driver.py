@@ -105,7 +105,9 @@ class LocalBackend:
         return result
 
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
-        return self.engine.safe_state(self.session, request_id=request_id)
+        stop = self.engine.safe_state(self.session, request_id=request_id)
+        self._seen(self.engine.view())
+        return stop
 
     def rearm(self, revision: int, *, incarnation: str | None = None) -> Auth:
         if incarnation is not None and incarnation != self.engine.incarnation:
@@ -353,10 +355,8 @@ class OutputDriver:
     def safe_state(self) -> list[SafeStateResult]:
         """Every output OFF now, whoever controls it, on a connection of its own. Raises `SafeStateError` if an
         output may still be on. Until `rearm()`, nothing is switched on or changed (by anyone)."""
-        stop = self._backend.safe_state()
+        stop = self._backend.safe_state()       # and what is known now, for `output_state`
         self.last_stop = stop
-        with contextlib.suppress(DsoError):
-            self._backend.view()                # what is known now, for `output_state`
         results = list(stop.results)
         failed = [r for r in results if r.outcome == "failed"]
         if failed:

@@ -1,8 +1,8 @@
 """The thin client of a protected supply or load: every decision is the service engine's.
 
 It keeps nothing but the last authorization a result gave it, and never falls back to a direct connection: a
-service without `protected_outputs/1` is refused. A Safe State goes out on a second connection of its own, so a
-long request on the first one never holds it up."""
+service without the same `protected_outputs` contract is refused. A Safe State goes out on a second connection of
+its own, so a long request on the first one never holds it up. No request is waited for without end."""
 from __future__ import annotations
 
 import secrets
@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
-from ..errors import DsoError, ServiceGone
+from ..errors import DsoError, ScopeTimeout, ServiceGone
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
@@ -19,12 +19,16 @@ from .wire import (CAPABILITY, PROTECTED_VERSION, apply_from, auth_from, checked
                    preserve_from, results_from, status_from)
 
 
+DEADLINE_S = 150.0      # a whole request, waiting included: longer than any wait of the engine's own (120 s)
+
+
 def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeout_ms: int,
-          keep_outputs_on: bool, expect: dict | None, extra: dict) -> RemoteTransport:
+          keep_outputs_on: bool, expect: dict | None, extra: dict, deadline_s: float = DEADLINE_S) -> RemoteTransport:
     remote = RemoteTransport.connect(endpoint, name=name, kind=kind, share=True, protocol=2,
                                      instrument=instrument_id, timeout_ms=timeout_ms,
                                      keep_outputs_on=keep_outputs_on, expect=expect,
-                                     extra={"protected_outputs": PROTECTED_VERSION, **extra})
+                                     extra={"protected_outputs": PROTECTED_VERSION, **extra},
+                                     hello_deadline_s=deadline_s)
     if CAPABILITY not in remote.features:
         remote.close()
         raise DsoError(f"the running MetriDeck service does not offer {CAPABILITY}: it is older than this "
@@ -37,12 +41,15 @@ NOW = "now"
 
 class OutputClient:
     def __init__(self, remote: RemoteTransport, urgent: RemoteTransport, instrument_id: str,
-                 reopen_urgent: Any = None) -> None:
+                 reopen_urgent: Any = None, deadline_s: float = DEADLINE_S) -> None:
+        """`deadline_s`: every request is answered within it, waiting for the connection included, or raises
+        `ScopeTimeout` (nothing is ever waited for without end)."""
         self._remote = remote
         self._urgent = urgent
         self._reopen_urgent = reopen_urgent
         self._normal = threading.Lock()         # one request at a time on the main connection: how long it waited
         self._urgent_lock = threading.Lock()
+        self.deadline_s = deadline_s
         self.instrument_id = instrument_id
         hello = remote.hello_reply
         self.features = list(remote.features)
@@ -57,10 +64,11 @@ class OutputClient:
     @classmethod
     def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",
                 timeout_ms: int = 3000, keep_outputs_on: bool = False,
-                expect: dict[str, str | None] | None = None) -> "OutputClient":
-        """`keep_outputs_on`: if this program ends without closing, what it switched on stays on."""
+                expect: dict[str, str | None] | None = None, deadline_s: float = DEADLINE_S) -> "OutputClient":
+        """`keep_outputs_on`: if this program ends without closing, what it switched on stays on. `deadline_s`:
+        the longest any request may take, the hello included."""
         remote = _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
-                       keep_outputs_on=keep_outputs_on, expect=expect, extra={})
+                       keep_outputs_on=keep_outputs_on, expect=expect, extra={}, deadline_s=deadline_s)
         hello = remote.hello_reply
         if not hello.get("urgent_key") or not hello.get("engine_incarnation"):
             remote.close()
@@ -70,13 +78,14 @@ class OutputClient:
         def urgent() -> RemoteTransport:
             return _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
                          keep_outputs_on=keep_outputs_on, expect=expect,
-                         extra={"urgent_for": hello["session"], "urgent_key": hello.get("urgent_key")})
+                         extra={"urgent_for": hello["session"], "urgent_key": hello.get("urgent_key")},
+                         deadline_s=deadline_s)
         try:
             first = urgent()
         except BaseException:
             remote.abort()
             raise
-        return cls(remote, first, instrument_id, reopen_urgent=urgent)
+        return cls(remote, first, instrument_id, reopen_urgent=urgent, deadline_s=deadline_s)
 
     # ---- requests -------------------------------------------------------------------------------------
     def _call(self, op: str, *, urgent: bool = False, **fields: Any) -> dict:
@@ -87,15 +96,23 @@ class OutputClient:
         def stamp(header: dict) -> None:
             if header.get("epoch") == NOW:
                 header["decided_ago"] = max(0.0, time.monotonic() - decided)
-        with self._urgent_lock if urgent else self._normal:
+        budget = self.deadline_s
+        lock = self._urgent_lock if urgent else self._normal
+        if not lock.acquire(timeout=budget):
+            raise ScopeTimeout(f"{self.instrument_id}: {op} was not sent: another request of this program held the "
+                               f"connection for all of {budget:g} s")
+        try:
             remote = self._urgent if urgent else self._remote
+            left = max(0.001, decided + budget - time.monotonic())
             try:
-                reply, _ = remote._request({"op": op, **fields}, waits=True, before_send=stamp)
+                reply, _ = remote._request({"op": op, **fields}, waits=True, before_send=stamp, total_s=left)
             except DsoError as exc:
                 if getattr(exc, "value_error", False):
                     raise ValueError(str(exc)) from None
                 raise
             return reply
+        finally:
+            lock.release()
 
     def _seen(self, view: EngineStatus) -> EngineStatus:
         self.last_view = view
@@ -168,6 +185,8 @@ class OutputClient:
                     reply = self._call("out_safe_state", request_id=rid)
                 except ServiceGone:
                     raise first from None
+        if isinstance(reply.get("view"), dict):
+            self._seen(status_from(reply["view"]))     # what is known now, without the main connection
         return checked_stop_from(reply["result"], expected)
 
     def release(self) -> bool:

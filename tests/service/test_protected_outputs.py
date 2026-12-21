@@ -328,7 +328,7 @@ def test_a_restarted_service_switches_off_what_was_left_answered_for(rig):
     c = rig.client(keep_outputs_on=False)
     c.apply("CH1", on=True)
     # the service dies without cleaning up: its records stay
-    rig.slot.engine._on_obligations = None
+    rig.slot.engine._on_state = None
     rig.service._slots["psu1"].engine.close()
     c.abort()
     assert rig.sim.is_on("CH1") and rig.records()
@@ -348,7 +348,7 @@ def test_a_restarted_service_does_not_touch_another_unit_at_the_same_address(mak
     rig = Rig(make_service, tmp_path)
     c = rig.client()
     c.apply("CH1", on=True)
-    rig.slot.engine._on_obligations = None
+    rig.slot.engine._on_state = None
     rig.slot.engine.close()
     c.abort()
     rig.service.stop()
@@ -583,3 +583,74 @@ def test_a_request_without_what_it_was_decided_on_is_refused(rig, op, fields, wh
         assert not rig.sim.is_on("CH1")
     finally:
         s.close()
+
+
+# ---- every request is bounded (review 2, H17) ----------------------------------------------------------
+def test_an_urgent_request_the_service_does_not_answer_gives_up_at_its_deadline(rig):
+    from metrideck.outputs.driver import SupplyDriver
+
+    a = rig.client("A")
+    drv = SupplyDriver(rig.profile, a)
+    old = rig.service._ops["out_safe_state"]
+    inside, gate = threading.Event(), threading.Event()
+
+    def slow(*args):
+        inside.set()
+        gate.wait(10)
+        return old(*args)
+    rig.service._ops["out_safe_state"] = slow
+    try:
+        a.deadline_s = 0.5
+        result: list = []
+        t = threading.Thread(target=lambda: result.append(_caught(drv.urgent_off)), daemon=True)
+        t.start()
+        assert inside.wait(5)
+        t.join(3)
+        assert not t.is_alive(), "the urgent request waited past its deadline"
+        assert isinstance(result[0], DsoError) and "0.5 s" in str(result[0])
+    finally:
+        gate.set()
+        rig.service._ops["out_safe_state"] = old
+        drv.close()
+
+
+def test_a_request_that_cannot_get_the_connection_gives_up_without_sending_it(rig):
+    a = rig.client("A")
+    try:
+        a.deadline_s = 0.3
+        with a._normal:
+            result: list = []
+            t = threading.Thread(target=lambda: result.append(_caught(lambda: a.apply("CH1", on=True))),
+                                 daemon=True)
+            t.start()
+            t.join(3)
+            assert not t.is_alive()
+        assert isinstance(result[0], DsoError) and "not sent" in str(result[0])
+        assert not rig.sim.is_on("CH1")
+    finally:
+        a.close()
+
+
+def test_a_safe_state_is_reported_without_waiting_for_the_main_connection(rig):
+    from metrideck.outputs.driver import SupplyDriver
+
+    a = rig.client("A")
+    drv = SupplyDriver(rig.profile, a)
+    try:
+        drv.set_output("CH1", True)
+        with a._normal:                         # a long request of this program on the main connection
+            result: list = []
+            t = threading.Thread(target=lambda: result.append(_caught(drv.safe_state)), daemon=True)
+            t.start()
+            t.join(5)
+            assert not t.is_alive(), "the Safe State waited for the main connection before it reported"
+        assert not rig.sim.is_on("CH1") and drv.last_view.latched
+    finally:
+        drv.close()
+
+
+def _caught(fn):
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001
+        return exc

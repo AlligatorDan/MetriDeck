@@ -33,7 +33,7 @@ def stop_from(d: dict | None) -> StopResult | None:
     if d is None:
         return None
     return StopResult(int(d["revision"]), results_from(d["results"]), str(d["by"]), float(d["at"]),
-                      d.get("request_id"), bool(d.get("duplicate", False)))
+                      d.get("request_id"), bool(d.get("duplicate", False)), str(d.get("record_error") or ""))
 
 
 def output_from(d: dict) -> OutputView:
