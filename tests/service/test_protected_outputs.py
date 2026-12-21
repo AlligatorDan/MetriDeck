@@ -896,11 +896,19 @@ def test_a_change_without_its_time_or_deadline_is_refused(rig, fields, why):
         s.close()
 
 
+def _expired() -> dict:
+    """A request's whole time, already over when it arrives."""
+    import time
+
+    now = time.perf_counter()
+    return {"decided_at": now - 2.0, "deadline_at": now - 1.0, "expires_in": -1.0}
+
+
 def test_an_expired_change_is_refused_before_anything_is_done(rig):
     c = rig.client("A", keep_outputs_on=True)
     try:
         reply = _caught(lambda: c._remote._request({"op": "out_apply", "channel": "CH1", "on": True,
-                                                    "epoch": c.auth.epoch, "expires_in": -1.0}, waits=True))
+                                                    "epoch": c.auth.epoch, **_expired()}, waits=True))
         assert isinstance(reply, DsoError) and "time" in str(reply), reply
         assert rig.sim.on_history("CH1") == []
     finally:
@@ -964,7 +972,7 @@ def test_an_expired_rearm_or_confirmation_is_refused(rig):
                            ("out_acknowledge_off", {"channel": "CH3",
                                                     "generation": v.output("CH3").off_generation})):
             reply = _caught(lambda: c._remote._request({"op": op, "expected_incarnation": v.incarnation,
-                                                        "expires_in": -1.0, **fields}, waits=True))
+                                                        **_expired(), **fields}, waits=True))
             assert isinstance(reply, DsoError) and "time" in str(reply), (op, reply)
         v = c.view()
         assert v.latched and v.output("CH3").needs_off

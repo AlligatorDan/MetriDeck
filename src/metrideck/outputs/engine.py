@@ -184,6 +184,7 @@ class _Session:
     ended_why: str | None = None        # why it lost control: refused until it deliberately goes on
     results: OrderedDict = field(default_factory=OrderedDict)    # op id -> (request, Future)
     snapshot: Any = None
+    restoring: Any = None               # (job, snapshot) of the restoration it last asked for
     key: str = field(default_factory=lambda: secrets.token_hex(16))     # never published
 
 
@@ -903,14 +904,18 @@ class OutputEngine:
         self._submit(_Job(OFF, "acknowledge", run, None, session)).result(timeout)
         self._publish()
 
-    def rearm(self, session: str, revision: int) -> Auth:
+    def rearm(self, session: str, revision: int, *, deadline: float | None = None) -> Auth:
         """Enable the instrument again after the Safe State `revision`, which the caller has seen. Decided first
         (a Safe State after that comes after it), then written down, with no other write in between; until it is
         written it still shows latched and admits nothing. If it cannot be written it is latched again, as the
-        record still says: the record and the memory agree without anything written to repair them."""
+        record still says: the record and the memory agree without anything written to repair them. `deadline`
+        (`time.perf_counter()`): if it passed while this waited for the record, nothing is changed."""
         with self._persist_lock:
             with self._lock:
                 s = self._session(session)
+                if deadline is not None and time.perf_counter() >= deadline:
+                    raise ScopeTimeout(f"{self.instrument_id}: its time ran out before it could be enabled again: "
+                                       "nothing was changed")
                 self._rearmable(revision)
                 self._latched = False
                 self._rearm_unwritten = True
@@ -962,6 +967,13 @@ class OutputEngine:
             # a block it never finished: what that switched on goes off, whatever kind of end this is
             in_block = set() if snap is None else {ch for ch in self._outputs if ch in snap.switched_off
                                                    or ch in snap.energised and snap.saved[ch]["on"] is not True}
+            # and so does what a restoration it is no longer told the end of switches back on: not complete
+            restoring, s.restoring = s.restoring, None
+            if restoring is not None and restoring[0].outcome is _UNSENT:
+                rjob, rsnap = restoring
+                rjob.abandoned = True
+                in_block |= {ch for ch in self._outputs if rsnap.saved[ch]["on"] is True or ch in rsnap.switched_off
+                             or ch in rsnap.energised}
             if self._controller == session:
                 self._controller = None
                 self._invalidate(f"{s.name} ended")
@@ -1073,10 +1085,14 @@ class OutputEngine:
             if stale is None:
                 job = _Job(NORMAL, "finish_preserve", lambda j: self._run_finish_preserve(j, snap, normal), None,
                            session, Auth(session, self._epoch), deadline=deadline)
+                self._session(session).restoring = (job, snap)
                 future = self._submit(job)
         if stale is not None:
             off = self._wait(self._submit_preserve_cleanup(snap), timeout, off=True)
             return PreserveReport(errors=(f"the settings were not restored: {stale}", *off))
+        if deadline is not None:        # counted from now: the wait for the engine above took some of it
+            left = max(0.0, deadline - time.perf_counter())
+            timeout = left if timeout is None else min(timeout, left)
         try:
             return future.result(timeout)
         except FutureTimeout:
@@ -1961,10 +1977,11 @@ class OutputEngine:
                 # outcome are decided under the lock, one or the other
                 self._record_quietly()
                 with self._lock:
-                    if not job.abandoned:
+                    if not job.abandoned and (job.deadline is None or time.perf_counter() < job.deadline):
                         job.outcome = PreserveReport(tuple(errors), tuple(notes))
                         return job.outcome
-                raise Interrupted("whoever asked for it stopped waiting, so what was switched back on goes off")
+                raise Interrupted("whoever asked for it stopped waiting, or its time ran out, so what was switched "
+                                  "back on goes off")
         except Exception as exc:  # noqa: BLE001 - reported to the block's caller
             errors.append(f"restoring was cut short: {exc}" if isinstance(exc, Interrupted) else str(exc))
             if not off_done:

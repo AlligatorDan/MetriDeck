@@ -371,3 +371,16 @@ block between it and the write.
   the instrument confirmed it. A verified setting or mode updates the readings the next view shows, and makes the
   earlier measurements unknown; settings in doubt make the readings unknown. Tests:
   `tests/outputs/test_last_moment.py`.
+- Batch 2 (service and clients): a request's time is read whole or not at all. Every request that is waited for
+  must carry `decided_at`, `deadline_at` and `expires_in` as readable numbers; the deadline is the earlier of
+  `deadline_at` and `expires_in` from its arrival. The service listens only on 127.0.0.1, so a program's
+  `time.perf_counter()` is the service's own clock (it is system-wide on every platform we run on): the old
+  150 s window, which took an old decision for another computer's clock and gave it a fresh budget, is gone, and
+  a decision dated after its arrival or a deadline before its decision is refused as impossible. An OFF with a
+  time it cannot read still goes out, alone. A rearm checks its deadline under both locks before it decides, so
+  one that waited past it for the record changes nothing. A restoration's wait is counted from after it was
+  admitted, its completion is decided against its deadline as well as its caller, and a session that ends while
+  its restoration is undecided switches off what that restoration switched back on, even with
+  `keep_outputs_on` (it was never complete). Both backends compare and take a view and its authorization under
+  one lock (`SeenViews`), and an authorization never goes back to an older epoch: a rearm or Override answered
+  late no longer replaces a newer one. Tests: `tests/service/test_timing_and_order.py`.

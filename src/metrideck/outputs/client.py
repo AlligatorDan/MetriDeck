@@ -39,12 +39,47 @@ def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeo
 NOW = "now"
 
 
+class SeenViews:
+    """What a backend last saw of its engine, and the authorization that goes with it. Answers come back on more
+    than one thread and in any order (a Safe State on its own connection, a rearm answered late), so each is
+    compared and taken under one lock, and neither ever goes back: an older view never replaces a newer one, an
+    authorization of an older epoch never one of a newer epoch of the same engine."""
+
+    session: str
+    last_view: EngineStatus
+    auth: Auth
+
+    def _start_seen(self, view: EngineStatus) -> None:
+        self._seen_lock = threading.Lock()
+        self.last_view = view
+        self.auth = Auth(self.session, view.epoch)
+        self._auth_incarnation = view.incarnation
+
+    def _seen(self, view: EngineStatus) -> EngineStatus:
+        with self._seen_lock:
+            last = self.last_view
+            if view.incarnation != last.incarnation or view.seq >= last.seq:
+                self.last_view = view
+                self._adopt_locked(Auth(self.session, view.epoch), view.incarnation)
+        return view
+
+    def _adopt(self, auth: Auth, incarnation: str) -> Auth:
+        """An authorization a rearm or an override gave: taken unless a newer one has been seen meanwhile."""
+        with self._seen_lock:
+            self._adopt_locked(auth, incarnation)
+        return auth
+
+    def _adopt_locked(self, auth: Auth, incarnation: str) -> None:
+        if incarnation != self._auth_incarnation or auth.epoch >= self.auth.epoch:
+            self.auth, self._auth_incarnation = auth, incarnation
+
+
 def _usable_id(value: Any) -> bool:
     """An id the service keeps whole (see `ScopeService._op_id`)."""
     return isinstance(value, str) and 0 < len(value) <= 64 and value.isprintable() and value.isascii()
 
 
-class OutputClient:
+class OutputClient(SeenViews):
     def __init__(self, remote: RemoteTransport, urgent: RemoteTransport, instrument_id: str,
                  reopen_urgent: Any = None, deadline_s: float = DEADLINE_S) -> None:
         """`deadline_s`: every request is answered within it, waiting for the connection included, or raises
@@ -61,8 +96,7 @@ class OutputClient:
         self.session: str = hello["session"]
         self.service_incarnation: str = hello["service_incarnation"]
         self.engine_incarnation: str = hello["engine_incarnation"]
-        self.last_view: EngineStatus = status_from(hello["view"])
-        self.auth = Auth(self.session, self.last_view.epoch)
+        self._start_seen(status_from(hello["view"]))
         self.transition: tuple[str, int, int] | None = None    # the epoch change the last OFF or release made
         self._closed = False
 
@@ -126,15 +160,6 @@ class OutputClient:
             return reply
         finally:
             lock.release()
-
-    def _seen(self, view: EngineStatus) -> EngineStatus:
-        """Answers come back in any order (a Safe State on its own connection): an older view of the same
-        engine never replaces a newer one."""
-        last = self.last_view
-        if last is None or view.incarnation != last.incarnation or view.seq >= last.seq:
-            self.last_view = view
-            self.auth = Auth(self.session, view.epoch)
-        return view
 
     def _result(self, result: ApplyResult) -> ApplyResult:
         """A change comes with the view it was taken in: in order with every other view (a repeated request's
@@ -243,16 +268,16 @@ class OutputClient:
     def rearm(self, revision: int, *, incarnation: str | None = None) -> Auth:
         """`incarnation`: of the engine the Safe State `revision` was seen on (refused if it was restarted);
         by default this connection's."""
-        self.auth = auth_from(self._call("out_rearm", revision=int(revision),
-                                         expected_incarnation=incarnation or self.engine_incarnation)["auth"])
-        return self.auth
+        auth = auth_from(self._call("out_rearm", revision=int(revision),
+                                    expected_incarnation=incarnation or self.engine_incarnation)["auth"])
+        return self._adopt(auth, self.engine_incarnation)
 
     def override(self, *, expected_controller: str, expected_epoch: int,
                  incarnation: str | None = None) -> OverrideResult:
         result = override_from(self._call("out_override", expected_controller=expected_controller,
                                           expected_epoch=int(expected_epoch),
                                           expected_incarnation=incarnation or self.engine_incarnation)["result"])
-        self.auth = result.auth
+        self._adopt(result.auth, self.engine_incarnation)
         return result
 
     def begin_preserve(self, auth: Auth | str | None = None) -> str:

@@ -19,7 +19,7 @@ from typing import Any
 from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile
 from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
-from .client import NOW, OutputClient
+from .client import NOW, OutputClient, SeenViews
 from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, PreserveReport, StopResult
 from .profile import compiled
 from .sim import SimInstrument
@@ -50,7 +50,7 @@ class _VirtualClock:
             self.now += max(0.0, float(seconds))
 
 
-class LocalBackend:
+class LocalBackend(SeenViews):
     """An engine of its own, in this process (a simulated instrument). The same calls as `OutputClient`."""
 
     def __init__(self, engine: OutputEngine, *, name: str, keep_outputs_on: bool = False,
@@ -61,8 +61,7 @@ class LocalBackend:
         self._owns = owns_engine
         self.session = engine.open_session(name, pid=os.getpid() if pid is None else int(pid),
                                            keep_outputs_on=keep_outputs_on)
-        self.last_view = engine.view()
-        self.auth = Auth(self.session, self.last_view.epoch)
+        self._start_seen(engine.view())
         self.client_id: int | None = None
         self.lost = False
         self.transition: tuple[str, int, int] | None = None    # the epoch change the last OFF or release made
@@ -75,13 +74,6 @@ class LocalBackend:
         if auth == NOW:
             return self.engine.auth(self.session)
         return self.auth if auth is None else auth
-
-    def _seen(self, view: EngineStatus) -> EngineStatus:
-        last = self.last_view
-        if view.incarnation != last.incarnation or view.seq >= last.seq:    # never an older one over a newer
-            self.last_view = view
-            self.auth = Auth(self.session, view.epoch)
-        return view
 
     def _result(self, result: ApplyResult) -> ApplyResult:
         self._moved(result.moved)
@@ -114,8 +106,7 @@ class LocalBackend:
     def rearm(self, revision: int, *, incarnation: str | None = None) -> Auth:
         if incarnation is not None and incarnation != self.engine.incarnation:
             raise StaleDecision(f"{self.engine.instrument_id}: it was restarted since you looked: look again")
-        self.auth = self.engine.rearm(self.session, revision)
-        return self.auth
+        return self._adopt(self.engine.rearm(self.session, revision), self.engine.incarnation)
 
     def acknowledge_off(self, channel: str, *, generation: int | None = None,
                         incarnation: str | None = None) -> None:
@@ -139,7 +130,7 @@ class LocalBackend:
     def override(self, *, expected_controller: str, expected_epoch: int, incarnation: str | None = None):
         result = self.engine.override(self.session, expected_controller=expected_controller,
                                       expected_epoch=expected_epoch, expected_incarnation=incarnation)
-        self.auth = result.auth
+        self._adopt(result.auth, self.engine.incarnation)
         return result
 
     def begin_preserve(self, auth: Auth | str | None = None) -> str:

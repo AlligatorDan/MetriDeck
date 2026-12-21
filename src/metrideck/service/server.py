@@ -46,7 +46,6 @@ _OK = {"ok": True}
 _OP_ID_MAX = 64
 _URGENT_OPS = frozenset({"out_safe_state", "out_view"})   # all an urgent connection may do
 _ENGINE_WAIT_S = 120.0      # the longest the engine is waited for on a program's behalf
-_TRANSIT_MAX_S = 150.0      # no request takes longer to get here (`OutputClient.DEADLINE_S`)
 
 
 def _finite(value: object) -> float | None:
@@ -1406,8 +1405,8 @@ class ScopeService:
     def _auth(conn: _Conn, h: dict):
         """The decision's authorization. `"now"`: a script's call, decided when it was made: `decided_ago`
         seconds before it went out, counted back from when it arrived here; or, if earlier, `decided_at` (the
-        program's own `time.perf_counter()`, on this computer the same clock), which also counts the time it took
-        to get here."""
+        program's own `time.perf_counter()`, this service's clock: see `_deadline`), which also counts the time it
+        took to get here."""
         from ..outputs.engine import Auth
 
         epoch = h.get("epoch")
@@ -1420,9 +1419,9 @@ class ScopeService:
             if at is None:
                 raise DsoError("a decision \"now\" must say when it was taken (decided_at): this program is older "
                                "than the service")
-            when = conn.received_at - min(ago, 3600.0)
-            if when - _TRANSIT_MAX_S <= at < when:
-                when = at               # (further back than any request takes: another computer's clock)
+            if at > conn.received_at:
+                raise DsoError("a decision \"now\" taken after it arrived cannot be this computer's (decided_at)")
+            when = min(at, conn.received_at - min(ago, 3600.0))     # (the same clock: see `_deadline`)
             return conn.slot.engine.auth(conn.out_session, decided_at=when)
         if epoch is None:
             return None
@@ -1432,18 +1431,21 @@ class ScopeService:
 
     @staticmethod
     def _deadline(conn: _Conn, h: dict) -> float:
-        """Until when (`time.perf_counter()`) the program waits for the answer: `expires_in` from when it went
-        out, counted from its arrival here, or, if earlier, its own `deadline_at` when it was decided on this
-        computer (the same clock: then its way here counts too). Nothing is decided for it after that."""
-        left = _finite(h.get("expires_in"))
-        if left is None:
-            raise DsoError("the request does not say how long it is waited for (expires_in): this program is older "
-                           "than the service")
-        deadline = conn.received_at + min(left, _ENGINE_WAIT_S)
-        at, decided = _finite(h.get("deadline_at")), _finite(h.get("decided_at"))
-        if at is not None and decided is not None and conn.received_at - _TRANSIT_MAX_S <= decided <= conn.received_at:
-            deadline = min(deadline, at)
-        return deadline
+        """Until when (`time.perf_counter()`) the program waits for the answer, read whole or not at all: when it
+        was decided (`decided_at`), until when it is waited for (`deadline_at`), both on the program's own
+        `time.perf_counter()`, and how long was left as it went out (`expires_in`). The service listens only on
+        this computer, so that is this clock: a decision that lies ahead of its arrival, or a deadline before its
+        decision, is not one this clock can give, and is refused. The deadline is the earlier of `deadline_at`
+        and `expires_in` from the arrival (its way here counts), and never more than the engine is waited for."""
+        left, at, decided = (_finite(h.get(k)) for k in ("expires_in", "deadline_at", "decided_at"))
+        if left is None or at is None or decided is None:
+            missing = [k for k, v in (("expires_in", left), ("deadline_at", at), ("decided_at", decided)) if v is None]
+            raise DsoError(f"the request does not say, as a number, {' and '.join(missing)}: when it was decided and "
+                           "until when it is waited for (a program older than the service, or one that is broken)")
+        if decided > conn.received_at or at < decided:
+            raise DsoError("the request's times cannot be this computer's: decided after it arrived, or waited for "
+                           "until before it was decided")
+        return min(at, conn.received_at + min(left, _ENGINE_WAIT_S))
 
     @staticmethod
     def _left(deadline: float, what: str) -> float:
@@ -1609,8 +1611,10 @@ class ScopeService:
 
         engine = self._engine_of(conn)
         self._incarnation(engine, h)
-        self._left(self._deadline(conn, h), f"{engine.instrument_id}: enabling it again")
-        return {"ok": True, "auth": to_wire(engine.rearm(conn.out_session, int(h.get("revision", -1))))}, b""
+        deadline = self._deadline(conn, h)
+        self._left(deadline, f"{engine.instrument_id}: enabling it again")
+        auth = engine.rearm(conn.out_session, int(h.get("revision", -1)), deadline=deadline)
+        return {"ok": True, "auth": to_wire(auth)}, b""
 
     def _op_out_override(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
