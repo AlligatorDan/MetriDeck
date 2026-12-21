@@ -41,7 +41,9 @@ def test_safe_state_does_not_confirm_off_while_an_unseen_on_may_still_land(bench
     _land_late(bench, after=2.0)
     stop = bench.engine.safe_state(bench.session("panel"))
     bench.sim.run_delayed()                     # (if it had not landed yet, it would now)
-    assert {r.channel: r.outcome for r in stop.results}["CH1"] == "confirmed"
+    # It read OFF after the ON went out: from then on, only a person can say that it is off.
+    expected = "unconfirmed" if how == "reads OFF twice" else "confirmed"
+    assert {r.channel: r.outcome for r in stop.results}["CH1"] == expected
     assert not bench.sim.is_on("CH1") and bench.sim.on_history("CH1") == [True, False]
 
 

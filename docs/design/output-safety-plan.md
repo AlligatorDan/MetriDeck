@@ -225,3 +225,16 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   waited decisions; `psu status` lists switch-only outputs (L1). K21 records that a failed Override does not
   reserve the instrument for whoever asked. Tests: `tests/desk/test_output_safety.py` (review findings),
   `tests/outputs/test_preserve.py`, `tests/outputs/test_driver.py`, `tests/drivers/test_cli_datalog_desk.py`.
+
+## Second review (Astra, 2026-12-20, on 74dc3a2): NO-GO, fixed in four groups
+
+- Group 1 (timing and doubt): an ON is pending from its reservation (on record as such) and in doubt from when
+  it went out, so a slow look or record before it no longer uses up the window (C1). A read never ends the
+  doubt about an ON; only an OFF sent once the ON can no longer land does (C6). An ON whose own report said OFF
+  marks the output `contradicted`: its OFF is then no proof, and after the next OFF it needs a person's word
+  like CH3 (`OutputView.contradicted`, `needs_word()`; Confirm OFF on every output in the panel). A setting
+  write is on record before it goes out (`settings_uncertain` in the obligations), so a restart keeps the doubt;
+  `preserved()` waits it out and looks again before it restores and switches on; a setting that already has
+  the value is not written again, and one whose readback did not move stays in doubt (C5). An ON in doubt
+  counts as live: supply settings change in the live order and a load's input goes off before its mode
+  changes (C7). Tests: `tests/outputs/test_doubt_and_timing.py`.

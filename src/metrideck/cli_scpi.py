@@ -70,10 +70,10 @@ def _everything_off(ctx: click.Context, target: str, *, address: str | None, fak
 
 
 def _say_what_to_confirm(target: str, results) -> None:
-    """Outputs that cannot report themselves: nothing changes until a person has looked and said they are off."""
+    """Outputs only a person can confirm off: nothing changes until somebody has looked and said they are off."""
     for r in results:
         if r.outcome == "unconfirmed":
-            click.echo(f"{target} {r.channel} cannot report itself: once you have looked, "
+            click.echo(f"{target} {r.channel} is not confirmed off by the instrument: once you have looked, "
                        f"`metrideck psu confirm-off {target} --ch {r.channel}`; nothing changes until then.", err=True)
 
 
@@ -82,7 +82,7 @@ def _group_of(profile) -> str:
 
 
 def _report_off(ctx: click.Context, target: str, results, *, key: str) -> None:
-    texts = {"confirmed": "OFF (confirmed)", "unconfirmed": "OFF sent (the instrument cannot report it)"}
+    texts = {"confirmed": "OFF (confirmed)", "unconfirmed": "OFF sent, not confirmed by the instrument: look at it"}
     lines = [f"{target} {r.channel}: " + texts.get(r.outcome, f"may still be ON: {r.detail}") for r in results]
     failed = [r.channel for r in results if r.outcome == "failed"]
     _emit(ctx, {"instrument": target, key: not failed, "outputs": {r.channel: r.outcome for r in results}},
@@ -116,7 +116,7 @@ def _all_off(ctx: click.Context, target: str, archetype: str, *, address: str | 
 def _rearm(ctx: click.Context, target: str, archetype: str, *, address: str | None, fake: bool) -> None:
     with _supply_or_load(ctx, target, (archetype,), address=address, fake=fake) as drv:
         drv.rearm()
-        waiting = [o.channel for o in drv.view().outputs if o.needs_off and not o.reportable]
+        waiting = [o.channel for o in drv.view().outputs if o.needs_off and o.needs_word()]
     text = f"{target}: may be switched on and changed again"
     if waiting:
         text += (f", once {', '.join(waiting)} {'is' if len(waiting) == 1 else 'are'} confirmed off "

@@ -25,6 +25,7 @@ Power supplies and electronic loads: MetriDeck now shows an output as OFF only o
 - `apply_output()` and `apply_input()` change a live output in a safe order.
 - **Override takes over only once what the other program had on is confirmed off.** `OverrideResult.granted` and `.open` say whether it did, and the panel says "NOT taken from …" with the output to confirm if it did not.
 - **A Safe State stays in force across a restart of the service,** and one that was under way is done again once the instrument is recognised.
+- **An ON that may still land is counted from when it went out,** reading the output never ends that doubt, and an output that read OFF right after an ON went out needs a person's **Confirm OFF** after the next Safe State or OFF, as CH3 does. A setting whose write may still take effect stays in doubt across a restart and inside `preserved()`, and a setting that already has the value asked for is no longer written again.
 - **The panel shows what other programs switch on and off** from what the service publishes, without waiting for its own next look. A panel that can no longer look shows its outputs as "may be ON".
 - **Imports:** Teledyne LeCroy `.trc` files, Rigol `RG03` files and the MSO5000's own variant of `RG01`.
 

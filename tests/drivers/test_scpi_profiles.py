@@ -157,9 +157,9 @@ def test_sdl1020x_real_scpi_mode_words_per_mode_levels_and_limits():
     seen = _heard(drv)
     try:
         drv.set_mode("CV")
-        drv.set_level(12.0)
+        drv.set_level(13.5)                    # (12 V is what it has: that would not be written again)
         assert ":SOURce:FUNCtion VOLTage" in seen
-        assert any(c.startswith(":SOURce:VOLTage:LEVel:IMMediate 12") for c in seen)
+        assert any(c.startswith(":SOURce:VOLTage:LEVel:IMMediate 13.5") for c in seen)
 
         drv.set_mode("CC")
         drv.set_level(1.25)

@@ -48,6 +48,7 @@ log = logging.getLogger(__name__)
 URGENT, OFF, NORMAL = 0, 1, 2       # job priorities: Safe State, any other switching off, everything else
 _ATTEMPTS = 2                       # per output and Safe State: the second one on a new link
 _SLOW_RELAY_S = 0.3                 # an output that still reads its old state after ON is read once more
+_SAME = 1e-9                        # a setting that reads back this close to a value has that value
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
 
 
@@ -83,6 +84,11 @@ class OutputView:
     level: float | None = None
     responsible_session: str | None = None      # the session id behind `responsible`, to tell one's own
     responsible_pid: int = 0
+    contradicted: bool = False          # its report said OFF after an ON went out: only a person can confirm OFF
+
+    def needs_word(self) -> bool:
+        """Only a person can confirm it is off: it cannot report itself, or its report contradicted an ON."""
+        return not self.reportable or self.contradicted
 
 
 @dataclass(frozen=True)
@@ -186,14 +192,25 @@ class _Output:
     last_command: bool | None = None
     responsible: str | None = None      # a session id
     needs_off: bool = False
-    uncertain_since: float | None = None    # an ON may still take effect: from when it may have been sent
+    on_pending: bool = False                # an ON is reserved and about to go out: it may land at any time
+    uncertain_since: float | None = None    # an ON may still take effect: since it went out (or may have)
     on_sent_at: float | None = None         # (one that cannot report itself) when ON last went out
+    contradicted: bool = False              # ON went out and its own report said OFF: that report is no proof
+    settings_pending: bool = False          # a setting write is about to go out
     settings_uncertain_since: float | None = None   # a setting write that may still take effect
     readings: dict[str, Any] = field(default_factory=dict)
 
     def answered(self) -> bool:
         """May it be on, or is something about it still open? Then whoever answers for it keeps answering."""
-        return self.state is not False or self.needs_off or self.uncertain_since is not None
+        return (self.state is not False or self.needs_off or self.on_pending or self.uncertain_since is not None
+                or self.contradicted)
+
+    def on_doubt(self) -> bool:
+        """An ON may have taken effect, or may still, whatever the instrument says now."""
+        return self.on_pending or self.uncertain_since is not None or self.contradicted
+
+    def settings_doubt(self) -> bool:
+        return self.settings_pending or self.settings_uncertain_since is not None
 
 
 @dataclass
@@ -363,14 +380,15 @@ class OutputEngine:
 
     def _output_view(self, o: _Output, gen: int, open_: bool) -> OutputView:
         fresh = o.state is not None and open_ and o.evidence_gen == gen
-        uncertain = o.uncertain_since is not None
-        state = "unknown" if not fresh or (uncertain and o.state is False) else ("on" if o.state else "off")
+        uncertain = o.on_pending or o.uncertain_since is not None
+        doubted = uncertain or o.contradicted
+        state = "unknown" if not fresh or (doubted and o.state is False) else ("on" if o.state else "off")
         who = None if o.responsible is None else self._sessions[o.responsible]
         r = o.readings
         return OutputView(o.channel, state, o.reportable, o.settable, o.last_command,
                           None if who is None else who.name, o.needs_off, uncertain, o.evidence_at, r.get("v_set"),
                           r.get("i_set"), r.get("v_meas"), r.get("i_meas"), r.get("p_meas"), r.get("mode"),
-                          r.get("level"), o.responsible, 0 if who is None else who.pid)
+                          r.get("level"), o.responsible, 0 if who is None else who.pid, o.contradicted)
 
     def add_listener(self, fn: Callable[[EngineStatus], None]) -> Callable[[], None]:
         with self._lock:
@@ -703,12 +721,13 @@ class OutputEngine:
         return self.request_safe_state(session, request_id=request_id).result(timeout)
 
     def acknowledge_off(self, session: str, channel: str, *, timeout: float | None = 60.0) -> None:
-        """A person's word that an output which cannot report itself is off, after OFF was sent to it. Its state
-        stays unknown; what changes is that nobody answers for it any more."""
+        """A person's word that an output is off, after OFF was sent to it, where only a person can tell: it
+        cannot report itself, or its report contradicted an ON. Its state stays unknown until it is read again;
+        what changes is that nobody answers for it any more."""
         ch = str(channel).strip()
         if ch not in self._outputs:
             raise ValueError(f"unknown channel {ch!r} for {self.profile.name}")
-        if self._outputs[ch].reportable:
+        if self._outputs[ch].reportable and not self._outputs[ch].contradicted:
             raise DsoError(f"{self.instrument_id} {ch} reports its own state: there is nothing to acknowledge")
         with self._lock:
             self._session(session)
@@ -720,7 +739,7 @@ class OutputEngine:
                 if o.last_command is not False or o.uncertain_since is not None or o.on_sent_at is not None:
                     raise DsoError(f"{self.instrument_id} {ch}: OFF has not been sent since an ON to it could last "
                                    "have taken effect: switch it off first")
-                o.responsible, o.needs_off = None, False
+                o.responsible, o.needs_off, o.contradicted = None, False, False
             log.info("%s %s: %s confirmed it is off (it cannot report itself)", self.instrument_id, ch, who)
         self._submit(_Job(OFF, "acknowledge", run, Future(), session)).result(timeout)
         self._publish()
@@ -944,17 +963,18 @@ class OutputEngine:
             for c, on in states.items():
                 o = self._outputs[c]
                 o.state, o.evidence_gen, o.evidence_at = on, gen, now
-                if (not on and o.uncertain_since is not None
-                        and now - o.uncertain_since >= self.profile.late_command_window_s):
-                    o.uncertain_since = None
-                if not on and o.uncertain_since is None and o.last_command is not True:
+                if on:
+                    o.contradicted = False      # its report follows it: an OFF it reports later is evidence
+                # A read alone never ends the doubt about an ON: it may land later, or the report may be late.
+                if not on and not o.on_doubt() and o.last_command is not True:
                     o.needs_off, o.responsible = False, None    # off, and nothing on its way: discharged
         return states[ch]
 
     def _reserve_on(self, job: _Job, ch: str) -> float | None:
-        """Just before ON goes out: still authorized? Then the session answers for it, and (where the output can
-        report itself) it counts as possibly on its way until a read shows it landed. Returns the doubt that was
-        there before, if any."""
+        """Just before ON goes out: still authorized, with no setting in doubt? Then the session answers for it,
+        and it counts as possibly on (pending, and on record as such) until a read after it went out shows that
+        it landed. Returns the doubt that was there before, if any."""
+        self._settings_settled(ch)
         with self._lock:
             if job.auth is None or job.auth.epoch != self._epoch or self._controller != job.session:
                 raise Interrupted(f"{self.instrument_id} {ch}: not switched on, {self._last_change}")
@@ -962,33 +982,35 @@ class OutputEngine:
             prior = o.uncertain_since
             o.responsible = job.session
             o.state, o.last_command = None, None
-            if o.reportable:
-                o.uncertain_since = self._clock()
+            o.on_pending = True
         try:
             self._sync_obligations()            # before the ON can arrive: recovery depends on it
         except BaseException:
             with self._lock:
-                o.uncertain_since = prior       # nothing was sent
+                o.on_pending = False            # nothing was sent
             raise
         return prior
 
     def _obligations_locked(self) -> list[dict]:
         out = []
         for o in self._outputs.values():
-            if o.responsible is not None or o.needs_off or o.uncertain_since is not None:
-                s = self._sessions.get(o.responsible) if o.responsible else None  # noqa: F841
+            if o.responsible is not None or o.needs_off or o.on_doubt() or o.settings_doubt():
+                s = self._sessions.get(o.responsible) if o.responsible else None
                 out.append({"channel": o.channel, "session": None if s is None else s.name,
                             "pid": None if s is None else s.pid, "needs_off": o.needs_off,
-                            "uncertain": o.uncertain_since is not None})
+                            "uncertain": o.on_pending or o.uncertain_since is not None,
+                            "contradicted": o.contradicted, "settings_uncertain": o.settings_doubt()})
         return out
 
     def _switch(self, job: _Job | None, ch: str, on: bool) -> bool | None:
-        """Switch and read it back. None: this output cannot report itself. ON is sent once (not at all to an
-        output that already reads ON, so that the read after it is evidence of this ON); OFF once more if the
-        output still reads ON. An ON that is not seen to land stays one that may still take effect."""
+        """Switch and read it back. None: nothing it reports can confirm it (it cannot report itself, or its
+        report contradicted an ON). ON is sent once (not at all to an output that already reads ON, so that the
+        read after it is evidence of this ON); OFF once more if the output still reads ON. An ON that is not seen
+        to land may still take effect: for the window after it went out, and until an OFF sent after that."""
         o = self._outputs[ch]
         cmd = self.profile.switch_command(ch, on)
         prior = None
+        window = self.profile.late_command_window_s
         if on:
             assert job is not None
             prior = self._reserve_on(job, ch)
@@ -997,19 +1019,32 @@ class OutputEngine:
                     already = self._read_state(ch)
                 except BaseException:
                     with self._lock:
-                        o.uncertain_since = prior           # nothing was sent
+                        o.on_pending = False            # nothing was sent
                     raise
                 if already:
                     with self._lock:
-                        o.uncertain_since, o.last_command = prior, True
+                        o.on_pending, o.last_command = False, True
                     return True
         else:
             with self._lock:
                 o.needs_off, o.state = True, None
+        sent_at: float | None = None
         try:
-            self.link.write(cmd)
+            try:
+                self.link.write(cmd)
+            except BaseException:
+                if on:
+                    with self._lock:            # it may have gone out: from now on, it may land
+                        o.uncertain_since = max(self._clock(), o.uncertain_since or 0.0)
+                        o.on_pending = False
+                raise
+            sent_at = self._clock()
             with self._lock:
                 o.last_command = on
+                if on:
+                    o.on_pending = False
+                    if o.reportable:            # (one that cannot report itself: `on_sent_at`)
+                        o.uncertain_since = sent_at
                 if not o.reportable:
                     self._sent_unreportable(o, on)
             self.link.settle(self.profile.switch_settle_s())
@@ -1021,26 +1056,33 @@ class OutputEngine:
                     self.link.settle(_SLOW_RELAY_S)
                 else:
                     self.link.write(cmd)
+                    sent_at = self._clock()
                     self.link.settle(self.profile.switch_settle_s())
                 state = self._read_state(ch)
         except LinkLost as exc:
             if on:
                 with self._lock:
-                    lost = self.link.dropped_at if self.link.dropped_at is not None else self._clock()
-                    o.uncertain_since = max(lost, o.uncertain_since or lost)
+                    o.uncertain_since = max(self._clock(), o.uncertain_since or 0.0)
                 raise UncertainExecution(f"{self.instrument_id} {ch}: the link failed while ON was on its way, "
                                          f"so it may still take effect ({exc}). It is not sent again.") from exc
             raise
         if state is not on:
+            if on:
+                with self._lock:
+                    o.contradicted = True       # it went out and it says OFF: its OFF is no proof any more
             said = "it still reads ON" if state else "it reads OFF"
             extra = "; it may still go on, so it is answered for as if it were on" if on else ""
             raise VerificationFailed(f"{self.instrument_id} {ch}: {'ON' if on else 'OFF'} was sent, but {said}"
                                      f"{extra}")
         with self._lock:
             if on:
-                if prior is None:
-                    o.uncertain_since = None    # this very ON landed; an older doubt (if any) stays
-            elif o.uncertain_since is None:     # else an earlier ON may still land: it is still answered for
+                o.uncertain_since = prior       # this very ON landed; an older doubt (if any) stays
+                return True
+            if o.uncertain_since is not None and sent_at is not None and sent_at - o.uncertain_since >= window:
+                o.uncertain_since = None        # OFF went out once no earlier ON could land any more
+            if o.contradicted:
+                return None                     # it reads OFF, but it read OFF while it was ON: a person looks
+            if o.uncertain_since is None:       # else an earlier ON may still land: it is still answered for
                 o.needs_off = False
                 o.responsible = None
         return True
@@ -1108,7 +1150,7 @@ class OutputEngine:
                     confirmed = self._switch(None, ch, False)
                 if confirmed is None:
                     self._settle_unreportable(ch)
-                    return SafeStateResult(ch, "unconfirmed", "OFF was sent; this output cannot report itself")
+                    return SafeStateResult(ch, "unconfirmed", self._why_unconfirmed(ch))
                 if self._wait_out_late_on(ch):
                     return SafeStateResult(ch, "confirmed")
                 why = "an earlier ON may still take effect"
@@ -1120,6 +1162,12 @@ class OutputEngine:
             self._outputs[ch].needs_off = True
         return SafeStateResult(ch, "failed", why)
 
+    def _why_unconfirmed(self, ch: str) -> str:
+        if self._outputs[ch].reportable:
+            return ("OFF was sent and it reads OFF, but it read OFF while an ON was on its way too, so that is no "
+                    "proof: look at it, then confirm it is off")
+        return "OFF was sent; this output cannot report itself"
+
     def _confirm_sent_off(self, ch: str) -> bool | None:
         """Read back an OFF that has just gone out; send it once more only if the output still reads ON."""
         o = self._outputs[ch]
@@ -1128,7 +1176,9 @@ class OutputEngine:
         self.link.settle(self.profile.switch_settle_s())
         if not self._read_state(ch):
             with self._lock:
-                if o.uncertain_since is None:
+                if o.contradicted:
+                    return None
+                if not o.on_doubt():
                     o.needs_off, o.responsible = False, None
             return True
         return self._switch(None, ch, False)
@@ -1154,9 +1204,7 @@ class OutputEngine:
             left = since + self.profile.late_command_window_s - self._clock()
             if left > 0:
                 self.link.settle(left)
-            if self._read_state(ch):
-                self._switch(None, ch, False)
-                self._read_state(ch)
+            self._switch(None, ch, False)       # OFF once more, now that no earlier ON can land after it
         with self._lock:
             return o.uncertain_since is None
 
@@ -1167,6 +1215,26 @@ class OutputEngine:
             o = self._outputs[ch]
             lost = self.link.dropped_at if not self.link.is_open and self.link.dropped_at is not None else None
             o.settings_uncertain_since = max(self._clock(), lost or 0.0)
+
+    def _settings_on_their_way(self, ch: str) -> None:
+        """Just before a setting write goes out: on record, so that a restarted service still doubts it."""
+        with self._lock:
+            self._outputs[ch].settings_pending = True
+        try:
+            self._sync_obligations()
+        except BaseException:
+            with self._lock:
+                self._outputs[ch].settings_pending = False      # nothing was sent
+            raise
+
+    def _settings_arrived(self, ch: str) -> None:
+        """The write is done, verified or in doubt (`_doubt_settings`): the record says which."""
+        with self._lock:
+            self._outputs[ch].settings_pending = False
+        try:
+            self._sync_obligations()
+        except Exception as exc:  # noqa: BLE001 - the record is behind: a restart doubts it, which is safe
+            log.warning("%s: could not record that a setting of %s arrived: %s", self.instrument_id, ch, exc)
 
     def _settings_settled(self, ch: str) -> None:
         """Before a setting is changed or the output switched on: raises while an earlier, unverified setting
@@ -1263,9 +1331,26 @@ class OutputEngine:
             raise
 
     def _set(self, job: _Job, name: str, ch: str | None, value: float, *, below_ok: bool = True) -> float:
-        """Write one setting and check its readback: below by up to one step, above by at most half of one."""
+        """Write one setting and check its readback: below by up to one step, above by at most half of one. One
+        that already has the value is not written: its readback could not show that the write took effect, and
+        a late one could undo a later change. For the same reason a write whose readback did not move from what
+        was there before stays in doubt. The write is on record as possibly taking effect before it goes out."""
         p = self.profile
         self._checkpoint(job)
+        key = ch or LOAD_INPUT
+        q = p.setpoint_query(name, ch)
+        with self._lock:
+            doubt = self._outputs[key].settings_uncertain_since is not None
+        current: float | None = None
+        if q is not None and not doubt:
+            try:
+                current = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
+            except ProtocolError as exc:
+                self.link.drop(f"{q!r}: {exc}")
+                raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
+            if abs(current - value) <= _SAME:
+                return current
+        self._settings_on_their_way(key)
         try:
             self.link.write(p.setpoint_write(name, ch, value))
             self.link.settle(p.settle_s(name))
@@ -1282,15 +1367,20 @@ class OutputEngine:
             if value - got > low + 1e-9 or got - value > step / 2 + 1e-9:
                 raise VerificationFailed(f"{self.instrument_id} {ch or ''} {name.removeprefix('set_')} readback "
                                          f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
+            if current is not None and abs(got - current) <= _SAME:
+                self._doubt_settings(key)   # it reads as before: nothing shows that this write took effect
             return got
         except BaseException:
-            self._doubt_settings(ch or LOAD_INPUT)
+            self._doubt_settings(key)
             raise
+        finally:
+            self._settings_arrived(key)
 
     def _write_mode(self, job: _Job, mode: str) -> None:
         """Change a load's mode and check it. Any failure leaves its settings in doubt."""
         p = self.profile
         self._checkpoint(job)
+        self._settings_on_their_way(LOAD_INPUT)
         try:
             self.link.write(p.mode_write(mode))
             self.link.settle(p.settle_s("set_mode"))
@@ -1300,10 +1390,15 @@ class OutputEngine:
         except BaseException:
             self._doubt_settings(LOAD_INPUT)
             raise
+        finally:
+            self._settings_arrived(LOAD_INPUT)
 
     def _live(self, ch: str) -> bool:
         """May it be on? Only the instrument's own OFF says no, or our own OFF where it cannot report one."""
         o = self._outputs[ch]
+        with self._lock:
+            if o.on_doubt():
+                return True                 # an ON may land at any moment, whatever it reads now
         if not o.reportable:
             return o.last_command is not False
         return self._read_state(ch) is not False
@@ -1366,7 +1461,9 @@ class OutputEngine:
         if level is not None:
             _finite(f"{canon} level", level, p.limit(canon, "max"), "")
         state = self._read_state(LOAD_INPUT) if self._outputs[LOAD_INPUT].reportable else None
-        live = on is not False and state is not False
+        with self._lock:
+            doubt = self._outputs[LOAD_INPUT].on_doubt()
+        live = on is not False and (state is not False or doubt)
         was_on = state is True
         changing = mode is not None and canon != now
         if changing and level is None and (live or on):
@@ -1455,7 +1552,7 @@ class OutputEngine:
                     self.link.drop(str(exc))
                     now[ch] = {"on": None, "settings": {}}
             with self._lock:
-                owed = any(o.needs_off for o in self._outputs.values())
+                owed = any(o.needs_off or o.settings_doubt() for o in self._outputs.values())
             changed = not normal or bool(energised_unreportable) or bool(snap.switched_off) or owed or any(
                 now[ch]["on"] != snap.saved[ch]["on"] or self._differs(ch, snap.saved[ch]["settings"],
                                                                      now[ch]["settings"])
@@ -1474,7 +1571,20 @@ class OutputEngine:
                     notes.append(f"{ch} was switched off; it cannot report itself, so it is not switched back on")
             off_done = True
             self._checkpoint(job)
-            # 2: every setting back, and verified
+            # 2: every setting back, and verified. A setting write that may still land is waited out first (all of
+            # it is off by now), then looked at again: what is restored is what is there once nothing can land.
+            for ch in now:
+                o = self._outputs[ch]
+                with self._lock:
+                    since = o.settings_uncertain_since
+                if since is None or ch in failed:
+                    continue
+                left = since + p.late_command_window_s - self._clock()
+                if left > 0:
+                    self.link.settle(left)
+                with self._lock:
+                    o.settings_uncertain_since = None
+                now[ch]["settings"] = self._read_saved(ch)
             for ch in now:
                 saved = snap.saved[ch]["settings"]
                 if ch in failed or not saved:
@@ -1574,7 +1684,13 @@ class OutputEngine:
             now = self._clock()
             for r in records:
                 o = self._outputs[r["channel"]]
+                if r.get("settings_uncertain"):
+                    o.settings_uncertain_since = now    # a setting write may still land: counted from now
+                if r.get("settings_uncertain") and not (r.get("session") or r.get("needs_off")
+                                                         or r.get("uncertain") or r.get("contradicted")):
+                    continue                    # nothing about it may be on: only its settings are in doubt
                 o.responsible, o.needs_off = previous.id, True
+                o.contradicted = bool(r.get("contradicted"))
                 # an ON that was on its way when the service stopped may still land: counted from now
                 if not o.reportable:
                     o.on_sent_at = now
@@ -1583,6 +1699,8 @@ class OutputEngine:
                 channels.append(o.channel)
                 who = r.get("session") or "a program"
                 previous.name = f"{who} (before the service restarted)"
+            if not channels:
+                return
             self._blocked = (f"before the service restarted, {', '.join(channels)} may have been left on; they must "
                              "be confirmed off first")
             job = _Job(OFF, "recover", lambda j: self._run_recover(j, channels), Future(), None)

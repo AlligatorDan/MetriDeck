@@ -80,9 +80,9 @@ def _may_be_on(v: OutputView) -> bool:
 
 
 def _needs_word(v: OutputView) -> bool:
-    """It cannot report itself, OFF was sent, and somebody still answers for it or the OFF is not confirmed (as
-    after a Safe State): a person has to look."""
-    return (not v.reportable and v.last_command is False and not v.uncertain
+    """Only a person can tell (it cannot report itself, or its report contradicted an ON), OFF was sent, and
+    somebody still answers for it or the OFF is not confirmed (as after a Safe State): a person has to look."""
+    return (v.needs_word() and v.last_command is False and not v.uncertain
             and (v.responsible is not None or v.needs_off))
 
 
@@ -129,6 +129,8 @@ class _Output:
             return "UNKNOWN (OFF sent: look at it)" if _needs_word(v) else "UNKNOWN (OFF sent)"
         if v.state != "unknown":
             return v.state.upper()
+        if _needs_word(v):
+            return "UNKNOWN (OFF sent: look at it)"
         return "UNKNOWN (may be ON)" if _may_be_on(v) else "UNKNOWN"
 
     @property
@@ -141,6 +143,9 @@ class _Output:
         if not v.reportable:
             return ("This output cannot report itself: this is the last command sent to it."
                     + (" Look at the instrument, then click Confirm OFF." if _needs_word(v) else ""))
+        if _needs_word(v):
+            return ("It read OFF while an ON was on its way, so its own report is no proof that it is off. Look "
+                    "at the instrument, then click Confirm OFF.")
         if v.state == "unknown":
             return "The instrument has not said what this output is doing. It may be on."
         by = f" Switched on by {_who(v)}." if v.state == "on" and v.responsible else ""
@@ -315,6 +320,7 @@ class ScpiInstrumentPanel(QWidget):
         self._load_readout_label: QLabel | None = None
         self._load_state_label: QLabel | None = None
         self._load_toggle_btn: QPushButton | None = None
+        self._load_confirm_btn: QPushButton | None = None
         self._load_off_btn: QPushButton | None = None
         self._load_edited: set[str] = set()     # "mode", "level": the person's, not the load's own
         self._load_own: tuple[str, float] | None = None     # the load's own, once they have been read
@@ -517,6 +523,8 @@ class ScpiInstrumentPanel(QWidget):
             grid.addWidget(toggle_btn, 1, 5)
             grid.addWidget(off_btn, 1, 6)
             grid.addWidget(read_btn, 1, 7)
+            confirm_btn = self._confirm_button(ch)
+            grid.addWidget(confirm_btn, 1, 8)
 
             self._psu_controls[ch] = {
                 "state": state_label,
@@ -527,6 +535,7 @@ class ScpiInstrumentPanel(QWidget):
                 "toggle": toggle_btn,
                 "off": off_btn,
                 "read": read_btn,
+                "confirm": confirm_btn,
                 "edited": set(),        # "v_spin", "i_spin": the person's, not the supply's own settings
                 "known": False,         # the supply's own have been read
             }
@@ -568,6 +577,16 @@ class ScpiInstrumentPanel(QWidget):
             widget.setVisible(False)
         parent_layout.addLayout(row)
 
+    def _confirm_button(self, ch: str) -> QPushButton:
+        """Shown only when a person's word is needed: OFF was sent, and the instrument cannot confirm it."""
+        confirm = QPushButton("Confirm OFF")
+        confirm.setToolTip("You have looked at the instrument and this output is off.")
+        confirm.setCursor(Qt.PointingHandCursor)
+        confirm.clicked.connect(lambda _=False, c=ch: self.request_confirm_off(c))
+        confirm.setVisible(False)
+        self._pill_buttons.append(confirm)
+        return confirm
+
     def _build_switch_only_card(self, ch: str, parent_layout: QVBoxLayout) -> None:
         card = self._make_card()
         row = QHBoxLayout(card)
@@ -589,12 +608,7 @@ class ScpiInstrumentPanel(QWidget):
             button.setCursor(Qt.PointingHandCursor)
             self._pill_buttons.append(button)
             row.addWidget(button)
-        confirm = QPushButton("Confirm OFF")
-        confirm.setToolTip("You have looked at the instrument and this output is off.")
-        confirm.setCursor(Qt.PointingHandCursor)
-        confirm.clicked.connect(lambda _=False, c=ch: self.request_confirm_off(c))
-        confirm.setVisible(False)
-        self._pill_buttons.append(confirm)
+        confirm = self._confirm_button(ch)
         row.addWidget(confirm)
         self._psu_controls[ch] = {"state": state, "toggle": toggle, "off": off, "confirm": confirm}
         parent_layout.addWidget(card)
@@ -655,6 +669,8 @@ class ScpiInstrumentPanel(QWidget):
         grid.addWidget(self._load_toggle_btn, 1, 5)
         grid.addWidget(self._load_off_btn, 1, 6)
         grid.addWidget(read_btn, 1, 7)
+        self._load_confirm_btn = self._confirm_button(LOAD_INPUT)
+        grid.addWidget(self._load_confirm_btn, 1, 8)
         parent_layout.addWidget(card)
 
         safe_row = QHBoxLayout()
@@ -1096,7 +1112,7 @@ class ScpiInstrumentPanel(QWidget):
             text = switching.get(ch, out.text)
             if ch == LOAD_INPUT and self._load_state_label is not None:
                 label, button, text = self._load_state_label, self._load_toggle_btn, f"INPUT {text}"
-                confirm = None
+                confirm = self._load_confirm_btn
             elif ch in self._psu_controls:
                 ctrl = self._psu_controls[ch]
                 label, button, confirm = ctrl["state"], ctrl["toggle"], ctrl.get("confirm")

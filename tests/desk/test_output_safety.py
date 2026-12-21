@@ -359,14 +359,19 @@ def test_apply_does_not_undo_a_setting_changed_elsewhere_since(qtbot, spd, panel
     assert boxes["v_spin"].value() == 1.8
 
 
-def test_a_value_typed_again_is_chosen_too(qtbot, spd, panel):
+def test_a_value_typed_again_is_chosen_too(qtbot, spd, panel, monkeypatch):
     _read(qtbot, panel)
+    asked = []
+    real = SupplyDriver.apply_output
+    monkeypatch.setattr(SupplyDriver, "apply_output", lambda self, ch, **kw: (asked.append((ch, kw)),
+                                                                            real(self, ch, **kw))[1])
     boxes = panel._psu_controls["CH1"]
     for box in ("v_spin", "i_spin"):
         boxes[box].lineEdit().textEdited.emit(boxes[box].text())
     boxes["apply"].click()
     _settled(qtbot, panel)
-    assert sorted(spd.settings_sent()) == ["CH1:CURRent 1.0000", "CH1:VOLTage 5.0000"]
+    assert [(ch, kw["volts"], kw["amps"]) for ch, kw in asked] == [("CH1", 5.0, 1.0)]
+    assert spd.settings_sent() == [], "the supply has these values already: nothing is written again"
 
 
 def test_apply_on_a_live_output_lowers_before_it_raises(qtbot, spd, panel):
@@ -845,3 +850,21 @@ def test_safe_state_runs_on_threads_of_its_own(qtbot, spd, panel, monkeypatch):
     qtbot.waitUntil(lambda: not spd.on("CH1"), timeout=5000)
     _settled(qtbot, panel)
     assert started
+
+
+def test_an_output_whose_report_contradicted_its_on_is_confirmed_off_by_a_person(qtbot, spd, panel):
+    """Second review, C6: it read OFF after ON went out, so its OFF after a Safe State is no proof."""
+    _read(qtbot, panel)
+    spd.sim.delay("OUTPut CH1,ON")                      # it does not go on (yet): it reads OFF
+    panel.request_psu_output("CH1", True)
+    _settled(qtbot, panel)
+    panel.safe_state_button.click()
+    _settled(qtbot, panel)
+    assert not spd.on("CH1")
+    assert "CH1" in panel.outputs_to_confirm()
+    assert _state(panel, "CH1") == "UNKNOWN (OFF sent: look at it)"
+    assert panel._psu_controls["CH1"]["confirm"].isVisibleTo(panel)
+    panel._psu_controls["CH1"]["confirm"].click()
+    _settled(qtbot, panel)
+    assert "CH1" not in panel.outputs_to_confirm()
+    assert not panel._psu_controls["CH1"]["confirm"].isVisibleTo(panel)

@@ -1338,7 +1338,7 @@ def _outputs_notes(engine: dict) -> list[str]:
         name, by = o.get("channel", "?"), f" by {o['responsible']}" if o.get("responsible") else ""
         if o.get("state") == "on":
             notes.append(f"{name} ON{by}")
-        elif not o.get("reportable", True) and o.get("last_command") is False and not o.get("uncertain") and (
+        elif (not o.get("reportable", True) or o.get("contradicted")) and o.get("last_command") is False and not o.get("uncertain") and (
                 o.get("responsible") or o.get("needs_off")):
             notes.append(f"{name} OFF sent, not confirmed: `confirm-off` once you have looked")
         elif o.get("state") == "unknown" and (o.get("last_command") or o.get("needs_off") or o.get("uncertain")):
