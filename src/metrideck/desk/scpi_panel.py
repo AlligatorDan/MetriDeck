@@ -903,7 +903,7 @@ class ScpiInstrumentPanel(QWidget):
                         self._let_others_in(drv)
                     self._look(drv)
                 elif drv is None and not skipped:
-                    self._mark_stale()
+                    self._could_not_look()
                 self._close_if_done_locked(switching_off)
 
     def _can_look_without_starting(self) -> bool:
@@ -945,11 +945,18 @@ class ScpiInstrumentPanel(QWidget):
         if drv.link_lost or view is None:
             with self._adopt_lock:
                 self._tracker.look_failed()
-            if drv.link_lost:
-                self._mark_stale()
+                if drv.link_lost:
+                    self._mark_stale_locked()
             return
         self._sessions = self._sessions | {drv.session}
         self._adopt(view, covered)
+
+    def _could_not_look(self) -> None:
+        """Not even a connection: a look that failed too (`EngineTracker.look_failed`), so it is not tried again until
+        there is news or a click, and what is shown may be anything now."""
+        with self._adopt_lock:
+            self._tracker.look_failed()
+            self._mark_stale_locked()
 
     @property
     def _own_view(self) -> EngineStatus | None:
@@ -961,7 +968,7 @@ class ScpiInstrumentPanel(QWidget):
         another engine published after it started (then what is shown is stale, and the panel looks again)."""
         with self._adopt_lock:
             if not self._tracker.looked(view, covered):
-                self._mark_stale()
+                self._mark_stale_locked()
                 return False
             return self._show_locked(view)
 
@@ -979,8 +986,8 @@ class ScpiInstrumentPanel(QWidget):
         self._status = view
         return True
 
-    def _mark_stale(self) -> None:
-        """No connection: nothing is known any more, but what was is kept for whoever has to decide."""
+    def _mark_stale_locked(self) -> None:
+        """(under `_adopt_lock`) Nothing is known any more, but what was is kept for whoever has to decide."""
         self._outputs = {ch: dataclasses.replace(out, stale=True) for ch, out in self._outputs.items()}
 
     def _close_if_done_locked(self, switching_off: bool) -> None:
@@ -1064,7 +1071,7 @@ class ScpiInstrumentPanel(QWidget):
                 drv = self._ensure_driver_locked(allow_closed=True)
                 return self._safe_state_on(drv)
             except Exception as exc:  # noqa: BLE001 - not even connected: nobody knows what the outputs are doing
-                self._mark_stale()
+                self._could_not_look()
                 return [], str(exc) or type(exc).__name__, ""
             finally:
                 self._close_if_done_locked(True)
@@ -1963,7 +1970,8 @@ class ScpiInstrumentPanel(QWidget):
             error = error or (getattr(result, "error", None) or "")      # the instrument did not answer
             self._unassessed = bool(error)
             if error:
-                self._mark_stale()          # what was seen before may have changed: unknown until looked at again
+                with self._adopt_lock:      # what was seen before may have changed: unknown until looked at again
+                    self._mark_stale_locked()
                 self.message.emit(f"{self._display_name}: could not look at it: {error}")
             self._paint_outputs()
 
@@ -2046,7 +2054,7 @@ class ScpiInstrumentPanel(QWidget):
             if verdict == "show":
                 self._show_locked(public)       # what another program did, too
             elif verdict == "doubt":
-                self._mark_stale()
+                self._mark_stale_locked()
         if verdict == "doubt" and not self._tracker.looking and not self._closed:
             self._look_for_conflict()
 

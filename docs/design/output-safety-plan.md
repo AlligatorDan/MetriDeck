@@ -629,3 +629,7 @@ would have missed; planning it also found one of its own (W1). Steps, each commi
   that way is in its report if it is not confirmed, failed or only a person's to confirm, and so is an output it
   leaves to a Safe State under way (`_off_where_still_mine`).
   Tests: `tests/outputs/test_one_outcome.py`, `tests/service/test_one_end.py`; sixteen mutations, each noticed.
+- Step 4 (the panel; V4): a look for which there was not even a connection is a failed look (`_could_not_look`), for
+  an ordinary request and for a Safe State from the queue: the panel used to try again at once, over and over. It
+  now shows UNKNOWN and tries again at the next view published or the next click. What is shown is marked stale under
+  the lock it is replaced under (`_mark_stale_locked`), everywhere.

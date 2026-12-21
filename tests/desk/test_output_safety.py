@@ -2160,3 +2160,71 @@ def test_an_engine_that_published_after_a_look_saw_another_is_looked_at(qtbot, s
         b.engine.close()
         if c is not None:
             c.engine.close()
+
+
+def _two_engines_published(spd, panel, monkeypatch, *, live: bool = True):
+    """Before the panel has looked: a view of an engine of before, and one of the service's engine now."""
+    old = _published(spd)
+    now = Instrument(monkeypatch, "siglent-spd3303x")
+    if live:
+        now.script(keep=True).set_output("CH1", True)
+    return old, now
+
+
+@pytest.mark.parametrize("how", ["publications", "safe state", "off"])
+def test_a_conflict_the_panel_cannot_connect_for_is_tried_once_until_there_is_news(qtbot, spd, panel, monkeypatch, how):
+    """V4: not even a connection: that is a failed look too. It is not tried over and over, what is shown stays
+    unknown, and the next view published looks again."""
+    old, now = _two_engines_published(spd, panel, monkeypatch)
+    tries, real = [], now._open
+
+    def opening(*a, **kw):
+        tries.append(1)
+        return real(*a, **kw)
+    monkeypatch.setattr(REGISTRY, "open_driver", opening)
+    now.cannot_open = RuntimeError("service unavailable")
+    try:
+        panel.set_status(old, os.getpid())
+        if how == "publications":
+            panel.set_status(_published(now), os.getpid())
+        else:
+            panel._tracker.published(now.engine.incarnation, 0)     # the conflict, and a click before the panel looks
+            panel.request_safe_state() if how == "safe state" else panel.request_psu_output("CH1", False)
+        qtbot.waitUntil(lambda: bool(tries), timeout=2000)
+        qtbot.wait(300)
+        assert len(tries) == 1 and not panel._busy, (len(tries), panel.heard)
+        assert not panel._tracker.looking and _state(panel) == "UNKNOWN", _state(panel)
+        now.cannot_open = None
+        panel.set_status(_published(now), os.getpid())
+        _settled(qtbot, panel)
+        assert len(tries) == 2 and _state(panel) == "ON", (len(tries), _state(panel), panel.heard)
+    finally:
+        panel.shutdown()
+        now.engine.close()
+
+
+@pytest.mark.parametrize("how", ["link lost", "cannot open", "safe state", "assess"])
+def test_what_is_shown_goes_stale_in_the_order_of_the_views(qtbot, spd, panel, monkeypatch, how):
+    """Marking what is shown stale replaces it, like showing a view does: both under the one lock, or a view that
+    arrives in between is lost."""
+    _read(qtbot, panel)
+    held: list[bool] = []
+    real = panel._mark_stale_locked
+
+    def mark() -> None:
+        held.append(panel._adopt_lock.locked())
+        real()
+    monkeypatch.setattr(panel, "_mark_stale_locked", mark)
+    if how == "link lost":
+        spd.cut = True
+        panel.request_psu_read("CH1")
+    elif how == "assess":
+        spd.sim.reply("SYSTem:STATus?", "ERR -113", count=9)
+        panel.assess()
+    else:
+        with panel._driver_lock:
+            panel._close_driver_locked()
+        spd.cannot_open = RuntimeError("service unavailable")
+        panel.request_safe_state() if how == "safe state" else panel.request_psu_read("CH1")
+    _settled(qtbot, panel)
+    assert held and all(held), held
