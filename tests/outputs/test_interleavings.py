@@ -34,17 +34,16 @@ EVENTS = ("clean-end", "abnormal-end", "keep-end", "timeout", "timeout+clean-end
           "b-off")
 _WAIT = 1.0         # how long a point waits for its event (one that waits for the record goes on after it)
 
-# cases that fail before round 10's steps 4 and 5; each step takes its own out (strict: one that passes fails)
+# cases that fail before round 10's step 5, which takes them out (strict: one that passes fails). Step 4 took
+# out U5 (a change admitted before an OFF was owed is checked against it before it is written).
 _U3 = "U3: a caller that stopped waiting after its ON succeeded inside is not counted as told or untold"
 _U4 = "U4: an end admitted after the job's result was made undoes an ON its program was told of"
-_U5 = "U5: a change admitted before the OFF was owed is not checked against it before it is written"
 KNOWN: dict[tuple[str, str, bool], str] = {
     **{(point, event, ignored): _U3 for point in ("result-made", "recorded")
        for event in ("timeout", "timeout+clean-end") for ignored in (False, True)},
     ("result-made", "clean-end", False): _U4,
     ("result-made", "keep-end", False): _U4,
     ("result-made", "b-takes-over", False): _U4,
-    ("result-made", "b-takes-over", True): _U5,
 }
 
 
@@ -225,17 +224,6 @@ def test_an_on_against_what_can_happen_while_it_is_under_way(point, event, ignor
 
 
 # ---- the same rules, for what a session answers for besides one ON ---------------------------------------------
-KNOWN_TARGETED: dict[str, str] = {
-    "u10": "U10: a block's cleanup finds what it switched on by session, not by which ON it was",
-    "u6": "U6: a program whose last output a person confirmed off is not forgotten",
-}
-
-
-def _known(name: str):
-    return pytest.mark.xfail(strict=True, reason=KNOWN_TARGETED[name]) if name in KNOWN_TARGETED else (lambda f: f)
-
-
-@_known("u10")
 def test_a_stale_blocks_cleanup_does_not_switch_off_a_later_on_of_the_same_program():
     """U10: A switches CH1 on in a block; B's OFF of CH2 makes it stale. Before its cleanup goes out, A switches
     CH1 off (confirmed) and on again: that later ON is not the block's, and stays on."""
@@ -262,7 +250,44 @@ def test_a_stale_blocks_cleanup_does_not_switch_off_a_later_on_of_the_same_progr
         e.close()
 
 
-@_known("u6")
+def test_a_stale_blocks_cleanup_still_switches_off_its_own_on_sent_again():
+    """The other side of U10: an ON sent again to an output the block switched on, which already reads ON, is
+    still the block's ON: its cleanup switches it off."""
+    b = Bench()
+    e = b.engine
+    a, other = b.session("A"), b.session("B")
+    try:
+        h = e.begin_preserve(a, b.auth(a))
+        b.on(a)
+        b.on(a)                             # already on: nothing is sent
+        assert b.writes("OUTPut CH1,ON") == 1
+        e.apply(other, None, "CH2", on=False)
+        assert e.finish_preserve(a, h, normal=True).errors
+        assert b.sim.on_history("CH1") == [True, False]
+    finally:
+        e.close()
+
+
+def test_a_stale_blocks_cleanup_sends_again_an_off_its_program_sent_in_it_that_did_not_take():
+    """CH1 was on before the block; A switches it off in the block and the OFF does not take. The block's cleanup
+    is about that ON (the one A answered for when it switched it off), so it sends the OFF again."""
+    b = Bench()
+    e = b.engine
+    a, other = b.session("A"), b.session("B")
+    try:
+        b.on(a)
+        h = e.begin_preserve(a, b.auth(a))
+        b.sim.ignore("OUTPut CH1,OFF", 2)
+        with pytest.raises(Exception, match="OFF was sent"):
+            e.apply(a, None, "CH1", on=False)
+        assert b.sim.is_on("CH1")
+        e.apply(other, None, "CH2", on=False)
+        assert e.finish_preserve(a, h, normal=True).errors
+        assert not b.sim.is_on("CH1")
+    finally:
+        e.close()
+
+
 def test_programs_that_ended_are_forgotten_once_a_person_confirmed_their_output_off():
     """U6: five programs each switch CH3 (which cannot report itself) on and end abnormally; B confirms it off
     each time. None of them is kept."""

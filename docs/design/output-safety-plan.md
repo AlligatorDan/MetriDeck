@@ -545,3 +545,13 @@ those causes, one step at a time, each committed green:
   later ON (U10), programs whose output a person confirmed off (U6), and a restoration racing a clean end. At
   this step 14 cases fail (U3, U4, U5, U6, U10) and are marked expected to fail, strictly: steps 4 and 5 remove
   the marks as they fix them.
+- Step 4 (one ledger, one rule, one place to forget): who answers for an output is an activation, one ON of
+  it (`_Activation(gen, owner)`), and an owed OFF one demand (`_OffDemand(gen, demander)`); `responsible`,
+  `needs_off` and `off_owed_to` are read from them, and only the engine's helpers change them (`_activate`,
+  `_owe_off`, `_discharge_locked`). A `preserved()` block records the activation of each ON it made (and of the
+  ON each explicit OFF in it was about), so a stale block's cleanup switches off that very ON and not a later one
+  of its program (U10); an ON sent again to an output that already reads ON stays the ON it was. Admission and
+  each write that is not an OFF are decided by one rule (`_gate_locked`; at the write `_may_send`), so a change
+  admitted before an OFF was owed (an ended program's cleanup) is refused at its write (U5). Ended programs are
+  forgotten in one place (`_reap_sessions_locked`, at every record), once they answer for nothing and no job of
+  theirs runs; the programs from before a restart with them, which opens what that blocked (U6).
