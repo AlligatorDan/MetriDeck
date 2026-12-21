@@ -832,7 +832,7 @@ def test_a_change_whose_program_stopped_waiting_does_not_go_out(rig):
         assert isinstance(_caught(lambda: a.apply("CH1", on=True)), DsoError)
         gate.set()
         t.join(5)
-        wait_until(lambda: a.session not in rig.slot.engine._sessions, timeout=5)
+        b.status()   # queued after A's change: once it is answered, A's change has been dealt with
         assert rig.sim.on_history("CH1") == []
     finally:
         gate.set()
@@ -916,7 +916,7 @@ def test_an_off_goes_out_whatever_its_time_fields_say(rig, fields):
         c.apply("CH1", on=True)
         _caught(lambda: c._remote._request({"op": "out_apply", "channel": "CH1", "on": False, **fields},
                                            waits=True))
-        assert not rig.sim.is_on("CH1")
+        wait_until(lambda: not rig.sim.is_on("CH1"))   # one whose time has passed is sent, not waited for
     finally:
         c.close()
 

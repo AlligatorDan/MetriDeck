@@ -356,3 +356,18 @@ block between it and the write.
   in a publication makes it look first. A Safe State's record error travels with its own completion and is
   said also when an OFF failed. A look that fails before closing marks every output stale (UNKNOWN). (H5, the
   rearm, is in batch 1.) Tests: the review 4 tests in `tests/desk/test_output_safety.py`.
+
+## Fifth review (Astra, 2026-12-21, on 9aabe75): NO-GO, fixed in three batches
+
+- Batch 1 (engine): the last check moved into the link. `ProtectedLink.write(cmd, before=...)` paces first, then
+  calls `before()` (`OutputEngine._last_check`, which is `_may_send` under the engine lock), then writes: the
+  pacing sleep no longer comes between the check and the write. A refusal (`_NotSent`) sends nothing, leaves the
+  link as it is, and undoes the ON reservation (`_unreserve`) or the pending setting without putting it in doubt.
+  A rearm is now decided in memory first and then written, under `_persist_lock`, with no other write in between;
+  until the write is done it shows latched and admits nothing (`_rearm_unwritten`), and if the write fails it is
+  latched again. So a rearm never writes "enabled" after a Safe State has won: a Safe State that comes while it
+  is written comes after it, latches again, and says so if its own record cannot be written. What is said of an
+  OFF (a refused setting with it, a restoration) is what is known of it (`off_outcome`): "switched off" only where
+  the instrument confirmed it. A verified setting or mode updates the readings the next view shows, and makes the
+  earlier measurements unknown; settings in doubt make the readings unknown. Tests:
+  `tests/outputs/test_last_moment.py`.

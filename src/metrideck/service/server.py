@@ -23,7 +23,7 @@ import socket
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from ..errors import DsoError, ScopeNotFound, ScopeTimeout, StaleDecision
 from ..instruments.fluke.codec import parse_setup
@@ -1523,7 +1523,7 @@ class ScopeService:
         result = engine.apply(conn.out_session, auth, str(h.get("channel", "")), volts=volts, amps=amps, on=on,
                               op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True,
                               timeout=timeout, deadline=deadline)
-        self._then_refuse(refused)
+        self._then_refuse(refused, result)
         return {"ok": True, "result": to_wire(result)}, b""
 
     @staticmethod
@@ -1546,11 +1546,15 @@ class ScopeService:
         return self._left(deadline, what)
 
     @staticmethod
-    def _then_refuse(refused: Exception | None) -> None:
+    def _then_refuse(refused: Exception | None, result: Any) -> None:
+        """The refusal, once the OFF is done, saying what is known of that OFF."""
+        from ..outputs.engine import off_outcome
+
         if refused is None:
             return
         cls = ValueError if isinstance(refused, ValueError) else DsoError
-        raise cls(f"{refused} (it was switched off; nothing else was changed)") from refused
+        raise cls(f"{refused} ({off_outcome(getattr(result, 'output', None))}; nothing else was changed)") \
+            from refused
 
     def _op_out_apply_load(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
@@ -1570,7 +1574,7 @@ class ScopeService:
         result = engine.apply_load(conn.out_session, auth, mode=mode, level=level, on=on, expected_mode=expected,
                                    op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True,
                                    timeout=timeout, deadline=deadline)
-        self._then_refuse(refused)
+        self._then_refuse(refused, result)
         return {"ok": True, "result": to_wire(result)}, b""
 
     def _op_out_safe_state(self, conn: _Conn, h: dict, payload: bytes):

@@ -283,6 +283,17 @@ class _GiveWay(Exception):
     """A status read stops for a Safe State that is waiting."""
 
 
+class _NotSent(Interrupted):
+    """The last check refused a write: it was not sent."""
+
+
+def off_outcome(output: "OutputView | None") -> str:
+    """What is known of an OFF, in words: switched off only where the instrument confirmed it."""
+    if output is not None and output.state == "off" and not output.needs_off:
+        return "it was switched off"
+    return "OFF was sent, but it is not confirmed off: it may still be ON"
+
+
 def _finite(name: str, value: float, maximum: float, unit: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a number, not {value!r}")
@@ -330,7 +341,7 @@ class OutputEngine:
         self._persist_lock = threading.RLock()  # one write at a time; taken before `_lock`, never inside it
         self._sent_latch: Any = _UNSENT
         self._record_failed: str | None = None  # the last write failed: nothing more is admitted until one works
-        self._rearming: int | None = None       # (under `_persist_lock`) a rearm of this revision is being written
+        self._rearm_unwritten = False           # (under `_persist_lock`) enabled again, not yet on record
         self._lock = threading.RLock()
         self._ids = itertools.count(1)
         self._seq = itertools.count()
@@ -436,7 +447,8 @@ class OutputEngine:
             controller = self._controller
             return EngineStatus(
                 instrument=self.instrument_id, incarnation=self.incarnation, epoch=self._epoch,
-                latched=self._latched, stop_revision=self._stop_rev, pending_stops=self._pending_stops,
+                latched=self._latched or self._rearm_unwritten, stop_revision=self._stop_rev,
+                pending_stops=self._pending_stops,
                 controller=controller,
                 controller_name=None if controller is None else self._sessions[controller].name,
                 outputs=outputs, link_open=open_, link_generation=gen, identity=self.link.identity,
@@ -540,7 +552,7 @@ class OutputEngine:
         s = self._session(session)
         if self._pending_stops:
             raise SafeStateLatched(f"{self.instrument_id}: a Safe State is under way", revision=self._stop_rev)
-        if self._latched:
+        if self._latched or self._rearm_unwritten:
             by = self._last_stop.by if self._last_stop else "somebody"
             raise SafeStateLatched(f"{self.instrument_id}: {by} did a Safe State; it must be enabled again "
                                    "deliberately before anything is switched on or changed",
@@ -767,7 +779,8 @@ class OutputEngine:
             if exc is not None:
                 out.set_exception(exc)
                 return
-            err = type(refused)(f"{refused} (it was switched off; nothing else was changed)")
+            err = type(refused)(f"{refused} ({off_outcome(getattr(f.result(), 'output', None))}; nothing else was "
+                                "changed)")
             err.__cause__ = refused
             out.set_exception(err)
         future.add_done_callback(done)
@@ -835,7 +848,7 @@ class OutputEngine:
         if self._pending_stops:
             by = self._last_change.removesuffix(" asked for a Safe State")
             return {"revision": self._stop_rev + self._pending_stops, "pending": True, "by": by, "at": time.time()}
-        if self._latched and self._rearming != self._stop_rev:
+        if self._latched:
             stop = self._last_stop
             return {"revision": self._stop_rev, "pending": False, "by": stop.by if stop else "somebody",
                     "at": stop.at if stop else time.time()}
@@ -891,31 +904,33 @@ class OutputEngine:
         self._publish()
 
     def rearm(self, session: str, revision: int) -> Auth:
-        """Enable the instrument again after the Safe State `revision`, which the caller has seen. Written down
-        first, with no other write between that and the decision in memory, which then follows whatever else
-        happened meanwhile: the record and the memory always agree, and nothing has to be written again to make
-        them. Until it is decided, it stays latched (so nothing goes on); a Safe State that came meanwhile wins."""
+        """Enable the instrument again after the Safe State `revision`, which the caller has seen. Decided first
+        (a Safe State after that comes after it), then written down, with no other write in between; until it is
+        written it still shows latched and admits nothing. If it cannot be written it is latched again, as the
+        record still says: the record and the memory agree without anything written to repair them."""
         with self._persist_lock:
             with self._lock:
-                self._session(session)
+                s = self._session(session)
                 self._rearmable(revision)
-                self._rearming = revision       # what is written now says: enabled again
+                self._latched = False
+                self._rearm_unwritten = True
+                s.ended_why = None
+                self._invalidate(f"{s.name} enabled it again")
+                auth = Auth(session, self._epoch)
             try:
                 self._sync_obligations()
-            except Exception as exc:  # noqa: BLE001 - nothing was written: it is still latched on record
+            except Exception as exc:  # noqa: BLE001 - nothing was written: latched, as on record
                 with self._lock:
-                    self._rearming = None
+                    self._rearm_unwritten = False
+                    if not self._latched:
+                        self._latched = True
+                        why = f"the rearm by {s.name} could not be written down"
+                        self._invalidate(why)
+                        self._revoke(why)
                 raise DsoError(f"{self.instrument_id}: could not record that it was enabled again ({exc}), so it "
                                "stays as it is after the Safe State") from exc
             with self._lock:
-                self._rearming = None
-                self._rearmable(revision)       # a Safe State meanwhile: its own record follows this one
-                self._latched = False
-                s = self._sessions.get(session)     # it may have ended meanwhile: enabled all the same, as written
-                if s is not None and s.alive:
-                    s.ended_why = None
-                self._invalidate(f"{s.name if s is not None else session} enabled it again")
-                auth = Auth(session, self._epoch)
+                self._rearm_unwritten = False
         self._publish()
         return auth
 
@@ -1196,20 +1211,41 @@ class OutputEngine:
     def _may_send(self, job: _Job, what: str) -> None:
         """Under the lock, right before a write that is not an OFF, with nothing that can block between this and
         the write: is it still wanted (its caller waits, its time has not run out), and still allowed (nothing
-        changed since it was decided, its program is still in control)? Then it goes out."""
+        changed since it was decided, its program is still in control)? Then it goes out. Raises `_NotSent`."""
         if job.abandoned:
-            raise Interrupted(f"{self.instrument_id}: {what} was not sent: whoever asked for it stopped waiting")
+            raise _NotSent(f"{self.instrument_id}: {what} was not sent: whoever asked for it stopped waiting")
         if job.deadline is not None and time.perf_counter() >= job.deadline:
-            raise Interrupted(f"{self.instrument_id}: {what} was not sent: its time ran out")
+            raise _NotSent(f"{self.instrument_id}: {what} was not sent: its time ran out")
         if job.auth is None or job.auth.epoch != self._epoch or self._controller != job.session:
-            raise Interrupted(f"{self.instrument_id}: {what} was not sent, {self._last_change}")
+            raise _NotSent(f"{self.instrument_id}: {what} was not sent, {self._last_change}")
         job.sent = True
 
-    def _reserve_on(self, job: _Job, ch: str) -> tuple[float | None, bool]:
+    def _last_check(self, job: _Job, what: str) -> Callable[[], None]:
+        """`_may_send`, for the link to make after its pacing, immediately before the write
+        (`ProtectedLink.write(before=...)`): nothing can come between it and the write."""
+        def check() -> None:
+            with self._lock:
+                self._may_send(job, what)
+        return check
+
+    def _unreserve(self, job: _Job, o: _Output, before: tuple) -> None:
+        """An ON that was reserved (`_reserve_on`) was not sent: as it was, and on record as such."""
+        with self._lock:
+            o.on_pending = False
+            if o.responsible == job.session:
+                o.responsible = before[0]
+            if o.state is None:
+                o.state = before[1]
+            if o.last_command is None:
+                o.last_command = before[2]
+        self._record_quietly()
+
+    def _reserve_on(self, job: _Job, ch: str) -> tuple[float | None, bool, tuple]:
         """Just before ON goes out: still authorized, with no setting in doubt? Then the session answers for it,
         and it counts as possibly on (pending, and on record as such) until a read after it went out shows that
-        it landed. Then a last look (an output that already reads ON is not sent ON), and the last check. Returns
-        the doubt that was there before, if any, and whether it already reads ON."""
+        it landed. Then a last look (an output that already reads ON is not sent ON). Returns the doubt that was
+        there before, if any, whether it already reads ON, and what to put back if it is not sent after all (the
+        last check is the link's, right before the write)."""
         self._settings_settled(ch)
         with self._lock:
             if job.auth is None or job.auth.epoch != self._epoch or self._controller != job.session:
@@ -1228,24 +1264,14 @@ class OutputEngine:
             self._sync_obligations()            # before the ON can arrive: recovery depends on it
             if o.reportable:
                 already = self._read_state(ch)
-            with self._lock:                    # anything may have happened while it was written, or read
-                if already:
+            if already:
+                with self._lock:
                     self._checkpoint_locked(job)
                     o.on_pending, o.last_command = False, True
-                else:
-                    self._may_send(job, f"ON to {ch}")
         except BaseException:
-            with self._lock:
-                o.on_pending = False            # nothing was sent
-                if o.responsible == job.session:
-                    o.responsible = before[0]
-                if o.state is None:
-                    o.state = before[1]
-                if o.last_command is None:
-                    o.last_command = before[2]
-            self._record_quietly()
+            self._unreserve(job, o, before)     # nothing was sent
             raise
-        return prior, already
+        return prior, already, before
 
     def _obligations_locked(self) -> list[dict]:
         out = []
@@ -1269,7 +1295,7 @@ class OutputEngine:
         window = self.profile.late_command_window_s
         if on:
             assert job is not None
-            prior, already = self._reserve_on(job, ch)
+            prior, already, reserved = self._reserve_on(job, ch)
             if already:
                 return True
         else:
@@ -1280,7 +1306,10 @@ class OutputEngine:
         sent_at: float | None = None
         try:
             try:
-                self.link.write(cmd)
+                self.link.write(cmd, before=self._last_check(job, f"ON to {ch}") if on else None)
+            except _NotSent:
+                self._unreserve(job, o, reserved)
+                raise
             except BaseException:
                 if on:
                     with self._lock:            # it may have gone out: from now on, it may land
@@ -1461,21 +1490,34 @@ class OutputEngine:
 
     # ---- settings that may still take effect ----------------------------------------------------------
     def _doubt_settings(self, ch: str) -> None:
-        """A setting write went out (or may have) and was not verified: it may still take effect later."""
+        """A setting write went out (or may have) and was not verified: it may still take effect later. What was
+        read of its settings is no longer known."""
         with self._lock:
             o = self._outputs[ch]
             lost = self.link.dropped_at if not self.link.is_open and self.link.dropped_at is not None else None
             o.settings_uncertain_since = max(self._clock(), lost or 0.0)
+            o.readings = {k: None for k in o.readings}
 
-    def _settings_on_their_way(self, job: _Job, ch: str, what: str) -> None:
-        """Just before a setting write goes out: on record, so that a restarted service still doubts it, and then
-        the last check (`_may_send`)."""
+    def _note_setting(self, ch: str, name: str, value: Any) -> None:
+        """A verified setting: what the next view shows. What was measured before it is not this moment's."""
+        with self._lock:
+            o = self._outputs[ch]
+            r = {**o.readings, "v_meas": None, "i_meas": None, "p_meas": None}
+            if name == "set_mode":
+                r["mode"], r["level"] = value, None
+            elif ch == LOAD_INPUT:
+                r["level"] = value
+            else:
+                r[{"set_voltage": "v_set", "set_current": "i_set"}[name]] = value
+            o.readings = r
+
+    def _settings_on_their_way(self, ch: str) -> None:
+        """Just before a setting write goes out: on record, so that a restarted service still doubts it. (The
+        last check is the link's, right before the write.)"""
         with self._lock:
             self._outputs[ch].settings_pending = True
         try:
             self._sync_obligations()
-            with self._lock:
-                self._may_send(job, what)
         except BaseException:
             with self._lock:
                 self._outputs[ch].settings_pending = False      # nothing was sent
@@ -1605,9 +1647,10 @@ class OutputEngine:
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
             if abs(current - value) <= _SAME:
                 return current
-        self._settings_on_their_way(job, key, f"{ch + ' ' if ch else ''}{name.removeprefix('set_')} {value:g}")
+        self._settings_on_their_way(key)
         try:
-            self.link.write(p.setpoint_write(name, ch, value))
+            self.link.write(p.setpoint_write(name, ch, value), before=self._last_check(
+                job, f"{ch + ' ' if ch else ''}{name.removeprefix('set_')} {value:g}"))
             self.link.settle(p.settle_s(name))
             q = p.setpoint_query(name, ch)
             if q is None:
@@ -1625,7 +1668,11 @@ class OutputEngine:
                                          f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
             if current is not None and abs(got - current) <= _SAME:
                 self._doubt_settings(key)   # it reads as before: nothing shows that this write took effect
+            else:
+                self._note_setting(key, name, got)
             return got
+        except _NotSent:
+            raise                           # nothing went out
         except BaseException:
             self._doubt_settings(key)
             raise
@@ -1640,13 +1687,16 @@ class OutputEngine:
         self._checkpoint(job)
         if (now or self._read_mode()) == mode:
             return
-        self._settings_on_their_way(job, LOAD_INPUT, f"mode {mode}")
+        self._settings_on_their_way(LOAD_INPUT)
         try:
-            self.link.write(p.mode_write(mode))
+            self.link.write(p.mode_write(mode), before=self._last_check(job, f"mode {mode}"))
             self.link.settle(p.settle_s("set_mode"))
             got = self._read_mode()
             if got != mode:
                 raise VerificationFailed(f"{self.instrument_id} mode readback mismatch: asked {mode}, got {got}")
+            self._note_setting(LOAD_INPUT, "set_mode", mode)
+        except _NotSent:
+            raise
         except BaseException:
             self._doubt_settings(LOAD_INPUT)
             raise
@@ -1844,7 +1894,8 @@ class OutputEngine:
                     errors.append(f"{ch} may still be ON: OFF was sent, but it is not proven off ({result.detail}); "
                                   "its settings were left as they are, and it is not switched back on")
                 elif result.outcome == "unconfirmed":
-                    notes.append(f"{ch} was switched off; it cannot report itself, so it is not switched back on")
+                    notes.append(f"OFF was sent to {ch}, which cannot report itself, so it may still be ON: look at it, "
+                                 "then confirm it is off. It is not switched back on")
             off_done = True
             self._checkpoint(job)
             # 2: every setting back, and verified. A setting write that may still land is waited out first (all of

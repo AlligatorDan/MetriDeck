@@ -279,7 +279,7 @@ def test_a_rearm_whose_session_ended_meanwhile_is_on_record_as_it_is_in_memory(b
     gate.set()
     t.join(5)
     t2.join(5)
-    assert bench.engine._rearming is None
+    assert not bench.engine._rearm_unwritten
     assert bench.engine.view().latched is (disk[-1].get("latched") is not False)
 
 
