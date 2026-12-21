@@ -84,7 +84,11 @@ def instrument_view(public: dict | None, me_pid: int) -> StatusView:
         # another gui holds it between two of its own actions: our next one only queues behind it
         usable = holder.get("kind") == "gui"
         return StatusView("amber", text, holder, usable, None if usable else f"waiting for {name}", None)
-    controller = public.get("controller")
+    outputs = public.get("outputs") if isinstance(public.get("outputs"), dict) else {}
+    controller = None
+    if outputs.get("controller") is not None:      # a supply or load: its output engine's controller
+        controller = {"name": outputs.get("controller_name") or "?", "pid": outputs.get("controller_pid") or "?",
+                      "session": outputs["controller"]}
     if controller is not None and controller.get("pid") != me_pid:
         return StatusView("amber", f"Controlled by {controller.get('name', '?')} (PID {controller.get('pid', '?')})",
                           None, True, None, None, controller)

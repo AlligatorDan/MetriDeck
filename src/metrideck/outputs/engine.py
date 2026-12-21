@@ -80,6 +80,8 @@ class OutputView:
     p_meas: float | None = None
     mode: str | None = None
     level: float | None = None
+    responsible_session: str | None = None      # the session id behind `responsible`, to tell one's own
+    responsible_pid: int = 0
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,7 @@ class EngineStatus:
     error: str | None = None
     last_stop: StopResult | None = None
     blocked: str | None = None
+    controller_pid: int = 0
 
     def output(self, channel: str) -> OutputView:
         for o in self.outputs:
@@ -313,17 +316,18 @@ class OutputEngine:
                 controller_name=None if controller is None else self._sessions[controller].name,
                 outputs=outputs, link_open=open_, link_generation=gen, identity=self.link.identity,
                 error=error if error is not None else self._error, last_stop=self._last_stop,
-                blocked=self._blocked)
+                blocked=self._blocked, controller_pid=0 if controller is None else self._sessions[controller].pid)
 
     def _output_view(self, o: _Output, gen: int, open_: bool) -> OutputView:
         fresh = o.state is not None and open_ and o.evidence_gen == gen
         uncertain = o.uncertain_since is not None
         state = "unknown" if not fresh or (uncertain and o.state is False) else ("on" if o.state else "off")
-        responsible = None if o.responsible is None else self._sessions[o.responsible].name
+        who = None if o.responsible is None else self._sessions[o.responsible]
         r = o.readings
-        return OutputView(o.channel, state, o.reportable, o.settable, o.last_command, responsible, o.needs_off,
-                          uncertain, o.evidence_at, r.get("v_set"), r.get("i_set"), r.get("v_meas"),
-                          r.get("i_meas"), r.get("p_meas"), r.get("mode"), r.get("level"))
+        return OutputView(o.channel, state, o.reportable, o.settable, o.last_command,
+                          None if who is None else who.name, o.needs_off, uncertain, o.evidence_at, r.get("v_set"),
+                          r.get("i_set"), r.get("v_meas"), r.get("i_meas"), r.get("p_meas"), r.get("mode"),
+                          r.get("level"), o.responsible, 0 if who is None else who.pid)
 
     def add_listener(self, fn: Callable[[EngineStatus], None]) -> Callable[[], None]:
         with self._lock:

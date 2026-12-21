@@ -215,9 +215,9 @@ class MainWindow(QMainWindow):
         self._close_answers = None              # what was said about a running log and a running capture
         self._close_waiting = False             # a meter thread has not stopped: the window waits for it
         self._log_stopping = False              # ... and so does a log the person asked to stop by closing
-        self._outputs_stopping = False          # ... and so, in sight, do outputs being switched off
-        self._outputs_waited = False            # they were waited for: look at what became of them
-        self._outputs_to_check: list[str] = []      # switched off for the close, and cannot report that they are
+        self._close_outputs: str | None = None  # closing over supplies and loads, in sight: "looking", "off",
+                                                # "confirming", "settled" (see `_outputs_settled`)
+        self._close_said = ""                   # the last waiting message, said once
         self._close_timer = QTimer(self)        # ... and asks it again on this timer
         self._close_timer.setInterval(CLOSE_RETRY_MS)
         self._close_timer.setSingleShot(True)
@@ -1020,7 +1020,7 @@ class MainWindow(QMainWindow):
                 "Its run will be marked interrupted.")
         if view.controller is not None:
             text = (f"Take control from {holder.get('name', '?')} (PID {holder.get('pid', '?')})? The outputs it has "
-                    "switched on go off, unless it asked to keep them on.")
+                    "switched on go off first.")
         Btn = QMessageBox.StandardButton
         answer = QMessageBox.question(self, "Override", text, Btn.Yes | Btn.No, Btn.No)
         if answer == QMessageBox.StandardButton.Yes:
@@ -1045,16 +1045,6 @@ class MainWindow(QMainWindow):
         while the close it belongs to is still under way. Empty when nothing is running to ask about."""
         Btn = QMessageBox.StandardButton
         answers: dict[str, bool] = {}
-        outputs = self.meters_page.outputs_left_on()
-        if outputs and not self.meters_page.switching_outputs_off():
-            self._outputs_waited, self._outputs_to_check = False, []            # what was before is settled
-            answer = QMessageBox.question(self, "Close MetriDeck",
-                                          CLOSE_WITH_OUTPUTS_ON.format(outputs="\n".join(outputs)),
-                                          Btn.Yes | Btn.No | Btn.Cancel, Btn.Yes)
-            answers["outputs"] = answer != Btn.Cancel
-            self._outputs_stopping = answer == Btn.Yes
-            if answer == Btn.Cancel:
-                return answers
         if self.log_worker.is_logging():
             answers["log"] = QMessageBox.question(self, "Close MetriDeck", CLOSE_DURING_LOG,
                                                   Btn.Yes | Btn.No, Btn.No) == Btn.Yes
@@ -1066,15 +1056,15 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if not self._close_asked and not self._log_stopping and self._close_answers is None:
+            if not self._outputs_settled():
+                event.ignore()
+                return
             self._close_answers = self._ask_close_questions()
         if self._close_answers and False in self._close_answers.values():
             # "No" to either: nothing has been stopped and nothing hidden, so the next close asks again and
             # finds everything - the log, the capture, this window - exactly as it was.
             self._close_answers = None
-            self._outputs_stopping = False
-            event.ignore()
-            return
-        if not self._close_asked and not self._log_stopping and not self._outputs_are_off():
+            self._end_output_close()
             event.ignore()
             return
         if self._close_answers.get("log") and not self._log_stopping and self.log_worker.is_logging():
@@ -1142,36 +1132,69 @@ class MainWindow(QMainWindow):
             # waited for a meter, so that never happens on its own and the program would linger unseen
             self._quit_if_last_window()
 
-    def _outputs_are_off(self) -> bool:
-        """Before anything else is stopped, and with the window in sight: switch off what the person said to,
-        and wait for any OFF that was already clicked. False: not yet, or it failed and the window stays."""
-        page = self.meters_page
-        if self._outputs_stopping:
-            self._outputs_stopping = False
-            self._outputs_to_check = page.unreported_outputs(on=True)
-            page.switch_outputs_off()
-            self._outputs_waited = True
-        if page.switching_outputs_off():
-            self._outputs_waited = True
-            self.show_message("Switching the outputs off. MetriDeck closes once that is confirmed.")
-            QTimer.singleShot(SWITCHING_OFF_RETRY_MS, self._retry_close)
-            return False
-        if self._outputs_waited:
-            self._outputs_waited = False
+    def _outputs_settled(self) -> bool:
+        """Before anything else is stopped, and with the window in sight: no new change to a supply or load,
+        a fresh look at every one once what each was doing has ended, then the question, then the OFFs it asked
+        for and a person's word for the outputs that cannot report themselves. False: not yet (the window asks
+        again on a timer), or the close was cancelled or failed and the window stays."""
+        page, Btn = self.meters_page, QMessageBox.StandardButton
+        if self._close_outputs is None:
+            page.fence_outputs()
+            page.assess_outputs()
+            self._close_outputs = "looking"
+        if self._close_outputs == "looking":
+            if page.assessing_outputs():
+                return self._wait_for_outputs("Looking at the supplies and loads before closing.")
             left = page.outputs_left_on()
-            if left:
-                self._close_answers = None      # nothing was stopped: the next close asks again
+            if not left:
+                self._close_outputs = "settled"
+            else:
+                answer = QMessageBox.question(self, "Close MetriDeck",
+                                              CLOSE_WITH_OUTPUTS_ON.format(outputs="\n".join(left)),
+                                              Btn.Yes | Btn.No | Btn.Cancel, Btn.Yes)
+                if answer == Btn.Cancel:
+                    return self._end_output_close()
+                if answer == Btn.No:
+                    self._close_outputs = "settled"
+                else:
+                    page.switch_outputs_off()
+                    self._close_outputs = "off"
+        if self._close_outputs == "off":
+            if page.switching_outputs_off():
+                return self._wait_for_outputs("Switching the outputs off. MetriDeck closes once that is confirmed.")
+            if left := page.outputs_left_on(unconfirmed=False):
                 QMessageBox.warning(self, "Close MetriDeck", OUTPUTS_NOT_OFF.format(outputs="\n".join(left)))
-                return False
-            off = page.unreported_outputs(on=False)
-            if sent := [out for out in self._outputs_to_check if out in off]:
-                Btn = QMessageBox.StandardButton
+                return self._end_output_close()
+            if sent := page.outputs_to_confirm():
                 if QMessageBox.question(self, "Close MetriDeck", OUTPUTS_ONLY_SENT_OFF.format(outputs="\n".join(sent)),
                                         Btn.Yes | Btn.Cancel, Btn.Cancel) != Btn.Yes:
-                    self._close_answers = None      # the next close asks this again
-                    self._outputs_waited = True
-                    return False
+                    return self._end_output_close()
+                page.confirm_outputs_off()
+                self._close_outputs = "confirming"
+            else:
+                self._close_outputs = "settled"
+        if self._close_outputs == "confirming":
+            if page.switching_outputs_off():
+                return self._wait_for_outputs("Recording that the outputs are off.")
+            if sent := page.outputs_to_confirm():
+                QMessageBox.warning(self, "Close MetriDeck", OUTPUTS_NOT_OFF.format(outputs="\n".join(sent)))
+                return self._end_output_close()
+            self._close_outputs = "settled"
         return True
+
+    def _wait_for_outputs(self, message: str) -> bool:
+        if self._close_said != message:
+            self._close_said = message
+            self.show_message(message)
+        QTimer.singleShot(SWITCHING_OFF_RETRY_MS, self, self._retry_close)    # gone with the window
+        return False
+
+    def _end_output_close(self) -> bool:
+        """The close is off: supplies and loads may be changed again, and the next close starts afresh."""
+        self._close_outputs, self._close_said = None, ""
+        self._close_answers = None
+        self.meters_page.unfence_outputs()
+        return False
 
     def _quit_if_last_window(self) -> None:
         app = QApplication.instance()

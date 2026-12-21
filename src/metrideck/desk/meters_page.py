@@ -328,20 +328,45 @@ class MetersPage(QWidget):
     def _scpi_panels(self) -> list[ScpiInstrumentPanel]:
         return [panel for panel in [*self.panels.values(), *self._closing] if isinstance(panel, ScpiInstrumentPanel)]
 
-    def outputs_left_on(self) -> list[str]:
-        """Each supply or load with an output that is on, or may be: "Siglent SPD3303X-E: CH1 is ON"."""
+    def outputs_left_on(self, *, unconfirmed: bool = True) -> list[str]:
+        """Each supply or load with an output that is on, or may be: "Siglent SPD3303X-E: CH1 is ON". What another
+        program switched on says which program."""
         return [f"{panel.title}: {', '.join(left)}" for panel in self._scpi_panels()
-                if (left := panel.outputs_left_on())]
+                if (left := panel.outputs_left_on(unconfirmed=unconfirmed))]
+
+    def outputs_to_confirm(self) -> list[str]:
+        """Each output that cannot report itself and needs a person's word that it is off: "...: CH3"."""
+        return [f"{panel.title}: {ch}" for panel in self._scpi_panels() for ch in panel.outputs_to_confirm()]
 
     def unreported_outputs(self, *, on: bool) -> list[str]:
         """Each that was switched on, or off, and has no way to say that it is: "Siglent SPD3303X-E: CH3"."""
         return [f"{panel.title}: {ch}" for panel in self._scpi_panels() for ch in panel.unreported_outputs(on=on)]
 
-    def switch_outputs_off(self) -> None:
-        """Safe State on each of them."""
+    # ---- closing: fence, look, ask, switch off, confirm ----------------------------------------------
+    def fence_outputs(self) -> None:
         for panel in self._scpi_panels():
-            if panel.outputs_left_on() and not panel.switching_off():
-                panel.request_safe_state()
+            panel.fence()
+
+    def unfence_outputs(self) -> None:
+        for panel in self._scpi_panels():
+            panel.unfence()
+
+    def assess_outputs(self) -> None:
+        """Look again at every supply and load, once what each is doing has ended."""
+        for panel in self._scpi_panels():
+            panel.assess()
+
+    def assessing_outputs(self) -> bool:
+        return any(panel.assessing() for panel in self._scpi_panels())
+
+    def switch_outputs_off(self) -> None:
+        """An ordinary OFF for every output that is on or may be, whoever switched it on."""
+        for panel in self._scpi_panels():
+            panel.switch_off_for_closing()
+
+    def confirm_outputs_off(self) -> None:
+        for panel in self._scpi_panels():
+            panel.confirm_for_closing()
 
     def switching_outputs_off(self) -> bool:
         return any(panel.switching_off() for panel in self._scpi_panels())

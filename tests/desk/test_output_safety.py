@@ -1,4 +1,7 @@
-"""The supply and load panel shows what the instrument said, and the window does not close over a live output."""
+"""The supply and load panel shows what the output engine knows, and the window does not close over a live output.
+
+One simulated instrument behind one engine, as the service has it: every panel connection is a session of its
+own, and "another program" is a session with another PID on the same engine."""
 from __future__ import annotations
 
 import os
@@ -8,93 +11,137 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
-pytestmark = pytest.mark.skip(reason="plan step 8: the desktop moves onto the output engine and these tests are "
-                                     "rewritten on the simulator (they drive the old ScpiProfileDriver fake)")
 
 from PySide6.QtCore import QThreadPool  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
+from shiboken6 import isValid  # noqa: E402
 
 from metrideck.desk.config import DeskConfig  # noqa: E402
 from metrideck.desk.scpi_panel import ScpiInstrumentPanel  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.drivers.scpi_profile import LOAD_INPUT  # noqa: E402
 from metrideck.drivers.loader import REGISTRY  # noqa: E402
-from metrideck.drivers.scpi_profile import ScpiProfileDriver, make_fake_profile_driver  # noqa: E402
-from metrideck.errors import ControlEnded, DsoError  # noqa: E402
+from metrideck.errors import DsoError, ServiceGone  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
+from metrideck.outputs.driver import LoadDriver, LocalBackend, SupplyDriver, _VirtualClock  # noqa: E402
+from metrideck.outputs.engine import OutputEngine  # noqa: E402
+from metrideck.outputs.profile import compiled  # noqa: E402
+from metrideck.outputs.sim import SimInstrument  # noqa: E402
+from metrideck.outputs.wire import to_wire  # noqa: E402
 
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 from .test_window import StubWorker  # noqa: E402
 
+SCRIPT_PID = 4120
+
+
+class _Backend(LocalBackend):
+    """A session as the desktop has it through the service: `Instrument.cut` drops the connection."""
+
+    def __init__(self, owner: "Instrument", **kw) -> None:
+        self._owner = owner
+        super().__init__(owner.engine, owns_engine=False, **kw)
+
+    def _check(self) -> None:
+        if self._owner.cut:
+            self.lost = True
+            raise ServiceGone("lost connection to the scope service")
+
+    def view(self):
+        self._check()
+        return super().view()
+
+    def status(self, **kw):
+        self._check()
+        return super().status(**kw)
+
+    def apply(self, *a, **kw):
+        self._check()
+        return super().apply(*a, **kw)
+
+    def apply_load(self, *a, **kw):
+        self._check()
+        return super().apply_load(*a, **kw)
+
 
 class Instrument:
-    """One simulated instrument that every connection reaches. `broken`: a command with this text fails, and
-    with `cut` the link is lost as well."""
+    """One simulated supply or load behind one engine. `sent`: every command that reached it; `hold(text)`
+    stops the next command containing `text` until released; `fail(cmd)`: it does not get there."""
 
     def __init__(self, monkeypatch, model: str) -> None:
         self.profile = REGISTRY.get(model).profile
-        self._sim = make_fake_profile_driver(self.profile)
-        self.state = self._sim._fake_state
+        self.sim = SimInstrument(self.profile)
+        clock = _VirtualClock()
+        self.engine = OutputEngine(compiled(self.profile), self.sim.connect, instrument_id=model, clock=clock,
+                                   sleep=clock.sleep)
+        self.cls = SupplyDriver if self.profile.archetype == "power_stimulus" else LoadDriver
         self.sent: list[str] = []
-        self.opened = 0
-        self.broken: str | None = None
-        self.cut = False
         self.gate: tuple[str, threading.Event, threading.Event] | None = None
-        self.ignored: str | None = None         # a command that is accepted and does nothing
-        self.control_ended = False              # somebody else has switched it off
-        self.released = 0
+        self.opened = 0
+        self.cut = False
+        self.cannot_open: Exception | None = None
+        self.sim.hook = self._heard
         monkeypatch.setattr(REGISTRY, "open_driver", self._open)
 
-    def _open(self, *_a, **_k) -> ScpiProfileDriver:
+    def _heard(self, cmd: str, _conn) -> None:
+        self.sent.append(cmd)
+        if self.gate is not None and self.gate[0] in cmd:
+            _text, entered, release = self.gate
+            self.gate = None
+            entered.set()
+            assert release.wait(10)
+
+    def _open(self, *_a, **_k):
+        if self.cannot_open is not None:
+            raise self.cannot_open
         self.opened += 1
-        link = make_fake_profile_driver(self.profile).transport
+        self.cut = False
+        return self.cls(self.profile, _Backend(self, name="MetriDeck"), sim=self.sim)
 
-        def handler(cmd: str):
-            if self.gate is not None and self.gate[0] in cmd:
-                _text, entered, release = self.gate
-                entered.set()
-                assert release.wait(10)
-            if self.broken is not None and self.broken in cmd:
-                link.lost = self.cut
-                raise DsoError("no answer")
-            self.sent.append(cmd)
-            return None if cmd == self.ignored else self._sim.transport._handler(cmd)
-
-        def take_control(*, again: bool = False) -> None:
-            self.control_ended = self.control_ended and not again
-            if self.control_ended:
-                raise ControlEnded("another program switched it off")
-
-        def release_control() -> bool:
-            self.released += 1
-            return True
-
-        link._handler, link.take_control, link.release_control = handler, take_control, release_control
-        return ScpiProfileDriver(self.profile, link, sleep=lambda _s: None)
+    def script(self, *, keep: bool = False):
+        """Another program on the same instrument."""
+        return self.cls(self.profile, LocalBackend(self.engine, name="python", owns_engine=False, pid=SCRIPT_PID,
+                                                   keep_outputs_on=keep), sim=self.sim)
 
     def hold(self, text: str) -> tuple[threading.Event, threading.Event]:
         self.gate = (text, threading.Event(), threading.Event())
         return self.gate[1], self.gate[2]
 
-    def ch(self, name: str) -> dict:
-        return self.state["channels"][name]
+    def fail(self, cmd: str, count: int = 10) -> None:
+        self.sim.fail(cmd, when="before", exc=DsoError("no answer"), count=count)
+
+    def on(self, ch: str = "CH1") -> bool:
+        return self.sim.is_on(ch)
+
+    def settings_sent(self, ch: str = "CH1") -> list[str]:
+        return [c for c in self.sent if c.startswith((f"{ch}:VOLTage ", f"{ch}:CURRent "))]
 
 
 def _settled(qtbot, panel) -> None:
     qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
 
 
+def _panel(qtbot, model: str, ident: str):
+    panel = ScpiInstrumentPanel(InstrumentConfig(ident, model, address="tcp://192.168.1.50:5025"))
+    panel.heard = []
+    panel.message.connect(panel.heard.append)
+    qtbot.addWidget(panel)
+    return panel
+
+
 @pytest.fixture
 def spd(monkeypatch):
-    return Instrument(monkeypatch, "siglent-spd3303x")
+    inst = Instrument(monkeypatch, "siglent-spd3303x")
+    yield inst
+    if inst.gate is not None:
+        inst.gate[2].set()
+    inst.engine.close()
 
 
 @pytest.fixture
 def panel(qtbot, spd):
-    panel = ScpiInstrumentPanel(InstrumentConfig("spd1", "siglent-spd3303x", address="tcp://192.168.1.50:5025"))
-    panel.heard = []
-    panel.message.connect(panel.heard.append)
-    qtbot.addWidget(panel)
+    panel = _panel(qtbot, "siglent-spd3303x", "spd1")
     yield panel
     if spd.gate is not None:
         spd.gate[2].set()
@@ -106,131 +153,260 @@ def _state(panel, ch: str = "CH1") -> str:
     return panel._psu_controls[ch]["state"].text()
 
 
+def _read(qtbot, panel, ch: str | None = None) -> None:
+    panel.request_psu_read(ch)
+    _settled(qtbot, panel)
+
+
+def _on(qtbot, panel, ch: str = "CH1") -> None:
+    _read(qtbot, panel)
+    panel.request_psu_output(ch, True)
+    _settled(qtbot, panel)
+
+
+# ---- what is shown -----------------------------------------------------------------------------------
+
 def test_a_new_panel_does_not_claim_to_know_the_output(panel):
     assert _state(panel) == "UNKNOWN"
     assert panel.outputs_left_on() == []
 
 
-def test_the_boxes_show_the_supplys_own_settings_until_somebody_changes_them(qtbot, spd, panel):
-    spd.ch("CH1").update(v_set=3.3, i_set=0.25)
-    boxes = panel._psu_controls["CH1"]
-    panel.request_psu_read("CH1")
+def test_the_panel_shows_what_the_engine_knows(qtbot, spd, panel):
+    spd.sim.press("CH1", True)
+    _read(qtbot, panel, "CH1")
+    assert _state(panel) == "ON"
+    assert panel.outputs_left_on() == ["CH1 is ON"]
+    panel._psu_controls["CH1"]["off"].click()
     _settled(qtbot, panel)
-    assert (boxes["v_spin"].value(), boxes["i_spin"].value()) == (3.3, 0.25)
+    assert not spd.on() and _state(panel) == "OFF"
 
-    boxes["v_spin"].setValue(4.0)
-    panel.request_psu_read("CH1")
+
+def test_output_off_is_one_click_while_the_state_is_unknown(qtbot, spd, panel):
+    spd.sim.press("CH1", True)
+    panel._psu_controls["CH1"]["off"].click()
     _settled(qtbot, panel)
-    assert boxes["v_spin"].value() == 4.0
+    assert not spd.on()
+    assert _state(panel) == "OFF"
 
 
-def test_apply_before_the_settings_were_read_reads_them_instead(qtbot, spd, panel):
-    spd.ch("CH1").update(v_set=3.3, i_set=0.25)
-    panel._psu_controls["CH1"]["apply"].click()
+def test_switching_on_needs_something_to_decide_on(qtbot, spd, panel):
+    panel.request_psu_output("CH1", True)
     _settled(qtbot, panel)
-    assert (spd.ch("CH1")["v_set"], spd.ch("CH1")["i_set"]) == (3.3, 0.25)
-    assert panel._psu_controls["CH1"]["v_spin"].value() == 3.3
-    assert any("Apply again" in m for m in panel.heard)
-
-
-def test_apply_on_a_live_output_lowers_before_it_raises(qtbot, spd, panel):
-    spd.ch("CH1").update(v_set=3.3, i_set=3.0, on=True)
-    panel._psu_controls["CH1"]["v_spin"].setValue(12.0)
-    panel._psu_controls["CH1"]["i_spin"].setValue(0.1)
-    panel._psu_controls["CH1"]["apply"].click()
+    assert not spd.on() and "OUTPut CH1,ON" not in spd.sent
+    assert any("reading it first" in m for m in panel.heard)
+    panel.request_psu_output("CH1", True)
     _settled(qtbot, panel)
-    assert [c for c in spd.sent if c.startswith(("CH1:VOLTage ", "CH1:CURRent "))] == [
-        "CH1:CURRent 0.1000", "CH1:VOLTage 12.0000"]
+    assert spd.on()
 
 
-def test_a_live_output_is_shown_on_when_its_measurement_fails(qtbot, spd, panel):
-    spd.ch("CH1")["on"] = True
-    spd.broken = "MEASure:VOLTage?"
-    panel.request_psu_read("CH1")
+def test_switching_on_is_shown_from_the_click(qtbot, spd, panel):
+    _read(qtbot, panel)
+    entered, release = spd.hold("OUTPut CH1,ON")
+    panel.request_psu_output("CH1", True)
+    assert _state(panel) == "SWITCHING ON…"
+    assert entered.wait(5)
+    assert _state(panel) == "SWITCHING ON…"
+    release.set()
     _settled(qtbot, panel)
     assert _state(panel) == "ON"
 
 
-def test_losing_the_link_shows_unknown_and_takes_the_old_readings_away(qtbot, spd, panel):
-    spd.ch("CH1")["on"] = True
-    panel.request_psu_read("CH1")
-    _settled(qtbot, panel)
+def test_losing_the_connection_shows_unknown_and_the_next_click_connects_again(qtbot, spd, panel):
+    _on(qtbot, panel)
     assert _state(panel) == "ON"
     readings = []
     panel.readings_updated.connect(readings.append)
 
-    spd.broken, spd.cut = "", True
-    panel.request_psu_read("CH1")
-    _settled(qtbot, panel)
-
+    spd.cut = True
+    _read(qtbot, panel, "CH1")
     assert _state(panel).startswith("UNKNOWN (was ON at ")
     assert "5" not in panel._psu_controls["CH1"]["readout"].text()
     assert readings[-1]["CH1.voltage"][0] is None
     assert panel.outputs_left_on() == ["CH1 may be ON"]
 
-    spd.broken = None
-    panel.request_psu_read("CH1")
-    _settled(qtbot, panel)
+    _read(qtbot, panel, "CH1")
     assert _state(panel) == "ON", "the next click connects again"
     assert spd.opened == 2
 
 
-def test_output_off_is_one_click_while_the_state_is_unknown(qtbot, spd, panel):
-    spd.ch("CH1")["on"] = True
-    panel._psu_controls["CH1"]["off"].click()
-    _settled(qtbot, panel)
-    assert spd.ch("CH1")["on"] is False
-    assert _state(panel) == "OFF"
-
-
-def test_the_unmeasured_channel_shows_what_was_sent(qtbot, spd, panel):
+def test_the_channel_that_cannot_report_itself_needs_a_persons_word(qtbot, spd, panel):
+    _read(qtbot, panel)
     panel._psu_controls["CH3"]["toggle"].click()
     _settled(qtbot, panel)
-    assert spd.ch("CH3")["on"] is True
-    assert _state(panel, "CH3") == "ON sent"
+    assert spd.on("CH3")
+    assert _state(panel, "CH3") == "UNKNOWN (ON sent)"
     assert panel.outputs_left_on() == ["CH3 is ON"]
+
     panel._psu_controls["CH3"]["off"].click()
     _settled(qtbot, panel)
-    assert _state(panel, "CH3") == "OFF sent"
-    assert panel.outputs_left_on() == []
+    assert _state(panel, "CH3") == "UNKNOWN (OFF sent: look at it)"
+    assert panel.outputs_left_on() == ["CH3 OFF sent, not confirmed"]
+    assert panel._psu_controls["CH3"]["confirm"].isVisibleTo(panel)
 
+    panel._psu_controls["CH3"]["confirm"].click()
+    _settled(qtbot, panel)
+    assert _state(panel, "CH3") == "UNKNOWN (OFF sent)"
+    assert panel.outputs_left_on() == []
+    assert not panel._psu_controls["CH3"]["confirm"].isVisibleTo(panel)
+
+
+# ---- Safe State ----------------------------------------------------------------------------------------
 
 def test_safe_state_says_which_channel_may_still_be_on(qtbot, spd, panel):
-    spd.ch("CH1")["on"] = spd.ch("CH2")["on"] = True
-    spd.broken = "OUTPut CH1,OFF"
+    _on(qtbot, panel, "CH1")
+    panel.request_psu_output("CH2", True)
+    _settled(qtbot, panel)
+    spd.fail("OUTPut CH1,OFF")
     panel.safe_state_button.click()
     _settled(qtbot, panel)
-    assert (_state(panel, "CH1"), _state(panel, "CH2")) == ("UNKNOWN", "OFF")
+    assert not spd.on("CH2")
+    assert (_state(panel, "CH1"), _state(panel, "CH2")) == ("ON", "OFF"), "as the supply says"
     assert any("SAFE STATE FAILED" in m and "CH1" in m and "CH2:" not in m for m in panel.heard)
+    assert "CH1 is ON" in panel.outputs_left_on()
 
 
-def test_safe_state_says_what_it_could_not_confirm(qtbot, panel):
+def test_after_a_safe_state_nothing_goes_on_until_it_is_enabled_again(qtbot, spd, panel):
+    _on(qtbot, panel)
     panel.safe_state_button.click()
     _settled(qtbot, panel)
-    assert any("CH1, CH2 confirmed OFF" in m and "CH3" in m for m in panel.heard)
+    assert not spd.on()
+    assert any("confirmed OFF" in m and "CH3" in m and "Enable outputs again" in m for m in panel.heard)
+    assert panel.rearm_button.isVisibleTo(panel)
+    assert not panel._psu_controls["CH1"]["toggle"].isEnabled()
+
+    panel.request_psu_output("CH1", True)               # refused by the engine, whatever the button says
+    _settled(qtbot, panel)
+    assert not spd.on()
+
+    panel.rearm_button.click()
+    _settled(qtbot, panel)
+    assert not panel.rearm_button.isVisibleTo(panel)
+    panel.request_psu_output("CH1", True)
+    _settled(qtbot, panel)
+    assert spd.on()
 
 
-def test_a_clicked_output_off_still_runs_when_the_panel_is_closed(qtbot, spd, panel):
-    spd.ch("CH1")["on"] = spd.ch("CH2")["on"] = True
-    entered, release = spd.hold("MEASure:VOLTage? CH2")
-    panel.request_psu_read("CH2")
+def test_a_safe_state_by_another_program_is_shown(qtbot, spd, panel):
+    _on(qtbot, panel)
+    spd.script().safe_state()
+    _read(qtbot, panel)
+    assert _state(panel) == "OFF"
+    assert panel.rearm_button.isVisibleTo(panel)
+    assert "python" in panel._latch_label.text()
+
+
+def test_a_safe_state_while_the_panel_is_busy_does_not_wait_for_it(qtbot, spd, panel):
+    _on(qtbot, panel)
+    entered, release = spd.hold("MEASure:VOLTage? CH1")
+    panel.request_psu_read("CH1")
     assert entered.wait(5)
-    panel._psu_controls["CH1"]["off"].click()
-    panel._psu_controls["CH2"]["toggle"].click()
-    spd.ch("CH2")["on"] = False
-
-    assert panel.shutdown() is False
+    panel.request_psu_output("CH2", True)               # queued behind the read
+    panel.safe_state_button.click()
+    assert panel.switching_off()
     release.set()
-    qtbot.waitUntil(lambda: panel.shutdown(), timeout=5000)
-    assert spd.ch("CH1")["on"] is False
-    assert spd.ch("CH2")["on"] is False, "the queued ON is dropped"
+    _settled(qtbot, panel)
+    assert not spd.on("CH1") and not spd.on("CH2")
+    assert "OUTPut CH2,ON" not in spd.sent
 
 
-def test_the_load_panel_shows_what_the_load_said(qtbot, monkeypatch):
+# ---- Apply sends what a person has chosen (N14) ---------------------------------------------------------
+
+def test_the_boxes_show_the_supplys_own_settings_until_somebody_changes_them(qtbot, spd, panel):
+    spd.sim.outputs["CH1"].v_set, spd.sim.outputs["CH1"].i_set = 3.3, 0.25
+    boxes = panel._psu_controls["CH1"]
+    _read(qtbot, panel, "CH1")
+    assert (boxes["v_spin"].value(), boxes["i_spin"].value()) == (3.3, 0.25)
+    boxes["v_spin"].setValue(4.0)
+    _read(qtbot, panel, "CH1")
+    assert boxes["v_spin"].value() == 4.0
+
+
+def test_apply_with_nothing_changed_sends_nothing(qtbot, spd, panel):
+    _read(qtbot, panel)
+    panel._psu_controls["CH1"]["apply"].click()
+    _settled(qtbot, panel)
+    assert spd.settings_sent() == []
+    assert any("nothing to apply" in m for m in panel.heard)
+
+
+def test_apply_sends_only_the_box_that_was_changed(qtbot, spd, panel):
+    spd.sim.outputs["CH1"].v_set, spd.sim.outputs["CH1"].i_set = 1.2, 0.04
+    boxes = panel._psu_controls["CH1"]
+    boxes["i_spin"].setValue(0.03)
+    boxes["apply"].click()                              # nothing read yet: it reads first
+    _settled(qtbot, panel)
+    assert spd.settings_sent() == []
+    boxes["apply"].click()
+    _settled(qtbot, panel)
+    assert spd.settings_sent() == ["CH1:CURRent 0.0300"], "the voltage is not this person's to send"
+    assert spd.sim.setting("CH1") == (1.2, 0.03)
+
+
+def test_apply_does_not_undo_a_setting_changed_elsewhere_since(qtbot, spd, panel):
+    boxes = panel._psu_controls["CH1"]
+    _read(qtbot, panel, "CH1")
+    spd.sim.outputs["CH1"].v_set = 1.8
+    boxes["i_spin"].setValue(0.1)
+    boxes["apply"].click()
+    _settled(qtbot, panel)
+    assert spd.sim.setting("CH1") == (1.8, 0.1)
+    assert boxes["v_spin"].value() == 1.8
+
+
+def test_a_value_typed_again_is_chosen_too(qtbot, spd, panel):
+    _read(qtbot, panel)
+    boxes = panel._psu_controls["CH1"]
+    for box in ("v_spin", "i_spin"):
+        boxes[box].lineEdit().textEdited.emit(boxes[box].text())
+    boxes["apply"].click()
+    _settled(qtbot, panel)
+    assert sorted(spd.settings_sent()) == ["CH1:CURRent 1.0000", "CH1:VOLTage 5.0000"]
+
+
+def test_apply_on_a_live_output_lowers_before_it_raises(qtbot, spd, panel):
+    spd.sim.outputs["CH1"].v_set, spd.sim.outputs["CH1"].i_set = 3.3, 3.0
+    _on(qtbot, panel)
+    panel._psu_controls["CH1"]["v_spin"].setValue(12.0)
+    panel._psu_controls["CH1"]["i_spin"].setValue(0.1)
+    panel._psu_controls["CH1"]["apply"].click()
+    _settled(qtbot, panel)
+    assert spd.settings_sent() == ["CH1:CURRent 0.1000", "CH1:VOLTage 12.0000"]
+
+
+def test_clicks_queued_behind_the_panels_own_off_still_count(qtbot, spd, panel):
+    _on(qtbot, panel)
+    entered, release = spd.hold("OUTPut CH1,OFF")
+    panel.request_psu_output("CH1", False)
+    assert entered.wait(5)
+    panel.request_psu_output("CH2", True)               # decided before the panel's own OFF moved the epoch
+    release.set()
+    _settled(qtbot, panel)
+    assert (spd.on("CH1"), spd.on("CH2")) == (False, True)
+
+
+# ---- the load ------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def load(qtbot, monkeypatch):
     sdl = Instrument(monkeypatch, "siglent-sdl1020x")
-    sdl.state.update(load_on=True, load_mode="CR")
-    panel = ScpiInstrumentPanel(InstrumentConfig("sdl1", "siglent-sdl1020x", address="tcp://192.168.1.60:5025"))
-    qtbot.addWidget(panel)
+    sdl.panel = _panel(qtbot, "siglent-sdl1020x", "sdl1")
+    yield sdl
+    if sdl.gate is not None:
+        sdl.gate[2].set()
+    sdl.panel.shutdown()
+    assert QThreadPool.globalInstance().waitForDone(10_000)
+    sdl.engine.close()
+
+
+def _load_in(sdl, mode: str, *, on: bool) -> None:
+    script = sdl.script()
+    script.apply_input(mode=mode, level={"CC": 0.5, "CR": 100.0}[mode], on=on)
+    script.close()
+
+
+def test_the_load_panel_shows_what_the_load_said(qtbot, load):
+    _load_in(load, "CR", on=True)
+    panel = load.panel
     assert panel._load_state_label.text() == "INPUT UNKNOWN"
     panel.request_load_read()
     _settled(qtbot, panel)
@@ -239,89 +415,14 @@ def test_the_load_panel_shows_what_the_load_said(qtbot, monkeypatch):
     assert panel.outputs_left_on() == ["the input is ON"]
     panel._load_off_btn.click()
     _settled(qtbot, panel)
-    assert sdl.state["load_on"] is False
-    assert panel._load_state_label.text() == "INPUT OFF"
-    panel.shutdown()
-    assert QThreadPool.globalInstance().waitForDone(10_000)
-
-
-def test_a_new_connection_does_not_forget_what_the_other_outputs_may_be_doing(qtbot, spd, panel):
-    spd.ch("CH2")["on"] = True
-    panel.request_psu_read("CH2")
-    panel._psu_controls["CH3"]["toggle"].click()
-    _settled(qtbot, panel)
-    spd.broken, spd.cut = "", True
-    panel.request_psu_read("CH1")
-    _settled(qtbot, panel)
-    spd.broken = None
-    panel.request_psu_read("CH1")
-    _settled(qtbot, panel)
-    assert spd.opened == 2
-    assert _state(panel, "CH1") == "OFF"
-    assert [text.split()[0] for text in panel.outputs_left_on()] == ["CH2", "CH3"]
-
-
-# ---- Apply sends what a person has chosen ---------------------------------------------------------------
-
-def _settings_sent(spd, ch: str = "CH1") -> list[str]:
-    return [c for c in spd.sent if c.startswith((f"{ch}:VOLTage ", f"{ch}:CURRent "))]
-
-
-def test_apply_with_one_box_edited_reads_the_other_first(qtbot, spd, panel):
-    spd.ch("CH1").update(v_set=1.2, i_set=0.04, on=True)
-    boxes = panel._psu_controls["CH1"]
-    boxes["i_spin"].setValue(0.03)
-    boxes["apply"].click()
-    _settled(qtbot, panel)
-    assert _settings_sent(spd) == []
-    assert (boxes["v_spin"].value(), boxes["i_spin"].value()) == (1.2, 0.03)
-    boxes["apply"].click()
-    _settled(qtbot, panel)
-    assert _settings_sent(spd) == ["CH1:CURRent 0.0300"], "the voltage is not this person's to send"
-
-
-def test_apply_does_not_undo_a_setting_changed_elsewhere_since(qtbot, spd, panel):
-    boxes = panel._psu_controls["CH1"]
-    panel.request_psu_read("CH1")
-    _settled(qtbot, panel)
-    spd.ch("CH1")["v_set"] = 1.8
-    boxes["i_spin"].setValue(0.1)
-    boxes["apply"].click()
-    _settled(qtbot, panel)
-    assert (spd.ch("CH1")["v_set"], spd.ch("CH1")["i_set"]) == (1.8, 0.1)
-    assert boxes["v_spin"].value() == 1.8
-
-
-def test_a_value_typed_again_is_chosen_too(qtbot, spd, panel):
-    boxes = panel._psu_controls["CH1"]
-    for box in ("v_spin", "i_spin"):
-        boxes[box].lineEdit().textEdited.emit(boxes[box].text())
-    boxes["apply"].click()
-    _settled(qtbot, panel)
-    assert _settings_sent(spd) == ["CH1:VOLTage 5.0000", "CH1:CURRent 0.5000"]
-
-
-@pytest.fixture
-def load(qtbot, monkeypatch):
-    sdl = Instrument(monkeypatch, "siglent-sdl1020x")
-    sdl.panel = ScpiInstrumentPanel(InstrumentConfig("sdl1", "siglent-sdl1020x", address="tcp://192.168.1.60:5025"))
-    sdl.panel.heard = []
-    sdl.panel.message.connect(sdl.panel.heard.append)
-    qtbot.addWidget(sdl.panel)
-    yield sdl
-    if sdl.gate is not None:
-        sdl.gate[2].set()
-    sdl.panel.shutdown()
-    assert QThreadPool.globalInstance().waitForDone(10_000)
+    assert not load.on(LOAD_INPUT) and panel._load_state_label.text() == "INPUT OFF"
 
 
 def test_a_new_load_mode_needs_a_level_of_its_own(qtbot, load):
-    load.state.update(load_on=False, load_mode="CC")
     panel = load.panel
     panel.request_load_read()
     _settled(qtbot, panel)
-    level = panel._load_level_spin.value()
-    sent = len(load.sent)
+    level, sent = panel._load_level_spin.value(), len(load.sent)
 
     panel._load_mode_combo.setCurrentText("CR")         # 2 A is not 2 ohm
     panel.request_load_apply()
@@ -335,99 +436,111 @@ def test_a_new_load_mode_needs_a_level_of_its_own(qtbot, load):
     panel._load_level_spin.setValue(50)
     panel.request_load_apply()
     _settled(qtbot, panel)
-    assert load.state["load_mode"] == "CR"
+    assert load.sim.load_mode == "CR" and load.sim.level("CR") == 50
 
 
 def test_a_load_level_alone_is_not_sent_for_a_mode_nobody_has_read(qtbot, load):
-    load.state.update(load_on=True, load_mode="CR")
+    _load_in(load, "CR", on=True)
     panel = load.panel
     panel._load_level_spin.setValue(2.0)                # meant as 2 A: the box starts with CC
     panel.request_load_apply()
     _settled(qtbot, panel)
-    assert load.state["load_mode"] == "CR"
+    assert load.sim.load_mode == "CR" and load.sim.level("CR") == 100.0
     assert panel._load_mode_combo.currentText() == "CR" and panel._load_level_spin.value() == 100.0
+
+
+def test_a_load_level_alone_is_meant_for_the_mode_it_was_read_in(qtbot, load):
+    panel = load.panel
+    panel.request_load_read()                           # CC
+    _settled(qtbot, panel)
+    _load_in(load, "CR", on=False)                      # changed elsewhere since
+    panel._load_level_spin.setValue(2.0)                # meant as 2 A
+    panel.request_load_apply()
+    _settled(qtbot, panel)
+    assert load.sim.load_mode == "CR" and load.sim.level("CR") == 100.0, "not 2 ohm"
 
 
 # ---- what may be on ----------------------------------------------------------------------------------
 
 def test_an_output_off_that_failed_means_it_may_be_on(qtbot, spd, panel):
-    spd.ch("CH1")["on"] = True
-    spd.broken = "OUTPut CH1,OFF"
+    _on(qtbot, panel)
+    spd.fail("OUTPut CH1,OFF")
     panel.request_psu_output("CH1", False)
     _settled(qtbot, panel)
     assert panel.outputs_left_on() == ["CH1 may be ON"]
 
 
 @pytest.mark.parametrize("click", ["off", "safe state"])
-def test_switching_off_without_a_connection_means_it_may_be_on(qtbot, spd, panel, monkeypatch, click):
-    def fail(*_a, **_k):
-        raise DsoError("cannot open")
-
-    monkeypatch.setattr(REGISTRY, "open_driver", fail)
+def test_switching_off_without_a_connection_means_it_may_be_on(qtbot, spd, panel, click):
+    spd.cannot_open = DsoError("cannot open")
     if click == "off":
         panel.request_psu_output("CH1", False)
     else:
         panel.request_safe_state()
     _settled(qtbot, panel)
-    left = panel.outputs_left_on()
-    assert left == (["CH1 may be ON"] if click == "off" else [f"{ch} may be ON" for ch in ("CH1", "CH2", "CH3")])
+    assert panel.outputs_left_on() == (["CH1 may be ON"] if click == "off"
+                                       else [f"{ch} may be ON" for ch in ("CH1", "CH2", "CH3")])
 
 
-def test_switching_on_is_shown_from_the_click(qtbot, spd, panel):
-    panel.request_psu_read("CH1")
-    _settled(qtbot, panel)
-    entered, release = spd.hold("SYSTem:STATus?")
-    panel.request_psu_output("CH1", True)
-    assert _state(panel) == "SWITCHING ON…"
+def test_a_clicked_output_off_still_runs_when_the_panel_is_closed(qtbot, spd, panel):
+    _on(qtbot, panel, "CH1")
+    entered, release = spd.hold("MEASure:VOLTage? CH2")
+    panel.request_psu_read("CH2")
     assert entered.wait(5)
-    assert _state(panel) == "SWITCHING ON…"
-    release.set()
-    _settled(qtbot, panel)
-    assert _state(panel) == "ON"
+    panel._psu_controls["CH1"]["off"].click()
+    panel._psu_controls["CH2"]["toggle"].click()
 
-
-def test_a_live_load_that_is_given_a_new_mode_is_not_switched_on_again_after_closing(qtbot, load):
-    load.state.update(load_on=True, load_mode="CC")
-    panel = load.panel
-    panel._load_mode_combo.setCurrentText("CR")
-    panel._load_level_spin.setValue(50)
-    entered, release = load.hold("RESistance:LEVel:IMMediate?")
-    panel.request_load_apply()
-    assert entered.wait(5)
-    assert panel.outputs_left_on() == ["the input may be ON"]
     assert panel.shutdown() is False
     release.set()
-    _settled(qtbot, panel)
-    assert load.state["load_on"] is False
+    qtbot.waitUntil(lambda: panel.shutdown(), timeout=5000)
+    assert not spd.on("CH1")
+    assert not spd.on("CH2"), "the queued ON is dropped"
 
 
 # ---- other programs ----------------------------------------------------------------------------------
 
 def test_the_panel_lets_other_programs_in_after_each_change(qtbot, spd, panel):
-    panel.request_psu_output("CH1", True)
+    _read(qtbot, panel)
+    panel._psu_controls["CH1"]["v_spin"].setValue(3.0)
+    panel._psu_controls["CH1"]["apply"].click()
     _settled(qtbot, panel)
-    assert spd.released == 1
-    panel.request_psu_read("CH1", kind="poll")
-    _settled(qtbot, panel)
-    assert spd.released == 1
+    assert spd.engine.view().controller is None
+    script = spd.script()
+    script.set_output("CH2", True)                      # nothing of the panel's is on: another program may
+    assert spd.on("CH2")
+    script.close()
 
 
-def test_after_somebody_else_switched_off_only_a_new_click_switches_on(qtbot, spd, panel):
-    panel.request_psu_read("CH1")
-    _settled(qtbot, panel)
-    spd.control_ended = True
-    panel.request_psu_output("CH1", True)
-    panel.request_psu_output("CH2", True)               # clicked before anybody knew
-    _settled(qtbot, panel)
-    assert not spd.ch("CH1")["on"] and not spd.ch("CH2")["on"]
-    assert any("another program switched it off" in m for m in panel.heard)
+def test_the_panel_keeps_control_while_it_has_an_output_on(qtbot, spd, panel):
+    _on(qtbot, panel)
+    assert spd.engine.view().controller_name == "MetriDeck"
+    with pytest.raises(Exception, match="controlled by MetriDeck"):
+        spd.script().set_output("CH2", True)
 
-    panel.request_psu_read("CH1")
+
+def test_after_somebody_else_switched_off_a_click_on_the_old_view_is_refused(qtbot, spd, panel):
+    _on(qtbot, panel)
+    spd.script().set_output("CH1", False)               # anybody may switch off
+    panel.request_psu_output("CH2", True)               # clicked on a view from before that
     _settled(qtbot, panel)
-    assert spd.control_ended, "reading is no reason to take it back"
-    panel.request_psu_output("CH1", True)
+    assert not spd.on("CH2")
+    assert any("python switched CH1 off" in m and "click again" in m for m in panel.heard)
+    assert _state(panel) == "OFF", "the panel shows what is true now"
+
+    panel.request_psu_output("CH2", True)               # a new click on what is shown now
     _settled(qtbot, panel)
-    assert spd.ch("CH1")["on"]
+    assert spd.on("CH2")
+
+
+def test_override_takes_it_from_the_other_program(qtbot, spd, panel):
+    script = spd.script()
+    script.set_output("CH2", True)
+    _read(qtbot, panel)
+    assert "Controlled by python (PID 4120)" in panel._control_label.text()
+    panel.override()
+    _settled(qtbot, panel)
+    assert not spd.on("CH2")
+    assert any("taken from python (PID 4120)" in m and "CH2" in m for m in panel.heard)
 
 
 # ---- closing the window ------------------------------------------------------------------------------
@@ -437,127 +550,182 @@ def window(qtbot, spd, tmp_path, monkeypatch):
     registry.add_instrument("siglent-spd3303x", address="tcp://192.168.1.50:5025")
     win = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps"), StubWorker(),
                      make_fluke_worker=StubFlukeWorker)
-    qtbot.addWidget(win, before_close_func=lambda w: setattr(w, "answer", QMessageBox.StandardButton.No))
+    qtbot.addWidget(win)
     win.show()
     win.asked, win.warned, win.answer = [], [], QMessageBox.StandardButton.Cancel
     monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a: win.asked.append(a[2]) or win.answer))
     monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a: win.warned.append(a[2])))
     win.supply = win.meters_page.panels["siglent-spd3303x"]
-    return win
+    yield win
+    if spd.gate is not None:
+        spd.gate[2].set()
+    if isValid(win) and win.isVisible():
+        win.answer = QMessageBox.StandardButton.No
+        win.close()
+        qtbot.waitUntil(lambda: not isValid(win) or not win.isVisible(), timeout=5000)
 
 
-def _switch_on(qtbot, win) -> None:
-    win.supply.request_psu_output("CH1", True)
-    _settled(qtbot, win.supply)
+def _close(qtbot, win, asked: int = 1) -> None:
+    win.close()
+    qtbot.waitUntil(lambda: len(win.asked) >= asked or not win.isVisible(), timeout=5000)
 
 
 def test_cancel_keeps_the_window_open_and_the_output_on(qtbot, spd, window):
-    _switch_on(qtbot, window)
-    assert window.close() is False
-    assert window.isVisible() and spd.ch("CH1")["on"]
-    assert len(window.asked) == 1 and "CH1 is ON" in window.asked[0]
+    _on(qtbot, window.supply)
+    assert window.close() is False, "it looks before it asks"
+    qtbot.waitUntil(lambda: len(window.asked) == 1, timeout=5000)
+    assert window.isVisible() and spd.on()
+    assert "CH1 is ON" in window.asked[0]
+    window.supply.request_psu_output("CH2", True)       # changes go on again after Cancel
+    _settled(qtbot, window.supply)
+    assert spd.on("CH2")
 
 
 def test_yes_switches_off_and_closes_once_that_is_confirmed(qtbot, spd, window):
-    _switch_on(qtbot, window)
+    _on(qtbot, window.supply)
     window.answer = QMessageBox.StandardButton.Yes
     window.close()
     assert window.isVisible(), "not before the supply has confirmed it"
     qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
-    assert spd.ch("CH1")["on"] is False
+    assert not spd.on()
     assert len(window.asked) == 1
 
 
 def test_no_closes_and_leaves_the_output_on(qtbot, spd, window):
-    _switch_on(qtbot, window)
+    _on(qtbot, window.supply)
     window.answer = QMessageBox.StandardButton.No
     window.close()
     qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
-    assert spd.ch("CH1")["on"] is True
+    assert spd.on()
 
 
 def test_the_window_stays_open_and_says_so_when_switching_off_fails(qtbot, spd, window):
-    _switch_on(qtbot, window)
+    _on(qtbot, window.supply)
     window.answer = QMessageBox.StandardButton.Yes
-    spd.broken = "OUTPut CH1,OFF"
+    spd.fail("OUTPut CH1,OFF")
     window.close()
     qtbot.waitUntil(lambda: bool(window.warned), timeout=5000)
     assert window.isVisible()
     assert "CH1 may be ON" in window.warned[0]
 
 
+def test_closing_refuses_new_changes_until_it_is_cancelled(qtbot, spd, window):
+    _read(qtbot, window.supply)
+    entered, release = spd.hold("SYSTem:STATus?")       # the look before the question
+    window.close()
+    assert entered.wait(5)
+    window.supply.request_psu_output("CH1", True)
+    release.set()
+    qtbot.waitUntil(lambda: not window.supply.saves_pending(), timeout=5000)
+    assert not spd.on(), "nothing new is switched on while the window closes"
+
+
+def test_an_on_still_on_its_way_is_waited_for_before_the_question(qtbot, spd, window):
+    """N5: the question is asked about what is true once the running change has ended, not before."""
+    _read(qtbot, window.supply)
+    entered, release = spd.hold("OUTPut CH1,ON")
+    window.supply.request_psu_output("CH1", True)
+    assert entered.wait(5)
+    window.close()
+    qtbot.wait(200)
+    assert window.isVisible() and window.asked == []
+    release.set()
+    qtbot.waitUntil(lambda: bool(window.asked), timeout=5000)
+    assert "CH1 is ON" in window.asked[0]
+
+
 def test_a_safe_state_still_running_is_waited_for_in_sight(qtbot, spd, window):
+    _on(qtbot, window.supply)
     entered, release = spd.hold("OUTPut CH1,OFF")
     window.supply.safe_state_button.click()
     assert entered.wait(5)
+    window.answer = QMessageBox.StandardButton.Yes
     window.close()
-    assert window.isVisible()
+    qtbot.wait(200)
+    assert window.isVisible() and window.asked == [], "nothing is asked before the Safe State has ended"
     release.set()
+    qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
+    assert not spd.on()
+    assert window.asked and "CH1" not in window.asked[0], "only CH3, which a Safe State cannot confirm"
+    assert "CH3 OFF sent, not confirmed" in window.asked[0]
+
+
+def test_nothing_is_asked_when_the_outputs_are_off(qtbot, window):
+    _read(qtbot, window.supply)
+    window.close()
     qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
     assert window.asked == []
 
 
-def test_nothing_is_asked_when_the_outputs_are_off(qtbot, window):
-    window.supply.request_psu_read(None)
-    _settled(qtbot, window.supply)
-    window.close()
-    assert not window.isVisible()
-    assert window.asked == []
-
-
-@pytest.mark.parametrize("ch,lost_at", [("CH1", "SYSTem:STATus?"), ("CH3", "OUTPut CH3,ON")])
-def test_it_asks_when_the_link_is_lost_right_after_on_was_sent(qtbot, spd, window, ch, lost_at):
-    window.supply.request_psu_read(None)
-    _settled(qtbot, window.supply)
-    spd.broken, spd.cut = lost_at, True
+@pytest.mark.parametrize("ch,said", [("CH1", "CH1 is ON"), ("CH3", "CH3 may be ON")])
+def test_it_asks_when_the_link_is_lost_right_after_on_was_sent(qtbot, spd, window, ch, said):
+    _read(qtbot, window.supply)
+    spd.sim.fail(f"OUTPut {ch},ON", when="after", exc=TimeoutError("no answer"))
     window.supply.request_psu_output(ch, True)
     _settled(qtbot, window.supply)
-    assert window.close() is False
-    assert len(window.asked) == 1 and f"{ch} may be ON" in window.asked[0]
+    _close(qtbot, window)
+    assert len(window.asked) == 1 and said in window.asked[0], "CH1 is looked at again; CH3 cannot be"
 
 
 def test_it_asks_after_a_safe_state_that_failed(qtbot, spd, window):
-    spd.broken = ""
+    _on(qtbot, window.supply)
+    spd.fail("OUTPut CH1,OFF")
     window.supply.safe_state_button.click()
     _settled(qtbot, window.supply)
-    assert window.close() is False
-    assert "CH1 may be ON" in window.asked[0]
+    _close(qtbot, window)
+    assert "CH1 is ON" in window.asked[0]
 
 
 def test_it_does_not_ask_about_an_on_that_was_never_sent(qtbot, spd, window):
-    window.supply._psu_controls["CH1"]["known"] = True
-    window.supply._enqueue("user", lambda drv: drv.apply_output("CH1", volts=99.0, on=True), lambda _r, _e: None)
+    _read(qtbot, window.supply)
+    decided = window.supply._decided()
+    window.supply._enqueue("change", lambda drv: drv.apply_output(
+        "CH1", volts=99.0, on=True, **window.supply._as_decided(drv, decided)), lambda _r, _e: None)
     _settled(qtbot, window.supply)
+    assert "OUTPut CH1,ON" not in spd.sent
     window.close()
+    qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
     assert window.asked == []
 
 
 def test_it_asks_after_an_off_that_did_nothing(qtbot, spd, window):
-    spd.ch("CH1")["on"] = True
-    spd.ignored = "OUTPut CH1,OFF"
+    _on(qtbot, window.supply)
+    spd.sim.ignore("OUTPut CH1,OFF", count=10)
     window.supply.request_psu_output("CH1", False)
     _settled(qtbot, window.supply)
-    assert window.close() is False
+    _close(qtbot, window)
     assert len(window.asked) == 1 and "CH1" in window.asked[0]
 
 
-def _cannot_confirm_ch3(qtbot, spd, window) -> None:
-    window.supply.request_psu_output("CH3", True)
-    _settled(qtbot, window.supply)
-    spd.ignored = "OUTPut CH3,OFF"
+def test_it_asks_about_what_another_program_left_on_and_says_which(qtbot, spd, window):
+    script = spd.script()
+    script.set_output("CH2", True)
+    _read(qtbot, window.supply)
+    _close(qtbot, window)
+    assert "CH2 is ON (python, PID 4120)" in window.asked[0]
+    window.answer = QMessageBox.StandardButton.No
+    window.close()
+    qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
+    assert spd.on("CH2"), "No leaves it to that program"
+
+
+def _ch3_on(qtbot, window) -> None:
+    _on(qtbot, window.supply, "CH3")
     window.answer = QMessageBox.StandardButton.Yes
 
 
 def test_an_output_that_cannot_confirm_its_off_is_for_the_person_to_check(qtbot, spd, window):
-    _cannot_confirm_ch3(qtbot, spd, window)
+    _ch3_on(qtbot, window)
     window.close()
     qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
+    assert not spd.on("CH3")
     assert len(window.asked) == 2
     assert "CH3" in window.asked[1] and "cannot confirm" in window.asked[1]
+    assert spd.engine.view().output("CH3").responsible is None, "the person's word is recorded"
 
 
 def test_and_the_window_stays_open_if_they_do_not(qtbot, spd, window, monkeypatch):
-    _cannot_confirm_ch3(qtbot, spd, window)
+    _ch3_on(qtbot, window)
     buttons = QMessageBox.StandardButton
     monkeypatch.setattr(QMessageBox, "question", staticmethod(
         lambda *a: window.asked.append(a[2]) or (buttons.Yes if len(window.asked) == 1 else buttons.Cancel)))
@@ -565,26 +733,28 @@ def test_and_the_window_stays_open_if_they_do_not(qtbot, spd, window, monkeypatc
     qtbot.waitUntil(lambda: len(window.asked) == 2, timeout=5000)
     qtbot.wait(200)
     assert window.isVisible()
-    assert window.close() is False
-    assert len(window.asked) == 3 and "cannot confirm" in window.asked[2]
+    assert "CH3 OFF sent, not confirmed" in window.supply.outputs_left_on()
+    _close(qtbot, window, asked=3)
+    assert "CH3 OFF sent, not confirmed" in window.asked[2]
 
 
 @pytest.mark.parametrize("what", ["ask_release", "override"])
-def test_the_status_bars_buttons_reach_the_program_in_control(qtbot, window, monkeypatch, what):
-    script = {"name": "script", "pid": 4120, "kind": "client", "id": 3}
-    called = []
-    monkeypatch.setattr(ScpiInstrumentPanel, f"_{what}_now", lambda self: called.append(what) or (
-        script if what == "override" else ("script", True)))
+def test_the_status_bars_buttons_reach_the_program_in_control(qtbot, spd, window, what):
+    script = spd.script()
+    script.set_output("CH2", True)
     window.tabs.setCurrentWidget(window.meters_page)
     window.meters_page.select("siglent-spd3303x")
     window._on_service_status({"instruments": {"siglent-spd3303x": {
         "id": "siglent-spd3303x", "model": "siglent-spd3303x", "port": "tcp://192.168.1.50:5025", "state": "open",
-        "error": None, "identity": "x", "holder": None, "since": None, "controller": script, "waiting": [],
-        "retiring": False}}})
+        "error": None, "identity": "x", "holder": None, "since": None, "waiting": [], "retiring": False,
+        "outputs": to_wire(spd.engine.view())}}})
     assert window.desk_status.override_button.isVisibleTo(window)
     window.answer = QMessageBox.StandardButton.Yes
     (window._on_override if what == "override" else window._on_ask_release)()
     _settled(qtbot, window.supply)
-    assert called == [what]
     if what == "override":
-        assert "script" in window.asked[0] and "4120" in window.asked[0]
+        assert "python" in window.asked[0] and "4120" in window.asked[0]
+        assert not spd.on("CH2")
+    else:
+        assert spd.on("CH2")
+        assert any("python (PID 4120) controls it" in m for _t, m in window.messages)

@@ -54,11 +54,13 @@ class LocalBackend:
     """An engine of its own, in this process (a simulated instrument). The same calls as `OutputClient`."""
 
     def __init__(self, engine: OutputEngine, *, name: str, keep_outputs_on: bool = False,
-                 owns_engine: bool = True) -> None:
-        """`owns_engine`: closing this ends the engine too (else other sessions go on using it)."""
+                 owns_engine: bool = True, pid: int | None = None) -> None:
+        """`owns_engine`: closing this ends the engine too (else other sessions go on using it). `pid`: the
+        program this session is (this one by default)."""
         self.engine = engine
         self._owns = owns_engine
-        self.session = engine.open_session(name, pid=os.getpid(), keep_outputs_on=keep_outputs_on)
+        self.session = engine.open_session(name, pid=os.getpid() if pid is None else int(pid),
+                                           keep_outputs_on=keep_outputs_on)
         self.last_view = engine.view()
         self.auth = Auth(self.session, self.last_view.epoch)
         self.client_id: int | None = None
@@ -190,6 +192,11 @@ class OutputDriver:
         """What the service knows now, without asking the instrument."""
         return self._backend.view()
 
+    @property
+    def last_view(self) -> EngineStatus:
+        """The last look (`view()`, `status()` or an operation), without asking anybody."""
+        return self._backend.last_view
+
     def status(self, *, measure: bool = True) -> EngineStatus:
         """Ask the instrument: output states and (with `measure`) settings and readings."""
         return self._backend.status(measure=measure)
@@ -277,11 +284,12 @@ class OutputDriver:
         return self._backend.query(cmd)
 
     # ---- deciding -------------------------------------------------------------------------------------
-    def _decision(self, on: bool | None) -> dict[str, Any]:
+    def _decision(self, on: bool | None, auth: Auth | None = None, renew: bool | None = None) -> dict[str, Any]:
+        """`auth`: decided on what was known then (a person's click on what was shown); else now."""
         if on and self._refused:
             raise SafeStateLatched(f"{self.profile.display_name}: switching on is refused here for now")
-        renew, self._renew = self._renew, False
-        return {"auth": NOW, "renew": renew}
+        regain, self._renew = self._renew, False
+        return {"auth": NOW if auth is None else auth, "renew": regain if renew is None else bool(renew)}
 
     def refuse_to_switch_on(self, refuse: bool) -> None:
         """Refuse every ON from this driver until told otherwise (the engine's latch does the rest)."""
@@ -299,6 +307,14 @@ class OutputDriver:
         """Let other programs change it while this one stays connected. False: something this driver switched
         on may still be on, so it keeps control."""
         return self._backend.release()
+
+    def override(self, *, expected_controller: str, expected_epoch: int):
+        """Take control from exactly the program seen in control at `expected_epoch`: what it switched on goes
+        off first. `StaleDecision` if anything changed since."""
+        result = self._backend.override(expected_controller=expected_controller, expected_epoch=expected_epoch)
+        with contextlib.suppress(DsoError):
+            self._backend.view()
+        return result
 
     # ---- Safe State -----------------------------------------------------------------------------------
     def safe_state(self) -> list[SafeStateResult]:
@@ -422,9 +438,11 @@ class SupplyDriver(OutputDriver):
         return self.profile.channels
 
     def apply_output(self, channel: str, *, volts: float | None = None, amps: float | None = None,
-                     on: bool | None = None) -> ApplyResult:
-        """Settings and switch together, in an order that is safe while the output is live."""
-        result = self._backend.apply(self._channel(channel), volts=volts, amps=amps, on=on, **self._decision(on))
+                     on: bool | None = None, auth: Auth | None = None, renew: bool | None = None) -> ApplyResult:
+        """Settings and switch together, in an order that is safe while the output is live. `auth`: decided on
+        what was known then (refused if anything changed since); `renew`: a new decision after losing control."""
+        result = self._backend.apply(self._channel(channel), volts=volts, amps=amps, on=on,
+                                     **self._decision(on, auth, renew))
         self._backend.view()                    # what is known now, for `output_state`
         return result
 
@@ -452,10 +470,13 @@ class LoadDriver(OutputDriver):
 
     channels: tuple[str, ...] = (LOAD_INPUT,)
 
-    def apply_input(self, *, mode: str | None = None, level: float | None = None,
-                    on: bool | None = None) -> ApplyResult:
-        """Mode, level and switch together, in an order that is safe while the input is live."""
-        result = self._backend.apply_load(mode=mode, level=level, on=on, **self._decision(on))
+    def apply_input(self, *, mode: str | None = None, level: float | None = None, on: bool | None = None,
+                    expected_mode: str | None = None, auth: Auth | None = None,
+                    renew: bool | None = None) -> ApplyResult:
+        """Mode, level and switch together, in an order that is safe while the input is live. `expected_mode`: a
+        level alone is meant for this mode, and refused if the load is in another."""
+        kw: dict[str, Any] = {} if expected_mode is None else {"expected_mode": expected_mode}
+        result = self._backend.apply_load(mode=mode, level=level, on=on, **kw, **self._decision(on, auth, renew))
         self._backend.view()
         return result
 

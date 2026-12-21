@@ -80,7 +80,7 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
       operation ids, restart tests. Hidden until 7.
 - [x] 7. Cut over slots, Python API (`SupplyDriver`, `LoadDriver`), fakes, CLI, datalog. Remove old switching
       code from `scpi_profile.py`, `slots.py`, `server.py`, `client.py`.
-- [ ] 8. Desktop: panel on authoritative results, rearm, closing state machine (fence, reconcile, ask, also
+- [x] 8. Desktop: panel on authoritative results, rearm, closing state machine (fence, reconcile, ask, also
       other programs' outputs), CH3 acknowledgement.
 - [ ] 9. Remove leftovers, compatibility tests, docs (API guide limits section, help, release notes, known issues).
 
@@ -145,3 +145,28 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   engine/link suites already cover (late answer after Ctrl+C, readback mismatch, wrong IDN) were removed.
   `tests/desk/test_output_safety.py` (40) is skipped until step 8 rewrites it. Known for step 9 docs: supply or
   load drivers from plugins are not under the engine. Full suite 4717 passed, 49 skipped; examples 7 passed.
+- 2026-12-20, step 8: the supply/load panel shows only the engine's view (`_Output` wraps an `OutputView`; a lost
+  service connection keeps the last view, marked stale, as "UNKNOWN (was ON at ...)"; an OFF or Safe State that
+  never got there keeps the output "may be ON"). Every click carries the epoch of the view it was made on
+  (`Auth(session, epoch)`, `renew=True`): if anything that matters changed since, it is refused and the panel
+  shows what is true now ("not done: python switched CH1 off ... click again"). The panel's own OFF and its
+  letting go move the epoch by one; a click queued behind them is carried over only when the epoch moved by
+  exactly that step (`_bumping`). Switching on or Apply with nothing read yet reads first. Safe State goes at once
+  on the engine's urgent connection (no second Safe State after the queue); afterwards a latch row shows who did
+  it and `Enable outputs again` (rearm against the revision shown); ON and Apply are disabled while latched. CH3:
+  "UNKNOWN (ON sent)" / "(OFF sent: look at it)" and a `Confirm OFF` button (`acknowledge_off`), also after a Safe
+  State, which cannot confirm it. Another program in control is shown (from the engine view the service
+  publishes under `outputs`; the status bar's controller comes from there too); Override goes through the engine
+  (expected controller and epoch as shown); Ask to release says a script cannot be asked. N14: Apply sends only
+  the boxes a person changed, nothing if none; a level alone carries the mode it was read in (`expected_mode`).
+  Closing (window): fence every panel (only OFF, Confirm OFF and looking go in), a fresh look at each supply/load
+  after what it was doing has ended, then the question, listing other programs' outputs with name and PID;
+  Yes sends an ordinary OFF to everything on (no Safe State, so nothing stays latched for other programs), waits
+  in sight, warns and stays open if anything may still be on, then asks for a person's word on CH3-like outputs
+  and records it. Cancel, a failure or a No to a later question unfences. Not done: the closing does not hold
+  other programs back while it asks (what they switch on after the question stays theirs, with their
+  obligations); removing an instrument from the deck still only says what it leaves on. Engine views gained
+  `responsible_session`, `responsible_pid` and `controller_pid`; `LocalBackend(pid=)` for tests. Leftovers for
+  step 9: `unreported_outputs`, `note_switched_off`, `emergency_off_through_service`. Tests:
+  `tests/desk/test_output_safety.py` rewritten on one simulated instrument and engine (48). Full suite 4765 passed,
+  9 skipped; examples 7 passed.

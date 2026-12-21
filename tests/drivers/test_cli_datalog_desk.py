@@ -309,6 +309,8 @@ def test_desk_scpi_panel_meter_psu_load_and_profile_limits(qtbot):
 
     psu_msgs: list[str] = []
     psu_panel.message.connect(psu_msgs.append)
+    psu_panel.request_psu_read(None)                    # a click decides on what is shown: read first
+    qtbot.waitUntil(lambda: not psu_panel.saves_pending(), timeout=5000)
     psu_panel.request_psu_output("CH1", True)
     qtbot.waitUntil(lambda: psu_panel._psu_controls["CH1"]["state"].text() == "ON", timeout=5000)
     assert psu_panel.safe_state_button is not None
@@ -321,6 +323,8 @@ def test_desk_scpi_panel_meter_psu_load_and_profile_limits(qtbot):
     load_cfg = InstrumentConfig("sdl1", "siglent-sdl1020x", port=None, address="tcp://192.168.1.60:5025")
     load_panel = ScpiInstrumentPanel(load_cfg, fake=True)
     qtbot.addWidget(load_panel)
+    load_panel.request_load_read()
+    qtbot.waitUntil(lambda: not load_panel.saves_pending(), timeout=5000)
     assert load_panel._load_level_spin.maximum() == pytest.approx(30.0)
     assert load_panel._load_level_spin.suffix() == " A"
     load_panel._load_mode_combo.setCurrentText("CV")
