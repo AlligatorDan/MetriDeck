@@ -10,10 +10,11 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
-from ..errors import DsoError, ScopeTimeout, ServiceGone
+from ..errors import DsoError, ScopeTimeout, ServiceGone, UncertainExecution
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
@@ -80,6 +81,44 @@ class SeenViews:
             self.auth, self._auth_incarnation = auth, incarnation
 
 
+class OneEnd:
+    """The end of a program's session, as its own side asks for it: once, with one outcome. Whoever closes again, also
+    while the first is still at it, gets what that one got: what was switched off, or its error."""
+
+    def __init__(self, what: str) -> None:
+        self._what = what
+        self._lock = threading.Lock()
+        self._outcome: Future | None = None
+
+    @property
+    def asked(self) -> bool:
+        return self._outcome is not None
+
+    def once(self, end: Callable[[], list[SafeStateResult]]) -> list[SafeStateResult]:
+        with self._lock:
+            first = self._outcome is None
+            if first:
+                self._outcome = Future()
+            outcome = self._outcome
+        if first:
+            try:
+                outcome.set_result(end())
+            except Exception as exc:  # noqa: BLE001 - raised below, here and to whoever closes again
+                outcome.set_exception(exc)
+            except BaseException:               # Ctrl+C: this caller's own. The others are not told that all is well
+                outcome.set_exception(UncertainExecution(f"{self._what}: closing was interrupted, so what it switched "
+                                                         "off is not known here"))
+                raise
+        return list(outcome.result())
+
+    def dropped(self) -> None:
+        """It went without an end being asked for: nothing to say to whoever closes it after that."""
+        with self._lock:
+            if self._outcome is None:
+                self._outcome = Future()
+                self._outcome.set_result([])
+
+
 def _usable_id(value: Any) -> bool:
     """An id the service keeps whole (see `ScopeService._op_id`)."""
     return isinstance(value, str) and 0 < len(value) <= 64 and value.isprintable() and value.isascii()
@@ -104,7 +143,7 @@ class OutputClient(SeenViews):
         self.engine_incarnation: str = hello["engine_incarnation"]
         self._start_seen(status_from(hello["view"]))
         self.transition: tuple[str, int, int] | None = None    # the epoch change the last OFF or release made
-        self._closed = False
+        self._end = OneEnd(instrument_id)
 
     @classmethod
     def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",
@@ -322,24 +361,24 @@ class OutputClient(SeenViews):
     # ---- the end --------------------------------------------------------------------------------------
     def close(self, *, clean: bool = True) -> list[SafeStateResult]:
         """End this program's session. `clean`: what it left on stays on (a failed OFF is still switched off);
-        otherwise what it answers for is switched off, unless it connected with `keep_outputs_on`."""
-        if self._closed:
-            return []
-        self._closed = True
-        started = time.monotonic()
-        try:
-            results = list(results_from(self._call("out_end", clean=bool(clean))["results"]))
-        finally:
-            for remote in (self._urgent, self._remote):
-                try:
-                    remote.close(total_s=max(0.001, started + self.deadline_s - time.monotonic()))
-                except Exception:  # noqa: BLE001 - closing never hides what the end said
-                    remote.abort()
-        return results
+        otherwise what it answers for is switched off, unless it connected with `keep_outputs_on`. It ends once:
+        closed again (also from another thread meanwhile), this waits for that, and returns or raises the same."""
+        def end() -> list[SafeStateResult]:
+            started = time.monotonic()
+            try:
+                return list(results_from(self._call("out_end", clean=bool(clean))["results"]))
+            finally:
+                for remote in (self._urgent, self._remote):
+                    try:
+                        remote.close(total_s=max(0.001, started + self.deadline_s - time.monotonic()))
+                    except Exception:  # noqa: BLE001 - closing never hides what the end said
+                        remote.abort()
+        return self._end.once(end)
 
     def abort(self) -> None:
-        """Drop both connections at once, as a crash would: the service ends the session abnormally."""
-        self._closed = True
+        """Drop both connections at once, as a crash would: the service ends the session abnormally. It waits for
+        nothing. Closing after that says nothing (unless a close was under way: that one's outcome)."""
+        self._end.dropped()
         self._urgent.abort()
         self._remote.abort()
 
@@ -347,4 +386,6 @@ class OutputClient(SeenViews):
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None and self._end.asked:
+            return                          # closed in the block, which said how that went: its exception is what counts
         self.close(clean=exc_type is None)

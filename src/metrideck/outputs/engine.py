@@ -65,6 +65,7 @@ _SAME = 1e-9                        # a setting that reads back this close to a 
 _HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
 _STOPS_KEPT = 256              # Safe State requests remembered by id, also of sessions that have ended
+_ENDS_KEPT = 256               # ends whose outcome is remembered (one still under way always is)
 
 
 # ---- what the engine publishes ---------------------------------------------------------------------------
@@ -433,6 +434,7 @@ class OutputEngine:
         self._seq = itertools.count()
         self._sessions: dict[str, _Session] = {}
         self._stop_requests: OrderedDict = OrderedDict()   # (session, request id) -> the Safe State's future
+        self._ends: OrderedDict[str, Future] = OrderedDict()    # session -> its end: one outcome, whoever asks
         self._outputs = {ch: _Output(ch, profile.reportable(ch), ch in profile.settable) for ch in profile.outputs}
         self._epoch = 0
         self._last_change = "nothing yet"
@@ -1111,7 +1113,8 @@ class OutputEngine:
     def end_session(self, session: str, *, clean: bool, timeout: float | None = 120.0) -> list[SafeStateResult]:
         """The session ends. `clean`: on purpose, so what it left on stays on (but a failed OFF is still
         switched off). Otherwise what it answers for is switched off, unless it opted out. Returns once that is
-        done and on record."""
+        done and on record. A session ends once: asked again, also while its end is under way, or once it has gone,
+        this waits for that end and says what it did."""
         future = self._submit_end(session, clean=clean)
         self._publish()
         return [] if future is None else future.result(timeout)
@@ -1121,11 +1124,11 @@ class OutputEngine:
         (a job of it still running settles as not told: `_commit`), its control and its open block end, and a
         restoration it no longer waits for is abandoned. What it leaves on and what goes off is decided on the
         executor, once the job running now has settled (`_run_end`); the end's future completes once that is done
-        and on record."""
+        and on record. A session that is ending, or has ended: the future of that end (None: there was none)."""
         with self._after_handoff(), self._lock:
             s = self._sessions.get(session)
             if s is None or not s.alive:
-                return None
+                return self._ends.get(session)
             s.state = "ending"
             snap = self._snapshot if self._snapshot is not None and self._snapshot.session == session else None
             if snap is not None:
@@ -1139,8 +1142,12 @@ class OutputEngine:
                 self._controller = None
                 self._invalidate(f"{s.name} ended")
                 self._disrupt(f"{s.name} ended")
-            return self._submit(_Job(OFF, "end", lambda j: self._run_end(j, session, clean, snap, rsnap), None,
-                                     None))
+            future = self._submit(_Job(OFF, "end", lambda j: self._run_end(j, session, clean, snap, rsnap), None,
+                                       None))
+            self._ends[session] = future
+            for old in [sid for sid, f in self._ends.items() if f.done()][:max(0, len(self._ends) - _ENDS_KEPT)]:
+                del self._ends[old]
+            return future
 
     def acknowledge_on(self, session: str, on: Iterable[tuple[str, int]]) -> None:
         """The program of `session` has received the answer that these outputs are ON (`ApplyResult.on`,
@@ -1168,10 +1175,12 @@ class OutputEngine:
 
     def end_all_sessions(self, *, timeout: float = 30.0) -> list[str]:
         """The service is stopping: every session still open ends abnormally (what it answers for is switched
-        off, unless it opted out), and this waits for that. Returns what may still be on."""
+        off, unless it opted out), and this waits for that, and for every end already under way. Returns what may
+        still be on."""
         with self._lock:
             live = [sid for sid, s in self._sessions.items() if s.alive]
-        futures = [f for f in (self._submit_end(sid, clean=False) for sid in live) if f is not None]
+            futures = [f for f in self._ends.values() if not f.done()]
+        futures += [f for f in (self._submit_end(sid, clean=False) for sid in live) if f is not None]
         deadline = time.monotonic() + timeout
         for f in futures:
             try:
@@ -2092,12 +2101,12 @@ class OutputEngine:
     def _untold_why_locked(self, job: _Job) -> str | None:
         """Under the lock: why an ON this job brought about may not be told to its program now (None: it may)."""
         s = self._sessions.get(job.session) if job.session is not None else None
+        if s is None or not s.alive:
+            return "its program ended"
         if job.abandoned:
             return "whoever asked for it stopped waiting"
         if job.deadline is not None and time.perf_counter() >= job.deadline:
             return "its time ran out"
-        if s is None or not s.alive:
-            return "its program ended"
         if job.auth is None or job.auth.epoch != self._epoch or self._controller != job.session:
             return self._last_change
         return None
@@ -2296,9 +2305,25 @@ class OutputEngine:
 
     def _finish_and_retire(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
         try:
-            return self._run_finish_preserve(job, snap, normal)
+            report = self._run_finish_preserve(job, snap, normal)
+            with self._lock:
+                if job.outcome is _UNSENT and not job.abandoned:
+                    job.outcome = report        # (one with errors: a complete one decided it, `_restored`)
+            return report
         finally:
             self._retire_restoration(job)
+
+    def _restored(self, job: _Job, notes: Iterable[str] = ()) -> PreserveReport:
+        """(executor) A restoration is complete, or had nothing to do: on record first, and then, in one step, that
+        is its outcome, unless its program ended or stopped waiting before it, or may not be told what was switched
+        back on (`_commit`'s rule)."""
+        self._record_quietly()
+        with self._lock:
+            why = self._untold_why_locked(job) if job.switched_on or job.abandoned else None
+            if why is None:
+                job.outcome = PreserveReport((), tuple(notes), self._tells_on(job))
+                return job.outcome
+        raise Interrupted(why + (", so what was switched back on goes off" if job.switched_on else ""))
 
     def _run_finish_preserve(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
         errors: list[str] = []
@@ -2331,7 +2356,7 @@ class OutputEngine:
                                                                      now[ch]["settings"])
                 for ch in now))
             if not changed:
-                return PreserveReport()
+                return self._restored(job)
             # 1: everything that takes part goes off, confirmed, before any setting changes. One that is not proven
             # off may still be ON: nothing about it is changed, and it is not switched back on.
             failed: set[str] = set()
@@ -2378,21 +2403,20 @@ class OutputEngine:
                     raise
                 except (DsoError, ProtocolError) as exc:
                     errors.append(f"{ch}: {exc}")
-            # 3: ON again, only after a normal end and once everything is back
+            # 3: ON again, only after a normal end and once everything is back (all of it known before the first ON)
+            again = [ch for ch in now if normal and snap.saved[ch]["on"] is True]
+            for ch in [ch for ch in again if ch in snap.switched_off]:
+                notes.append(f"{ch} was switched off in the block, so it stays off")
+                again.remove(ch)
+            for ch in again:
+                if ch in p.settable and not snap.saved[ch]["settings"] and ch not in failed:
+                    errors.append(f"{ch} was not switched back on: its settings cannot be read back, so they "
+                                  "could not be restored")
             if not normal or errors:
                 if normal:
                     errors.append("nothing was switched back on, as not all settings were restored")
                 return PreserveReport(tuple(errors), tuple(notes))
-            for ch in now:
-                if snap.saved[ch]["on"] is not True:
-                    continue
-                if ch in snap.switched_off:
-                    notes.append(f"{ch} was switched off in the block, so it stays off")
-                    continue
-                if ch in p.settable and not snap.saved[ch]["settings"]:
-                    errors.append(f"{ch} was not switched back on: its settings cannot be read back, so they "
-                                  "could not be restored")
-                    continue
+            for ch in again:
                 self._checkpoint(job)
                 with self._lock:
                     if job.abandoned:
@@ -2407,20 +2431,9 @@ class OutputEngine:
                     raise
                 except Exception as exc:  # noqa: BLE001 - whatever it was, what went on again goes off
                     errors.append(f"{ch}: {exc}")
-                    for back in [*reenabled, ch]:
-                        self._switch_off_verified(back)
-                    break
-            if reenabled:
-                # on record before it is reported, and reported only if it may be (`_commit`'s rule): the timeout,
-                # the end and the outcome are decided under the lock, one or the other
-                self._record_quietly()
-                with self._lock:
-                    why = self._untold_why_locked(job)
-                    if why is None:
-                        job.outcome = PreserveReport(tuple(errors), tuple(notes),
-                                                     () if errors else self._tells_on(job))
-                        return job.outcome
-                raise Interrupted(f"{why}, so what was switched back on goes off")
+                    return PreserveReport((*errors, *self._off_where_still_mine(
+                        snap.session, [*reenabled, ch], "switched back on")), tuple(notes))
+            return self._restored(job, notes)
         except Exception as exc:  # noqa: BLE001 - reported to the block's caller
             errors.append(f"restoring was cut short: {exc}" if isinstance(exc, Interrupted) else str(exc))
             if not off_done:
@@ -2441,18 +2454,23 @@ class OutputEngine:
     def _off_where_still_mine(self, session: str, channels: list[str] | dict[str, int],
                               what: str) -> list[str]:
         """OFF to each of `channels` that `session` still answers for: for the activation given (a dict), or for
-        any (a list)."""
-        if self._urgent_waiting():
-            return []                       # the Safe State switches everything off itself
+        any (a list). Returns a line for each that is not confirmed off by this."""
         gens = channels if isinstance(channels, dict) else dict.fromkeys(channels, _ANY)
         out = []
         for ch, gen in gens.items():
             with self._lock:
                 if not self._still_answers(self._outputs[ch], session, gen):
                     continue                # off since, somebody else's now, or another ON of its program
+            if self._urgent_waiting():
+                out.append(f"{ch}, {what}, may still be ON: it is left to the Safe State under way, which switches "
+                           "everything off")
+                continue
             r = self._switch_off_verified(ch)
             if r.outcome == "failed":
                 out.append(f"{ch}, {what}, may still be ON ({r.detail})")
+            elif r.outcome == "unconfirmed":
+                out.append(f"{ch}, {what}, may still be ON: OFF was sent, but it is not proven off ({r.detail}); look "
+                           "at it, then confirm it is off")
         return out
 
     def _off_after_failed_restore(self, snap: _Snapshot) -> list[str]:

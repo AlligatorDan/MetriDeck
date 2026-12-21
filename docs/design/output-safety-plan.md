@@ -616,3 +616,16 @@ would have missed; planning it also found one of its own (W1). Steps, each commi
   not happen where it says fails. Whether an OFF had to go out is derived from the trace at the moment the event was
   admitted, not from what the engine says. Fifteen mutations of these rules were each noticed by a test
   (`tests/outputs/test_acknowledged.py`, `tests/service/test_acknowledged_on.py` and the matrix).
+- Step 3 (one outcome, for everybody entitled to it; V2, V9, S2, S3, S5, S6): the engine remembers every end's future
+  (`_ends`, bounded, but one still under way is never dropped). A session asked to end again, while its end is under
+  way or once it is forgotten, gets that end's outcome instead of "nothing to switch off", and a stopping service
+  waits for the ends already under way. The program's own side does the same (`OneEnd`: `OutputClient`,
+  `LocalBackend`, `OutputDriver`): a second `close()` waits for the first and returns, or raises, what that did;
+  `abort()` waits for nothing; a `with` block that closed itself ends with its own exception.
+  A restoration decides its outcome in one place and one lock step (`_restored`), also when it had nothing to do, so
+  an end at that very moment comes either before it (and the report says it was cut short) or after it (and what
+  was told stays on). An ON that fails ends it there: what went on again is switched off once, and no success is
+  considered after that. Whether everything could be restored is known before the first ON. Every OFF it sends on
+  that way is in its report if it is not confirmed, failed or only a person's to confirm, and so is an output it
+  leaves to a Safe State under way (`_off_where_still_mine`).
+  Tests: `tests/outputs/test_one_outcome.py`, `tests/service/test_one_end.py`; sixteen mutations, each noticed.

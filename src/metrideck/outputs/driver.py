@@ -19,7 +19,7 @@ from typing import Any
 from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile
 from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
-from .client import NOW, OutputClient, SeenViews
+from .client import NOW, OneEnd, OutputClient, SeenViews
 from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, PreserveReport, StopResult
 from .profile import compiled
 from .sim import SimInstrument
@@ -65,7 +65,7 @@ class LocalBackend(SeenViews):
         self.client_id: int | None = None
         self.lost = False
         self.transition: tuple[str, int, int] | None = None    # the epoch change the last OFF or release made
-        self._closed = False
+        self._end = OneEnd(engine.instrument_id)
 
     def _moved(self, moved) -> None:
         self.transition = None if not moved else (self.engine.incarnation, moved[0], moved[1])
@@ -147,14 +147,14 @@ class LocalBackend(SeenViews):
         return self._received(self.engine.finish_preserve(self.session, handle, normal=normal))
 
     def close(self, *, clean: bool = True) -> list[SafeStateResult]:
-        if self._closed:
-            return []
-        self._closed = True
-        try:
-            return self.engine.end_session(self.session, clean=clean)
-        finally:
-            if self._owns:
-                self.engine.close()
+        """As `OutputClient.close`: closed again, it says what the first close did."""
+        def end() -> list[SafeStateResult]:
+            try:
+                return self.engine.end_session(self.session, clean=clean)
+            finally:
+                if self._owns:
+                    self.engine.close()
+        return self._end.once(end)
 
     def abort(self) -> None:
         self.close(clean=False)
@@ -455,10 +455,9 @@ class OutputDriver:
 
     def close(self, *, clean: bool = True) -> list[SafeStateResult]:
         """End the session. `clean` (the default): what was left on stays on, on purpose. Otherwise it is
-        switched off, unless `keep_outputs_on`."""
+        switched off, unless `keep_outputs_on`. Returns what was switched off, and how that went; closed again, it
+        returns (or raises) the same."""
         with self._lock:
-            if self._closed:
-                return []
             self._closed = True
             return self._backend.close(clean=clean)
 
@@ -473,6 +472,8 @@ class OutputDriver:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         # an exception in the block is an abnormal end: what this program switched on goes off (unless kept)
+        if exc_type is not None and self._closed:
+            return                          # closed in the block, which said how that went: its exception is what counts
         self.close(clean=exc_type is None)
 
 
