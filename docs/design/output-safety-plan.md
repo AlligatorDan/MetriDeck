@@ -555,3 +555,15 @@ those causes, one step at a time, each committed green:
   admitted before an OFF was owed (an ended program's cleanup) is refused at its write (U5). Ended programs are
   forgotten in one place (`_reap_sessions_locked`, at every record), once they answer for nothing and no job of
   theirs runs; the programs from before a restart with them, which opens what that blocked (U6).
+- Step 5 (an end decided where the jobs run, and an ON told in one step): `_submit_end` is only the end's fence
+  on the caller's thread (the session is "ending": nothing more of it is admitted, sent or told; its control, its
+  open block and a restoration it no longer waits for end there); what it leaves on is decided on the executor
+  (`_run_end`), after the job running now has settled, and switched off there, so the end's future completes once
+  its OFFs have gone out, saying what was not confirmed (U9). A change ends in `_commit`: on record, then, under
+  the lock, an ON it switched on is the job's outcome only if its caller still waits, its time has not run out,
+  its program is open and in control and nothing changed since it was decided; otherwise its program is not told
+  and the ON is untold (`_settle`), so it goes off at any end (U3, U4). A restoration that switched something back
+  on commits by the same rule. `_wait` gives a caller that stops waiting the outcome decided before it did, as
+  `override`, `begin_preserve` and `finish_preserve` already did. `_after_job` and its follow-up cleanup are gone.
+  Every case of the interleaving matrix passes without marks. A consequence: while a program's end is being
+  settled, another program is refused control as long as the ending one answers for an output that may be on.

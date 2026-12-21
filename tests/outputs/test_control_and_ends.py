@@ -207,12 +207,21 @@ def test_a_change_that_timed_out_before_it_started_is_not_done_later(bench):
 
 
 def test_a_change_that_timed_out_while_running_says_it_may_take_effect(bench):
+    """Held at the read after its ON went out: not decided yet when its caller stops waiting. (Held inside the
+    write, the caller's giving up waits for the write, and the change may be decided by then: its caller is told
+    what was decided, `test_interleavings`.)"""
     s = bench.session()
     release = threading.Event()
-    bench.at("OUTPut CH1,ON", lambda: release.wait(5))
-    with pytest.raises(UncertainExecution, match="may take effect"):
-        bench.engine.apply(s, bench.auth(s), "CH1", on=True, timeout=0.2)
-    release.set()
+
+    def hold(cmd, _conn):
+        if cmd == "SYSTem:STATus?" and bench.sim.is_on("CH1"):
+            release.wait(5)
+    bench.sim.hook = hold
+    try:
+        with pytest.raises(UncertainExecution, match="may take effect"):
+            bench.engine.apply(s, bench.auth(s), "CH1", on=True, timeout=0.2)
+    finally:
+        release.set()
 
 
 # ---- operation ids and results --------------------------------------------------------------------------

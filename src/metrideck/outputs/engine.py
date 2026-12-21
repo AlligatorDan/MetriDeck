@@ -21,6 +21,10 @@ Safe State ahead of everything else. The rules are in docs/design/output-safety-
   cleanup, is not about a later one. The same rule (`_gate_locked`) admits a change and lets each of its writes
   go out: what was admitted before an OFF was owed is refused at its write. Programs that ended are forgotten in
   one place (`_reap_sessions_locked`), once they answer for nothing.
+* **Told or off**: a change's outcome is settled in one step under the lock (`_commit`): an ON its program is
+  told of is left on at a clean end; one it is not told of (cut short, its caller or its time gone, its program
+  ended) goes off at any end. An end is fenced on the caller's thread and decided on the executor (`_run_end`),
+  after whatever job of it was running has settled, and it is done once its OFFs have gone out.
 * **Safe State** is latched: once done, nothing is switched on or changed until a deliberate `rearm()` against
   that very Safe State.
 """
@@ -188,14 +192,19 @@ class _Session:
     name: str
     pid: int
     keep_outputs_on: bool
-    alive: bool = True
+    # "open"; "ending" from the moment its end is asked for (nothing more of it is admitted or told), until the
+    # executor has decided what it leaves on (`_run_end`); then "ended", and forgotten once it answers for nothing
+    state: Literal["open", "ending", "ended"] = "open"
     ended_why: str | None = None        # why it lost control: refused until it deliberately goes on
     results: OrderedDict = field(default_factory=OrderedDict)    # op id -> (request, Future)
-    snapshot: Any = None
     restoring: Any = None               # (job, snapshot) of the restoration it last asked for
-    untold: set = field(default_factory=set)    # outputs a job of its switched on and then failed: its program was
-                                                # not told they are on, so it does not leave them on
+    untold: set = field(default_factory=set)    # outputs a job of its switched on and did not settle as told
+                                                # (`_commit`): its program does not leave them on
     key: str = field(default_factory=lambda: secrets.token_hex(16))     # never published
+
+    @property
+    def alive(self) -> bool:
+        return self.state == "open"
 
 
 @dataclass(frozen=True)
@@ -210,7 +219,7 @@ class _Activation:
 @dataclass(frozen=True)
 class _OffDemand:
     """An OFF demanded of an output and not confirmed: `gen` is the output's `off_gen` when it was demanded (what a
-    person's word is about); `demander` a session id, or "<safe_state>", "<override>", "<recover>", "<cleanup>",
+    person's word is about); `demander` a session id, or "<safe_state>", "<override>", "<recover>", "<end>",
     "<several>"."""
 
     gen: int
@@ -280,9 +289,10 @@ _ANY = object()             # (`_still_answers`) any activation of a session
 class _Settled(Future):
     """The outcome of an OFF whose settings were refused: it cannot be called back either."""
 
-    def __init__(self, job: "_Job | None") -> None:
+    def __init__(self, job: "_Job | None", refused: Exception) -> None:
         super().__init__()
         self.job = job
+        self.refused = refused
 
     def cancel(self) -> bool:
         return False
@@ -607,7 +617,7 @@ class OutputEngine:
     # ---- the ledger: who answers for each output, and what OFF is owed (under the lock) ------------------------
     def _owe_off(self, o: _Output, to: str) -> None:
         """Under the lock: an OFF of `o` is owed from now on, demanded by `to` (a session id, or "<safe_state>",
-        "<override>", "<recover>", "<cleanup>"). What somebody else demanded is a barrier for everybody until it
+        "<override>", "<recover>", "<end>"). What somebody else demanded is a barrier for everybody until it
         is confirmed; a program's own OFF only for the others (one that two programs demanded: for both). Each
         demand is a new generation: a person's word that it is off is about the one they looked at."""
         demander = to
@@ -640,7 +650,7 @@ class OutputEngine:
         running = self._job.session if self._job is not None else None
         answering = {o.responsible for o in self._outputs.values()}
         for sid in [sid for sid, s in self._sessions.items()
-                    if not s.alive and sid != running and sid not in answering]:
+                    if s.state == "ended" and sid != running and sid not in answering]:
             del self._sessions[sid]
             if sid == "previous-service":
                 self._blocked = None    # whatever resolved it: the recovery, a Safe State, an OFF
@@ -911,31 +921,38 @@ class OutputEngine:
     @staticmethod
     def _then_raise(future: Future, refused: Exception) -> Future:
         """The OFF's own outcome first (a failed OFF matters more); else the refusal of the settings."""
-        out: Future = _Settled(getattr(future, "job", None))
+        out: Future = _Settled(getattr(future, "job", None), refused)
 
         def done(f: Future) -> None:
             exc = f.exception()
-            if exc is not None:
-                out.set_exception(exc)
-                return
-            err = type(refused)(f"{refused} ({off_outcome(getattr(f.result(), 'output', None))}; nothing else was "
-                                "changed)")
-            err.__cause__ = refused
-            out.set_exception(err)
+            out.set_exception(exc if exc is not None else OutputEngine._refusal(refused, f.result()))
         future.add_done_callback(done)
         return out
+
+    @staticmethod
+    def _refusal(refused: Exception, result: Any) -> Exception:
+        """The refusal of an OFF's settings, once the OFF is done, saying what is known of that OFF."""
+        err = type(refused)(f"{refused} ({off_outcome(getattr(result, 'output', None))}; nothing else was changed)")
+        err.__cause__ = refused
+        return err
 
     def _wait(self, future: Future, timeout: float | None, *, off: bool = False) -> Any:
         """A change not done within `timeout` is taken back if it has not started; once it has, it is not
         known whether it took effect, and it stops at its next step. An `off` is never taken back: it goes out,
-        however long that takes (but what was to follow it is not done)."""
+        however long that takes (but what was to follow it is not done). One that was decided before its caller
+        stopped waiting (`_commit`) is what it says: its caller is told, as if it had waited."""
         try:
             return future.result(timeout)
         except (TimeoutError, FutureTimeout):
             job = getattr(future, "job", None)
             sent = False
             if job is not None:
-                self._give_up(job)
+                decided = self._give_up(job)
+                if decided is not _UNSENT:
+                    refused = getattr(future, "refused", None)
+                    if refused is not None:
+                        raise self._refusal(refused, decided) from refused
+                    return decided
                 with self._lock:
                     sent = job.sent             # from now on nothing more goes out for it
             if off:
@@ -1099,49 +1116,30 @@ class OutputEngine:
         return [] if future is None else future.result(timeout)
 
     def _submit_end(self, session: str, *, clean: bool) -> Future | None:
+        """The end's fence, on the caller's thread: from now on nothing of this session is admitted, sent or told
+        (a job of it still running settles as not told: `_commit`), its control and its open block end, and a
+        restoration it no longer waits for is abandoned. What it leaves on and what goes off is decided on the
+        executor, once the job running now has settled (`_run_end`); the end's future completes once that is done
+        and on record."""
         with self._after_handoff(), self._lock:
             s = self._sessions.get(session)
             if s is None or not s.alive:
                 return None
-            s.alive = False
-            s.snapshot = None
+            s.state = "ending"
             snap = self._snapshot if self._snapshot is not None and self._snapshot.session == session else None
             if snap is not None:
                 self._snapshot = None
-            # a block it never finished: what that switched on goes off, whatever kind of end this is
-            in_block = set() if snap is None else {ch for ch in self._outputs if ch in snap.switched_off
-                                                   or ch in snap.energised and snap.saved[ch]["on"] is not True}
-            # and so does what a restoration it is no longer told the end of switches back on: not complete
             restoring, s.restoring = s.restoring, None
+            rsnap = None
             if restoring is not None and restoring[0].outcome is _UNSENT:
                 rjob, rsnap = restoring
-                rjob.abandoned = True
-                in_block |= {ch for ch in self._outputs if rsnap.saved[ch]["on"] is True or ch in rsnap.switched_off
-                             or ch in rsnap.energised}
+                rjob.abandoned = True       # not settled yet: it never will be (`_run_finish_preserve`)
             if self._controller == session:
                 self._controller = None
                 self._invalidate(f"{s.name} ended")
                 self._disrupt(f"{s.name} ended")
-            # (an ON a job of its still running sends, or has sent, is that job's: once it has ended, what went out
-            # is switched off, as its program was not told (`_after_job`); one it did not send changes nothing)
-            mine = []
-            for ch, o in self._outputs.items():
-                if o.responsible != session:
-                    continue
-                # an ON that went out and that its program was not told of is not one that was left on
-                if (o.needs_off or o.uncertain_since is not None or ch in s.untold
-                        or not (clean or s.keep_outputs_on) or ch in in_block):
-                    mine.append(ch)
-                else:
-                    o.activation = None         # left on on purpose: nobody answers for it any more
-            if not mine:
-                # what it answered for changed: on record before the end counts as done (and it is forgotten there,
-                # once no job of it runs any more: `_reap_sessions_locked`)
-                job = _Job(OFF, "end", lambda j: [], None, None)
-            else:
-                why = f"the service switched off {', '.join(mine)} for {self._who(session)}"
-                job = _Job(OFF, "cleanup", lambda j: self._run_cleanup(j, session, mine, why), None, None)
-            return self._submit(job)
+            return self._submit(_Job(OFF, "end", lambda j: self._run_end(j, session, clean, snap, rsnap), None,
+                                     None))
 
     def stop_admitting(self, why: str) -> None:
         """The service is stopping: nothing more is switched on or changed (switching off still is)."""
@@ -1357,52 +1355,34 @@ class OutputEngine:
             finally:
                 with self._lock:
                     self._job = None
-            follow = self._after_job(job, error)
+            self._settle(job)
             # what it changed is written down before anybody is told it is done
             record_error = self._record_quietly()
             if error is None and record_error is not None:
                 if isinstance(result, StopResult):
                     result = replace(result, record_error=record_error)
-                elif job.kind in ("end", "cleanup"):
+                elif job.kind == "end":
                     error = DsoError(f"{self.instrument_id}: {record_error}")
             if error is not None:
                 job.future.set_exception(error)
             else:
                 job.future.set_result(result)
-            if follow is not None and not self._closed:
-                self._submit(follow)
             try:
                 self._publish()
             except Exception:  # noqa: BLE001 - a view that cannot be made never stops what switches off
                 log.exception("%s: the view could not be published", self.instrument_id)
         self.link.close()
 
-    def _after_job(self, job: _Job, error: BaseException | None) -> _Job | None:
-        """(executor, once a job has ended) An ON it sent that its program was not told of is not one that program
-        left on. Still open: it is switched off when the program ends (`_Session.untold`), whatever kind of end
-        that is. Ended while the job ran: what it switched on, and what it answers for again, goes off now (the
-        cleanup returned)."""
-        sid = job.session
-        if sid is None:
-            return None
+    def _settle(self, job: _Job) -> None:
+        """(executor, once a job has ended) An ON it switched on that did not settle as told (`_commit`: the job
+        failed, was cut short, or its caller, its time or its program was gone) is not one its program left on: it
+        goes off when that program ends, whatever kind of end that is (`_run_end`, which runs after this)."""
+        if job.session is None or not job.switched_on:
+            return
         with self._lock:
-            s = self._sessions.get(sid)
-            if s is not None and s.alive:
-                if error is not None:
-                    s.untold.update(job.switched_on)
-                return None
-            chans = [ch for ch, o in self._outputs.items() if o.responsible in (None, sid)
-                     and (ch in job.switched_on or o.responsible == sid and o.answered())]
-            if not chans:
-                return None
-            for ch in chans:
-                o = self._outputs[ch]
-                if o.activation is None:
-                    o.activation = job.switched_on[ch]      # its ON, which its end left on
-                if not o.needs_off:
-                    self._owe_off(o, "<cleanup>")
-            why = f"the service switched off {', '.join(chans)} for {self._who(sid)}, which ended meanwhile"
-        return _Job(OFF, "cleanup", lambda j: self._run_cleanup(j, sid, chans, why), None, None)
+            s = self._sessions.get(job.session)
+            if s is not None and job.outcome is _UNSENT:
+                s.untold.update(job.switched_on)
 
     def _urgent_waiting(self) -> bool:
         with self._lock:
@@ -2073,13 +2053,43 @@ class OutputEngine:
         return self._read_state(ch) is not False
 
     def _result(self, job: _Job, ch: str) -> ApplyResult:
-        """What its program is told: from now on, it knows how `ch` is."""
+        """What its program would be told (`_commit` decides whether it is)."""
+        view = self.view()
+        return ApplyResult(ch, Auth(job.session, view.epoch), view.output(ch), moved=job.moved, view=view)
+
+    def _commit(self, job: _Job, ch: str) -> ApplyResult:
+        """(executor, at the end of a change) What its program is told, decided in one step with whether it may be
+        told: on record first, then, under the lock, an ON it switched on is told only if its caller still waits
+        (`_give_up`), its time has not run out, its program is still open (`_submit_end`) and in control, and
+        nothing changed since it was decided. Then it is the job's outcome, also for a caller that stops waiting
+        from now on (`_wait`). Otherwise the program is not told (`Interrupted`) and the ON is untold: it goes off
+        when its program ends (`_settle`, `_run_end`)."""
+        self._record_quietly()
+        result = self._result(job, ch)
         with self._lock:
+            why = self._untold_why_locked(job) if job.switched_on else None
+            if why is not None:
+                raise Interrupted(f"{self.instrument_id} {'the input' if ch == LOAD_INPUT else ch} was switched on, "
+                                  f"but {why}: its program is not told it is on, so it is not left on for it")
             s = self._sessions.get(job.session) if job.session is not None else None
             if s is not None:
-                s.untold.discard(ch)
-            view = self.view()
-            return ApplyResult(ch, Auth(job.session, view.epoch), view.output(ch), moved=job.moved, view=view)
+                s.untold.discard(ch)    # from now on its program knows how it is
+            if not job.abandoned:
+                job.outcome = result
+        return result
+
+    def _untold_why_locked(self, job: _Job) -> str | None:
+        """Under the lock: why an ON this job switched on may not be told to its program now (None: it may)."""
+        s = self._sessions.get(job.session) if job.session is not None else None
+        if job.abandoned:
+            return "whoever asked for it stopped waiting"
+        if job.deadline is not None and time.perf_counter() >= job.deadline:
+            return "its time ran out"
+        if s is None or not s.alive:
+            return "its program ended"
+        if job.auth is None or job.auth.epoch != self._epoch or self._controller != job.session:
+            return self._last_change
+        return None
 
     def _as_decided(self, ch: str, expect: dict[str, float]) -> None:
         """Right before an ON: the settings it was decided on are the ones the output has, read now. Raises
@@ -2173,8 +2183,7 @@ class OutputEngine:
             self._checkpoint(job)
             self._as_decided(ch, expect or {})
             self._switch(job, ch, True)
-            self._checkpoint(job)           # switched on, and then cut short: the caller must not count on it
-        return self._result(job, ch)
+        return self._commit(job, ch)        # (switched on, and then cut short: its program is not told)
 
     def _run_apply_load(self, job: _Job, mode: str | None, level: float | None, on: bool | None,
                         expected: str | None, expect_level: float | None = None) -> ApplyResult:
@@ -2183,7 +2192,7 @@ class OutputEngine:
         if on is False:
             if mode is None and level is None:
                 self._switch_off_and_wait(LOAD_INPUT)
-                return self._result(job, LOAD_INPUT)
+                return self._commit(job, LOAD_INPUT)
             self._off_before_settings(job, LOAD_INPUT)
         self._settings_settled(LOAD_INPUT)
         now = self._read_mode()
@@ -2226,8 +2235,7 @@ class OutputEngine:
             if on and expect_level is not None:
                 self._as_decided(LOAD_INPUT, {p.level_command(canon): expect_level})
             self._switch(job, LOAD_INPUT, True)
-            self._checkpoint(job)
-        return self._result(job, LOAD_INPUT)
+        return self._commit(job, LOAD_INPUT)
 
     def _read_saved(self, ch: str) -> dict[str, Any]:
         """The settings of one output as they are now, strictly read. Empty if it has none to restore."""
@@ -2392,15 +2400,15 @@ class OutputEngine:
                         self._switch_off_verified(back)
                     break
             if reenabled:
-                # on record before it is reported, and reported only if its caller still waits: the timeout and the
-                # outcome are decided under the lock, one or the other
+                # on record before it is reported, and reported only if it may be (`_commit`'s rule): the timeout,
+                # the end and the outcome are decided under the lock, one or the other
                 self._record_quietly()
                 with self._lock:
-                    if not job.abandoned and (job.deadline is None or time.perf_counter() < job.deadline):
+                    why = self._untold_why_locked(job)
+                    if why is None:
                         job.outcome = PreserveReport(tuple(errors), tuple(notes))
                         return job.outcome
-                raise Interrupted("whoever asked for it stopped waiting, or its time ran out, so what was switched "
-                                  "back on goes off")
+                raise Interrupted(f"{why}, so what was switched back on goes off")
         except Exception as exc:  # noqa: BLE001 - reported to the block's caller
             errors.append(f"restoring was cut short: {exc}" if isinstance(exc, Interrupted) else str(exc))
             if not off_done:
@@ -2477,7 +2485,7 @@ class OutputEngine:
         """Outputs a program had switched on before the service restarted. Until they are confirmed off,
         changes are refused; they are switched off as soon as the instrument is proven to be the same one."""
         previous = _Session("previous-service", "a program connected before the service restarted", 0, False,
-                            alive=False)
+                            state="ended")
         with self._lock:
             self._sessions[previous.id] = previous
             channels = []
@@ -2600,12 +2608,42 @@ class OutputEngine:
                 stop.revision, why, ", ".join(f"{r.channel} {r.outcome}" for r in stop.results))
         return stop
 
-    def _run_cleanup(self, job: _Job, session: str, channels: list[str], why: str) -> list[SafeStateResult]:
-        log.warning("%s: %s", self.instrument_id, why)
+    def _run_end(self, job: _Job, session: str, clean: bool, snap: _Snapshot | None,
+                 rsnap: _Snapshot | None) -> list[SafeStateResult]:
+        """(executor) A session's end, decided here, after every job of it that could switch something on has
+        settled (`_submit_end` fenced it): what it was told is on stays on at a clean end (or with
+        `keep_outputs_on`); everything else it answers for goes off, and is switched off here, before the end is
+        done: an OFF that is owed, an ON that may still land, one it was not told of, what a block it never
+        finished switched on, and what a restoration it no longer waited for switched back on."""
+        with self._lock:
+            s = self._sessions.get(session)
+            keep = s is not None and s.keep_outputs_on
+            untold = set() if s is None else set(s.untold)
+            # a block it never finished: what that switched on goes off, whatever kind of end this is; and so does
+            # what a restoration it no longer waited for switches back on: not complete
+            in_block = set() if snap is None else {ch for ch in self._outputs if ch in snap.switched_off
+                                                   or ch in snap.energised and snap.saved[ch]["on"] is not True}
+            if rsnap is not None:
+                in_block |= {ch for ch in self._outputs if rsnap.saved[ch]["on"] is True or ch in rsnap.switched_off
+                             or ch in rsnap.energised}
+            mine = []
+            for ch, o in self._outputs.items():
+                if o.responsible != session:
+                    continue
+                if (o.needs_off or o.uncertain_since is not None or ch in untold
+                        or not (clean or keep) or ch in in_block):
+                    mine.append(ch)
+                else:
+                    o.activation = None         # left on on purpose, as its program was told: nobody answers for it
+            if s is not None:
+                s.state = "ended"               # forgotten once it answers for nothing (`_reap_sessions_locked`)
+        if not mine:
+            return []
+        log.warning("%s: the service switched off %s for %s", self.instrument_id, ", ".join(mine), self._who(session))
         results = []
-        for ch in channels:
+        for ch in mine:
             with self._lock:
-                still = self._outputs[ch].responsible == session
+                still = self._still_answers(self._outputs[ch], session, _ANY)
             if still:
                 results.append(self._switch_off_verified(ch))
         return results

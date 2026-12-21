@@ -34,17 +34,9 @@ EVENTS = ("clean-end", "abnormal-end", "keep-end", "timeout", "timeout+clean-end
           "b-off")
 _WAIT = 1.0         # how long a point waits for its event (one that waits for the record goes on after it)
 
-# cases that fail before round 10's step 5, which takes them out (strict: one that passes fails). Step 4 took
-# out U5 (a change admitted before an OFF was owed is checked against it before it is written).
-_U3 = "U3: a caller that stopped waiting after its ON succeeded inside is not counted as told or untold"
-_U4 = "U4: an end admitted after the job's result was made undoes an ON its program was told of"
-KNOWN: dict[tuple[str, str, bool], str] = {
-    **{(point, event, ignored): _U3 for point in ("result-made", "recorded")
-       for event in ("timeout", "timeout+clean-end") for ignored in (False, True)},
-    ("result-made", "clean-end", False): _U4,
-    ("result-made", "keep-end", False): _U4,
-    ("result-made", "b-takes-over", False): _U4,
-}
+# every case passes since round 10's steps 4 and 5 (U5 at step 4; U3 and U4 at step 5): a case that fails is a
+# regression, not a known gap
+KNOWN: dict[tuple[str, str, bool], str] = {}
 
 
 class _Case:
@@ -345,4 +337,33 @@ def test_a_restoration_and_a_clean_end_agree_on_what_stays_on(nth):
         told = isinstance(got, PreserveReport) and not got.errors
         assert told == b.sim.is_on("CH1"), (nth, got, b.sim.on_history("CH1"))
     finally:
+        e.close()
+
+
+def test_a_caller_that_stops_waiting_just_after_its_on_was_decided_is_told_it_is_on():
+    """U3, the other side: the ON was settled as told a moment before its caller stopped waiting. The caller is
+    told what was decided, as if it had waited, and a clean end leaves it on."""
+    b = Bench()
+    e = b.engine
+    a = b.session("A")
+    decided, go = threading.Event(), threading.Event()
+    real = e._commit
+
+    def commit(job, ch):
+        out = real(job, ch)
+        decided.set()
+        go.wait(5)
+        return out
+    e._commit = commit
+    try:
+        future = e.submit_apply(a, b.auth(a), "CH1", on=True)
+        assert decided.wait(5)
+        got = _catch(lambda: e._wait(future, 0.01))
+        go.set()
+        assert isinstance(got, ApplyResult) and got.output.state == "on", got
+        e.end_session(a, clean=True)
+        e.status(b.session("observer"))
+        assert b.sim.is_on("CH1"), b.sim.on_history("CH1")
+    finally:
+        go.set()
         e.close()
