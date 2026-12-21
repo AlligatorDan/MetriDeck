@@ -449,3 +449,12 @@ block between it and the write.
   the transport has it, at most `_HANDOFF_WAIT_S`: past that, the stop is admitted while the write may still be
   on its way, and comes after it (S8). An ON to an output that already reads ON is not counted as switched on in
   its block (S10). Tests: `tests/outputs/test_owed_through_ends.py`.
+- Batch 2 (an ON carries what it was decided on): an ON may carry the settings the person saw (`expect_volts`,
+  `expect_amps`; for a load `expected_mode` and `expect_level`), and the engine reads them back right before it
+  switches on, in the same job: if one differs by more than half its tolerance, nothing is switched on
+  (`_as_decided`, `StaleDecision`). This closes the timing gaps between the panel's view and the engine's (an ON
+  queued behind an Apply, a late Apply completion, a write still being verified) in one place, whatever the order
+  of publications (S1, S2, S7). The panel sends the settings its boxes show, which must be the painted ones
+  (edited or not), and repaints once an Apply's edits are settled. Contract `protected_outputs/4`. Tests:
+  `tests/outputs/test_on_as_shown.py`, `tests/service/test_on_as_shown.py`, panel tests in
+  `tests/desk/test_output_safety.py`.

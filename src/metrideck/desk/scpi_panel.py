@@ -1373,6 +1373,7 @@ class ScpiInstrumentPanel(QWidget):
         def done(result: Any, error: str) -> None:
             if not error:
                 ctrl["edited"] -= {box for box, value in sent.items() if ctrl[box].value() == value}
+                self._paint_outputs()       # what it has now, in the boxes no longer typed over
             self._on_psu_done(ch, result, error)
 
         self._enqueue("change", _do, done)
@@ -1383,13 +1384,14 @@ class ScpiInstrumentPanel(QWidget):
             self._paint_outputs()               # the button goes back: nothing was switched
             return
         decided = self._held(f"on:{ch}", self._decided()) if enabled else None
-        if decided is _CHANGED or enabled and not self._settings_shown(ch):
+        expect = None if decided is _CHANGED else self._settings_shown(ch) if enabled else {}
+        if expect is None:
             self._paint_outputs()
             return
 
         def _do(drv: OutputDriver) -> dict[str, PowerReading]:
-            if enabled:
-                drv.apply_output(ch, on=True, **self._as_decided(drv, decided))
+            if enabled:     # at the settings the boxes showed, or not at all
+                drv.apply_output(ch, on=True, **expect, **self._as_decided(drv, decided))
             else:
                 self._bumping(drv, lambda: drv.apply_output(ch, on=False))
             return {ch: drv.read_output(ch)} if measured else {}
@@ -1401,26 +1403,33 @@ class ScpiInstrumentPanel(QWidget):
 
         self._switch(ch, enabled, _do, done)
 
-    def _settings_shown(self, ch: str) -> bool:
-        """(GUI, at ON) Is what it would go on at what the boxes show? Not if the painted view does not say its
-        settings (it reads them; click again), nor if a value typed in a box is not applied yet."""
+    def _settings_shown(self, ch: str) -> dict[str, float] | None:
+        """(GUI, at ON) The settings ON is decided on, for the engine to check right before it switches on
+        (`expect_volts`, `expect_amps`): the ones the boxes show, which are the output's own as painted. None (and
+        said): the painted view does not say them (it reads them; click again), or a box shows something else (a
+        value typed and not applied, or one not yet repainted)."""
         ctrl = self._psu_controls[ch]
         if "v_spin" not in ctrl:
-            return True
+            return {}
         if not ctrl.get("known"):
             self.message.emit(f"{self._display_name}: reading the settings of {ch} first. Check them, then click "
                               "ON again.")
             self.request_psu_read(ch)
-            return False
-        typed = [name for box, name, now in (("v_spin", "voltage", ctrl["shown"][0]), ("i_spin", "current",
-                                                                                    ctrl["shown"][1]))
-                 if box in ctrl["edited"] and abs(float(ctrl[box].value()) - now) > 1e-9]
-        if typed:
-            v, i = ctrl["shown"]
-            self.message.emit(f"{self._display_name}: the {' and '.join(typed)} typed for {ch} is not applied: it "
-                              f"would go on at {v:g} V, {i:g} A. Click Apply first (or type its own value back).")
-            return False
-        return True
+            return None
+        v, i = ctrl["shown"]
+        boxes = {name: (float(ctrl[box].value()), round(now, ctrl[box].decimals()))
+                 for box, name, now in (("v_spin", "voltage", v), ("i_spin", "current", i))}
+        differ = [name for name, (box, now) in boxes.items() if abs(box - now) > 1e-9]
+        if differ:
+            typed = any(box in ctrl["edited"] for box in ("v_spin", "i_spin"))
+            self.message.emit(f"{self._display_name}: the {' and '.join(differ)} shown for {ch} "
+                              + ("is typed and not applied" if typed else "is not its setting now")
+                              + f": it would go on at {v:g} V, {i:g} A. "
+                              + ("Click Apply first (or type its own value back)." if typed else "Look again."))
+            if not typed:
+                self._paint_outputs()
+            return None
+        return {"expect_volts": v, "expect_amps": i}
 
     def request_confirm_off(self, ch: str) -> None:
         """A person's word, after looking at the instrument, that an output only a person can confirm is off. It
@@ -1518,6 +1527,7 @@ class ScpiInstrumentPanel(QWidget):
         def done(result: Any, error: str) -> None:
             if not error and (self._load_mode_combo.currentText(), self._load_level_spin.value()) == (mode, level):
                 self._load_edited = set()
+                self._paint_outputs()       # what it has now, no longer typed over
             self._on_load_done(result, error)
 
         # a live load may go off for this and on again
@@ -1530,13 +1540,14 @@ class ScpiInstrumentPanel(QWidget):
             self._paint_outputs()
             return
         decided = self._held(f"on:{LOAD_INPUT}", self._decided()) if checked else None
-        if decided is _CHANGED or checked and not self._load_settings_shown():
+        expect = None if decided is _CHANGED else self._load_settings_shown() if checked else {}
+        if expect is None:
             self._paint_outputs()
             return
 
         def _do(drv: OutputDriver) -> Any:
-            if checked:
-                drv.apply_input(on=True, **self._as_decided(drv, decided))
+            if checked:     # in the mode and at the level shown, or not at all
+                drv.apply_input(on=True, **expect, **self._as_decided(drv, decided))
             else:
                 self._bumping(drv, lambda: drv.apply_input(on=False))
             return drv.read_input()
@@ -1548,22 +1559,28 @@ class ScpiInstrumentPanel(QWidget):
 
         self._switch(LOAD_INPUT, checked, _do, done)
 
-    def _load_settings_shown(self) -> bool:
-        """(GUI, at Input ON) `_settings_shown`, for the load's mode and level."""
+    def _load_settings_shown(self) -> dict[str, Any] | None:
+        """(GUI, at Input ON) `_settings_shown`, for the load's mode and level (`expected_mode`, `expect_level`)."""
         if self._load_mode_combo is None or self._load_level_spin is None:
-            return True
+            return {}
         own = self._load_own
         if own is None:
             self.message.emit(f"{self._display_name}: reading the load's mode and level first. Check them, then "
                               "click Input ON again.")
             self.request_load_read()
-            return False
-        if self._load_edited and (self._load_mode_combo.currentText() != own[0]
-                                  or abs(float(self._load_level_spin.value()) - own[1]) > 1e-9):
-            self.message.emit(f"{self._display_name}: the mode or level typed is not applied: the input would go on "
-                              f"in {own[0]} at {own[1]:g}. Click Apply first.")
-            return False
-        return True
+            return None
+        spin = self._load_level_spin
+        if (self._load_mode_combo.currentText() != own[0]
+                or abs(float(spin.value()) - round(own[1], spin.decimals())) > 1e-9):
+            typed = bool(self._load_edited)
+            self.message.emit(f"{self._display_name}: the mode or level shown "
+                              + ("is typed and not applied" if typed else "is not the load's now")
+                              + f": the input would go on in {own[0]} at {own[1]:g}. "
+                              + ("Click Apply first." if typed else "Look again."))
+            if not typed:
+                self._paint_outputs()
+            return None
+        return {"expected_mode": own[0], "expect_level": own[1]}
 
     def request_load_read(self, *, kind: str = "read") -> None:
         self._enqueue(kind, lambda drv: drv.read_input(), self._on_load_done)

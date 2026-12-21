@@ -477,12 +477,16 @@ class SupplyDriver(OutputDriver):
         return self.profile.channels
 
     def apply_output(self, channel: str, *, volts: float | None = None, amps: float | None = None,
-                     on: bool | None = None, auth: Auth | None = None, renew: bool | None = None) -> ApplyResult:
+                     on: bool | None = None, auth: Auth | None = None, renew: bool | None = None,
+                     expect_volts: float | None = None, expect_amps: float | None = None) -> ApplyResult:
         """Settings and switch together, in an order that is safe while the output is live. `auth`: decided on
-        what was known then (refused if anything changed since); `renew`: a new decision after losing control."""
+        what was known then (refused if anything changed since); `renew`: a new decision after losing control.
+        `expect_volts`, `expect_amps`: the settings an ON was decided on (refused at any others)."""
         ch = self._channel(channel)
+        expect = {k: v for k, v in (("expect_volts", expect_volts), ("expect_amps", expect_amps)) if v is not None}
         with self._change([ch]):
-            return self._backend.apply(ch, volts=volts, amps=amps, on=on, **self._decision(on, auth, renew))
+            return self._backend.apply(ch, volts=volts, amps=amps, on=on, **expect,
+                                       **self._decision(on, auth, renew))
 
     def set_voltage(self, channel: str, volts: float) -> None:
         self.apply_output(channel, volts=volts)
@@ -510,10 +514,13 @@ class LoadDriver(OutputDriver):
 
     def apply_input(self, *, mode: str | None = None, level: float | None = None, on: bool | None = None,
                     expected_mode: str | None = None, auth: Auth | None = None,
-                    renew: bool | None = None) -> ApplyResult:
+                    renew: bool | None = None, expect_level: float | None = None) -> ApplyResult:
         """Mode, level and switch together, in an order that is safe while the input is live. `expected_mode`: a
-        level alone is meant for this mode, and refused if the load is in another."""
+        level alone is meant for this mode, and refused if the load is in another; with `expect_level`, what an
+        ON was decided on (refused at any other)."""
         kw: dict[str, Any] = {} if expected_mode is None else {"expected_mode": expected_mode}
+        if expect_level is not None:
+            kw["expect_level"] = expect_level
         with self._change([LOAD_INPUT]):
             return self._backend.apply_load(mode=mode, level=level, on=on, **kw, **self._decision(on, auth, renew))
 

@@ -1521,10 +1521,13 @@ class ScopeService:
         refused, (auth, volts, amps, deadline) = self._settings_of(
             on, lambda: (self._auth(conn, h), self._number(h, "volts"), self._number(h, "amps"),
                          self._deadline(conn, h)), 4)
+        # what an ON was decided on (an OFF ignores it)
+        expect = {} if on is not True else {"expect_volts": self._number(h, "expect_volts"),
+                                             "expect_amps": self._number(h, "expect_amps")}
         timeout = self._timeout(on, deadline, f"{engine.instrument_id} {h.get('channel', '')}")
         result = engine.apply(conn.out_session, auth, str(h.get("channel", "")), volts=volts, amps=amps, on=on,
                               op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True,
-                              timeout=timeout, deadline=deadline)
+                              timeout=timeout, deadline=deadline, **expect)
         self._then_refuse(refused, result)
         return {"ok": True, "result": to_wire(result)}, b""
 
@@ -1572,10 +1575,11 @@ class ScopeService:
             return self._auth(conn, h), (mode, expected), self._number(h, "level"), self._deadline(conn, h)
         refused, (auth, modes, level, deadline) = self._settings_of(on, read, 4)
         mode, expected = modes or (None, None)
+        expect = {} if on is not True else {"expect_level": self._number(h, "expect_level")}
         timeout = self._timeout(on, deadline, f"{engine.instrument_id} input")
         result = engine.apply_load(conn.out_session, auth, mode=mode, level=level, on=on, expected_mode=expected,
                                    op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True,
-                                   timeout=timeout, deadline=deadline)
+                                   timeout=timeout, deadline=deadline, **expect)
         self._then_refuse(refused, result)
         return {"ok": True, "result": to_wire(result)}, b""
 

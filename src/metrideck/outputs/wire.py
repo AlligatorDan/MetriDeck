@@ -10,9 +10,10 @@ from typing import Any
 from ..drivers.protocols import SafeStateResult
 from .engine import ApplyResult, Auth, EngineStatus, OutputView, OverrideResult, PreserveReport, StopResult
 
-PROTECTED_VERSION = 3       # 2: decisions carry their age, incarnation and OFF generation (review of 2026-12-20);
+PROTECTED_VERSION = 4       # 2: decisions carry their age, incarnation and OFF generation (review of 2026-12-20);
                             # 3: every change says when it was decided and until when it is waited for, and its
-                            # result comes with the view it was taken in (review of 2026-12-21)
+                            # result comes with the view it was taken in (review of 2026-12-21); 4: an ON can carry
+                            # the settings it was decided on (`expect_volts`, `expect_amps`, `expect_level`)
 CAPABILITY = f"protected_outputs/{PROTECTED_VERSION}"
 
 

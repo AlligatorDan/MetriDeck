@@ -190,21 +190,24 @@ class OutputClient(SeenViews):
 
     def apply(self, channel: str, *, volts: float | None = None, amps: float | None = None,
               on: bool | None = None, auth: Auth | str | None = None, op_id: str | None = None,
-              renew: bool = False) -> ApplyResult:
+              renew: bool = False, expect_volts: float | None = None,
+              expect_amps: float | None = None) -> ApplyResult:
+        """`expect_volts`, `expect_amps`: the settings an ON was decided on; it is refused at any others."""
         self.transition = None
         return self._result(apply_from(self._call("out_apply", channel=channel, volts=volts, amps=amps, on=on,
-                                                  epoch=self._epoch(auth), op_id=op_id, renew=renew)["result"]))
+                                                  epoch=self._epoch(auth), op_id=op_id, renew=renew,
+                                                  expect_volts=expect_volts, expect_amps=expect_amps)["result"]))
 
     def _moved(self, moved) -> None:
         self.transition = None if not moved else (self.engine_incarnation, int(moved[0]), int(moved[1]))
 
     def apply_load(self, *, mode: str | None = None, level: float | None = None, on: bool | None = None,
                    expected_mode: str | None = None, auth: Auth | str | None = None, op_id: str | None = None,
-                   renew: bool = False) -> ApplyResult:
+                   renew: bool = False, expect_level: float | None = None) -> ApplyResult:
         self.transition = None
         return self._result(apply_from(self._call("out_apply_load", mode=mode, level=level, on=on,
                                                   expected_mode=expected_mode, epoch=self._epoch(auth), op_id=op_id,
-                                                  renew=renew)["result"]))
+                                                  renew=renew, expect_level=expect_level)["result"]))
 
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
         """Every output off now, whoever controls it; then nothing changes until somebody rearms it. On the

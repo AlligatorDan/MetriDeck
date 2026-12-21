@@ -1516,3 +1516,116 @@ def test_a_publication_from_an_engine_the_panel_has_not_looked_at_makes_it_look(
     finally:
         script.close()
         other.engine.close()
+
+
+# ---- review 7, batch 2: ON goes out at the settings the panel showed, or not at all ------------------------------
+def _on_as_shown(qtbot, spd, panel, ch: str = "CH1") -> None:
+    """Click ON; then: either it did not go on, or it went on at what the boxes showed at the click."""
+    c = panel._psu_controls[ch]
+    shown = (c["v_spin"].value(), c["i_spin"].value())
+    c["toggle"].click()
+    _settled(qtbot, panel)
+    if spd.on(ch):
+        v, i = spd.sim.setting(ch)
+        assert (round(v, 3), round(i, 3)) == shown, (shown, (v, i), panel.heard)
+
+
+def test_on_queued_behind_an_apply_does_not_go_on_at_the_applied_value(qtbot, spd, panel):
+    """S1."""
+    _read(qtbot, panel)
+    c = panel._psu_controls["CH1"]
+    inside, gate = spd.hold("CH1:VOLTage 30")
+    c["v_spin"].setValue(30)
+    c["apply"].click()
+    try:
+        assert inside.wait(5)
+        c["v_spin"].setValue(5)
+        c["toggle"].click()
+    finally:
+        gate.set()
+    _settled(qtbot, panel)
+    assert not (spd.on() and spd.sim.setting("CH1")[0] == 30.0 and c["v_spin"].value() == 5.0), panel.heard
+    assert not spd.on(), panel.heard
+
+
+def test_on_after_an_apply_finished_behind_a_publication_is_at_what_is_shown(qtbot, spd, panel):
+    """S2: the completion of an older Apply does not leave a box showing what the output does not have."""
+    from PySide6.QtCore import QThreadPool
+
+    _read(qtbot, panel)
+    c = panel._psu_controls["CH1"]
+    c["v_spin"].setValue(6)
+    c["apply"].click()
+    assert QThreadPool.globalInstance().waitForDone(5000)
+    script = spd.script()
+    script.set_voltage("CH1", 30)
+    script.set_output("CH1", False)
+    script.close()
+    panel.set_status(_published(spd), os.getpid())
+    _settled(qtbot, panel)
+    _on_as_shown(qtbot, spd, panel)
+
+
+def test_on_with_a_box_left_over_from_before_is_refused_by_the_engine(qtbot, spd, panel):
+    """S1/S2/S7: whatever the panel's timing, the engine checks the settings shown right before ON."""
+    _read(qtbot, panel)
+    script = spd.script()
+    script.set_voltage("CH1", 30)
+    script.close()
+    panel._paint_outputs()                  # nothing new painted: the panel still shows 5 V
+    assert panel._psu_controls["CH1"]["v_spin"].value() == 5.0
+    _on_as_shown(qtbot, spd, panel)
+    assert not spd.on()
+
+
+def test_on_while_another_setting_is_being_verified_is_not_at_an_unseen_value(qtbot, spd, panel):
+    """S7: a setting on its way is not shown as the old one with a decision that works."""
+    _read(qtbot, panel)
+    script = spd.script()
+    b = spd.engine.open_session("B")
+    gate, inside = threading.Event(), threading.Event()
+
+    def hold(cmd, _conn):
+        spd.sent.append(cmd)
+        if cmd.startswith("CH1:VOLTage?") and spd.sim.setting("CH1")[0] == 30:
+            inside.set()
+            gate.wait(5)
+    spd.sim.hook = hold
+    t = threading.Thread(target=lambda: script.set_voltage("CH1", 30), daemon=True)
+    t.start()
+    try:
+        assert inside.wait(5)
+        f = spd.engine.submit_apply(b, None, "CH2", on=False)
+        panel.set_status(_published(spd), os.getpid())
+    finally:
+        gate.set()
+    t.join(5)
+    f.result(5)
+    spd.sim.hook = spd._heard
+    _on_as_shown(qtbot, spd, panel)
+    script.close()
+    spd.engine.end_session(b, clean=True)
+
+
+def test_input_on_after_an_apply_finished_behind_a_publication_is_in_the_mode_shown(qtbot, load):
+    """S2, the load."""
+    from PySide6.QtCore import QThreadPool
+
+    p = load.panel
+    _load_in(load, "CC", on=False)
+    p.request_load_read()
+    _settled(qtbot, p)
+    p._load_mode_combo.setCurrentText("CV")
+    p._load_level_spin.setValue(1)
+    p.request_load_apply()
+    assert QThreadPool.globalInstance().waitForDone(5000)
+    script = load.script()
+    script.apply_input(mode="CR", level=50, on=False)
+    script.close()
+    p.set_status({**_published(load), "id": "siglent-sdl1020x", "model": "siglent-sdl1020x"}, os.getpid())
+    _settled(qtbot, p)
+    shown = (p._load_mode_combo.currentText(), p._load_level_spin.value())
+    p._load_toggle_btn.click()
+    _settled(qtbot, p)
+    if load.sim.load_on:
+        assert shown[0] == load.sim.load_mode, (shown, load.sim.load_mode, p.heard)

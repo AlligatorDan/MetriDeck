@@ -674,10 +674,13 @@ class OutputEngine:
 
     def submit_apply(self, session: str, auth: Auth | None, channel: str, *, volts: float | None = None,
                      amps: float | None = None, on: bool | None = None, op_id: str | None = None,
-                     renew: bool = False, deadline: float | None = None) -> Future:
+                     renew: bool = False, deadline: float | None = None, expect_volts: float | None = None,
+                     expect_amps: float | None = None) -> Future:
         """Change a supply output's settings and switch it, in an order that is safe while it is live. With
         `on=False` the OFF goes ahead whatever becomes of the settings (refused ones are raised afterwards).
-        `deadline` (`time.perf_counter()`): after it, nothing but the OFF goes out for it."""
+        `deadline` (`time.perf_counter()`): after it, nothing but the OFF goes out for it. `expect_volts`,
+        `expect_amps`: the settings an ON was decided on (what a person saw): it goes out only if the output has
+        them right before it is switched on (`StaleDecision` otherwise, and nothing is switched)."""
         if self.profile.kind != "supply":
             raise DsoError(f"{self.profile.name} is not a power supply")
         ch = str(channel).strip()
@@ -694,10 +697,18 @@ class OutputEngine:
             if on is not False:
                 raise
             refused, v, a = exc, None, None
-        signature = ("apply", ch, volts, amps, on)
+        expect = {} if not on else self._expectations(ch, (("set_voltage", expect_volts),
+                                                           ("set_current", expect_amps)))
+        signature = ("apply", ch, volts, amps, on, expect_volts, expect_amps)
         return self._submit_change(session, auth, ch, on, v is not None or a is not None, refused, op_id, renew,
                                    signature, lambda j, go: self._run_apply(j, ch, v if go else None,
-                                                                            a if go else None, on), deadline)
+                                                                            a if go else None, on, expect), deadline)
+
+    @staticmethod
+    def _expectations(ch: str, given: Iterable[tuple[str, float | None]]) -> dict[str, float]:
+        """The settings an ON was decided on, checked as numbers (`ValueError`, before anything is done)."""
+        return {name: _finite(f"the {name.removeprefix('set_')} {ch} was decided on", value, math.inf, "")
+                for name, value in given if value is not None}
 
     def apply(self, session: str, auth: Auth | None, channel: str, *, timeout: float | None = 120.0,
               **kw: Any) -> ApplyResult:
@@ -705,8 +716,10 @@ class OutputEngine:
 
     def submit_apply_load(self, session: str, auth: Auth | None, *, mode: str | None = None,
                           level: float | None = None, on: bool | None = None, expected_mode: str | None = None,
-                          op_id: str | None = None, renew: bool = False, deadline: float | None = None) -> Future:
-        """Change a load's mode and level and switch its input, in an order that is safe while it is live."""
+                          op_id: str | None = None, renew: bool = False, deadline: float | None = None,
+                          expect_level: float | None = None) -> Future:
+        """Change a load's mode and level and switch its input, in an order that is safe while it is live.
+        `expected_mode` with `expect_level`: what an ON was decided on (see `submit_apply`)."""
         if self.profile.kind != "load":
             raise DsoError(f"{self.profile.name} is not an electronic load")
         refused: Exception | None = None
@@ -726,10 +739,13 @@ class OutputEngine:
                 raise
             refused = exc
         settings = (mode is not None or level is not None) and refused is None
-        signature = ("apply_load", mode, level, on, expected_mode)
+        expect_lv = None
+        if on and expect_level is not None:
+            expect_lv = self._expectations(LOAD_INPUT, (("level", expect_level),))["level"]
+        signature = ("apply_load", mode, level, on, expected_mode, expect_level)
 
         def run(j: _Job, go: bool) -> ApplyResult:
-            return self._run_apply_load(j, canon if go else None, level if go else None, on, expected)
+            return self._run_apply_load(j, canon if go else None, level if go else None, on, expected, expect_lv)
         return self._submit_change(session, auth, LOAD_INPUT, on, settings, refused, op_id, renew, signature, run,
                                    deadline)
 
@@ -1863,7 +1879,33 @@ class OutputEngine:
             view = self.view()
             return ApplyResult(ch, Auth(job.session, view.epoch), view.output(ch), moved=job.moved, view=view)
 
-    def _run_apply(self, job: _Job, ch: str, v: float | None, a: float | None, on: bool | None) -> ApplyResult:
+    def _as_decided(self, ch: str, expect: dict[str, float]) -> None:
+        """Right before an ON: the settings it was decided on are the ones the output has, read now. Raises
+        `StaleDecision` (nothing switched) if not."""
+        if not expect:
+            return
+        p, key = self.profile, None if ch == LOAD_INPUT else ch
+        have: dict[str, float] = {}
+        for name in expect:
+            q = p.setpoint_query(name, key)
+            if q is None:
+                raise DsoError(f"{self.instrument_id} {ch} cannot report its {name.removeprefix('set_')}, so an ON "
+                               "decided on it cannot be checked: nothing was switched on")
+            try:
+                have[name] = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
+            except ProtocolError as exc:
+                self.link.drop(f"{q!r}: {exc}")
+                raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
+        unit = {"set_voltage": " V", "set_current": " A"}
+        differ = [name for name, value in expect.items() if abs(have[name] - value) > p.tolerance(name) / 2 + 1e-9]
+        if differ:
+            said = ", ".join(f"{n.removeprefix('set_')} {have[n]:g}{unit.get(n, '')}" for n in differ)
+            seen = ", ".join(f"{expect[n]:g}{unit.get(n, '')}" for n in differ)
+            raise StaleDecision(f"{self.instrument_id} {'the input' if ch == LOAD_INPUT else ch} has {said}, not the "
+                                f"{seen} this was decided on: nothing was switched on. Look at it again")
+
+    def _run_apply(self, job: _Job, ch: str, v: float | None, a: float | None, on: bool | None,
+                   expect: dict[str, float] | None = None) -> ApplyResult:
         self._ensure_link()
         if on is False:
             if v is not None or a is not None:
@@ -1899,12 +1941,13 @@ class OutputEngine:
                     self._set(job, name, ch, value)
         if on:
             self._checkpoint(job)
+            self._as_decided(ch, expect or {})
             self._switch(job, ch, True)
             self._checkpoint(job)           # switched on, and then cut short: the caller must not count on it
         return self._result(job, ch)
 
     def _run_apply_load(self, job: _Job, mode: str | None, level: float | None, on: bool | None,
-                        expected: str | None) -> ApplyResult:
+                        expected: str | None, expect_level: float | None = None) -> ApplyResult:
         p = self.profile
         self._ensure_link()
         if on is False:
@@ -1949,6 +1992,8 @@ class OutputEngine:
             raise
         if on or (changing and was_on and on is not False):     # an explicit OFF is never undone here
             self._checkpoint(job)
+            if on and expect_level is not None:
+                self._as_decided(LOAD_INPUT, {p.level_command(canon): expect_level})
             self._switch(job, LOAD_INPUT, True)
             self._checkpoint(job)
         return self._result(job, LOAD_INPUT)

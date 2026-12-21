@@ -12,6 +12,7 @@ from metrideck.drivers.scpi_profile import LOAD_INPUT
 from metrideck.errors import (ControlDenied, ControlEnded, DsoError, SafeStateLatched, StaleDecision)
 from metrideck.fake import FakeTransport
 from metrideck.instruments.registry import HANTEK, InstrumentConfig
+from metrideck.outputs import wire
 from metrideck.outputs.client import OutputClient
 from metrideck.outputs.records import OBLIGATIONS_FILE
 from metrideck.outputs.sim import SimInstrument
@@ -84,19 +85,19 @@ def rig(make_service, tmp_path):
 def test_a_client_without_the_capability_is_refused(rig):
     s = connect(rig.endpoint)
     reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1"))
-    assert not reply["ok"] and "protected_outputs/3" in reply["message"]
+    assert not reply["ok"] and "protected_outputs/4" in reply["message"]
     s.close()
 
 
 def test_the_old_scpi_client_cannot_reach_a_protected_supply(rig):
-    with pytest.raises(DsoError, match="protected_outputs/3"):
+    with pytest.raises(DsoError, match="protected_outputs/4"):
         RemoteScpiTransport.connect(rig.endpoint, "psu1", name="old")
 
 
 def test_hello_says_what_the_service_offers_and_who_this_session_is(rig):
     c = rig.client()
     try:
-        assert "protected_outputs/3" in c.features
+        assert "protected_outputs/4" in c.features
         assert c.session.startswith("script#") and c.service_incarnation and c.engine_incarnation
         assert c.auth.session == c.session and c.auth.epoch == c.view().epoch
     finally:
@@ -104,10 +105,10 @@ def test_hello_says_what_the_service_offers_and_who_this_session_is(rig):
 
 
 def test_the_client_refuses_a_service_without_the_capability(rig, monkeypatch):
-    from metrideck.outputs import wire
+
 
     monkeypatch.setattr(wire, "CAPABILITY", "protected_outputs/0")     # what this service says it offers
-    with pytest.raises(DsoError, match="protected_outputs/3"):
+    with pytest.raises(DsoError, match="protected_outputs/4"):
         OutputClient.connect(rig.endpoint, "psu1", name="new")
 
 
@@ -404,7 +405,7 @@ def test_an_urgent_connection_only_for_a_session_of_the_same_program(rig):
     c = rig.client()
     try:
         s = connect(rig.endpoint)
-        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=3,
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=wire.PROTECTED_VERSION,
                                         pid=4321, urgent_for=c.session))
         assert not reply["ok"] and "no open session" in reply["message"]
         s.close()
@@ -459,7 +460,7 @@ def test_an_urgent_connection_needs_the_key_its_session_was_given(rig):
     c = rig.client()
     try:
         s = connect(rig.endpoint)
-        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=3,
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=wire.PROTECTED_VERSION,
                                         pid=os.getpid(), urgent_for=c.session, urgent_key="guessed"))
         assert not reply["ok"] and "no open session" in reply["message"]
         s.close()
@@ -557,14 +558,14 @@ def test_a_client_of_the_first_protected_contract_is_refused(rig):
     s = connect(rig.endpoint)
     try:
         reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=1))
-        assert not reply["ok"] and "protected_outputs/3" in reply["message"]
+        assert not reply["ok"] and "protected_outputs/4" in reply["message"]
     finally:
         s.close()
 
 
 def _raw_session(rig):
     s = connect(rig.endpoint)
-    reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=3))
+    reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=wire.PROTECTED_VERSION))
     assert reply["ok"], reply
     return s, reply
 
@@ -876,7 +877,7 @@ def test_a_client_of_the_second_protected_contract_is_refused(rig):
     s = connect(rig.endpoint)
     try:
         reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2))
-        assert not reply["ok"] and "protected_outputs/3" in reply["message"]
+        assert not reply["ok"] and "protected_outputs/4" in reply["message"]
     finally:
         s.close()
 
