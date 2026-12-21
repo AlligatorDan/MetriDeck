@@ -113,6 +113,7 @@ class _Output:
     view: OutputView | None = None
     seen_at: float | None = None
     stale: bool = False
+    incarnation: str | None = None      # of the engine it was seen on
 
     @property
     def text(self) -> str:
@@ -282,8 +283,9 @@ class ScpiInstrumentPanel(QWidget):
         self._poll_was_active = False
         self._assessing = 0
         self._unassessed = False            # the last look before closing failed: nothing it did not see is clear
-        self._safe_record_error = ""        # (any thread) the last Safe State could not be put on record
         self._published_only: EngineStatus | None = None    # shown from a publication, before any own look
+        self._own_view: EngineStatus | None = None          # the panel's own last look (publications aside)
+        self._confirmable: dict[str, tuple[int, str]] = {}  # (GUI) channel -> (generation, incarnation) shown
         self._active_callbacks: dict[object, tuple[_ScpiTask, Callable[[Any, str], None]]] = {}
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._on_poll_tick)
@@ -831,12 +833,16 @@ class ScpiInstrumentPanel(QWidget):
         operations and from what the service publishes come in any order). True if it was taken. A `published`
         view before the panel's own first look is shown, and counts for closing, but nothing is decided on it."""
         with self._adopt_lock:
+            own = self._own_view
+            if not published and (own is None or own.incarnation != view.incarnation or view.seq > own.seq):
+                self._own_view = view       # what the panel itself saw: what it decides an Override on
             shown = self._status if self._status is not None or not published else self._published_only
             if shown is not None and shown.incarnation == view.incarnation and view.seq and view.seq <= shown.seq:
                 return False
             now = time.time()
             by = {o.channel: o for o in view.outputs}
-            self._outputs = {ch: _Output(by[ch], now) if ch in by else out for ch, out in self._outputs.items()}
+            self._outputs = {ch: _Output(by[ch], now, False, view.incarnation) if ch in by else out
+                             for ch, out in self._outputs.items()}
             if published and self._status is None:
                 self._published_only = view
             else:
@@ -886,8 +892,9 @@ class ScpiInstrumentPanel(QWidget):
             self.request_psu_read(None)
 
     # ---- Safe State -------------------------------------------------------------------------------
-    def _switch_everything_off(self) -> tuple[list[SafeStateResult], str]:
-        """The safe state from the queue (no connection yet): each output's result, and why any may be on."""
+    def _switch_everything_off(self) -> tuple[list[SafeStateResult], str, str]:
+        """The safe state from the queue (no connection yet): each output's result, why any may be on, and why
+        it could not be put on record."""
         with self._driver_lock:
             drv = None
             try:
@@ -895,23 +902,24 @@ class ScpiInstrumentPanel(QWidget):
                 return self._safe_state_on(drv)
             except Exception as exc:  # noqa: BLE001 - not even connected: nobody knows what the outputs are doing
                 self._mark_stale()
-                return [], str(exc) or type(exc).__name__
+                return [], str(exc) or type(exc).__name__, ""
             finally:
                 self._close_if_done_locked(True)
 
-    def _safe_state_on(self, drv: Any) -> tuple[list[SafeStateResult], str]:
-        """From any thread: the engine's Safe State goes on a connection of its own, ahead of anything queued."""
-        self._safe_record_error = ""
+    def _safe_state_on(self, drv: Any) -> tuple[list[SafeStateResult], str, str]:
+        """From any thread: the engine's Safe State goes on a connection of its own, ahead of anything queued.
+        Its results, why any output may be on, and why it could not be put on record (all of this one's own)."""
         try:
             results, error = drv.safe_state() or [], ""
         except SafeStateError as exc:
             results, error = exc.results, ("" if exc.results else str(exc))
         except Exception as exc:  # noqa: BLE001
             results, error = [], str(exc) or type(exc).__name__
-        self._safe_record_error = getattr(getattr(drv, "last_stop", None), "record_error", "") or ""
+        record = getattr(getattr(drv, "last_stop", None), "record_error", "") or ""
         if isinstance(drv, OutputDriver):
             self._look(drv)
-        return results, error or "; ".join(f"{r.channel}: {r.detail}" for r in results if r.outcome == "failed")
+        return (results, error or "; ".join(f"{r.channel}: {r.detail}" for r in results if r.outcome == "failed"),
+                record)
 
     def _endpoint(self) -> str | None:
         """As the service calls it."""
@@ -1024,9 +1032,9 @@ class ScpiInstrumentPanel(QWidget):
         _IN_FLIGHT.discard(task)
         self._in_flight_count = max(0, self._in_flight_count - 1)
         self._safe_asides = max(0, self._safe_asides - 1)
-        results, error = result if not error and isinstance(result, tuple) else ([], error)
+        results, error, record = result if not error and isinstance(result, tuple) else ([], error, "")
         self._paint_outputs()
-        self._on_safe_state_done(results, error)
+        self._on_safe_state_done(results, error, record)
         self._close_when_idle()
         if self._in_flight_count == 0 and not self._pending_safe_state and not self._op_queue:
             self.saves_finished.emit()
@@ -1044,13 +1052,14 @@ class ScpiInstrumentPanel(QWidget):
         was_safe_state, self._safe_state_running = self._safe_state_running, False
         ended, self._running = self._running, None
         was_off = ended is not None and ended.kind == "off"
+        record = ""
         if was_safe_state and not error:
-            result, error = result
+            result, error, record = result
         self._paint_outputs()
 
         if self._closed:
             if was_safe_state:
-                self._on_safe_state_done(result or [], error)
+                self._on_safe_state_done(result or [], error, record)
             elif was_off and error:
                 self.message.emit(f"{self._display_name}: {error}")
             if self._pending_safe_state or self._op_queue:      # clicked before the panel closed: it still runs
@@ -1148,7 +1157,12 @@ class ScpiInstrumentPanel(QWidget):
                 button.setEnabled(may_change)
                 button.blockSignals(False)
             if confirm is not None:
-                confirm.setVisible(out.view is not None and not out.stale and _needs_word(out.view))
+                wanted = out.view is not None and not out.stale and _needs_word(out.view) and bool(out.incarnation)
+                confirm.setVisible(wanted)
+                if wanted:          # what a click is about: what is shown now, not what the worker knows by then
+                    self._confirmable[ch] = (out.view.off_generation, out.incarnation)
+                else:
+                    self._confirmable.pop(ch, None)
         if self._load_mode_combo is not None:
             self._load_mode_combo.setEnabled(may_change)
         self._paint_control(status, latched)
@@ -1271,10 +1285,11 @@ class ScpiInstrumentPanel(QWidget):
     def request_confirm_off(self, ch: str) -> None:
         """A person's word, after looking at the instrument, that an output only a person can confirm is off. It
         is about the OFF the panel showed at the click: refused if another one was asked for since."""
-        shown = self._outputs.get(ch)
-        generation = shown.view.off_generation if shown is not None and shown.view is not None else None
-        source = self._status or self._published_only
-        incarnation = None if source is None else source.incarnation      # an OFF of that engine, not a later one
+        bound = self._confirmable.get(ch)
+        if bound is None:
+            self.message.emit(f"{self._display_name}: {ch} shows nothing to confirm: look at it again")
+            return
+        generation, incarnation = bound         # the OFF the panel showed, of that engine, not a later one
 
         def done(_result: Any, error: str) -> None:
             if not error:
@@ -1437,20 +1452,23 @@ class ScpiInstrumentPanel(QWidget):
             self._pump_queue()
         self._paint_outputs()
 
-    def _on_safe_state_done(self, results: Any, error: str) -> None:
+    def _on_safe_state_done(self, results: Any, error: str, record: str = "") -> None:
         for r in results or ():
             (self._unsure.add if r.outcome == "failed" else self._unsure.discard)(r.channel)
         if error and not results:
             self._unsure |= set(self._outputs)
         should_resume = self._resume_polling_after_safe
         self._resume_polling_after_safe = False
-        self._say_safe_state(results or [], error)
+        self._say_safe_state(results or [], error, record)
         if should_resume and not self._closed and not self._fenced:
             self._poll_timer.start()
 
-    def _say_safe_state(self, results: list[SafeStateResult], error: str) -> None:
+    def _say_safe_state(self, results: list[SafeStateResult], error: str, record: str = "") -> None:
+        unrecorded = (f" It could not be put on record ({record}): a restarted service would not know of it, and "
+                      "nothing is switched on or changed until it can be." if record else "")
         if error:
-            self.message.emit(f"{self._display_name}: SAFE STATE FAILED, outputs may still be ON. {error}")
+            self.message.emit(f"{self._display_name}: SAFE STATE FAILED, outputs may still be ON. {error}"
+                              f"{unrecorded}")
             return
         by_outcome = {outcome: ", ".join(r.channel for r in results if r.outcome == outcome)
                       for outcome in ("confirmed", "unconfirmed")}
@@ -1461,9 +1479,6 @@ class ScpiInstrumentPanel(QWidget):
             parts.append(f"{by_outcome['unconfirmed']} sent OFF (it cannot report itself: look at it, then click "
                          "Confirm OFF)")
         then = " and Confirm OFF" if by_outcome["unconfirmed"] else ""
-        record = self._safe_record_error
-        unrecorded = (f" It could not be put on record ({record}): a restarted service would not know of it, and "
-                      "nothing is switched on or changed until it can be." if record else "")
         self.message.emit(f"{self._display_name}: safe state: {'; '.join(parts) or 'OFF sent'}. Nothing is switched "
                           f"on until you click Enable outputs again{then}.{unrecorded}")
 
@@ -1487,7 +1502,7 @@ class ScpiInstrumentPanel(QWidget):
     def _controller_seen(self, *, own: bool = False) -> tuple[str, int, str, str] | None:
         """(session, epoch, "name (PID n)", incarnation) of another program in control, as last seen; None: nobody
         else. `own`: as the panel itself showed it (what it decides on), not only as it was published."""
-        for view in ((self._status,) if own else (self._public, self._status)):
+        for view in ((self._own_view,) if own else (self._public, self._status)):
             if view is not None and view.controller is not None:
                 if view.controller in self._sessions:
                     return None
@@ -1518,11 +1533,12 @@ class ScpiInstrumentPanel(QWidget):
 
     def override(self) -> None:
         if self._profile is not None and self._outputs:
-            if self._status is None:        # only seen published: nothing is decided on that
-                self.message.emit(f"{self._display_name}: look at it first (Read), then Override")
-                self.request_psu_read(None)
-                return
             other = self._controller_seen(own=True)
+            if self._own_view is None or (other is None and self._controller_seen() is not None):
+                # the program in control was only seen published: nothing is decided on that
+                self.message.emit(f"{self._display_name}: look at it first (Read), then Override")
+                self._read_everything()
+                return
             if other is None:
                 self.message.emit(f"{self._display_name}: no other program controls it")
                 return
@@ -1612,6 +1628,7 @@ class ScpiInstrumentPanel(QWidget):
             error = error or (getattr(result, "error", None) or "")      # the instrument did not answer
             self._unassessed = bool(error)
             if error:
+                self._mark_stale()          # what was seen before may have changed: unknown until looked at again
                 self.message.emit(f"{self._display_name}: could not look at it: {error}")
             self._paint_outputs()
 

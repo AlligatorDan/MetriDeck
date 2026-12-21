@@ -4,6 +4,7 @@ One simulated instrument behind one engine, as the service has it: every panel c
 own, and "another program" is a session with another PID on the same engine."""
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 
@@ -1013,3 +1014,91 @@ def test_the_panel_says_when_a_safe_state_could_not_be_put_on_record(qtbot, spd,
     _settled(qtbot, panel)
     said = [m for m in panel.heard if "safe state" in m.lower()]
     assert any("disk full" in m for m in said), panel.heard
+
+
+# ---- review 4, batch 3: what was shown is what is decided on -------------------------------------------------
+def test_confirm_off_is_about_the_off_the_button_showed(qtbot, spd, panel, monkeypatch):
+    """C9: the worker may already know of a newer OFF the person has not seen; the click is about the shown one."""
+    script = spd.script()
+    try:
+        script.set_output("CH3", False)
+        _read(qtbot, panel)
+        shown = spd.engine.view().output("CH3").off_generation
+        script.set_output("CH3", True)
+        spd.sim.ignore("OUTPut CH3,OFF", 10)
+        script.set_output("CH3", False)
+        assert spd.engine.view().output("CH3").off_generation != shown
+        real, inside, gate = panel._adopt, threading.Event(), threading.Event()
+
+        def held(*args, **kwargs):
+            taken = real(*args, **kwargs)
+            if not inside.is_set():
+                inside.set()
+                gate.wait(5)
+            return taken
+        monkeypatch.setattr(panel, "_adopt", held)
+        panel.request_psu_read(None)
+        assert inside.wait(5)
+        panel._psu_controls["CH3"]["confirm"].click()
+        gate.set()
+        _settled(qtbot, panel)
+        assert spd.on("CH3")
+        assert spd.engine.view().output("CH3").needs_off
+    finally:
+        script.close(clean=False)
+
+
+def test_override_after_an_earlier_look_is_not_decided_on_a_later_publication(qtbot, spd, panel):
+    """H1: the controller the panel overrides is one its own look saw."""
+    _read(qtbot, panel)
+    script = spd.script()
+    try:
+        script.set_output("CH1", True)
+        panel.set_status(_published(spd), os.getpid())
+        panel.override()
+        _settled(qtbot, panel)
+        assert spd.on("CH1")
+        assert any("look at it first" in m for m in panel.heard), panel.heard
+        _read(qtbot, panel)
+        panel.override()
+        _settled(qtbot, panel)
+        assert not spd.on("CH1")
+    finally:
+        script.close()
+
+
+def test_a_failed_safe_state_still_says_it_could_not_be_put_on_record(qtbot, spd, panel):
+    """H3: both are said."""
+    _read(qtbot, panel)
+    script = spd.script()
+    script.set_output("CH1", True)
+    spd.sim.ignore("OUTPut CH1,OFF", count=10)
+
+    def fail(records, latch):
+        raise OSError("disk full")
+    spd.engine._on_state = fail
+    try:
+        panel.request_safe_state()
+        _settled(qtbot, panel)
+        said = [m for m in panel.heard if "safe state" in m.lower()]
+        assert any("FAILED" in m and "disk full" in m for m in said), panel.heard
+    finally:
+        spd.engine._on_state = None
+        with contextlib.suppress(Exception):
+            script.close()
+
+
+def test_after_a_failed_look_before_closing_no_output_is_shown_off(qtbot, spd, panel, monkeypatch):
+    """H4: what was seen before may have changed: it is shown as unknown until it is looked at again."""
+    _read(qtbot, panel)
+    script = spd.script()
+    try:
+        script.set_output("CH1", True)
+        driver = panel._driver
+        monkeypatch.setattr(driver, "status", lambda **kw: (_ for _ in ()).throw(ServiceGone("no answer")))
+        monkeypatch.setattr(driver, "view", lambda: (_ for _ in ()).throw(ServiceGone("no view")))
+        panel.assess()
+        _settled(qtbot, panel)
+        assert _state(panel).startswith("UNKNOWN"), _state(panel)
+    finally:
+        script.close()

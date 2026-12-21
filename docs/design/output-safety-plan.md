@@ -350,3 +350,9 @@ block between it and the write.
   longer than what is left of the deadline, and sends within it. A Safe State answer with an unprintable time
   is a failed answer, not an exception. Tests: the review 4 tests in `tests/service/test_protected_outputs.py`
   and `tests/outputs/test_send_gate.py`.
+- Batch 3 (desktop): **Confirm OFF** is bound, when the panel paints, to the generation and engine incarnation
+  it shows (`_confirmable`, GUI thread); a click uses that, never what the worker adopted since. **Override**
+  is decided on the panel's own last look (`_own_view`), kept apart from published views: a controller seen only
+  in a publication makes it look first. A Safe State's record error travels with its own completion and is
+  said also when an OFF failed. A look that fails before closing marks every output stale (UNKNOWN). (H5, the
+  rearm, is in batch 1.) Tests: the review 4 tests in `tests/desk/test_output_safety.py`.
