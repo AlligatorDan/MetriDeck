@@ -493,3 +493,10 @@ block between it and the write.
   (`OutputView.on_checkable`: its settings, or for a load its mode and that mode's level, can be read back); the
   panel does not offer ON where it cannot, says why, and keeps OFF (T13). Tests: `tests/outputs/test_on_as_shown.py`,
   panel tests in `tests/desk/test_output_safety.py`.
+- Batch 3 (the panel): a key let go that did not go down on the button is not passed to Qt at all (Qt clicks on
+  any Space release while the mouse holds a button down) (T4), and a release handled inside another one's click
+  leaves that one marked as a person's (`physical` is restored, not cleared), so its click is refused if its
+  press was cancelled meanwhile (T10). Before its own first look, once two engines have published, neither is
+  taken until a look of its own says which one it is talking to (`_unsettled`): a later view of either does not
+  settle it (T7). A look that ends well settles the conflicting publications it was asked for (`_looked_at`, by
+  engine and view sequence): the same one again changes nothing, a newer one is looked at again (T14).

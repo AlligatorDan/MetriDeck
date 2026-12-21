@@ -1891,3 +1891,131 @@ def test_input_on_queued_behind_an_apply_of_a_nearby_level_is_refused(qtbot, loa
         gate.set()
     _settled(qtbot, p)
     assert not load.sim.load_on, (load.sim.level("CC"), p.heard)
+
+
+# ---- review 8, batch 3: only an input that went down on a button clicks it; a conflict waits for a look -------
+@pytest.mark.parametrize("button", ["confirm", "rearm"])
+def test_a_key_let_go_that_went_down_elsewhere_does_not_click_a_button_held_by_the_mouse(qtbot, spd, panel, button):
+    """T4: Space pressed in a box, the mouse pressed on Confirm OFF (which takes the focus), Space let go with the
+    pointer still on it: no click, then or when the mouse is let go off the button."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtWidgets import QApplication
+
+    script = spd.script()
+    try:
+        if button == "rearm":
+            script.safe_state()
+        else:
+            script.set_output("CH3", True)
+            spd.sim.ignore("OUTPut CH3,OFF", 10)
+            script.set_output("CH3", False)
+        _read(qtbot, panel)
+        btn = panel.rearm_button if button == "rearm" else panel._psu_controls["CH3"]["confirm"]
+        panel.show()
+        panel.activateWindow()
+        box = panel._psu_controls["CH1"]["v_spin"]
+        box.setFocus()
+        qtbot.wait(30)
+        qtbot.keyPress(box, Qt.Key_Space)
+        qtbot.mousePress(btn, Qt.LeftButton)
+        qtbot.keyRelease(QApplication.focusWidget(), Qt.Key_Space)
+        qtbot.wait(20)
+        _settled(qtbot, panel)
+        qtbot.mouseRelease(btn, Qt.LeftButton, pos=QPoint(-4, -4))
+        _settled(qtbot, panel)
+        if button == "rearm":
+            assert spd.engine.view().latched, panel.heard
+        else:
+            assert spd.engine.view().output("CH3").needs_off, panel.heard
+            assert not any("confirmed off by you" in m for m in panel.heard), panel.heard
+    finally:
+        script.close(clean=False)
+
+
+def test_a_click_inside_a_nested_release_does_not_pass_without_its_press(qtbot, spd, panel):
+    """T10: the outer release's click is still a person's after a nested one: refused if its press was cancelled."""
+    from PySide6.QtCore import Qt
+
+    script = spd.script()
+    try:
+        script.set_output("CH3", True)
+        spd.sim.ignore("OUTPut CH3,OFF", 10)
+        script.set_output("CH3", False)
+        _read(qtbot, panel)
+        btn = panel._psu_controls["CH3"]["confirm"]
+        panel.show()
+        panel.activateWindow()
+        qtbot.mousePress(btn, Qt.LeftButton)
+
+        def nested():
+            btn.released.disconnect(nested)
+            btn.hide()                          # the press is cancelled
+            btn.show()
+            qtbot.keyRelease(btn, Qt.Key_Space)
+            script.set_output("CH3", False)     # a newer OFF, also not proven
+            panel.set_status(_published(spd), os.getpid())
+        btn.released.connect(nested)
+        qtbot.mouseRelease(btn, Qt.LeftButton)
+        _settled(qtbot, panel)
+        assert spd.engine.view().output("CH3").needs_off, panel.heard
+        assert not any("confirmed off by you" in m for m in panel.heard), panel.heard
+    finally:
+        script.close(clean=False)
+
+
+def test_a_third_publication_does_not_settle_two_engines_before_the_panel_has_looked(qtbot, spd, panel, monkeypatch):
+    """T7: A, then B (the panel looks), then A again with a newer view: still "may be ON" until the look."""
+    script = spd.script()
+    script.set_output("CH1", False)
+    old, older = _published(spd), None
+    script.set_output("CH1", False)
+    older, old = old, _published(spd)
+    script.close()
+    other = Instrument(monkeypatch, "siglent-spd3303x")
+    s = other.script()
+    gate = None
+    try:
+        s.set_output("CH1", True)
+        inside, gate = other.hold("SYSTem:STATus?")
+        panel.set_status(older, os.getpid())
+        panel.set_status(_published(other), os.getpid())
+        assert inside.wait(5)
+        panel.set_status(old, os.getpid())
+        assert _state(panel) != "OFF", _state(panel)
+        assert any(item.startswith("CH1") for item in panel.outputs_left_on()), panel.outputs_left_on()
+        gate.set()
+        _settled(qtbot, panel)
+        assert _state(panel) == "ON", _state(panel)
+    finally:
+        if gate is not None:
+            gate.set()
+        s.close()
+        panel.shutdown()
+        other.engine.close()
+
+
+def test_the_same_old_publication_again_does_not_make_the_panel_look_again(qtbot, spd, panel, monkeypatch):
+    """T14: once a look has settled it, the same publication repeated is nothing new."""
+    script = spd.script()
+    script.set_output("CH1", False)
+    old = _published(spd)
+    script.close()
+    other = Instrument(monkeypatch, "siglent-spd3303x")
+    s = other.script()
+    try:
+        s.set_output("CH1", True)
+        panel.set_status(old, os.getpid())
+        panel.set_status(_published(other), os.getpid())
+        _settled(qtbot, panel)
+        panel.set_status(old, os.getpid())
+        _settled(qtbot, panel)
+        heard = len(other.sent)
+        for _ in range(3):
+            panel.set_status(old, os.getpid())
+            _settled(qtbot, panel)
+        assert len(other.sent) == heard, other.sent[heard:]
+        assert _state(panel) == "ON"
+    finally:
+        s.close()
+        panel.shutdown()
+        other.engine.close()

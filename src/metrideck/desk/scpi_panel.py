@@ -275,11 +275,14 @@ class _Gesture(QObject):
         self._down.add(source)
 
     def _release(self, obj: QObject, event: QEvent, source: Any) -> bool:
+        if source != self._MOUSE and source not in self._down:
+            return True     # a key let go that did not go down on it: Qt would click if the mouse holds it down
+        before = self.physical
         self.physical = True
         try:
             obj.event(event)                # its click, if it makes one, is a person's
         finally:
-            self.physical = False
+            self.physical = before          # (a release handled inside this one's click: this one is still)
             if source in self._down:
                 self._down.discard(source)
                 if not self._down:
@@ -365,6 +368,9 @@ class ScpiInstrumentPanel(QWidget):
         self._own_view: EngineStatus | None = None          # the panel's own last look (publications aside)
         self._retired: frozenset[str] = frozenset()     # engines the panel's own looks have moved on from
         self._looking = False               # (GUI) an unfamiliar engine published: a look at it is under way
+        self._unsettled = False             # (GUI) before its own first look, two engines published: none is taken
+        self._doubted: dict[str, int] = {}  # (GUI) engines published that a look is to settle: their newest view
+        self._looked_at: dict[str, int] = {}    # (GUI) ... and those a look since has settled
         # (GUI thread) what was last painted, and so what a click is about: the view, the other program in control
         # shown, each Confirm OFF's (generation, incarnation), and what each button showed when it went down
         self._painted: EngineStatus | None = None
@@ -951,6 +957,7 @@ class ScpiInstrumentPanel(QWidget):
                 if own is not None and own.incarnation != view.incarnation:
                     self._retired = self._retired | {own.incarnation}
                 self._own_view = view
+                self._unsettled = False         # its own look says which engine it is
             shown = self._status
             if shown is not None and shown.incarnation == view.incarnation and view.seq and view.seq <= shown.seq:
                 return False
@@ -1025,7 +1032,7 @@ class ScpiInstrumentPanel(QWidget):
         self._read_everything()
         return True
 
-    def _read_everything(self, then: Callable[[], None] | None = None) -> None:
+    def _read_everything(self, then: Callable[[str], None] | None = None) -> None:
         if "electronic_load" in self._capabilities or LOAD_INPUT in self._outputs:
             self.request_load_read(then=then)
         else:
@@ -1554,7 +1561,7 @@ class ScpiInstrumentPanel(QWidget):
                       done)
 
     def request_psu_read(self, ch: str | None = None, *, kind: str = "read",
-                         then: Callable[[], None] | None = None) -> None:
+                         then: Callable[[str], None] | None = None) -> None:
         channels = [ch] if ch is not None else [c for c, ctrl in self._psu_controls.items() if "readout" in ctrl]
 
         def _do(drv: OutputDriver) -> dict[str, PowerReading]:
@@ -1567,7 +1574,7 @@ class ScpiInstrumentPanel(QWidget):
                 self._on_psu_done(ch, res, err)
             finally:
                 if then is not None:
-                    then()
+                    then(err)
 
         self._enqueue(kind, _do, done)
     def _on_psu_done(self, ch: str | None, result: Any, error: str) -> None:
@@ -1689,13 +1696,13 @@ class ScpiInstrumentPanel(QWidget):
             return None
         return {"expected_mode": own[0], "expect_level": own[1]}
 
-    def request_load_read(self, *, kind: str = "read", then: Callable[[], None] | None = None) -> None:
+    def request_load_read(self, *, kind: str = "read", then: Callable[[str], None] | None = None) -> None:
         def done(res: Any, err: str) -> None:
             try:
                 self._on_load_done(res, err)
             finally:
                 if then is not None:
-                    then()
+                    then(err)
 
         self._enqueue(kind, lambda drv: drv.read_input(), done)
 
@@ -2009,20 +2016,38 @@ class ScpiInstrumentPanel(QWidget):
         """What the service publishes, shown in the order of everything else (`_adopt`). From an engine that has
         been replaced since: nothing. From one the panel has not looked at itself (the service started again), or,
         before its own first look, from another engine than the one shown: nothing it says is taken (which of the
-        two is the newer is not known), what was shown may be anything now, and the panel looks. Once that look
-        has ended, failed or not, the next such publication makes it look again."""
+        two is the newer is not known), what was shown may be anything now, and the panel looks. Before its own
+        first look, once two engines have published, neither is taken until that look (`_unsettled`). Once a look
+        has ended, failed or not, the next such publication makes it look again; one a successful look has settled
+        already (the same engine, no newer view) changes nothing."""
         with self._adopt_lock:
             own, retired, shown = self._own_view, public.incarnation in self._retired, self._status
         if retired:
             return
         known = own if own is not None else shown
-        if known is not None and known.incarnation != public.incarnation:
-            self._mark_stale()
-            if not self._looking and not self._closed:
-                self._looking = True
-                self._read_everything(then=lambda: setattr(self, "_looking", False))
+        conflict = known is not None and known.incarnation != public.incarnation
+        if own is None and conflict:
+            self._unsettled = True
+        if not conflict and not (own is None and self._unsettled):
+            self._adopt(public, published=True)     # what another program did, too
             return
-        self._adopt(public, published=True)     # what another program did, too
+        if own is not None and public.seq <= self._looked_at.get(public.incarnation, -1):
+            return                                  # a look after it settled it: nothing new
+        self._doubted[public.incarnation] = max(self._doubted.get(public.incarnation, -1), public.seq)
+        self._mark_stale()
+        if not self._looking and not self._closed:
+            self._looking = True
+            self._read_everything(then=self._looked)
+
+    def _looked(self, error: str) -> None:
+        """(GUI) The look `_take_published` asked for has ended. Done: what was published before it is settled.
+        Failed: it stays to be settled, by a look on the next publication."""
+        self._looking = False
+        if error or self._own_view is None:
+            return
+        for incarnation, seq in self._doubted.items():
+            self._looked_at[incarnation] = max(self._looked_at.get(incarnation, -1), seq)
+        self._doubted.clear()
 
     def shutdown(self) -> bool:
         """Stop polling, drop queued operations and close the connection. False: work is still in flight.
