@@ -387,5 +387,5 @@ class OutputClient(SeenViews):
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None and self._end.asked:
-            return                          # closed in the block, which said how that went: its exception is what counts
+            return                          # closed in the block, which said how that went: its exception counts
         self.close(clean=exc_type is None)

@@ -617,7 +617,7 @@ would have missed; planning it also found one of its own (W1). Steps, each commi
   admitted, not from what the engine says. Fifteen mutations of these rules were each noticed by a test
   (`tests/outputs/test_acknowledged.py`, `tests/service/test_acknowledged_on.py` and the matrix).
 - Step 3 (one outcome, for everybody entitled to it; V2, V9, S2, S3, S5, S6): the engine remembers every end's future
-  (`_ends`, bounded, but one still under way is never dropped). A session asked to end again, while its end is under
+  (`_ends`, bounded, but one still under way, or whose output is still not off, is never dropped). A session asked to end again, while its end is under
   way or once it is forgotten, gets that end's outcome instead of "nothing to switch off", and a stopping service
   waits for the ends already under way. The program's own side does the same (`OneEnd`: `OutputClient`,
   `LocalBackend`, `OutputDriver`): a second `close()` waits for the first and returns, or raises, what that did;
@@ -633,3 +633,13 @@ would have missed; planning it also found one of its own (W1). Steps, each commi
   an ordinary request and for a Safe State from the queue: the panel used to try again at once, over and over. It
   now shows UNKNOWN and tries again at the next view published or the next click. What is shown is marked stale under
   the lock it is replaced under (`_mark_stale_locked`), everywhere.
+- Step 5 (replay): the sixteen probes of the tenth review and Neon's sequences S1-S5 were run again on this round (four
+  of them hooked `_settle` or `_result`, which are gone: they hook `_commit` now). Each finding is gone: V1 and V3
+  (`commit10`, `after10`), V2 (`ends10`: a second end waits, then says "failed"), V4 (`test_open10`: one error, then
+  quiet), V5 (`block10`: `[True, False]` in all three cases), V6 (`test_rig10`: off with and without
+  `keep_outputs_on`), V8 (`demands10`, `test_barrier10`: 5 V, not 30 V, whatever the program is called), V9
+  (`rollback10`: CH1 and CH2 both named); V7's test is the rebuilt matrix. S6 is a regression test.
+
+What is accepted: a program whose acknowledgement could not be delivered is told that its output is on, with a warning
+in the log, and finds its connection lost at the next request; the output goes off as after any lost connection. The
+other way round it could have been told that an ON failed which `keep_outputs_on` then leaves on.

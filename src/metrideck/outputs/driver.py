@@ -459,13 +459,15 @@ class OutputDriver:
         returns (or raises) the same."""
         with self._lock:
             self._closed = True
-            return self._backend.close(clean=clean)
+            backend = self._backend
+        return backend.close(clean=clean)       # (not under the lock: `abandon` waits for nothing)
 
     def abandon(self) -> None:
-        """Drop the connection as a crash would."""
+        """Drop the connection as a crash would, also while it is being closed."""
         with self._lock:
             self._closed = True
-            self._backend.abort()
+            backend = self._backend
+        backend.abort()
 
     def __enter__(self) -> "OutputDriver":
         return self
@@ -473,7 +475,7 @@ class OutputDriver:
     def __exit__(self, exc_type, exc, tb) -> None:
         # an exception in the block is an abnormal end: what this program switched on goes off (unless kept)
         if exc_type is not None and self._closed:
-            return                          # closed in the block, which said how that went: its exception is what counts
+            return                          # closed in the block, which said how that went: its exception counts
         self.close(clean=exc_type is None)
 
 

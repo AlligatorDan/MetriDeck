@@ -65,7 +65,7 @@ _SAME = 1e-9                        # a setting that reads back this close to a 
 _HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
 _STOPS_KEPT = 256              # Safe State requests remembered by id, also of sessions that have ended
-_ENDS_KEPT = 256               # ends whose outcome is remembered (one still under way always is)
+_ENDS_KEPT = 256               # ends whose outcome is remembered (one under way, or that left something open: always)
 
 
 # ---- what the engine publishes ---------------------------------------------------------------------------
@@ -1145,7 +1145,8 @@ class OutputEngine:
             future = self._submit(_Job(OFF, "end", lambda j: self._run_end(j, session, clean, snap, rsnap), None,
                                        None))
             self._ends[session] = future
-            for old in [sid for sid, f in self._ends.items() if f.done()][:max(0, len(self._ends) - _ENDS_KEPT)]:
+            settled = [sid for sid, f in self._ends.items() if f.done() and sid not in self._sessions]
+            for old in settled[:max(0, len(self._ends) - _ENDS_KEPT)]:
                 del self._ends[old]
             return future
 
@@ -2431,8 +2432,8 @@ class OutputEngine:
                     raise
                 except Exception as exc:  # noqa: BLE001 - whatever it was, what went on again goes off
                     errors.append(f"{ch}: {exc}")
-                    return PreserveReport((*errors, *self._off_where_still_mine(
-                        snap.session, [*reenabled, ch], "switched back on")), tuple(notes))
+                    errors += self._off_where_still_mine(snap.session, [*reenabled, ch], "switched back on")
+                    return PreserveReport(tuple(errors), tuple(notes))
             return self._restored(job, notes)
         except Exception as exc:  # noqa: BLE001 - reported to the block's caller
             errors.append(f"restoring was cut short: {exc}" if isinstance(exc, Interrupted) else str(exc))
@@ -2469,8 +2470,7 @@ class OutputEngine:
             if r.outcome == "failed":
                 out.append(f"{ch}, {what}, may still be ON ({r.detail})")
             elif r.outcome == "unconfirmed":
-                out.append(f"{ch}, {what}, may still be ON: OFF was sent, but it is not proven off ({r.detail}); look "
-                           "at it, then confirm it is off")
+                out.append(f"{ch}, {what}, may still be ON: only a person can confirm that it is off ({r.detail})")
         return out
 
     def _off_after_failed_restore(self, snap: _Snapshot) -> list[str]:

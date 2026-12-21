@@ -97,6 +97,19 @@ def test_an_end_under_way_is_never_forgotten_however_many_programs_come_and_go(b
     assert len(e._ends) == 3
 
 
+def test_an_end_that_left_something_open_is_remembered_as_long_as_that_is(bench, monkeypatch):
+    """Its OFF failed: whoever asks, however much later, is not told that there was nothing to switch off."""
+    monkeypatch.setattr(engine_module, "_ENDS_KEPT", 3)
+    e, a = bench.engine, bench.session()
+    bench.on(a)
+    bench.sim.ignore(OFF1, 10)
+    first = e.end_session(a, clean=False)
+    assert [(r.channel, r.outcome) for r in first] == [("CH1", "failed")]
+    for n in range(8):
+        e.end_session(bench.session(f"s{n}"), clean=True)
+    assert e.end_session(a, clean=False) == first and len(e._ends) <= 4
+
+
 def test_what_was_never_a_session_ends_with_nothing(bench):
     assert bench.engine.end_session("nobody", clean=True) == []
 

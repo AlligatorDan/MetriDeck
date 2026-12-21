@@ -7,6 +7,7 @@ import time
 import pytest
 
 from metrideck.errors import DsoError
+from metrideck.outputs.driver import SupplyDriver
 
 from .conftest import wait_until
 from .test_protected_outputs import Rig
@@ -86,10 +87,14 @@ def test_a_client_that_was_dropped_closes_without_a_word(rig):
     assert c.close() == []
 
 
-def test_dropping_waits_for_nothing(rig):
-    """`abort()` is a crash: not even the close under way holds it up, which then says that it does not know."""
+@pytest.mark.parametrize("side", ["client", "driver"])
+def test_dropping_waits_for_nothing(rig, side):
+    """It is a crash: not even the close under way holds it up, which then says that it does not know."""
     c, out = rig.client("A"), {}
     c.apply("CH1", on=True)
+    if side == "driver":
+        c = SupplyDriver(rig.profile, c)
+        c.abort = c.abandon
     entered, go = _hold_off(rig)
     t = _close(c, out, 0)
     assert entered.wait(5)
