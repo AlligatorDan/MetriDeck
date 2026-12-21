@@ -15,8 +15,8 @@ from ..errors import DsoError, ServiceGone
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
-from .wire import (CAPABILITY, apply_from, auth_from, checked_stop_from, override_from, preserve_from,
-                   results_from, status_from)
+from .wire import (CAPABILITY, PROTECTED_VERSION, apply_from, auth_from, checked_stop_from, override_from,
+                   preserve_from, results_from, status_from)
 
 
 def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeout_ms: int,
@@ -24,7 +24,7 @@ def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeo
     remote = RemoteTransport.connect(endpoint, name=name, kind=kind, share=True, protocol=2,
                                      instrument=instrument_id, timeout_ms=timeout_ms,
                                      keep_outputs_on=keep_outputs_on, expect=expect,
-                                     extra={"protected_outputs": 1, **extra})
+                                     extra={"protected_outputs": PROTECTED_VERSION, **extra})
     if CAPABILITY not in remote.features:
         remote.close()
         raise DsoError(f"the running MetriDeck service does not offer {CAPABILITY}: it is older than this "
@@ -62,6 +62,10 @@ class OutputClient:
         remote = _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
                        keep_outputs_on=keep_outputs_on, expect=expect, extra={})
         hello = remote.hello_reply
+        if not hello.get("urgent_key") or not hello.get("engine_incarnation"):
+            remote.close()
+            raise DsoError(f"the running MetriDeck service does not speak {CAPABILITY} completely: stop it "
+                           "(metrideck service stop) and start it again")
 
         def urgent() -> RemoteTransport:
             return _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
@@ -76,15 +80,17 @@ class OutputClient:
 
     # ---- requests -------------------------------------------------------------------------------------
     def _call(self, op: str, *, urgent: bool = False, **fields: Any) -> dict:
-        """A decision `"now"` says how long it waited here behind another request: anything that changed
-        meanwhile makes it stale."""
+        """A decision `"now"` is taken as this is called. It says how long it waited before it went out, behind
+        another request or for the connection: anything that changed meanwhile makes it stale."""
         decided = time.monotonic()
+
+        def stamp(header: dict) -> None:
+            if header.get("epoch") == NOW:
+                header["decided_ago"] = max(0.0, time.monotonic() - decided)
         with self._urgent_lock if urgent else self._normal:
-            if fields.get("epoch") == NOW:
-                fields["decided_ago"] = time.monotonic() - decided
             remote = self._urgent if urgent else self._remote
             try:
-                reply, _ = remote._request({"op": op, **fields}, waits=True)
+                reply, _ = remote._request({"op": op, **fields}, waits=True, before_send=stamp)
             except DsoError as exc:
                 if getattr(exc, "value_error", False):
                     raise ValueError(str(exc)) from None
@@ -182,21 +188,25 @@ class OutputClient:
     def client_id(self) -> int | None:
         return self._remote.client_id
 
-    def acknowledge_off(self, channel: str) -> None:
-        """Say, as a person who has looked, that an output which cannot report itself is off (OFF was sent)."""
-        self._call("out_acknowledge_off", channel=channel)
+    def acknowledge_off(self, channel: str, *, generation: int | None = None) -> None:
+        """Say, as a person who has looked, that an output only a person can confirm is off (OFF was sent).
+        `generation`: of the OFF they looked at; by default the one in the last view."""
+        if generation is None:
+            generation = self.last_view.output(channel).off_generation
+        self._call("out_acknowledge_off", channel=channel, generation=int(generation))
 
     def rearm(self, revision: int, *, incarnation: str | None = None) -> Auth:
-        """`incarnation`: of the engine the Safe State `revision` was seen on (refused if it was restarted)."""
+        """`incarnation`: of the engine the Safe State `revision` was seen on (refused if it was restarted);
+        by default this connection's."""
         self.auth = auth_from(self._call("out_rearm", revision=int(revision),
-                                         expected_incarnation=incarnation)["auth"])
+                                         expected_incarnation=incarnation or self.engine_incarnation)["auth"])
         return self.auth
 
     def override(self, *, expected_controller: str, expected_epoch: int,
                  incarnation: str | None = None) -> OverrideResult:
         result = override_from(self._call("out_override", expected_controller=expected_controller,
                                           expected_epoch=int(expected_epoch),
-                                          expected_incarnation=incarnation)["result"])
+                                          expected_incarnation=incarnation or self.engine_incarnation)["result"])
         self.auth = result.auth
         return result
 

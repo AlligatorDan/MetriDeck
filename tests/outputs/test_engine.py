@@ -498,7 +498,7 @@ def test_an_unreportable_output_switched_off_stays_answered_for_until_acknowledg
     bench.engine.apply(a, bench.auth(a), "CH3", on=False)
     assert bench.engine.view().output("CH3").needs_off
     bench.engine.end_session(a, clean=True)
-    with pytest.raises(ControlDenied, match="still answers for CH3"):
+    with pytest.raises(ControlDenied, match="CH3"):
         bench.engine.apply(b, bench.auth(b), "CH1", volts=1.0)
     bench.engine.acknowledge_off(b, "CH3")
     view = bench.engine.view().output("CH3")

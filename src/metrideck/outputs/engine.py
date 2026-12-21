@@ -85,6 +85,7 @@ class OutputView:
     responsible_session: str | None = None      # the session id behind `responsible`, to tell one's own
     responsible_pid: int = 0
     contradicted: bool = False          # its report said OFF after an ON went out: only a person can confirm OFF
+    off_generation: int = 0             # which OFF a person's word is about (`acknowledge_off(generation=)`)
 
     def needs_word(self) -> bool:
         """Only a person can confirm it is off: it cannot report itself, or its report contradicted an ON."""
@@ -165,6 +166,7 @@ class OverrideResult:
     auth: Auth
     granted: bool = True
     open: tuple[str, ...] = ()
+    why: str = ""                       # why it was not granted
 
 
 # ---- the engine's own records ----------------------------------------------------------------------------
@@ -198,6 +200,8 @@ class _Output:
     contradicted: bool = False              # ON went out and its own report said OFF: that report is no proof
     settings_pending: bool = False          # a setting write is about to go out
     settings_uncertain_since: float | None = None   # a setting write that may still take effect
+    off_owed_to: str | None = None          # who demanded the OFF that `needs_off` is: a session, or "<safe_state>"..
+    off_gen: int = 0                        # counts the OFFs demanded of it: a person's word is about one of them
     readings: dict[str, Any] = field(default_factory=dict)
 
     def answered(self) -> bool:
@@ -296,6 +300,7 @@ class OutputEngine:
         self._listeners: list[Callable[[EngineStatus], None]] = []
         self._view_seq = itertools.count(1)
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
+        self._job: _Job | None = None       # (executor) the job running now: who an OFF it sends is owed to
         self._closed = False
         self._thread = threading.Thread(target=self._executor, name=f"outputs-{instrument_id}", daemon=True)
         self._thread.start()
@@ -354,11 +359,14 @@ class OutputEngine:
             s = self._sessions.get(session)
             return s.name if s is not None else session
 
-    def auth(self, session: str, *, decided_ago: float = 0.0) -> Auth:
-        """The authorization for a decision taken now, on what is known now. `decided_ago` (seconds): the
-        decision was taken that long ago and waited to get here; if anything changed meanwhile, it is stale."""
+    def auth(self, session: str, *, decided_ago: float = 0.0, decided_at: float | None = None) -> Auth:
+        """The authorization for a decision taken now, on what is known now. `decided_at` (`time.monotonic()`)
+        or `decided_ago` (seconds before now): when it was really taken, before it waited to get here; if
+        anything changed since, it is stale."""
         with self._lock:
-            if decided_ago > 0 and time.monotonic() - decided_ago <= self._invalidated_real:
+            when = decided_at if decided_at is not None else (time.monotonic() - decided_ago if decided_ago > 0
+                                                              else None)
+            if when is not None and when <= self._invalidated_real:
                 return Auth(session, self._epoch - 1)
             return Auth(session, self._epoch)
 
@@ -388,7 +396,8 @@ class OutputEngine:
         return OutputView(o.channel, state, o.reportable, o.settable, o.last_command,
                           None if who is None else who.name, o.needs_off, uncertain, o.evidence_at, r.get("v_set"),
                           r.get("i_set"), r.get("v_meas"), r.get("i_meas"), r.get("p_meas"), r.get("mode"),
-                          r.get("level"), o.responsible, 0 if who is None else who.pid, o.contradicted)
+                          r.get("level"), o.responsible, 0 if who is None else who.pid, o.contradicted,
+                          o.off_gen)
 
     def add_listener(self, fn: Callable[[EngineStatus], None]) -> Callable[[], None]:
         with self._lock:
@@ -438,6 +447,34 @@ class OutputEngine:
             log.info("%s: %s; %s no longer controls it", self.instrument_id, why, self._who(self._controller))
             self._controller = None
 
+    def _owe_off(self, o: _Output, to: str) -> None:
+        """Under the lock: an OFF of `o` is owed from now on, demanded by `to` (a session id, or "<safe_state>",
+        "<override>", "<recover>", "<cleanup>"). What somebody else demanded is a barrier for everybody until it
+        is confirmed; a program's own OFF only for the others. Each demand is a new generation: a person's word
+        that it is off is about the one they looked at."""
+        imposed = to.startswith("<")
+        if not o.needs_off or o.off_owed_to is None or (imposed and not o.off_owed_to.startswith("<")):
+            o.off_owed_to = to
+        if imposed or not o.needs_off:
+            o.off_gen += 1
+        o.needs_off = True
+
+    def _owed_to_now(self) -> str:
+        """(executor) Who the job running now switches off for."""
+        job = self._job
+        if job is None:
+            return "<engine>"
+        if job.kind in ("apply", "finish_preserve") and job.session is not None:
+            return job.session
+        return f"<{job.kind}>"
+
+    def _barrier(self, session: str) -> _Output | None:
+        """Under the lock: an output whose OFF somebody else demanded and that is not confirmed off."""
+        for o in self._outputs.values():
+            if o.needs_off and o.off_owed_to != session:
+                return o
+        return None
+
     def _admit(self, session: str, auth: Auth | None, *, renew: bool = False) -> None:
         """May `session` change the instrument now, on what it decided at `auth`? Grants control if free."""
         s = self._session(session)
@@ -458,12 +495,12 @@ class OutputEngine:
             raise ControlDenied(f"{self.instrument_id}: {self._blocked}")
         if self._stopping is not None:
             raise ControlDenied(f"{self.instrument_id}: {self._stopping}")
-        for o in self._outputs.values():
-            if o.responsible is None and o.needs_off:
-                how = ("it cannot report itself: once you have looked, confirm it is off (Confirm OFF in the "
-                       f"panel, metrideck psu confirm-off --ch {o.channel}, or acknowledge_off(\"{o.channel}\"))"
-                       if not o.reportable else "switch it off first")
-                raise ControlDenied(f"{self.instrument_id}: OFF was sent to {o.channel} and is not confirmed: {how}")
+        o = self._barrier(session)
+        if o is not None:
+            how = ("only a person can tell: once you have looked, confirm it is off (Confirm OFF in the panel, "
+                   f"metrideck psu confirm-off --ch {o.channel}, or acknowledge_off(\"{o.channel}\"))"
+                   if not o.reportable or o.contradicted else "switch it off first")
+            raise ControlDenied(f"{self.instrument_id}: OFF was sent to {o.channel} and is not confirmed: {how}")
         if self._controller not in (None, session):
             raise ControlDenied(f"{self.instrument_id} is controlled by {self._who(self._controller)}. Until that "
                                 "program closes it, others can read it and switch it off, but not change it.")
@@ -631,7 +668,7 @@ class OutputEngine:
                     self._revoke(why)
                 elif self._snapshot is not None and self._snapshot.session == session:
                     self._snapshot.switched_off.add(ch)
-                self._outputs[ch].needs_off = True      # from now on: an OFF that never gets out is still owed
+                self._owe_off(self._outputs[ch], session)   # from now on: an OFF that never gets out is still owed
                 job_auth = Auth(session, self._epoch) if go else None
                 priority = OFF
             else:
@@ -704,7 +741,7 @@ class OutputEngine:
             stop = self._last_stop
             return {"revision": self._stop_rev, "pending": False, "by": stop.by if stop else "somebody",
                     "at": stop.at if stop else time.time()}
-        return None
+        return {"revision": self._stop_rev, "pending": False, "latched": False} if self._stop_rev else None
 
     def _save_latch(self, latch: dict | None) -> None:
         """Keep the latch where a restarted service finds it. A failure is logged: the Safe State goes on."""
@@ -720,10 +757,12 @@ class OutputEngine:
                    timeout: float | None = 120.0) -> StopResult:
         return self.request_safe_state(session, request_id=request_id).result(timeout)
 
-    def acknowledge_off(self, session: str, channel: str, *, timeout: float | None = 60.0) -> None:
+    def acknowledge_off(self, session: str, channel: str, *, generation: int | None = None,
+                        timeout: float | None = 60.0) -> None:
         """A person's word that an output is off, after OFF was sent to it, where only a person can tell: it
         cannot report itself, or its report contradicted an ON. Its state stays unknown until it is read again;
-        what changes is that nobody answers for it any more."""
+        what changes is that nobody answers for it any more. `generation`: of the OFF the person looked at
+        (`OutputView.off_generation`); refused if another OFF has been demanded since."""
         ch = str(channel).strip()
         if ch not in self._outputs:
             raise ValueError(f"unknown channel {ch!r} for {self.profile.name}")
@@ -736,6 +775,9 @@ class OutputEngine:
         def run(job: _Job) -> None:
             with self._lock:
                 o = self._outputs[ch]
+                if generation is not None and generation != o.off_gen:
+                    raise StaleDecision(f"{self.instrument_id} {ch}: another OFF was asked for since you looked "
+                                        f"({self._last_change}): look at it again")
                 if o.last_command is not False or o.uncertain_since is not None or o.on_sent_at is not None:
                     raise DsoError(f"{self.instrument_id} {ch}: OFF has not been sent since an ON to it could last "
                                    "have taken effect: switch it off first")
@@ -756,7 +798,8 @@ class OutputEngine:
                                     " look again")
             if self._on_latch is not None:
                 try:
-                    self._on_latch(None)        # a restarted service must not latch again what was enabled
+                    # a restarted service must not latch again what was enabled, nor use its revision again
+                    self._on_latch({"revision": self._stop_rev, "pending": False, "latched": False})
                 except Exception as exc:  # noqa: BLE001
                     raise DsoError(f"{self.instrument_id}: could not record that it was enabled again ({exc}), so "
                                    "it stays as it is after the Safe State") from exc
@@ -844,11 +887,12 @@ class OutputEngine:
             why = f"{me.name} took over {self.instrument_id}"
             self._invalidate(why)
             self._revoke(why)
+            admitted = self._epoch
             mine = [ch for ch, o in self._outputs.items() if o.responsible == expected_controller]
             for ch in mine:
-                self._outputs[ch].needs_off = True  # owed now, even if the other program ends cleanly meanwhile
-            job = _Job(OFF, "override", lambda j: self._run_override(j, session, target.id, mine, why), Future(),
-                       session)
+                self._owe_off(self._outputs[ch], "<override>")  # owed now, even if the other ends cleanly meanwhile
+            job = _Job(OFF, "override",
+                       lambda j: self._run_override(j, session, target.id, mine, why, admitted), Future(), session)
             future = self._submit(job)
         self._publish()
         return future.result(timeout)
@@ -911,12 +955,15 @@ class OutputEngine:
                 break
             if not job.future.set_running_or_notify_cancel():
                 continue
+            self._job = job
             try:
                 result = job.run(job)
             except BaseException as exc:  # noqa: BLE001 - it goes to whoever waits for the job
                 job.future.set_exception(exc)
             else:
                 job.future.set_result(result)
+            finally:
+                self._job = None
             try:
                 self._sync_obligations()
             except Exception:  # noqa: BLE001
@@ -1027,7 +1074,9 @@ class OutputEngine:
                     return True
         else:
             with self._lock:
-                o.needs_off, o.state = True, None
+                if not o.needs_off:
+                    self._owe_off(o, self._owed_to_now())
+                o.state = None
         sent_at: float | None = None
         try:
             try:
@@ -1125,7 +1174,7 @@ class OutputEngine:
         try:
             self._ensure_link()
             with self._lock:
-                o.needs_off, o.state = True, None
+                o.state = None              # (owed: `_run_safe_state` said so for every output)
             self.link.write(self.profile.switch_command(ch, False))
         except Exception:  # noqa: BLE001 - the second pass tries again, on a new link
             return False
@@ -1159,7 +1208,9 @@ class OutputEngine:
             except Exception as exc:  # noqa: BLE001 - the other outputs are still switched off
                 why = str(exc) or type(exc).__name__
         with self._lock:
-            self._outputs[ch].needs_off = True
+            o = self._outputs[ch]
+            if not o.needs_off:
+                self._owe_off(o, self._owed_to_now())
         return SafeStateResult(ch, "failed", why)
 
     def _why_unconfirmed(self, ch: str) -> str:
@@ -1689,7 +1740,8 @@ class OutputEngine:
                 if r.get("settings_uncertain") and not (r.get("session") or r.get("needs_off")
                                                          or r.get("uncertain") or r.get("contradicted")):
                     continue                    # nothing about it may be on: only its settings are in doubt
-                o.responsible, o.needs_off = previous.id, True
+                o.responsible = previous.id
+                self._owe_off(o, "<recover>")
                 o.contradicted = bool(r.get("contradicted"))
                 # an ON that was on its way when the service stopped may still land: counted from now
                 if not o.reportable:
@@ -1714,6 +1766,9 @@ class OutputEngine:
             revision = 1
         by = f"{latch.get('by') or 'somebody'} (before the service restarted)"
         with self._lock:
+            if latch.get("latched") is False and not latch.get("pending"):
+                self._stop_rev = max(0, revision)       # enabled again: only the revisions go on from it
+                return
             if latch.get("pending"):
                 self._stop_rev = max(0, revision - 1)
                 self._admit_stop(None, f"{by} asked for a Safe State", None)
@@ -1754,6 +1809,9 @@ class OutputEngine:
 
     def _run_safe_state(self, job: _Job, why: str, request_id: str | None) -> StopResult:
         results: list[SafeStateResult] = []
+        with self._lock:
+            for o in self._outputs.values():
+                self._owe_off(o, "<safe_state>")    # a barrier for everybody until confirmed, its own program too
         try:
             sent = {ch: self._send_off(ch) for ch in self.profile.outputs}  # first: no output waits for another
             for ch in self.profile.outputs:
@@ -1793,15 +1851,24 @@ class OutputEngine:
                 self._sessions.pop(session, None)       # gone, and nothing is left that it answers for
         return results
 
-    def _run_override(self, job: _Job, session: str, target: str, channels: list[str], why: str) -> OverrideResult:
+    def _run_override(self, job: _Job, session: str, target: str, channels: list[str], why: str,
+                      admitted: int) -> OverrideResult:
         log.warning("%s: %s", self.instrument_id, why)
         results = tuple(self._switch_off_verified(ch) for ch in channels)
         with self._lock:
             open_ = tuple(o.channel for o in self._outputs.values()
-                          if o.responsible == target and o.answered() or o.responsible is None and o.needs_off)
+                          if o.responsible == target and o.answered()
+                          or o.needs_off and o.off_owed_to != session)
             me = self._sessions.get(session)
-            granted = not open_ and self._controller is None and me is not None and me.alive and not (
-                self._pending_stops or self._latched)
+            refusal = ("" if self._epoch == admitted else f"it changed after the override was asked for "
+                       f"({self._last_change})")
+            if open_:
+                refusal = f"{', '.join(open_)} must be confirmed off first"
+            elif self._pending_stops or self._latched:
+                refusal = "a Safe State came first"
+            elif me is None or not me.alive or self._controller is not None:
+                refusal = refusal or "somebody else has it now"
+            granted = not refusal
             if granted:
                 self._controller = session
                 if me is not None:
@@ -1810,7 +1877,7 @@ class OutputEngine:
             name = t.name if t is not None else target
             if t is not None and not t.alive and not any(o.responsible == target for o in self._outputs.values()):
                 self._sessions.pop(target, None)
-            return OverrideResult(name, results, Auth(session, self._epoch), granted, open_)
+            return OverrideResult(name, results, Auth(session, self._epoch), granted, open_, refusal)
 
 
 __all__ = ["ApplyResult", "Auth", "EngineStatus", "OutputEngine", "OutputView", "OverrideResult", "PreserveReport",

@@ -95,6 +95,8 @@ def _override_text(result: Any, who: str) -> str:
     if getattr(result, "granted", True):
         return f"taken from {who}" + (f": {done}" if done else "")
     still = ", ".join(getattr(result, "open", ()))
+    if not still:
+        return f"NOT taken from {who}: {getattr(result, 'why', '') or 'look again'}" + (f"; {done}" if done else "")
     return (f"NOT taken from {who}: {done or 'nothing could be switched off'}. {still} must be confirmed off "
             "first; until then nobody can change it")
 
@@ -1247,12 +1249,16 @@ class ScpiInstrumentPanel(QWidget):
         self._switch(ch, enabled, _do, done)
 
     def request_confirm_off(self, ch: str) -> None:
-        """A person's word, after looking at the instrument, that an output which cannot report itself is off."""
+        """A person's word, after looking at the instrument, that an output only a person can confirm is off. It
+        is about the OFF the panel showed at the click: refused if another one was asked for since."""
+        shown = self._outputs.get(ch)
+        generation = shown.view.off_generation if shown is not None and shown.view is not None else None
+
         def done(_result: Any, error: str) -> None:
             if not error:
                 self.message.emit(f"{self._display_name}: {ch} confirmed off by you")
 
-        self._enqueue("off", lambda drv: drv.acknowledge_off(ch), done)
+        self._enqueue("off", lambda drv: drv.acknowledge_off(ch, generation=generation), done)
 
     def request_psu_read(self, ch: str | None = None, *, kind: str = "read") -> None:
         channels = [ch] if ch is not None else [c for c, ctrl in self._psu_controls.items() if "readout" in ctrl]

@@ -238,3 +238,12 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   the value is not written again, and one whose readback did not move stays in doubt (C5). An ON in doubt
   counts as live: supply settings change in the live order and a load's input goes off before its mode
   changes (C7). Tests: `tests/outputs/test_doubt_and_timing.py`.
+- Group 2 (decisions): a decision "now" is stamped when the call is made; its age is measured up to the moment
+  it goes out (inside the socket lock) and counted back from when the service read it (C9). The contract is
+  `protected_outputs/2`: hello needs the urgent key and engine incarnation, "now" needs `decided_ago`, rearm
+  and override need `expected_incarnation`, a confirmation needs the `generation` of its OFF (H19, M8). Every
+  owed OFF records who demanded it (`off_owed_to`): one demanded by a Safe State, Override, recovery or a
+  clean-up is a barrier for everybody until confirmed, the program in control too (H5). Each demand is a new
+  `off_gen`; a confirmation of an older one is stale (H14). An Override is granted only if the epoch it was
+  admitted at still holds (`OverrideResult.why`), and rearming keeps the revision on record so revisions are
+  never reused (M8). Tests: `tests/outputs/test_decisions.py` and the group 2 service tests.

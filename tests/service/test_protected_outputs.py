@@ -84,19 +84,19 @@ def rig(make_service, tmp_path):
 def test_a_client_without_the_capability_is_refused(rig):
     s = connect(rig.endpoint)
     reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1"))
-    assert not reply["ok"] and "protected_outputs/1" in reply["message"]
+    assert not reply["ok"] and "protected_outputs/2" in reply["message"]
     s.close()
 
 
 def test_the_old_scpi_client_cannot_reach_a_protected_supply(rig):
-    with pytest.raises(DsoError, match="protected_outputs/1"):
+    with pytest.raises(DsoError, match="protected_outputs/2"):
         RemoteScpiTransport.connect(rig.endpoint, "psu1", name="old")
 
 
 def test_hello_says_what_the_service_offers_and_who_this_session_is(rig):
     c = rig.client()
     try:
-        assert "protected_outputs/1" in c.features
+        assert "protected_outputs/2" in c.features
         assert c.session.startswith("script#") and c.service_incarnation and c.engine_incarnation
         assert c.auth.session == c.session and c.auth.epoch == c.view().epoch
     finally:
@@ -107,7 +107,7 @@ def test_the_client_refuses_a_service_without_the_capability(rig, monkeypatch):
     from metrideck.outputs import wire
 
     monkeypatch.setattr(wire, "CAPABILITY", "protected_outputs/0")     # what this service says it offers
-    with pytest.raises(DsoError, match="protected_outputs/1"):
+    with pytest.raises(DsoError, match="protected_outputs/2"):
         OutputClient.connect(rig.endpoint, "psu1", name="new")
 
 
@@ -404,7 +404,7 @@ def test_an_urgent_connection_only_for_a_session_of_the_same_program(rig):
     c = rig.client()
     try:
         s = connect(rig.endpoint)
-        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=1,
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2,
                                         pid=4321, urgent_for=c.session))
         assert not reply["ok"] and "no open session" in reply["message"]
         s.close()
@@ -446,7 +446,9 @@ def test_a_restarted_service_keeps_the_safe_state_latch(make_service, tmp_path):
             d.apply_load(on=True)
         assert not rig.sim.is_on(LOAD_INPUT)
         d.rearm(d.status().stop_revision)
-        assert rig.records() == {}
+        (entry,) = rig.records().values()       # enabled again; its revision is kept, never to be used again
+        assert entry["latch"] == {"revision": stop.revision, "pending": False, "latched": False}
+        assert not entry["records"]
         d.apply_load(on=True)
         assert rig.sim.is_on(LOAD_INPUT)
     finally:
@@ -457,7 +459,7 @@ def test_an_urgent_connection_needs_the_key_its_session_was_given(rig):
     c = rig.client()
     try:
         s = connect(rig.endpoint)
-        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=1,
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2,
                                         pid=os.getpid(), urgent_for=c.session, urgent_key="guessed"))
         assert not reply["ok"] and "no open session" in reply["message"]
         s.close()
@@ -529,3 +531,55 @@ def test_stopping_the_service_switches_off_even_while_a_request_is_on_the_instru
     rig.service.stop()
     assert not rig.sim.is_on("CH1")
     worker.join(10)
+
+
+# ---- second review (Astra, 2026-12-20), group 2 -------------------------------------------------------------
+def test_a_call_held_behind_its_own_connection_is_stale_if_somebody_switched_off_meanwhile(rig):
+    """C9: the age of a decision "now" covers every wait before it reaches the service, the socket's too."""
+    a, b = rig.client("A"), rig.client("B")
+    try:
+        out: list = []
+        with a._remote._lock:                   # the connection itself is busy: the request waits for it
+            t = threading.Thread(target=lambda: out.append(_catch(lambda: a.apply("CH1", on=True, auth="now"))))
+            t.start()
+            wait_until(lambda: a._remote._in_flight, timeout=5)
+            b.apply("CH1", on=False)            # meanwhile, B switches off
+            threading.Event().wait(0.05)
+        t.join(10)
+        assert isinstance(out[0], StaleDecision) and not rig.sim.is_on("CH1")
+    finally:
+        a.close()
+        b.close()
+
+
+def test_a_client_of_the_first_protected_contract_is_refused(rig):
+    """H19: the contract changed with the fixes; a client from before them is not let in."""
+    s = connect(rig.endpoint)
+    try:
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=1))
+        assert not reply["ok"] and "protected_outputs/2" in reply["message"]
+    finally:
+        s.close()
+
+
+def _raw_session(rig):
+    s = connect(rig.endpoint)
+    reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=2))
+    assert reply["ok"], reply
+    return s, reply
+
+
+@pytest.mark.parametrize("op, fields, why", [
+    ("out_apply", {"channel": "CH1", "on": True, "epoch": "now"}, "decided_ago"),      # "now" without its age
+    ("out_rearm", {"revision": 1}, "expected_incarnation"),                         # without its engine
+    ("out_override", {"expected_controller": "x#1", "expected_epoch": 0}, "expected_incarnation"),
+    ("out_acknowledge_off", {"channel": "CH3"}, "generation"),                      # without the OFF it is about
+])
+def test_a_request_without_what_it_was_decided_on_is_refused(rig, op, fields, why):
+    s, _hello = _raw_session(rig)
+    try:
+        reply, _ = call(s, {"op": op, **fields})
+        assert not reply["ok"] and why in reply["message"], reply
+        assert not rig.sim.is_on("CH1")
+    finally:
+        s.close()

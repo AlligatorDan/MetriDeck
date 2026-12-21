@@ -113,8 +113,10 @@ class LocalBackend:
         self.auth = self.engine.rearm(self.session, revision)
         return self.auth
 
-    def acknowledge_off(self, channel: str) -> None:
-        self.engine.acknowledge_off(self.session, channel)
+    def acknowledge_off(self, channel: str, *, generation: int | None = None) -> None:
+        if generation is None:
+            generation = self.last_view.output(channel).off_generation
+        self.engine.acknowledge_off(self.session, channel, generation=generation)
 
     def release(self) -> bool:
         released, moved = self.engine.release_control(self.session)
@@ -379,9 +381,12 @@ class OutputDriver:
             revision, incarnation = view.stop_revision, view.incarnation
         self._backend.rearm(int(revision), incarnation=incarnation)
 
-    def acknowledge_off(self, channel: str) -> None:
-        """Say, having looked, that an output which cannot report itself is off (after OFF was sent to it)."""
-        self._backend.acknowledge_off(self._channel(channel))
+    def acknowledge_off(self, channel: str, *, generation: int | None = None) -> None:
+        """Say, having looked, that an output only a person can confirm is off (after OFF was sent to it): one
+        that cannot report itself, or whose report contradicted an ON. `generation`: of the OFF looked at
+        (`OutputView.off_generation`), by default the one in the last view; refused if another OFF was asked
+        for since."""
+        self._backend.acknowledge_off(self._channel(channel), generation=generation)
 
     # ---- preserved() ----------------------------------------------------------------------------------
     @contextlib.contextmanager

@@ -8,7 +8,8 @@ from typing import Any
 from ..drivers.protocols import SafeStateResult
 from .engine import ApplyResult, Auth, EngineStatus, OutputView, OverrideResult, PreserveReport, StopResult
 
-CAPABILITY = "protected_outputs/1"
+PROTECTED_VERSION = 2       # 2: decisions carry their age, incarnation and OFF generation (review of 2026-12-20)
+CAPABILITY = f"protected_outputs/{PROTECTED_VERSION}"
 
 
 def to_wire(obj: Any) -> Any:
@@ -60,7 +61,8 @@ def preserve_from(d: dict) -> PreserveReport:
 
 def override_from(d: dict) -> OverrideResult:
     return OverrideResult(str(d["revoked"]), results_from(d["results"]), auth_from(d["auth"]),
-                          d.get("granted") is True, tuple(str(c) for c in d.get("open") or ()))
+                          d.get("granted") is True, tuple(str(c) for c in d.get("open") or ()),
+                          str(d.get("why") or ""))
 
 
 def checked_stop_from(d: dict | None, expected: list[str]) -> StopResult | None:

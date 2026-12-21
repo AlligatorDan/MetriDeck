@@ -105,6 +105,7 @@ class _Conn:
         self.out_session: str | None = None     # its session with the slot's output engine
         self.out_urgent = False        # a second connection of that session, for a Safe State: never ends it
         self.out_ended = False         # `out_end` ended the session
+        self.received_at = 0.0         # time.monotonic() when the request being served was read
 
     def recv(self, n: int) -> bytes:
         """socket.recv, serving bytes the close-watcher buffered first (used by recv_msg)."""
@@ -683,6 +684,7 @@ class ScopeService:
                 return
             while True:
                 header, payload = recv_msg(conn)
+                conn.received_at = time.monotonic()
                 if not isinstance(header, dict):
                     return
                 op = header.get("op")
@@ -1010,11 +1012,11 @@ class ScopeService:
 
     @staticmethod
     def _open_output_session(conn: _Conn, engine, c: ClientInfo, h: dict) -> None:
-        """A protected supply or load: only a client that speaks `protected_outputs/1`; its session with the
-        engine (or, for its urgent connection, the session it already has)."""
-        from ..outputs.wire import CAPABILITY
+        """A protected supply or load: only a client that speaks this version of `protected_outputs`; its
+        session with the engine (or, for its urgent connection, the session it already has)."""
+        from ..outputs.wire import CAPABILITY, PROTECTED_VERSION
 
-        if h.get("protocol") != PROTOCOL or h.get("protected_outputs") != 1:
+        if h.get("protocol") != PROTOCOL or h.get("protected_outputs") != PROTECTED_VERSION:
             raise DsoError(f"{engine.instrument_id} is switched only through {CAPABILITY}, which this program "
                            "does not speak: update it to the MetriDeck version of the running service")
         urgent_for = h.get("urgent_for")
@@ -1389,15 +1391,27 @@ class ScopeService:
 
     @staticmethod
     def _auth(conn: _Conn, h: dict):
-        """The decision's authorization. `"now"`: a script's call, decided as it arrives."""
+        """The decision's authorization. `"now"`: a script's call, decided when it was made: `decided_ago`
+        seconds before it went out, counted back from when it arrived here."""
         from ..outputs.engine import Auth
 
         epoch = h.get("epoch")
         if epoch == "now":
             ago = h.get("decided_ago")
-            ago = float(ago) if isinstance(ago, (int, float)) and not isinstance(ago, bool) and ago > 0 else 0.0
-            return conn.slot.engine.auth(conn.out_session, decided_ago=min(ago, 3600.0))
+            if isinstance(ago, bool) or not isinstance(ago, (int, float)) or not ago >= 0:
+                raise DsoError("a decision \"now\" must say how long it waited (decided_ago): this program is "
+                               "older than the service")
+            return conn.slot.engine.auth(conn.out_session, decided_at=conn.received_at - min(float(ago), 3600.0))
         return None if epoch is None else Auth(conn.out_session, int(epoch))
+
+    @staticmethod
+    def _incarnation(engine, h: dict) -> None:
+        """A decision taken on what an engine showed holds only for that engine (not one started since)."""
+        inc = h.get("expected_incarnation")
+        if not isinstance(inc, str) or not inc:
+            raise DsoError("the request does not say which engine it was decided on (expected_incarnation)")
+        if inc != engine.incarnation:
+            raise StaleDecision(f"{engine.instrument_id}: the service was restarted since you looked: look again")
 
     @staticmethod
     def _number(h: dict, key: str) -> float | None:
@@ -1472,26 +1486,27 @@ class ScopeService:
         return _OK, b""
 
     def _op_out_acknowledge_off(self, conn: _Conn, h: dict, payload: bytes):
-        self._engine_of(conn).acknowledge_off(conn.out_session, str(h.get("channel", "")))
+        generation = h.get("generation")
+        if isinstance(generation, bool) or not isinstance(generation, int):
+            raise DsoError("a confirmation must say which OFF it is about (generation)")
+        self._engine_of(conn).acknowledge_off(conn.out_session, str(h.get("channel", "")), generation=generation)
         return _OK, b""
 
     def _op_out_rearm(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
 
         engine = self._engine_of(conn)
-        inc = h.get("expected_incarnation")
-        if inc is not None and str(inc) != engine.incarnation:
-            raise StaleDecision(f"{engine.instrument_id}: the service was restarted since you looked: look again")
+        self._incarnation(engine, h)
         return {"ok": True, "auth": to_wire(engine.rearm(conn.out_session, int(h.get("revision", -1))))}, b""
 
     def _op_out_override(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
 
         engine = self._engine_of(conn)
-        inc = h.get("expected_incarnation")
+        self._incarnation(engine, h)
         result = engine.override(conn.out_session, expected_controller=str(h.get("expected_controller")),
                                  expected_epoch=int(h.get("expected_epoch", -1)),
-                                 expected_incarnation=None if inc is None else str(inc))
+                                 expected_incarnation=engine.incarnation)
         return {"ok": True, "result": to_wire(result)}, b""
 
     def _op_out_begin_preserve(self, conn: _Conn, h: dict, payload: bytes):

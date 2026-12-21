@@ -202,8 +202,12 @@ class RemoteTransport:
         return max(_MIN_SOCKET_TIMEOUT_S, 3 * self._timeout_ms / 1000)
 
     def _request(self, header: dict, payload: bytes = b"", *, waits: bool = False,
-                 allow_closing: bool = False, deadline_s: float | None = None) -> tuple[dict, bytes]:
+                 allow_closing: bool = False, deadline_s: float | None = None,
+                 before_send: Callable[[dict], None] | None = None) -> tuple[dict, bytes]:
         """One request and its reply. `waits`: the service may queue us (no socket timeout, `waiting` notice).
+
+        `before_send(header)` runs once the connection is this request's, just before it goes out (the age of
+        a decision is measured up to there).
 
         `deadline_s`, for an operation that sends `started` once any queueing is over (the Fluke ones): the
         wait is unbounded until that frame; from it, the reply must arrive within `deadline_s`, or the
@@ -230,6 +234,8 @@ class RemoteTransport:
                 with _HeldInterrupts(hold=not waits) as interrupts:
                     try:
                         self._sock.settimeout(self._socket_timeout())
+                        if before_send is not None:
+                            before_send(header)
                         send_msg(self._sock, header, payload)
                         deadline = None if unbounded else time.monotonic() + self._socket_timeout()
                         while True:

@@ -188,7 +188,7 @@ def test_a_restarted_service_keeps_the_latch_until_rearmed(bench):
         with pytest.raises(SafeStateLatched):
             engine.apply(b, engine.auth(b), "CH1", on=True)
         engine.rearm(b, view.stop_revision)
-        assert seen[-1] is None
+        assert seen[-1] == {"revision": stop.revision, "pending": False, "latched": False}
         engine.apply(b, engine.auth(b), "CH1", on=True)
         assert bench.sim.is_on("CH1")
     finally:
@@ -199,7 +199,7 @@ def test_rearm_that_cannot_be_recorded_leaves_it_latched(bench):
     stop = bench.engine.safe_state(bench.session("panel"))
 
     def failing(latch):
-        if latch is None:
+        if latch.get("latched") is False:
             raise OSError("disk full")
     bench.engine._on_latch = failing
     b = bench.session("B")
