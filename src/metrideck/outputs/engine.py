@@ -265,6 +265,7 @@ class _Job:
     outcome: Any = _UNSENT              # (under the lock) what it decided, once it has
     deadline: float | None = None       # time.perf_counter() after which nothing but an OFF goes out for it
     sent: bool = False                  # (under the lock) something other than an OFF went out for it
+    switching_on: set = field(default_factory=set)     # (under the lock) outputs it reserved an ON for
 
     def __post_init__(self) -> None:
         if self.future is None:
@@ -405,7 +406,7 @@ class OutputEngine:
 
     def release_control(self, session: str) -> tuple[bool, tuple[int, int] | None]:
         """`release`, and the epoch change it made (None if it made none: it did not control it)."""
-        with self._lock:
+        with self._after_handoff(), self._lock:
             s = self._session(session)
             if self._controller != session:
                 return True, None
@@ -470,7 +471,9 @@ class OutputEngine:
         doubted = uncertain or o.contradicted
         state = "unknown" if not fresh or (doubted and o.state is False) else ("on" if o.state else "off")
         who = None if o.responsible is None else self._sessions[o.responsible]
-        r = o.readings
+        # while a setting write may change them (on its way, being verified, or in doubt), nothing read before is
+        # shown: a decision on it would be about settings that are about to be others
+        r = {} if o.settings_doubt() else o.readings
         return OutputView(o.channel, state, o.reportable, o.settable, o.last_command,
                           None if who is None else who.name, o.needs_off, uncertain, o.evidence_at, r.get("v_set"),
                           r.get("i_set"), r.get("v_meas"), r.get("i_meas"), r.get("p_meas"), r.get("mode"),
@@ -966,7 +969,7 @@ class OutputEngine:
         return [] if future is None else future.result(timeout)
 
     def _submit_end(self, session: str, *, clean: bool) -> Future | None:
-        with self._lock:
+        with self._after_handoff(), self._lock:
             s = self._sessions.get(session)
             if s is None or not s.alive:
                 return None
@@ -989,12 +992,17 @@ class OutputEngine:
                 self._controller = None
                 self._invalidate(f"{s.name} ended")
                 self._disrupt(f"{s.name} ended")
+            # what a job of its still running has switched on: its program has not been told, so it did not leave
+            # it on (that job is cut short by this end, and says so)
+            running = self._job
+            in_flight = running.switching_on if running is not None and running.session == session else set()
             mine = []
             for ch, o in self._outputs.items():
                 if o.responsible != session:
                     continue
-                if (o.needs_off or o.uncertain_since is not None or not (clean or s.keep_outputs_on)
-                        or ch in in_block):
+                # (an ON still on its way is not one that was left on: nobody would answer for it)
+                if (o.needs_off or o.uncertain_since is not None or o.on_pending or ch in in_flight
+                        or not (clean or s.keep_outputs_on) or ch in in_block):
                     mine.append(ch)
                 else:
                     o.responsible = None        # left on on purpose: nobody answers for it any more
@@ -1010,7 +1018,7 @@ class OutputEngine:
 
     def stop_admitting(self, why: str) -> None:
         """The service is stopping: nothing more is switched on or changed (switching off still is)."""
-        with self._lock:
+        with self._after_handoff(), self._lock:
             self._stopping = why
             self._invalidate(why)
         self._publish()
@@ -1143,8 +1151,21 @@ class OutputEngine:
             job.abandoned = True
             return job.outcome
 
+    def _block_switched_on(self, snap: _Snapshot) -> list[str]:
+        """Under the lock: what the block switched on (that was not on before it), and what it switched off and
+        then on again."""
+        return [ch for ch in self._outputs if ch in snap.switched_off
+                or ch in snap.energised and snap.saved[ch]["on"] is not True]
+
     def _submit_preserve_cleanup(self, snap: _Snapshot) -> Future:
-        """A block that restores nothing (stale, or given up on) still switches off what it switched on."""
+        """A block that restores nothing (stale, or given up on) still switches off what it switched on. Owed from
+        now on, before the cleanup runs: whatever ends meanwhile (its session, cleanly or not), it goes off."""
+        with self._lock:
+            for ch in self._block_switched_on(snap):
+                o = self._outputs[ch]
+                if o.responsible == snap.session and not o.needs_off:
+                    self._owe_off(o, snap.session)
+        self._record_quietly()
         return self._submit(_Job(OFF, "preserve_cleanup", lambda j: self._run_preserve_cleanup(snap), None,
                                  snap.session))
 
@@ -1330,6 +1351,7 @@ class OutputEngine:
             o.responsible = job.session
             o.state, o.last_command = None, None
             o.on_pending = True
+            job.switching_on.add(ch)
         already = False
         try:
             self._sync_obligations()            # before the ON can arrive: recovery depends on it
@@ -1339,6 +1361,8 @@ class OutputEngine:
                 with self._lock:
                     self._checkpoint_locked(job)
                     o.on_pending, o.last_command = False, True
+                    if before[3] is not None:
+                        before[3].energised.discard(ch)     # it was on already: not switched on in the block
         except BaseException:
             self._unreserve(job, o, before)     # nothing was sent
             raise
@@ -1546,14 +1570,36 @@ class OutputEngine:
                                      "effect")
         return True
 
-    def _off_before_settings(self, ch: str) -> None:
-        """An explicit OFF that settings or a mode are to follow: only once it is proven off. Raises otherwise,
-        saying what is known of it; nothing else is changed."""
-        if not self._switch_off_and_wait(ch):
-            what = "the input" if ch == LOAD_INPUT else ch
+    def _off_before_settings(self, job: _Job, ch: str) -> None:
+        """An explicit OFF that settings or a mode are to follow: only once it is proven off, and still reads off
+        when the settings are about to change. Raises otherwise, saying what is known of it; nothing else is
+        changed, and an output that reads ON again is answered for again."""
+        what = "the input" if ch == LOAD_INPUT else ch
+        proven = self._switch_off_and_wait(ch)
+        if not self._outputs[ch].reportable:
+            raise UncertainExecution(f"{self.instrument_id}: OFF was sent to {what}, which cannot report itself, so it "
+                                     "is not proven off: nothing else was changed. Look at it, confirm it is off, "
+                                     "then change its settings")
+        if not proven:
             raise UncertainExecution(f"{self.instrument_id}: OFF was sent to {what}, but it is not proven off (it read "
                                      "OFF while an ON was on its way): it may still be ON, so nothing else was "
                                      "changed. Look at it, then confirm it is off")
+        if self._live(ch):
+            self._answered_again(job, ch)
+            raise UncertainExecution(f"{self.instrument_id}: {what} read OFF after its OFF, but now it reads ON again "
+                                     "(or an ON may still land): nothing else was changed, and it is answered for as "
+                                     "if it were on")
+
+    def _answered_again(self, job: _Job, ch: str) -> None:
+        """An output that seemed off after an explicit OFF reads ON again: its OFF is owed again, and the program
+        that switched it off answers for it until it is seen off."""
+        with self._lock:
+            o = self._outputs[ch]
+            if o.responsible is None:
+                o.responsible = job.session
+            if not o.needs_off:
+                self._owe_off(o, job.session or self._owed_to_now())
+        self._record_quietly()
 
     def _wait_out_late_on(self, ch: str) -> bool:
         """An ON that was not seen to land: wait until it can no longer land, then read once more (OFF again if
@@ -1580,6 +1626,7 @@ class OutputEngine:
             lost = self.link.dropped_at if not self.link.is_open and self.link.dropped_at is not None else None
             o.settings_uncertain_since = max(self._clock(), lost or 0.0)
             o.readings = {k: None for k in o.readings}
+            self._setting_changed_late(ch)
 
     def _note_setting(self, ch: str, name: str, value: Any) -> None:
         """A verified setting: what the next view shows. What was measured before it is not this moment's."""
@@ -1593,6 +1640,14 @@ class OutputEngine:
             else:
                 r[{"set_voltage": "v_set", "set_current": "i_set"}[name]] = value
             o.readings = r
+            self._setting_changed_late(ch)
+
+    def _setting_changed_late(self, ch: str) -> None:
+        """Under the lock: a setting took effect (or may have) for a job whose decision is no longer current
+        (control moved, an OFF came, ...): what was decided since was decided on the settings before it."""
+        job = self._job
+        if job is not None and job.auth is not None and job.auth.epoch != self._epoch:
+            self._invalidate(f"a setting of {ch} took effect after it changed hands")
 
     def _settings_on_their_way(self, ch: str) -> None:
         """Just before a setting write goes out: on record, so that a restarted service still doubts it. (The
@@ -1812,7 +1867,7 @@ class OutputEngine:
         self._ensure_link()
         if on is False:
             if v is not None or a is not None:
-                self._off_before_settings(ch)
+                self._off_before_settings(job, ch)
             else:
                 self._switch_off_and_wait(ch)
         if v is not None or a is not None or on:
@@ -1856,7 +1911,7 @@ class OutputEngine:
             if mode is None and level is None:
                 self._switch_off_and_wait(LOAD_INPUT)
                 return self._result(job, LOAD_INPUT)
-            self._off_before_settings(LOAD_INPUT)
+            self._off_before_settings(job, LOAD_INPUT)
         self._settings_settled(LOAD_INPUT)
         now = self._read_mode()
         if expected is not None and expected != now:
@@ -1871,6 +1926,7 @@ class OutputEngine:
         was_on = state is True
         changing = mode is not None and canon != now
         if on is False and live:
+            self._answered_again(job, LOAD_INPUT)
             raise UncertainExecution(f"{self.instrument_id}: the input was switched off, but now it may be on again "
                                      "(or an ON of it may still land), so nothing else was changed: look at it")
         if changing and doubt:
@@ -2082,8 +2138,7 @@ class OutputEngine:
         """What the block switched on (that was not on before it), and what it switched off and then on again,
         goes off if its program still answers for it. No setting is touched, and nobody else's decision."""
         with self._lock:
-            mine = [ch for ch in self._outputs if ch in snap.switched_off
-                    or ch in snap.energised and snap.saved[ch]["on"] is not True]
+            mine = self._block_switched_on(snap)
         return self._off_where_still_mine(snap.session, mine, "switched on in the block")
 
     def _off_where_still_mine(self, session: str, channels: list[str], what: str) -> list[str]:

@@ -74,8 +74,9 @@ def test_a_restoration_still_undecided_at_the_end_is_still_switched_off(bench):
     bench.engine.apply(a, bench.auth(a), "CH1", volts=6)
     inside, gate = threading.Event(), threading.Event()
 
-    def hold(cmd, _conn):
-        if cmd == "OUTPut CH1,ON" and not inside.is_set():
+    def hold(cmd, _conn):          # after the ON went out (not inside its write, which an end waits for)
+        if cmd == "SYSTem:STATus?" and bench.sim.is_on("CH1") and bench.sim.on_history("CH1")[-2:] == [False, True] \
+                and not inside.is_set():
             inside.set()
             gate.wait(5)
     bench.sim.hook = hold

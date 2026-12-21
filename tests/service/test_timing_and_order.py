@@ -135,6 +135,7 @@ def test_a_restoration_that_finishes_after_its_time_switches_back_off(rig, monke
             time.sleep(0.2)
         t.join(2)
         assert out and isinstance(out[0], DsoError)
+        a.abort()                   # its program has left (whichever side said the time was up first)
         time.sleep(0.05)
         gate.set()
         wait_until(lambda: a.session not in e._sessions, timeout=5)

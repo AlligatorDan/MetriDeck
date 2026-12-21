@@ -432,3 +432,20 @@ block between it and the write.
   own looks have moved on from is retired: its late publications are ignored; a publication from an engine the
   panel has not looked at itself is not taken, marks what is shown as unknown, and makes the panel look (R10).
   Tests: the review 6 tests at the end of `tests/desk/test_output_safety.py`.
+
+## Seventh review (Astra, 2026-12-21, on a588cf5): NO-GO, fixed in three batches
+
+- Batch 1 (engine): a restoration that is given up on, or refused as stale, owes the OFF of what its block
+  switched on from the moment that is decided (`_submit_preserve_cleanup`), so an end of its session before the
+  cleanup runs, clean or not, still switches it off (S4). An OFF with settings is refused for an output that
+  cannot report itself (its OFF is never proven), and an output that read off after its OFF but reads ON again
+  before the settings is not changed and is answered for again: its OFF owed, its program responsible
+  (`_answered_again`) (S5). A view shows no settings or measurements while a setting write may change them (on its
+  way, being verified, or in doubt), and a setting that takes effect for a job whose decision is no longer current
+  makes what was decided since stale (`_setting_changed_late`) (S7). Letting go of control, ending a session and
+  stopping the service also wait for a write past its last check, and an end switches off an ON still on its way
+  or reserved by a job of its still running (`_Job.switching_on`): its program was not told it is on, so it did not
+  leave it on. A write is irrevocable once it passed its last check; `_handoff` makes whatever stops it wait until
+  the transport has it, at most `_HANDOFF_WAIT_S`: past that, the stop is admitted while the write may still be
+  on its way, and comes after it (S8). An ON to an output that already reads ON is not counted as switched on in
+  its block (S10). Tests: `tests/outputs/test_owed_through_ends.py`.
