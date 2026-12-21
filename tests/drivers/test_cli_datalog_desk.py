@@ -556,7 +556,7 @@ def test_desk_scpi_panel_reports_a_safe_state_that_fails_after_closing(qtbot, sp
     def refuse(_self) -> None:
         raise DsoError("relay refused")
 
-    monkeypatch.setattr(OutputDriver, "safe_state", refuse)
+    monkeypatch.setattr(OutputDriver, "urgent_off", refuse)
     with panel._driver_lock:
         panel.safe_state_button.click()
         panel.shutdown()

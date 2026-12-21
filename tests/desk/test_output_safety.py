@@ -883,7 +883,7 @@ def test_closing_while_a_safe_state_waits_to_go_out_keeps_the_connection_for_it(
     drv = panel._driver
     hold_read, read_inside, hold_safe, safe_inside = (threading.Event() for _ in range(4))
     closed: list[str] = []
-    real_close, real_safe, real_status = drv.close, drv.safe_state, drv.status
+    real_close, real_safe, real_status = drv.close, drv.urgent_off, drv.status
 
     def record_close(*a, **kw):
         closed.append(threading.current_thread().name)
@@ -898,7 +898,7 @@ def test_closing_while_a_safe_state_waits_to_go_out_keeps_the_connection_for_it(
         read_inside.set()
         hold_read.wait(6)
         return real_status(*a, **kw)
-    drv.close, drv.safe_state, drv.status = record_close, pause_safe, pause_read
+    drv.close, drv.urgent_off, drv.status = record_close, pause_safe, pause_read
     panel.request_psu_read("CH1")
     assert read_inside.wait(2)
     panel.request_safe_state()
@@ -1102,3 +1102,168 @@ def test_after_a_failed_look_before_closing_no_output_is_shown_off(qtbot, spd, p
         assert _state(panel).startswith("UNKNOWN"), _state(panel)
     finally:
         script.close()
+
+
+# ---- review 5, batch 3: a click is about what the panel painted -------------------------------------------------
+def _held_after_adopt(panel, monkeypatch):
+    """The worker has taken a newer view (and stops there) before the panel paints it."""
+    real, inside, gate = panel._adopt, threading.Event(), threading.Event()
+
+    def held(*args, **kwargs):
+        taken = real(*args, **kwargs)
+        if not kwargs.get("published") and not inside.is_set():
+            inside.set()
+            gate.wait(5)
+        return taken
+    monkeypatch.setattr(panel, "_adopt", held)
+    return inside, gate
+
+
+def test_the_first_own_look_does_not_replace_a_newer_publication(qtbot, spd, panel, monkeypatch):
+    """N6."""
+    real, inside, gate = panel._adopt, threading.Event(), threading.Event()
+
+    def held(*args, **kwargs):
+        if not kwargs.get("published") and not inside.is_set():
+            inside.set()
+            gate.wait(5)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(panel, "_adopt", held)
+    panel.request_psu_read(None)
+    script = spd.script()
+    try:
+        assert inside.wait(5)
+        script.set_output("CH1", True)
+        panel.set_status(_published(spd), os.getpid())
+        assert _state(panel) == "ON"
+        gate.set()
+        _settled(qtbot, panel)
+        assert _state(panel) == "ON", _state(panel)
+        assert any(item.startswith("CH1") for item in panel.outputs_left_on()), panel.outputs_left_on()
+    finally:
+        gate.set()
+        script.close()
+
+
+def test_confirm_off_pressed_before_a_newer_off_was_shown_does_nothing_on_release(qtbot, spd, panel):
+    """N7: the click is about what was shown when the button went down."""
+    from PySide6.QtCore import Qt
+
+    script = spd.script()
+    try:
+        script.set_output("CH3", False)
+        _read(qtbot, panel)
+        button = panel._psu_controls["CH3"]["confirm"]
+        qtbot.mousePress(button, Qt.LeftButton)
+        script.set_output("CH3", True)
+        spd.sim.ignore("OUTPut CH3,OFF", 10)
+        script.set_output("CH3", False)
+        panel.set_status(_published(spd), os.getpid())
+        qtbot.mouseRelease(button, Qt.LeftButton)
+        _settled(qtbot, panel)
+        assert spd.engine.view().output("CH3").needs_off
+        assert not any("confirmed off by you" in m for m in panel.heard), panel.heard
+    finally:
+        script.close(clean=False)
+
+
+def test_the_controller_shown_is_the_newest_and_override_takes_that_one(qtbot, spd, panel):
+    """N8: the label names who controls it now, and Override is about the program it names."""
+    script = spd.script()
+    script.set_output("CH1", True)
+    panel.set_status(_published(spd), os.getpid())
+    script.set_output("CH1", False)
+    script.close()
+    other = SupplyDriver(spd.profile, LocalBackend(spd.engine, name="other", pid=2222, owns_engine=False))
+    try:
+        other.set_output("CH1", True)
+        _read(qtbot, panel)
+        assert "2222" in panel._control_label.text(), panel._control_label.text()
+        panel.override()
+        _settled(qtbot, panel)
+        assert not spd.on("CH1")
+    finally:
+        with contextlib.suppress(Exception):
+            other.close()
+
+
+def test_override_is_not_decided_on_a_controller_the_panel_has_not_shown(qtbot, spd, panel, monkeypatch):
+    """N8: the worker already saw another program take control; the label still names the earlier one."""
+    first = spd.script()
+    first.set_output("CH1", True)
+    _read(qtbot, panel)
+    assert str(SCRIPT_PID) in panel._control_label.text()
+    first.set_output("CH1", False)
+    first.close()
+    other = SupplyDriver(spd.profile, LocalBackend(spd.engine, name="other", pid=2222, owns_engine=False))
+    inside, gate = _held_after_adopt(panel, monkeypatch)
+    try:
+        other.set_output("CH1", True)
+        panel.request_psu_read(None)
+        assert inside.wait(5)
+        panel.override()
+        gate.set()
+        _settled(qtbot, panel)
+        assert spd.on("CH1")
+    finally:
+        gate.set()
+        with contextlib.suppress(Exception):
+            other.close()
+
+
+def test_enable_outputs_again_is_about_the_safe_state_shown(qtbot, spd, panel, monkeypatch):
+    """N9: a second Safe State the worker saw, but the panel has not shown, is not cleared by the click."""
+    script = spd.script()
+    try:
+        script.safe_state()
+        _read(qtbot, panel)
+        script.safe_state()
+        inside, gate = _held_after_adopt(panel, monkeypatch)
+        panel.request_psu_read(None)
+        assert inside.wait(5)
+        panel.rearm_button.click()
+        gate.set()
+        _settled(qtbot, panel)
+        assert spd.engine.view().latched
+    finally:
+        script.close()
+
+
+def test_switching_on_is_decided_on_what_was_shown(qtbot, spd, panel, monkeypatch):
+    """N10: another program set 30 V since the panel showed 5 V; the worker knows, the panel has not shown it."""
+    _read(qtbot, panel)
+    script = spd.script()
+    script.set_voltage("CH1", 30)
+    script.set_output("CH1", False)
+    script.close()
+    inside, gate = _held_after_adopt(panel, monkeypatch)
+    try:
+        panel.request_psu_read(None)
+        assert inside.wait(5)
+        panel._psu_controls["CH1"]["toggle"].click()
+        gate.set()
+        _settled(qtbot, panel)
+        assert not spd.on("CH1")
+    finally:
+        gate.set()
+
+
+def test_a_safe_state_asked_for_before_connecting_says_it_could_not_be_put_on_record(qtbot, spd, panel):
+    """N4."""
+    script = spd.script()
+    script.set_output("CH1", True)
+    spd.sim.ignore("OUTPut CH1,OFF", count=10)
+
+    def fail(records, latch):
+        raise OSError("disk full")
+    spd.engine._on_state = fail
+    try:
+        assert panel._driver is None
+        panel.request_safe_state()
+        _settled(qtbot, panel)
+        said = [m for m in panel.heard if "safe state" in m.lower()]
+        assert any("disk full" in m for m in said), panel.heard
+    finally:
+        spd.engine._on_state = None
+        with contextlib.suppress(Exception):
+            script.close()

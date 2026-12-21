@@ -384,3 +384,14 @@ block between it and the write.
   `keep_outputs_on` (it was never complete). Both backends compare and take a view and its authorization under
   one lock (`SeenViews`), and an authorization never goes back to an older epoch: a rearm or Override answered
   late no longer replaces a newer one. Tests: `tests/service/test_timing_and_order.py`.
+- Batch 3 (panel): every view the panel gets, from its own looks or from what the service publishes, is put in
+  one order against the newest shown (`_adopt`), the first own look included; whether anything may be decided is
+  apart from that (`_own_view`: the panel has looked itself). A click is about what the GUI thread last painted
+  (`_painted`, `_painted_controller`, `_confirmable`), never about what the worker has taken and not yet painted:
+  ON, Apply and the load's equivalents bind the painted epoch (another program's settings change moves it),
+  "Enable outputs again" the painted Safe State revision and engine, Override the controller the label names
+  (and looks first if the panel's own last look saw another), Confirm OFF the painted OFF generation. What a
+  button showed is taken when it goes down (`_on_press`), and a click whose basis changed before release is
+  refused and said (`_held`). A Safe State asked for before the panel connected reports its own record error,
+  taken from its own result (`OutputDriver.urgent_off`), not from what the driver last had. Tests: the review 5
+  tests at the end of `tests/desk/test_output_safety.py`.
