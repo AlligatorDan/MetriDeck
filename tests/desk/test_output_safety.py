@@ -1629,3 +1629,150 @@ def test_input_on_after_an_apply_finished_behind_a_publication_is_in_the_mode_sh
     _settled(qtbot, p)
     if load.sim.load_on:
         assert shown[0] == load.sim.load_mode, (shown, load.sim.load_mode, p.heard)
+
+
+# ---- review 7, batch 3: what is shown is of one moment, and a press is one input's ------------------------------
+def test_a_read_delivered_late_does_not_put_old_measurements_next_to_a_newer_state(qtbot, spd, panel):
+    """S9: what it measures is painted from the view painted with its state."""
+    _read(qtbot, panel)
+    panel.request_psu_read("CH1")
+    assert QThreadPool.globalInstance().waitForDone(5000)   # read while OFF; its answer not delivered yet
+    script = spd.script()
+    try:
+        script.set_voltage("CH1", 30)
+        script.set_output("CH1", True)
+        script.read_output("CH1")
+        panel.set_status(_published(spd), os.getpid())
+        _settled(qtbot, panel)
+        assert _state(panel) == "ON"
+        assert panel._psu_controls["CH1"]["readout"].text().startswith("30"), \
+            panel._psu_controls["CH1"]["readout"].text()
+        assert "0 V" not in panel.bench_summary().split("ON", 1)[-1].split()[0:2], panel.bench_summary()
+    finally:
+        script.close()
+
+
+def test_measurements_are_not_shown_for_a_state_they_were_not_taken_in(qtbot, spd, panel):
+    """S9, the engine: what was measured while OFF is not shown once it switched ON."""
+    script = spd.script()
+    try:
+        script.set_voltage("CH1", 30)
+        script.read_output("CH1")                            # measured while OFF
+        script.set_output("CH1", True)                       # no measurement since
+        view = spd.engine.view().output("CH1")
+        assert view.state == "on" and view.v_meas is None, view
+    finally:
+        script.close()
+
+
+def test_the_first_publications_from_two_engines_do_not_turn_on_into_off(qtbot, spd, panel, monkeypatch):
+    """S3: before its own first look, a change of engine between publications is not taken: it looks."""
+    script = spd.script()
+    script.set_output("CH1", False)
+    old = _published(spd)
+    script.close()
+    other = Instrument(monkeypatch, "siglent-spd3303x")
+    s = other.script()
+    try:
+        s.set_output("CH1", True)
+        panel.set_status(_published(other), os.getpid())
+        panel.set_status(old, os.getpid())
+        assert _state(panel) != "OFF", _state(panel)
+        assert any(item.startswith("CH1") for item in panel.outputs_left_on()), panel.outputs_left_on()
+        _settled(qtbot, panel)
+        assert other.opened and _state(panel) == "ON", (_state(panel), other.opened)
+    finally:
+        s.close()
+        panel.shutdown()
+        other.engine.close()
+
+
+def test_a_failed_look_at_a_restarted_service_is_tried_again_on_its_next_publication(qtbot, spd, panel, monkeypatch):
+    """S11."""
+    _read(qtbot, panel)
+    spd.cut = True                          # the old connection: dead, and not yet known to be
+    other = Instrument(monkeypatch, "siglent-spd3303x")
+    s = other.script()
+    try:
+        s.set_output("CH1", True)
+        for _ in range(3):
+            panel.set_status(_published(other), os.getpid())
+            _settled(qtbot, panel)
+        assert other.opened and _state(panel) == "ON", (_state(panel), other.opened, panel.heard)
+    finally:
+        s.close()
+        panel.shutdown()
+        other.engine.close()
+
+
+@pytest.mark.parametrize("held", ["mouse", "space elsewhere", "rearm"])
+def test_a_release_of_another_input_does_not_end_a_press(qtbot, spd, panel, held):
+    """S6: a Space let go that was pressed in another box does not end the mouse's press on Confirm OFF."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtWidgets import QApplication
+
+    script = spd.script()
+    try:
+        script.safe_state() if held == "rearm" else script.set_output("CH3", False)
+        _read(qtbot, panel)
+        button = panel.rearm_button if held == "rearm" else panel._psu_controls["CH3"]["confirm"]
+        panel.show()
+        panel.activateWindow()
+        box = panel._psu_controls["CH1"]["v_spin"]
+        box.setFocus()
+        qtbot.wait(30)
+        if held != "mouse":
+            qtbot.keyPress(box, Qt.Key_Space)
+        qtbot.mousePress(button, Qt.LeftButton)
+        qtbot.mouseMove(button, QPoint(-10, -10))
+        if held == "rearm":
+            script.safe_state()
+        else:
+            script.set_output("CH3", True)
+            spd.sim.ignore("OUTPut CH3,OFF", 10)
+            script.set_output("CH3", False)
+        panel.set_status(_published(spd), os.getpid())
+        if held == "mouse":
+            qtbot.mouseRelease(button, Qt.RightButton)
+        else:
+            qtbot.keyRelease(QApplication.focusWidget(), Qt.Key_Space)
+        qtbot.wait(20)
+        qtbot.mouseMove(button, button.rect().center())
+        qtbot.mouseRelease(button, Qt.LeftButton)
+        _settled(qtbot, panel)
+        if held == "rearm":
+            assert spd.engine.view().latched, panel.heard
+        else:
+            assert spd.engine.view().output("CH3").needs_off, panel.heard
+            assert not any("confirmed off by you" in m for m in panel.heard), panel.heard
+    finally:
+        script.close(clean=False)
+
+
+@pytest.mark.parametrize("how", ["focus", "disabled", "hidden"])
+def test_a_press_cancelled_on_the_way_leaves_nothing_behind(qtbot, spd, panel, how):
+    """S12: a press that Qt cancels (focus moves, the button is disabled or hidden) binds no later click."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    script = spd.script()
+    try:
+        script.set_output("CH3", False)
+        _read(qtbot, panel)
+        button = panel._psu_controls["CH3"]["confirm"]
+        panel.show()
+        panel.activateWindow()
+        button.setFocus()
+        qtbot.wait(30)
+        if how == "focus":
+            qtbot.keyPress(button, Qt.Key_Space)
+            panel._psu_controls["CH1"]["v_spin"].setFocus()
+            qtbot.wait(10)
+            qtbot.keyRelease(QApplication.focusWidget(), Qt.Key_Space)
+        else:
+            qtbot.mousePress(button, Qt.LeftButton)
+            button.setEnabled(False) if how == "disabled" else button.hide()
+            qtbot.wait(10)
+        assert panel._pressed == {}, panel._pressed
+    finally:
+        script.close()

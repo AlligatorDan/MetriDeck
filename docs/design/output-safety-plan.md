@@ -458,3 +458,13 @@ block between it and the write.
   (edited or not), and repaints once an Apply's edits are settled. Contract `protected_outputs/4`. Tests:
   `tests/outputs/test_on_as_shown.py`, `tests/service/test_on_as_shown.py`, panel tests in
   `tests/desk/test_output_safety.py`.
+- Batch 3 (the panel, and measurements): before its own first look, a publication from another engine than the
+  one shown is not taken either (which of the two is newer is not known): the outputs are "may be ON" and it
+  looks (S3). A look at an unfamiliar engine is repeated on its next publication once the last one has ended,
+  failed or not (`_looking`, no longer once per engine) (S11). A measurement belongs to the state it was taken
+  in: the engine drops it when the output may switch or is seen to have switched (`_Output.switches`), and the
+  panel paints readouts only from the view painted with the state, blank after a failed read (S9). A press is
+  held by the inputs that went down on the button: only their release ends it, focus loss ends a key's, and
+  hiding or disabling the button ends it; a release is handled in the event filter, so a click it makes is
+  known to be a person's, and one whose press was cancelled is refused instead of being taken for a click from
+  code (S6, S12).

@@ -211,6 +211,13 @@ class _Output:
     off_owed_to: str | None = None          # who demanded the OFF that `needs_off` is: a session, or "<safe_state>"..
     off_gen: int = 0                        # counts the OFFs demanded of it: a person's word is about one of them
     readings: dict[str, Any] = field(default_factory=dict)
+    switches: int = 0                       # counts what may have switched it: a measurement is of one state
+
+    def unmeasured(self) -> None:
+        """(lock held) It may be switching, or was seen to switch: what was measured is of the state before."""
+        self.switches += 1
+        if any(self.readings.get(k) is not None for k in ("v_meas", "i_meas", "p_meas")):
+            self.readings = {**self.readings, "v_meas": None, "i_meas": None, "p_meas": None}
 
     def answered(self) -> bool:
         """May it be on, or is something about it still open? Then whoever answers for it keeps answering."""
@@ -1279,6 +1286,8 @@ class OutputEngine:
         with self._lock:
             for c, on in states.items():
                 o = self._outputs[c]
+                if o.state is not None and o.state != on:
+                    o.unmeasured()              # switched by something else: its measurements were of before
                 o.state, o.evidence_gen, o.evidence_at = on, gen, now
                 if on:
                     o.contradicted = False      # its report follows it: an OFF it reports later is evidence
@@ -1366,6 +1375,7 @@ class OutputEngine:
             before = (o.responsible, o.state, o.last_command, snap if counted else None)
             o.responsible = job.session
             o.state, o.last_command = None, None
+            o.unmeasured()
             o.on_pending = True
             job.switching_on.add(ch)
         already = False
@@ -1414,6 +1424,7 @@ class OutputEngine:
                 if not o.needs_off:
                     self._owe_off(o, self._owed_to_now())
                 o.state = None
+                o.unmeasured()
         sent_at: float | None = None
         try:
             try:
@@ -1515,6 +1526,7 @@ class OutputEngine:
             self._ensure_link()
             with self._lock:
                 o.state = None              # (owed: `_run_safe_state` said so for every output)
+                o.unmeasured()
             self.link.write(self.profile.switch_command(ch, False))
         except Exception:  # noqa: BLE001 - the second pass tries again, on a new link
             return False
@@ -1748,6 +1760,7 @@ class OutputEngine:
             if p.kind == "supply":
                 for ch in p.settable:
                     self._checkpoint(job)
+                    switches = self._outputs[ch].switches
                     r: dict[str, Any] = {}
                     for key, name in (("v_set", "set_voltage"), ("i_set", "set_current")):
                         q = p.setpoint_query(name, ch)
@@ -1755,8 +1768,9 @@ class OutputEngine:
                     for key, name in (("v_meas", "read_voltage"), ("i_meas", "read_current")):
                         q = p.measure_query(name, ch)
                         r[key] = None if q is None else p.measure(name, ch, self.link.query(q), identity=ident).value
-                    self._keep_readings(ch, r)
+                    self._keep_readings(ch, r, switches)
             else:
+                switches = self._outputs[LOAD_INPUT].switches
                 r = {"mode": self._read_mode()}
                 q = p.setpoint_query(p.level_command(r["mode"]))
                 name = p.level_command(r["mode"])
@@ -1765,16 +1779,19 @@ class OutputEngine:
                     self._checkpoint(job)
                     q = p.measure_query(name)
                     r[key] = None if q is None else p.measure(name, None, self.link.query(q), identity=ident).value
-                self._keep_readings(LOAD_INPUT, r)
+                self._keep_readings(LOAD_INPUT, r, switches)
         except ProtocolError as exc:
             self.link.drop(f"a reply was not what was asked for: {exc}")
             raise
 
-    def _keep_readings(self, ch: str, r: dict[str, Any]) -> None:
+    def _keep_readings(self, ch: str, r: dict[str, Any], switches: int) -> None:
         """What a status read found, kept for the views: not while a setting write may still land (what it read
-        may be about to change), only once nothing can land any more and it was read again."""
+        may be about to change), only once nothing can land any more and it was read again. Its measurements
+        not if it may have switched while they were taken (a Safe State on its own connection)."""
         with self._lock:
             o = self._outputs[ch]
+            if o.switches != switches:
+                r = {**r, "v_meas": None, "i_meas": None, "p_meas": None}
             o.readings = {k: None for k in r} if o.settings_doubt() else r
 
     def _read_mode(self) -> str:

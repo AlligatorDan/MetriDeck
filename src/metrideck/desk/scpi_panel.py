@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..drivers.loader import REGISTRY
-from ..drivers.protocols import LoadReading, Measurement, PowerReading, SafeStateResult
+from ..drivers.protocols import Measurement, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile, ScpiProfileDriver, make_fake_profile_driver
 from ..errors import ControlEnded, SafeStateError, StaleDecision
 from ..instruments.models import get_model
@@ -221,37 +221,64 @@ def _show_value(spin: QDoubleSpinBox, value: float) -> None:
 
 class _Gesture(QObject):
     """One physical press of a button, from going down to coming up (a drag off it and back onto it is the same
-    press: Qt says "pressed" again then, which is not a new decision). `bind()` when it goes down, `end()` once it
-    has come up and its click, if any, is done."""
+    press: Qt says "pressed" again then, which is not a new decision). `bind()` when the first input holding it
+    goes down, `end()` once the last one came up (after its click, if any) or Qt cancelled the press. Only the
+    release of an input that went down on it ends it: a Space let go that was pressed in another box does not.
+
+    A release is handled here (`physical` while it is), so a click it makes is known to be a person's: one whose
+    press was cancelled on the way (focus moved, the button was disabled or hidden) is refused (`_held`), not
+    taken for a click from code."""
 
     _PRESS = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
     _KEYS = (Qt.Key.Key_Space, Qt.Key.Key_Select)
+    _MOUSE = "mouse"
 
     def __init__(self, button: QObject, bind: Callable[[], None], end: Callable[[], None]) -> None:
         super().__init__(button)
-        self._bind, self._end, self._gesture = bind, end, 0
+        self._bind, self._end = bind, end
+        self._down: set[Any] = set()        # the inputs holding it down: the mouse, a key
+        self.physical = False
         button.installEventFilter(self)
 
-    def eventFilter(self, _obj: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt's name
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt's name
         kind = event.type()
         if kind in self._PRESS and event.button() == Qt.MouseButton.LeftButton:
-            self._start()
-        elif kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
-            self._finish()
+            self._press(self._MOUSE)
         elif kind == QEvent.Type.KeyPress and event.key() in self._KEYS and not event.isAutoRepeat():
-            self._start()
+            self._press(event.key())
+        elif kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            return self._release(obj, event, self._MOUSE)
         elif kind == QEvent.Type.KeyRelease and event.key() in self._KEYS and not event.isAutoRepeat():
-            self._finish()
+            return self._release(obj, event, event.key())
+        elif kind == QEvent.Type.FocusOut:
+            self._cancel(keys_only=True)    # its key no longer makes a click: Qt let the button up
+        elif kind == QEvent.Type.Hide or (kind == QEvent.Type.EnabledChange and not obj.isEnabled()):
+            self._cancel(keys_only=False)
         return False
 
-    def _start(self) -> None:
-        self._gesture += 1
-        self._bind()
+    def _press(self, source: Any) -> None:
+        if not self._down:
+            self._bind()
+        self._down.add(source)
 
-    def _finish(self) -> None:
-        gesture = self._gesture
-        # after the click this release makes (in the same event), and only if no new press came meanwhile
-        QTimer.singleShot(0, lambda: self._end() if self._gesture == gesture else None)
+    def _release(self, obj: QObject, event: QEvent, source: Any) -> bool:
+        self.physical = True
+        try:
+            obj.event(event)                # its click, if it makes one, is a person's
+        finally:
+            self.physical = False
+            if source in self._down:
+                self._down.discard(source)
+                if not self._down:
+                    self._end()
+        return True     # handled: one not accepted goes on to the parent as it would have
+
+    def _cancel(self, *, keys_only: bool) -> None:
+        if not self._down:
+            return
+        self._down = {src for src in self._down if keys_only and src == self._MOUSE}
+        if not self._down:
+            self._end()
 
 
 class _ScpiTask(QRunnable):
@@ -324,13 +351,16 @@ class ScpiInstrumentPanel(QWidget):
         self._unassessed = False            # the last look before closing failed: nothing it did not see is clear
         self._own_view: EngineStatus | None = None          # the panel's own last look (publications aside)
         self._retired: frozenset[str] = frozenset()     # engines the panel's own looks have moved on from
-        self._looked_for: str | None = None             # an unfamiliar engine published: looked for once
+        self._looking = False               # (GUI) an unfamiliar engine published: a look at it is under way
         # (GUI thread) what was last painted, and so what a click is about: the view, the other program in control
         # shown, each Confirm OFF's (generation, incarnation), and what each button showed when it went down
         self._painted: EngineStatus | None = None
+        self._painted_outputs: dict[str, _Output] = {}  # ... and its outputs
+        self._unread: set[str] = set()      # (GUI) its last read failed: what it measured before is not now's
         self._painted_controller: tuple[str, int, str, str] | None = None
         self._confirmable: dict[str, tuple[int, str]] = {}
         self._pressed: dict[str, Any] = {}
+        self._gestures: dict[str, _Gesture] = {}
         self._active_callbacks: dict[object, tuple[_ScpiTask, Callable[[Any, str], None]]] = {}
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._on_poll_tick)
@@ -889,7 +919,8 @@ class ScpiInstrumentPanel(QWidget):
             own = self._own_view
             if view.incarnation in self._retired:
                 return False                    # an engine replaced since: whatever it says is history
-            if published and own is not None and own.incarnation != view.incarnation:
+            if published and (own if own is not None else self._status) is not None and \
+                    (own if own is not None else self._status).incarnation != view.incarnation:
                 return False                    # an engine the panel has not looked at itself (`set_status`)
             if not published and (own is None or own.incarnation != view.incarnation or view.seq > own.seq):
                 if own is not None and own.incarnation != view.incarnation:
@@ -930,13 +961,18 @@ class ScpiInstrumentPanel(QWidget):
     def _on_press(self, button: Any, key: str, token: Callable[[], Any]) -> None:
         """When `button` physically goes down (mouse or keyboard): what it is about then, once for the whole press
         (see `_held`); forgotten once it has come up. A click from code binds nothing: it is about what is shown."""
-        _Gesture(button, lambda: self._pressed.__setitem__(key, token()), lambda: self._pressed.pop(key, None))
+        self._gestures[key] = _Gesture(button, lambda: self._pressed.__setitem__(key, token()),
+                                       lambda: self._pressed.pop(key, None))
 
     def _held(self, key: str, now: Any) -> Any:
         """(GUI) What a click is about: what was painted when its button went down, if it still is. `_CHANGED`
         (and said) if what is shown changed while the button was down: nothing is done; the person looks, and
         clicks again."""
         pressed = self._pressed.pop(key, _NOT_PRESSED)
+        if pressed is _NOT_PRESSED and getattr(self._gestures.get(key), "physical", False):
+            self.message.emit(f"{self._display_name}: the press was interrupted (the button was left, disabled or "
+                              "hidden): look at it now, then click again")
+            return _CHANGED
         if pressed is _NOT_PRESSED or pressed == now:
             return now
         self.message.emit(f"{self._display_name}: what it shows changed while you clicked: look at it now, then "
@@ -964,11 +1000,11 @@ class ScpiInstrumentPanel(QWidget):
         self._read_everything()
         return True
 
-    def _read_everything(self) -> None:
+    def _read_everything(self, then: Callable[[], None] | None = None) -> None:
         if "electronic_load" in self._capabilities or LOAD_INPUT in self._outputs:
-            self.request_load_read()
+            self.request_load_read(then=then)
         else:
-            self.request_psu_read(None)
+            self.request_psu_read(None, then=then)
 
     # ---- Safe State -------------------------------------------------------------------------------
     def _switch_everything_off(self) -> tuple[list[SafeStateResult], str, str]:
@@ -1219,7 +1255,7 @@ class ScpiInstrumentPanel(QWidget):
         switching = self._switching
         with self._adopt_lock:          # the view and its outputs as one: what a click is then about
             status, outputs = self._status, self._outputs
-        self._painted = status
+        self._painted, self._painted_outputs = status, outputs
         self._unsure -= {ch for ch, out in outputs.items()
                          if out.view is not None and not out.stale and out.view.state == "off"}
         latched = status is not None and (status.latched or status.pending_stops > 0)
@@ -1236,6 +1272,8 @@ class ScpiInstrumentPanel(QWidget):
                     ctrl["apply"].setEnabled(may_change)
                 if "v_spin" in ctrl:
                     self._paint_settings(ctrl, out)
+                if "readout" in ctrl:
+                    ctrl["readout"].setText(self._readout(ch, out))
             else:
                 continue
             label.setText(text)
@@ -1255,7 +1293,24 @@ class ScpiInstrumentPanel(QWidget):
         if self._load_mode_combo is not None:
             self._load_mode_combo.setEnabled(may_change)
             self._paint_load_settings(outputs.get(LOAD_INPUT))
+        if self._load_readout_label is not None and LOAD_INPUT in outputs:
+            self._load_readout_label.setText(self._readout(LOAD_INPUT, outputs[LOAD_INPUT]))
         self._paint_control(status, latched)
+
+    def _measured(self, ch: str, out: "_Output | None") -> tuple[float | None, float | None, float | None]:
+        """(GUI) What was measured, from the view painted with its state: none from a view that is not current,
+        nor after a read that failed (an old voltage next to an output would be taken for now's)."""
+        view = None if out is None or out.stale or ch in self._unread else out.view
+        if view is None:
+            return None, None, None
+        power = view.p_meas
+        if power is None and view.v_meas is not None and view.i_meas is not None:
+            power = view.v_meas * view.i_meas
+        return view.v_meas, view.i_meas, power
+
+    def _readout(self, ch: str, out: "_Output | None") -> str:
+        v, i, w = self._measured(ch, out)
+        return f"{_format_value(v, 'V')}   {_format_value(i, 'A')}   {_format_value(w, 'W')}"
 
     @staticmethod
     def _paint_settings(ctrl: dict[str, Any], out: "_Output") -> None:
@@ -1449,7 +1504,8 @@ class ScpiInstrumentPanel(QWidget):
         self._enqueue("off", lambda drv: drv.acknowledge_off(ch, generation=generation, incarnation=incarnation),
                       done)
 
-    def request_psu_read(self, ch: str | None = None, *, kind: str = "read") -> None:
+    def request_psu_read(self, ch: str | None = None, *, kind: str = "read",
+                         then: Callable[[], None] | None = None) -> None:
         channels = [ch] if ch is not None else [c for c, ctrl in self._psu_controls.items() if "readout" in ctrl]
 
         def _do(drv: OutputDriver) -> dict[str, PowerReading]:
@@ -1457,39 +1513,38 @@ class ScpiInstrumentPanel(QWidget):
                 drv.status(measure=False)
             return {c: drv.read_output(c) for c in channels}
 
-        self._enqueue(kind, _do, lambda res, err, c=ch: self._on_psu_done(c, res, err))
+        def done(res: Any, err: str) -> None:
+            try:
+                self._on_psu_done(ch, res, err)
+            finally:
+                if then is not None:
+                    then()
+
+        self._enqueue(kind, _do, done)
     def _on_psu_done(self, ch: str | None, result: Any, error: str) -> None:
-        emitted: dict[str, tuple[float | None, str | None]] = {}
+        """What it measures is painted from the view painted with its state (`_measured`), never from this read
+        alone: a read whose answer is delivered late would put an old voltage next to a newer state."""
+        chans = [ch] if ch is not None else [c for c, ctrl in self._psu_controls.items() if "readout" in ctrl]
         if error:
-            # the last readings are not this moment's: an old voltage next to an output would be taken for one
-            for chan in ([ch] if ch is not None else list(self._psu_controls)):
-                ctrl = self._psu_controls[chan]
-                if "readout" in ctrl:
-                    ctrl["readout"].setText("– V   – A   – W")
-                    emitted[f"{chan}.voltage"] = (None, "V")
-                    emitted[f"{chan}.current"] = (None, "A")
-                    self._last_summary = "no reading"
-            if emitted and not self._closed:
-                self.readings_updated.emit(emitted)
-            return
-        if not isinstance(result, dict):
-            return
+            self._unread |= set(chans)
+        elif isinstance(result, dict):
+            self._unread -= set(result)
+        self._paint_outputs()
+        emitted: dict[str, tuple[float | None, str | None]] = {}
         summaries: list[str] = []
-        for chan, reading in result.items():
-            ctrl = self._psu_controls.get(chan)
-            if not isinstance(reading, PowerReading) or ctrl is None:
+        for chan in chans:
+            if "readout" not in self._psu_controls.get(chan, {}):
                 continue
-            v_txt = _format_value(reading.voltage_v, "V")
-            i_txt = _format_value(reading.current_a, "A")
-            p_txt = _format_value(reading.power_w, "W")
-            ctrl["readout"].setText(f"{v_txt}   {i_txt}   {p_txt}")
-            summaries.append(f"{chan}: {self._outputs.get(chan, _Output()).text} {v_txt} {i_txt}")
-            emitted[f"{chan}.voltage"] = (reading.voltage_v, "V")
-            emitted[f"{chan}.current"] = (reading.current_a, "A")
-            # (its settings are painted from the view it was read in, in order with every other view)
-        if summaries:
+            out = self._painted_outputs.get(chan)
+            v, i, _w = self._measured(chan, out)
+            emitted[f"{chan}.voltage"] = (v, "V")
+            emitted[f"{chan}.current"] = (i, "A")
+            summaries.append(f"{chan}: {(out or _Output()).text} {_format_value(v, 'V')} {_format_value(i, 'A')}")
+        if error and emitted:
+            self._last_summary = "no reading"
+        elif summaries:
             self._last_summary = " | ".join(summaries)
-        if emitted:
+        if emitted and not self._closed:
             self.readings_updated.emit(emitted)
 
     # ---- Electronic load actions -----------------------------------------------------------------
@@ -1582,25 +1637,27 @@ class ScpiInstrumentPanel(QWidget):
             return None
         return {"expected_mode": own[0], "expect_level": own[1]}
 
-    def request_load_read(self, *, kind: str = "read") -> None:
-        self._enqueue(kind, lambda drv: drv.read_input(), self._on_load_done)
+    def request_load_read(self, *, kind: str = "read", then: Callable[[], None] | None = None) -> None:
+        def done(res: Any, err: str) -> None:
+            try:
+                self._on_load_done(res, err)
+            finally:
+                if then is not None:
+                    then()
+
+        self._enqueue(kind, lambda drv: drv.read_input(), done)
 
     def _on_load_done(self, result: Any, error: str) -> None:
-        reading = result if isinstance(result, LoadReading) and not error else LoadReading(None, None)
-        v_txt = _format_value(reading.voltage_v, "V")
-        i_txt = _format_value(reading.current_a, "A")
-        p_txt = _format_value(reading.power_w, "W")
-        if self._load_readout_label is not None:
-            self._load_readout_label.setText("– V   – A   – W" if error else f"{v_txt}   {i_txt}   {p_txt}")
-        state = self._outputs.get(LOAD_INPUT, _Output()).text
-        self._last_summary = "no reading" if error else f"{state} {v_txt} {i_txt} {p_txt}"
-        # (its mode and level are painted from the view it was read in: `_paint_load_settings`)
+        """`_on_psu_done`, for the load."""
+        (self._unread.add if error else self._unread.discard)(LOAD_INPUT)
+        self._paint_outputs()
+        out = self._painted_outputs.get(LOAD_INPUT)
+        v, i, w = self._measured(LOAD_INPUT, out)
+        self._last_summary = ("no reading" if error else
+                              f"{(out or _Output()).text} {_format_value(v, 'V')} {_format_value(i, 'A')} "
+                              f"{_format_value(w, 'W')}")
         if not self._closed:
-            self.readings_updated.emit({
-                "voltage": (reading.voltage_v, "V"),
-                "current": (reading.current_a, "A"),
-                "power": (reading.power_w, "W"),
-            })
+            self.readings_updated.emit({"voltage": (v, "V"), "current": (i, "A"), "power": (w, "W")})
 
     @Slot()
     def request_safe_state(self) -> None:
@@ -1898,17 +1955,20 @@ class ScpiInstrumentPanel(QWidget):
 
     def _take_published(self, public: EngineStatus) -> None:
         """What the service publishes, shown in the order of everything else (`_adopt`). From an engine that has
-        been replaced since: nothing. From one the panel has not looked at itself (the service started again):
-        nothing it says is taken, what was shown may be anything now, and the panel looks."""
+        been replaced since: nothing. From one the panel has not looked at itself (the service started again), or,
+        before its own first look, from another engine than the one shown: nothing it says is taken (which of the
+        two is the newer is not known), what was shown may be anything now, and the panel looks. Once that look
+        has ended, failed or not, the next such publication makes it look again."""
         with self._adopt_lock:
-            own, retired = self._own_view, public.incarnation in self._retired
+            own, retired, shown = self._own_view, public.incarnation in self._retired, self._status
         if retired:
             return
-        if own is not None and own.incarnation != public.incarnation:
+        known = own if own is not None else shown
+        if known is not None and known.incarnation != public.incarnation:
             self._mark_stale()
-            if self._looked_for != public.incarnation and not self._closed:
-                self._looked_for = public.incarnation
-                self._read_everything()
+            if not self._looking and not self._closed:
+                self._looking = True
+                self._read_everything(then=lambda: setattr(self, "_looking", False))
             return
         self._adopt(public, published=True)     # what another program did, too
 
