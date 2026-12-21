@@ -194,16 +194,17 @@ def test_an_on_does_not_go_out_once_a_safe_state_was_admitted_while_its_record_w
 
 
 # ---- settings on a live output --------------------------------------------------------------------------
-def test_off_with_settings_on_an_output_that_may_be_on_lowers_before_it_raises(bench):
+def test_off_with_settings_on_an_output_that_may_be_on_changes_no_setting(bench):
+    """(Sixth review, R4: once lowered-first, now not at all: an OFF that is not proven is no OFF to change
+    settings behind.)"""
     a = bench.session("A")
     bench.engine.apply(a, bench.auth(a), "CH1", amps=0.006)
     bench.sim.lag("CH1", reads=20)
     bench.sim.ignore("OUTPut CH1,OFF", count=10)
     _catch(lambda: bench.on(a))
-    seen = []
-    bench.at("CH1:VOLTage 20.0000", lambda: seen.append(bench.sim.setting("CH1")))
-    _catch(lambda: bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=20, amps=0.001))
-    assert seen and seen[0][1] == pytest.approx(0.001)
+    out = _catch(lambda: bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=20, amps=0.001))
+    assert isinstance(out, UncertainExecution)
+    assert bench.sim.setting("CH1") == (5.0, pytest.approx(0.006))
 
 
 def test_settings_of_an_off_given_up_on_are_not_written(bench):

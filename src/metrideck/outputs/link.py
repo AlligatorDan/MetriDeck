@@ -138,14 +138,14 @@ class ProtectedLink:
             if wait > 0:
                 self._sleep(wait)
 
-    def write(self, cmd: str, *, before: Callable[[], None] | None = None) -> None:
+    def write(self, cmd: str, *, before: Callable[[], Callable[[], None] | None] | None = None) -> None:
         """Send `cmd`. On any failure the link is dropped: `LinkLost(may_have_arrived=True)`. `before()`: the
         last check, after the pacing and immediately before it goes out; if it raises, nothing is sent and the
-        link stays as it is."""
+        link stays as it is. What it returns (if anything) is called once the transport has the write, or failed
+        to take it."""
         transport = self._require()
         self._pace()
-        if before is not None:
-            before()
+        after = before() if before is not None else None
         try:
             transport.write(cmd)
         except BaseException as exc:
@@ -155,6 +155,8 @@ class ProtectedLink:
             raise
         finally:
             self._last_io = self._clock()
+            if after is not None:
+                after()
 
     def query(self, cmd: str) -> str:
         """Ask and read the answer. On any failure the link is dropped: a late answer must never be taken for

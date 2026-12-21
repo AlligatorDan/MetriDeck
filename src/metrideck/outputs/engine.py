@@ -22,6 +22,7 @@ Safe State ahead of everything else. The rules are in docs/design/output-safety-
 """
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
 import math
@@ -50,6 +51,7 @@ URGENT, OFF, NORMAL = 0, 1, 2       # job priorities: Safe State, any other swit
 _ATTEMPTS = 2                       # per output and Safe State: the second one on a new link
 _SLOW_RELAY_S = 0.3                 # an output that still reads its old state after ON is read once more
 _SAME = 1e-9                        # a setting that reads back this close to a value has that value
+_HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
 _STOPS_KEPT = 256              # Safe State requests remembered by id, also of sessions that have ended
 
@@ -340,6 +342,10 @@ class OutputEngine:
         self._on_latch = on_latch
         self._on_state = on_state
         self._persist_lock = threading.RLock()  # one write at a time; taken before `_lock`, never inside it
+        # held from a write's last check until the transport has it: what stops a write (a Safe State, an OFF, an
+        # override, a caller that gives up) is admitted before that check or after the write, never in between.
+        # Taken after `_persist_lock` and before `_lock`.
+        self._handoff = threading.RLock()
         self._sent_latch: Any = _UNSENT
         self._record_failed: str | None = None  # the last write failed: nothing more is admitted until one works
         self._rearm_unwritten = False           # (under `_persist_lock`) enabled again, not yet on record
@@ -734,7 +740,7 @@ class OutputEngine:
         """Admit one change. An OFF is admitted for anybody, at once, and is not held up by its settings: if
         those are refused (invalid, or this session may not change the instrument), the OFF still goes out and
         the refusal is raised once it is done."""
-        with self._lock:
+        with (self._after_handoff() if on is False else contextlib.nullcontext()), self._lock:
             dup = self._dedupe(session, op_id, signature)
             if dup is not None:
                 return dup
@@ -813,7 +819,7 @@ class OutputEngine:
     def request_safe_state(self, session: str, *, request_id: str | None = None) -> Future:
         """Admit a Safe State now (any session may, also one that has just ended: its urgent connection may be
         all that is left of it) and return its future: `StopResult`."""
-        with self._lock:
+        with self._after_handoff(), self._lock:
             s = self._sessions.get(session)
             alive = s is not None and s.alive
             if alive:
@@ -908,8 +914,10 @@ class OutputEngine:
         """Enable the instrument again after the Safe State `revision`, which the caller has seen. Decided first
         (a Safe State after that comes after it), then written down, with no other write in between; until it is
         written it still shows latched and admits nothing. If it cannot be written it is latched again, as the
-        record still says: the record and the memory agree without anything written to repair them. `deadline`
-        (`time.perf_counter()`): if it passed while this waited for the record, nothing is changed."""
+        record still says: the record and the memory agree without anything written to repair them. Only once it
+        is written does the latch open: what was decided before that (on a view that still said latched) is
+        stale, and the authorization returned is issued there. `deadline` (`time.perf_counter()`): if it passed
+        while this waited for the record, nothing is changed."""
         with self._persist_lock:
             with self._lock:
                 s = self._session(session)
@@ -920,8 +928,7 @@ class OutputEngine:
                 self._latched = False
                 self._rearm_unwritten = True
                 s.ended_why = None
-                self._invalidate(f"{s.name} enabled it again")
-                auth = Auth(session, self._epoch)
+                self._invalidate(f"{s.name} is enabling it again")
             try:
                 self._sync_obligations()
             except Exception as exc:  # noqa: BLE001 - nothing was written: latched, as on record
@@ -936,6 +943,10 @@ class OutputEngine:
                                "stays as it is after the Safe State") from exc
             with self._lock:
                 self._rearm_unwritten = False
+                # it opens now: nothing decided on what was shown until now (latched) follows it. A Safe State
+                # admitted meanwhile still comes after it, and latches again.
+                self._invalidate(f"{s.name} enabled it again")
+                auth = Auth(session, self._epoch)
         self._publish()
         return auth
 
@@ -1024,7 +1035,7 @@ class OutputEngine:
                  expected_incarnation: str | None = None, timeout: float | None = 120.0) -> OverrideResult:
         """Take control from exactly `expected_controller`, as seen at `expected_epoch`: what it answers for is
         switched off first, and control is handed over only once all of it is confirmed off."""
-        with self._lock:
+        with self._after_handoff(), self._lock:
             me = self._session(session)
             if expected_incarnation is not None and expected_incarnation != self.incarnation:
                 raise StaleDecision(f"{self.instrument_id}: the service was restarted since you looked: look again")
@@ -1109,7 +1120,7 @@ class OutputEngine:
 
     def _give_up(self, job: _Job) -> Any:
         """Its caller stops waiting: from now on the job decides nothing. What it had decided, if it had."""
-        with self._lock:
+        with self._after_handoff(), self._lock:
             job.abandoned = True
             return job.outcome
 
@@ -1236,13 +1247,34 @@ class OutputEngine:
             raise _NotSent(f"{self.instrument_id}: {what} was not sent, {self._last_change}")
         job.sent = True
 
-    def _last_check(self, job: _Job, what: str) -> Callable[[], None]:
+    def _last_check(self, job: _Job, what: str) -> Callable[[], Callable[[], None]]:
         """`_may_send`, for the link to make after its pacing, immediately before the write
-        (`ProtectedLink.write(before=...)`): nothing can come between it and the write."""
-        def check() -> None:
-            with self._lock:
-                self._may_send(job, what)
+        (`ProtectedLink.write(before=...)`). This is where a write becomes irrevocable: from the check until the
+        transport has it, `_handoff` is held, so whatever would stop it is admitted either before the check (and
+        it is not sent) or after the write (and comes after it). Returns what the link calls once it is written."""
+        def check() -> Callable[[], None]:
+            self._handoff.acquire()
+            try:
+                with self._lock:
+                    self._may_send(job, what)
+            except BaseException:
+                self._handoff.release()
+                raise
+            return self._handoff.release
         return check
+
+    @contextlib.contextmanager
+    def _after_handoff(self):
+        """For what stops a write: wait for one already past its last check to be with the transport. A write
+        that hangs is not waited for beyond `_HANDOFF_WAIT_S`: it passed its check, so it comes first anyway."""
+        got = self._handoff.acquire(timeout=_HANDOFF_WAIT_S)
+        if not got:
+            log.warning("%s: a write is taking long to go out; what stops it comes after it", self.instrument_id)
+        try:
+            yield
+        finally:
+            if got:
+                self._handoff.release()
 
     def _unreserve(self, job: _Job, o: _Output, before: tuple) -> None:
         """An ON that was reserved (`_reserve_on`) was not sent: as it was, and on record as such."""
@@ -1479,14 +1511,26 @@ class OutputEngine:
             return True
         return self._switch(None, ch, False)
 
-    def _switch_off_and_wait(self, ch: str) -> None:
-        """An explicit OFF: confirmed, and not claimed while an earlier ON may still land."""
+    def _switch_off_and_wait(self, ch: str) -> bool:
+        """An explicit OFF: confirmed, and not claimed while an earlier ON may still land. False: it went out,
+        but its own report cannot prove it (it read OFF while an ON was on its way), so it may still be ON."""
         confirmed = self._switch(None, ch, False)
         if confirmed is None:
             self._settle_unreportable(ch)
-        elif not self._wait_out_late_on(ch):
+            return not self._outputs[ch].reportable     # (one that cannot report itself: as proven as it gets)
+        if not self._wait_out_late_on(ch):
             raise UncertainExecution(f"{self.instrument_id} {ch}: switched off, but an earlier ON may still take "
                                      "effect")
+        return True
+
+    def _off_before_settings(self, ch: str) -> None:
+        """An explicit OFF that settings or a mode are to follow: only once it is proven off. Raises otherwise,
+        saying what is known of it; nothing else is changed."""
+        if not self._switch_off_and_wait(ch):
+            what = "the input" if ch == LOAD_INPUT else ch
+            raise UncertainExecution(f"{self.instrument_id}: OFF was sent to {what}, but it is not proven off (it read "
+                                     "OFF while an ON was on its way): it may still be ON, so nothing else was "
+                                     "changed. Look at it, then confirm it is off")
 
     def _wait_out_late_on(self, ch: str) -> bool:
         """An ON that was not seen to land: wait until it can no longer land, then read once more (OFF again if
@@ -1561,6 +1605,7 @@ class OutputEngine:
             left = since + self.profile.late_command_window_s - self._clock()
             if left <= 0:
                 o.settings_uncertain_since = None
+                o.readings = {k: None for k in o.readings}     # only a read from now on says what they are
                 why = f"a setting of {ch} that was not verified may have taken effect"
                 self._invalidate(why)
                 raise StaleDecision(f"{self.instrument_id}: {why}: look at the settings again")
@@ -1575,6 +1620,7 @@ class OutputEngine:
                 since = o.settings_uncertain_since
                 if since is not None and now - since >= window:
                     o.settings_uncertain_since = None
+                    o.readings = {k: None for k in o.readings}     # only a read from now on says what they are
                     self._invalidate(f"a setting of {ch} that was not verified may have taken effect")
 
     # ---- jobs -------------------------------------------------------------------------------------------
@@ -1615,8 +1661,7 @@ class OutputEngine:
                     for key, name in (("v_meas", "read_voltage"), ("i_meas", "read_current")):
                         q = p.measure_query(name, ch)
                         r[key] = None if q is None else p.measure(name, ch, self.link.query(q), identity=ident).value
-                    with self._lock:
-                        self._outputs[ch].readings = r
+                    self._keep_readings(ch, r)
             else:
                 r = {"mode": self._read_mode()}
                 q = p.setpoint_query(p.level_command(r["mode"]))
@@ -1626,11 +1671,17 @@ class OutputEngine:
                     self._checkpoint(job)
                     q = p.measure_query(name)
                     r[key] = None if q is None else p.measure(name, None, self.link.query(q), identity=ident).value
-                with self._lock:
-                    self._outputs[LOAD_INPUT].readings = r
+                self._keep_readings(LOAD_INPUT, r)
         except ProtocolError as exc:
             self.link.drop(f"a reply was not what was asked for: {exc}")
             raise
+
+    def _keep_readings(self, ch: str, r: dict[str, Any]) -> None:
+        """What a status read found, kept for the views: not while a setting write may still land (what it read
+        may be about to change), only once nothing can land any more and it was read again."""
+        with self._lock:
+            o = self._outputs[ch]
+            o.readings = {k: None for k in r} if o.settings_doubt() else r
 
     def _read_mode(self) -> str:
         q = self.profile.setpoint_query("set_mode")
@@ -1737,7 +1788,10 @@ class OutputEngine:
     def _run_apply(self, job: _Job, ch: str, v: float | None, a: float | None, on: bool | None) -> ApplyResult:
         self._ensure_link()
         if on is False:
-            self._switch_off_and_wait(ch)
+            if v is not None or a is not None:
+                self._off_before_settings(ch)
+            else:
+                self._switch_off_and_wait(ch)
         if v is not None or a is not None or on:
             self._settings_settled(ch)
         if v is not None or a is not None:
@@ -1776,9 +1830,10 @@ class OutputEngine:
         p = self.profile
         self._ensure_link()
         if on is False:
-            self._switch_off_and_wait(LOAD_INPUT)
             if mode is None and level is None:
+                self._switch_off_and_wait(LOAD_INPUT)
                 return self._result(job, LOAD_INPUT)
+            self._off_before_settings(LOAD_INPUT)
         self._settings_settled(LOAD_INPUT)
         now = self._read_mode()
         if expected is not None and expected != now:
@@ -1789,14 +1844,16 @@ class OutputEngine:
         state = self._read_state(LOAD_INPUT) if self._outputs[LOAD_INPUT].reportable else None
         with self._lock:
             doubt = self._outputs[LOAD_INPUT].on_doubt()
-        live = on is not False and (state is not False or doubt)
+        live = state is not False or doubt
         was_on = state is True
         changing = mode is not None and canon != now
+        if on is False and live:
+            raise UncertainExecution(f"{self.instrument_id}: the input was switched off, but now it may be on again "
+                                     "(or an ON of it may still land), so nothing else was changed: look at it")
         if changing and doubt:
             raise UncertainExecution(f"{self.instrument_id}: an ON of the input may still take effect (or it read OFF "
-                                     "while one was on its way), so its mode was not changed"
-                                     + ("; it was switched off" if on is False else
-                                        ": switch it off, and confirm it is off, first"))
+                                     "while one was on its way), so its mode was not changed: switch it off, and "
+                                     "confirm it is off, first")
         if changing and level is None and (live or on):
             raise ValueError(f"changing to {canon} on a live load needs the new level too")
         if changing and live:
@@ -1811,7 +1868,7 @@ class OutputEngine:
             if changing and live:
                 raise type(exc)(f"{exc} (the input was left OFF)") from exc
             raise
-        if on or (changing and was_on):
+        if on or (changing and was_on and on is not False):     # an explicit OFF is never undone here
             self._checkpoint(job)
             self._switch(job, LOAD_INPUT, True)
             self._checkpoint(job)
@@ -1927,6 +1984,7 @@ class OutputEngine:
                     self.link.settle(left)
                 with self._lock:
                     o.settings_uncertain_since = None
+                    o.readings = {k: None for k in o.readings}
                 now[ch]["settings"] = self._read_saved(ch)
             for ch in now:
                 saved = snap.saved[ch]["settings"]

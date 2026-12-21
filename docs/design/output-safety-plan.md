@@ -395,3 +395,18 @@ block between it and the write.
   refused and said (`_held`). A Safe State asked for before the panel connected reports its own record error,
   taken from its own result (`OutputDriver.urgent_off`), not from what the driver last had. Tests: the review 5
   tests at the end of `tests/desk/test_output_safety.py`.
+
+## Sixth review (Astra, 2026-12-21, on af05069): NO-GO, fixed in three batches
+
+- Batch 1 (engine): nothing follows an explicit OFF until it is proven off (R4). An OFF sent with settings or a
+  mode (`_off_before_settings`) raises `UncertainExecution` when the output's own report cannot prove it (it read
+  OFF while an ON was on its way), says it may still be ON, and changes nothing else; a load whose input reads on
+  again after its OFF is not changed either, and an explicit OFF is never followed by an automatic ON. What a
+  status read finds while a setting write may still land is not kept (`_keep_readings`), and when that doubt ends
+  (`_settle_doubts`, `_settings_settled`, a restoration) the readings become unknown until the next read (R5). A
+  write becomes irrevocable at its last check: from there until the transport has it, `_handoff` is held, and
+  what stops a write (a Safe State, an OFF, an override, a caller giving up) takes it first, so it is admitted
+  either before the check (nothing is sent) or after the write (it comes after it on the wire). A write that
+  hangs is waited for at most `_HANDOFF_WAIT_S` (R8). A rearm opens the latch, and issues the authorization it
+  returns, only once it is written: everything decided while the view still said latched is stale (R11). Tests:
+  `tests/outputs/test_proven_first.py`.
