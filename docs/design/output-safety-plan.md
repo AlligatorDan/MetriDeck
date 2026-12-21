@@ -315,3 +315,25 @@ what they showed is fixed in two batches.
   Safe State could not be put on record. `--json psu safe` reports its result even when closing fails after it.
   Tests: the review 3 tests in `tests/service/test_protected_outputs.py`, `tests/desk/test_output_safety.py` and
   `tests/drivers/test_cli_datalog_desk.py`.
+
+## Fourth review (Astra, 2026-12-21, on e5308e0): NO-GO, fixed in three batches
+
+The checks were in the right places but not at the last moment: a read, or a record write, between the last
+check and the write left room for a Safe State, a timeout or a lost control to be overtaken. So there is now one
+check, `_may_send`, made under the engine lock right before every write that is not an OFF, with nothing that can
+block between it and the write.
+
+- Batch 1 (engine): `_may_send` (caller still waiting, its deadline not passed, nothing changed since it was
+  decided, its program still in control) comes after the record write and the last look before an ON, and
+  after the record write before every setting and mode; a refusal undoes the reservation. A timed-out OFF says
+  whether a setting had already gone out with it. A restoration changes nothing about an output whose OFF is
+  not proven (contradicted, or one that cannot report itself and has settings): its settings stay as they are,
+  it is not switched back on, and the report says it may still be ON. A restoration that switched outputs back
+  on writes its record and then decides, under the lock, between its outcome and its caller's timeout: a caller
+  that gave up first gets them switched off, one that waited gets the outcome. An ON seen to land is no longer a
+  reason to doubt a later OFF (`on_seen_at`). Numbers too large for a float refuse the settings, not the OFF; the
+  future of an OFF whose settings were refused cannot be cancelled. A Safe State request id is remembered per
+  session also after the session ended (bounded), so a retry is answered, not done again. A rearm is written
+  first and decided in memory under the same record lock, with nothing written between: the record and the
+  memory agree without a repair write, and a Safe State meanwhile wins. Tests:
+  `tests/outputs/test_send_gate.py`.
