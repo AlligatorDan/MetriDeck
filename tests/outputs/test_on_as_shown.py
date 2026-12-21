@@ -112,3 +112,66 @@ def test_a_view_says_whether_an_on_can_be_checked(model, ch):
         assert not b.engine.view().output(ch).on_checkable
     finally:
         b.engine.close()
+
+
+# ---- round 10, step 1: an ON at exactly the setting read; a refused load ON shows what the load has -----------
+@pytest.mark.parametrize("seen, now", [(0.0004, 0.0006), (0.0006, 0.0004)])
+def test_an_on_is_refused_for_any_change_of_the_setting_read(bench, seen, now):
+    """U1: 0.0004 A and 0.0006 A show as 0.000 A and 0.001 A. Any change of the setting read is refused, on
+    either side of a rounding boundary, and the view says what it is now."""
+    a = bench.session()
+    bench.sim.outputs["CH1"].i_set = seen
+    v = bench.engine.status(a).output("CH1")
+    bench.sim.outputs["CH1"].i_set = now
+    out = _catch(lambda: bench.on(a, expect_volts=v.v_set, expect_amps=v.i_set))
+    assert isinstance(out, StaleDecision), out
+    assert not bench.sim.is_on("CH1")
+    assert bench.engine.view().output("CH1").i_set == now
+
+
+def test_an_on_at_exactly_the_setting_read_goes_out(bench):
+    a = bench.session()
+    bench.sim.outputs["CH1"].i_set = 0.0004
+    v = bench.engine.status(a).output("CH1")
+    bench.on(a, expect_volts=v.v_set, expect_amps=v.i_set)
+    assert bench.sim.is_on("CH1")
+
+
+@pytest.mark.parametrize("seen, now", [(0.0004, 0.0006), (0.0006, 0.0004)])
+def test_a_load_on_is_refused_for_any_change_of_the_level_read(load, seen, now):
+    """U1 on the load."""
+    a = load.session()
+    load.sim.levels["CC"] = seen
+    v = load.engine.status(a).output(LOAD_INPUT)
+    load.sim.levels["CC"] = now
+    out = _catch(lambda: load.engine.apply_load(a, load.auth(a), on=True, expected_mode=v.mode,
+                                                expect_level=v.level))
+    assert isinstance(out, StaleDecision), out
+    assert not load.sim.is_on(LOAD_INPUT)
+    assert load.engine.view().output(LOAD_INPUT).level == now
+
+
+def test_a_refused_load_on_shows_the_mode_and_level_the_load_has(load):
+    """U2: the load was read in CC and is in CR now: the view shows CR and its level, not CC at the old level."""
+    a = load.session()
+    v = load.engine.status(a).output(LOAD_INPUT)
+    assert v.mode == "CC"
+    load.sim.load_mode = "CR"
+    out = _catch(lambda: load.engine.apply_load(a, load.auth(a), on=True, expected_mode=v.mode,
+                                                expect_level=v.level))
+    assert isinstance(out, StaleDecision), out
+    assert not load.sim.is_on(LOAD_INPUT)
+    now = load.engine.view().output(LOAD_INPUT)
+    assert (now.mode, now.level) == ("CR", load.sim.level("CR"))
+
+
+def test_a_refused_level_for_another_mode_shows_what_the_load_has(load):
+    """U2, for a level alone meant for the mode it was read in."""
+    a = load.session()
+    load.engine.status(a)
+    load.sim.load_mode = "CR"
+    out = _catch(lambda: load.engine.apply_load(a, load.auth(a), level=0.7, expected_mode="CC"))
+    assert isinstance(out, StaleDecision), out
+    now = load.engine.view().output(LOAD_INPUT)
+    assert (now.mode, now.level) == ("CR", load.sim.level("CR"))
+    assert load.sim.level("CC") != 0.7

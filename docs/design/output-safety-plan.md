@@ -500,3 +500,22 @@ block between it and the write.
   taken until a look of its own says which one it is talking to (`_unsettled`): a later view of either does not
   settle it (T7). A look that ends well settles the conflicting publications it was asked for (`_looked_at`, by
   engine and view sequence): the same one again changes nothing, a newer one is looked at again (T14).
+
+## Ninth review (Astra, 2026-12-21, on 6fb4205): NO-GO; round 10 replaces patching with one model
+
+Nine rounds had fixed findings where they were found, and each review found the next one beside them. A second
+design consult (Neon) traced U1-U10 and the rounds before to a few causes: ownership and session ends decided on two
+threads with gaps between a job's end and its result, a last check before a write that checks less than admission,
+ownership spread over flags with nothing that says which ON is meant, a tolerance where any tolerance straddles a
+rounding boundary, and the panel's "which engine" state spread over seven fields on two threads. Round 10 removes
+those causes, one step at a time, each committed green:
+
+- Step 1 (an ON at exactly the setting read): `_as_decided` compares with numerical noise only
+  (`_SAME * max(1, |value|)`); `_SHOWN_RESOLUTION` is gone. Any tolerance lets a change through on either side of a
+  rounding boundary (0.0004 A read and shown as 0.000 A, 0.0006 A by the click, shown as 0.001 A) (U1). The panel
+  sends the very values the engine read, so an unchanged setting is equal; a script has to pass what the
+  instrument reports (`result.output.v_set`), not the value it asked for, which the instrument may have rounded.
+  A refused ON records every setting it read. A load found in another mode than the one decided on records that
+  mode and that mode's level (`_note_mode`), and the panel shows a mode whose level is not known as that mode, not
+  the old one at the old level, with nothing to switch on at until its level is read (U2). Tests: round-10 tests
+  in `tests/outputs/test_on_as_shown.py` and `tests/desk/test_output_safety.py`.

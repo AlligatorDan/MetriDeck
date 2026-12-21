@@ -1363,13 +1363,19 @@ class ScpiInstrumentPanel(QWidget):
         """The load's own mode and level, from the view painted with its input (see `_paint_settings`)."""
         view = None if out is None or out.view is None or out.stale else out.view
         self._load_own = None
-        if view is not None and view.mode is not None and view.level is not None and \
-                self._load_mode_combo.findText(view.mode) >= 0:
+        if view is None or view.mode is None or self._load_mode_combo.findText(view.mode) < 0:
+            return
+        # a level that was entered for a mode which the load is not in, and which nobody chose, goes
+        replace = "mode" not in self._load_edited and (
+            not self._load_edited or self._load_mode_combo.currentText() != view.mode)
+        if view.level is not None:
             self._load_own = (view.mode, view.level)
-            # a level that was entered for a mode which the load is not in, and which nobody chose, goes
-            if "mode" not in self._load_edited and (
-                    not self._load_edited or self._load_mode_combo.currentText() != view.mode):
+            if replace:
                 self._show_load_settings(*self._load_own)
+        elif replace and self._load_mode_combo.currentText() != view.mode:
+            # its mode without its level (it could not be read): that mode, not the one before at the level before;
+            # nothing to switch on at (`_load_own`) until its level is read
+            self._show_load_settings(view.mode, 0.0)
 
     def _paint_control(self, status: EngineStatus | None, latched: bool) -> None:
         if self._latch_label is None or self.rearm_button is None or self._control_label is None:

@@ -14,7 +14,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QThreadPool  # noqa: E402
+from PySide6.QtCore import Qt, QThreadPool  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 
@@ -2019,3 +2019,58 @@ def test_the_same_old_publication_again_does_not_make_the_panel_look_again(qtbot
         s.close()
         panel.shutdown()
         other.engine.close()
+
+
+# ---- round 10, step 1: ON at exactly the setting read; a refused load ON shows what the load has --------------
+def test_on_is_refused_when_the_current_crossed_a_rounding_boundary_since_the_read(qtbot, spd, panel):
+    """U1: read at 0.0004 A (shown 0.000 A), 0.0006 A by the click (0.001 A): not switched on."""
+    spd.sim.outputs["CH1"].i_set = 0.0004
+    _read(qtbot, panel)
+    spd.sim.outputs["CH1"].i_set = 0.0006
+    qtbot.mouseClick(panel._psu_controls["CH1"]["toggle"], Qt.LeftButton)
+    _settled(qtbot, panel)
+    assert not spd.on(), panel.heard
+
+
+def test_input_on_is_refused_when_the_level_crossed_a_rounding_boundary_since_the_read(qtbot, load):
+    """U1 on the load."""
+    p = load.panel
+    load.sim.levels["CC"] = 0.0004
+    p.request_load_read()
+    _settled(qtbot, p)
+    load.sim.levels["CC"] = 0.0006
+    qtbot.mouseClick(p._load_toggle_btn, Qt.LeftButton)
+    _settled(qtbot, p)
+    assert not load.sim.load_on, p.heard
+
+
+def test_a_refused_input_on_shows_the_mode_the_load_is_in(qtbot, load):
+    """U2: read in CC, in CR by the click: refused, and the unedited boxes show CR and its level."""
+    p = load.panel
+    _load_in(load, "CC", on=False)
+    p.request_load_read()
+    _settled(qtbot, p)
+    load.sim.load_mode = "CR"
+    p._load_toggle_btn.click()
+    _settled(qtbot, p)
+    assert not load.sim.load_on, p.heard
+    assert p._load_mode_combo.currentText() == "CR"
+    assert p._load_own == ("CR", load.sim.level("CR"))
+
+
+def test_a_mode_shown_without_its_level_is_still_the_loads(qtbot, load):
+    """U2: a view with the mode but no level (its level could not be read) shows that mode, not the one before
+    at the old level; ON is not offered on it until the level is read."""
+    from dataclasses import replace as _replace
+    p = load.panel
+    _load_in(load, "CC", on=False)
+    p.request_load_read()
+    _settled(qtbot, p)
+    view = p._status
+    out = view.output(LOAD_INPUT)
+    p._adopt(_replace(view, seq=view.seq + 1, outputs=tuple(
+        _replace(o, mode="CR", level=None) if o.channel == LOAD_INPUT else o for o in view.outputs)))
+    p._paint_outputs()
+    assert out.mode == "CC"
+    assert p._load_mode_combo.currentText() == "CR"
+    assert p._load_own is None

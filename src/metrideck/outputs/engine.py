@@ -51,7 +51,6 @@ URGENT, OFF, NORMAL = 0, 1, 2       # job priorities: Safe State, any other swit
 _ATTEMPTS = 2                       # per output and Safe State: the second one on a new link
 _SLOW_RELAY_S = 0.3                 # an output that still reads its old state after ON is read once more
 _SAME = 1e-9                        # a setting that reads back this close to a value has that value
-_SHOWN_RESOLUTION = 0.0005     # half the last digit the desktop shows (3 decimals): an ON's expectation is met within it
 _HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
 _STOPS_KEPT = 256              # Safe State requests remembered by id, also of sessions that have ended
@@ -1983,17 +1982,35 @@ class OutputEngine:
                 self.link.drop(f"{q!r}: {exc}")
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
         unit = {"set_voltage": " V", "set_current": " A"}
-        # at what can be seen, not at the profile's tolerance (a write's check): what the desktop sends is what
-        # the engine itself read, so an unchanged setting is equal; one that a person could see is not
-        differ = [name for name, value in expect.items()
-                  if abs(have[name] - value) > _SHOWN_RESOLUTION + 1e-9 * abs(value)]
+        # exactly, not at the profile's tolerance (a write's check) nor at what is shown: what the desktop sends is
+        # what the engine itself read, so an unchanged setting is equal, and any tolerance has values on both sides
+        # of a rounding boundary within it (0.0004 and 0.0006 show as 0.000 and 0.001)
+        differ = [name for name, value in expect.items() if abs(have[name] - value) > _SAME * max(1.0, abs(value))]
         if differ:
-            for name in differ:         # what it has, for whoever looks again
+            for name in have:           # what it has, for whoever looks again
                 self._note_setting(ch, name, have[name])
             said = ", ".join(f"{n.removeprefix('set_')} {have[n]:g}{unit.get(n, '')}" for n in differ)
             seen = ", ".join(f"{expect[n]:g}{unit.get(n, '')}" for n in differ)
             raise StaleDecision(f"{self.instrument_id} {'the input' if ch == LOAD_INPUT else ch} has {said}, not the "
                                 f"{seen} this was decided on: nothing was switched on. Look at it again")
+
+    def _note_mode(self, mode: str) -> None:
+        """A load found in another mode than the one decided on: that mode and its level, for whoever looks again
+        (a level that cannot be read is not known; the refusal is raised anyway)."""
+        self._note_setting(LOAD_INPUT, "set_mode", mode)
+        p = self.profile
+        name = p.level_command(mode)
+        q = p.setpoint_query(name)
+        if q is None:
+            return
+        try:
+            level = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
+        except ProtocolError as exc:
+            self.link.drop(f"{q!r}: {exc}")
+            return
+        except Exception:  # noqa: BLE001 - what was decided on is refused all the same
+            return
+        self._note_setting(LOAD_INPUT, name, level)
 
     def _run_apply(self, job: _Job, ch: str, v: float | None, a: float | None, on: bool | None,
                    expect: dict[str, float] | None = None) -> ApplyResult:
@@ -2054,6 +2071,7 @@ class OutputEngine:
         self._settings_settled(LOAD_INPUT)
         now = self._read_mode()
         if expected is not None and expected != now:
+            self._note_mode(now)
             raise StaleDecision(f"{self.instrument_id}: the load is in {now} now, not {expected}: look again")
         canon = mode or now
         if level is not None:
