@@ -152,7 +152,10 @@ class _Output:
                     "at the instrument, then click Confirm OFF.")
         if v.state == "unknown":
             return "The instrument has not said what this output is doing. It may be on."
-        by = f" Switched on by {_who(v)}." if v.state == "on" and v.responsible else ""
+        by = ""
+        if v.state == "on" and v.responsible:       # (it may only have tried to switch it off)
+            by = (f" {_who(v)} answers for it: an OFF of it is not confirmed." if v.needs_off else
+                  f" Switched on by {_who(v)}.")
         return f"Reported by the instrument at {self._clock}.{by}"
 
     @property

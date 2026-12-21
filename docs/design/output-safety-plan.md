@@ -578,3 +578,23 @@ those causes, one step at a time, each committed green:
   (U7, U8); an end not done while its OFF is held, then saying CH1 is not confirmed off (U9); and a stale block's
   cleanup leaving a later ON of its program on (U10). Scripts that pass `expect_volts`, `expect_amps` or
   `expect_level` must pass what the instrument reported (`result.output.v_set`), not the value they asked for.
+
+## Tenth review (Astra, 2026-12-21, on ae28f8f): NO-GO; round 11: every ON is acknowledged
+
+Nine findings (V1-V9), two critical. What they share: "told" was recorded as its absence and per output (whatever
+forgot to add to it, or removed too much, left an output on), and presumed where the engine is, not where the program
+is; who an owed OFF binds was read from a string that a program's name could imitate; an OFF could be owed with
+nobody left to send it again; an outcome that existed was not given to everybody entitled to it; and some race tests
+never injected their race. The user decided that every ON is acknowledged by its program (V6), a contract change
+(`protected_outputs/5`). Neon checked the plan before it was implemented, agreed with it, and added six sequences it
+would have missed; planning it also found one of its own (W1). Steps, each committed green:
+
+- Step 1 (who an owed OFF binds, and who answers for it): `_OffDemand(gen, exempt)`: `exempt` is the one program
+  whose own OFF it is, None binds everybody (a Safe State, an override, an end, a restart, or two programs that both
+  asked). No names, no prefix test: a program called `<script>` no longer slips past an Override's OFF (V8). An OFF
+  demanded by a program of an output nobody answers for (left on by a program that closed, or switched on at the
+  instrument) makes that program answer for it until it is confirmed, in `_owe_off` itself, so also for a
+  restoration's OFF and the OFF before a load's mode change; before, neither its block's cleanup nor its end sent
+  it again (W1). An OFF job knows the block it was asked for in (`_Job.block`), also once that has ended: when an
+  OFF that seemed done turns out not to have taken (`_answered_again`), the block is about the ON it is now (V5).
+  Tests: `tests/outputs/test_owed_by_whom.py`.

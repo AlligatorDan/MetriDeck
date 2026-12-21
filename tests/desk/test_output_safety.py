@@ -818,6 +818,25 @@ def _published(spd) -> dict:
             "retiring": False, "outputs": to_wire(spd.engine.view())}
 
 
+def test_a_program_whose_off_did_not_take_is_not_said_to_have_switched_it_on(qtbot, spd, panel):
+    """The output was left on by a program that has closed; the one that answers for it now only tried to switch
+    it off."""
+    first = spd.script()
+    first.set_output("CH1", True)
+    first.close()
+    other = spd.script()
+    spd.sim.ignore("OUTPut CH1,OFF", 2)
+    with pytest.raises(DsoError):
+        other.set_output("CH1", False)
+    try:
+        panel.request_psu_read(None)
+        _settled(qtbot, panel)
+        tip = panel._outputs["CH1"].tip
+        assert "Switched on by" not in tip and "python" in tip and "not confirmed" in tip, tip
+    finally:
+        other.close()
+
+
 def test_what_another_program_switched_on_is_shown_from_what_the_service_publishes(qtbot, spd, panel):
     """H10: the panel does not keep showing OFF until its own next look."""
     _read(qtbot, panel)
