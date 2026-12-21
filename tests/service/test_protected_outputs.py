@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from metrideck.drivers.loader import REGISTRY
+from metrideck.drivers.scpi_profile import LOAD_INPUT
 from metrideck.errors import (ControlDenied, ControlEnded, DsoError, SafeStateLatched, StaleDecision)
 from metrideck.fake import FakeTransport
 from metrideck.instruments.registry import HANTEK, InstrumentConfig
@@ -426,3 +427,25 @@ def test_a_removed_supply_serves_its_sessions_until_they_end(make_service, tmp_p
     c.close(clean=False)
     wait_until(lambda: "psu1" not in service._slots, timeout=10)
     assert not sim.is_on("CH1")
+
+
+def test_a_restarted_service_keeps_the_safe_state_latch(make_service, tmp_path):
+    rig = Rig(make_service, tmp_path, model="siglent-sdl1020x")
+    c = rig.client()
+    stop = c.safe_state()
+    c.close()
+    (entry,) = rig.records().values()
+    assert entry["latch"]["revision"] == stop.revision and not entry["latch"]["pending"]
+    rig.service.stop()
+    rig.start()
+    d = rig.client()
+    try:
+        with pytest.raises(SafeStateLatched):
+            d.apply_load(on=True)
+        assert not rig.sim.is_on(LOAD_INPUT)
+        d.rearm(d.status().stop_revision)
+        assert rig.records() == {}
+        d.apply_load(on=True)
+        assert rig.sim.is_on(LOAD_INPUT)
+    finally:
+        d.close()

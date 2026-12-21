@@ -3,7 +3,7 @@
 One JSON file in the service folder, keyed by model and endpoint. It is written (atomically) before an ON goes
 out; if it cannot be written, the ON does not go out. A new engine for the same model and endpoint inherits the
 records, with the identity they were made on: it switches those outputs off once that unit is proven to answer,
-and refuses changes until they are off."""
+and refuses changes until they are off. The Safe State latch is kept the same way: a restart does not lift it."""
 from __future__ import annotations
 
 import json
@@ -12,6 +12,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -52,19 +53,36 @@ class ObligationStore:
         return data if isinstance(data, dict) else {}
 
     def load(self, key: str) -> dict | None:
-        """`{"model", "endpoint", "identity", "records"}` for `key`, or None."""
+        """`{"model", "endpoint", "identity", "records", "latch"}` for `key`, or None."""
         with self._lock:
             entry = self._read().get(key)
-        if not isinstance(entry, dict) or not entry.get("records"):
+        if not isinstance(entry, dict) or not (entry.get("records") or entry.get("latch")):
             return None
+        entry.setdefault("records", [])
         return entry
 
     def save(self, key: str, *, model: str, endpoint: str, identity: str | None, records: list[dict]) -> None:
-        """Replace `key`'s records (none: forget it). Raises `OSError` if it cannot be written."""
+        """Replace `key`'s records (none: forget them). Raises `OSError` if it cannot be written."""
+        self._update(key, model=model, endpoint=endpoint, identity=identity, records=records)
+
+    def save_latch(self, key: str, *, model: str, endpoint: str, identity: str | None, latch: dict | None) -> None:
+        """Replace `key`'s Safe State latch (None: enabled again). Raises `OSError` if it cannot be written."""
+        self._update(key, model=model, endpoint=endpoint, identity=identity, latch=latch)
+
+    _UNSET = object()
+
+    def _update(self, key: str, *, model: str, endpoint: str, identity: str | None, records: Any = _UNSET,
+                latch: Any = _UNSET) -> None:
         with self._lock:
             data = self._read()
-            if records:
-                data[key] = {"model": model, "endpoint": endpoint, "identity": identity, "records": records}
+            old = data.get(key) if isinstance(data.get(key), dict) else {}
+            new = {"model": model, "endpoint": endpoint, "identity": identity or old.get("identity"),
+                   "records": (old.get("records") or []) if records is self._UNSET else (records or []),
+                   "latch": old.get("latch") if latch is self._UNSET else latch}
+            if new["records"] or new["latch"]:
+                if data.get(key) == new:
+                    return
+                data[key] = new
             elif key in data:
                 del data[key]
             else:

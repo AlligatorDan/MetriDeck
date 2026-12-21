@@ -174,8 +174,14 @@ class _Output:
     last_command: bool | None = None
     responsible: str | None = None      # a session id
     needs_off: bool = False
-    uncertain_since: float | None = None
+    uncertain_since: float | None = None    # an ON may still take effect: from when it may have been sent
+    on_sent_at: float | None = None         # (one that cannot report itself) when ON last went out
+    settings_uncertain_since: float | None = None   # a setting write that may still take effect
     readings: dict[str, Any] = field(default_factory=dict)
+
+    def answered(self) -> bool:
+        """May it be on, or is something about it still open? Then whoever answers for it keeps answering."""
+        return self.state is not False or self.needs_off or self.uncertain_since is not None
 
 
 @dataclass
@@ -221,10 +227,13 @@ class OutputEngine:
                  expected_identity: str | None = None, clock: Callable[[], float] | None = None,
                  sleep: Callable[[float], None] | None = None,
                  on_obligations: Callable[[list[dict]], None] | None = None,
-                 inherited: Iterable[dict] | None = None) -> None:
+                 inherited: Iterable[dict] | None = None,
+                 on_latch: Callable[[dict | None], None] | None = None,
+                 latch: dict | None = None) -> None:
         """`on_obligations(records)`: the outputs somebody still answers for, whenever that changes (and before
         an ON goes out), to be kept where a restarted service finds them. `inherited`: such records from before
-        a restart: changes are refused until they are switched off."""
+        a restart: changes are refused until they are switched off. `on_latch(record)`: the Safe State latch
+        (None once enabled again), kept the same way; `latch`: such a record from before a restart."""
         self.profile = profile
         self.instrument_id = instrument_id
         self.incarnation = secrets.token_hex(8)
@@ -233,6 +242,7 @@ class OutputEngine:
         self.link = ProtectedLink(open_transport, profile, expected_identity=expected_identity,
                                   clock=self._clock, sleep=self._sleep)
         self._on_obligations = on_obligations
+        self._on_latch = on_latch
         self._lock = threading.RLock()
         self._ids = itertools.count(1)
         self._seq = itertools.count()
@@ -256,6 +266,8 @@ class OutputEngine:
         self._closed = False
         self._thread = threading.Thread(target=self._executor, name=f"outputs-{instrument_id}", daemon=True)
         self._thread.start()
+        if isinstance(latch, dict):
+            self._inherit_latch(latch)
         inherited = [r for r in (inherited or ()) if r.get("channel") in self._outputs]
         if inherited:
             self._inherit(inherited)
@@ -279,8 +291,7 @@ class OutputEngine:
             s = self._session(session)
             if self._controller != session:
                 return True
-            if any(o.responsible == session and (o.state is not False or o.needs_off or o.uncertain_since is not None)
-                   for o in self._outputs.values()):
+            if any(o.responsible == session and o.answered() for o in self._outputs.values()):
                 return False
             self._controller = None
             self._invalidate(f"{s.name} let go of it")
@@ -399,8 +410,7 @@ class OutputEngine:
                                 "program closes it, others can read it and switch it off, but not change it.")
         if self._controller is None:
             for o in self._outputs.values():
-                if o.responsible not in (None, session) and (
-                        o.state is not False or o.needs_off or o.uncertain_since is not None):
+                if o.responsible not in (None, session) and o.answered():
                     raise ControlDenied(f"{self.instrument_id}: {self._who(o.responsible)} still answers for "
                                         f"{o.channel}, which may be on")
         if not current:
@@ -563,14 +573,42 @@ class OutputEngine:
             if dup is not None:
                 return dup
             why = f"{self._sessions[session].name if session in self._sessions else session} asked for a Safe State"
-            self._pending_stops += 1
-            self._invalidate(why)
-            self._revoke(why)               # (counts as a disruption even with nobody in control)
-            job = _Job(URGENT, "safe_state", lambda j: self._run_safe_state(j, why, request_id), Future(), session)
-            self._remember(session, request_id, job.future)
-            future = self._submit(job)
+            future = self._admit_stop(session, why, request_id)
+            latch = self._latch_record_locked()
+        self._save_latch(latch)
         self._publish()
         return future
+
+    def _admit_stop(self, session: str | None, why: str, request_id: str | None) -> Future:
+        """Under the lock: a Safe State goes ahead of everything, and nothing decided before it may follow it."""
+        self._pending_stops += 1
+        self._invalidate(why)
+        self._revoke(why)               # (counts as a disruption even with nobody in control)
+        job = _Job(URGENT, "safe_state", lambda j: self._run_safe_state(j, why, request_id), Future(), session)
+        if session is not None:
+            self._remember(session, request_id, job.future)
+        return self._submit(job)
+
+    def _latch_record_locked(self) -> dict | None:
+        """Under the lock: what a restarted service must know about Safe State (None: nothing is latched)."""
+        if self._pending_stops:
+            by = self._last_change.removesuffix(" asked for a Safe State")
+            return {"revision": self._stop_rev + self._pending_stops, "pending": True, "by": by, "at": time.time()}
+        if self._latched:
+            stop = self._last_stop
+            return {"revision": self._stop_rev, "pending": False, "by": stop.by if stop else "somebody",
+                    "at": stop.at if stop else time.time()}
+        return None
+
+    def _save_latch(self, latch: dict | None) -> None:
+        """Keep the latch where a restarted service finds it. A failure is logged: the Safe State goes on."""
+        if self._on_latch is None:
+            return
+        try:
+            self._on_latch(latch)
+        except Exception:  # noqa: BLE001 - switching off must never wait for a file
+            log.exception("%s: could not record the Safe State; a restarted service would not know of it",
+                          self.instrument_id)
 
     def safe_state(self, session: str, *, request_id: str | None = None,
                    timeout: float | None = 120.0) -> StopResult:
@@ -591,9 +629,9 @@ class OutputEngine:
         def run(job: _Job) -> None:
             with self._lock:
                 o = self._outputs[ch]
-                if o.last_command is not False or o.uncertain_since is not None:
-                    raise DsoError(f"{self.instrument_id} {ch}: OFF has not been sent since it was last switched "
-                                   "on: switch it off first")
+                if o.last_command is not False or o.uncertain_since is not None or o.on_sent_at is not None:
+                    raise DsoError(f"{self.instrument_id} {ch}: OFF has not been sent since an ON to it could last "
+                                   "have taken effect: switch it off first")
                 o.responsible, o.needs_off = None, False
             log.info("%s %s: %s confirmed it is off (it cannot report itself)", self.instrument_id, ch, who)
         self._submit(_Job(OFF, "acknowledge", run, Future(), session)).result(timeout)
@@ -609,6 +647,12 @@ class OutputEngine:
             if revision != self._stop_rev:
                 raise StaleDecision(f"{self.instrument_id}: the latest Safe State is {self._stop_rev}, not {revision}:"
                                     " look again")
+            if self._on_latch is not None:
+                try:
+                    self._on_latch(None)        # a restarted service must not latch again what was enabled
+                except Exception as exc:  # noqa: BLE001
+                    raise DsoError(f"{self.instrument_id}: could not record that it was enabled again ({exc}), so "
+                                   "it stays as it is after the Safe State") from exc
             self._latched = False
             s.ended_why = None
             self._invalidate(f"{s.name} enabled it again")
@@ -787,14 +831,26 @@ class OutputEngine:
                     o.needs_off, o.responsible = False, None    # off, and nothing on its way: discharged
         return states[ch]
 
-    def _reserve_on(self, job: _Job, ch: str) -> None:
+    def _reserve_on(self, job: _Job, ch: str) -> float | None:
+        """Just before ON goes out: still authorized? Then the session answers for it, and (where the output can
+        report itself) it counts as possibly on its way until a read shows it landed. Returns the doubt that was
+        there before, if any."""
         with self._lock:
             if job.auth is None or job.auth.epoch != self._epoch or self._controller != job.session:
                 raise Interrupted(f"{self.instrument_id} {ch}: not switched on, {self._last_change}")
             o = self._outputs[ch]
+            prior = o.uncertain_since
             o.responsible = job.session
             o.state, o.last_command = None, None
-        self._sync_obligations()                # before the ON can arrive: recovery depends on it
+            if o.reportable:
+                o.uncertain_since = self._clock()
+        try:
+            self._sync_obligations()            # before the ON can arrive: recovery depends on it
+        except BaseException:
+            with self._lock:
+                o.uncertain_since = prior       # nothing was sent
+            raise
+        return prior
 
     def _obligations_locked(self) -> list[dict]:
         out = []
@@ -807,13 +863,26 @@ class OutputEngine:
         return out
 
     def _switch(self, job: _Job | None, ch: str, on: bool) -> bool | None:
-        """Switch and read it back. None: this output cannot report itself. ON is sent once; OFF once more if
-        the output still reads ON."""
+        """Switch and read it back. None: this output cannot report itself. ON is sent once (not at all to an
+        output that already reads ON, so that the read after it is evidence of this ON); OFF once more if the
+        output still reads ON. An ON that is not seen to land stays one that may still take effect."""
         o = self._outputs[ch]
         cmd = self.profile.switch_command(ch, on)
+        prior = None
         if on:
             assert job is not None
-            self._reserve_on(job, ch)
+            prior = self._reserve_on(job, ch)
+            if o.reportable:
+                try:
+                    already = self._read_state(ch)
+                except BaseException:
+                    with self._lock:
+                        o.uncertain_since = prior           # nothing was sent
+                    raise
+                if already:
+                    with self._lock:
+                        o.uncertain_since, o.last_command = prior, True
+                    return True
         else:
             with self._lock:
                 o.needs_off, o.state = True, None
@@ -821,6 +890,8 @@ class OutputEngine:
             self.link.write(cmd)
             with self._lock:
                 o.last_command = on
+                if not o.reportable:
+                    self._sent_unreportable(o, on)
             self.link.settle(self.profile.switch_settle_s())
             if not o.reportable:
                 return None
@@ -835,30 +906,88 @@ class OutputEngine:
         except LinkLost as exc:
             if on:
                 with self._lock:
-                    o.uncertain_since = self.link.dropped_at if self.link.dropped_at is not None else self._clock()
+                    lost = self.link.dropped_at if self.link.dropped_at is not None else self._clock()
+                    o.uncertain_since = max(lost, o.uncertain_since or lost)
                 raise UncertainExecution(f"{self.instrument_id} {ch}: the link failed while ON was on its way, "
                                          f"so it may still take effect ({exc}). It is not sent again.") from exc
             raise
         if state is not on:
             said = "it still reads ON" if state else "it reads OFF"
-            raise VerificationFailed(f"{self.instrument_id} {ch}: {'ON' if on else 'OFF'} was sent, but {said}")
-        if not on:
-            with self._lock:
-                if o.uncertain_since is None:   # else an earlier ON may still land: it is still answered for
-                    o.needs_off = False
-                    o.responsible = None
+            extra = "; it may still go on, so it is answered for as if it were on" if on else ""
+            raise VerificationFailed(f"{self.instrument_id} {ch}: {'ON' if on else 'OFF'} was sent, but {said}"
+                                     f"{extra}")
+        with self._lock:
+            if on:
+                if prior is None:
+                    o.uncertain_since = None    # this very ON landed; an older doubt (if any) stays
+            elif o.uncertain_since is None:     # else an earlier ON may still land: it is still answered for
+                o.needs_off = False
+                o.responsible = None
         return True
 
-    def _switch_off_verified(self, ch: str) -> SafeStateResult:
-        """Never raises. Tried twice, the second time on a new link; an ON that may still land is waited for."""
+    def _sent_unreportable(self, o: _Output, on: bool) -> None:
+        """Under the lock: ON or OFF went out to an output that cannot report itself. An OFF settles it only if
+        it went out after any earlier ON could still have landed."""
+        now = self._clock()
+        if on:
+            o.on_sent_at = now
+            return
+        window = self.profile.late_command_window_s
+        if o.uncertain_since is not None and now - o.uncertain_since >= window:
+            o.uncertain_since = None
+        if o.on_sent_at is not None and now - o.on_sent_at >= window:
+            o.on_sent_at = None
+
+    def _unsettled_for(self, o: _Output) -> float:
+        """Under the lock: how much longer an earlier ON to an output that cannot report itself could land."""
+        window, now = self.profile.late_command_window_s, self._clock()
+        times = [t for t in (o.uncertain_since, o.on_sent_at) if t is not None]
+        return max((t + window - now for t in times), default=0.0)
+
+    def _settle_unreportable(self, ch: str) -> None:
+        """OFF was sent to an output that cannot report itself: wait until no earlier ON can land any more, then
+        send OFF once more, so that a person's word that it is off can be taken."""
+        o = self._outputs[ch]
+        for _ in range(_ATTEMPTS):
+            with self._lock:
+                left = self._unsettled_for(o)
+                if o.uncertain_since is None and o.on_sent_at is None:
+                    return
+            if left > 0:
+                self.link.settle(left)
+            self._switch(None, ch, False)
+
+    def _send_off(self, ch: str) -> bool:
+        """Safe State's first pass: OFF to one output, at once, nothing waited for. False if it did not go out."""
+        o = self._outputs[ch]
+        try:
+            self._ensure_link()
+            with self._lock:
+                o.needs_off, o.state = True, None
+            self.link.write(self.profile.switch_command(ch, False))
+        except Exception:  # noqa: BLE001 - the second pass tries again, on a new link
+            return False
+        with self._lock:
+            o.last_command = False
+            if not o.reportable:
+                self._sent_unreportable(o, False)
+        return True
+
+    def _switch_off_verified(self, ch: str, *, sent: bool = False) -> SafeStateResult:
+        """Never raises. Tried twice, the second time on a new link; an ON that may still land is waited for.
+        `sent`: OFF has just gone out on this link, so the first attempt only reads it back."""
         why = ""
         for attempt in range(_ATTEMPTS):
             try:
                 if attempt:
                     self.link.drop(f"switching {ch} off again: {why}")
                 self._ensure_link()
-                confirmed = self._switch(None, ch, False)
+                if attempt == 0 and sent:
+                    confirmed = self._confirm_sent_off(ch)
+                else:
+                    confirmed = self._switch(None, ch, False)
                 if confirmed is None:
+                    self._settle_unreportable(ch)
                     return SafeStateResult(ch, "unconfirmed", "OFF was sent; this output cannot report itself")
                 if self._wait_out_late_on(ch):
                     return SafeStateResult(ch, "confirmed")
@@ -871,15 +1000,31 @@ class OutputEngine:
             self._outputs[ch].needs_off = True
         return SafeStateResult(ch, "failed", why)
 
+    def _confirm_sent_off(self, ch: str) -> bool | None:
+        """Read back an OFF that has just gone out; send it once more only if the output still reads ON."""
+        o = self._outputs[ch]
+        if not o.reportable:
+            return None
+        self.link.settle(self.profile.switch_settle_s())
+        if not self._read_state(ch):
+            with self._lock:
+                if o.uncertain_since is None:
+                    o.needs_off, o.responsible = False, None
+            return True
+        return self._switch(None, ch, False)
+
     def _switch_off_and_wait(self, ch: str) -> None:
         """An explicit OFF: confirmed, and not claimed while an earlier ON may still land."""
-        if self._switch(None, ch, False) and not self._wait_out_late_on(ch):
+        confirmed = self._switch(None, ch, False)
+        if confirmed is None:
+            self._settle_unreportable(ch)
+        elif not self._wait_out_late_on(ch):
             raise UncertainExecution(f"{self.instrument_id} {ch}: switched off, but an earlier ON may still take "
                                      "effect")
 
     def _wait_out_late_on(self, ch: str) -> bool:
-        """An ON lost on a dropped link: wait until it can no longer land, then read once more (OFF again if it
-        did land). True once it is off with nothing left that could switch it on."""
+        """An ON that was not seen to land: wait until it can no longer land, then read once more (OFF again if
+        it did land). True once it is off with nothing left that could switch it on."""
         o = self._outputs[ch]
         for _ in range(_ATTEMPTS):
             with self._lock:
@@ -895,8 +1040,45 @@ class OutputEngine:
         with self._lock:
             return o.uncertain_since is None
 
+    # ---- settings that may still take effect ----------------------------------------------------------
+    def _doubt_settings(self, ch: str) -> None:
+        """A setting write went out (or may have) and was not verified: it may still take effect later."""
+        with self._lock:
+            o = self._outputs[ch]
+            lost = self.link.dropped_at if not self.link.is_open and self.link.dropped_at is not None else None
+            o.settings_uncertain_since = max(self._clock(), lost or 0.0)
+
+    def _settings_settled(self, ch: str) -> None:
+        """Before a setting is changed or the output switched on: raises while an earlier, unverified setting
+        write may still take effect, and once it no longer can, says to look again (the settings may differ
+        from what was seen)."""
+        with self._lock:
+            o = self._outputs[ch]
+            since = o.settings_uncertain_since
+            if since is None:
+                return
+            left = since + self.profile.late_command_window_s - self._clock()
+            if left <= 0:
+                o.settings_uncertain_since = None
+                why = f"a setting of {ch} that was not verified may have taken effect"
+                self._invalidate(why)
+                raise StaleDecision(f"{self.instrument_id}: {why}: look at the settings again")
+        raise UncertainExecution(f"{self.instrument_id} {ch}: a setting that was not verified may still take effect "
+                                 f"for {left:.1f} s; nothing was changed")
+
+    def _settle_doubts(self) -> None:
+        """A status read: settings in doubt whose window has passed are read again, so they are seen."""
+        with self._lock:
+            now, window = self._clock(), self.profile.late_command_window_s
+            for ch, o in self._outputs.items():
+                since = o.settings_uncertain_since
+                if since is not None and now - since >= window:
+                    o.settings_uncertain_since = None
+                    self._invalidate(f"a setting of {ch} that was not verified may have taken effect")
+
     # ---- jobs -------------------------------------------------------------------------------------------
     def _run_status(self, job: _Job, measure: bool, raise_errors: bool) -> EngineStatus:
+        self._settle_doubts()
         try:
             self._ensure_link()
             asked: set[str] = set()
@@ -964,22 +1146,40 @@ class OutputEngine:
         """Write one setting and check its readback: below by up to one step, above by at most half of one."""
         p = self.profile
         self._checkpoint(job)
-        self.link.write(p.setpoint_write(name, ch, value))
-        self.link.settle(p.settle_s(name))
-        q = p.setpoint_query(name, ch)
-        if q is None:
-            return value
         try:
-            got = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
-        except ProtocolError as exc:
-            self.link.drop(f"{q!r}: {exc}")
-            raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
-        step = p.tolerance(name)
-        low = step if below_ok else step / 2
-        if value - got > low + 1e-9 or got - value > step / 2 + 1e-9:
-            raise VerificationFailed(f"{self.instrument_id} {ch or ''} {name.removeprefix('set_')} readback "
-                                     f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
-        return got
+            self.link.write(p.setpoint_write(name, ch, value))
+            self.link.settle(p.settle_s(name))
+            q = p.setpoint_query(name, ch)
+            if q is None:
+                return value
+            try:
+                got = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
+            except ProtocolError as exc:
+                self.link.drop(f"{q!r}: {exc}")
+                raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
+            step = p.tolerance(name)
+            low = step if below_ok else step / 2
+            if value - got > low + 1e-9 or got - value > step / 2 + 1e-9:
+                raise VerificationFailed(f"{self.instrument_id} {ch or ''} {name.removeprefix('set_')} readback "
+                                         f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
+            return got
+        except BaseException:
+            self._doubt_settings(ch or LOAD_INPUT)
+            raise
+
+    def _write_mode(self, job: _Job, mode: str) -> None:
+        """Change a load's mode and check it. Any failure leaves its settings in doubt."""
+        p = self.profile
+        self._checkpoint(job)
+        try:
+            self.link.write(p.mode_write(mode))
+            self.link.settle(p.settle_s("set_mode"))
+            got = self._read_mode()
+            if got != mode:
+                raise VerificationFailed(f"{self.instrument_id} mode readback mismatch: asked {mode}, got {got}")
+        except BaseException:
+            self._doubt_settings(LOAD_INPUT)
+            raise
 
     def _live(self, ch: str) -> bool:
         """May it be on? Only the instrument's own OFF says no, or our own OFF where it cannot report one."""
@@ -997,6 +1197,8 @@ class OutputEngine:
         self._ensure_link()
         if on is False:
             self._switch_off_and_wait(ch)
+        if v is not None or a is not None or on:
+            self._settings_settled(ch)
         if v is not None or a is not None:
             steps = [("set_voltage", v), ("set_current", a)]
             if v is not None and a is not None and on is not False and self._live(ch):
@@ -1028,6 +1230,7 @@ class OutputEngine:
             self._switch_off_and_wait(LOAD_INPUT)
             if mode is None and level is None:
                 return self._result(job, LOAD_INPUT)
+        self._settings_settled(LOAD_INPUT)
         now = self._read_mode()
         if expected is not None and expected != now:
             raise StaleDecision(f"{self.instrument_id}: the load is in {now} now, not {expected}: look again")
@@ -1045,12 +1248,7 @@ class OutputEngine:
             self._switch(None, LOAD_INPUT, False)       # the operation's own step: it ends nothing
         try:
             if changing:
-                self._checkpoint(job)
-                self.link.write(p.mode_write(canon))
-                self.link.settle(p.settle_s("set_mode"))
-                got = self._read_mode()
-                if got != canon:
-                    raise VerificationFailed(f"{self.instrument_id} mode readback mismatch: asked {canon}, got {got}")
+                self._write_mode(job, canon)
             if level is not None:
                 self._set(job, p.level_command(canon), None, level, below_ok=False)
         except Exception as exc:
@@ -1092,6 +1290,8 @@ class OutputEngine:
                 self._checkpoint(job)
                 on = self._read_state(ch) if o.reportable else o.last_command
                 saved[ch] = {"on": on, "settings": self._read_saved(ch)}
+                self._within_limits(ch, saved[ch]["settings"], "it could not be restored safely, so preserved() "
+                                    "is refused")
         except ProtocolError as exc:
             self.link.drop(f"a reply was not what was asked for: {exc}")
             raise DsoError(f"{self.instrument_id}: the present settings could not be read, so they could not be "
@@ -1183,18 +1383,32 @@ class OutputEngine:
             errors.append(str(exc))
         return PreserveReport(tuple(errors), tuple(notes))
 
+    def _within_limits(self, ch: str, settings: dict[str, Any], consequence: str) -> None:
+        """Saved settings are written back only within the profile's limits, as any other change is."""
+        p = self.profile
+        try:
+            if p.kind == "supply":
+                if "set_voltage" in settings:
+                    _finite(f"{ch} voltage", settings["set_voltage"], p.limit(ch, "v_max"), "V")
+                if "set_current" in settings:
+                    _finite(f"{ch} current", settings["set_current"], p.limit(ch, "i_max"), "A")
+            elif "mode" in settings:
+                name = p.level_command(settings["mode"])
+                if name in settings:
+                    _finite(f"{settings['mode']} level", settings[name], p.limit(settings["mode"], "max"), "")
+        except ValueError as exc:
+            raise DsoError(f"{self.instrument_id}: the instrument reports {exc}; {consequence}") from exc
+
     def _restore_settings(self, job: _Job, ch: str, saved: dict[str, Any]) -> None:
+        self._within_limits(ch, saved, "it was not written back")
+        self._settings_settled(ch)
         p = self.profile
         if p.kind == "supply":
             for name in ("set_voltage", "set_current"):
                 self._set(job, name, ch, saved[name])
             return
         mode = saved["mode"]
-        self._checkpoint(job)
-        self.link.write(p.mode_write(mode))
-        self.link.settle(p.settle_s("set_mode"))
-        if self._read_mode() != mode:
-            raise VerificationFailed(f"{self.instrument_id}: the mode did not go back to {mode}")
+        self._write_mode(job, mode)
         name = p.level_command(mode)
         self._set(job, name, None, saved[name], below_ok=False)
 
@@ -1206,9 +1420,15 @@ class OutputEngine:
         with self._lock:
             self._sessions[previous.id] = previous
             channels = []
+            now = self._clock()
             for r in records:
                 o = self._outputs[r["channel"]]
                 o.responsible, o.needs_off = previous.id, True
+                # an ON that was on its way when the service stopped may still land: counted from now
+                if not o.reportable:
+                    o.on_sent_at = now
+                elif r.get("uncertain"):
+                    o.uncertain_since = now
                 channels.append(o.channel)
                 who = r.get("session") or "a program"
                 previous.name = f"{who} (before the service restarted)"
@@ -1216,6 +1436,26 @@ class OutputEngine:
                              "be confirmed off first")
             job = _Job(OFF, "recover", lambda j: self._run_recover(j, channels), Future(), None)
             self._submit(job)
+
+    def _inherit_latch(self, latch: dict) -> None:
+        """A Safe State from before a restart: still latched. One that had not finished is done again."""
+        try:
+            revision = int(latch.get("revision", 1))
+        except (TypeError, ValueError):
+            revision = 1
+        by = f"{latch.get('by') or 'somebody'} (before the service restarted)"
+        with self._lock:
+            if latch.get("pending"):
+                self._stop_rev = max(0, revision - 1)
+                self._admit_stop(None, f"{by} asked for a Safe State", None)
+                self._last_change = f"{by} asked for a Safe State"
+            else:
+                self._stop_rev = max(1, revision)
+                self._latched = True
+                at = latch.get("at")
+                self._last_stop = StopResult(self._stop_rev, (), by, float(at) if isinstance(at, (int, float))
+                                             else time.time())
+                self._invalidate(f"{by} did a Safe State")
 
     def _run_recover(self, job: _Job, channels: list[str]) -> list[SafeStateResult]:
         results = [self._switch_off_verified(ch) for ch in channels]
@@ -1246,8 +1486,9 @@ class OutputEngine:
     def _run_safe_state(self, job: _Job, why: str, request_id: str | None) -> StopResult:
         results: list[SafeStateResult] = []
         try:
+            sent = {ch: self._send_off(ch) for ch in self.profile.outputs}  # first: no output waits for another
             for ch in self.profile.outputs:
-                results.append(self._switch_off_verified(ch))
+                results.append(self._switch_off_verified(ch, sent=sent[ch] and self.link.is_open))
         finally:
             with self._lock:
                 done = {r.channel for r in results}
@@ -1257,11 +1498,14 @@ class OutputEngine:
                 self._latched = True
                 self._pending_stops -= 1
                 self._invalidate(f"Safe State {self._stop_rev} done")
-                by = self._sessions[job.session].name if job.session in self._sessions else str(job.session)
+                by = (self._sessions[job.session].name if job.session in self._sessions
+                      else why.removesuffix(" asked for a Safe State") if job.session is None else str(job.session))
                 stop = StopResult(self._stop_rev, tuple(results), by, time.time(), request_id)
                 self._last_stop = stop
                 if stop.failed:
                     self._error = "; ".join(f"{r.channel} may still be ON ({r.detail})" for r in stop.failed)
+                latch = self._latch_record_locked()
+        self._save_latch(latch)
         log.log(logging.WARNING if stop.failed else logging.INFO, "%s: Safe State %d (%s): %s", self.instrument_id,
                 stop.revision, why, ", ".join(f"{r.channel} {r.outcome}" for r in stop.results))
         return stop

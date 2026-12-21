@@ -35,3 +35,15 @@ def test_a_corrupt_file_is_set_aside_not_acted_on(tmp_path):
     assert (tmp_path / "outputs-obligations.corrupt").exists()
     store.save("a", model="m", endpoint="e", identity=None, records=RECORD)
     assert store.load("a")["records"] == RECORD
+
+
+def test_the_latch_is_kept_with_or_without_records(tmp_path):
+    store = ObligationStore(tmp_path)
+    kw = {"model": "m", "endpoint": "e", "identity": "Siglent,X,1,1"}
+    store.save_latch("m@e", latch={"revision": 2, "pending": False, "by": "panel"}, **kw)
+    store.save("m@e", records=[{"channel": "CH1"}], **kw)
+    store.save("m@e", records=[], **kw)
+    entry = store.load("m@e")
+    assert entry["latch"]["revision"] == 2 and entry["records"] == []
+    store.save_latch("m@e", latch=None, **kw)
+    assert store.load("m@e") is None and json.loads(store.path.read_text("utf-8")) == {}

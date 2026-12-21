@@ -240,10 +240,16 @@ class ScopeService:
             identity = (engine.link.bound_identity if engine is not None else None) or (entry or {}).get("identity")
             store.save(key, model=config.model, endpoint=config.endpoint, identity=identity, records=records)
 
+        def on_latch(latch: dict | None) -> None:
+            engine = made[0] if made else None
+            identity = (engine.link.bound_identity if engine is not None else None) or (entry or {}).get("identity")
+            store.save_latch(key, model=config.model, endpoint=config.endpoint, identity=identity, latch=latch)
+
         engine = OutputEngine(compiled(profile), lambda: open_link(config), instrument_id=config.id,
                               expected_identity=None if entry is None else entry.get("identity"),
-                              on_obligations=on_obligations,
-                              inherited=None if entry is None else entry["records"], **self._engine_options)
+                              on_obligations=on_obligations, on_latch=on_latch,
+                              inherited=None if entry is None else entry["records"],
+                              latch=None if entry is None else entry.get("latch"), **self._engine_options)
         made.append(engine)
         engine.add_listener(lambda _status: self._slot_changed())
         return engine

@@ -179,3 +179,18 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   LAN-sharing test. Docs: API guide (outputs section rewritten for the engine, plus "What software cannot
   promise"), troubleshooting, writing profiles (`idn_match`, every limit, `late_command_window_ms`, plugins not
   under the engine), desktop help, release notes, known issues K16-K20.
+
+## Review of the rework (Astra, 2026-12-20): 26 findings, fixed in three batches
+
+- Batch 1 (Critical): an ON counts as possibly on its way from its reservation (recorded so before it goes out)
+  until a read shows that very ON landed; ON is not sent to an output that already reads ON, so that read is
+  evidence (C1, C6). A failed ON check leaves the output UNKNOWN and answered for (`_Output.answered()`, one
+  predicate for release and admission). A setting write that fails after it went out is in doubt: changes and
+  ON are refused until the window has passed, and then what was seen is stale (C5). Recovery after a restart
+  counts the window from the restart for records that were in doubt, and for every output that cannot report
+  itself (C2). The Safe State latch is recorded with the obligations (pending at once, final at the end) and
+  restored on restart; a pending one is done again; rearm is recorded before it counts (C3). `preserved()`
+  refuses a snapshot outside the profile limits and checks again before writing back (C4). Outputs that cannot
+  report themselves: an OFF settles them only if sent a window after the last ON; explicit OFF and Safe State
+  send it again after waiting (M2). Safe State sends OFF to every output first, then verifies each. Tests:
+  `tests/outputs/test_late_effects.py`, plus recovery, preserve, records and service tests.
