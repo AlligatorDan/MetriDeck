@@ -2068,9 +2068,76 @@ def test_a_mode_shown_without_its_level_is_still_the_loads(qtbot, load):
     _settled(qtbot, p)
     view = p._status
     out = view.output(LOAD_INPUT)
-    p._adopt(_replace(view, seq=view.seq + 1, outputs=tuple(
+    p._take_published(_replace(view, seq=view.seq + 1, outputs=tuple(
         _replace(o, mode="CR", level=None) if o.channel == LOAD_INPUT else o for o in view.outputs)))
     p._paint_outputs()
     assert out.mode == "CC"
     assert p._load_mode_combo.currentText() == "CR"
     assert p._load_own is None
+
+
+# ---- round 10, step 2: which engine the panel is looking at (`EngineTracker`) -----------------------------------
+def test_an_old_engines_view_during_a_conflict_does_not_clear_may_be_on_after_an_earlier_look(qtbot, spd, panel,
+                                                                                               monkeypatch):
+    """U7: the panel looked at A; C publishes CH1 ON; while its look is held, and after that look failed, A's late
+    OFF views do not make the outputs OFF again."""
+    _read(qtbot, panel)
+    old, old2 = _published(spd), _published(spd)
+    c = Instrument(monkeypatch, "siglent-spd3303x")
+    s = c.script()
+    inside, gate = spd.hold("SYSTem:STATus?")
+    try:
+        s.set_output("CH1", True)
+        panel.set_status(_published(c), os.getpid())
+        assert inside.wait(5)
+        spd.cut = True
+        assert panel.outputs_left_on()
+        panel.set_status(old, os.getpid())
+        assert _state(panel) != "OFF", _state(panel)
+        assert any(item.startswith("CH1") for item in panel.outputs_left_on()), panel.outputs_left_on()
+        gate.set()
+        _settled(qtbot, panel)
+        panel.set_status(old2, os.getpid())
+        assert _state(panel) != "OFF", _state(panel)
+        assert any(item.startswith("CH1") for item in panel.outputs_left_on()), panel.outputs_left_on()
+    finally:
+        gate.set()
+        s.close()
+        panel.shutdown()
+        c.engine.close()
+
+
+def test_an_engine_that_published_after_a_look_saw_another_is_looked_at(qtbot, spd, panel, monkeypatch):
+    """U8: A and B publish; the panel's look sees B; before its end is handled, C replaces B and publishes CH1 ON.
+    The panel looks at C (it connects to it) and shows ON, instead of taking C as settled."""
+    from PySide6.QtCore import QThreadPool as _Pool
+    d = spd.script()
+    d.set_output("CH1", False)
+    old = _published(spd)
+    d.close()
+    b = Instrument(monkeypatch, "siglent-spd3303x")
+    c = None
+    try:
+        panel.set_status(old, os.getpid())
+        panel.set_status(_published(b), os.getpid())
+        assert _Pool.globalInstance().waitForDone(5000)        # the look at B is done; its end not yet handled
+        b.cut = True
+        c = Instrument(monkeypatch, "siglent-spd3303x")
+        s = c.script()
+        try:
+            s.set_output("CH1", True)
+            live = _published(c)
+            panel.set_status(live, os.getpid())
+            _settled(qtbot, panel)
+            for _ in range(3):
+                panel.set_status(live, os.getpid())
+                _settled(qtbot, panel)
+            assert c.opened, "the panel never looked at C"
+            assert _state(panel) == "ON", _state(panel)
+        finally:
+            s.close()
+    finally:
+        panel.shutdown()
+        b.engine.close()
+        if c is not None:
+            c.engine.close()

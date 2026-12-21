@@ -55,6 +55,7 @@ from ..outputs.wire import status_from
 from ..units import format_eng
 from . import colours
 from .capture_tab import capture_style
+from .engine_tracker import EngineTracker
 from .status import instrument_view
 
 log = logging.getLogger(__name__)
@@ -365,12 +366,9 @@ class ScpiInstrumentPanel(QWidget):
         self._poll_was_active = False
         self._assessing = 0
         self._unassessed = False            # the last look before closing failed: nothing it did not see is clear
-        self._own_view: EngineStatus | None = None          # the panel's own last look (publications aside)
-        self._retired: frozenset[str] = frozenset()     # engines the panel's own looks have moved on from
-        self._looking = False               # (GUI) an unfamiliar engine published: a look at it is under way
-        self._unsettled = False             # (GUI) before its own first look, two engines published: none is taken
-        self._doubted: dict[str, int] = {}  # (GUI) engines published that a look is to settle: their newest view
-        self._looked_at: dict[str, int] = {}    # (GUI) ... and those a look since has settled
+        # which engine (run of the service) the panel is talking to: what it may show and decide on (under
+        # `_adopt_lock`; its `looking` on the GUI thread)
+        self._tracker = EngineTracker()
         # (GUI thread) what was last painted, and so what a click is about: the view, the other program in control
         # shown, each Confirm OFF's (generation, incarnation), and what each button showed when it went down
         self._painted: EngineStatus | None = None
@@ -931,42 +929,52 @@ class ScpiInstrumentPanel(QWidget):
             log.info("control not released: %s", exc)
 
     def _look(self, drv: OutputDriver) -> None:
-        """What the engine knows now (no instrument I/O), as the panel shows it."""
+        """What the engine knows now (no instrument I/O), as the panel shows it: the panel's own look. It settles
+        what had been published when it started (`EngineTracker.looked`); one that fails settles nothing."""
+        with self._adopt_lock:
+            covered = self._tracker.look_started()
+        view = None
         if not drv.link_lost:
-            with contextlib.suppress(Exception):
-                drv.view()
-        if drv.link_lost:
-            self._mark_stale()
+            try:
+                view = drv.view()
+            except Exception:  # noqa: BLE001 - a look that failed: it settles nothing
+                view = None
+        if drv.link_lost or view is None:
+            with self._adopt_lock:
+                self._tracker.look_failed()
+            if drv.link_lost:
+                self._mark_stale()
             return
         self._sessions = self._sessions | {drv.session}
-        self._adopt(drv.last_view)
+        self._adopt(view, covered)
 
-    def _adopt(self, view: EngineStatus, *, published: bool = False) -> bool:
-        """Show `view` unless a later one of the same engine is shown already: views from the panel's own looks
-        and from what the service publishes come in any order, and all are put in one order (the first own look
-        too). True if it was taken. Whether anything may be decided is apart from that: only once the panel has
-        looked itself (`_own_view`)."""
+    @property
+    def _own_view(self) -> EngineStatus | None:
+        """The panel's own newest look (publications aside)."""
+        return self._tracker.own
+
+    def _adopt(self, view: EngineStatus, covered: dict[str, int]) -> bool:
+        """The panel's own look saw `view`, having started when `covered` had been published: shown, unless
+        another engine published after it started (then what is shown is stale, and the panel looks again)."""
         with self._adopt_lock:
-            own = self._own_view
-            if view.incarnation in self._retired:
-                return False                    # an engine replaced since: whatever it says is history
-            if published and (own if own is not None else self._status) is not None and \
-                    (own if own is not None else self._status).incarnation != view.incarnation:
-                return False                    # an engine the panel has not looked at itself (`set_status`)
-            if not published and (own is None or own.incarnation != view.incarnation or view.seq > own.seq):
-                if own is not None and own.incarnation != view.incarnation:
-                    self._retired = self._retired | {own.incarnation}
-                self._own_view = view
-                self._unsettled = False         # its own look says which engine it is
-            shown = self._status
-            if shown is not None and shown.incarnation == view.incarnation and view.seq and view.seq <= shown.seq:
+            if not self._tracker.looked(view, covered):
+                self._mark_stale()
                 return False
-            now = time.time()
-            by = {o.channel: o for o in view.outputs}
-            self._outputs = {ch: _Output(by[ch], now, False, view.incarnation) if ch in by else out
-                             for ch, out in self._outputs.items()}
-            self._status = view
-            return True
+            return self._show_locked(view)
+
+    def _show_locked(self, view: EngineStatus) -> bool:
+        """(under `_adopt_lock`) Show `view` unless a later one of the same engine is shown already: views from the
+        panel's own looks and from what the service publishes come in any order, and all are put in one order.
+        True if it was taken."""
+        shown = self._status
+        if shown is not None and shown.incarnation == view.incarnation and view.seq and view.seq <= shown.seq:
+            return False
+        now = time.time()
+        by = {o.channel: o for o in view.outputs}
+        self._outputs = {ch: _Output(by[ch], now, False, view.incarnation) if ch in by else out
+                         for ch, out in self._outputs.items()}
+        self._status = view
+        return True
 
     def _mark_stale(self) -> None:
         """No connection: nothing is known any more, but what was is kept for whoever has to decide."""
@@ -981,9 +989,14 @@ class ScpiInstrumentPanel(QWidget):
     # ---- decisions ------------------------------------------------------------------------------
     def _decided(self) -> tuple[str, int] | None:
         """On the GUI thread, at the click: the view the person decided on, as it was painted (what the worker
-        has taken since, and not yet painted, nobody has seen). None before the panel's own first look."""
+        has taken since, and not yet painted, nobody has seen). None unless it is of the engine the panel's own
+        last look saw, with no other engine's view unsettled and nothing stale (`EngineTracker.may_decide`)."""
         s = self._painted
-        return None if s is None or self._own_view is None else (s.incarnation, s.epoch)
+        if s is None or any(out.stale for out in self._painted_outputs.values()):
+            return None
+        with self._adopt_lock:
+            ok = self._tracker.may_decide(s.incarnation)
+        return (s.incarnation, s.epoch) if ok else None
 
     def _rearm_token(self) -> tuple[int, str] | None:
         """The Safe State "Enable outputs again" is about: the one painted."""
@@ -1025,7 +1038,7 @@ class ScpiInstrumentPanel(QWidget):
 
     def _needs_look(self) -> bool:
         """True (and it reads): nothing current is shown, so there is nothing to decide on yet."""
-        if (self._own_view is not None and self._status is not None
+        if (self._tracker.state == "verified" and self._status is not None
                 and not any(out.stale for out in self._outputs.values())):
             return False
         self.message.emit(f"{self._display_name}: reading it first. Check what it shows, then click again.")
@@ -1232,6 +1245,7 @@ class ScpiInstrumentPanel(QWidget):
             self._on_safe_state_done(result or [], error, record)    # its record error too
         elif on_done is not None:
             on_done(result, error)
+        self._look_again_if_wanted()
 
         if self._in_flight_count == 0 and not self._pending_safe_state and not self._op_queue:
             self.saves_finished.emit()
@@ -2019,41 +2033,39 @@ class ScpiInstrumentPanel(QWidget):
             self._paint_outputs()
 
     def _take_published(self, public: EngineStatus) -> None:
-        """What the service publishes, shown in the order of everything else (`_adopt`). From an engine that has
-        been replaced since: nothing. From one the panel has not looked at itself (the service started again), or,
-        before its own first look, from another engine than the one shown: nothing it says is taken (which of the
-        two is the newer is not known), what was shown may be anything now, and the panel looks. Before its own
-        first look, once two engines have published, neither is taken until that look (`_unsettled`). Once a look
-        has ended, failed or not, the next such publication makes it look again; one a successful look has settled
-        already (the same engine, no newer view) changes nothing."""
+        """What the service publishes, shown in the order of everything else (`_show_locked`), if the tracker says
+        so (`EngineTracker.published`): views of the engine the panel's own last look saw, or before any look of
+        one engine only. Another engine's view, which may be of an older run or a newer one: nothing it says is
+        taken, what is shown may be anything now (stale), and the panel looks. While that is unsettled nothing
+        published is shown, the engine looked at before included."""
         with self._adopt_lock:
-            own, retired, shown = self._own_view, public.incarnation in self._retired, self._status
-        if retired:
-            return
-        known = own if own is not None else shown
-        conflict = known is not None and known.incarnation != public.incarnation
-        if own is None and conflict:
-            self._unsettled = True
-        if not conflict and not (own is None and self._unsettled):
-            self._adopt(public, published=True)     # what another program did, too
-            return
-        if own is not None and public.seq <= self._looked_at.get(public.incarnation, -1):
-            return                                  # a look after it settled it: nothing new
-        self._doubted[public.incarnation] = max(self._doubted.get(public.incarnation, -1), public.seq)
-        self._mark_stale()
-        if not self._looking and not self._closed:
-            self._looking = True
-            self._read_everything(then=self._looked)
+            verdict = self._tracker.published(public.incarnation, public.seq)
+            if verdict == "show":
+                self._show_locked(public)       # what another program did, too
+            elif verdict == "doubt":
+                self._mark_stale()
+        if verdict == "doubt" and not self._tracker.looking and not self._closed:
+            self._look_for_conflict()
 
-    def _looked(self, error: str) -> None:
-        """(GUI) The look `_take_published` asked for has ended. Done: what was published before it is settled.
-        Failed: it stays to be settled, by a look on the next publication."""
-        self._looking = False
-        if error or self._own_view is None:
+    def _look_for_conflict(self) -> None:
+        """(GUI) Look, to settle which engine the panel is talking to."""
+        self._tracker.looking = True
+        self._read_everything(then=self._looked)
+
+    def _looked(self, _error: str) -> None:
+        """(GUI) The look `_look_for_conflict` started has ended. What it settled, it settled as it ended
+        (`_look`); an engine that published after it started is looked at again (`_look_again_if_wanted`)."""
+        self._tracker.looking = False
+
+    def _look_again_if_wanted(self) -> None:
+        """(GUI, after each operation) Another engine published after the last look started, and no look for that
+        is under way: look again (not after a look that failed: the next view published does)."""
+        if self._closed or self._tracker.looking:
             return
-        for incarnation, seq in self._doubted.items():
-            self._looked_at[incarnation] = max(self._looked_at.get(incarnation, -1), seq)
-        self._doubted.clear()
+        with self._adopt_lock:
+            wanted = self._tracker.wants_look()
+        if wanted:
+            self._look_for_conflict()
 
     def shutdown(self) -> bool:
         """Stop polling, drop queued operations and close the connection. False: work is still in flight.

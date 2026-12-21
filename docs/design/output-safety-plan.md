@@ -519,3 +519,15 @@ those causes, one step at a time, each committed green:
   mode and that mode's level (`_note_mode`), and the panel shows a mode whose level is not known as that mode, not
   the old one at the old level, with nothing to switch on at until its level is read (U2). Tests: round-10 tests
   in `tests/outputs/test_on_as_shown.py` and `tests/desk/test_output_safety.py`.
+- Step 2 (which engine the panel is looking at): the panel's seven fields for it (`_own_view`, `_retired`,
+  `_looking`, `_unsettled`, `_doubted`, `_looked_at`, and the split between `_adopt`, `_take_published` and
+  `_looked`) are one state machine without Qt, `desk/engine_tracker.py`: unverified (no look of its own yet; views
+  of one engine shown), verified (its own last look's engine; its views shown) and conflicting (another engine
+  published: nothing published is shown, the engine looked at before included, and what is shown stays stale) (U7).
+  A look takes what it is to settle when it starts, right before it asks the engine, and settles only that, as it
+  ends, on the worker thread; a view another engine published after it started keeps the conflict, and the panel
+  looks again after the operation (`_look_again_if_wanted`), but not after a look that failed (the next view
+  published, or a click, looks again) (U8, S11). A click decides only on the engine the last good look saw, with
+  nothing unsettled and nothing stale (`EngineTracker.may_decide`). `tests/desk/test_engine_tracker.py` explores
+  every state reachable in 12 events (three runs of the service, views published, repeated and delayed, looks that
+  end well or fail) against four rules, and finds a violation in each earlier bug put back (U7, U8, S11, T7).
