@@ -531,3 +531,17 @@ those causes, one step at a time, each committed green:
   nothing unsettled and nothing stale (`EngineTracker.may_decide`). `tests/desk/test_engine_tracker.py` explores
   every state reachable in 12 events (three runs of the service, views published, repeated and delayed, looks that
   end well or fail) against four rules, and finds a violation in each earlier bug put back (U7, U8, S11, T7).
+- Step 3 (the races, tested before they are fixed): `tests/outputs/test_interleavings.py` runs program A's ON on
+  the real engine and, at one of four points of that job (the ON reserved and on record, not yet sent; the read
+  after it went out; the job's result made; the record written after it), one event: A ends cleanly, abnormally,
+  abnormally with `keep_outputs_on`; A's caller stops waiting (with a clean end after, or not); A ends and B takes
+  control and raises CH1 to 30 V; B asks for a Safe State; B switches CH1 off; with the OFF obeyed or ignored.
+  The points are where the instrument and the record are reached and where the job's result is made, so the
+  matrix stays as the engine changes inside. The rules checked once it has settled: told or off (an ON its
+  program was told of stays on at a clean end, one it was not told of goes off at any end, an abnormal end, a
+  Safe State or B's OFF switch it off, and an ignored OFF stays owed and on record); an end returns once what it
+  switched off has gone out, saying what was not confirmed; nothing but an OFF reaches an output owed OFF; a
+  program that has ended and answers for nothing is forgotten. Targeted tests cover a stale block's cleanup and a
+  later ON (U10), programs whose output a person confirmed off (U6), and a restoration racing a clean end. At
+  this step 14 cases fail (U3, U4, U5, U6, U10) and are marked expected to fail, strictly: steps 4 and 5 remove
+  the marks as they fix them.
