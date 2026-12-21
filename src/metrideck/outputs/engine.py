@@ -326,7 +326,7 @@ class OutputEngine:
         self._controller: str | None = None
         self._blocked: str | None = None
         self._stopping: str | None = None   # the service is stopping: nothing more is admitted
-        self._invalidated_real = 0.0        # time.monotonic() of the last change of epoch, for decision ages
+        self._invalidated_real = 0.0        # time.perf_counter() of the last change of epoch, for decision ages
         self._error: str | None = None
         self._disruptions = 0               # foreign OFFs, Safe States and changes of control: stale snapshots
         self._disruption_why = ""
@@ -398,11 +398,11 @@ class OutputEngine:
             return s.name if s is not None else session
 
     def auth(self, session: str, *, decided_ago: float = 0.0, decided_at: float | None = None) -> Auth:
-        """The authorization for a decision taken now, on what is known now. `decided_at` (`time.monotonic()`)
+        """The authorization for a decision taken now, on what is known now. `decided_at` (`time.perf_counter()`)
         or `decided_ago` (seconds before now): when it was really taken, before it waited to get here; if
         anything changed since, it is stale."""
         with self._lock:
-            when = decided_at if decided_at is not None else (time.monotonic() - decided_ago if decided_ago > 0
+            when = decided_at if decided_at is not None else (time.perf_counter() - decided_ago if decided_ago > 0
                                                               else None)
             if when is not None and when <= self._invalidated_real:
                 return Auth(session, self._epoch - 1)
@@ -473,7 +473,7 @@ class OutputEngine:
     def _invalidate(self, why: str) -> None:
         self._epoch += 1
         self._last_change = why
-        self._invalidated_real = time.monotonic()
+        self._invalidated_real = time.perf_counter()
 
     def _disrupt(self, why: str) -> None:
         self._disruptions += 1
@@ -764,13 +764,17 @@ class OutputEngine:
                                      "may take effect, and nothing more is") from None
 
     def request_safe_state(self, session: str, *, request_id: str | None = None) -> Future:
-        """Admit a Safe State now (any session may) and return its future: `StopResult`."""
+        """Admit a Safe State now (any session may, also one that has just ended: its urgent connection may be
+        all that is left of it) and return its future: `StopResult`."""
         with self._lock:
-            dup = self._dedupe(session, request_id, ("safe_state",))
-            if dup is not None:
-                return dup
-            why = f"{self._sessions[session].name if session in self._sessions else session} asked for a Safe State"
-            future = self._admit_stop(session, why, request_id)
+            s = self._sessions.get(session)
+            alive = s is not None and s.alive
+            if alive:
+                dup = self._dedupe(session, request_id, ("safe_state",))
+                if dup is not None:
+                    return dup
+            why = f"{s.name if s is not None else session} asked for a Safe State"
+            future = self._admit_stop(session if alive else None, why, request_id)
         self._record_quietly()
         self._publish()
         return future
@@ -810,11 +814,14 @@ class OutputEngine:
         return self.request_safe_state(session, request_id=request_id).result(timeout)
 
     def acknowledge_off(self, session: str, channel: str, *, generation: int | None = None,
-                        timeout: float | None = 60.0) -> None:
+                        expected_incarnation: str | None = None, timeout: float | None = 60.0) -> None:
         """A person's word that an output is off, after OFF was sent to it, where only a person can tell: it
         cannot report itself, or its report contradicted an ON. Its state stays unknown until it is read again;
         what changes is that nobody answers for it any more. `generation`: of the OFF the person looked at
-        (`OutputView.off_generation`); refused if another OFF has been demanded since."""
+        (`OutputView.off_generation`); refused if another OFF has been demanded since, or if it was seen on another
+        engine (`expected_incarnation`)."""
+        if expected_incarnation is not None and expected_incarnation != self.incarnation:
+            raise StaleDecision(f"{self.instrument_id}: the service was restarted since you looked: look again")
         ch = str(channel).strip()
         if ch not in self._outputs:
             raise ValueError(f"unknown channel {ch!r} for {self.profile.name}")

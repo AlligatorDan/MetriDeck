@@ -15,6 +15,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import math
 import os
 import secrets
 import select
@@ -44,6 +45,8 @@ log = logging.getLogger("metrideck.service")
 _OK = {"ok": True}
 _OP_ID_MAX = 64
 _URGENT_OPS = frozenset({"out_safe_state", "out_view"})   # all an urgent connection may do
+_ENGINE_WAIT_S = 120.0      # the longest the engine is waited for on a program's behalf
+_TRANSIT_MAX_S = 150.0      # no request takes longer to get here (`OutputClient.DEADLINE_S`)
 # A reload waits this long for its two locks together: its client waits 30 s, and closing ports may take 27.
 _REGISTRY_LOCK_WAIT_S = 2.0
 
@@ -106,7 +109,7 @@ class _Conn:
         self.out_session: str | None = None     # its session with the slot's output engine
         self.out_urgent = False        # a second connection of that session, for a Safe State: never ends it
         self.out_ended = False         # `out_end` ended the session
-        self.received_at = 0.0         # time.monotonic() when the request being served was read
+        self.received_at = 0.0         # time.perf_counter() when the request being served was read
 
     def recv(self, n: int) -> bytes:
         """socket.recv, serving bytes the close-watcher buffered first (used by recv_msg)."""
@@ -683,7 +686,7 @@ class ScopeService:
                 return
             while True:
                 header, payload = recv_msg(conn)
-                conn.received_at = time.monotonic()
+                conn.received_at = time.perf_counter()
                 if not isinstance(header, dict):
                     return
                 op = header.get("op")
@@ -1391,17 +1394,37 @@ class ScopeService:
     @staticmethod
     def _auth(conn: _Conn, h: dict):
         """The decision's authorization. `"now"`: a script's call, decided when it was made: `decided_ago`
-        seconds before it went out, counted back from when it arrived here."""
+        seconds before it went out, counted back from when it arrived here; or, if earlier, `decided_at` (the
+        program's own `time.perf_counter()`, on this computer the same clock), which also counts the time it took
+        to get here."""
         from ..outputs.engine import Auth
 
         epoch = h.get("epoch")
         if epoch == "now":
             ago = h.get("decided_ago")
-            if isinstance(ago, bool) or not isinstance(ago, (int, float)) or not ago >= 0:
+            if isinstance(ago, bool) or not isinstance(ago, (int, float)) or not 0 <= ago < math.inf:
                 raise DsoError("a decision \"now\" must say how long it waited (decided_ago): this program is "
                                "older than the service")
-            return conn.slot.engine.auth(conn.out_session, decided_at=conn.received_at - min(float(ago), 3600.0))
-        return None if epoch is None else Auth(conn.out_session, int(epoch))
+            when = conn.received_at - min(float(ago), 3600.0)
+            at = h.get("decided_at")
+            if (not isinstance(at, bool) and isinstance(at, (int, float)) and math.isfinite(at)
+                    and when - _TRANSIT_MAX_S <= at < when):
+                when = float(at)        # (further back than any request takes: another computer's clock)
+            return conn.slot.engine.auth(conn.out_session, decided_at=when)
+        if epoch is None:
+            return None
+        if isinstance(epoch, bool) or not isinstance(epoch, int):
+            raise DsoError(f"the decision's epoch must be a whole number or \"now\", not {epoch!r}")
+        return Auth(conn.out_session, epoch)
+
+    @staticmethod
+    def _expiry(conn: _Conn, h: dict) -> float:
+        """How long the engine may take: no longer than the program still waits for the answer (`expires_in`,
+        from when it went out), so that nothing is decided once it has stopped waiting."""
+        left = h.get("expires_in")
+        if isinstance(left, bool) or not isinstance(left, (int, float)) or not math.isfinite(left):
+            return _ENGINE_WAIT_S
+        return max(0.001, min(_ENGINE_WAIT_S, float(left) - (time.perf_counter() - conn.received_at)))
 
     @staticmethod
     def _incarnation(engine, h: dict) -> None:
@@ -1419,7 +1442,10 @@ class ScopeService:
             return None
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{key} must be a number, not {value!r}")
-        return float(value)
+        try:
+            return float(value)
+        except OverflowError:
+            raise ValueError(f"{key} is far out of range") from None
 
     @staticmethod
     def _switch(h: dict) -> bool | None:
@@ -1466,7 +1492,8 @@ class ScopeService:
         refused, (auth, volts, amps) = self._settings_of(
             on, lambda: (self._auth(conn, h), self._number(h, "volts"), self._number(h, "amps")))
         result = engine.apply(conn.out_session, auth, str(h.get("channel", "")), volts=volts, amps=amps, on=on,
-                              op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True)
+                              op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True,
+                              timeout=self._expiry(conn, h))
         self._then_refuse(refused)
         return {"ok": True, "result": to_wire(result)}, b""
 
@@ -1477,10 +1504,10 @@ class ScopeService:
         raised once the OFF is done (`_then_refuse`)."""
         try:
             return None, read()
-        except (ValueError, DsoError) as exc:
+        except (ValueError, DsoError, TypeError, OverflowError) as exc:
             if on is not False:
                 raise
-            return exc, (None, None, None)
+            return (exc if isinstance(exc, (ValueError, DsoError)) else ValueError(str(exc))), (None, None, None)
 
     @staticmethod
     def _then_refuse(refused: Exception | None) -> None:
@@ -1504,7 +1531,8 @@ class ScopeService:
         refused, (auth, modes, level) = self._settings_of(on, read)
         mode, expected = modes or (None, None)
         result = engine.apply_load(conn.out_session, auth, mode=mode, level=level, on=on, expected_mode=expected,
-                                   op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True)
+                                   op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True,
+                                   timeout=self._expiry(conn, h))
         self._then_refuse(refused)
         return {"ok": True, "result": to_wire(result)}, b""
 
@@ -1527,7 +1555,9 @@ class ScopeService:
         generation = h.get("generation")
         if isinstance(generation, bool) or not isinstance(generation, int):
             raise DsoError("a confirmation must say which OFF it is about (generation)")
-        self._engine_of(conn).acknowledge_off(conn.out_session, str(h.get("channel", "")), generation=generation)
+        engine = self._engine_of(conn)
+        self._incarnation(engine, h)        # an OFF of another engine is another OFF, whatever its number
+        engine.acknowledge_off(conn.out_session, str(h.get("channel", "")), generation=generation)
         return _OK, b""
 
     def _op_out_rearm(self, conn: _Conn, h: dict, payload: bytes):
@@ -1544,18 +1574,20 @@ class ScopeService:
         self._incarnation(engine, h)
         result = engine.override(conn.out_session, expected_controller=str(h.get("expected_controller")),
                                  expected_epoch=int(h.get("expected_epoch", -1)),
-                                 expected_incarnation=engine.incarnation)
+                                 expected_incarnation=engine.incarnation, timeout=self._expiry(conn, h))
         return {"ok": True, "result": to_wire(result)}, b""
 
     def _op_out_begin_preserve(self, conn: _Conn, h: dict, payload: bytes):
         engine = self._engine_of(conn)
-        return {"ok": True, "handle": engine.begin_preserve(conn.out_session, self._auth(conn, h))}, b""
+        return {"ok": True, "handle": engine.begin_preserve(conn.out_session, self._auth(conn, h),
+                                                            timeout=self._expiry(conn, h))}, b""
 
     def _op_out_finish_preserve(self, conn: _Conn, h: dict, payload: bytes):
         from ..outputs.wire import to_wire
 
         engine = self._engine_of(conn)
-        report = engine.finish_preserve(conn.out_session, str(h.get("handle")), normal=h.get("normal") is True)
+        report = engine.finish_preserve(conn.out_session, str(h.get("handle")), normal=h.get("normal") is True,
+                                        timeout=self._expiry(conn, h))
         return {"ok": True, "result": to_wire(report)}, b""
 
     def _op_out_end(self, conn: _Conn, h: dict, payload: bytes):

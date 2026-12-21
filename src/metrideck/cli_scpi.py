@@ -50,21 +50,31 @@ def _supply_or_load(ctx: click.Context, target: str, archetypes: tuple[str, ...]
 def _everything_off(ctx: click.Context, target: str, *, address: str | None, fake: bool) -> None:
     """Safe State: every output off now, whoever controls the instrument, and say what became of each. An output
     that may still be on is an error (exit code 2). Nothing is switched on or changed again until `rearm`."""
-    with _supply_or_load(ctx, target, ("power_stimulus", "electronic_load"), address=address, fake=fake) as drv:
-        profile = getattr(drv, "profile", None)
-        channels = profile.switches if profile is not None else getattr(drv, "channels", ())
-        error = None
-        try:
-            reported = drv.safe_state()
-        except SafeStateError as e:
-            reported = e.results
-            if not reported:
-                raise
-            error = e
-        results = checked_safe_state_results(reported, channels)
-        if error is not None and not any(r.outcome == "failed" for r in results):
-            raise error
-        record_error = getattr(getattr(drv, "last_stop", None), "record_error", "") or ""
+    done: tuple | None = None
+    close_error = ""
+    try:
+        with _supply_or_load(ctx, target, ("power_stimulus", "electronic_load"), address=address,
+                             fake=fake) as drv:
+            profile = getattr(drv, "profile", None)
+            channels = profile.switches if profile is not None else getattr(drv, "channels", ())
+            error = None
+            try:
+                reported = drv.safe_state()
+            except SafeStateError as e:
+                reported = e.results
+                if not reported:
+                    raise
+                error = e
+            results = checked_safe_state_results(reported, channels)
+            if error is not None and not any(r.outcome == "failed" for r in results):
+                raise error
+            done = (profile, results, getattr(getattr(drv, "last_stop", None), "record_error", "") or "")
+    except DsoError as exc:
+        if done is None:
+            raise
+        close_error = str(exc)      # closing failed after the Safe State: its result is still what counts
+    profile, results, record_error = done
+    record_error = record_error or close_error
     notes = [f"{target} stays off until `metrideck {_group_of(profile)} rearm {target}`."]
     if record_error:
         notes.append(f"{target}: the Safe State could not be put on record ({record_error}): a restarted service "

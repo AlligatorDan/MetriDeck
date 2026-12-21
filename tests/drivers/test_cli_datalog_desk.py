@@ -177,6 +177,23 @@ def test_cli_safe_fails_when_an_output_may_still_be_on(monkeypatch):
     assert '"to_confirm": ["CH3"]' in res.output and "confirm-off" in res.output   # said before the failure
 
 
+def test_cli_safe_reports_its_result_when_closing_fails_afterwards(monkeypatch):
+    """Third review: the record cannot be written, so closing fails too; the Safe State's own result is still
+    given, and the record error with it."""
+    sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
+    sim.press("CH1", True)
+    engine = REGISTRY.open_driver()._backend.engine
+
+    def fail(records, latch):
+        raise OSError("disk full")
+    engine._on_state = fail
+    res = run("psu", "safe", "siglent-spd3303x")
+    assert not sim.is_on("CH1")
+    answer = json.loads(res.output.splitlines()[0])
+    assert answer["outputs"]["CH1"] == "confirmed" and "disk full" in answer["record_error"]
+    assert "disk full" in res.output
+
+
 def test_cli_psu_status_says_unknown_when_the_supply_cannot_be_read(monkeypatch):
     sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
     sim.press("CH1", True)

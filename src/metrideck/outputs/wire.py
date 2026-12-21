@@ -67,6 +67,14 @@ def override_from(d: dict) -> OverrideResult:
                           str(d.get("why") or ""))
 
 
+def with_output(view: EngineStatus, output: OutputView) -> EngineStatus:
+    """`view` with what is known now of one output (from a change's result)."""
+    if not any(o.channel == output.channel for o in view.outputs):
+        return view
+    return dataclasses.replace(view, outputs=tuple(output if o.channel == output.channel else o
+                                                   for o in view.outputs))
+
+
 def _finite_time(at: int | float) -> bool:
     try:
         return math.isfinite(float(at))

@@ -22,6 +22,7 @@ from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
 from .client import NOW, OutputClient
 from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, PreserveReport, StopResult
 from .profile import compiled
+from .wire import with_output
 from .sim import SimInstrument
 
 log = logging.getLogger(__name__)
@@ -77,9 +78,17 @@ class LocalBackend:
         return self.auth if auth is None else auth
 
     def _seen(self, view: EngineStatus) -> EngineStatus:
-        self.last_view = view
-        self.auth = Auth(self.session, view.epoch)
+        last = self.last_view
+        if view.incarnation != last.incarnation or view.seq >= last.seq:    # never an older one over a newer
+            self.last_view = view
+            self.auth = Auth(self.session, view.epoch)
         return view
+
+    def _result(self, result: ApplyResult) -> ApplyResult:
+        self.auth = result.auth
+        self._moved(result.moved)
+        self.last_view = with_output(self.last_view, result.output)
+        return result
 
     def view(self) -> EngineStatus:
         return self._seen(self.engine.view())
@@ -92,17 +101,11 @@ class LocalBackend:
 
     def apply(self, channel: str, *, auth: Auth | str | None = None, **kw: Any) -> ApplyResult:
         self.transition = None
-        result = self.engine.apply(self.session, self._auth(auth), channel, **kw)
-        self.auth = result.auth
-        self._moved(result.moved)
-        return result
+        return self._result(self.engine.apply(self.session, self._auth(auth), channel, **kw))
 
     def apply_load(self, *, auth: Auth | str | None = None, **kw: Any) -> ApplyResult:
         self.transition = None
-        result = self.engine.apply_load(self.session, self._auth(auth), **kw)
-        self.auth = result.auth
-        self._moved(result.moved)
-        return result
+        return self._result(self.engine.apply_load(self.session, self._auth(auth), **kw))
 
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
         stop = self.engine.safe_state(self.session, request_id=request_id)
@@ -115,10 +118,13 @@ class LocalBackend:
         self.auth = self.engine.rearm(self.session, revision)
         return self.auth
 
-    def acknowledge_off(self, channel: str, *, generation: int | None = None) -> None:
+    def acknowledge_off(self, channel: str, *, generation: int | None = None,
+                        incarnation: str | None = None) -> None:
         if generation is None:
             generation = self.last_view.output(channel).off_generation
-        self.engine.acknowledge_off(self.session, channel, generation=generation)
+            incarnation = incarnation or self.last_view.incarnation
+        self.engine.acknowledge_off(self.session, channel, generation=generation,
+                                    expected_incarnation=incarnation)
 
     def release(self) -> bool:
         released, moved = self.engine.release_control(self.session)
@@ -403,12 +409,13 @@ class OutputDriver:
             revision, incarnation = view.stop_revision, view.incarnation
         self._backend.rearm(int(revision), incarnation=incarnation)
 
-    def acknowledge_off(self, channel: str, *, generation: int | None = None) -> None:
+    def acknowledge_off(self, channel: str, *, generation: int | None = None,
+                        incarnation: str | None = None) -> None:
         """Say, having looked, that an output only a person can confirm is off (after OFF was sent to it): one
         that cannot report itself, or whose report contradicted an ON. `generation`: of the OFF looked at
-        (`OutputView.off_generation`), by default the one in the last view; refused if another OFF was asked
-        for since."""
-        self._backend.acknowledge_off(self._channel(channel), generation=generation)
+        (`OutputView.off_generation`) on the engine `incarnation` (`EngineStatus.incarnation`), by default the
+        one in the last view; refused if another OFF was asked for since, or on another engine."""
+        self._backend.acknowledge_off(self._channel(channel), generation=generation, incarnation=incarnation)
 
     # ---- preserved() ----------------------------------------------------------------------------------
     @contextlib.contextmanager

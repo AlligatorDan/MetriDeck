@@ -574,6 +574,7 @@ def _raw_session(rig):
     ("out_rearm", {"revision": 1}, "expected_incarnation"),                         # without its engine
     ("out_override", {"expected_controller": "x#1", "expected_epoch": 0}, "expected_incarnation"),
     ("out_acknowledge_off", {"channel": "CH3"}, "generation"),                      # without the OFF it is about
+    ("out_acknowledge_off", {"channel": "CH3", "generation": 1}, "expected_incarnation"),    # ... its engine
 ])
 def test_a_request_without_what_it_was_decided_on_is_refused(rig, op, fields, why):
     s, _hello = _raw_session(rig)
@@ -682,7 +683,8 @@ def test_an_on_with_an_id_the_service_cannot_keep_whole_is_refused(rig):
 
 
 @pytest.mark.parametrize("fields", [{"volts": "bad"}, {"amps": [1]}, {"epoch": "now", "volts": 1.0,
-                                                                         "decided_ago": None}])
+                                                                         "decided_ago": None},
+                                    {"volts": 10 ** 400}, {"epoch": []}, {"volts": 1.0, "epoch": [1]}])
 def test_an_off_goes_out_whatever_else_the_request_says(rig, fields):
     c = rig.client()
     try:
@@ -727,3 +729,142 @@ def test_a_slot_whose_engine_was_slow_to_stop_is_removed_once_it_has(make_servic
     service.reload_instruments()
     wait_until(lambda: "psu1" not in service._slots, timeout=10)
     assert refusals[0] == 0
+
+
+# ---- review 3, batch B: decisions in transit, answers out of order, sessions that end -----------------------
+def test_a_decision_held_up_on_its_way_out_is_stale_if_somebody_switched_off_meanwhile(rig, monkeypatch):
+    import metrideck.service.client as transport
+
+    a, b = rig.client("A"), rig.client("B")
+    real = transport.send_msg
+    inside, gate = threading.Event(), threading.Event()
+
+    def held(sock, header, payload=b""):
+        if header.get("op") == "out_apply" and header.get("on") is True:
+            inside.set()
+            gate.wait(5)
+        return real(sock, header, payload)
+    monkeypatch.setattr(transport, "send_msg", held)
+    try:
+        result: list = []
+        t = threading.Thread(target=lambda: result.append(_caught(lambda: a.apply("CH1", on=True, auth="now"))),
+                             daemon=True)
+        t.start()
+        assert inside.wait(5)
+        b.apply("CH1", on=False)
+        threading.Event().wait(0.05)
+        gate.set()
+        t.join(5)
+        assert isinstance(result[0], StaleDecision), result
+        assert not rig.sim.is_on("CH1")
+    finally:
+        gate.set()
+        a.close()
+        b.close()
+
+
+def test_a_late_safe_state_answer_does_not_replace_a_newer_view(rig):
+    from metrideck.outputs.driver import SupplyDriver
+
+    a = rig.client("A")
+    d = SupplyDriver(rig.profile, a)
+    try:
+        d.set_output("CH1", True)
+        inside, gate = threading.Event(), threading.Event()
+        real = rig.service._ops["out_safe_state"]
+
+        def held(*args):
+            reply = real(*args)
+            inside.set()
+            gate.wait(5)
+            return reply
+        rig.service._ops["out_safe_state"] = held
+        t = threading.Thread(target=lambda: _caught(d.safe_state), daemon=True)
+        t.start()
+        assert inside.wait(5)
+        v = d.view()
+        d.acknowledge_off("CH3")
+        d.rearm(v.stop_revision, incarnation=v.incarnation)
+        d.set_output("CH1", True)
+        gate.set()
+        t.join(5)
+        assert rig.sim.is_on("CH1") and d.output_state("CH1").on is True
+    finally:
+        rig.service._ops["out_safe_state"] = real
+        d.close()
+
+
+def test_a_safe_state_goes_out_after_the_session_was_lost_to_a_deadline(rig):
+    a = rig.client("A", deadline_s=0.2, keep_outputs_on=True)
+    try:
+        a.apply("CH1", on=True)
+        real, gate = rig.service._ops["out_status"], threading.Event()
+
+        def held(*args):
+            gate.wait(5)
+            return real(*args)
+        rig.service._ops["out_status"] = held
+        assert isinstance(_caught(a.status), DsoError)
+        gate.set()
+        wait_until(lambda: a.session not in rig.slot.engine._sessions, timeout=5)
+        stop = a.safe_state()
+        assert not stop.failed and not rig.sim.is_on("CH1") and rig.slot.engine.view().latched
+    finally:
+        gate.set()
+        rig.service._ops["out_status"] = real
+        a.abort()
+
+
+def test_a_change_whose_program_stopped_waiting_does_not_go_out(rig):
+    a, b = rig.client("A", deadline_s=0.2), rig.client("B")
+    inside, gate = threading.Event(), threading.Event()
+
+    def hold(cmd, _conn):
+        if cmd == "SYSTem:STATus?":
+            rig.sim.hook = None
+            inside.set()
+            gate.wait(5)
+    rig.sim.hook = hold
+    try:
+        t = threading.Thread(target=lambda: _caught(b.status), daemon=True)
+        t.start()
+        assert inside.wait(5)
+        assert isinstance(_caught(lambda: a.apply("CH1", on=True)), DsoError)
+        gate.set()
+        t.join(5)
+        wait_until(lambda: a.session not in rig.slot.engine._sessions, timeout=5)
+        assert rig.sim.on_history("CH1") == []
+    finally:
+        gate.set()
+        a.abort()
+        b.close()
+
+
+def test_closing_is_bounded_by_the_deadline(rig):
+    a = rig.client("A", deadline_s=0.2)
+    real, inside, gate = rig.service._ops["bye"], threading.Event(), threading.Event()
+
+    def held(*args):
+        inside.set()
+        gate.wait(5)
+        return real(*args)
+    rig.service._ops["bye"] = held
+    try:
+        t = threading.Thread(target=lambda: _caught(a.close), daemon=True)
+        t.start()
+        assert inside.wait(5)
+        t.join(1.5)
+        assert not t.is_alive(), "closing waited past the deadline"
+    finally:
+        gate.set()
+        rig.service._ops["bye"] = real
+
+
+def test_a_confirmation_by_default_is_about_this_programs_own_last_off(rig):
+    a = rig.client("A")
+    try:
+        a.apply("CH3", on=False)
+        a.acknowledge_off("CH3")
+        assert not a.view().output("CH3").needs_off
+    finally:
+        a.close()

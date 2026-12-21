@@ -765,6 +765,11 @@ def test_the_status_bars_buttons_reach_the_program_in_control(qtbot, spd, window
     _settled(qtbot, window.supply)
     if what == "override":
         assert "python" in window.asked[0] and "4120" in window.asked[0]
+        # only seen published: it looks first, and the person decides again on what it then shows
+        assert spd.on("CH2")
+        assert any("look at it first" in m for _t, m in window.messages)
+        window._on_override()
+        _settled(qtbot, window.supply)
         assert not spd.on("CH2")
     else:
         assert spd.on("CH2")
@@ -946,3 +951,65 @@ def test_an_output_that_could_not_be_looked_at_when_closing_is_asked_about(qtbot
     panel.assess()
     _settled(qtbot, panel)
     assert any(item.startswith("CH1 may be ON") for item in panel.outputs_left_on())
+
+
+# ---- review 3, batch B ------------------------------------------------------------------------------------
+def test_override_is_not_decided_on_a_view_the_panel_only_saw_published(qtbot, spd, panel):
+    script = spd.script()
+    try:
+        script.set_output("CH1", True)
+        panel.set_status(_published(spd), os.getpid())
+        panel.override()
+        _settled(qtbot, panel)
+        assert spd.on("CH1")
+        assert any("look at it first" in m for m in panel.heard), panel.heard
+    finally:
+        script.close()
+
+
+def test_confirm_off_is_about_the_engine_the_panel_showed(qtbot, spd, panel, monkeypatch):
+    a = spd.script()
+    a.safe_state()
+    panel.set_status(_published(spd), os.getpid())
+    other = Instrument(monkeypatch, "siglent-spd3303x")        # the panel's next connection: another engine
+    try:
+        b = other.script()
+        b.set_output("CH3", True)
+        other.sim.ignore("OUTPut CH3,OFF", 10)
+        b.safe_state()
+        assert other.engine.view().output("CH3").off_generation == spd.engine.view().output("CH3").off_generation
+        panel.request_confirm_off("CH3")
+        _settled(qtbot, panel)
+        assert other.engine.view().output("CH3").needs_off
+        b.close()
+    finally:
+        a.close()
+        other.engine.close()
+
+
+def test_a_failed_look_before_closing_asks_about_every_output(qtbot, spd, panel, monkeypatch):
+    _read(qtbot, panel)
+    script = spd.script()
+    try:
+        script.set_output("CH1", True)                          # after the panel's last look
+        driver = panel._driver
+        monkeypatch.setattr(driver, "status", lambda **kw: (_ for _ in ()).throw(ServiceGone("no answer")))
+        monkeypatch.setattr(driver, "view", lambda: (_ for _ in ()).throw(ServiceGone("no view")))
+        assert _state(panel) == "OFF"
+        panel.assess()
+        _settled(qtbot, panel)
+        assert any(item.startswith("CH1") for item in panel.outputs_left_on()), panel.outputs_left_on()
+    finally:
+        script.close()
+
+
+def test_the_panel_says_when_a_safe_state_could_not_be_put_on_record(qtbot, spd, panel):
+    _read(qtbot, panel)
+
+    def fail(records, latch):
+        raise OSError("disk full")
+    spd.engine._on_state = fail
+    panel.request_safe_state()
+    _settled(qtbot, panel)
+    said = [m for m in panel.heard if "safe state" in m.lower()]
+    assert any("disk full" in m for m in said), panel.heard

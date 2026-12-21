@@ -296,7 +296,7 @@ class RemoteTransport:
                     except BaseException as e:
                         # the socket is out of step with the service (a late reply would be read as the next one)
                         if until is not None and isinstance(e, socket.timeout) and time.monotonic() >= until:
-                            why = (f"the MetriDeck service did not answer {header['op']} within {total_s:g} s; it "
+                            why = (f"the MetriDeck service did not answer {header['op']} within {total_s:.3g} s; it "
                                    "may still do it")
                             self._drop_socket(why)
                             raise ScopeTimeout(why) from e
@@ -379,7 +379,8 @@ class RemoteTransport:
         self._request({"op": "timeout", "ms": int(value)})
         self._timeout_ms = int(value)
 
-    def close(self) -> None:
+    def close(self, *, total_s: float | None = None) -> None:
+        """Say bye and drop the connection. `total_s`: the bye is waited for no longer than that."""
         for unsub in list(self._subs):
             unsub()
         with self._state:
@@ -396,7 +397,7 @@ class RemoteTransport:
         elif not preempted:
             try:
                 self._request({"op": "bye", "restore_depth": self.restore_depth_on_close},
-                              allow_closing=True)
+                              allow_closing=True, total_s=total_s)
             except DsoError:
                 pass
         self._drop_socket()

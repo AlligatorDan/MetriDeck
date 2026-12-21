@@ -16,7 +16,7 @@ from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
 from .wire import (CAPABILITY, PROTECTED_VERSION, apply_from, auth_from, checked_stop_from, override_from,
-                   preserve_from, results_from, status_from)
+                   preserve_from, results_from, status_from, with_output)
 
 
 DEADLINE_S = 150.0      # a whole request, waiting included: longer than any wait of the engine's own (120 s)
@@ -95,20 +95,25 @@ class OutputClient:
     # ---- requests -------------------------------------------------------------------------------------
     def _call(self, op: str, *, urgent: bool = False, **fields: Any) -> dict:
         """A decision `"now"` is taken as this is called. It says how long it waited before it went out, behind
-        another request or for the connection: anything that changed meanwhile makes it stale."""
-        decided = time.monotonic()
+        another request or for the connection, and when it was taken (`decided_at`: this computer's
+        `time.perf_counter()`, which counts its way to the service too): anything that changed meanwhile makes it stale. Every
+        request says how much longer it is waited for (`expires_in`): nothing is decided for it after that."""
+        decided = time.perf_counter()      # (`monotonic` ticks every 15.6 ms on Windows: too coarse to order by)
+        budget = self.deadline_s
 
         def stamp(header: dict) -> None:
+            now = time.perf_counter()
             if header.get("epoch") == NOW:
-                header["decided_ago"] = max(0.0, time.monotonic() - decided)
-        budget = self.deadline_s
+                header["decided_ago"] = max(0.0, now - decided)
+                header["decided_at"] = decided
+            header["expires_in"] = max(0.0, decided + budget - now)
         lock = self._urgent_lock if urgent else self._normal
         if not lock.acquire(timeout=budget):
             raise ScopeTimeout(f"{self.instrument_id}: {op} was not sent: another request of this program held the "
                                f"connection for all of {budget:g} s")
         try:
             remote = self._urgent if urgent else self._remote
-            left = max(0.001, decided + budget - time.monotonic())
+            left = max(0.001, decided + budget - time.perf_counter())
             try:
                 reply, _ = remote._request({"op": op, **fields}, waits=True, before_send=stamp, total_s=left)
             except DsoError as exc:
@@ -120,9 +125,20 @@ class OutputClient:
             lock.release()
 
     def _seen(self, view: EngineStatus) -> EngineStatus:
-        self.last_view = view
-        self.auth = Auth(self.session, view.epoch)
+        """Answers come back in any order (a Safe State on its own connection): an older view of the same
+        engine never replaces a newer one."""
+        last = self.last_view
+        if last is None or view.incarnation != last.incarnation or view.seq >= last.seq:
+            self.last_view = view
+            self.auth = Auth(self.session, view.epoch)
         return view
+
+    def _result(self, result: ApplyResult) -> ApplyResult:
+        """What a change says of its output is the latest that is known of it."""
+        self.auth = result.auth
+        self._moved(result.moved)
+        self.last_view = with_output(self.last_view, result.output)
+        return result
 
     def _epoch(self, auth: Auth | str | None) -> int | str | None:
         """`auth` None: the last one a result gave; `"now"`: decided as the request arrives."""
@@ -147,11 +163,8 @@ class OutputClient:
               on: bool | None = None, auth: Auth | str | None = None, op_id: str | None = None,
               renew: bool = False) -> ApplyResult:
         self.transition = None
-        result = apply_from(self._call("out_apply", channel=channel, volts=volts, amps=amps, on=on,
-                                       epoch=self._epoch(auth), op_id=op_id, renew=renew)["result"])
-        self.auth = result.auth
-        self._moved(result.moved)
-        return result
+        return self._result(apply_from(self._call("out_apply", channel=channel, volts=volts, amps=amps, on=on,
+                                                  epoch=self._epoch(auth), op_id=op_id, renew=renew)["result"]))
 
     def _moved(self, moved) -> None:
         self.transition = None if not moved else (self.engine_incarnation, int(moved[0]), int(moved[1]))
@@ -160,12 +173,9 @@ class OutputClient:
                    expected_mode: str | None = None, auth: Auth | str | None = None, op_id: str | None = None,
                    renew: bool = False) -> ApplyResult:
         self.transition = None
-        result = apply_from(self._call("out_apply_load", mode=mode, level=level, on=on,
-                                       expected_mode=expected_mode, epoch=self._epoch(auth), op_id=op_id,
-                                       renew=renew)["result"])
-        self.auth = result.auth
-        self._moved(result.moved)
-        return result
+        return self._result(apply_from(self._call("out_apply_load", mode=mode, level=level, on=on,
+                                                  expected_mode=expected_mode, epoch=self._epoch(auth), op_id=op_id,
+                                                  renew=renew)["result"]))
 
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
         """Every output off now, whoever controls it; then nothing changes until somebody rearms it. On the
@@ -212,12 +222,16 @@ class OutputClient:
     def client_id(self) -> int | None:
         return self._remote.client_id
 
-    def acknowledge_off(self, channel: str, *, generation: int | None = None) -> None:
+    def acknowledge_off(self, channel: str, *, generation: int | None = None,
+                        incarnation: str | None = None) -> None:
         """Say, as a person who has looked, that an output only a person can confirm is off (OFF was sent).
-        `generation`: of the OFF they looked at; by default the one in the last view."""
+        `generation`: of the OFF they looked at, on the engine `incarnation`; by default the one in the last
+        view."""
         if generation is None:
             generation = self.last_view.output(channel).off_generation
-        self._call("out_acknowledge_off", channel=channel, generation=int(generation))
+            incarnation = incarnation or self.last_view.incarnation
+        self._call("out_acknowledge_off", channel=channel, generation=int(generation),
+                   expected_incarnation=incarnation or self.engine_incarnation)
 
     def rearm(self, revision: int, *, incarnation: str | None = None) -> Auth:
         """`incarnation`: of the engine the Safe State `revision` was seen on (refused if it was restarted);
@@ -247,12 +261,13 @@ class OutputClient:
         if self._closed:
             return []
         self._closed = True
+        started = time.monotonic()
         try:
             results = list(results_from(self._call("out_end", clean=bool(clean))["results"]))
         finally:
             for remote in (self._urgent, self._remote):
                 try:
-                    remote.close()
+                    remote.close(total_s=max(0.001, started + self.deadline_s - time.monotonic()))
                 except Exception:  # noqa: BLE001 - closing never hides what the end said
                     remote.abort()
         return results

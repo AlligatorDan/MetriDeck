@@ -298,3 +298,20 @@ what they showed is fixed in two batches.
   program ended, the service is stopping) writes the latch back. An abnormal end that switched off says its
   record failed. After a restart the executor starts only once the inherited latch and obligations are known.
   A Safe State answer with an impossible time confirms nothing. Tests: `tests/outputs/test_doubt_holds.py`.
+- Batch B (service, client, desktop): an OFF goes out also when its numbers are far out of range or its epoch
+  is not a number (both refused afterwards). A decision "now" also carries `decided_at`, the program's own
+  `time.perf_counter()`: the service uses it when it is earlier than `decided_ago` makes it, so the time a
+  request spent getting there counts too (any difference larger than a request can take means another
+  computer's clock, and is ignored). Decision times are `perf_counter` throughout (Windows' `monotonic` ticks
+  every 15.6 ms, too coarse to order a decision and a change by). Every request says how long it is still waited
+  for (`expires_in`); the service waits for the engine no longer than that, so a change whose program stopped
+  waiting is taken back if it has not started, and stops at its next step if it has. A Safe State is admitted
+  for a session that has just ended (its urgent connection may be all that is left of it). A confirmation
+  needs the engine's incarnation as well as the OFF's generation (`expected_incarnation`; the panel sends that
+  of the view it showed). Clients never replace a newer view of an engine with an older one (a late Safe State
+  answer), and a change's result updates the output in `last_view`, so a default confirmation is about the
+  program's own last OFF. Closing the client is bounded by its deadline. The panel decides an Override only on
+  its own look (it looks first otherwise), asks about every output when its last look failed, and says when a
+  Safe State could not be put on record. `--json psu safe` reports its result even when closing fails after it.
+  Tests: the review 3 tests in `tests/service/test_protected_outputs.py`, `tests/desk/test_output_safety.py` and
+  `tests/drivers/test_cli_datalog_desk.py`.
