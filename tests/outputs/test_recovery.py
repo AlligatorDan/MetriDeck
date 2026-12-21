@@ -146,9 +146,16 @@ def test_a_restarted_service_waits_out_an_on_that_was_on_its_way(bench):
     engine = OutputEngine(compiled(bench.sim.profile), bench.sim.connect, instrument_id="bench", clock=clock,
                           sleep=clock.sleep, inherited=records, expected_identity=identity)
     try:
-        engine.status(engine.open_session("probe"))
+        probe = engine.open_session("probe")
+        engine.status(probe)
         bench.sim.run_delayed()
-        assert not bench.sim.is_on("CH1") and engine.view().blocked is None
+        assert not bench.sim.is_on("CH1")
+        # it read OFF while an ON may have been on its way: a person confirms it, and only then is it free
+        o = engine.view().output("CH1")
+        assert o.contradicted and engine.view().blocked is not None
+        engine.acknowledge_off(probe, "CH1", generation=o.off_generation)
+        engine.status(probe)
+        assert engine.view().blocked is None
     finally:
         engine.close()
 

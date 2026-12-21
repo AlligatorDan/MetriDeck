@@ -335,9 +335,14 @@ def test_an_on_lost_on_the_wire_is_not_off_until_the_late_window_has_passed(benc
             bench.sim.run_delayed()         # the old ON takes effect after the fresh OFF reply
     bench.clock.on_sleep = late
     stop = bench.engine.safe_state(s)
-    assert stop.results[0].outcome == "confirmed" and not bench.sim.is_on("CH1")
+    # OFF again once the ON could no longer land; but it read OFF while that ON may have gone out, so its
+    # report was never seen to follow it: only a person can confirm it is off
+    assert stop.results[0].outcome == "unconfirmed" and not bench.sim.is_on("CH1")
     assert bench.writes("OUTPut CH1,ON") == 1   # never sent again
-    assert not bench.engine.view().output("CH1").uncertain
+    o = bench.engine.view().output("CH1")
+    assert not o.uncertain and o.contradicted and o.needs_off
+    bench.engine.acknowledge_off(s, "CH1", generation=o.off_generation)
+    assert not bench.engine.view().output("CH1").needs_off
 
 
 def test_an_on_lost_on_the_wire_is_never_retried(bench):
@@ -476,7 +481,11 @@ def test_an_output_switched_off_while_an_earlier_on_may_land_is_still_answered_f
             bench.sim.run_delayed()
     bench.clock.on_sleep = late
     bench.engine.apply(s, bench.auth(s), "CH1", on=False)
-    assert not bench.sim.is_on("CH1") and not bench.engine.view().output("CH1").uncertain
+    o = bench.engine.view().output("CH1")
+    assert not bench.sim.is_on("CH1") and not o.uncertain
+    # it read OFF while that ON may have gone out: still answered for, until a person confirms it is off
+    assert o.responsible == "script" and o.contradicted and o.needs_off
+    bench.engine.acknowledge_off(s, "CH1", generation=o.off_generation)
     assert bench.engine.view().output("CH1").responsible is None
 
 

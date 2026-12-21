@@ -276,3 +276,25 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   a failed look or an instrument error before closing as "may be ON" for whatever it did not see, and runs a
   queued Safe State on the urgent threads (H10). Tests: the group 4 tests in `tests/service/`,
   `tests/outputs/`, `tests/drivers/test_cli_datalog_desk.py` and `tests/desk/test_output_safety.py`.
+
+## Third review (Astra, 2026-12-21, on 6041116): report lost, findings recovered from its reproductions
+
+The review's report was never written (the provider stopped the run); its reproduction scripts were kept, and
+what they showed is fixed in two batches.
+
+- Batch A (engine): an output that reads OFF while an ON to it may have gone out and was never seen to land is
+  `contradicted`, as one whose own readback said OFF: a report that never followed that ON is no proof, so a
+  lost ON ends with a person's Confirm OFF (a Safe State says `unconfirmed`, a restart stays blocked until then).
+  A load's mode is not changed while an ON of its input is in doubt (refused), and a mode it already has is
+  not written. A supply's settings change in the live order whenever the output may be on, also together with
+  an OFF that is not proven. A setting that cannot be read back is in doubt for the window. An ON is checked
+  again after its record is written, just before it goes out (a Safe State admitted, control lost or the caller
+  gone meanwhile: nothing is sent). A caller that stops waiting (`_wait`, a timed-out `finish_preserve`) gives
+  the job up: it stops at its next step, and an OFF still goes out without what was to follow it. An OFF or a
+  Safe State, once admitted, cannot be cancelled through its future. Every OFF demand is a new `off_gen`, and
+  one demanded by two programs is a barrier for both. `preserved()`: an ON in doubt or one made in the block is
+  a change; a restoration that fails before everything is off switches off what the block switched off and on
+  again; a restoration cut short just after an ON is not reported as done. A rearm that cannot finish (its
+  program ended, the service is stopping) writes the latch back. An abnormal end that switched off says its
+  record failed. After a restart the executor starts only once the inherited latch and obligations are known.
+  A Safe State answer with an impossible time confirms nothing. Tests: `tests/outputs/test_doubt_holds.py`.

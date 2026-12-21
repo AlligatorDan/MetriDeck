@@ -204,7 +204,7 @@ def test_an_on_in_doubt_changes_settings_in_the_live_order(bench):
     assert sent.index("CH1:CURRent 0.0010") < sent.index("CH1:VOLTage 20.0000")
 
 
-def test_a_load_input_on_in_doubt_is_switched_off_before_its_mode_changes():
+def test_a_load_input_on_in_doubt_changes_mode_only_once_it_is_off_and_confirmed():
     b = Bench("siglent-sdl1020x")
     try:
         s = b.session()
@@ -212,10 +212,14 @@ def test_a_load_input_on_in_doubt_is_switched_off_before_its_mode_changes():
         b.sim.delay(p.switch_command(LOAD_INPUT, True))
         with pytest.raises(VerificationFailed):
             b.engine.apply_load(s, b.auth(s), on=True)
-        before = len(b.sim.trace)
+        with pytest.raises(UncertainExecution, match="mode was not changed"):
+            b.engine.apply_load(s, b.auth(s), mode="CR", level=50)
+        assert b.writes(p.mode_write("CR")) == 0
+        b.engine.apply_load(s, b.auth(s), on=False)
+        b.sim.run_delayed()                         # (the late ON lands: so a person looks)
+        b.engine.apply_load(s, b.auth(s), on=False)
+        b.engine.acknowledge_off(s, LOAD_INPUT, generation=b.engine.view().output(LOAD_INPUT).off_generation)
         b.engine.apply_load(s, b.auth(s), mode="CR", level=50)
-        sent = [e.detail for e in b.sim.trace[before:] if e.kind == "recv"]
-        off, mode = p.switch_command(LOAD_INPUT, False), p.mode_write("CR")
-        assert off in sent and sent.index(off) < sent.index(mode)
+        assert b.sim.load_mode == "CR" and not b.sim.load_on
     finally:
         b.engine.close()

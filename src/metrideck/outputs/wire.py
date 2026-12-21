@@ -3,6 +3,7 @@ same frozen types the engine returns, so code above it cannot tell a remote engi
 from __future__ import annotations
 
 import dataclasses
+import math
 import time
 from typing import Any
 
@@ -66,6 +67,13 @@ def override_from(d: dict) -> OverrideResult:
                           str(d.get("why") or ""))
 
 
+def _finite_time(at: int | float) -> bool:
+    try:
+        return math.isfinite(float(at))
+    except OverflowError:
+        return False
+
+
 def checked_stop_from(d: Any, expected: list[str], request_id: str | None = None) -> StopResult:
     """A Safe State's result, strictly, and never an exception: exactly one well-formed result per expected
     output, in a well-formed answer, about this request (`request_id`), or every output is `failed` (an
@@ -81,6 +89,8 @@ def checked_stop_from(d: Any, expected: list[str], request_id: str | None = None
             why = f"its revision is {revision!r}"
         elif not isinstance(by, str) or isinstance(at, bool) or not isinstance(at, (int, float)):
             why = "it does not say who asked for it, or when"
+        elif not _finite_time(at):
+            why = f"its time is {at!r}"
         elif not isinstance(d.get("duplicate", False), bool) or not isinstance(d.get("record_error", ""), str):
             why = "it is malformed"
         elif request_id is not None and rid != request_id:
